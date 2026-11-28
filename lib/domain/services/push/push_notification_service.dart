@@ -433,6 +433,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   bool _foreground = true;
   int? _viewedHostId;
   int? _viewedConnectionId;
+  PushNativeChat? _viewedChat;
   Timer? _heartbeat;
   StreamSubscription<String>? _registrations;
   bool _disposed = false;
@@ -1081,20 +1082,25 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     required bool foreground,
     int? viewedHostId,
     int? viewedConnectionId,
+    PushNativeChat? viewedChat,
   }) {
     final resumed = foreground && !_foreground;
     final changed =
         foreground != _foreground ||
         viewedHostId != _viewedHostId ||
-        viewedConnectionId != _viewedConnectionId;
+        viewedConnectionId != _viewedConnectionId ||
+        viewedChat != _viewedChat;
     _foreground = foreground;
     _viewedHostId = viewedHostId;
     _viewedConnectionId = viewedConnectionId;
+    _viewedChat = viewedChat;
     if (resumed && state.enabled) {
       unawaited(_reconcileRegistration());
     }
-    _restartHeartbeat();
-    if (changed) scheduleSync();
+    if (changed) {
+      _restartHeartbeat();
+      scheduleSync();
+    }
   }
 
   bool _isViewed(PushHostLink link, List<PushHostLink> links) {
@@ -1359,7 +1365,13 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     _registered.removeWhere(
       (key, _) => !registrants.contains(key.connectionId),
     );
-    for (final link in links) {
+    // A MonkeyMux server keeps one presence record per device. When two
+    // connections attach to it, the viewing report must follow any idle one.
+    final viewed = links.where((link) => _isViewed(link, links)).firstOrNull;
+    for (final link in [
+      ...links.where((link) => !identical(link, viewed)),
+      ?viewed,
+    ]) {
       final secrets = _secrets;
       if (!state.enabled ||
           _optingOut ||
@@ -1638,6 +1650,10 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         'push': {
           'deviceId': secrets.deviceId,
           'foreground': presence == _Presence.viewing,
+          if (presence == _Presence.viewing && _viewedChat != null) ...{
+            'bridgeId': _viewedChat!.bridgeId,
+            'acpSessionRef': _viewedChat!.sessionRef,
+          },
           'local': presence == _Presence.local,
           if (presence == _Presence.local) 'alerts': localAlerts,
           if (presence == _Presence.local) 'notices': localNotices,
@@ -1751,6 +1767,8 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       kind: event.kind,
       sessionName: event.sessionName,
       windowId: event.windowId,
+      bridgeId: event.bridgeId,
+      acpSessionRef: event.acpSessionRef,
       connectionId: connectionId,
       alertCategories: event.alertCategories,
     );

@@ -98,6 +98,7 @@ import '../controllers/terminal_visibility_controller.dart';
 import '../models/app_platform_file.dart';
 import '../providers/connection_actions.dart';
 import '../providers/entity_list_providers.dart';
+import '../providers/push_page_focus.dart';
 import '../shortcuts/app_shortcut_scope.dart';
 import '../shortcuts/app_shortcuts.dart';
 import '../widgets/acp_auth_method_sheet.dart';
@@ -7120,6 +7121,21 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     hostWorkingDirectory: _host?.tmuxWorkingDirectory,
   );
 
+  PushPageFocusNotifier? _pushFocus;
+
+  void _reportPushFocus() {
+    final session = _activeSession();
+    final monkeyMux = session?.remoteMuxBackend == RemoteMuxBackend.monkeyMux;
+    _pushFocus?.report((
+      hostId: widget.hostId,
+      connectionId: _connectionId,
+      sessionName: monkeyMux ? session?.activeMuxWindowSessionName : null,
+      windowId: monkeyMux ? session?.activeMuxWindowId : null,
+      bridgeId: _activeNativeAcpSessionKey?.bridgeId,
+      acpSessionId: _activeNativeAcpSessionKey?.acpSessionId,
+    ));
+  }
+
   /// Clears the published mux window snapshot so later terminal
   /// notifications cannot navigate back to a stale window.
   ///
@@ -7138,6 +7154,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           windowIndex: null,
           windowId: null,
         );
+    _reportPushFocus();
   }
 
   void _clearTmuxState() {
@@ -8443,6 +8460,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           windowTitle: active?.displayTitle,
           windowSubtitle: active?.secondaryTitle,
         );
+    _reportPushFocus();
   }
 
   void _syncActiveNativeAcpMuxWindow(
@@ -11508,6 +11526,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   );
 
   Widget _buildScreen(BuildContext context) {
+    final settings = ModalRoute.settingsOf(context);
+    if (settings case Page(key: final LocalKey pageKey)) {
+      _pushFocus = ref.watch(pushPageFocusProvider(pageKey).notifier);
+      _reportPushFocus();
+    }
+
     ref.listen<SshConnectionState>(
       activeSessionsProvider.select(_selectTrackedConnectionState),
       _handleTrackedConnectionStateChange,

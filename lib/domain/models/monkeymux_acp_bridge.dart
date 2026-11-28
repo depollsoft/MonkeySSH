@@ -1,5 +1,11 @@
 import 'package:flutter/foundation.dart';
 
+final _bridgeIdPattern = RegExp(r'^[a-f0-9]{32}$');
+
+/// Returns whether [bridgeId] is a valid opaque MonkeyMux ACP identifier.
+bool isValidMonkeyMuxAcpBridgeId(String bridgeId) =>
+    _bridgeIdPattern.hasMatch(bridgeId);
+
 /// Protocol version spoken by the persistent MonkeyMux ACP bridge.
 const monkeyMuxAcpBridgeProtocolVersion = 1;
 

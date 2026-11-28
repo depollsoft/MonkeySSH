@@ -187,6 +187,7 @@ class _FakeLink implements PushHostLink {
   String get clientId => 'client-$connectionId';
 
   final commands = <Map<String, Object?>>[];
+  List<bool>? presenceReports;
   bool unsupported = false;
   String testResult = 'sent';
 
@@ -211,6 +212,9 @@ class _FakeLink implements PushHostLink {
     bool lowPriority = false,
   }) async {
     commands.add(command);
+    if (command['type'] == 'push_presence') {
+      presenceReports?.add((command['push']! as Map)['foreground'] as bool);
+    }
     if (unsupported) {
       // As runPushControl: an unregister an older helper refused only fails.
       return MonkeyMuxPushControlResult(
@@ -1450,6 +1454,35 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       });
 
       test(
+        'an idle attach cannot overwrite the viewed attach on the same server',
+        () async {
+          final reports = <bool>[];
+          final first = _FakeLink(connectionId: 10, hostId: 1)
+            ..presenceReports = reports;
+          final second = _FakeLink(connectionId: 11, hostId: 1)
+            ..presenceReports = reports;
+          h.links.addAll([first, second]);
+          await h.start();
+          await h.controller.enable();
+          for (final connectionId in [11, 10]) {
+            reports.clear();
+            h.controller.reportVisibility(
+              foreground: true,
+              viewedHostId: 1,
+              viewedConnectionId: connectionId,
+            );
+            await h.controller.syncNow();
+            expect(reports, isNotEmpty);
+            expect(
+              reports.skipWhile((viewing) => !viewing),
+              everyElement(isTrue),
+            );
+            expect(reports.last, isTrue);
+          }
+        },
+      );
+
+      test(
         'foreground alerts are kept unless that session is on screen',
         () async {
           final link = _FakeLink(
@@ -1911,6 +1944,8 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         required String kind,
         String window = '@4',
         String session = 'main',
+        String? bridgeId,
+        String? acpSessionRef,
       }) async {
         final stored = (await PushDeviceStore(secrets: h.secrets).load())!;
         final hostRef = await derivePushHostRef(
@@ -1924,6 +1959,8 @@ void registerDomainServicesPushPushNotificationServiceTests() {
               'v': 1,
               'hostRef': hostRef,
               'window': window,
+              'bridgeId': ?bridgeId,
+              'acpSessionRef': ?acpSessionRef,
               'sessionId': session,
               'kind': kind,
               'ts': 1760000000,
@@ -1942,7 +1979,12 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         await h.controller.enable();
 
         final target = await h.controller.resolve(
-          await sealedMessage(hostId: 2, kind: 'permission'),
+          await sealedMessage(
+            hostId: 2,
+            kind: 'permission',
+            bridgeId: '0123456789abcdef0123456789abcdef',
+            acpSessionRef: '6b6e7f77762ce8de76562a75489f17bae1a9d6912ed777162e2b413884d75f66',
+          ),
         );
         expect(
           target,
@@ -1951,6 +1993,8 @@ void registerDomainServicesPushPushNotificationServiceTests() {
             kind: PushEventKind.permission,
             sessionName: 'main',
             windowId: '@4',
+            bridgeId: '0123456789abcdef0123456789abcdef',
+            acpSessionRef: '6b6e7f77762ce8de76562a75489f17bae1a9d6912ed777162e2b413884d75f66',
             connectionId: 10,
           ),
         );

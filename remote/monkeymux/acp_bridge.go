@@ -158,6 +158,10 @@ type acpBridgeInfo struct {
 	// newer ones come and go. Bridges before 0.1.245 leave them out.
 	OldestPendingPermission uint64 `json:"oldestPendingPermission,omitempty"`
 	OldestPendingInput      uint64 `json:"oldestPendingInput,omitempty"`
+	CompletedSessionRef     string `json:"completedSessionRef,omitempty"`
+	CompletedSessionSince   uint64 `json:"completedSessionSince,omitempty"`
+	PermissionSessionRef    string `json:"permissionSessionRef,omitempty"`
+	InputSessionRef         string `json:"inputSessionRef,omitempty"`
 	// LegacyPendingAttention is the combined count an earlier build of this
 	// branch reported; read only so a bridge preserved across an upgrade keeps
 	// raising its pending requests.
@@ -1168,7 +1172,7 @@ func (b *acpBridge) trackClientRequest(envelope acpEnvelope) (string, bool) {
 	id := acpRequestKey(envelope.ID)
 	b.mu.Lock()
 	b.inFlightTurns[id] = struct{}{}
-	b.push.trackClientRequestLocked(envelope.method, id)
+	b.push.trackClientRequestLocked(envelope.method, id, envelope.Params)
 	if isAcpSessionSetupMethod(envelope.method) {
 		b.sessionSetupRequests[id] = acpSessionID(envelope.Params)
 	}
@@ -1422,7 +1426,7 @@ func (b *acpBridge) publish(
 		// A reused id is a new request; an answer still on its way was for
 		// the old one and must not touch this one if its write fails.
 		delete(b.claimedRequests, pendingID)
-		b.push.observeProviderRequestLocked(envelope.method, pendingID)
+		b.push.observeProviderRequestLocked(envelope.method, pendingID, envelope.Params)
 		// A reused id names a new request; only an older one was cancelled.
 		b.forgetCancelledRequestLocked(pendingID)
 	}
@@ -2213,7 +2217,9 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 	}
 	pending := b.push.pendingAttentionLocked(b.pendingRequests)
 	info.PendingPermission, info.PendingInput = pending.permission, pending.input
-	info.OldestPendingPermission, info.OldestPendingInput = pending.oldestPermission, pending.oldestInput
+	info.OldestPendingPermission, info.OldestPendingInput = pending.oldestPermission.generation, pending.oldestInput.generation
+	info.PermissionSessionRef, info.InputSessionRef = pending.oldestPermission.sessionRef, pending.oldestInput.sessionRef
+	info.CompletedSessionRef, info.CompletedSessionSince = b.push.completedSessionRef, b.push.completedSessionSince
 	info.PushDelivered = b.push.deliveredSnapshotLocked()
 	return info
 }

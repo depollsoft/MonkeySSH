@@ -1,8 +1,23 @@
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 
+import '../../models/monkeymux_acp_bridge.dart'
+    show isValidMonkeyMuxAcpBridgeId;
 import '../../models/tmux_state.dart';
+
+/// Identifies one conversation among the forks sharing a native agent bridge.
+typedef PushNativeChat = ({String bridgeId, String sessionRef});
+
+/// Matches the fixed-size reference MonkeyMux includes in encrypted pushes.
+PushNativeChat? pushNativeChat(String? bridgeId, String? acpSessionId) =>
+    bridgeId == null || acpSessionId == null || acpSessionId.isEmpty
+    ? null
+    : (
+        bridgeId: bridgeId,
+        sessionRef: sha256.convert(utf8.encode(acpSessionId)).toString(),
+      );
 
 /// Coarse event kinds a host can push (docs/push-notifications.md).
 enum PushEventKind {
@@ -39,6 +54,8 @@ class PushEvent {
     required this.kind,
     required this.timestamp,
     this.windowId,
+    this.bridgeId,
+    this.acpSessionRef,
     this.sessionName,
     this.alertCategories,
     this.agent,
@@ -57,6 +74,12 @@ class PushEvent {
 
   /// MonkeyMux window id such as `@3`, when the event names one.
   final String? windowId;
+
+  /// Opaque id of the native agent bridge that raised this event, when known.
+  final String? bridgeId;
+
+  /// SHA-256 of the originating ACP session id, if the event names one chat.
+  final String? acpSessionRef;
 
   /// MonkeyMux session owning [windowId], when the event names one.
   final String? sessionName;
@@ -104,6 +127,8 @@ class PushEvent {
       return null;
     }
     final window = decoded['window'];
+    final bridge = decoded['bridgeId'];
+    final sessionRef = decoded['acpSessionRef'];
     final session = decoded['sessionId'];
     final windowId = window is String && isValidTmuxWindowId(window)
         ? window
@@ -119,6 +144,13 @@ class PushEvent {
       kind: kind,
       timestamp: DateTime.fromMillisecondsSinceEpoch(ts * 1000, isUtc: true),
       windowId: windowId,
+      acpSessionRef:
+          sessionRef is String && _sessionRefPattern.hasMatch(sessionRef)
+          ? sessionRef
+          : null,
+      bridgeId: bridge is String && isValidMonkeyMuxAcpBridgeId(bridge)
+          ? bridge
+          : null,
       sessionName: sessionName,
       alertCategories: alert is List
           ? {
@@ -132,6 +164,8 @@ class PushEvent {
     );
   }
 }
+
+final _sessionRefPattern = RegExp(r'^[a-f0-9]{64}$');
 
 final _agentPattern = RegExp(r'^[a-z0-9-]{1,32}$');
 
@@ -155,6 +189,8 @@ class PushNavigationTarget {
     required this.kind,
     this.sessionName,
     this.windowId,
+    this.bridgeId,
+    this.acpSessionRef,
     this.connectionId,
     this.alertCategories,
   });
@@ -170,6 +206,12 @@ class PushNavigationTarget {
 
   /// MonkeyMux window to select, when known.
   final String? windowId;
+
+  /// Opaque id of the native agent bridge that raised this event, when known.
+  final String? bridgeId;
+
+  /// SHA-256 of the originating ACP session id, if the event names one chat.
+  final String? acpSessionRef;
 
   /// An existing connection to reuse, when one is attached to that session.
   final int? connectionId;
@@ -188,9 +230,18 @@ class PushNavigationTarget {
       other.kind == kind &&
       other.sessionName == sessionName &&
       other.windowId == windowId &&
+      other.bridgeId == bridgeId &&
+      other.acpSessionRef == acpSessionRef &&
       other.connectionId == connectionId;
 
   @override
-  int get hashCode =>
-      Object.hash(hostId, kind, sessionName, windowId, connectionId);
+  int get hashCode => Object.hash(
+    hostId,
+    kind,
+    sessionName,
+    windowId,
+    bridgeId,
+    acpSessionRef,
+    connectionId,
+  );
 }

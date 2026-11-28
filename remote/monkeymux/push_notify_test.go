@@ -171,6 +171,19 @@ func (h *pushTestHarness) presence(t *testing.T, device pushTestDevice, clientID
 	}
 }
 
+// raisePushEvent sends a one-off event (a finished turn or a window alert) for
+// windowID to every device that is not already covering it. bridgeID names
+// the native agent bridge behind a finished turn. An alert raised here has no
+// recorded cause and counts as both a bell and a notice; raisePushAlert
+// passes the cause.
+func (s *muxServer) raisePushEvent(windowID string, kind string, bridgeID string) {
+	var alerts pushAlertCategories
+	if kind == pushKindAlert {
+		alerts = pushAlertAny
+	}
+	s.raisePush(windowID, kind, pushNativeChat{BridgeID: bridgeID}, alerts)
+}
+
 func (h *pushTestHarness) raise(windowID string, kind string) {
 	h.server.raisePushEvent(windowID, kind, "")
 	h.notifier.inflight.Wait()
@@ -671,6 +684,8 @@ func TestPushAlertOutputDetection(t *testing.T) {
 }
 
 func TestPushBridgeCountersRaiseEvents(t *testing.T) {
+	sessionA := acpPushSessionRef(json.RawMessage(`{"sessionId":"chat-a"}`))
+	sessionB := acpPushSessionRef(json.RawMessage(`{"sessionId":"chat-b"}`))
 	h := newPushTestHarness(t)
 	phone := newPushTestDevice(t, 1)
 	h.register(t, phone)
@@ -702,14 +717,23 @@ func TestPushBridgeCountersRaiseEvents(t *testing.T) {
 	}
 
 	poll() // baseline
-	setStatus(func(s *acpBridgeInfo) { s.PermissionRequests = 1; s.PendingPermission = 1 })
+	setStatus(func(s *acpBridgeInfo) {
+		s.PermissionRequests = 1
+		s.PendingPermission = 1
+		s.PermissionSessionRef = sessionA
+	})
 	poll()
 	h.clock.Advance(pushAttentionHold)
 	poll()
 	// Still pending on the next poll: already sent, not sent again.
 	h.clock.Advance(pushCoalesceWindow)
 	poll()
-	setStatus(func(s *acpBridgeInfo) { s.CompletedTurns = 1; s.PendingPermission = 0 })
+	setStatus(func(s *acpBridgeInfo) {
+		s.CompletedTurns = 1
+		s.PendingPermission = 0
+		s.CompletedSessionSince = 1
+		s.CompletedSessionRef = sessionB
+	})
 	poll()
 	// An elicitation answered before the poll saw it is not worth a push, and
 	// a pending permission count does not stand in for it.
@@ -738,12 +762,18 @@ func TestPushBridgeCountersRaiseEvents(t *testing.T) {
 	if strings.Join(kinds, ",") != "permission,finished,permission" {
 		t.Fatalf("bridge events = %v", kinds)
 	}
-	var event struct {
-		Window string `json:"window"`
-	}
-	_ = json.Unmarshal(openPushPayloadForTest(t, phone.private, requests[0].Payload), &event)
-	if event.Window != "@7" {
-		t.Fatalf("bridge event window = %q", event.Window)
+	for index, request := range requests {
+		var event struct {
+			Window     string `json:"window"`
+			BridgeID   string `json:"bridgeId"`
+			SessionRef string `json:"acpSessionRef"`
+		}
+		if err := json.Unmarshal(openPushPayloadForTest(t, phone.private, request.Payload), &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Window != "@7" || event.BridgeID != bridgeID || event.SessionRef != []string{sessionA, sessionB, ""}[index] {
+			t.Fatalf("%s push addressed to %+v, want the native window and its bridge", request.Kind, event)
+		}
 	}
 }
 
@@ -915,5 +945,76 @@ func TestAcpBridgeCountsPushSignals(t *testing.T) {
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":8,"result":{}}`), "", nil)
 	if info := bridge.snapshot(); info.CompletedTurns != 1 {
 		t.Fatalf("an untracked prompt counted as a turn: %d", info.CompletedTurns)
+	}
+}
+
+func TestPushSharedBridgeKeepsTheOriginatingSession(t *testing.T) {
+	const bridgeID = "0123456789abcdef0123456789abcdef"
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	h.register(t, phone)
+	registerTestAttachClient(t, h.server, &recordingConn{}, "phone", 80, 24)
+	h.server.mu.Lock()
+	h.server.activeID = "@1"
+	h.server.mu.Unlock()
+	paramsA := json.RawMessage(`{"sessionId":"chat-a"}`)
+	paramsB := json.RawMessage(`{"sessionId":"chat-b"}`)
+	chatA := pushNativeChat{bridgeID, acpPushSessionRef(paramsA)}
+	chatB := pushNativeChat{bridgeID, acpPushSessionRef(paramsB)}
+	h.control(t, controlMessage{Type: "push_presence", ClientID: "phone", Push: &pushControlRequest{
+		DeviceID: phone.id, Foreground: true, pushNativeChat: chatA,
+	}})
+	for _, tc := range []struct {
+		chat pushNativeChat
+		want int
+	}{
+		{chatA, 0}, {chatB, 1}, {pushNativeChat{BridgeID: bridgeID}, 2},
+	} {
+		h.clock.Advance(pushCoalesceWindow)
+		h.server.raisePush("@1", pushKindFinished, tc.chat, 0)
+		h.notifier.inflight.Wait()
+		if got := len(h.endpoint.received()); got != tc.want {
+			t.Fatalf("pushes = %d, want %d", got, tc.want)
+		}
+	}
+
+	h.control(t, controlMessage{Type: "push_presence", ClientID: "phone", Push: &pushControlRequest{
+		DeviceID: phone.id, Foreground: true, pushNativeChat: chatB,
+	}})
+	h.server.raisePush("@1", pushKindPermission, chatA, 0)
+	h.notifier.inflight.Wait()
+	if got := len(h.endpoint.received()); got != 3 {
+		t.Fatalf("permission from the chat just left was suppressed: %d pushes", got)
+	}
+
+	var signals acpBridgePushSignals
+	signals.trackClientRequestLocked(acpPromptMethod, "1", paramsA)
+	signals.trackClientRequestLocked(acpPromptMethod, "2", paramsB)
+	signals.observeProviderRequestLocked(acpElicitationMethod, "3", json.RawMessage(`{"requestId":2}`))
+	signals.observeProviderRequestLocked(acpPermissionRequestMethod, "4", paramsA)
+	signals.observeProviderRequestLocked(acpPermissionRequestMethod, "5", paramsB)
+	pending := map[string]struct{}{"3": {}, "4": {}, "5": {}}
+	requests := signals.pendingAttentionLocked(pending)
+	if requests.oldestInput.sessionRef != chatB.SessionRef || requests.oldestPermission.sessionRef != chatA.SessionRef {
+		t.Fatal("pending requests lost their session")
+	}
+	delete(pending, "4")
+	if signals.pendingAttentionLocked(pending).oldestPermission.sessionRef != chatB.SessionRef {
+		t.Fatal("next permission kept its predecessor's session")
+	}
+
+	poll := func() (bool, string) {
+		return h.notifier.observeBridge(bridgeID, acpBridgeInfo{StartedAt: 1, CompletedTurns: signals.completedTurns, CompletedSessionSince: signals.completedSessionSince, CompletedSessionRef: signals.completedSessionRef})
+	}
+	poll()
+	signals.observeProviderResponseLocked("2")
+	if finished, ref := poll(); !finished || ref != chatB.SessionRef {
+		t.Fatal("out-of-order completion lost its session")
+	}
+	signals.observeProviderResponseLocked("1")
+	signals.trackClientRequestLocked(acpPromptMethod, "6", paramsB)
+	signals.observeProviderResponseLocked("6")
+	if finished, ref := poll(); !finished || ref != "" {
+		t.Fatal("combined sibling completions attributed to a single chat")
 	}
 }
