@@ -20,7 +20,7 @@ jobs:
   dependency-review:
     name: Dependency Review
     if: github.event_name == 'pull_request' || github.event_name == 'push'
-    runs-on: ubicloud-standard-4
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7.0.1
@@ -270,7 +270,7 @@ jobs:
 
   secret-scan:
     name: Secret Scan
-    runs-on: ubicloud-standard-4
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read

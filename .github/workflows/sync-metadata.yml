@@ -51,6 +51,10 @@ on:
         required: true
         type: string
 
+concurrency:
+  group: sync-metadata
+  cancel-in-progress: false
+
 permissions:
   actions: read
   contents: read

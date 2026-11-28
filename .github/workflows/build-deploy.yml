@@ -8,6 +8,11 @@ on:
         type: string
         default: monkeymux-assets
         description: Artifact name when independent platform producers share one run
+      monkeymux-assets-reuse-existing:
+        required: false
+        type: boolean
+        default: false
+        description: Skip building MonkeyMux assets because the caller already uploaded monkeymux-assets-artifact-name in this run
       build-name:
         required: true
         type: string
@@ -261,6 +266,8 @@ jobs:
       BUILD_FLAVOR: ${{ inputs.flavor }}
       BUILD_NAME: ${{ inputs.build-name }}
       BUILD_NUMBER: ${{ inputs.build-number }}
+      MONKEYMUX_REUSE_EXISTING: ${{ inputs.monkeymux-assets-reuse-existing }}
+      SOURCE_REF: ${{ inputs.source-ref }}
     steps:
       - name: Validate version and flavor
         run: |
@@ -277,18 +284,24 @@ jobs:
             echo "::error title=Invalid build number::Expected a positive Android-compatible build number."
             exit 1
           fi
+          if [[ "$MONKEYMUX_REUSE_EXISTING" == 'true' ]] && [[ -n "$SOURCE_REF" ]] && [[ ! "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=Invalid source ref::monkeymux-assets-reuse-existing requires source-ref to be empty or a 40-character lowercase commit SHA."
+            exit 1
+          fi
 
   # Source builds need the six ignored MonkeyMux payloads. Build them once for
   # the requested source ref and share the exact bytes between Android and iOS.
-  # Keep this job successful when every requested platform reuses an existing
-  # package artifact so dependent deploy jobs are not skipped.
+  # Skip this job when every requested platform reuses a prebuilt package
+  # artifact or when the caller already uploaded monkeymux-assets in this run.
   monkeymux-assets:
     name: Build MonkeyMux Assets
     needs: validate-build-inputs
+    if: >-
+      !inputs.monkeymux-assets-reuse-existing &&
+      ((inputs.build-android && inputs.android-reuse-aab-artifact-name == '') ||
+       (inputs.build-ios && inputs.ios-reuse-ipa-artifact-name == ''))
     runs-on: ubicloud-standard-4
     timeout-minutes: 10
-    env:
-      BUILD_FROM_SOURCE: ${{ (inputs.build-android && inputs.android-reuse-aab-artifact-name == '') || (inputs.build-ios && inputs.ios-reuse-ipa-artifact-name == '') }}
     outputs:
       android-source-sha: ${{ inputs.android-reuse-source-sha || steps.source-sha.outputs.value }}
       ios-source-sha: ${{ inputs.ios-reuse-source-sha || steps.source-sha.outputs.value }}
@@ -315,7 +328,6 @@ jobs:
           echo "value=$source_sha" >> "$GITHUB_OUTPUT"
 
       - name: Checkout resolved source SHA
-        if: env.BUILD_FROM_SOURCE == 'true'
         uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -324,7 +336,6 @@ jobs:
 
       - name: Fingerprint MonkeyMux inputs
         id: monkeymux-fingerprint
-        if: env.BUILD_FROM_SOURCE == 'true'
         run: |
           if [ -f scripts/verify_monkeymux_assets.py ]; then
             fingerprint="$(bash scripts/build_monkeymux_assets.sh --print-fingerprint)"
@@ -343,7 +354,6 @@ jobs:
 
       - name: Check cached MonkeyMux assets
         id: monkeymux-ready
-        if: env.BUILD_FROM_SOURCE == 'true'
         env:
           CACHE_HIT: ${{ steps.monkeymux-cache.outputs.cache-hit }}
           EXPECTED_FINGERPRINT: ${{ steps.monkeymux-fingerprint.outputs.value }}
@@ -360,17 +370,20 @@ jobs:
           fi
 
       - uses: actions/setup-go@v7.0.0
-        if: env.BUILD_FROM_SOURCE == 'true' && steps.monkeymux-ready.outputs.ready != 'true'
+        if: steps.monkeymux-ready.outputs.ready != 'true'
         with:
           go-version-file: remote/monkeymux/go.mod
           cache-dependency-path: remote/monkeymux/go.sum
 
+      - name: Refresh restored Go build cache timestamps
+        if: steps.monkeymux-ready.outputs.ready != 'true'
+        run: find "$(go env GOCACHE)" -type f -exec touch -c {} + 2>/dev/null || true
+
       - name: Build assets
-        if: env.BUILD_FROM_SOURCE == 'true' && steps.monkeymux-ready.outputs.ready != 'true'
+        if: steps.monkeymux-ready.outputs.ready != 'true'
         run: scripts/build_monkeymux_assets.sh
 
       - name: Upload assets
-        if: env.BUILD_FROM_SOURCE == 'true'
         uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ inputs.monkeymux-assets-artifact-name }}
@@ -383,7 +396,11 @@ jobs:
   build-android:
     name: Build & Deploy Android (${{ inputs.flavor }})
     needs: [validate-build-inputs, monkeymux-assets]
-    if: inputs.build-android
+    if: >-
+      !cancelled() &&
+      needs.validate-build-inputs.result == 'success' &&
+      (needs.monkeymux-assets.result == 'success' || needs.monkeymux-assets.result == 'skipped') &&
+      inputs.build-android
     runs-on: ${{ inputs.android-runner }}
     timeout-minutes: 30
     concurrency:
@@ -398,11 +415,11 @@ jobs:
       FLUTTY_DIAGNOSTICS_ENABLED: ${{ inputs.enable-diagnostics || inputs.pr-number != '' }}
       FLUTTY_FIREBASE_ENABLED: 'false'
       FLUTTY_SOURCE_BRANCH: ${{ inputs.source-branch }}
-      SOURCE_SHA: ${{ needs.monkeymux-assets.outputs.android-source-sha }}
+      SOURCE_SHA: ${{ inputs.android-reuse-source-sha || needs.monkeymux-assets.outputs.android-source-sha || inputs.source-ref || github.sha }}
     outputs:
       store-uploaded: ${{ inputs.run-android-deploy && (inputs.deploy-android-to == 'internal' || inputs.deploy-android-to == 'production') && steps.android-deploy.outcome == 'success' }}
       apk-artifact-id: ${{ steps.upload-apk.outputs.artifact-id }}
-      source-sha: ${{ needs.monkeymux-assets.outputs.android-source-sha }}
+      source-sha: ${{ inputs.android-reuse-source-sha || needs.monkeymux-assets.outputs.android-source-sha || inputs.source-ref || github.sha }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -824,7 +841,11 @@ jobs:
   build-ios:
     name: Build & Deploy iOS (${{ inputs.flavor }})
     needs: [validate-build-inputs, monkeymux-assets]
-    if: inputs.build-ios
+    if: >-
+      !cancelled() &&
+      needs.validate-build-inputs.result == 'success' &&
+      (needs.monkeymux-assets.result == 'success' || needs.monkeymux-assets.result == 'skipped') &&
+      inputs.build-ios
     runs-on: xcode-27
     timeout-minutes: 30
     concurrency:
@@ -842,11 +863,11 @@ jobs:
       FLUTTY_DIAGNOSTICS_ENABLED: ${{ inputs.enable-diagnostics || inputs.pr-number != '' }}
       FLUTTY_FIREBASE_ENABLED: 'false'
       FLUTTY_SOURCE_BRANCH: ${{ inputs.source-branch }}
-      SOURCE_SHA: ${{ needs.monkeymux-assets.outputs.ios-source-sha }}
+      SOURCE_SHA: ${{ inputs.ios-reuse-source-sha || needs.monkeymux-assets.outputs.ios-source-sha || inputs.source-ref || github.sha }}
     outputs:
       deployment-id: ${{ steps.start-ios-deployment.outputs.deployment-id }}
       store-uploaded: ${{ inputs.run-ios-deploy && (inputs.deploy-ios-to == 'testflight' || inputs.deploy-ios-to == 'appstore') && steps.ios-deploy.outcome == 'success' }}
-      source-sha: ${{ needs.monkeymux-assets.outputs.ios-source-sha }}
+      source-sha: ${{ inputs.ios-reuse-source-sha || needs.monkeymux-assets.outputs.ios-source-sha || inputs.source-ref || github.sha }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:

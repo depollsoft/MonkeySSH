@@ -21,6 +21,13 @@ inputs:
     description: Persist the ~32 MB pub package cache between runs.
     required: false
     default: 'true'
+  run-pub-get:
+    description: >-
+      Run `flutter pub get` (and sqlite3 native-asset prefetch) inside this
+      action. Set to 'false' when the caller restores a pub cache in parallel
+      and runs `flutter pub get` after joining with `wait:`.
+    required: false
+    default: 'true'
 
 runs:
   using: composite
@@ -33,11 +40,12 @@ runs:
         pub-cache: ${{ inputs.pub-cache }}
 
     - name: Install dependencies
+      if: inputs.run-pub-get == 'true'
       shell: bash
       run: flutter pub get
 
     - name: Cache SQLite native assets
-      if: inputs.sqlite-targets != ''
+      if: inputs.run-pub-get == 'true' && inputs.sqlite-targets != ''
       shell: bash
       env:
         SQLITE_TARGETS: ${{ inputs.sqlite-targets }}

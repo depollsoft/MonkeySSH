@@ -30,8 +30,11 @@ workflows:
         - 'actions/setup-node@v7.1.0'
         - 'google-github-actions/auth@v3.0.0'
     '.github/workflows/deploy-private.yml':
+        - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
         - 'actions/github-script@v9.0.0'
+        - 'actions/setup-go@v7.0.0'
+        - 'actions/upload-artifact@v7.0.2'
     '.github/workflows/firebase-distribution.yml':
         - 'actions/github-script@v9.0.0'
     '.github/workflows/preview-deploy-command.yml':
