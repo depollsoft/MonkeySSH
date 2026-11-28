@@ -9,6 +9,7 @@ import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/mux_session_end_holds.dart';
 import 'package:monkeyssh/domain/services/remote_multiplexer_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/presentation/providers/host_row_providers.dart';
 import 'package:monkeyssh/presentation/view_models/mux_badge_controller.dart';
 
 import '../../helpers/mocks.dart';
@@ -315,6 +316,127 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
       await controller.disconnectEndedMonkeyMuxSession(session);
 
       expect(disconnected, [7]);
+    });
+  });
+
+  group('HostRowData value equality', () {
+    HostRowData makeRowData({
+      List<int>? connectionIds,
+      bool isConnected = false,
+      bool isConnectionStarting = false,
+      String? connectionAttemptMessage,
+      bool isPinnedToHomeScreen = false,
+      bool hasHostThemeAccess = false,
+    }) => HostRowData(
+      connectionIds: connectionIds ?? <int>[],
+      isConnected: isConnected,
+      isConnectionStarting: isConnectionStarting,
+      connectionAttemptMessage: connectionAttemptMessage,
+      previewEntries: const [],
+      isPinnedToHomeScreen: isPinnedToHomeScreen,
+      hasHostThemeAccess: hasHostThemeAccess,
+    );
+
+    test('equal when distinct instances have identical field values', () {
+      final a = makeRowData(
+        connectionIds: <int>[1, 2],
+        isConnected: true,
+        hasHostThemeAccess: true,
+      );
+      final b = makeRowData(
+        connectionIds: <int>[1, 2],
+        isConnected: true,
+        hasHostThemeAccess: true,
+      );
+
+      expect(identical(a, b), isFalse);
+      expect(a, equals(b));
+      expect(a.hashCode, equals(b.hashCode));
+    });
+
+    test('unequal when any field differs', () {
+      final baseline = makeRowData(
+        connectionIds: <int>[1],
+        isConnected: true,
+        isConnectionStarting: true,
+        connectionAttemptMessage: 'Connecting…',
+      );
+
+      expect(
+        baseline,
+        isNot(
+          equals(
+            makeRowData(
+              connectionIds: <int>[1],
+              isConnectionStarting: true,
+              connectionAttemptMessage: 'Connecting…',
+            ),
+          ),
+        ),
+      );
+      expect(
+        baseline,
+        isNot(
+          equals(
+            makeRowData(
+              connectionIds: <int>[2],
+              isConnected: true,
+              isConnectionStarting: true,
+              connectionAttemptMessage: 'Connecting…',
+            ),
+          ),
+        ),
+      );
+      expect(
+        baseline,
+        isNot(
+          equals(
+            makeRowData(
+              connectionIds: <int>[1],
+              isConnected: true,
+              isConnectionStarting: true,
+              connectionAttemptMessage: 'Authenticating…',
+            ),
+          ),
+        ),
+      );
+      expect(
+        baseline,
+        isNot(
+          equals(
+            makeRowData(
+              connectionIds: <int>[1],
+              isConnected: true,
+              isConnectionStarting: true,
+              connectionAttemptMessage: 'Connecting…',
+              isPinnedToHomeScreen: true,
+            ),
+          ),
+        ),
+      );
+      expect(
+        baseline,
+        isNot(
+          equals(
+            makeRowData(
+              connectionIds: <int>[1],
+              isConnected: true,
+              isConnectionStarting: true,
+              connectionAttemptMessage: 'Connecting…',
+              hasHostThemeAccess: true,
+            ),
+          ),
+        ),
+      );
+    });
+
+    test('connectionCount reflects connectionIds length', () {
+      final data = makeRowData(
+        connectionIds: <int>[10, 20, 30],
+        isConnected: true,
+      );
+
+      expect(data.connectionCount, 3);
     });
   });
 }

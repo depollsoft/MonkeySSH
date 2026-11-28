@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 
+import '../services/shell_quoting.dart';
 import 'agent_launch_preset.dart';
 import 'terminal_backend.dart';
 import 'terminal_program_status.dart';
@@ -1342,9 +1343,9 @@ String buildTmuxCommand({
 }) {
   final parts = <String>[
     'tmux new-session -A',
-    "-s '${sessionName.replaceAll("'", "'\"'\"'")}'",
+    '-s ${shellEscapePosixArg(sessionName)}',
     if (workingDirectory != null && workingDirectory.trim().isNotEmpty)
-      "-c '${workingDirectory.trim().replaceAll("'", "'\"'\"'")}'",
+      '-c ${shellEscapePosixArg(workingDirectory.trim())}',
     // Extra flags are intentionally raw user input; never populate from imports.
     if (extraFlags != null && extraFlags.trim().isNotEmpty) extraFlags.trim(),
     tmuxEnableFocusEventsCommand,

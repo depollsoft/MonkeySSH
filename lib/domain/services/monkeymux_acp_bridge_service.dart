@@ -337,7 +337,7 @@ String buildMonkeyMuxAcpExecutableProbeCommand(
       '$_acpExecutableProbeSeparator'
       r'%s\n" "$c" "$p";; esac; '
       'done';
-  final quotedInner = "'${inner.replaceAll("'", "'\"'\"'")}'";
+  final quotedInner = shellEscapePosixArg(inner);
   return '$remoteProfileSourcingPrefix'
       r'SH="${SHELL:-/bin/sh}"; "$SH" -ic '
       '$quotedInner 2>/dev/null || true';

@@ -2293,6 +2293,37 @@ void main() {
     );
   });
 
+  testWidgets('context menu triggers expose semantics labels', (tester) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+
+    await tester.pumpWidget(
+      buildMobileHomeScreen(
+        db: db,
+        overrides: [
+          activeSessionsProvider.overrideWith(_TestActiveSessionsNotifier.new),
+          allHostsProvider.overrideWith(
+            (ref) =>
+                Stream.value([_buildHost(id: 1, label: 'Alpha', sortOrder: 0)]),
+          ),
+        ],
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is Semantics &&
+            widget.properties.label == 'Host actions' &&
+            (widget.properties.button ?? false) &&
+            widget.properties.onTap != null,
+      ),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('updates the tmux badge when host session info loads later', (
     tester,
   ) async {
@@ -2912,6 +2943,129 @@ void main() {
         ),
         findsNothing,
       );
+    },
+  );
+
+  testWidgets(
+    'loads the current tmux query after an overlapping stale refresh finishes',
+    (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final tmuxService = MockTmuxService();
+      final preferences = StreamController<Map<String, AgentLaunchPreset>>();
+      final oldWindows = Completer<List<TmuxWindow>>();
+      final oldSubscriptionCancellation = Completer<void>();
+      final windowChangeControllers =
+          <StreamController<TmuxWindowChangeEvent>>[];
+      var oldSubscriptionCancellationStarted = false;
+      var currentSessionName = 'old-session';
+      final session = _badgeSession();
+      final sessionsNotifier = _MutableActiveSessionsNotifier(
+        initialConnections: [
+          _buildActiveConnection(connectionId: 7, hostId: 1),
+        ],
+        initialSessions: [session],
+      );
+      when(() => tmuxService.currentSessionName(session))
+          .thenAnswer((_) async => currentSessionName);
+      when(() => tmuxService.watchWindowChanges(session, any())).thenAnswer((
+        invocation,
+      ) {
+        // Cancelling Stream.empty() returns a root-zone future that tester.pump
+        // cannot flush. Keep cancellation futures in this test's fake-async zone.
+        final controller = StreamController<TmuxWindowChangeEvent>(
+          onCancel: () async {
+            if (invocation.positionalArguments[1] == 'old-session') {
+              oldSubscriptionCancellationStarted = true;
+              await oldSubscriptionCancellation.future;
+            }
+          },
+        );
+        windowChangeControllers.add(controller);
+        return controller.stream;
+      });
+      when(() => tmuxService.listWindows(session, 'old-session'))
+          .thenAnswer((_) => oldWindows.future);
+      when(() => tmuxService.listWindows(session, 'new-session')).thenAnswer(
+        (_) async => const [
+          TmuxWindow(index: 0, name: 'current-window', isActive: true),
+        ],
+      );
+
+      try {
+        await tester.pumpWidget(
+          buildMobileHomeScreen(
+            db: db,
+            stubLaunchPresets: false,
+            overrides: [
+              activeSessionsProvider.overrideWith(() => sessionsNotifier),
+              allHostsProvider.overrideWith(
+                (ref) => Stream.value([
+                  _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
+                ]),
+              ),
+              tmuxServiceProvider.overrideWithValue(tmuxService),
+              agentLaunchPresetMapProvider.overrideWith(
+                (ref) => preferences.stream,
+              ),
+            ],
+          ),
+        );
+        preferences.add(const {});
+        await tester.pump();
+        await tester.tap(find.text('Connections').first);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        verify(() => tmuxService.listWindows(session, 'old-session')).called(1);
+
+        // A saved tool change starts a query while the old windows load.
+        currentSessionName = 'new-session';
+        preferences.add(const {
+          '1': AgentLaunchPreset(tool: AgentLaunchTool.codex),
+        });
+        await tester.pump();
+        await tester.pump();
+        verify(() => tmuxService.currentSessionName(session)).called(2);
+        expect(oldSubscriptionCancellationStarted, isTrue);
+        verifyNever(
+          () => tmuxService.watchWindowChanges(session, 'new-session'),
+        );
+
+        // Let the new query subscribe and queue its initial window load while
+        // the old query's listWindows call is still outstanding.
+        oldSubscriptionCancellation.complete();
+        await tester.pump();
+        await tester.pump();
+        verify(() => tmuxService.watchWindowChanges(session, 'new-session'))
+            .called(1);
+        expect(oldWindows.isCompleted, isFalse);
+        verifyNever(() => tmuxService.listWindows(session, 'new-session'));
+
+        oldWindows.complete(const [
+          TmuxWindow(index: 0, name: 'stale-window', isActive: true),
+        ]);
+        await tester.pump();
+        await tester.pump();
+        verify(() => tmuxService.listWindows(session, 'new-session')).called(1);
+        expect(find.text('new-session · 1 windows'), findsOneWidget);
+        expect(find.text('old-session · 1 windows'), findsNothing);
+        await tester.tap(find.text('new-session · 1 windows'));
+        await tester.pump();
+        expect(find.text('current-window'), findsOneWidget);
+        expect(find.text('stale-window'), findsNothing);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        unawaited(preferences.close());
+        if (!oldWindows.isCompleted) oldWindows.complete(const []);
+        if (!oldSubscriptionCancellation.isCompleted) {
+          oldSubscriptionCancellation.complete();
+        }
+        for (final controller in windowChangeControllers) {
+          unawaited(controller.close());
+        }
+        await tester.pump();
+      }
     },
   );
 

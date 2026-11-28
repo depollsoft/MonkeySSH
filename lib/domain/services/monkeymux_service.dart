@@ -1837,7 +1837,7 @@ Future<T?> _readHelperLines<T>(
   String command, {
   required String operation,
   required ({bool done, T? value}) Function(String line) onLine,
-  T? Function()? onTimeout,
+  T? Function()? onIncomplete,
 }) async {
   final execSession = await openSshExec(
     session.execute(command),
@@ -1856,10 +1856,10 @@ Future<T?> _readHelperLines<T>(
         final step = onLine(lines.current);
         if (step.done) return step.value;
       }
-      return onTimeout?.call();
+      return onIncomplete?.call();
     })().timeout(const Duration(seconds: 5));
   } on TimeoutException {
-    return onTimeout?.call();
+    return onIncomplete?.call();
   } finally {
     lines.cancel().ignore();
     await _closeMonkeyMuxExecSession(
@@ -1915,7 +1915,7 @@ Future<MonkeyMuxServerStatus?> _readRunningServerStatus(
     // A transitional helper may advertise ACP support but omit its initial
     // window list. Keep the version answer without claiming an unsafe update
     // is blocked; the helper's own replacement guard remains authoritative.
-    onTimeout: () => status,
+    onIncomplete: () => status,
   );
 }
 

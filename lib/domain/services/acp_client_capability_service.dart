@@ -1717,7 +1717,7 @@ String _displayCommandLine(String command, List<String> arguments) {
     if (value.isNotEmpty && !RegExp(r"""[\s'"\\$`]""").hasMatch(value)) {
       return value;
     }
-    return "'${value.replaceAll("'", r"'\''")}'";
+    return shellEscapePosix(value);
   }
 
   return [command, ...arguments.map(quote)].join(' ');

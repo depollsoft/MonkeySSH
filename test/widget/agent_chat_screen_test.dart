@@ -744,6 +744,43 @@ void main() {
     },
   );
 
+  testWidgets('permission pill preserves provider-supported modes', (
+    tester,
+  ) async {
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: 'approval-mode',
+              name: 'Approval mode',
+              category: 'permission',
+              currentValue: 'ask',
+              options: [
+                AcpConfigValue(value: 'ask', name: 'Ask'),
+                AcpConfigValue(value: 'auto', name: 'YOLO'),
+                AcpConfigValue(value: 'plan', name: 'Plan only'),
+              ],
+            ),
+          ],
+        ),
+      ],
+    );
+    await tester.pumpWidget(_wrap(manager, embedded: true));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Ask'), findsOneWidget);
+    expect(find.text('Permission'), findsNothing);
+    await tester.tap(find.byTooltip('Change permission'));
+    await tester.pumpAndSettle();
+    expect(find.text('Permission'), findsOneWidget);
+    expect(find.text('YOLO'), findsOneWidget);
+    expect(find.text('Plan only'), findsOneWidget);
+    await tester.tap(find.text('Plan only'));
+    await tester.pumpAndSettle();
+    expect(manager.configOptionSets, contains(('approval-mode', 'plan')));
+  });
+
   testWidgets('standalone pills respect SafeArea and default/off stays Mode', (
     tester,
   ) async {

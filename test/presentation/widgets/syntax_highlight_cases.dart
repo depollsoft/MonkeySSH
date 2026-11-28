@@ -246,8 +246,10 @@ void registerPresentationWidgetsSyntaxHighlightTests() {
       }
 
       expect(defaultDarkSyntaxTheme['root']?.backgroundColor, isNotNull);
+      expect(defaultDarkSyntaxTheme['root']?.color, isNotNull);
       expect(defaultDarkSyntaxTheme['keyword'], isNotNull);
       expect(defaultLightSyntaxTheme['root']?.backgroundColor, isNotNull);
+      expect(defaultLightSyntaxTheme['root']?.color, isNotNull);
       expect(defaultLightSyntaxTheme['keyword'], isNotNull);
     });
   });

@@ -253,6 +253,22 @@ void registerDomainServicesSettingsServiceTests() {
       });
     });
 
+    group('SettingKeys', () {
+      test('has expected constants', () {
+        expect(SettingKeys.themeMode, 'theme_mode');
+        expect(
+          SettingKeys.terminalThemesApplyToApp,
+          'terminal_themes_apply_to_app',
+        );
+        expect(SettingKeys.terminalFont, 'terminal_font');
+        expect(SettingKeys.terminalFontSize, 'terminal_font_size');
+        expect(SettingKeys.cursorStyle, 'cursor_style');
+        expect(SettingKeys.bellSound, 'bell_sound');
+        expect(SettingKeys.shellCompletions, 'shell_completions');
+        expect(SettingKeys.autoLockTimeout, 'auto_lock_timeout');
+      });
+    });
+
     test('app-wide agent window mode loads and persists', () async {
       await service.setString(
         SettingKeys.agentWindowModePreference,

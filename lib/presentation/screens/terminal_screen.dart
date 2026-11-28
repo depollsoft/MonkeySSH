@@ -5981,8 +5981,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   _prepareMonkeyMuxInstallation(
     SshSession session,
     String sessionName, {
-    required String declinedEvent,
     required String unavailableEvent,
+    String? declinedEvent,
     RemoteMuxBackend? telemetryBackend,
     void Function(MonkeyMuxInstallation installation)? onInstalled,
   }) async {
@@ -6022,14 +6022,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             failureCategory: 'declined',
           ),
         );
-        DiagnosticsLogService.instance.info(
-          'monkeymux.install',
-          declinedEvent,
-          fields: {
-            'connectionId': session.connectionId,
-            'configuredBackend': telemetryBackend.storageValue,
-          },
-        );
+        if (declinedEvent != null) {
+          DiagnosticsLogService.instance.info(
+            'monkeymux.install',
+            declinedEvent,
+            fields: {
+              'connectionId': session.connectionId,
+              'configuredBackend': telemetryBackend.storageValue,
+            },
+          );
+        }
       }
       return null;
     } on Object catch (error) {
@@ -6882,7 +6884,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final prepared = await _prepareMonkeyMuxInstallation(
       session,
       sessionName,
-      declinedEvent: 'agent_launch_declined',
       unavailableEvent: 'agent_launch_unavailable',
       onInstalled: (installation) {
         DiagnosticsLogService.instance.info(

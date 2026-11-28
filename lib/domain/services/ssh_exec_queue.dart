@@ -130,11 +130,11 @@ Future<CappedSshExecOutput> readCappedSshExecOutput(
     onError: (Object _) {},
     cancelOnError: true,
   );
-  if (stdin != null) {
-    exec.stdin.add(Uint8List.fromList(stdin));
-    unawaited(exec.stdin.close().then<void>((_) {}, onError: (Object _) {}));
-  }
   try {
+    if (stdin != null) {
+      exec.stdin.add(Uint8List.fromList(stdin));
+      unawaited(exec.stdin.close().then<void>((_) {}, onError: (Object _) {}));
+    }
     await Future.any<void>([
       Future.wait<void>([stdoutDone.future, exec.done]),
       capReached.future,

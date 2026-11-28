@@ -6059,7 +6059,7 @@ class SshSession {
   }
 
   String _wrapPosixShellScript(String script) =>
-      "/bin/sh -c '${script.replaceAll("'", "'\"'\"'")}'";
+      '/bin/sh -c ${shellEscapePosixArg(script)}';
 
   String _posixAutomaticPortShellPidsCommand() {
     final shellTokens =

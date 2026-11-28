@@ -12856,9 +12856,21 @@ func TestPromptForServerUpdate(t *testing.T) {
 	}
 }
 
+func TestCapabilitiesAdvertiseExpectedFeatures(t *testing.T) {
+	t.Parallel()
+	for _, want := range []string{
+		"inject-input-bracketed-paste",
+		"client-visibility",
+	} {
+		if !slices.Contains(capabilities, want) {
+			t.Errorf("capabilities missing %q", want)
+		}
+	}
+}
+
 type errReader struct{}
 
-type discardConn struct{ net.Conn }
+type discardConn struct{}
 
 type failingConn struct {
 	discardConn
@@ -12966,6 +12978,8 @@ func (c *responseCheckConn) Write(data []byte) (int, error) {
 }
 
 func (discardConn) Close() error                     { return nil }
+func (discardConn) LocalAddr() net.Addr              { return testAddr("local") }
+func (discardConn) RemoteAddr() net.Addr             { return testAddr("remote") }
 func (discardConn) SetDeadline(time.Time) error      { return nil }
 func (discardConn) SetReadDeadline(time.Time) error  { return nil }
 func (discardConn) SetWriteDeadline(time.Time) error { return nil }

@@ -538,6 +538,36 @@ void registerDomainModelsAgentLaunchPresetTests() {
     });
 
     group('AgentLaunchTool presentation', () {
+      test('all tools have labels', () {
+        for (final tool in AgentLaunchTool.values) {
+          expect(tool.label, isNotEmpty, reason: '${tool.name} missing label');
+        }
+      });
+
+      test('all tools have command names', () {
+        for (final tool in AgentLaunchTool.values) {
+          expect(
+            tool.commandName,
+            isNotEmpty,
+            reason: '${tool.name} missing commandName',
+          );
+        }
+      });
+
+      test('new tool labels are correct', () {
+        expect(AgentLaunchTool.codex.label, 'Codex');
+        expect(AgentLaunchTool.openCode.label, 'OpenCode');
+        expect(AgentLaunchTool.antigravity.label, 'Antigravity');
+        expect(AgentLaunchTool.cursorAgent.label, 'Cursor Agent');
+      });
+
+      test('new tool command names are correct', () {
+        expect(AgentLaunchTool.codex.commandName, 'codex');
+        expect(AgentLaunchTool.openCode.commandName, 'opencode');
+        expect(AgentLaunchTool.antigravity.commandName, 'agy');
+        expect(AgentLaunchTool.cursorAgent.commandName, 'cursor-agent');
+      });
+
       group('command name lookup', () {
         for (final (input, expected) in const [
           ('claude', AgentLaunchTool.claudeCode),

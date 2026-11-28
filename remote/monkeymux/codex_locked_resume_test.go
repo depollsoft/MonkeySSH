@@ -520,12 +520,12 @@ func defaultCodexLockedResumeTestPolicy() codexLockedResumePolicy {
 	}
 }
 
-func (h *codexLockedResumeWatchHarness) waitDone(t *testing.T, format string, args ...any) {
+func (h *codexLockedResumeWatchHarness) waitDone(t *testing.T, msg string) {
 	t.Helper()
 	select {
 	case <-h.done:
 	case <-time.After(5 * time.Second):
-		t.Fatalf(format, args...)
+		t.Fatalf("%s; it received %q", msg, h.pty.String())
 	}
 }
 
@@ -615,7 +615,7 @@ func TestWatchCodexLockedResumeIgnoresAPromptLeftForTheNextProgram(t *testing.T)
 		}
 	})
 	h.held.Store(false)
-	h.waitDone(t, "watcher kept watching the next program; it received %q", h.pty.String())
+	h.waitDone(t, "watcher kept watching the next program")
 	if got := h.pty.String(); got != "" {
 		t.Fatalf("pressed %q into the next program", got)
 	}

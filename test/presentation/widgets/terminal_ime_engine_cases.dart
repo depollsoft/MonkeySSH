@@ -530,6 +530,16 @@ List<_ResetScenario> _buildOpusResetScenarios() {
       trimsAfterSuggestionReset: true,
     ),
     (
+      name: 'newline-context',
+      resolveTextBeforeCursor: '\n',
+      trimsAfterSuggestionReset: true,
+    ),
+    (
+      name: 'carriage-context',
+      resolveTextBeforeCursor: '\r',
+      trimsAfterSuggestionReset: true,
+    ),
+    (
       name: 'prompt-marker-context',
       resolveTextBeforeCursor: '>',
       trimsAfterSuggestionReset: true,

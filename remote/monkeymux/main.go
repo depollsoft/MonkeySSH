@@ -3914,16 +3914,16 @@ func captureShellWindowHistories(
 		return nil
 	}
 
-	attachConn, err := dialSession(session)
-	if err != nil {
-		return nil
-	}
-	defer attachConn.Close()
 	controlConn, controlEnc, controlDec, _, err := dialControlClient(session)
 	if err != nil {
 		return nil
 	}
 	defer controlConn.Close()
+	attachConn, err := dialSession(session)
+	if err != nil {
+		return nil
+	}
+	defer attachConn.Close()
 	_ = attachConn.SetDeadline(time.Now().Add(socketTimeout))
 
 	if err := json.NewEncoder(attachConn).Encode(controlMessage{

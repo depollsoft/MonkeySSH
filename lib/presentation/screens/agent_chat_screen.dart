@@ -580,27 +580,29 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         .read(hostCliLaunchPreferencesServiceProvider)
         .getPreferencesForHost(_key.hostId);
     if (!mounted) return null;
-    _providerSignInRequested = false;
     return runAcpLaunchWithConcurrencyResolution(
       context,
       ref,
-      launch: (replace) => manager.reconnectSession(
-        hostId: _key.hostId,
-        providerId: _key.providerId,
-        bridgeId: _key.bridgeId,
-        acpSessionId: _key.acpSessionId,
-        cwd: cwd,
-        confirmInstall: (request) =>
-            confirmAcpMonkeyMuxInstall(context, request),
-        chooseAuthentication: acpAuthenticationChooser(
-          context,
-          offerProviderCommand: _hasProviderSignInCommand,
-          onProviderCommand: () => _providerSignInRequested = true,
-        ),
-        autoApprovePermissions: launchPreferences.startInYoloMode,
-        replace: replace,
-        takeOver: takeOver,
-      ),
+      launch: (replace) {
+        _providerSignInRequested = false;
+        return manager.reconnectSession(
+          hostId: _key.hostId,
+          providerId: _key.providerId,
+          bridgeId: _key.bridgeId,
+          acpSessionId: _key.acpSessionId,
+          cwd: cwd,
+          confirmInstall: (request) =>
+              confirmAcpMonkeyMuxInstall(context, request),
+          chooseAuthentication: acpAuthenticationChooser(
+            context,
+            offerProviderCommand: _hasProviderSignInCommand,
+            onProviderCommand: () => _providerSignInRequested = true,
+          ),
+          autoApprovePermissions: launchPreferences.startInYoloMode,
+          replace: replace,
+          takeOver: takeOver,
+        );
+      },
     );
   }
 
