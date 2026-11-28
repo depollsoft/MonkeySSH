@@ -830,6 +830,97 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertEqual(triggers['workflow_dispatch']['inputs']['profile-type']['options'],
                          ['appstore', 'adhoc'])
 
+    def test_cache_probe_prefixes_match_workflow_cache_keys(self):
+        import ci_cache_probe as cache_probe
+
+        ci = self.workflows['ci.yml']
+        jobs = ci['jobs']
+        flutter_version = ci['env']['FLUTTER_VERSION']
+        restore_action = json.loads(subprocess.check_output(
+            ['ruby', '-ryaml', '-rjson', '-e', 'puts JSON.generate(YAML.load_file(ARGV[0]))',
+             str(ROOT / '.github/actions/apple-cache-restore/action.yml')], text=True))
+        restore_steps = {step['id']: step for step in restore_action['runs']['steps'] if 'id' in step}
+
+        hashed_paths = set()
+
+        def expand_template(template, variables, *, crlf=False):
+            def replace_hash(match):
+                paths = re.findall(r"'([^']+)'", match.group(1))
+                self.assertTrue(paths, match.group(0))
+                hashed_paths.update(paths)
+                return cache_probe.github_hash_files(ROOT, paths, crlf=crlf)
+
+            expanded = re.sub(r'\$\{\{\s*hashFiles\(([^)]+)\)\s*\}\}', replace_hash, template)
+            for key, value in variables.items():
+                expanded = expanded.replace('${{ ' + key + ' }}', value)
+            expanded = expanded.removesuffix('${{ steps.toolchain.outputs.xcode }}')
+            self.assertNotIn('${{', expanded)
+            return expanded
+
+        prefixes = cache_probe.required_cache_prefixes(ROOT, flutter_version)
+
+        # Windows pub cache: warm-windows-pub and build-windows run on Windows
+        # without .gitattributes, so hashFiles('pubspec.lock') hashes CRLF bytes.
+        self.assertFalse(
+            (ROOT / '.gitattributes').exists(),
+            'If .gitattributes is added, update Windows EOL handling in scripts/ci_cache_probe.py',
+        )
+        self.assertTrue(jobs['warm-windows-pub']['runs-on'].startswith('windows-'))
+        self.assertTrue(jobs['build-windows']['runs-on'].startswith('windows-'))
+        warm_win = next(s for s in jobs['warm-windows-pub']['steps']
+                        if s.get('name') == 'Restore Windows pub cache')
+        save_win = next(s for s in jobs['warm-windows-pub']['steps']
+                        if s.get('name') == 'Save Windows pub cache')
+        build_win = next(s for s in jobs['build-windows']['steps']
+                         if s.get('name') == 'Restore Windows pub cache')
+        self.assertEqual(warm_win['with']['key'], build_win['with']['key'])
+        self.assertEqual(
+            save_win['with']['key'],
+            '${{ steps.' + warm_win['id'] + '.outputs.cache-primary-key }}',
+        )
+        expected_win_key = expand_template(
+            warm_win['with']['key'], {'env.FLUTTER_VERSION': flutter_version}, crlf=True,
+        )
+        lf_win_key = expand_template(
+            warm_win['with']['key'], {'env.FLUTTER_VERSION': flutter_version}, crlf=False,
+        )
+        self.assertNotEqual(expected_win_key, lf_win_key)
+        self.assertEqual(prefixes['warm_windows_pub'], [expected_win_key])
+
+        # Apple compilation and SPM workspace caches (LF checkout on macOS ARM64).
+        for platform, target in [('ios', 'warm_ios'), ('macos', 'warm_macos')]:
+            with self.subTest(platform=platform):
+                apple_step = next(s for s in jobs[f'build-{platform}']['steps']
+                                  if s.get('id') == 'apple-cache')
+                dep_fp = expand_template(apple_step['with']['dependency-fingerprint'], {}, crlf=False)
+                variables = {
+                    'runner.os': 'macOS',
+                    'runner.arch': 'ARM64',
+                    'inputs.platform': apple_step['with']['platform'],
+                    'inputs.configuration': apple_step['with']['configuration'],
+                    'inputs.flutter-version': expand_template(
+                        apple_step['with']['flutter-version'],
+                        {'env.FLUTTER_VERSION': flutter_version},
+                    ),
+                    'inputs.dependency-fingerprint': dep_fp,
+                }
+                expected_apple_prefixes = [
+                    expand_template(restore_steps[step_id]['with']['key'], variables)
+                    for step_id in ['compilation', 'workspace']
+                ]
+                self.assertEqual(prefixes[target], expected_apple_prefixes)
+
+        # cache-probe's sparse checkout must include every file hashed by the probe.
+        sparse = {
+            line.strip()
+            for line in jobs['cache-probe']['steps'][0]['with']['sparse-checkout'].splitlines()
+            if line.strip()
+        }
+        self.assertTrue(
+            (hashed_paths | {'scripts/ci_cache_probe.py'}).issubset(sparse),
+            f'Missing from cache-probe sparse-checkout: {(hashed_paths | {"scripts/ci_cache_probe.py"}) - sparse}',
+        )
+
 
 class TestShardAndHelperScriptsTest(unittest.TestCase):
     def test_ci_test_shard_covers_every_repo_test_file_exactly_once(self):
@@ -916,6 +1007,20 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
             self.assertIn('-3.47.4-', key)
             self.assertTrue(key.endswith('-'))
         self.assertTrue(prefixes['warm_windows_pub'][0].startswith('windows-pub-v1-3.47.4-'))
+
+        # github_hash_files normalizes line endings deterministically regardless
+        # of host checkout EOL style.
+        with tempfile.TemporaryDirectory() as temp:
+            tmp = Path(temp)
+            (tmp / 'lf.txt').write_bytes(b'line1\nline2\n')
+            (tmp / 'crlf.txt').write_bytes(b'line1\r\nline2\r\n')
+            lf_from_lf = cache_probe.github_hash_files(tmp, ['lf.txt'], crlf=False)
+            lf_from_crlf = cache_probe.github_hash_files(tmp, ['crlf.txt'], crlf=False)
+            crlf_from_lf = cache_probe.github_hash_files(tmp, ['lf.txt'], crlf=True)
+            crlf_from_crlf = cache_probe.github_hash_files(tmp, ['crlf.txt'], crlf=True)
+            self.assertEqual(lf_from_lf, lf_from_crlf)
+            self.assertEqual(crlf_from_lf, crlf_from_crlf)
+            self.assertNotEqual(lf_from_lf, crlf_from_lf)
 
         # Simulate iOS warm, macOS compile missing, Windows pub missing.
         class _FakeResp:
