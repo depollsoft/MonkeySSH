@@ -618,7 +618,10 @@ func TestProgramResumeBoundsReportsPerSecond(t *testing.T) {
 	self := os.Getpid()
 	base := time.Now().Unix()
 	window := &muxWindow{programResumeToken: programResumeTestToken}
-	for index := 0; index <= programResumeMaxReportsPerSecond; index++ {
+	for index := 1; index <= programResumeMaxReportsPerSecond; index++ {
+		if kept := window.programResumeTimes[self]; kept.exclusive {
+			t.Fatalf("the second closed after %d reports, want %d", index-1, programResumeMaxReportsPerSecond)
+		}
 		reportProgramResume(window, programResumeBodyAt(base, self, 0, programResumeArgv("nvim", strconv.Itoa(index))))
 	}
 	last := strconv.Itoa(programResumeMaxReportsPerSecond)

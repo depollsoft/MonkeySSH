@@ -415,10 +415,13 @@ func (w *muxWindow) applyProgramResumePayloadLocked(body string) {
 	if previous, reported := w.programResumeTimes[pid]; reported && previous.time == record.time {
 		last = previous
 	}
-	if len(last.seen) >= programResumeMaxReportsPerSecond {
-		last.exclusive, last.seen = true, nil
-	} else if !last.exclusive && !slices.Contains(last.seen, mac) {
-		last.seen = append(append([]string(nil), last.seen...), mac)
+	if !last.exclusive && !slices.Contains(last.seen, mac) {
+		// Cloned so the history holds 64 bytes, not the report they end.
+		last.seen = append(append([]string(nil), last.seen...), strings.Clone(mac))
+		if len(last.seen) >= programResumeMaxReportsPerSecond {
+			// That was the last report this second takes.
+			last.exclusive, last.seen = true, nil
+		}
 	}
 	w.noteProgramResumeTimeLocked(pid, last, now)
 	if verdict == programResumeRejected || record.argv == nil {
