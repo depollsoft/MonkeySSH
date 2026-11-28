@@ -1072,3 +1072,9 @@ func writeAgentIdentityMarker(marker string) {
 func isFileInUseError(error) bool {
 	return false
 }
+
+// programResumeElevated reports whether the server runs as root; tests
+// replace it.
+var programResumeElevated = func() bool {
+	return os.Geteuid() == 0
+}

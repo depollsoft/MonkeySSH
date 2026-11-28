@@ -1215,3 +1215,9 @@ func writeAgentIdentityMarker(marker string) {}
 func isFileInUseError(err error) bool {
 	return errors.Is(err, windows.ERROR_SHARING_VIOLATION)
 }
+
+// programResumeElevated reports whether the server runs with an elevated
+// token; tests replace it.
+var programResumeElevated = func() bool {
+	return windows.GetCurrentProcessToken().IsElevated()
+}

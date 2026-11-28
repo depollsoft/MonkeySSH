@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -34,12 +35,17 @@ const (
 	// reports. It is set for the first process of each window.
 	programResumeTokenEnv = "OSC7577_TOKEN"
 	// programResumeDisableEnv set to 0 in the server's environment turns the
-	// protocol off: windows get no token, so nothing can report.
+	// protocol off: windows get no token, so nothing can report. Set to 1
+	// it turns the protocol on for a server that runs with elevated
+	// privileges, where it is otherwise off.
 	programResumeDisableEnv = "MONKEYMUX_PROGRAM_RESUME"
+	// An owner may send this many different reports within one second.
+	programResumeMaxReportsPerSecond = 8
 
 	// The spec's minimums are 2048 bytes and 64 argv elements. The window's
-	// OSC buffer holds 4096 bytes, so that is the most a split report can be.
-	programResumeMaxBodyBytes    = 4096
+	// OSC buffer holds a whole sequence that arrives in pieces, so the body
+	// leaves room in it for "ESC ] 7577 ;" and a two-byte terminator.
+	programResumeMaxBodyBytes    = oscBufferLimitBytes - len("\x1b]"+programResumeOscCode+";") - len("\x1b\\")
 	programResumeMaxArgvElements = 256
 	// A window keeps this many owners' commands. Over the cap the least
 	// recently accepted one is evicted.
@@ -69,12 +75,17 @@ type programResumeRecord struct {
 	identified bool
 }
 
-// programResumeTime is the time of an owner's last accepted report.
-// exclusive marks a clear or a rejection: the same report sent again in the
-// same second must not undo it, so the next report has to be later.
+// programResumeTime is the time of an owner's last report that passed the mac
+// and time checks. Times are whole seconds and reports apply in the order of
+// the stream, so a later report with the same time is taken, for example a
+// new command straight after a clear. seen holds the macs of the reports
+// taken at that time: one of them sent again would undo what followed it, so
+// it is ignored. exclusive does that for every further report at that time.
+// A clear is the exception to both: it is always taken.
 type programResumeTime struct {
 	time      int64
 	exclusive bool
+	seen      []string
 }
 
 // programResumeState is the command a restored window runs: the record chosen
@@ -109,10 +120,20 @@ const (
 	programResumeAccepted
 )
 
-// programResumeEnabled reports whether windows get a token; tests replace the
-// environment lookup.
+// programResumeEnabled reports whether windows get a token and restored
+// windows run a reported command. A server with elevated privileges needs an
+// explicit opt-in, as the protocol's security guidance asks: a program in one
+// of its windows that has dropped privileges but kept the token could
+// otherwise report a command that an upgrade runs with the server's.
 func programResumeEnabled() bool {
-	return strings.TrimSpace(os.Getenv(programResumeDisableEnv)) != "0"
+	switch strings.TrimSpace(os.Getenv(programResumeDisableEnv)) {
+	case "0":
+		return false
+	case "1":
+		return true
+	default:
+		return !programResumeElevated()
+	}
 }
 
 // newProgramResumeToken returns a window's token: 32 characters of
@@ -159,15 +180,17 @@ func programResumeMac(signed string, token string) string {
 }
 
 // parseProgramResumeBody checks the body of an `OSC 7577 ; body ST` report
-// against the window's token and the clock. earliestTime gives the earliest
-// time a pid's next report may carry, or false when it has none on record: the
-// last report accepted for a pid. A rejected report still returns its pid and
+// against the window's token and the clock. lastReport says whether a report
+// with this time and mac is older than the pid's last one, and whether it
+// repeats one already taken at the same time. An older report is ignored. So
+// is a repeated one, except a clear: sent again, a clear can only remove a
+// command, never bring one back. A rejected report still returns its pid and
 // time when those were readable, so the caller can remove that owner's record.
 func parseProgramResumeBody(
 	body string,
 	token string,
 	now time.Time,
-	earliestTime func(pid int) (int64, bool),
+	lastReport func(pid int, reportTime int64, mac string) (older, repeated bool),
 ) (pid int, record programResumeRecord, verdict programResumeVerdict) {
 	if token == "" || len(body) > programResumeMaxBodyBytes {
 		return 0, programResumeRecord{}, programResumeIgnored
@@ -208,18 +231,24 @@ func parseProgramResumeBody(
 		-skew > int64(programResumeTimeWindow/time.Second) {
 		return 0, programResumeRecord{}, programResumeIgnored
 	}
+	repeated := false
 	owner, ownerOK := parsePositiveDecimal(fields["pid"])
 	if ownerOK && owner <= int64(^uint32(0)>>1) {
 		pid = int(owner)
-		if earliest, known := earliestTime(pid); known && reportTime < earliest {
+		older, again := lastReport(pid, reportTime, mac)
+		if older {
 			return 0, programResumeRecord{}, programResumeIgnored
 		}
+		repeated = again
 	} else {
 		// Without an owner there is no record to remove.
 		return 0, programResumeRecord{}, programResumeIgnored
 	}
 	record = programResumeRecord{time: reportTime}
 	rejected := func() (int, programResumeRecord, programResumeVerdict) {
+		if repeated {
+			return 0, programResumeRecord{}, programResumeIgnored
+		}
 		return pid, programResumeRecord{time: reportTime}, programResumeRejected
 	}
 	if malformed {
@@ -249,6 +278,9 @@ func parseProgramResumeBody(
 	if hasClear {
 		record.cwd = ""
 		return pid, record, programResumeAccepted
+	}
+	if repeated {
+		return 0, programResumeRecord{}, programResumeIgnored
 	}
 	elements := strings.Split(rawArgv, ",")
 	if len(elements) > programResumeMaxArgvElements {
@@ -363,11 +395,13 @@ func (w *muxWindow) applyProgramResumePayloadLocked(body string) {
 		body,
 		w.programResumeToken,
 		now,
-		w.programResumeEarliestTimeLocked,
+		w.programResumeLastReportLocked,
 	)
 	if verdict == programResumeIgnored {
 		return
 	}
+	// The parser checked that the body ends in a mac.
+	mac := body[len(body)-programResumeMacHexSize:]
 	if verdict == programResumeAccepted && record.argv != nil &&
 		(!processIDAlive(pid) || !programResumeOwnerInWindow(w.processID(), pid)) {
 		// A command for a process that is not running would be dropped by the
@@ -377,10 +411,16 @@ func (w *muxWindow) applyProgramResumePayloadLocked(body string) {
 		verdict = programResumeRejected
 		record.argv = nil
 	}
-	w.noteProgramResumeTimeLocked(pid, programResumeTime{
-		time:      record.time,
-		exclusive: verdict == programResumeRejected || record.argv == nil,
-	}, now)
+	last := programResumeTime{time: record.time}
+	if previous, reported := w.programResumeTimes[pid]; reported && previous.time == record.time {
+		last = previous
+	}
+	if len(last.seen) >= programResumeMaxReportsPerSecond {
+		last.exclusive, last.seen = true, nil
+	} else if !last.exclusive && !slices.Contains(last.seen, mac) {
+		last.seen = append(append([]string(nil), last.seen...), mac)
+	}
+	w.noteProgramResumeTimeLocked(pid, last, now)
 	if verdict == programResumeRejected || record.argv == nil {
 		delete(w.programResume, pid)
 		return
@@ -410,24 +450,33 @@ func (w *muxWindow) applyProgramResumePayloadLocked(body string) {
 	}
 }
 
-// programResumeEarliestTimeLocked returns the earliest time the next report
-// for pid may carry.
-func (w *muxWindow) programResumeEarliestTimeLocked(pid int) (int64, bool) {
-	earliest, known := w.programResumeTimeFloor, w.programResumeTimeFloor > 0
-	if last, reported := w.programResumeTimes[pid]; reported {
-		if last.exclusive {
-			last.time++
-		}
-		if last.time > earliest {
-			earliest = last.time
-		}
-		known = true
+// programResumeLastReportLocked compares a report for pid with the last one
+// the window took for it. older: its time is before that report's or the
+// window's floor. repeated: it has that report's time and the window has
+// taken it already, or takes no more at that time.
+func (w *muxWindow) programResumeLastReportLocked(pid int, reportTime int64, mac string) (older, repeated bool) {
+	if w.programResumeTimeFloor > 0 && reportTime < w.programResumeTimeFloor {
+		return true, false
 	}
-	return earliest, known
+	last, reported := w.programResumeTimes[pid]
+	if !reported || reportTime > last.time {
+		return false, false
+	}
+	if reportTime < last.time {
+		return true, false
+	}
+	if last.exclusive {
+		return false, true
+	}
+	for _, seen := range last.seen {
+		if seen == mac {
+			return false, true
+		}
+	}
+	return false, false
 }
 
-// noteProgramResumeTimeLocked remembers the time of pid's last accepted
-// report. Times too old for the clock check to let anything earlier through
+// noteProgramResumeTimeLocked remembers the time of pid's last report. Times too old for the clock check to let anything earlier through
 // are forgotten.
 func (w *muxWindow) noteProgramResumeTimeLocked(pid int, last programResumeTime, now time.Time) {
 	if w.programResumeTimes == nil {
@@ -642,6 +691,9 @@ func programResumeForRestore(state restoreWindowState, agentTool string) *progra
 	if resume == nil || len(resume.Argv) == 0 || len(resume.Argv) > programResumeMaxArgvElements {
 		return nil
 	}
+	if !programResumeEnabled() {
+		return nil
+	}
 	if agentTool != "" && strings.TrimSpace(state.AgentSessionID) != "" {
 		return nil
 	}
@@ -792,11 +844,13 @@ func programResumeReport(pid int, now time.Time, launch programResumeLaunch, tok
 	}
 	elements := make([]string, len(launch.Argv))
 	for index, argument := range launch.Argv {
-		elements[index] = base64.StdEncoding.EncodeToString([]byte(argument))
+		// Unpadded, the shortest form the protocol takes, so a command that
+		// fitted when its program reported it fits here too.
+		elements[index] = base64.RawStdEncoding.EncodeToString([]byte(argument))
 	}
 	body := fmt.Sprintf("pid=%d:time=%d:argv=%s", pid, now.Unix(), strings.Join(elements, ","))
 	if launch.Cwd != "" {
-		body += ":cwd=" + base64.StdEncoding.EncodeToString([]byte(launch.Cwd))
+		body += ":cwd=" + base64.RawStdEncoding.EncodeToString([]byte(launch.Cwd))
 	}
 	body += ":mac=" + programResumeMac(body, token)
 	if len(body) > programResumeMaxBodyBytes {

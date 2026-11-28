@@ -360,6 +360,18 @@ A window whose reported command cannot start is restored the usual way. Set
 `MONKEYMUX_PROGRAM_RESUME=0` in the server's environment to turn the protocol
 off; windows then get no token.
 
+A server that runs as root (or, on Windows, elevated) has the protocol off
+unless `MONKEYMUX_PROGRAM_RESUME=1` is set: a program in one of its windows
+that dropped privileges but kept the token could otherwise report a command
+that an upgrade runs with the server's privileges.
+
+Report times are whole seconds, and reports apply in the order they arrive. A
+report with the same time as the owner's last one is taken unless the window
+has taken that exact report already, so a program can clear and report a new
+command within one second, while output that is shown again cannot undo what
+followed it. A clear is always taken. An owner gets 8 different reports per
+second, and a report body can be 4087 bytes.
+
 MonkeyMux implements the [Program Status Protocol](https://superlogical.com/rex/docs/build/program-status)
 (OSC 7501, revision 0.4) as each window's terminal. It answers the `OSC 7501 ; ?`
 feature query itself, even in a window no client is showing, and strips that
