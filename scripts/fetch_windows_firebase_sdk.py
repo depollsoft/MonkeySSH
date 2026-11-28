@@ -108,7 +108,7 @@ def should_extract(rel_path: str, *, include_firestore: bool = False) -> bool:
     """Return True if a zip-relative path (stripped of root prefix) is needed."""
     if not rel_path or rel_path.endswith('/'):
         return False
-    if '..' in Path(rel_path).parts or rel_path.startswith('/'):
+    if '\\' in rel_path or '..' in Path(rel_path).parts or rel_path.startswith('/'):
         return False
     if rel_path == 'CMakeLists.txt':
         return True
@@ -121,11 +121,16 @@ def should_extract(rel_path: str, *, include_firestore: bool = False) -> bool:
     return False
 
 
-def is_valid_sdk_dir(dest: Path, expected_version: str) -> bool:
+def is_valid_sdk_dir(
+    dest: Path, expected_version: str, *, include_firestore: bool = False
+) -> bool:
     """Return True if ``dest`` already holds a valid minimal SDK for ``expected_version``."""
     if parse_version_header(dest / 'include' / 'firebase' / 'version.h') != expected_version:
         return False
-    return all((dest / rel).is_file() and (dest / rel).stat().st_size > 0 for rel in REQUIRED_FILES)
+    required = list(REQUIRED_FILES)
+    if include_firestore:
+        required.append(f'{RELEASE_LIB_PREFIX}firebase_firestore.lib')
+    return all((dest / rel).is_file() and (dest / rel).stat().st_size > 0 for rel in required)
 
 
 def parse_central_directory(cd: bytes) -> list[dict]:
@@ -148,6 +153,8 @@ def parse_central_directory(cd: bytes) -> list[dict]:
                 'crc32': crc32,
                 'comp_size': comp_size,
                 'uncomp_size': uncomp_size,
+                'fn_len': fn_len,
+                'ex_len': ex_len,
                 'lh_offset': lh_offset,
             }
         )
@@ -224,6 +231,8 @@ def fetch_minimal_sdk(
     if eocd < 0 or eocd + 22 > len(tail):
         raise ValueError('Zip End of Central Directory not found')
     cd_size, cd_offset = struct.unpack('<II', tail[eocd + 12 : eocd + 20])
+    if cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF:
+        raise ValueError('ZIP64 archives are not supported')
     if cd_offset >= tail_start:
         cd_start = cd_offset - tail_start
         cd = tail[cd_start : cd_start + cd_size]
@@ -239,23 +248,38 @@ def fetch_minimal_sdk(
             continue
         rel = name[len(ZIP_ROOT_PREFIX) :]
         if should_extract(rel, include_firestore=include_firestore):
+            if (
+                entry['comp_size'] == 0xFFFFFFFF
+                or entry['uncomp_size'] == 0xFFFFFFFF
+                or entry['lh_offset'] == 0xFFFFFFFF
+            ):
+                raise ValueError('ZIP64 archives are not supported')
             selected.append((rel, entry))
 
     if not selected:
         raise ValueError('No matching Firebase C++ SDK entries found in archive')
 
+    def _est_end(ent: dict) -> int:
+        return (
+            ent['lh_offset']
+            + 30
+            + ent['fn_len']
+            + max(512, ent['ex_len'] + 256)
+            + ent['comp_size']
+        )
+
     # Sort by archive offset and coalesce adjacent entries into coarse Range
-    # requests (up to 4 MiB gap) so ~95 tiny headers fetch in 1-2 HTTP requests.
+    # requests (up to 256 KiB gap) so ~95 tiny headers fetch in 1-2 HTTP requests.
     selected.sort(key=lambda pair: pair[1]['lh_offset'])
     groups: list[list[tuple[str, dict]]] = []
     for item in selected:
         entry = item[1]
-        est_end = entry['lh_offset'] + 30 + len(entry['name'].encode('utf-8')) + 256 + entry['comp_size']
+        est_end = _est_end(entry)
         if not groups:
             groups.append([item])
             continue
         prev = groups[-1][-1][1]
-        prev_end = prev['lh_offset'] + 30 + len(prev['name'].encode('utf-8')) + 256 + prev['comp_size']
+        prev_end = _est_end(prev)
         group_start = groups[-1][0][1]['lh_offset']
         if entry['lh_offset'] - prev_end <= 256 * 1024 and (est_end - group_start) <= 16 * 1024 * 1024:
             groups[-1].append(item)
@@ -266,28 +290,24 @@ def fetch_minimal_sdk(
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir(parents=True, exist_ok=True)
+    staging_root = staging.resolve()
     try:
         for group in groups:
             start = group[0][1]['lh_offset']
             last = group[-1][1]
-            end = min(
-                content_length - 1,
-                last['lh_offset']
-                + 30
-                + len(last['name'].encode('utf-8'))
-                + 512
-                + last['comp_size'],
-            )
+            end = min(content_length - 1, _est_end(last))
             chunk = _http_range(url, start, end, urlopen=urlopen)
             downloaded += len(chunk)
             for rel, entry in group:
                 rel_off = entry['lh_offset'] - start
                 raw = _extract_entry_bytes(chunk[rel_off:], entry)
-                target = staging / rel
+                target = (staging_root / rel).resolve()
+                if not target.is_relative_to(staging_root):
+                    raise ValueError(f'Path traversal detected in archive entry: {rel}')
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(raw)
 
-        if not is_valid_sdk_dir(staging, version):
+        if not is_valid_sdk_dir(staging, version, include_firestore=include_firestore):
             raise ValueError(f'Extracted Firebase C++ SDK failed validation for {version}')
 
         if dest.exists():
@@ -316,13 +336,14 @@ def main(argv: list[str] | None = None) -> int:
             print('::warning::Could not determine FIREBASE_SDK_VERSION; falling back to CMake download.')
             return 0
 
-        if is_valid_sdk_dir(dest, version):
+        need_firestore = include_firestore_lib(repo_root)
+        if is_valid_sdk_dir(dest, version, include_firestore=need_firestore):
             print(f'Reusing cached minimal Firebase C++ SDK {version} at {dest}')
         else:
             count, dl_bytes = fetch_minimal_sdk(
                 version,
                 dest,
-                include_firestore=include_firestore_lib(repo_root),
+                include_firestore=need_firestore,
             )
             print(
                 f'Fetched minimal Firebase C++ SDK {version} '

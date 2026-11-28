@@ -580,8 +580,24 @@ class WorkflowContractsTest(unittest.TestCase):
             jobs['warm-windows-go']['if'],
         )
         self.assertIn(
+            "(needs.changes.outputs.deps == 'true' && needs.changes.outputs.linux == 'true')",
+            jobs['warm-linux-flutter']['if'],
+        )
+        self.assertIn(
             "needs.cache-probe.outputs.warm_linux_flutter == 'true'",
             jobs['warm-linux-flutter']['if'],
+        )
+        warm_linux_steps = jobs['warm-linux-flutter']['steps']
+        warm_linux_lookup = next(
+            s for s in warm_linux_steps if s.get('id') == 'monkeymux-github-cache'
+        )
+        self.assertTrue(warm_linux_lookup['with']['lookup-only'])
+        warm_linux_save = next(
+            s for s in warm_linux_steps if s.get('name') == 'Save MonkeyMux assets to GitHub cache'
+        )
+        self.assertIn(
+            "steps.monkeymux-github-cache.outputs.cache-hit != 'true'",
+            warm_linux_save['if'],
         )
         self.assertIn('warm-windows-go', jobs['ci']['needs'])
         self.assertIn('"warm-windows-go:$WARM_WINDOWS_GO_RESULT"', jobs['ci']['steps'][0]['run'])
@@ -1287,8 +1303,22 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
             count, _ = fb.fetch_minimal_sdk('14.0.0', dest, include_firestore=False, urlopen=fake_urlopen)
             self.assertEqual(count, 4)
             self.assertTrue(fb.is_valid_sdk_dir(dest, '14.0.0'))
+            self.assertFalse(fb.is_valid_sdk_dir(dest, '14.0.0', include_firestore=True))
             self.assertFalse((dest / 'libs/windows/VS2019/MD/x64/Release/firebase_firestore.lib').exists())
             self.assertFalse((dest / 'libs/windows/VS2019/MT').exists())
+
+            # Backslash traversal and ZIP64 sentinels must be rejected cleanly.
+            self.assertFalse(fb.should_extract('include\\..\\evil.h'))
+            self.assertFalse(fb.should_extract('include/..\\evil.h'))
+            zip64_eocd = b'PK\x05\x06' + b'\x00' * 8 + b'\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00'
+
+            def fake_zip64_urlopen(request, timeout=30):
+                if request.get_method() == 'HEAD':
+                    return _RangeResp(200, b'', {'Content-Length': str(len(zip64_eocd))})
+                return _RangeResp(206, zip64_eocd)
+
+            with self.assertRaisesRegex(ValueError, 'ZIP64'):
+                fb.fetch_minimal_sdk('14.0.0', Path(temp) / 'z64', urlopen=fake_zip64_urlopen)
 
             # Fails open with exit 0 and does not write FIREBASE_CPP_SDK_DIR when package_config is missing.
             env_file = Path(temp) / 'gh_env'

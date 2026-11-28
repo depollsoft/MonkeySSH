@@ -1,5 +1,17 @@
 # Project-level configuration.
 cmake_minimum_required(VERSION 3.14)
+
+# Optional CI-only MSVC compile cache: CMP0141 must be NEW before project() so
+# CMake honors CMAKE_MSVC_DEBUG_INFORMATION_FORMAT (/Z7 instead of shared /Zi).
+if(DEFINED ENV{MONKEYSSH_WINDOWS_CCACHE}
+   AND EXISTS "$ENV{MONKEYSSH_WINDOWS_CCACHE}"
+   AND CMAKE_GENERATOR MATCHES "Visual Studio"
+   AND POLICY CMP0141)
+  cmake_policy(SET CMP0141 NEW)
+  set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT
+    "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>")
+endif()
+
 project(monkeyssh LANGUAGES CXX)
 
 # The name of the executable created for the application. Change this to change
@@ -21,10 +33,6 @@ if(MSVC AND CMAKE_GENERATOR MATCHES "Visual Studio"
     "$ENV{MONKEYSSH_WINDOWS_CCACHE}" "${CMAKE_BINARY_DIR}/cl.exe"
     ONLY_IF_DIFFERENT)
   file(TO_NATIVE_PATH "${CMAKE_BINARY_DIR}" _monkeyssh_ccache_cl_dir)
-  # /Zi writes to a shared PDB that ccache cannot cache; /Z7 embeds debug info
-  # per .obj file for Debug/RelWithDebInfo while keeping Release unchanged.
-  set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT
-    "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>")
   set(CMAKE_VS_GLOBALS
     "CLToolExe=cl.exe"
     "CLToolPath=${_monkeyssh_ccache_cl_dir}"

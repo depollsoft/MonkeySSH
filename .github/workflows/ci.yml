@@ -283,7 +283,7 @@ jobs:
       github.event_name == 'push' &&
       github.ref == 'refs/heads/main' &&
       (needs.changes.outputs.run_check == 'true' || needs.changes.outputs.go == 'true') &&
-      (needs.changes.outputs.deps == 'true' ||
+      ((needs.changes.outputs.deps == 'true' && needs.changes.outputs.linux == 'true') ||
        needs.cache-probe.outputs.warm_linux_flutter == 'true' ||
        (needs.changes.outputs.monkeymux_github_cached != 'true' && needs.monkeymux-assets.result == 'success'))
     runs-on: ubuntu-latest
@@ -294,19 +294,30 @@ jobs:
           persist-credentials: false
 
       - uses: $/.github/actions/flutter-setup
-        if: needs.changes.outputs.deps == 'true' || needs.cache-probe.outputs.warm_linux_flutter == 'true'
+        if: (needs.changes.outputs.deps == 'true' && needs.changes.outputs.linux == 'true') || needs.cache-probe.outputs.warm_linux_flutter == 'true'
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
 
-      - name: Download MonkeyMux assets for GitHub cache
+      # Double-check GitHub's cache before saving so a transient API miss in
+      # changes's --check-key step never triggers a duplicate-key cache save.
+      - name: Check GitHub MonkeyMux cache before save
+        id: monkeymux-github-cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.monkeymux_github_cached != 'true' && needs.monkeymux-assets.result == 'success'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: assets/monkeymux/
+          key: monkeymux-assets-v1-Linux-${{ needs.changes.outputs.monkeymux_fingerprint }}
+          lookup-only: true
+
+      - name: Download MonkeyMux assets for GitHub cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.monkeymux_github_cached != 'true' && needs.monkeymux-assets.result == 'success' && steps.monkeymux-github-cache.outputs.cache-hit != 'true'
         uses: actions/download-artifact@v8.0.2
         with:
           name: monkeymux-assets
           path: assets/monkeymux/
 
       - name: Verify MonkeyMux assets before GitHub cache save
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.monkeymux_github_cached != 'true' && needs.monkeymux-assets.result == 'success'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.monkeymux_github_cached != 'true' && needs.monkeymux-assets.result == 'success' && steps.monkeymux-github-cache.outputs.cache-hit != 'true'
         env:
           EXPECTED_FINGERPRINT: ${{ needs.changes.outputs.monkeymux_fingerprint }}
         run: |
@@ -319,11 +330,11 @@ jobs:
           python3 scripts/verify_monkeymux_assets.py assets/monkeymux "$(sh remote/monkeymux/monkeymux-version.sh)"
 
       - name: Save MonkeyMux assets to GitHub cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.monkeymux_github_cached != 'true' && needs.monkeymux-assets.result == 'success'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.monkeymux_github_cached != 'true' && needs.monkeymux-assets.result == 'success' && steps.monkeymux-github-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6.1.0
         with:
           path: assets/monkeymux/
-          key: monkeymux-assets-v1-Linux-${{ needs.changes.outputs.monkeymux_fingerprint }}
+          key: ${{ steps.monkeymux-github-cache.outputs.cache-primary-key }}
 
   # Formatting and analyzer checks for Flutter-relevant changes. Tests run in a
   # separate sharded matrix so the largest per-commit step can fan out.
