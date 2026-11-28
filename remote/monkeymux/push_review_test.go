@@ -148,25 +148,27 @@ func TestPushPendingPermissionIsRaisedWhenTheGraceEnds(t *testing.T) {
 	h.server.mu.Lock()
 	h.server.activeID = "@7"
 	h.server.mu.Unlock()
-	h.presence(t, phone, "phone-client", true)
+	chat := pushNativeChat{BridgeID: pushTestBridgeID, SessionRef: acpPushSessionRef(json.RawMessage(`{"sessionId":"chat-a"}`))}
+	h.control(t, controlMessage{Type: "push_presence", ClientID: "phone-client", Push: &pushControlRequest{
+		DeviceID: phone.id, Foreground: true, pushNativeChat: chat,
+	}})
 
 	// The user sends a prompt and locks the phone; the agent then asks.
 	h.presence(t, phone, "phone-client", false)
-	const bridgeID = "0123456789abcdef0123456789abcdef"
-	h.server.raisePushAttention("@7", pushNativeChat{BridgeID: bridgeID}, pushKindPermission, 1, nil)
+	h.server.raisePushAttention("@7", chat, pushKindPermission, 1, nil)
 	h.notifier.inflight.Wait()
 	if got := h.kinds(); got != "" {
 		t.Fatalf("pushed inside the view grace: %s", got)
 	}
 	h.clock.Advance(pushViewGrace + time.Second)
-	h.server.raisePushAttention("@7", pushNativeChat{BridgeID: bridgeID}, pushKindPermission, 1, nil)
+	h.server.raisePushAttention("@7", chat, pushKindPermission, 1, nil)
 	h.notifier.inflight.Wait()
 	if got := h.kinds(); got != "permission" {
 		t.Fatalf("pending permission after the grace = %q", got)
 	}
 	// Delivered once; later polls of the same request stay quiet.
 	h.clock.Advance(pushCoalesceWindow)
-	h.server.raisePushAttention("@7", pushNativeChat{BridgeID: bridgeID}, pushKindPermission, 1, nil)
+	h.server.raisePushAttention("@7", chat, pushKindPermission, 1, nil)
 	h.notifier.inflight.Wait()
 	if got := h.kinds(); got != "permission" {
 		t.Fatalf("same request pushed twice: %q", got)
