@@ -24,6 +24,10 @@ import (
 // start in real windows. Only the platforms with those tests set it.
 var programResumeTestEmitter func(args []string)
 
+// nativeProgramResumeElevated is the platform's own check, which TestMain
+// replaces for the rest of the suite.
+var nativeProgramResumeElevated func() bool
+
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "agent-launch" {
 		runAgentLaunchWrapper(os.Args[2:])
@@ -58,6 +62,7 @@ func TestMain(m *testing.M) {
 	// the machine was busy (see processMetadataTimeout).
 	processMetadataTimeout = 30 * time.Second
 	// The resume tests must not depend on whether the suite runs as root.
+	nativeProgramResumeElevated = programResumeElevated
 	programResumeElevated = func() bool { return false }
 	os.Exit(m.Run())
 }

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -845,4 +846,15 @@ func exitedProcessID(t *testing.T) int {
 		t.Fatal(err)
 	}
 	return command.Process.Pid
+}
+
+// The platform's own elevation check runs and, where the answer is known
+// without it, agrees: root on Unix. On Windows the result is logged, since a
+// CI runner may be elevated or not.
+func TestProgramResumeNativeElevationCheck(t *testing.T) {
+	elevated := nativeProgramResumeElevated()
+	t.Logf("this process is elevated: %v", elevated)
+	if runtime.GOOS != "windows" && elevated != (os.Geteuid() == 0) {
+		t.Fatalf("elevated = %v with effective uid %d", elevated, os.Geteuid())
+	}
 }
