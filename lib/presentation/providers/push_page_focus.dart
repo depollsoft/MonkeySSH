@@ -10,6 +10,7 @@ typedef PushPageFocus = ({
   String? sessionName,
   String? windowId,
   String? bridgeId,
+  String? acpSessionId,
 });
 
 /// Each page keeps its own focus while another terminal is stacked above it.

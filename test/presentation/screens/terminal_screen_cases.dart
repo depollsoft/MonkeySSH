@@ -11500,6 +11500,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             sessionName: 'work',
             windowId: '@3',
             bridgeId: null,
+            acpSessionId: null,
           ));
           expect(session.activeMuxWindowSessionName, 'work');
           expect(session.activeMuxWindowIndex, 2);

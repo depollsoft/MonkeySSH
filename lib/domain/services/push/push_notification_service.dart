@@ -433,6 +433,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   bool _foreground = true;
   int? _viewedHostId;
   int? _viewedConnectionId;
+  PushNativeChat? _viewedChat;
   Timer? _heartbeat;
   StreamSubscription<String>? _registrations;
   bool _disposed = false;
@@ -1081,15 +1082,18 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     required bool foreground,
     int? viewedHostId,
     int? viewedConnectionId,
+    PushNativeChat? viewedChat,
   }) {
     final resumed = foreground && !_foreground;
     final changed =
         foreground != _foreground ||
         viewedHostId != _viewedHostId ||
-        viewedConnectionId != _viewedConnectionId;
+        viewedConnectionId != _viewedConnectionId ||
+        viewedChat != _viewedChat;
     _foreground = foreground;
     _viewedHostId = viewedHostId;
     _viewedConnectionId = viewedConnectionId;
+    _viewedChat = viewedChat;
     if (resumed && state.enabled) {
       unawaited(_reconcileRegistration());
     }
@@ -1646,6 +1650,10 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         'push': {
           'deviceId': secrets.deviceId,
           'foreground': presence == _Presence.viewing,
+          if (presence == _Presence.viewing && _viewedChat != null) ...{
+            'bridgeId': _viewedChat!.bridgeId,
+            'acpSessionRef': _viewedChat!.sessionRef,
+          },
           'local': presence == _Presence.local,
           if (presence == _Presence.local) 'alerts': localAlerts,
           if (presence == _Presence.local) 'notices': localNotices,
@@ -1760,6 +1768,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       sessionName: event.sessionName,
       windowId: event.windowId,
       bridgeId: event.bridgeId,
+      acpSessionRef: event.acpSessionRef,
       connectionId: connectionId,
       alertCategories: event.alertCategories,
     );

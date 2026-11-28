@@ -134,6 +134,7 @@ class _PushController extends PushNotificationController {
     required bool foreground,
     int? viewedHostId,
     int? viewedConnectionId,
+    PushNativeChat? viewedChat,
   }) {}
 }
 

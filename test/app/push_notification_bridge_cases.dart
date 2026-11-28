@@ -110,6 +110,7 @@ class _Controller extends PushNotificationController {
     required bool foreground,
     int? viewedHostId,
     int? viewedConnectionId,
+    PushNativeChat? viewedChat,
   }) {
     visibility.add((foreground, viewedHostId));
     connections.add(viewedConnectionId);
@@ -449,6 +450,7 @@ void registerAppPushNotificationBridgeTests() {
             tester.element(find.byType(PushNotificationBridge)),
           ).read(pushPageFocusProvider(router.state.pageKey).notifier)..report((
             bridgeId: null,
+            acpSessionId: null,
             hostId: 4,
             connectionId: 21,
             sessionName: 'main',
@@ -463,6 +465,7 @@ void registerAppPushNotificationBridgeTests() {
 
       focus.report((
         bridgeId: null,
+        acpSessionId: null,
         hostId: 4,
         connectionId: 21,
         sessionName: 'main',
@@ -483,21 +486,25 @@ void registerAppPushNotificationBridgeTests() {
         hostId: 4,
         kind: PushEventKind.finished,
         bridgeId: bridge,
+        acpSessionRef:
+            '6b6e7f77762ce8de76562a75489f17bae1a9d6912ed777162e2b413884d75f66',
         sessionName: 'main',
         windowId: '@3',
       );
       final (gateway, controller, router) = await _pump(tester, target: native);
       unawaited(router.push<void>(acpAgentChatRoutePath));
       await tester.pumpAndSettle();
-      ProviderScope.containerOf(
-        tester.element(find.byType(PushNotificationBridge)),
-      ).read(pushPageFocusProvider(router.state.pageKey).notifier).report((
-        hostId: 4,
-        connectionId: null,
-        bridgeId: bridge,
-        sessionName: null,
-        windowId: null,
-      ));
+      final focus =
+          ProviderScope.containerOf(
+            tester.element(find.byType(PushNotificationBridge)),
+          ).read(pushPageFocusProvider(router.state.pageKey).notifier)..report((
+            hostId: 4,
+            connectionId: null,
+            bridgeId: bridge,
+            acpSessionId: 'chat-a',
+            sessionName: null,
+            windowId: null,
+          ));
       await tester.pump();
       gateway.messages.add(_message);
       await tester.pumpAndSettle();
@@ -507,9 +514,34 @@ void registerAppPushNotificationBridgeTests() {
       controller.target = const PushNavigationTarget(
         hostId: 4,
         kind: PushEventKind.finished,
-        bridgeId: 'ffffffffffffffffffffffffffffffff',
+        bridgeId: bridge,
+        acpSessionRef:
+            '58689bbec408041ce90624f00c7c7e46be432fbdf0067683f00cec51bf25f682',
         sessionName: 'main',
-        windowId: '@6',
+        windowId: '@3',
+      );
+      gateway.messages.add(_message);
+      await tester.pumpAndSettle();
+      expect(find.text(pushForegroundMessage(native.kind)), findsOneWidget);
+      // Opening the sibling consumes its already-visible notification.
+      focus.report((
+        hostId: 4,
+        connectionId: null,
+        bridgeId: bridge,
+        acpSessionId: 'chat-b',
+        sessionName: null,
+        windowId: null,
+      ));
+      await tester.pumpAndSettle();
+      expect(find.byType(SnackBar), findsNothing);
+
+      // A preserved bridge may know only that some session finished.
+      controller.target = const PushNavigationTarget(
+        hostId: 4,
+        kind: PushEventKind.finished,
+        bridgeId: bridge,
+        sessionName: 'main',
+        windowId: '@3',
       );
       gateway.messages.add(_message);
       await tester.pumpAndSettle();

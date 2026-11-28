@@ -153,20 +153,20 @@ func TestPushPendingPermissionIsRaisedWhenTheGraceEnds(t *testing.T) {
 	// The user sends a prompt and locks the phone; the agent then asks.
 	h.presence(t, phone, "phone-client", false)
 	const bridgeID = "0123456789abcdef0123456789abcdef"
-	h.server.raisePushAttention("@7", bridgeID, pushKindPermission, 1, nil)
+	h.server.raisePushAttention("@7", pushNativeChat{BridgeID: bridgeID}, pushKindPermission, 1, nil)
 	h.notifier.inflight.Wait()
 	if got := h.kinds(); got != "" {
 		t.Fatalf("pushed inside the view grace: %s", got)
 	}
 	h.clock.Advance(pushViewGrace + time.Second)
-	h.server.raisePushAttention("@7", bridgeID, pushKindPermission, 1, nil)
+	h.server.raisePushAttention("@7", pushNativeChat{BridgeID: bridgeID}, pushKindPermission, 1, nil)
 	h.notifier.inflight.Wait()
 	if got := h.kinds(); got != "permission" {
 		t.Fatalf("pending permission after the grace = %q", got)
 	}
 	// Delivered once; later polls of the same request stay quiet.
 	h.clock.Advance(pushCoalesceWindow)
-	h.server.raisePushAttention("@7", bridgeID, pushKindPermission, 1, nil)
+	h.server.raisePushAttention("@7", pushNativeChat{BridgeID: bridgeID}, pushKindPermission, 1, nil)
 	h.notifier.inflight.Wait()
 	if got := h.kinds(); got != "permission" {
 		t.Fatalf("same request pushed twice: %q", got)
@@ -179,15 +179,15 @@ func TestPushPendingPermissionIsRaisedAfterABackoff(t *testing.T) {
 	phone := newPushTestDevice(t, 1)
 	h.register(t, phone)
 	const bridgeID = "0123456789abcdef0123456789abcdef"
-	h.server.raisePushAttention("@7", bridgeID, pushKindPermission, 1, nil)
+	h.server.raisePushAttention("@7", pushNativeChat{BridgeID: bridgeID}, pushKindPermission, 1, nil)
 	h.notifier.inflight.Wait()
-	h.server.raisePushAttention("@7", bridgeID, pushKindPermission, 1, nil)
+	h.server.raisePushAttention("@7", pushNativeChat{BridgeID: bridgeID}, pushKindPermission, 1, nil)
 	h.notifier.inflight.Wait()
 	if got := len(h.endpoint.received()); got != 1 {
 		t.Fatalf("sent during backoff: %d", got)
 	}
 	h.clock.Advance(61 * time.Second)
-	h.server.raisePushAttention("@7", bridgeID, pushKindPermission, 1, nil)
+	h.server.raisePushAttention("@7", pushNativeChat{BridgeID: bridgeID}, pushKindPermission, 1, nil)
 	h.notifier.inflight.Wait()
 	if got := h.kinds(); got != "permission,permission" {
 		t.Fatalf("rate-limited request was not raised again: %q", got)

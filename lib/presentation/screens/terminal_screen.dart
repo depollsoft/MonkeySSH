@@ -7132,6 +7132,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       sessionName: monkeyMux ? session?.activeMuxWindowSessionName : null,
       windowId: monkeyMux ? session?.activeMuxWindowId : null,
       bridgeId: _activeNativeAcpSessionKey?.bridgeId,
+      acpSessionId: _activeNativeAcpSessionKey?.acpSessionId,
     ));
   }
 

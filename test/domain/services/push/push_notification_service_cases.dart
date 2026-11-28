@@ -1945,6 +1945,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         String window = '@4',
         String session = 'main',
         String? bridgeId,
+        String? acpSessionRef,
       }) async {
         final stored = (await PushDeviceStore(secrets: h.secrets).load())!;
         final hostRef = await derivePushHostRef(
@@ -1959,6 +1960,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
               'hostRef': hostRef,
               'window': window,
               'bridgeId': ?bridgeId,
+              'acpSessionRef': ?acpSessionRef,
               'sessionId': session,
               'kind': kind,
               'ts': 1760000000,
@@ -1981,6 +1983,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
             hostId: 2,
             kind: 'permission',
             bridgeId: '0123456789abcdef0123456789abcdef',
+            acpSessionRef: '6b6e7f77762ce8de76562a75489f17bae1a9d6912ed777162e2b413884d75f66',
           ),
         );
         expect(
@@ -1991,6 +1994,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
             sessionName: 'main',
             windowId: '@4',
             bridgeId: '0123456789abcdef0123456789abcdef',
+            acpSessionRef: '6b6e7f77762ce8de76562a75489f17bae1a9d6912ed777162e2b413884d75f66',
             connectionId: 10,
           ),
         );

@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net"
 	"time"
@@ -25,25 +27,39 @@ type acpBridgePushSignals struct {
 	permissionRequests uint64
 	inputRequests      uint64
 	completedTurns     uint64
+	// All completions since this generation belong to completedSessionRef.
+	completedSessionSince uint64
+	completedSessionRef   string
 	// attention maps pending provider requests that wait on the user to their
 	// kind and generation. Entries whose request is no longer pending are
 	// pruned when counted.
 	attention map[string]acpAttentionRequest
 	// prompts holds in-flight client session/prompt request ids.
-	prompts map[string]struct{}
+	prompts map[string]string
 	// delivered is the server-reported push delivery record; see
 	// acpPushDeliveredCommand.
 	delivered map[string]uint64
 }
 
-func (p *acpBridgePushSignals) trackClientRequestLocked(method string, id string) {
+// Use a fixed-size reference because a valid ACP session id can be larger
+// than the entire encrypted push payload.
+func acpPushSessionRef(params json.RawMessage) string {
+	id := acpSessionID(params)
+	if id == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(sum[:])
+}
+
+func (p *acpBridgePushSignals) trackClientRequestLocked(method string, id string, params json.RawMessage) {
 	if method != acpPromptMethod || id == "" {
 		return
 	}
 	if p.prompts == nil {
-		p.prompts = map[string]struct{}{}
+		p.prompts = map[string]string{}
 	}
-	p.prompts[id] = struct{}{}
+	p.prompts[id] = acpPushSessionRef(params)
 }
 
 func (p *acpBridgePushSignals) forgetClientRequestLocked(id string) {
@@ -56,16 +72,17 @@ type acpAttentionRequest struct {
 	// generation is the request's number among requests of its kind: the
 	// kind's counter just after the request.
 	generation uint64
+	sessionRef string
 }
 
 // acpPendingAttention counts the pending requests of each kind and names the
 // oldest of each by its generation, 0 when none is pending.
 type acpPendingAttention struct {
 	permission, input             int
-	oldestPermission, oldestInput uint64
+	oldestPermission, oldestInput acpAttentionRequest
 }
 
-func (p *acpBridgePushSignals) observeProviderRequestLocked(method string, id string) {
+func (p *acpBridgePushSignals) observeProviderRequestLocked(method string, id string, params json.RawMessage) {
 	var generation uint64
 	switch method {
 	case acpPermissionRequestMethod:
@@ -80,24 +97,39 @@ func (p *acpBridgePushSignals) observeProviderRequestLocked(method string, id st
 	if p.attention == nil {
 		p.attention = map[string]acpAttentionRequest{}
 	}
-	p.attention[id] = acpAttentionRequest{method: method, generation: generation}
+	sessionRef := acpPushSessionRef(params)
+	if sessionRef == "" && method == acpElicitationMethod {
+		// A request-scoped elicitation can name its in-flight prompt instead.
+		var scope struct {
+			RequestID json.RawMessage `json:"requestId"`
+		}
+		if json.Unmarshal(params, &scope) == nil && len(scope.RequestID) > 0 {
+			sessionRef = p.prompts[acpRequestKey(scope.RequestID)]
+		}
+	}
+	p.attention[id] = acpAttentionRequest{method: method, generation: generation, sessionRef: sessionRef}
 }
 
 func (p *acpBridgePushSignals) observeProviderResponseLocked(id string) {
-	if _, ok := p.prompts[id]; !ok {
+	sessionRef, ok := p.prompts[id]
+	if !ok {
 		return
 	}
 	delete(p.prompts, id)
 	p.completedTurns++
+	if p.completedTurns == 1 || sessionRef != p.completedSessionRef {
+		p.completedSessionSince = p.completedTurns
+		p.completedSessionRef = sessionRef
+	}
 }
 
 // pendingAttentionLocked counts permission and input requests that are still
 // pending and forgets the ones that were answered or cancelled.
 func (p *acpBridgePushSignals) pendingAttentionLocked(pending map[string]struct{}) acpPendingAttention {
 	var counts acpPendingAttention
-	oldest := func(current uint64, generation uint64) uint64 {
-		if current == 0 || generation < current {
-			return generation
+	oldest := func(current, request acpAttentionRequest) acpAttentionRequest {
+		if current.generation == 0 || request.generation < current.generation {
+			return request
 		}
 		return current
 	}
@@ -108,10 +140,10 @@ func (p *acpBridgePushSignals) pendingAttentionLocked(pending map[string]struct{
 		}
 		if request.method == acpPermissionRequestMethod {
 			counts.permission++
-			counts.oldestPermission = oldest(counts.oldestPermission, request.generation)
+			counts.oldestPermission = oldest(counts.oldestPermission, request)
 		} else {
 			counts.input++
-			counts.oldestInput = oldest(counts.oldestInput, request.generation)
+			counts.oldestInput = oldest(counts.oldestInput, request)
 		}
 	}
 	return counts

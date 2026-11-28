@@ -36,7 +36,7 @@ func TestPushLocalCoverageIsPerDeviceBridgeAndAlertListener(t *testing.T) {
 	h.raise("@2", pushKindAlert)
 	h.server.raisePushEvent("@3", pushKindFinished, pushTestBridgeID)
 	h.notifier.inflight.Wait()
-	h.server.raisePushAttention("@3", pushTestBridgeID, pushKindPermission, 1, nil)
+	h.server.raisePushAttention("@3", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, nil)
 	h.notifier.inflight.Wait()
 	if got := h.kinds(); got != "alert,finished,permission" {
 		t.Fatalf("events nobody raises locally = %q", got)
@@ -155,10 +155,10 @@ func TestPushPermanentRejectionIsNotRetried(t *testing.T) {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			h := newPushTestHarness(t, status, status, status)
 			h.register(t, newPushTestDevice(t, 1))
-			h.server.raisePushAttention("@7", pushTestBridgeID, pushKindPermission, 1, nil)
+			h.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, nil)
 			h.notifier.inflight.Wait()
 			h.clock.Advance(pushCoalesceWindow + time.Second)
-			h.server.raisePushAttention("@7", pushTestBridgeID, pushKindPermission, 1, nil)
+			h.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, nil)
 			h.notifier.inflight.Wait()
 			if got := len(h.endpoint.received()); got != 1 {
 				t.Fatalf("a refused event was sent %d times", got)
@@ -179,7 +179,7 @@ func TestPushDeliveryRecordInTheBridgeSurvivesTheServer(t *testing.T) {
 		recorded[bridgeID+"/"+acpPushDeliveredKey(deviceID, kind)] = generation
 		return nil
 	}
-	h.server.raisePushAttention("@7", pushTestBridgeID, pushKindPermission, 3, nil)
+	h.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 3, nil)
 	h.notifier.inflight.Wait()
 	mu.Lock()
 	got := recorded[pushTestBridgeID+"/"+acpPushDeliveredKey(phone.id, pushKindPermission)]
@@ -191,7 +191,7 @@ func TestPushDeliveryRecordInTheBridgeSurvivesTheServer(t *testing.T) {
 	// A replacement server starts with no memory but reads the bridge's.
 	fresh := newPushTestHarness(t)
 	fresh.register(t, phone)
-	fresh.server.raisePushAttention("@7", pushTestBridgeID, pushKindPermission, 3,
+	fresh.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 3,
 		map[string]uint64{acpPushDeliveredKey(phone.id, pushKindPermission): 3})
 	fresh.notifier.inflight.Wait()
 	if got := len(fresh.endpoint.received()); got != 0 {
@@ -259,13 +259,13 @@ func TestPushRefusedRegistrationLeavesThePendingRequestToRaise(t *testing.T) {
 				}
 				return copied
 			}
-			h.server.raisePushAttention("@7", pushTestBridgeID, pushKindPermission, 1, snapshot())
+			h.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, snapshot())
 			h.notifier.inflight.Wait()
 			// The app registers again with a fresh ticket.
 			phone.record.Ticket = "v1.k2.fresh"
 			h.register(t, phone)
 			h.clock.Advance(pushCoalesceWindow + time.Second)
-			h.server.raisePushAttention("@7", pushTestBridgeID, pushKindPermission, 1, snapshot())
+			h.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, snapshot())
 			h.notifier.inflight.Wait()
 			requests := h.endpoint.received()
 			if len(requests) != 2 || requests[1].Ticket != "v1.k2.fresh" {

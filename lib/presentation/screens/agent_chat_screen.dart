@@ -1196,6 +1196,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         sessionName: null,
         windowId: null,
         bridgeId: _key.bridgeId,
+        acpSessionId: _key.acpSessionId,
       ));
     }
 

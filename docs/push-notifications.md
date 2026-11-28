@@ -147,7 +147,8 @@ AES-256-GCM with empty AAD and a 16-byte tag. The plaintext is UTF-8 JSON:
 | `kind` | One of the kinds below |
 | `agent` | Since 0.1.236, when known: the agent the window runs, as the short command name MonkeyMux detects (`claude`, `codex`, `copilot`, `opencode`, `antigravity`, `cursor-agent`, `pi`, `hermes`, `openclaw`, `grok`, `muse`). Only lowercase letters, digits and `-`, at most 32 bytes. The phone names the agent in the notification it shows |
 | `title` | Since 0.1.237, when the window has one worth showing: its title, the first of the agent's session title, the title the program set (without a leading spinner or status glyph), the window name and the working folder's name that is not generic (a shell's name, the agent's own name, a host name, a path, `user@host`, a bare status word such as `working`, or the home folder). Control characters and runs of space become one space; at most 64 characters, cut with `…` |
-| `bridgeId` | For a native agent event, the opaque bridge id, since 0.1.265. The app matches it to an open native chat on the same host |
+| `bridgeId` | For a native agent event, the opaque bridge id, since 0.1.265. Forked ACP sessions share this id |
+| `acpSessionRef` | Since 0.1.266, lowercase hex SHA-256 of the originating ACP session id in UTF-8. Omitted when the bridge cannot attribute the event to one chat |
 | `alert` | For an `alert` only, since 0.1.233: `["bell"]`, `["notice"]` or both, the categories this registration wanted. The app honours each of the host's switches with it (for example in the foreground snackbar); an alert without it needs both on |
 | `request` | For an `alert` only, since 0.1.243: `true` when the window's program was waiting on the user, so the phone shows it in the window's request slot, where it put its own bell for that window (see "One notification per window") |
 | `ts` | Event time, Unix seconds |
@@ -491,7 +492,8 @@ The app reports presence for each MonkeyMux connection: its device id, the
 connection's attach client id, and one of three states.
 
 - **Viewing** (`foreground: true`): the app is in the foreground with this
-  connection's terminal on screen. Repeated every 20 seconds.
+  connection's terminal on screen. A visible native chat also reports its
+  `bridgeId` and `acpSessionRef`. Repeated every 20 seconds.
 - **Local** (`local: true`): the app is alive in the background with this
   attach under Android's background service, and raises some notifications
   itself. `alerts` says this connection's window bar is mounted, so the app
@@ -518,7 +520,9 @@ is kept for 2 minutes and sent if the coverage lapses first; a deferred alert
 remembers its categories, so it is sent when the claim for any of them lapses.
 
 - `permission`, `input` and `finished` skip the devices that attend the window
-  or are covered locally.
+  or are covered locally. For native agent events, attendance requires the
+  same bridge and ACP session reference. A completion spanning multiple
+  chats, or an event from a bridge without a session reference, stays eligible.
 - `alert` is skipped for every device when any device attends the window, and
   for devices covered locally.
 - A desktop `monkeymux attach` never reports presence, so it never suppresses a
@@ -811,7 +815,7 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   when the terminal on screen shows that window, or when it is an `alert` from
   the session on screen, whose window bar raises its own alert. Anything else
   shows a snackbar with an Open action. A finished-turn snackbar expires
-  after a few seconds. A native chat also consumes events from its own bridge.
+  after a few seconds. A native chat consumes events that match its host, bridge and ACP session reference.
   Opening the finished window or chat dismisses its snackbar, including when
   another snackbar was ahead of it in the queue.
 - **Android channels:** "Agent attention" (`agent-attention`, high importance,

@@ -29,8 +29,8 @@ func (h *pushTestHarness) raiseEveryCategory() {
 	h.server.raisePushAlert("@2", pushAlertBell)
 	h.server.raisePushAlert("@3", pushAlertNotice)
 	h.server.raisePushEvent("@4", pushKindFinished, pushTestBridgeID)
-	h.server.raisePushAttention("@5", pushTestBridgeID, pushKindPermission, 1, nil)
-	h.server.raisePushAttention("@6", pushTestBridgeID, pushKindInput, 1, nil)
+	h.server.raisePushAttention("@5", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, nil)
+	h.server.raisePushAttention("@6", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindInput, 1, nil)
 	h.notifier.inflight.Wait()
 }
 

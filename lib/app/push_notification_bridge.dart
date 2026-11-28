@@ -251,6 +251,9 @@ class _PushNotificationBridgeState
       ..reportVisibility(
         foreground: _foreground,
         viewedHostId: _foreground ? hostId : null,
+        viewedChat: _foreground && focus != null && focus.hostId == hostId
+            ? pushNativeChat(focus.bridgeId, focus.acpSessionId)
+            : null,
         viewedConnectionId: _foreground && hostId != null ? connectionId : null,
       );
     for (final notice in _finishedNotices) {
@@ -267,8 +270,12 @@ class _PushNotificationBridgeState
     final focus = _focus?.read();
     if (_foreground && focus != null && target.kind != PushEventKind.test) {
       if (focus.hostId != target.hostId) return false;
-      if (focus.bridgeId != null && target.bridgeId != null) {
-        return focus.bridgeId == target.bridgeId;
+      if (target.bridgeId != null ||
+          (focus.bridgeId != null && target.kind != PushEventKind.alert)) {
+        final chat = pushNativeChat(focus.bridgeId, focus.acpSessionId);
+        return chat != null &&
+            chat.bridgeId == target.bridgeId &&
+            chat.sessionRef == target.acpSessionRef;
       }
       if (target.hasWindow &&
           focus.sessionName != null &&
@@ -278,7 +285,8 @@ class _PushNotificationBridgeState
                 target.kind == PushEventKind.alert);
       }
     }
-    return controller.shouldSuppressInForeground(target);
+    return target.bridgeId == null &&
+        controller.shouldSuppressInForeground(target);
   }
 
   Future<void> _handleInitialMessage(PushMessagingGateway gateway) async {
