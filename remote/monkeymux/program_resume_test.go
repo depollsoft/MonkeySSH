@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -35,7 +37,7 @@ func programResumeOsc(body string) string {
 	return "\x1b]7577;" + body + "\x1b\\"
 }
 
-func noProgramResumeHistory(int) (int64, bool) { return 0, false }
+func noProgramResumeHistory(int, int64, string) (older, repeated bool) { return false, false }
 
 func TestProgramResumeMacMatchesSpecVector(t *testing.T) {
 	got := programResumeMac("pid=74877:time=1795543200:clear=1", programResumeTestToken)
@@ -361,11 +363,31 @@ func TestWindowKeepsProgramResumeRecords(t *testing.T) {
 	if got := command(); got != nil {
 		t.Fatalf("command = %q after clear", got)
 	}
-	// The clear's own second is not enough to bring a command back: output
-	// that is shown again must not undo it.
-	reportProgramResume(window, programResumeBodyAt(base, self, 8, programResumeArgv("nvim")))
+	// Output that is shown again must not undo the clear: neither the older
+	// report nor one already taken in the clear's own second.
+	reportProgramResume(window, programResumeBodyAt(base, self, 7, programResumeArgv("nvim")))
 	if got := command(); got != nil {
-		t.Fatalf("command = %q: a report from the clear's second undid it", got)
+		t.Fatalf("command = %q: an older report undid the clear", got)
+	}
+	// Times are whole seconds, so a program can clear and report its next
+	// command with the same time. Reports apply in the order of the stream.
+	reportProgramResume(window, programResumeBodyAt(base, self, 8, programResumeArgv("nvim", "-S", "three")))
+	if got := command(); !reflect.DeepEqual(got, []string{"nvim", "-S", "three"}) {
+		t.Fatalf("command = %q, want the one reported in the clear's second", got)
+	}
+	reportProgramResume(window, programResumeBodyAt(base, self, 8, programResumeArgv("nvim", "-S", "four")))
+	reportProgramResume(window, programResumeBodyAt(base, self, 8, programResumeArgv("nvim", "-S", "three")))
+	if got := command(); !reflect.DeepEqual(got, []string{"nvim", "-S", "four"}) {
+		t.Fatalf("command = %q: a report already taken in the same second replaced a newer one", got)
+	}
+	// A clear sent again is still a clear, and what it removed stays removed.
+	reportProgramResume(window, programResumeBodyAt(base, self, 8, "clear=1"))
+	if got := command(); got != nil {
+		t.Fatalf("command = %q after a second clear in the same second", got)
+	}
+	reportProgramResume(window, programResumeBodyAt(base, self, 8, programResumeArgv("nvim", "-S", "four")))
+	if got := command(); got != nil {
+		t.Fatalf("command = %q: a report already taken undid the second clear", got)
 	}
 	reportProgramResume(window, programResumeBodyAt(base, self, 9, programResumeArgv("nvim")))
 	if got := command(); got == nil {
@@ -591,6 +613,167 @@ func TestChooseProgramResumePrefersAnAncestor(t *testing.T) {
 	}
 }
 
+// One owner cannot grow the window's memory of a second without bound: past
+// the limit nothing more is taken at that time except a clear.
+func TestProgramResumeBoundsReportsPerSecond(t *testing.T) {
+	self := os.Getpid()
+	base := time.Now().Unix()
+	window := &muxWindow{programResumeToken: programResumeTestToken}
+	for index := 1; index <= programResumeMaxReportsPerSecond; index++ {
+		if kept := window.programResumeTimes[self]; kept.exclusive {
+			t.Fatalf("the second closed after %d reports, want %d", index-1, programResumeMaxReportsPerSecond)
+		}
+		reportProgramResume(window, programResumeBodyAt(base, self, 0, programResumeArgv("nvim", strconv.Itoa(index))))
+	}
+	last := strconv.Itoa(programResumeMaxReportsPerSecond)
+	if got := window.programResumeCandidatesLocked(); len(got) != 1 || got[0].state.Argv[1] != last {
+		t.Fatalf("candidates = %+v, want the command reported last", got)
+	}
+	if kept := window.programResumeTimes[self]; !kept.exclusive || len(kept.seen) != 0 {
+		t.Fatalf("remembered %+v, want the second closed", kept)
+	}
+	reportProgramResume(window, programResumeBodyAt(base, self, 0, programResumeArgv("nvim", "more")))
+	if got := window.programResumeCandidatesLocked(); len(got) != 1 || got[0].state.Argv[1] != last {
+		t.Fatalf("candidates = %+v: a report past the limit was taken", got)
+	}
+	reportProgramResume(window, programResumeBodyAt(base, self, 0, "clear=1"))
+	if got := window.programResumeCandidatesLocked(); len(got) != 0 {
+		t.Fatalf("candidates = %+v after a clear past the limit", got)
+	}
+	reportProgramResume(window, programResumeBodyAt(base, self, 1, programResumeArgv("nvim", "next")))
+	if got := window.programResumeCandidatesLocked(); len(got) != 1 || got[0].state.Argv[1] != "next" {
+		t.Fatalf("candidates = %+v, want the next second's command", got)
+	}
+}
+
+// A report as long as the limit allows survives every way a PTY can split it.
+func TestProgramResumeLongestReportSurvivesAnySplit(t *testing.T) {
+	self := os.Getpid()
+	now := time.Now().Unix()
+	prefix := fmt.Sprintf("pid=%d:time=%d:argv=%s:pad=", self, now, programResumeText("nvim"))
+	room := programResumeMaxBodyBytes - len(prefix) - len(":mac=") - programResumeMacHexSize
+	signed := signedProgramResume(prefix+strings.Repeat("A", room), programResumeTestToken)
+	if len(signed) != programResumeMaxBodyBytes {
+		t.Fatalf("test body is %d bytes, want %d", len(signed), programResumeMaxBodyBytes)
+	}
+	sequence := programResumeOsc(signed)
+	for _, split := range []int{1, 2, len(sequence) / 2, len(sequence) - 2, len(sequence) - 1} {
+		window := &muxWindow{programResumeToken: programResumeTestToken}
+		window.observeTerminalMetadataLocked([]byte(sequence[:split]))
+		window.observeTerminalMetadataLocked([]byte(sequence[split:]))
+		if got := window.programResumeCandidatesLocked(); len(got) != 1 {
+			t.Fatalf("split at %d of %d: the report was lost", split, len(sequence))
+		}
+	}
+	over := signedProgramResume(prefix+strings.Repeat("A", room+1), programResumeTestToken)
+	window := &muxWindow{programResumeToken: programResumeTestToken}
+	window.observeTerminalMetadataLocked([]byte(programResumeOsc(over)))
+	if got := window.programResumeCandidatesLocked(); len(got) != 0 {
+		t.Fatal("a report over the limit was taken")
+	}
+}
+
+// A command is taken only when the helper that starts it again can report it
+// too, whatever pid the helper gets and with or without padding.
+func TestProgramResumeCommandsFitTheHelpersReport(t *testing.T) {
+	self := os.Getpid()
+	const longestPid = 1<<31 - 1
+	later := time.Unix(99999999999, 0)
+	fixed := programResumeLongestReportBytes([]string{"nvim", ""}, "")
+	// The second argument's unpadded base64 fills the body exactly.
+	fits := []string{"nvim", strings.Repeat("a", (programResumeMaxBodyBytes-fixed)/4*3)}
+	if size := programResumeLongestReportBytes(fits, ""); size > programResumeMaxBodyBytes || size < programResumeMaxBodyBytes-3 {
+		t.Fatalf("test command needs %d bytes, want just under %d", size, programResumeMaxBodyBytes)
+	}
+	tooLong := []string{"nvim", fits[1] + "aaa"}
+	report := func(arguments []string) []programResumeCandidate {
+		raw := make([]string, len(arguments))
+		for index, argument := range arguments {
+			raw[index] = base64.RawStdEncoding.EncodeToString([]byte(argument))
+		}
+		window := &muxWindow{programResumeToken: programResumeTestToken}
+		reportProgramResume(window, programResumeBodyNow(self, 0, "argv="+strings.Join(raw, ",")))
+		return window.programResumeCandidatesLocked()
+	}
+	if got := report(fits); len(got) != 1 {
+		t.Fatal("a command the helper can report was not taken")
+	}
+	if programResumeReport(longestPid, later, programResumeLaunch{Argv: fits}, programResumeTestToken) == "" {
+		t.Fatal("the helper could not report a command that was taken")
+	}
+	// With this pid the program's own report is within the limit, but the
+	// helper's could be over it.
+	if got := report(tooLong); len(got) != 0 {
+		t.Fatal("a command the helper might not be able to report was taken")
+	}
+	if programResumeReport(longestPid, later, programResumeLaunch{Argv: tooLong}, programResumeTestToken) != "" {
+		t.Fatal("the test's longer command still fits the helper's report")
+	}
+
+	// Restore adds the owner's directory to a command reported without
+	// one. When the two no longer fit together the helper must send nothing,
+	// so that it falls back to the command alone, which the window takes.
+	directory := string(filepath.Separator) + "work"
+	if programResumeReport(self, time.Now(), programResumeLaunch{Argv: fits, Cwd: directory}, programResumeTestToken) != "" {
+		t.Fatal("the helper sent a report with a directory that the window would refuse")
+	}
+	alone := programResumeReport(self, time.Now(), programResumeLaunch{Argv: fits}, programResumeTestToken)
+	window := &muxWindow{programResumeToken: programResumeTestToken}
+	window.observeTerminalMetadataLocked([]byte(alone))
+	if got := window.programResumeCandidatesLocked(); len(got) != 1 || !reflect.DeepEqual(got[0].state.Argv, fits) {
+		t.Fatal("the helper's report of the command alone was not taken")
+	}
+
+	// 255 ten-byte arguments fit; with padding they would not.
+	arguments := []string{"nvim"}
+	for index := 0; index < 255; index++ {
+		arguments = append(arguments, fmt.Sprintf("argument%02d", index%100))
+	}
+	if got := report(arguments); len(got) != 1 || !reflect.DeepEqual(got[0].state.Argv, arguments) {
+		t.Fatal("a long command was not taken")
+	}
+	again := programResumeReport(longestPid, later, programResumeLaunch{Argv: arguments}, programResumeTestToken)
+	if again == "" {
+		t.Fatal("the helper could not report a command that a program could")
+	}
+}
+
+// A server with elevated privileges takes no reports and resumes nothing
+// unless it is told to.
+func TestProgramResumeNeedsOptInWhenElevated(t *testing.T) {
+	previous := programResumeElevated
+	t.Cleanup(func() { programResumeElevated = previous })
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := restoreWindowState{ProgramResume: &programResumeState{Argv: []string{program}}}
+	// Without a shell that can run a command, only the switch is checked.
+	runnable := programResumeRunnable(*state.ProgramResume)
+	for _, test := range []struct {
+		elevated bool
+		setting  string
+		want     bool
+	}{
+		{false, "", true},
+		{false, "0", false},
+		{false, "1", true},
+		{true, "", false},
+		{true, "0", false},
+		{true, "1", true},
+		{true, "yes", false},
+	} {
+		programResumeElevated = func() bool { return test.elevated }
+		t.Setenv(programResumeDisableEnv, test.setting)
+		if got := programResumeEnabled(); got != test.want {
+			t.Errorf("elevated %v, setting %q: enabled = %v, want %v", test.elevated, test.setting, got, test.want)
+		}
+		if got := programResumeForRestore(state, "") != nil; runnable && got != test.want {
+			t.Errorf("elevated %v, setting %q: restore resumes = %v, want %v", test.elevated, test.setting, got, test.want)
+		}
+	}
+}
+
 func TestRestoreRunsTheReportedProgramResumeCommand(t *testing.T) {
 	// The test binary is a program every platform can find.
 	program, err := os.Executable()
@@ -662,4 +845,37 @@ func exitedProcessID(t *testing.T) int {
 		t.Fatal(err)
 	}
 	return command.Process.Pid
+}
+
+// A smoke call of the platform's own elevation check, which the rest of the
+// suite replaces: it must run without failing. Its answer is logged, not
+// judged: nothing here knows it independently on Windows, and on Unix the
+// comparison below only restates the check.
+func TestProgramResumeNativeElevationCheck(t *testing.T) {
+	elevated := nativeProgramResumeElevated()
+	t.Logf("this process is elevated: %v", elevated)
+	if runtime.GOOS != "windows" && elevated != (os.Geteuid() == 0) {
+		t.Fatalf("elevated = %v with effective uid %d", elevated, os.Geteuid())
+	}
+}
+
+// A time the window has forgotten still bounds what it takes: if the clock
+// steps back, a report from before a cleared command's clear cannot return.
+func TestProgramResumeForgottenTimesStillRefuseOlderReports(t *testing.T) {
+	self := os.Getpid()
+	base := time.Now().Unix()
+	window := &muxWindow{programResumeToken: programResumeTestToken}
+	reportProgramResume(window, programResumeBodyAt(base, self, 0, programResumeArgv("nvim")))
+	reportProgramResume(window, programResumeBodyAt(base, self, 1, "clear=1"))
+	// Another owner's report, long after, expires the first owner's time.
+	later := time.Unix(base+10*int64(programResumeTimeWindow/time.Second), 0)
+	window.noteProgramResumeTimeLocked(self+1, programResumeTime{time: later.Unix()}, later)
+	if _, remembered := window.programResumeTimes[self]; remembered {
+		t.Fatal("the first owner's time was not forgotten")
+	}
+	// The clock is back at base (time.Now), and the first report is shown again.
+	reportProgramResume(window, programResumeBodyAt(base, self, 0, programResumeArgv("nvim")))
+	if got := window.programResumeCandidatesLocked(); len(got) != 0 {
+		t.Fatalf("candidates = %+v: a report from before a forgotten clear came back", got)
+	}
 }
