@@ -1,7 +1,8 @@
 name: Fetch MonkeyMux assets
 description: >-
-  Restore verified MonkeyMux payloads from the Ubicloud Actions cache when
-  already warm, or download the workflow artifact produced by monkeymux-assets.
+  Restore verified MonkeyMux payloads from the runner's Actions cache (Ubicloud
+  or GitHub) when already warm, or download the workflow artifact produced by
+  monkeymux-assets.
 
 inputs:
   source:

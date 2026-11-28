@@ -36,7 +36,7 @@ jobs:
   deploy:
     name: Deploy Cloud Functions
     if: github.ref == 'refs/heads/main'
-    runs-on: ubicloud-standard-4
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read

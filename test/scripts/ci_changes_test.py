@@ -444,6 +444,7 @@ class WorkflowContractsTest(unittest.TestCase):
         mm_if = jobs['monkeymux-assets']['if']
         self.assertIn("needs.changes.outputs.run_check == 'true' || needs.changes.outputs.go == 'true'", mm_if)
         self.assertIn("needs.changes.outputs.monkeymux_cached != 'true'", mm_if)
+        self.assertIn("needs.changes.outputs.monkeymux_github_cached != 'true'", mm_if)
         self.assertIn("needs.changes.outputs.go == 'true'", mm_if)
         self.assertIn('monkeymux-assets', jobs['go-test']['needs'])
         self.assertEqual(self.workflows['build-deploy.yml']['jobs']['monkeymux-assets']['runs-on'],
@@ -541,8 +542,9 @@ class WorkflowContractsTest(unittest.TestCase):
         )
         jobs = ci['jobs']
         warm = {
-            'changes', 'cache-probe', 'monkeymux-assets', 'ci',
-            'build-ios', 'build-macos', 'warm-windows-pub', 'warm-windows-go',
+            'changes', 'cache-probe', 'monkeymux-assets', 'warm-linux-flutter',
+            'ci', 'build-ios', 'build-macos', 'warm-windows-pub',
+            'warm-windows-go', 'build-windows',
         }
         for name, job in jobs.items():
             with self.subTest(job=name):
@@ -550,17 +552,21 @@ class WorkflowContractsTest(unittest.TestCase):
                     continue
                 self.assertIn("github.event_name != 'push'", job['if'])
         # Push-only cache-warming jobs must never run on PRs or merge_group.
-        for name in ['cache-probe', 'warm-windows-pub', 'warm-windows-go']:
+        for name in ['cache-probe', 'warm-linux-flutter', 'warm-windows-pub', 'warm-windows-go']:
             self.assertIn("github.event_name == 'push'", jobs[name]['if'])
             self.assertIn("github.ref == 'refs/heads/main'", jobs[name]['if'])
         # The payload cache is written from main, so that job stays enabled on push.
         self.assertNotIn("github.event_name != 'push'", jobs['monkeymux-assets']['if'])
-        # Apple builds and Windows pub warmer gate deps on their own platform so
+        # Apple builds and Windows build/pub warmers gate deps on their own platform so
         # a single-platform Package.resolved push does not burn other platform slots.
-        for platform in ['ios', 'macos']:
+        for platform, probe_key in [
+            ('ios', 'warm_ios'),
+            ('macos', 'warm_macos'),
+            ('windows', 'warm_windows_ccache'),
+        ]:
             condition = jobs[f'build-{platform}']['if']
             self.assertIn("github.event_name == 'push'", condition)
-            self.assertIn(f"needs.cache-probe.outputs.warm_{platform} == 'true'", condition)
+            self.assertIn(f"needs.cache-probe.outputs.{probe_key} == 'true'", condition)
             self.assertIn(
                 f"(needs.changes.outputs.deps == 'true' && needs.changes.outputs.{platform} == 'true')",
                 condition,
@@ -573,8 +579,14 @@ class WorkflowContractsTest(unittest.TestCase):
             "needs.cache-probe.outputs.warm_windows_go == 'true'",
             jobs['warm-windows-go']['if'],
         )
+        self.assertIn(
+            "needs.cache-probe.outputs.warm_linux_flutter == 'true'",
+            jobs['warm-linux-flutter']['if'],
+        )
         self.assertIn('warm-windows-go', jobs['ci']['needs'])
         self.assertIn('"warm-windows-go:$WARM_WINDOWS_GO_RESULT"', jobs['ci']['steps'][0]['run'])
+        self.assertIn('warm-linux-flutter', jobs['ci']['needs'])
+        self.assertIn('"warm-linux-flutter:$WARM_LINUX_FLUTTER_RESULT"', jobs['ci']['steps'][0]['run'])
         # CI Apple builds skip dsymutil while deploy builds retain dwarf-with-dsym.
         for platform in ['ios', 'macos']:
             build_step = next(s for s in jobs[f'build-{platform}']['steps'] if s.get('id') == 'apple-build')
@@ -676,18 +688,24 @@ class WorkflowContractsTest(unittest.TestCase):
 
     def test_shards_use_the_whole_runner_and_no_build_artifacts_are_uploaded(self):
         jobs = self.workflows['ci.yml']['jobs']
-        self.assertEqual(jobs['test']['runs-on'], 'ubicloud-standard-8')
-        self.assertEqual(jobs['test']['strategy']['matrix']['shard-index'], [0, 1, 2, 3, 4, 5])
-        self.assertIn('Shard ${{ matrix.shard-index }}/6', jobs['test']['name'])
+        self.assertEqual(jobs['test']['runs-on'], 'ubuntu-latest')
+        self.assertEqual(jobs['test']['strategy']['matrix']['shard-index'], list(range(10)))
+        self.assertIn('Shard ${{ matrix.shard-index }}/10', jobs['test']['name'])
         shard = next(s for s in jobs['test']['steps'] if s.get('name') == 'Run tests')
-        self.assertIn('scripts/ci_test_shard.py --total-shards 6', shard['run'])
-        self.assertIn('flutter test --no-pub -j 8', shard['run'])
-        # Linux builds stay on Ubicloud to share the Linux Flutter cache and keep
-        # GitHub's 10 GB cache free for Apple/Windows caches; merge_group stays
-        # read-only on Gradle and Apple caches.
+        self.assertIn('scripts/ci_test_shard.py --total-shards 10', shard['run'])
+        self.assertIn('flutter test --no-pub -j 4', shard['run'])
+        # Lightweight gates and Flutter analyze/test run on free ubuntu-latest;
+        # heavy Android/Linux builds stay on Ubicloud for 8-core compute + free
+        # Ubicloud Gradle cache.
+        self.assertEqual(jobs['check']['runs-on'], 'ubuntu-latest')
+        self.assertEqual(jobs['warm-linux-flutter']['runs-on'], 'ubuntu-latest')
+        self.assertEqual(jobs['functions-test']['runs-on'], 'ubuntu-latest')
+        self.assertEqual(jobs['ci']['runs-on'], 'ubuntu-latest')
+        self.assertEqual(self.workflows['security.yml']['jobs']['dependency-review']['runs-on'], 'ubuntu-latest')
+        self.assertEqual(self.workflows['security.yml']['jobs']['secret-scan']['runs-on'], 'ubuntu-latest')
+        self.assertEqual(self.workflows['deploy-functions.yml']['jobs']['deploy']['runs-on'], 'ubuntu-latest')
         self.assertEqual(jobs['build-linux']['runs-on'], 'ubicloud-standard-4')
         self.assertEqual(jobs['build-android']['runs-on'], 'ubicloud-standard-8')
-        self.assertEqual(jobs['ci']['runs-on'], 'ubicloud-standard-4')
         gradle = next(s for s in jobs['build-android']['steps'] if s.get('id') == 'gradle-setup')
         self.assertIn("github.event_name == 'merge_group'", gradle['with']['cache-read-only'])
         # Release platform builds must NOT pass --no-pub: Flutter skips
@@ -741,7 +759,7 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertEqual(action['inputs']['pub-cache']['default'], 'true')
         self.assertEqual(action['inputs']['run-pub-get']['default'], 'true')
         for workflow, expected in [
-                ('ci.yml', {'check', 'test', 'build-android', 'build-ios',
+                ('ci.yml', {'warm-linux-flutter', 'check', 'test', 'build-android', 'build-ios',
                             'build-macos', 'warm-windows-pub', 'build-windows', 'build-linux'}),
                 ('build-deploy.yml', {'build-android', 'build-ios'})]:
             jobs = self.workflows[workflow]['jobs']
@@ -778,6 +796,13 @@ class WorkflowContractsTest(unittest.TestCase):
                            if 'flutter pub get' in s.get('run', ''))
         self.assertGreater(pub_get_idx, wait_idx)
         self.assertIn('scripts/cache_sqlite3_native_assets.sh windows-x64', win_steps[pub_get_idx]['run'])
+        self.assertIn('scripts/fetch_windows_firebase_sdk.py', win_steps[pub_get_idx]['run'])
+        win_build_step = next(s for s in win_steps if s.get('name') == 'Build Windows')
+        self.assertIn('MONKEYSSH_WINDOWS_CCACHE', win_build_step['run'])
+        self.assertIn('--show-stats', win_build_step['run'])
+        for save_name in ['Save Windows MSVC ccache', 'Save minimal Windows Firebase C++ SDK cache']:
+            save_step = next(s for s in win_steps if s.get('name') == save_name)
+            self.assertIn("github.event_name != 'merge_group'", save_step['if'])
 
     def test_background_steps_are_joined_before_their_consumers(self):
         # Setup steps overlap via `background: true`; a later `wait:` in the
@@ -949,6 +974,47 @@ class WorkflowContractsTest(unittest.TestCase):
         )
         hashed_paths.update({'remote/monkeymux/go.mod', 'remote/monkeymux/go.sum'})
 
+        # Windows ccache + minimal Firebase C++ SDK caches (CRLF on Windows).
+        win_ccache_restore = next(s for s in jobs['build-windows']['steps']
+                                  if s.get('id') == 'win-ccache')
+        win_ccache_save = next(s for s in jobs['build-windows']['steps']
+                               if s.get('name') == 'Save Windows MSVC ccache')
+        self.assertEqual(
+            win_ccache_save['with']['key'],
+            '${{ steps.win-ccache.outputs.cache-primary-key }}',
+        )
+        win_fb_restore = next(s for s in jobs['build-windows']['steps']
+                              if s.get('id') == 'win-firebase-cache')
+        win_fb_save = next(s for s in jobs['build-windows']['steps']
+                           if s.get('name') == 'Save minimal Windows Firebase C++ SDK cache')
+        self.assertEqual(
+            win_fb_save['with']['key'],
+            '${{ steps.win-firebase-cache.outputs.cache-primary-key }}',
+        )
+        expected_win_ccache = [
+            expand_template(win_ccache_restore['with']['key'], {}, crlf=True),
+            expand_template(win_fb_restore['with']['key'], {}, crlf=True),
+        ]
+        self.assertEqual(prefixes['warm_windows_ccache'], expected_win_ccache)
+
+        # Linux Flutter/pub caches for ubuntu-latest test/check jobs.
+        self.assertEqual(
+            prefixes['warm_linux_flutter'],
+            [
+                f'flutter-linux-stable-{flutter_version}-x64-',
+                f'flutter-pub-linux-stable-{flutter_version}-x64-',
+            ],
+        )
+        linux_locks = cache_probe.all_pubspec_lock_paths(ROOT)
+        self.assertIn('pubspec.lock', linux_locks)
+        self.assertIn('third_party/xterm/pubspec.lock', linux_locks)
+        hashed_paths.update(linux_locks)
+        suffixes = cache_probe.required_cache_suffixes(ROOT, flutter_version)
+        self.assertEqual(
+            suffixes[f'flutter-pub-linux-stable-{flutter_version}-x64-'],
+            '-' + cache_probe.github_hash_files(ROOT, linux_locks, crlf=False),
+        )
+
         # Apple compilation and SPM workspace caches (LF checkout on macOS ARM64).
         for platform, target in [('ios', 'warm_ios'), ('macos', 'warm_macos')]:
             with self.subTest(platform=platform):
@@ -993,8 +1059,8 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
         self.assertGreater(len(discovered), 0)
         expected = sorted(p.relative_to(ROOT).as_posix() for p in discovered)
 
-        shards_a = sharder.partition_shards(discovered, 6, test_root, base_dir=ROOT)
-        shards_b = sharder.partition_shards(discovered, 6, test_root, base_dir=ROOT)
+        shards_a = sharder.partition_shards(discovered, 10, test_root, base_dir=ROOT)
+        shards_b = sharder.partition_shards(discovered, 10, test_root, base_dir=ROOT)
         self.assertEqual(shards_a, shards_b)
 
         seen = []
@@ -1063,7 +1129,10 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
         prefixes = cache_probe.required_cache_prefixes(ROOT, '3.47.4')
         self.assertEqual(
             set(prefixes.keys()),
-            {'warm_ios', 'warm_macos', 'warm_windows_pub', 'warm_windows_go'},
+            {
+                'warm_ios', 'warm_macos', 'warm_linux_flutter',
+                'warm_windows_pub', 'warm_windows_go', 'warm_windows_ccache',
+            },
         )
         for key in prefixes['warm_ios']:
             self.assertIn('-3.47.4-', key)
@@ -1071,8 +1140,14 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
         for key in prefixes['warm_macos']:
             self.assertIn('-3.47.4-', key)
             self.assertTrue(key.endswith('-'))
+        self.assertEqual(
+            prefixes['warm_linux_flutter'],
+            ['flutter-linux-stable-3.47.4-x64-', 'flutter-pub-linux-stable-3.47.4-x64-'],
+        )
         self.assertTrue(prefixes['warm_windows_pub'][0].startswith('windows-pub-v1-3.47.4-'))
         self.assertTrue(prefixes['warm_windows_go'][0].startswith('setup-go-Windows-x64-go-'))
+        self.assertTrue(prefixes['warm_windows_ccache'][0].startswith('windows-ccache-v1-'))
+        self.assertTrue(prefixes['warm_windows_ccache'][1].startswith('windows-firebase-sdk-v1-'))
 
         # go_version_from_mod prefers `toolchain goX.Y.Z` and falls back to `go X.Y`.
         with tempfile.TemporaryDirectory() as temp:
@@ -1096,10 +1171,18 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
             self.assertEqual(crlf_from_lf, crlf_from_crlf)
             self.assertNotEqual(lf_from_lf, crlf_from_lf)
 
-        # Simulate iOS warm, macOS compile missing, Windows pub missing.
+        # Simulate iOS warm, Linux Flutter SDK+pub warm (matching suffix),
+        # macOS compile missing, Windows caches missing.
+        pub_suffix = cache_probe.required_cache_suffixes(ROOT, '3.47.4')[
+            'flutter-pub-linux-stable-3.47.4-x64-'
+        ]
+
         class _FakeResp:
-            def __init__(self, count):
-                self._payload = json.dumps({'total_count': count}).encode('utf-8')
+            def __init__(self, count, keys=None):
+                body = {'total_count': count}
+                if keys is not None:
+                    body['actions_caches'] = [{'key': k} for k in keys]
+                self._payload = json.dumps(body).encode('utf-8')
             def read(self):
                 return self._payload
             def __enter__(self):
@@ -1113,6 +1196,13 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
                 return _FakeResp(1)
             if 'spm-workspace-v1-macOS-ARM64-3.47.4-macos-' in url:
                 return _FakeResp(1)
+            if 'flutter-linux-stable-3.47.4-x64-' in url:
+                return _FakeResp(1)
+            if 'flutter-pub-linux-stable-3.47.4-x64-' in url:
+                return _FakeResp(
+                    1,
+                    keys=[f'flutter-pub-linux-stable-3.47.4-x64-deadbeef{pub_suffix}'],
+                )
             return _FakeResp(0)
 
         result = cache_probe.probe(ROOT, '3.47.4', 'owner/repo', 'tok', urlopen=fake_urlopen)
@@ -1121,12 +1211,15 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
             {
                 'warm_ios': False,
                 'warm_macos': True,
+                'warm_linux_flutter': False,
                 'warm_windows_pub': True,
                 'warm_windows_go': True,
+                'warm_windows_ccache': True,
             },
         )
 
-        # Missing token fails open cleanly with exit 0 and all false.
+        # Missing token fails open cleanly with exit 0 and all false;
+        # --check-key fails closed to hit=false.
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp) / 'gh_output'
             proc = subprocess.run(
@@ -1138,8 +1231,81 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
             self.assertIn('::warning::', proc.stdout)
             self.assertEqual(
                 out.read_text(),
-                'warm_ios=false\nwarm_macos=false\nwarm_windows_pub=false\nwarm_windows_go=false\n',
+                'warm_ios=false\nwarm_macos=false\nwarm_linux_flutter=false\n'
+                'warm_windows_pub=false\nwarm_windows_go=false\nwarm_windows_ccache=false\n',
             )
+            key_out = Path(temp) / 'key_output'
+            proc_key = subprocess.run(
+                [sys.executable, str(ROOT / 'scripts/ci_cache_probe.py'), '--check-key', 'monkeymux-assets-v1-Linux-abc'],
+                cwd=ROOT, capture_output=True, text=True, check=True,
+                env={**os.environ, 'GITHUB_REPOSITORY': 'o/r', 'GH_TOKEN': '', 'GITHUB_OUTPUT': str(key_out)},
+            )
+            self.assertIn('::warning::', proc_key.stdout)
+            self.assertEqual(key_out.read_text(), 'hit=false\n')
+
+    def test_fetch_windows_firebase_sdk_extracts_minimal_slice_and_fails_open(self):
+        import io
+        import zipfile
+        import fetch_windows_firebase_sdk as fb
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('firebase_cpp_sdk_windows/CMakeLists.txt', 'cmake_minimum_required(VERSION 3.22)\n')
+            zf.writestr(
+                'firebase_cpp_sdk_windows/include/firebase/version.h',
+                '#define FIREBASE_VERSION_MAJOR 14\n'
+                '#define FIREBASE_VERSION_MINOR 0\n'
+                '#define FIREBASE_VERSION_REVISION 0\n',
+            )
+            zf.writestr('firebase_cpp_sdk_windows/libs/windows/VS2019/MD/x64/Release/firebase_app.lib', b'APP' * 100)
+            zf.writestr('firebase_cpp_sdk_windows/libs/windows/VS2019/MD/x64/Release/firebase_app_check.lib', b'CHK' * 50)
+            zf.writestr('firebase_cpp_sdk_windows/libs/windows/VS2019/MD/x64/Release/firebase_firestore.lib', b'FS' * 200)
+            zf.writestr('firebase_cpp_sdk_windows/libs/windows/VS2019/MT/x64/Debug/firebase_app.lib', b'MT' * 200)
+        archive = buf.getvalue()
+
+        class _RangeResp:
+            def __init__(self, status, data, headers=None):
+                self.status = status
+                self._data = data
+                self.headers = headers or {}
+            def read(self):
+                return self._data
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(request, timeout=30):
+            if request.get_method() == 'HEAD':
+                return _RangeResp(200, b'', {'Content-Length': str(len(archive))})
+            rng = request.get_header('Range')
+            start, end = map(int, rng.removeprefix('bytes=').split('-'))
+            return _RangeResp(206, archive[start : end + 1])
+
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp) / 'sdk'
+            count, _ = fb.fetch_minimal_sdk('14.0.0', dest, include_firestore=False, urlopen=fake_urlopen)
+            self.assertEqual(count, 4)
+            self.assertTrue(fb.is_valid_sdk_dir(dest, '14.0.0'))
+            self.assertFalse((dest / 'libs/windows/VS2019/MD/x64/Release/firebase_firestore.lib').exists())
+            self.assertFalse((dest / 'libs/windows/VS2019/MT').exists())
+
+            # Fails open with exit 0 and does not write FIREBASE_CPP_SDK_DIR when package_config is missing.
+            env_file = Path(temp) / 'gh_env'
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / 'scripts/fetch_windows_firebase_sdk.py'),
+                 '--repo-root', temp, '--dest', str(Path(temp) / 'empty-sdk')],
+                capture_output=True, text=True, check=True,
+                env={**os.environ, 'GITHUB_ENV': str(env_file)},
+            )
+            self.assertIn('::warning::', proc.stdout)
+            self.assertFalse(env_file.exists())
+
+        # Editing the helper triggers windows + windows_native + run_check.
+        res = changes.classify(['scripts/fetch_windows_firebase_sdk.py'])
+        self.assertTrue(res['windows'])
+        self.assertTrue(res['windows_native'])
+        self.assertTrue(res['run_check'])
 
     def test_run_script_tests_discovers_parallel_suites_and_propagates_failures(self):
         import run_script_tests as runner

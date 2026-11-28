@@ -170,7 +170,9 @@ def classify(paths):
         for platform in PLATFORMS:
             platform_source = (
                 path.startswith(f'{platform}/') and '/fastlane/' not in path
-            ) or (platform == 'ios' and path in IOS_TEST_INPUTS)
+            ) or (platform == 'ios' and path in IOS_TEST_INPUTS) or (
+                platform == 'windows' and path == 'scripts/fetch_windows_firebase_sdk.py'
+            )
             result[f'{platform}_native'] |= platform_source
             result[platform] |= global_build or platform_source or (
                 firebase and platform in {'android', 'ios'})

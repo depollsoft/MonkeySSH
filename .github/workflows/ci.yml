@@ -36,6 +36,9 @@ jobs:
     name: Detect Changes
     runs-on: ubicloud-standard-4
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     outputs:
       run_check: ${{ steps.filter.outputs.run_check }}
       go: ${{ steps.filter.outputs.go }}
@@ -53,6 +56,7 @@ jobs:
       windows_native: ${{ steps.filter.outputs.windows_native }}
       monkeymux_fingerprint: ${{ steps.monkeymux-fingerprint.outputs.value }}
       monkeymux_cached: ${{ steps.monkeymux-cache.outputs.cache-hit == 'true' }}
+      monkeymux_github_cached: ${{ steps.monkeymux-github-cache.outputs.hit == 'true' }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -87,6 +91,17 @@ jobs:
           key: monkeymux-assets-v1-Linux-${{ steps.monkeymux-fingerprint.outputs.value }}
           lookup-only: true
 
+      # ubuntu-latest jobs (check, test) read from GitHub's Actions cache, which
+      # is separate from Ubicloud's cache checked above. Fail closed to miss on
+      # API errors so monkeymux-assets runs and uploads an artifact whenever the
+      # GitHub cache cannot be confirmed warm.
+      - name: Check GitHub MonkeyMux cache
+        id: monkeymux-github-cache
+        if: steps.monkeymux-fingerprint.outputs.value != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_cache_probe.py --check-key "monkeymux-assets-v1-Linux-${{ steps.monkeymux-fingerprint.outputs.value }}"
+
       # Warm the Linux tooling Pillow venv cache on push to main so new PRs and
       # merge_group runs hit on refs/heads/main instead of always missing.
       - name: Detect Python version for tooling cache
@@ -117,10 +132,9 @@ jobs:
           key: ${{ steps.tooling-pillow-cache.outputs.cache-primary-key }}
 
   # Lightweight GitHub-hosted probe on push to main: checks whether Apple build
-  # caches or the Windows pub cache are missing on refs/heads/main (after a
-  # Flutter/lockfile bump or 10 GB LRU eviction; Xcode-only bumps are not
-  # detected by prefix matching) without allocating macOS or Windows runners on
-  # normal merges when caches are already warm.
+  # caches, Linux Flutter/pub caches (for ubuntu-latest test/check jobs), or
+  # Windows pub/Go/ccache/Firebase SDK caches are missing on refs/heads/main
+  # without allocating runners on normal merges when caches are already warm.
   cache-probe:
     name: Probe Build Caches
     needs: changes
@@ -136,18 +150,23 @@ jobs:
     outputs:
       warm_ios: ${{ steps.probe.outputs.warm_ios }}
       warm_macos: ${{ steps.probe.outputs.warm_macos }}
+      warm_linux_flutter: ${{ steps.probe.outputs.warm_linux_flutter }}
       warm_windows_pub: ${{ steps.probe.outputs.warm_windows_pub }}
       warm_windows_go: ${{ steps.probe.outputs.warm_windows_go }}
+      warm_windows_ccache: ${{ steps.probe.outputs.warm_windows_ccache }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: |
             pubspec.lock
+            third_party/xterm/pubspec.lock
             ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved
             macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved
             remote/monkeymux/go.mod
             remote/monkeymux/go.sum
+            windows/CMakeLists.txt
+            windows/runner/CMakeLists.txt
             scripts/ci_cache_probe.py
           sparse-checkout-cone-mode: false
 
@@ -158,12 +177,15 @@ jobs:
           FLUTTER_VERSION: ${{ env.FLUTTER_VERSION }}
         run: python3 scripts/ci_cache_probe.py
 
-  # Generate the ignored helper payload once when missing from the Ubicloud
-  # cache or when a GitHub-hosted consumer (Apple/Windows) needs the artifact.
-  # When already cached and only Ubicloud Linux jobs run (most PRs), this job is
-  # skipped and downstream Linux jobs restore directly from Ubicloud cache.
+  # Generate the ignored helper payload once when missing from either cache
+  # backend (Ubicloud or GitHub) or when a GitHub-hosted consumer (Apple/Windows)
+  # needs the artifact. When already cached on both backends and only Linux jobs
+  # run (most PRs), this job is skipped and downstream jobs restore directly from
+  # their own backend's cache.
   #
-  # On push to main, this job remains the sole writer of the payload cache.
+  # On push to main, this job remains the sole writer of the Ubicloud payload
+  # cache, and warm-linux-flutter mirrors the verified artifact into GitHub's
+  # cache when missing.
   monkeymux-assets:
     name: Build MonkeyMux Assets
     needs: [changes, cache-probe]
@@ -173,10 +195,11 @@ jobs:
       (needs.cache-probe.result == 'success' || needs.cache-probe.result == 'skipped') &&
       (needs.changes.outputs.run_check == 'true' || needs.changes.outputs.go == 'true') &&
       (needs.changes.outputs.monkeymux_cached != 'true' ||
+       needs.changes.outputs.monkeymux_github_cached != 'true' ||
        needs.changes.outputs.go == 'true' ||
        (github.event_name == 'merge_group' && (needs.changes.outputs.ios == 'true' || needs.changes.outputs.macos == 'true' || needs.changes.outputs.windows == 'true')) ||
        (github.event_name == 'pull_request' && (needs.changes.outputs.ios_native == 'true' || needs.changes.outputs.macos_native == 'true' || needs.changes.outputs.windows_native == 'true')) ||
-       (github.event_name == 'push' && ((needs.changes.outputs.deps == 'true' && (needs.changes.outputs.ios == 'true' || needs.changes.outputs.macos == 'true')) || needs.cache-probe.outputs.warm_ios == 'true' || needs.cache-probe.outputs.warm_macos == 'true')))
+       (github.event_name == 'push' && ((needs.changes.outputs.deps == 'true' && (needs.changes.outputs.ios == 'true' || needs.changes.outputs.macos == 'true' || needs.changes.outputs.windows == 'true')) || needs.cache-probe.outputs.warm_ios == 'true' || needs.cache-probe.outputs.warm_macos == 'true' || needs.cache-probe.outputs.warm_windows_ccache == 'true')))
     runs-on: ubicloud-standard-4
     timeout-minutes: 10
     steps:
@@ -245,6 +268,63 @@ jobs:
           compression-level: 0
           retention-days: 1
 
+  # Warm GitHub's Actions cache on push to main for ubuntu-latest Flutter jobs
+  # (check + 10 test shards): seeds flutter-linux, flutter-pub-linux, and
+  # monkeymux-assets-v1-Linux-* when missing so PR and merge_group shards hit
+  # 100% on refs/heads/main without cold SDK downloads or serial asset builds.
+  warm-linux-flutter:
+    name: Warm Linux Flutter Cache
+    needs: [changes, cache-probe, monkeymux-assets]
+    if: >-
+      !cancelled() &&
+      needs.changes.result == 'success' &&
+      (needs.cache-probe.result == 'success' || needs.cache-probe.result == 'skipped') &&
+      (needs.monkeymux-assets.result == 'success' || needs.monkeymux-assets.result == 'skipped') &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      (needs.changes.outputs.run_check == 'true' || needs.changes.outputs.go == 'true') &&
+      (needs.changes.outputs.deps == 'true' ||
+       needs.cache-probe.outputs.warm_linux_flutter == 'true' ||
+       (needs.changes.outputs.monkeymux_github_cached != 'true' && needs.monkeymux-assets.result == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/flutter-setup
+        if: needs.changes.outputs.deps == 'true' || needs.cache-probe.outputs.warm_linux_flutter == 'true'
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+
+      - name: Download MonkeyMux assets for GitHub cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.monkeymux_github_cached != 'true' && needs.monkeymux-assets.result == 'success'
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: monkeymux-assets
+          path: assets/monkeymux/
+
+      - name: Verify MonkeyMux assets before GitHub cache save
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.monkeymux_github_cached != 'true' && needs.monkeymux-assets.result == 'success'
+        env:
+          EXPECTED_FINGERPRINT: ${{ needs.changes.outputs.monkeymux_fingerprint }}
+        run: |
+          set -euo pipefail
+          if [ ! -f assets/monkeymux/.build-inputs.sha256 ] ||
+             [ "$(cat assets/monkeymux/.build-inputs.sha256)" != "$EXPECTED_FINGERPRINT" ]; then
+            echo "::error::Downloaded MonkeyMux asset stamp did not match expected fingerprint."
+            exit 1
+          fi
+          python3 scripts/verify_monkeymux_assets.py assets/monkeymux "$(sh remote/monkeymux/monkeymux-version.sh)"
+
+      - name: Save MonkeyMux assets to GitHub cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.monkeymux_github_cached != 'true' && needs.monkeymux-assets.result == 'success'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: assets/monkeymux/
+          key: monkeymux-assets-v1-Linux-${{ needs.changes.outputs.monkeymux_fingerprint }}
+
   # Formatting and analyzer checks for Flutter-relevant changes. Tests run in a
   # separate sharded matrix so the largest per-commit step can fan out.
   #
@@ -264,7 +344,7 @@ jobs:
       (needs.monkeymux-assets.result == 'success' || needs.monkeymux-assets.result == 'skipped') &&
       needs.changes.outputs.run_check == 'true' &&
       github.event_name != 'push'
-    runs-on: ubicloud-standard-4
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7.0.1
@@ -383,7 +463,7 @@ jobs:
         run: for test in test/scripts/*_test.rb; do ruby "$test"; done
 
   test:
-    name: Test (Shard ${{ matrix.shard-index }}/6)
+    name: Test (Shard ${{ matrix.shard-index }}/10)
     needs: [changes, monkeymux-assets]
     if: >-
       !cancelled() &&
@@ -391,15 +471,14 @@ jobs:
       (needs.monkeymux-assets.result == 'success' || needs.monkeymux-assets.result == 'skipped') &&
       needs.changes.outputs.run_check == 'true' &&
       github.event_name != 'push'
-    runs-on: ubicloud-standard-8
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       # Balance shards by static structural test weight (scripts/ci_test_shard.py)
-      # rather than Flutter's file-count modulo, and run 8 workers per shard on
-      # 8-vCPU runners (48 vCPU total).
+      # across 10 free 4-vCPU ubuntu-latest runners (40 vCPU total).
       matrix:
-        shard-index: [0, 1, 2, 3, 4, 5]
+        shard-index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -422,11 +501,11 @@ jobs:
         wait: monkeymux-download
 
       - name: Run tests
-        # package:test defaults to numberOfProcessors ~/ 2; use all 8 vCPUs.
+        # package:test defaults to numberOfProcessors ~/ 2; use all 4 vCPUs.
         run: |
           set -o pipefail
-          python3 scripts/ci_test_shard.py --total-shards 6 --shard-index ${{ matrix.shard-index }} --run -- \
-            flutter test --no-pub -j 8 2>&1 | tee "$RUNNER_TEMP/flutter-test.log"
+          python3 scripts/ci_test_shard.py --total-shards 10 --shard-index ${{ matrix.shard-index }} --run -- \
+            flutter test --no-pub -j 4 2>&1 | tee "$RUNNER_TEMP/flutter-test.log"
 
       - name: Upload failed test diagnostics
         if: failure()
@@ -644,7 +723,7 @@ jobs:
     name: Functions Tests
     needs: changes
     if: needs.changes.outputs.functions == 'true' && github.event_name != 'push'
-    runs-on: ubicloud-standard-4
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
       run:
@@ -1141,14 +1220,21 @@ jobs:
 
   build-windows:
     name: Build Windows
-    needs: [changes, monkeymux-assets]
+    needs: [changes, cache-probe, monkeymux-assets]
+    # On push this only warms the Windows ccache + minimal Firebase C++ SDK
+    # caches on main when dependencies moved or cache-probe detected a miss.
     if: >-
       !cancelled() &&
       needs.changes.result == 'success' &&
+      (needs.cache-probe.result == 'success' || needs.cache-probe.result == 'skipped') &&
       needs.monkeymux-assets.result == 'success' &&
-      needs.changes.outputs.windows == 'true' &&
-      github.event_name != 'push' &&
-      (github.event_name != 'pull_request' || needs.changes.outputs.windows_native == 'true')
+      ((github.event_name == 'push' &&
+        github.ref == 'refs/heads/main' &&
+        ((needs.changes.outputs.deps == 'true' && needs.changes.outputs.windows == 'true') ||
+         needs.cache-probe.outputs.warm_windows_ccache == 'true')) ||
+       (github.event_name != 'push' &&
+        needs.changes.outputs.windows == 'true' &&
+        (github.event_name != 'pull_request' || needs.changes.outputs.windows_native == 'true')))
     runs-on: windows-2025
     # Observed peak is 813s; the old 15-minute cap left under two minutes of
     # headroom on a slow runner draw.
@@ -1185,31 +1271,76 @@ jobs:
           key: windows-pub-v1-${{ env.FLUTTER_VERSION }}-${{ hashFiles('pubspec.lock') }}
           restore-keys: windows-pub-v1-${{ env.FLUTTER_VERSION }}-
 
+      # ccache 4.14.3 natively masquerades as cl.exe under MSBuild
+      # UseMultiToolTask=true (unlike sccache, which lacks masquerade mode and
+      # cannot be wrapped in a .bat under MultiToolTask).
+      - name: Fetch ccache for MSVC
+        id: fetch-ccache
+        background: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zipPath = Join-Path $env:RUNNER_TEMP 'ccache.zip'
+          $extractDir = Join-Path $env:RUNNER_TEMP 'ccache-extract'
+          $binDir = Join-Path $env:RUNNER_TEMP 'ccache-bin'
+          curl.exe --fail --silent --show-error --location --retry 3 --retry-all-errors `
+            'https://github.com/ccache/ccache/releases/download/v4.14.3/ccache-4.14.3-windows-x86_64.zip' `
+            -o $zipPath
+          $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne 'c845c3d65be81954c75659145a522a793a27586bf940c5dcfe18af33fa1a67dd') {
+            throw "ccache SHA-256 mismatch: $actualHash"
+          }
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          Copy-Item -Path (Join-Path $extractDir 'ccache-4.14.3-windows-x86_64\ccache.exe') -Destination (Join-Path $binDir 'ccache.exe') -Force
+
+      - name: Restore Windows MSVC ccache
+        id: win-ccache
+        background: true
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache-store
+          key: windows-ccache-v1-${{ hashFiles('pubspec.lock', 'windows/CMakeLists.txt', 'windows/runner/CMakeLists.txt') }}
+          restore-keys: windows-ccache-v1-
+
+      - name: Restore minimal Windows Firebase C++ SDK cache
+        id: win-firebase-cache
+        background: true
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/firebase-cpp-sdk
+          key: windows-firebase-sdk-v1-${{ hashFiles('pubspec.lock') }}
+          restore-keys: windows-firebase-sdk-v1-
+
       - uses: $/.github/actions/flutter-setup
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
-          # The ~2.1 GB SDK archive cancelled otherwise successful jobs during
-          # post-job save; download the SDK instead, and rely on the read-only
-          # Windows pub cache restoring in the background above.
+          # The ~2.1 GB SDK archive cancelled jobs during post-job save;
+          # download the SDK instead, and rely on the read-only Windows pub
+          # cache restoring in the background above.
           cache: 'false'
           pub-cache: 'false'
           run-pub-get: 'false'
 
-      - name: Wait for pub cache, MonkeyMux assets and the Node test
-        wait: [win-pub-cache, monkeymux-download, windows-node-test]
+      - name: Wait for caches, ccache, MonkeyMux assets and the Node test
+        wait: [win-pub-cache, monkeymux-download, windows-node-test, fetch-ccache, win-ccache, win-firebase-cache]
 
-      - name: Install dependencies and cache SQLite native assets
+      - name: Install dependencies, SQLite native assets and minimal Firebase SDK
         shell: bash
         run: |
           flutter pub get
           scripts/cache_sqlite3_native_assets.sh windows-x64
+          PYTHON_BIN="$(command -v python || command -v python3)"
+          "$PYTHON_BIN" scripts/fetch_windows_firebase_sdk.py --dest "$RUNNER_TEMP/firebase-cpp-sdk"
 
       # Batch whole-file and name-filtered Windows-only tests into two
       # invocations to avoid redundant Dart VM and test harness cold starts.
       - name: Test Windows-only Dart behavior
+        if: github.event_name != 'push'
         run: flutter test --no-pub -j 4 test/domain/services/agent_usage_windows_command_test.dart test/domain/services/agent_probe_parallel_test.dart test/domain/services/monkeymux_windows_cleanup_test.dart
 
       - name: Test Windows agent and MonkeyMux shell wrapping
+        if: github.event_name != 'push'
         run: >-
           flutter test --no-pub -j 2
           test/domain/services/agent_management_service_test.dart
@@ -1217,7 +1348,36 @@ jobs:
           --name "full Windows probe executes through cmd and PowerShell|Windows launcher command runs through cmd and prunes unused builds"
 
       - name: Build Windows
-        run: flutter build windows --release --no-tree-shake-icons
+        shell: pwsh
+        run: |
+          $ccacheExe = Join-Path $env:RUNNER_TEMP 'ccache-bin\ccache.exe'
+          $ccacheDir = Join-Path $env:RUNNER_TEMP 'ccache-store'
+          New-Item -ItemType Directory -Force -Path $ccacheDir | Out-Null
+          $env:MONKEYSSH_WINDOWS_CCACHE = $ccacheExe
+          $env:CCACHE_DIR = $ccacheDir
+          $env:CCACHE_MAXSIZE = '500M'
+          $env:CCACHE_COMPRESSION = 'true'
+          $env:CCACHE_NOHASHDIR = 'true'
+          $env:CCACHE_SLOPPINESS = 'pch_defines,time_macros,include_file_mtime,include_file_ctime'
+          & $ccacheExe --zero-stats
+          flutter build windows --release --no-tree-shake-icons
+          $buildExit = $LASTEXITCODE
+          & $ccacheExe --show-stats
+          exit $buildExit
+
+      - name: Save Windows MSVC ccache
+        if: github.event_name != 'merge_group' && steps.win-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache-store
+          key: ${{ steps.win-ccache.outputs.cache-primary-key }}
+
+      - name: Save minimal Windows Firebase C++ SDK cache
+        if: github.event_name != 'merge_group' && steps.win-firebase-cache.outputs.cache-hit != 'true' && env.FIREBASE_CPP_SDK_DIR != ''
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ runner.temp }}/firebase-cpp-sdk
+          key: ${{ steps.win-firebase-cache.outputs.cache-primary-key }}
 
   build-linux:
     name: Build Linux
@@ -1278,8 +1438,8 @@ jobs:
   ci:
     name: CI
     if: ${{ always() && !cancelled() }}
-    needs: [changes, cache-probe, monkeymux-assets, check, tooling, test, terminal-test, esctest, go-test, functions-test, build-android, build-ios, build-macos, warm-windows-pub, warm-windows-go, build-windows, build-linux]
-    runs-on: ubicloud-standard-4
+    needs: [changes, cache-probe, monkeymux-assets, warm-linux-flutter, check, tooling, test, terminal-test, esctest, go-test, functions-test, build-android, build-ios, build-macos, warm-windows-pub, warm-windows-go, build-windows, build-linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - name: Evaluate results
@@ -1287,6 +1447,7 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           CACHE_PROBE_RESULT: ${{ needs.cache-probe.result }}
           MONKEYMUX_ASSETS_RESULT: ${{ needs.monkeymux-assets.result }}
+          WARM_LINUX_FLUTTER_RESULT: ${{ needs.warm-linux-flutter.result }}
           CHECK_RESULT: ${{ needs.check.result }}
           TOOLING_RESULT: ${{ needs.tooling.result }}
           TEST_RESULT: ${{ needs.test.result }}
@@ -1307,6 +1468,7 @@ jobs:
             "changes:$CHANGES_RESULT" \
             "cache-probe:$CACHE_PROBE_RESULT" \
             "monkeymux-assets:$MONKEYMUX_ASSETS_RESULT" \
+            "warm-linux-flutter:$WARM_LINUX_FLUTTER_RESULT" \
             "check:$CHECK_RESULT" \
             "tooling:$TOOLING_RESULT" \
             "test:$TEST_RESULT" \
