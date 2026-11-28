@@ -23,8 +23,14 @@ import urllib.parse
 import urllib.request
 
 
-def github_hash_files(root: Path, paths: list[str]) -> str:
-    """Match GitHub Actions ``hashFiles(...)`` SHA-256 algorithm."""
+def github_hash_files(root: Path, paths: list[str], *, crlf: bool = False) -> str:
+    """Match GitHub Actions ``hashFiles(...)`` SHA-256 algorithm.
+
+    Set ``crlf=True`` when predicting ``hashFiles(...)`` on Windows runners:
+    without a ``.gitattributes`` file, Git for Windows checks out text files
+    with CRLF line endings (``core.autocrlf=true``), so ``hashFiles`` on
+    Windows hashes CRLF bytes while Linux and macOS runners hash LF bytes.
+    """
     outer = hashlib.sha256()
     matched = 0
     for rel in paths:
@@ -32,7 +38,10 @@ def github_hash_files(root: Path, paths: list[str]) -> str:
         if not target.is_file():
             continue
         matched += 1
-        outer.update(hashlib.sha256(target.read_bytes()).digest())
+        data = target.read_bytes().replace(b'\r\n', b'\n')
+        if crlf:
+            data = data.replace(b'\n', b'\r\n')
+        outer.update(hashlib.sha256(data).digest())
     return outer.hexdigest() if matched else ''
 
 
@@ -44,7 +53,7 @@ def required_cache_prefixes(root: Path, flutter_version: str) -> dict[str, list[
     macos_fp = github_hash_files(
         root, ['pubspec.lock', 'macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved']
     )
-    pub_fp = github_hash_files(root, ['pubspec.lock'])
+    pub_fp = github_hash_files(root, ['pubspec.lock'], crlf=True)
     return {
         'warm_ios': [
             f'ios-compile-v1-macOS-ARM64-{flutter_version}-production-{ios_fp}-',
