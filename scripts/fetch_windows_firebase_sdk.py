@@ -20,6 +20,7 @@ download.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 from pathlib import Path
@@ -175,12 +176,11 @@ def _http_range(
     )
     with urlopen(req, timeout=timeout) as resp:
         status = getattr(resp, 'status', 206)
-        if status not in (200, 206):
-            raise RuntimeError(f'Unexpected HTTP status {status} for range request')
-        data = resp.read()
-        if status == 200 and len(data) > (end_inclusive - start + 1):
-            return data[start : end_inclusive + 1]
-        return data
+        if status != 206:
+            raise RuntimeError(
+                f'Expected HTTP 206 Partial Content for range request, got {status}'
+            )
+        return resp.read()
 
 
 def _extract_entry_bytes(blob: bytes, entry: dict) -> bytes:
@@ -357,7 +357,16 @@ def main(argv: list[str] | None = None) -> int:
                 env_file.write(f'FIREBASE_CPP_SDK_DIR={sdk_dir_str}\n')
         else:
             print(f'FIREBASE_CPP_SDK_DIR={sdk_dir_str}')
-    except (urllib.error.URLError, OSError, ValueError, KeyError, RuntimeError) as exc:
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        struct.error,
+        zlib.error,
+    ) as exc:
         print(
             f'::warning::Minimal Firebase C++ SDK fetch failed ({exc}); '
             'falling back to firebase_core CMake download.'

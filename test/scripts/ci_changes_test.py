@@ -1320,6 +1320,44 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'ZIP64'):
                 fb.fetch_minimal_sdk('14.0.0', Path(temp) / 'z64', urlopen=fake_zip64_urlopen)
 
+            # HTTP 200 on a Range request must fail before reading the full body.
+            class _NoReadResp:
+                status = 200
+                headers = {}
+
+                def read(self):
+                    raise AssertionError('must not read HTTP 200 body on range request')
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            with self.assertRaisesRegex(RuntimeError, '206'):
+                fb._http_range(
+                    'https://example.invalid/sdk.zip',
+                    0,
+                    15,
+                    urlopen=lambda req, timeout=30: _NoReadResp(),
+                )
+
+            # Corrupted DEFLATE payloads (zlib.error) must still fail open in main().
+            import zlib
+            from unittest import mock
+
+            zlib_env = Path(temp) / 'gh_env_zlib'
+            buf_out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {'GITHUB_ENV': str(zlib_env)}),
+                mock.patch.object(fb, 'fetch_minimal_sdk', side_effect=zlib.error('bad deflate')),
+                mock.patch('sys.stdout', buf_out),
+            ):
+                rc = fb.main(['--repo-root', temp, '--dest', str(Path(temp) / 'bad-sdk'), '--version', '14.0.0'])
+            self.assertEqual(rc, 0)
+            self.assertIn('::warning::', buf_out.getvalue())
+            self.assertFalse(zlib_env.exists())
+
             # Fails open with exit 0 and does not write FIREBASE_CPP_SDK_DIR when package_config is missing.
             env_file = Path(temp) / 'gh_env'
             proc = subprocess.run(
