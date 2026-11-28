@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ type emitterRecord struct {
 	SessionLeader bool   `json:"sessionLeader,omitempty"`
 	ParentLeads   bool   `json:"parentLeads,omitempty"`
 	Count         int    `json:"count,omitempty"`
+	Generation    int    `json:"generation,omitempty"`
 }
 
 // runProgramResumeEmitter is a small interactive program that speaks the
@@ -45,10 +47,13 @@ type emitterRecord struct {
 // the server: it signs its own reports, so a mistake the server and its test
 // helpers have in common still fails here.
 //
-// Arguments: LOG, then any of "resume" (this start is a resumed one), "nocwd"
-// (report no directory), "badmac" (sign with the wrong token) and "chdir=DIR"
-// (a fresh start moves to DIR first). It answers a "ping" line with a "pong"
-// record and clears its report on "quit".
+// Arguments: LOG, then any of "resume" (this start is a resumed one), "gen=N"
+// (how many times it has been resumed), "nocwd" (report no directory),
+// "badmac" (sign with the wrong token) and "chdir=DIR" (a fresh start moves to
+// DIR first). The command it reports carries the next "gen", so its report
+// differs from the one the server's helper made to start it. It answers a
+// "ping" line with a "pong" record, clears its report on "clear" and on
+// "quit", and exits on "quit".
 func runProgramResumeEmitter(args []string) {
 	if len(args) == 0 {
 		os.Exit(2)
@@ -56,6 +61,7 @@ func runProgramResumeEmitter(args []string) {
 	logPath := args[0]
 	var resumed, noCwd, badMac bool
 	directory := ""
+	generation := 0
 	for _, flag := range args[1:] {
 		switch {
 		case flag == "resume":
@@ -64,6 +70,8 @@ func runProgramResumeEmitter(args []string) {
 			noCwd = true
 		case flag == "badmac":
 			badMac = true
+		case strings.HasPrefix(flag, "gen="):
+			generation, _ = strconv.Atoi(strings.TrimPrefix(flag, "gen="))
 		case strings.HasPrefix(flag, "chdir="):
 			directory = strings.TrimPrefix(flag, "chdir=")
 		}
@@ -100,7 +108,10 @@ func runProgramResumeEmitter(args []string) {
 		if err != nil {
 			os.Exit(5)
 		}
-		command := []string{executable, programResumeEmitterCommand, logPath, "resume"}
+		command := []string{
+			executable, programResumeEmitterCommand, logPath, "resume",
+			emitterGeneration(generation + 1),
+		}
 		if noCwd {
 			command = append(command, "nocwd")
 		}
@@ -121,6 +132,7 @@ func runProgramResumeEmitter(args []string) {
 	record(emitterRecord{
 		Event:         "start",
 		Resumed:       resumed,
+		Generation:    generation,
 		Cwd:           cwd,
 		Pwd:           os.Getenv("PWD"),
 		Token:         token,
@@ -132,17 +144,33 @@ func runProgramResumeEmitter(args []string) {
 	count := 0
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
-		switch strings.TrimSpace(scanner.Text()) {
+		line := strings.TrimSpace(scanner.Text())
+		switch line {
 		case "ping":
 			count++
 			record(emitterRecord{Event: "pong", Count: count})
-		case "quit":
+		case "clear", "quit":
 			if token != "" {
 				emit(fmt.Sprintf("pid=%d:time=%d:clear=1", os.Getpid(), time.Now().Unix()), token)
 			}
-			record(emitterRecord{Event: "quit"})
-			return
+			if line == "quit" {
+				record(emitterRecord{Event: "quit"})
+				return
+			}
 		}
+	}
+}
+
+func emitterGeneration(generation int) string {
+	return "gen=" + strconv.Itoa(generation)
+}
+
+// reportedGeneration accepts the command the emitter reports once it has been
+// resumed generation-1 times. The helper that starts a resumed emitter
+// reports the command it was given, which carries the generation before.
+func reportedGeneration(generation int) func(*programResumeState) bool {
+	return func(resume *programResumeState) bool {
+		return len(resume.Argv) > 0 && resume.Argv[len(resume.Argv)-1] == emitterGeneration(generation)
 	}
 }
 
@@ -334,7 +362,7 @@ func TestProgramResumeEmitterInAShellWindow(t *testing.T) {
 			if fresh.Resumed || len(fresh.Token) < 22 || fresh.Cwd != workspace {
 				t.Fatalf("fresh start = %+v, want a token and directory %q", fresh, workspace)
 			}
-			state := waitForProgramResume(t, first, nil)
+			state := waitForProgramResume(t, first, reportedGeneration(1))
 			if !state.ProgramResume.ShellWindow {
 				t.Fatalf("carried %+v, want a shell window", state.ProgramResume)
 			}
@@ -348,7 +376,7 @@ func TestProgramResumeEmitterInAShellWindow(t *testing.T) {
 				t.Fatal(err)
 			}
 			resumed := waitForEmitterStarts(t, logPath, 2)
-			if !resumed.Resumed || resumed.Cwd != workspace || resumed.Pwd != workspace ||
+			if !resumed.Resumed || resumed.Generation != 1 || resumed.Cwd != workspace || resumed.Pwd != workspace ||
 				len(resumed.Token) < 22 || resumed.Token == fresh.Token {
 				t.Fatalf("resumed start = %+v, want directory %q and a new token (fresh: %+v)", resumed, workspace, fresh)
 			}
@@ -372,9 +400,9 @@ func TestProgramResumeEmitterInAShellWindow(t *testing.T) {
 				emitterPing(t, second, window, logPath, resumed.Pid, round+1)
 			}
 
-			// The second restore resumes what the resumed program reported
-			// under the second window's token.
-			state = waitForProgramResume(t, second, nil)
+			// The second restore resumes what the resumed program itself
+			// reported under the second window's token.
+			state = waitForProgramResume(t, second, reportedGeneration(2))
 			if !state.ProgramResume.ShellWindow {
 				t.Fatalf("carried %+v, want a shell window", state.ProgramResume)
 			}
@@ -388,12 +416,22 @@ func TestProgramResumeEmitterInAShellWindow(t *testing.T) {
 				t.Fatal(err)
 			}
 			again := waitForEmitterStarts(t, logPath, 3)
-			if !again.Resumed || again.Cwd != workspace || again.Token == resumed.Token {
+			if !again.Resumed || again.Generation != 2 || again.Cwd != workspace || again.Token == resumed.Token {
 				t.Fatalf("second resumed start = %+v, want directory %q and a new token", again, workspace)
 			}
-			waitForProgramResume(t, third, nil)
+			waitForProgramResume(t, third, reportedGeneration(3))
 
-			// Quitting clears the report and leaves the shell.
+			// A clear from the running program removes its command, and the
+			// one the helper reported for the same process with it.
+			typeIntoWindow(t, third, window, "clear\n")
+			waitForEmitter(t, "the cleared command to leave the snapshot", func() bool {
+				third.identifyProgramResumeOwners()
+				restore := third.restoreSnapshot()
+				return len(restore.Windows) == 1 && restore.Windows[0].ProgramResume == nil
+			})
+			emitterPing(t, third, window, logPath, again.Pid, 1)
+
+			// Quitting leaves the shell, still with nothing to resume.
 			typeIntoWindow(t, third, window, "quit\n")
 			waitForShellLine(t, third, window, logPath, "shell-after-quit")
 			third.identifyProgramResumeOwners()
@@ -446,7 +484,8 @@ func TestProgramResumeEmitterAsTheWindowCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	resumed := waitForEmitterStarts(t, logPath, 2)
-	if !resumed.Resumed || resumed.Cwd != inner || resumed.Token == fresh.Token || len(resumed.Token) < 22 {
+	if !resumed.Resumed || resumed.Generation != 1 || resumed.Cwd != inner ||
+		resumed.Token == fresh.Token || len(resumed.Token) < 22 {
 		t.Fatalf("resumed start = %+v, want directory %q and a new token", resumed, inner)
 	}
 	emitterPing(t, second, window, logPath, resumed.Pid, 1)
