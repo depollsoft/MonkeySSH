@@ -209,7 +209,7 @@ func waitForEmitterStarts(t *testing.T, logPath string, count int) emitterRecord
 // must be its count-th.
 func emitterPing(t *testing.T, server *muxServer, window *muxWindow, logPath string, pid, count int) {
 	t.Helper()
-	typeIntoWindow(t, server, window, "ping\r")
+	typeIntoWindow(t, server, window, "ping\n")
 	waitForEmitter(t, fmt.Sprintf("answer %d of process %d", count, pid), func() bool {
 		records, _ := emitterLog(t, logPath)
 		for _, entry := range records {
@@ -221,6 +221,23 @@ func emitterPing(t *testing.T, server *muxServer, window *muxWindow, logPath str
 	})
 }
 
+// waitForWindowForeground waits until the terminal's foreground process group
+// is (or, with want false, is not) the one led by pid.
+func waitForWindowForeground(t *testing.T, window *muxWindow, pid int, want bool) {
+	t.Helper()
+	terminal, ok := window.pty.(*unixPty)
+	if !ok {
+		t.Fatalf("window pty is %T, want a unix pty", window.pty)
+	}
+	waitForEmitter(t, fmt.Sprintf("process %d foreground = %v", pid, want), func() bool {
+		return (terminal.foregroundProcessGroup() == pid) == want
+	})
+}
+
+// typeIntoWindow types text. Lines end in a line feed, not a carriage return:
+// a shell's line editor takes either, and a carriage return typed while the
+// editor still holds the terminal is never turned into the line end that a
+// program reading whole lines waits for.
 func typeIntoWindow(t *testing.T, server *muxServer, window *muxWindow, text string) {
 	t.Helper()
 	if err := server.writeWindowInput(window.id, []byte(text), false); err != nil {
@@ -243,7 +260,7 @@ func waitForShellLine(t *testing.T, server *muxServer, window *muxWindow, logPat
 			}
 		}
 		if time.Since(typed) > 500*time.Millisecond {
-			typeIntoWindow(t, server, window, "echo "+marker+" >> "+shellQuote(logPath)+"\r")
+			typeIntoWindow(t, server, window, "echo "+marker+" >> "+shellQuote(logPath)+"\n")
 			typed = time.Now()
 		}
 		return false
@@ -298,94 +315,98 @@ func programResumeEmitterEnvironment(t *testing.T, shell string) (scratch, logPa
 // window is no longer resumed.
 func TestProgramResumeEmitterInAShellWindow(t *testing.T) {
 	for _, shell := range programResumeTestShells() {
-		t.Run(filepath.Base(shell), func(t *testing.T) {
-			scratch, logPath, executable := programResumeEmitterEnvironment(t, shell)
-			workspace := filepath.Join(scratch, "work space")
-			if err := os.Mkdir(workspace, 0o700); err != nil {
-				t.Fatal(err)
-			}
-
-			first := newMuxServerWithSize("emitter-first", 80, 24)
-			t.Cleanup(first.close)
-			window, err := first.createWindow(createWindowOptions{cwd: workspace})
-			if err != nil {
-				t.Fatal(err)
-			}
-			typeIntoWindow(t, first, window,
-				shellQuote(executable)+" "+programResumeEmitterCommand+" "+shellQuote(logPath)+"\r")
-			fresh := waitForEmitterStarts(t, logPath, 1)
-			if fresh.Resumed || len(fresh.Token) < 22 || fresh.Cwd != workspace {
-				t.Fatalf("fresh start = %+v, want a token and directory %q", fresh, workspace)
-			}
-			state := waitForProgramResume(t, first, nil)
-			if !state.ProgramResume.ShellWindow {
-				t.Fatalf("carried %+v, want a shell window", state.ProgramResume)
-			}
-			first.close()
-			waitForEmitter(t, "the first program to exit", func() bool { return !processIDAlive(fresh.Pid) })
-
-			second := newMuxServerWithSize("emitter-second", 80, 24)
-			t.Cleanup(second.close)
-			window, err = second.createWindow(createWindowOptionsForRestore(state, false))
-			if err != nil {
-				t.Fatal(err)
-			}
-			resumed := waitForEmitterStarts(t, logPath, 2)
-			if !resumed.Resumed || resumed.Cwd != workspace || resumed.Pwd != workspace ||
-				len(resumed.Token) < 22 || resumed.Token == fresh.Token {
-				t.Fatalf("resumed start = %+v, want directory %q and a new token (fresh: %+v)", resumed, workspace, fresh)
-			}
-			if !resumed.Foreground || resumed.SessionLeader || !resumed.ParentLeads {
-				t.Fatalf("resumed start = %+v, want the foreground job of the window's shell", resumed)
-			}
-			emitterPing(t, second, window, logPath, resumed.Pid, 1)
-
-			// Suspending the program gives the terminal back to the shell,
-			// and fg hands it to the same process again. A wrapper around the
-			// program used to lose it on the second stop.
-			for round := 1; round <= 2; round++ {
-				typeIntoWindow(t, second, window, "\x1a")
-				waitForShellLine(t, second, window, logPath, fmt.Sprintf("shell-after-stop-%d", round))
-				if !processIDAlive(resumed.Pid) {
-					t.Fatalf("stop %d ended the program", round)
+		for stress := 0; stress < 25; stress++ {
+			t.Run(fmt.Sprintf("%s-%d", filepath.Base(shell), stress), func(t *testing.T) {
+				scratch, logPath, executable := programResumeEmitterEnvironment(t, shell)
+				workspace := filepath.Join(scratch, "work space")
+				if err := os.Mkdir(workspace, 0o700); err != nil {
+					t.Fatal(err)
 				}
-				typeIntoWindow(t, second, window, "fg\r")
-				emitterPing(t, second, window, logPath, resumed.Pid, round+1)
-			}
 
-			// The second restore resumes what the resumed program reported
-			// under the second window's token.
-			state = waitForProgramResume(t, second, nil)
-			if !state.ProgramResume.ShellWindow {
-				t.Fatalf("carried %+v, want a shell window", state.ProgramResume)
-			}
-			second.close()
-			waitForEmitter(t, "the second program to exit", func() bool { return !processIDAlive(resumed.Pid) })
+				first := newMuxServerWithSize("emitter-first", 80, 24)
+				t.Cleanup(first.close)
+				window, err := first.createWindow(createWindowOptions{cwd: workspace})
+				if err != nil {
+					t.Fatal(err)
+				}
+				typeIntoWindow(t, first, window,
+					shellQuote(executable)+" "+programResumeEmitterCommand+" "+shellQuote(logPath)+"\n")
+				fresh := waitForEmitterStarts(t, logPath, 1)
+				if fresh.Resumed || len(fresh.Token) < 22 || fresh.Cwd != workspace {
+					t.Fatalf("fresh start = %+v, want a token and directory %q", fresh, workspace)
+				}
+				state := waitForProgramResume(t, first, nil)
+				if !state.ProgramResume.ShellWindow {
+					t.Fatalf("carried %+v, want a shell window", state.ProgramResume)
+				}
+				first.close()
+				waitForEmitter(t, "the first program to exit", func() bool { return !processIDAlive(fresh.Pid) })
 
-			third := newMuxServerWithSize("emitter-third", 80, 24)
-			t.Cleanup(third.close)
-			window, err = third.createWindow(createWindowOptionsForRestore(state, false))
-			if err != nil {
-				t.Fatal(err)
-			}
-			again := waitForEmitterStarts(t, logPath, 3)
-			if !again.Resumed || again.Cwd != workspace || again.Token == resumed.Token {
-				t.Fatalf("second resumed start = %+v, want directory %q and a new token", again, workspace)
-			}
-			waitForProgramResume(t, third, nil)
+				second := newMuxServerWithSize("emitter-second", 80, 24)
+				t.Cleanup(second.close)
+				window, err = second.createWindow(createWindowOptionsForRestore(state, false))
+				if err != nil {
+					t.Fatal(err)
+				}
+				resumed := waitForEmitterStarts(t, logPath, 2)
+				if !resumed.Resumed || resumed.Cwd != workspace || resumed.Pwd != workspace ||
+					len(resumed.Token) < 22 || resumed.Token == fresh.Token {
+					t.Fatalf("resumed start = %+v, want directory %q and a new token (fresh: %+v)", resumed, workspace, fresh)
+				}
+				if !resumed.Foreground || resumed.SessionLeader || !resumed.ParentLeads {
+					t.Fatalf("resumed start = %+v, want the foreground job of the window's shell", resumed)
+				}
+				emitterPing(t, second, window, logPath, resumed.Pid, 1)
 
-			// Quitting clears the report and leaves the shell.
-			typeIntoWindow(t, third, window, "quit\r")
-			waitForShellLine(t, third, window, logPath, "shell-after-quit")
-			third.identifyProgramResumeOwners()
-			restore := third.restoreSnapshot()
-			if len(restore.Windows) != 1 || restore.Windows[0].ProgramResume != nil {
-				t.Fatalf("after quit the snapshot carries %+v, want one window with no command", restore.Windows)
-			}
-			if records, _ := emitterLog(t, logPath); len(emitterStarts(records)) != 3 {
-				t.Fatalf("the program started %d times, want 3", len(emitterStarts(records)))
-			}
-		})
+				// Suspending the program gives the terminal back to the shell,
+				// and fg hands it to the same process again. A wrapper around the
+				// program used to lose it on the second stop.
+				for round := 1; round <= 2; round++ {
+					typeIntoWindow(t, second, window, "\x1a")
+					waitForWindowForeground(t, window, resumed.Pid, false)
+					waitForShellLine(t, second, window, logPath, fmt.Sprintf("shell-after-stop-%d", round))
+					if !processIDAlive(resumed.Pid) {
+						t.Fatalf("stop %d ended the program", round)
+					}
+					typeIntoWindow(t, second, window, "fg\n")
+					waitForWindowForeground(t, window, resumed.Pid, true)
+					emitterPing(t, second, window, logPath, resumed.Pid, round+1)
+				}
+
+				// The second restore resumes what the resumed program reported
+				// under the second window's token.
+				state = waitForProgramResume(t, second, nil)
+				if !state.ProgramResume.ShellWindow {
+					t.Fatalf("carried %+v, want a shell window", state.ProgramResume)
+				}
+				second.close()
+				waitForEmitter(t, "the second program to exit", func() bool { return !processIDAlive(resumed.Pid) })
+
+				third := newMuxServerWithSize("emitter-third", 80, 24)
+				t.Cleanup(third.close)
+				window, err = third.createWindow(createWindowOptionsForRestore(state, false))
+				if err != nil {
+					t.Fatal(err)
+				}
+				again := waitForEmitterStarts(t, logPath, 3)
+				if !again.Resumed || again.Cwd != workspace || again.Token == resumed.Token {
+					t.Fatalf("second resumed start = %+v, want directory %q and a new token", again, workspace)
+				}
+				waitForProgramResume(t, third, nil)
+
+				// Quitting clears the report and leaves the shell.
+				typeIntoWindow(t, third, window, "quit\n")
+				waitForShellLine(t, third, window, logPath, "shell-after-quit")
+				third.identifyProgramResumeOwners()
+				restore := third.restoreSnapshot()
+				if len(restore.Windows) != 1 || restore.Windows[0].ProgramResume != nil {
+					t.Fatalf("after quit the snapshot carries %+v, want one window with no command", restore.Windows)
+				}
+				if records, _ := emitterLog(t, logPath); len(emitterStarts(records)) != 3 {
+					t.Fatalf("the program started %d times, want 3", len(emitterStarts(records)))
+				}
+			})
+		}
 	}
 }
 
@@ -431,7 +452,7 @@ func TestProgramResumeEmitterAsTheWindowCommand(t *testing.T) {
 		t.Fatalf("resumed start = %+v, want directory %q and a new token", resumed, inner)
 	}
 	emitterPing(t, second, window, logPath, resumed.Pid, 1)
-	typeIntoWindow(t, second, window, "quit\r")
+	typeIntoWindow(t, second, window, "quit\n")
 	waitForEmitter(t, "the window to close with its program", func() bool {
 		second.mu.Lock()
 		defer second.mu.Unlock()
