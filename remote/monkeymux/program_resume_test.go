@@ -709,6 +709,20 @@ func TestProgramResumeCommandsFitTheHelpersReport(t *testing.T) {
 		t.Fatal("the test's longer command still fits the helper's report")
 	}
 
+	// Restore adds the owner's directory to a command reported without
+	// one. When the two no longer fit together the helper must send nothing,
+	// so that it falls back to the command alone, which the window takes.
+	directory := string(filepath.Separator) + "work"
+	if programResumeReport(self, time.Now(), programResumeLaunch{Argv: fits, Cwd: directory}, programResumeTestToken) != "" {
+		t.Fatal("the helper sent a report with a directory that the window would refuse")
+	}
+	alone := programResumeReport(self, time.Now(), programResumeLaunch{Argv: fits}, programResumeTestToken)
+	window := &muxWindow{programResumeToken: programResumeTestToken}
+	window.observeTerminalMetadataLocked([]byte(alone))
+	if got := window.programResumeCandidatesLocked(); len(got) != 1 || !reflect.DeepEqual(got[0].state.Argv, fits) {
+		t.Fatal("the helper's report of the command alone was not taken")
+	}
+
 	// 255 ten-byte arguments fit; with padding they would not.
 	arguments := []string{"nvim"}
 	for index := 0; index < 255; index++ {

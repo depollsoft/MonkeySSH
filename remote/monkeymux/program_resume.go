@@ -862,7 +862,10 @@ func programResumeExecCommand(args []string) {
 // programResumeReport is the OSC 7577 report of a command for pid, or "" when
 // there is no token or the report would be longer than a window accepts.
 func programResumeReport(pid int, now time.Time, launch programResumeLaunch, token string) string {
-	if token == "" {
+	// The same rule the parser applies, so a report it would refuse (for
+	// example with a directory the program never reported) is not sent and
+	// the caller can try a shorter one.
+	if token == "" || programResumeLongestReportBytes(launch.Argv, launch.Cwd) > programResumeMaxBodyBytes {
 		return ""
 	}
 	elements := make([]string, len(launch.Argv))
