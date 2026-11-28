@@ -20,6 +20,10 @@ import (
 
 // Pane restore tests launch os.Executable(), which is this test binary. Dispatch
 // the wrapper just as main does instead of recursively running the test suite.
+// programResumeTestEmitter runs the OSC 7577 emitter that the resume tests
+// start in real windows. Only the platforms with those tests set it.
+var programResumeTestEmitter func(args []string)
+
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "agent-launch" {
 		runAgentLaunchWrapper(os.Args[2:])
@@ -29,6 +33,11 @@ func TestMain(m *testing.M) {
 	// this executable.
 	if len(os.Args) > 1 && os.Args[1] == "program-resume-exec" {
 		programResumeExecCommand(os.Args[2:])
+		os.Exit(0)
+	}
+	// A stand-in for a program that implements OSC 7577 on its own.
+	if len(os.Args) > 2 && os.Args[1] == "osc7577-emitter" && programResumeTestEmitter != nil {
+		programResumeTestEmitter(os.Args[2:])
 		os.Exit(0)
 	}
 	// A restored Codex window runs its resume gate through this executable.
