@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import '../../models/monkeymux_acp_bridge.dart'
+    show isValidMonkeyMuxAcpBridgeId;
 import '../../models/tmux_state.dart';
 
 /// Coarse event kinds a host can push (docs/push-notifications.md).
@@ -39,6 +41,7 @@ class PushEvent {
     required this.kind,
     required this.timestamp,
     this.windowId,
+    this.bridgeId,
     this.sessionName,
     this.alertCategories,
     this.agent,
@@ -57,6 +60,9 @@ class PushEvent {
 
   /// MonkeyMux window id such as `@3`, when the event names one.
   final String? windowId;
+
+  /// Opaque id of the native agent bridge that raised this event, when known.
+  final String? bridgeId;
 
   /// MonkeyMux session owning [windowId], when the event names one.
   final String? sessionName;
@@ -104,6 +110,7 @@ class PushEvent {
       return null;
     }
     final window = decoded['window'];
+    final bridge = decoded['bridgeId'];
     final session = decoded['sessionId'];
     final windowId = window is String && isValidTmuxWindowId(window)
         ? window
@@ -119,6 +126,9 @@ class PushEvent {
       kind: kind,
       timestamp: DateTime.fromMillisecondsSinceEpoch(ts * 1000, isUtc: true),
       windowId: windowId,
+      bridgeId: bridge is String && isValidMonkeyMuxAcpBridgeId(bridge)
+          ? bridge
+          : null,
       sessionName: sessionName,
       alertCategories: alert is List
           ? {
@@ -155,6 +165,7 @@ class PushNavigationTarget {
     required this.kind,
     this.sessionName,
     this.windowId,
+    this.bridgeId,
     this.connectionId,
     this.alertCategories,
   });
@@ -170,6 +181,9 @@ class PushNavigationTarget {
 
   /// MonkeyMux window to select, when known.
   final String? windowId;
+
+  /// Opaque id of the native agent bridge that raised this event, when known.
+  final String? bridgeId;
 
   /// An existing connection to reuse, when one is attached to that session.
   final int? connectionId;
@@ -188,9 +202,10 @@ class PushNavigationTarget {
       other.kind == kind &&
       other.sessionName == sessionName &&
       other.windowId == windowId &&
+      other.bridgeId == bridgeId &&
       other.connectionId == connectionId;
 
   @override
   int get hashCode =>
-      Object.hash(hostId, kind, sessionName, windowId, connectionId);
+      Object.hash(hostId, kind, sessionName, windowId, bridgeId, connectionId);
 }

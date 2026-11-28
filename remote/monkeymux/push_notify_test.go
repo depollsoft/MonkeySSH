@@ -738,12 +738,17 @@ func TestPushBridgeCountersRaiseEvents(t *testing.T) {
 	if strings.Join(kinds, ",") != "permission,finished,permission" {
 		t.Fatalf("bridge events = %v", kinds)
 	}
-	var event struct {
-		Window string `json:"window"`
-	}
-	_ = json.Unmarshal(openPushPayloadForTest(t, phone.private, requests[0].Payload), &event)
-	if event.Window != "@7" {
-		t.Fatalf("bridge event window = %q", event.Window)
+	for _, request := range requests {
+		var event struct {
+			Window   string `json:"window"`
+			BridgeID string `json:"bridgeId"`
+		}
+		if err := json.Unmarshal(openPushPayloadForTest(t, phone.private, request.Payload), &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Window != "@7" || event.BridgeID != bridgeID {
+			t.Fatalf("%s push addressed to %+v, want the native window and its bridge", request.Kind, event)
+		}
 	}
 }
 

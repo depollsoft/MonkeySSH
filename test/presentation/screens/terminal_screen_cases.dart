@@ -73,6 +73,7 @@ import 'package:monkeyssh/domain/services/terminal_notification.dart';
 import 'package:monkeyssh/domain/services/terminal_theme_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
+import 'package:monkeyssh/presentation/providers/push_page_focus.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/screens/port_forward_browser_screen.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
@@ -11462,6 +11463,19 @@ void registerTerminalScreenTests({required int partIndex}) {
               .thenAnswer((_) async {});
           when(() => monkeyMuxService.clearCache(session.connectionId))
               .thenAnswer((_) async {});
+          final router = GoRouter(
+            routes: [
+              GoRoute(path: '/', builder: (_, _) => const SizedBox.shrink()),
+              GoRoute(
+                path: '/terminal',
+                builder: (_, _) => TerminalScreen(
+                  hostId: host.id,
+                  connectionId: session.connectionId,
+                ),
+              ),
+            ],
+          );
+          addTearDown(router.dispose);
           await tester.pumpWidget(
             buildScreen(
               activeSessions: activeSessions,
@@ -11469,20 +11483,24 @@ void registerTerminalScreenTests({required int partIndex}) {
                 tmuxServiceProvider.overrideWithValue(tmuxService),
                 monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
               ],
-              child: MaterialApp(
-                initialRoute: '/terminal',
-                routes: {
-                  '/': (_) => const SizedBox.shrink(),
-                  '/terminal': (_) => TerminalScreen(
-                    hostId: host.id,
-                    connectionId: session.connectionId,
-                  ),
-                },
-              ),
+              child: MaterialApp.router(routerConfig: router),
             ),
           );
           await tester.pumpAndSettle();
 
+          unawaited(router.push<void>('/terminal'));
+          await tester.pumpAndSettle();
+          final container = ProviderScope.containerOf(
+            tester.element(find.byType(TerminalScreen)),
+          );
+          final focus = pushPageFocusProvider(router.state.pageKey);
+          expect(container.read(focus), (
+            hostId: host.id,
+            connectionId: session.connectionId,
+            sessionName: 'work',
+            windowId: '@3',
+            bridgeId: null,
+          ));
           expect(session.activeMuxWindowSessionName, 'work');
           expect(session.activeMuxWindowIndex, 2);
           expect(session.activeMuxWindowId, '@3');
@@ -11511,6 +11529,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(session.activeMuxWindowSessionName, 'work');
           expect(session.activeMuxWindowIndex, 0);
           expect(session.activeMuxWindowId, '@1');
+          expect(container.read(focus)?.windowId, '@1');
 
           // Ending the mux session also clears the published snapshot so a
           // later notification cannot navigate back to the stale window.

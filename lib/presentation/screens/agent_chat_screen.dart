@@ -56,6 +56,7 @@ import '../models/acp_timeline.dart' as ui;
 import '../models/acp_timeline_mapper.dart';
 import '../models/acp_transcript_markdown.dart';
 import '../models/acp_unread.dart';
+import '../providers/push_page_focus.dart';
 import '../shortcuts/app_shortcut_scope.dart';
 import '../shortcuts/app_shortcuts.dart';
 import '../widgets/acp_auth_method_sheet.dart';
@@ -1187,6 +1188,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   }
 
   Widget _buildScreen(BuildContext context) {
+    final page = widget.embedded ? null : ModalRoute.settingsOf(context);
+    if (page case Page(key: final LocalKey pageKey)) {
+      ref.watch(pushPageFocusProvider(pageKey).notifier).report((
+        hostId: _key.hostId,
+        connectionId: null,
+        sessionName: null,
+        windowId: null,
+        bridgeId: _key.bridgeId,
+      ));
+    }
+
     final sessionProvider = acpSessionManagerStateProvider.select(
       (state) => state.asData?.value.byKeyValue(_key.value),
     );

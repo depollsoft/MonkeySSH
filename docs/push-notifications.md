@@ -147,6 +147,7 @@ AES-256-GCM with empty AAD and a 16-byte tag. The plaintext is UTF-8 JSON:
 | `kind` | One of the kinds below |
 | `agent` | Since 0.1.236, when known: the agent the window runs, as the short command name MonkeyMux detects (`claude`, `codex`, `copilot`, `opencode`, `antigravity`, `cursor-agent`, `pi`, `hermes`, `openclaw`, `grok`, `muse`). Only lowercase letters, digits and `-`, at most 32 bytes. The phone names the agent in the notification it shows |
 | `title` | Since 0.1.237, when the window has one worth showing: its title, the first of the agent's session title, the title the program set (without a leading spinner or status glyph), the window name and the working folder's name that is not generic (a shell's name, the agent's own name, a host name, a path, `user@host`, a bare status word such as `working`, or the home folder). Control characters and runs of space become one space; at most 64 characters, cut with `…` |
+| `bridgeId` | For a native agent event, the opaque bridge id, since 0.1.265. The app matches it to an open native chat on the same host |
 | `alert` | For an `alert` only, since 0.1.233: `["bell"]`, `["notice"]` or both, the categories this registration wanted. The app honours each of the host's switches with it (for example in the foreground snackbar); an alert without it needs both on |
 | `request` | For an `alert` only, since 0.1.243: `true` when the window's program was waiting on the user, so the phone shows it in the window's request slot, where it put its own bell for that window (see "One notification per window") |
 | `ts` | Event time, Unix seconds |
@@ -665,10 +666,11 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   per connection, then presence for every connection (see Attendance). The
   registration is for that connection's MonkeyMux session: each saved host
   receives only the events of the session it attaches to.
-  The viewed connection comes from the route's `connectionId`. When that id
-  matches no live connection (the terminal reconnected) or is absent, a host
-  with a single MonkeyMux connection is unambiguous and two are treated as not
-  viewed.
+  The terminal page reports the connection it actually opened, including after
+  a reconnect. Until then the app uses the route's connection id, or the
+  host's sole MonkeyMux connection if the id is absent or stale. When two
+  connections attach to one server, the app sends the viewing report last
+  because the server tracks presence per device.
 - **Renewal:** at every start and resume the app registers with FCM and
   compares the FID with the one its ticket seals (an FID that rotated while the
   app was not running is never redelivered) and renews the ticket when it
@@ -808,7 +810,10 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   delegate, and runs each completion handler once). `onMessage` drops the push
   when the terminal on screen shows that window, or when it is an `alert` from
   the session on screen, whose window bar raises its own alert. Anything else
-  shows a snackbar with an Open action.
+  shows a snackbar with an Open action. A finished-turn snackbar expires
+  after a few seconds. A native chat also consumes events from its own bridge.
+  Opening the finished window or chat dismisses its snackbar, including when
+  another snackbar was ahead of it in the queue.
 - **Android channels:** "Agent attention" (`agent-attention`, high importance,
   pops up) for approvals and questions, and "Agent updates"
   (`agent-updates-v2`, default importance: sound and the status bar, no pop-up)

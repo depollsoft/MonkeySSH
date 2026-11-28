@@ -27,12 +27,13 @@ import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
 import 'windows_remote_powershell.dart';
 
+export '../models/monkeymux_acp_bridge.dart' show isValidMonkeyMuxAcpBridgeId;
+
 const _metadataMaxBytes = 64 * 1024;
 const _maxBridgeListEntries = 1024;
 const _helperTimeout = Duration(seconds: 15);
 const _wireInputByteBudget = 32 * 1024;
 const _wireInputTimeBudget = Duration(milliseconds: 4);
-final _bridgeIdPattern = RegExp(r'^[a-f0-9]{32}$');
 final _commandHashPattern = RegExp(r'^[a-f0-9]{64}$');
 final _environmentNamePattern = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$');
 
@@ -43,10 +44,6 @@ final monkeyMuxAcpBridgeServiceProvider = Provider<MonkeyMuxAcpBridgeService>(
     monkeyMuxService: ref.watch(monkeyMuxServiceProvider),
   ),
 );
-
-/// Returns whether [bridgeId] is a valid opaque MonkeyMux ACP identifier.
-bool isValidMonkeyMuxAcpBridgeId(String bridgeId) =>
-    _bridgeIdPattern.hasMatch(bridgeId);
 
 /// Builds the exact approved provider argv as one remote shell command.
 ///

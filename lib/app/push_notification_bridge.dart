@@ -12,6 +12,7 @@ import '../domain/services/push/push_event.dart';
 import '../domain/services/push/push_messaging_gateway.dart';
 import '../domain/services/push/push_notification_service.dart';
 import '../domain/services/settings_service.dart';
+import '../presentation/providers/push_page_focus.dart';
 import 'notification_navigation.dart';
 import 'router.dart';
 
@@ -97,6 +98,9 @@ class _PushNotificationBridgeState
   ProviderSubscription<AuthState>? _authSubscription;
   ProviderSubscription<GoRouter>? _routerSubscription;
   GoRouter? _router;
+  LocalKey? _focusPage;
+  ProviderSubscription<PushPageFocus?>? _focus;
+  final _finishedNotices = <_FinishedTurnNotice>{};
   bool _active = false;
   bool _foreground = true;
 
@@ -126,7 +130,10 @@ class _PushNotificationBridgeState
     _active = true;
     _lifecycle = AppLifecycleListener(onStateChange: _handleLifecycle);
     final lifecycle = WidgetsBinding.instance.lifecycleState;
-    _foreground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    _foreground =
+        lifecycle == null ||
+        lifecycle == AppLifecycleState.resumed ||
+        lifecycle == AppLifecycleState.inactive;
     // Builds the controller, which loads settings and starts host sync.
     ref.read(pushNotificationControllerProvider);
     final gateway = ref.read(pushMessagingGatewayProvider);
@@ -161,6 +168,7 @@ class _PushNotificationBridgeState
     if (_active) {
       _lifecycle?.dispose();
       _routerSubscription?.close();
+      _focus?.close();
       _router?.routerDelegate.removeListener(_reportVisibility);
       unawaited(_foregroundMessages?.cancel());
       unawaited(_openedMessages?.cancel());
@@ -211,37 +219,66 @@ class _PushNotificationBridgeState
     }
   }
 
-  /// The host and, when the route names it, the connection whose terminal
-  /// is on top.
-  ({int? hostId, int? connectionId}) _viewedTerminal() {
+  void _reportVisibility() {
+    if (!mounted) return;
     final router = _router;
-    if (router == null) return (hostId: null, connectionId: null);
-    try {
-      final uri = router.state.uri;
-      final match = _terminalPathPattern.firstMatch(uri.path);
-      if (match == null) return (hostId: null, connectionId: null);
-      return (
-        hostId: int.tryParse(match.group(1)!),
-        connectionId: int.tryParse(uri.queryParameters['connectionId'] ?? ''),
+    final route =
+        router == null || router.routerDelegate.currentConfiguration.isEmpty
+        ? null
+        : router.state;
+    final match = route == null
+        ? null
+        : _terminalPathPattern.firstMatch(route.uri.path);
+    final hostId = match == null ? null : int.tryParse(match.group(1)!);
+    final page = hostId != null || route?.uri.path == acpAgentChatRoutePath
+        ? route?.pageKey
+        : null;
+    if (_focusPage != page) {
+      _focus?.close();
+      _focusPage = page;
+      _focus = page == null
+          ? null
+          : ref.listenManual(
+              pushPageFocusProvider(page),
+              (_, _) => _reportVisibility(),
+            );
+    }
+    final focus = _focus?.read();
+    final connectionId =
+        (focus?.hostId == hostId ? focus?.connectionId : null) ??
+        int.tryParse(route?.uri.queryParameters['connectionId'] ?? '');
+    final controller = ref.read(pushNotificationControllerProvider.notifier)
+      ..reportVisibility(
+        foreground: _foreground,
+        viewedHostId: _foreground ? hostId : null,
+        viewedConnectionId: _foreground && hostId != null ? connectionId : null,
       );
-    } on Object {
-      // The router has no configuration yet.
-      return (hostId: null, connectionId: null);
+    for (final notice in _finishedNotices) {
+      if (_shouldSuppress(controller, notice.target)) {
+        notice.value = true;
+      }
     }
   }
 
-  void _reportVisibility() {
-    if (!mounted) return;
-    final viewed = _foreground
-        ? _viewedTerminal()
-        : (hostId: null, connectionId: null);
-    ref
-        .read(pushNotificationControllerProvider.notifier)
-        .reportVisibility(
-          foreground: _foreground,
-          viewedHostId: viewed.hostId,
-          viewedConnectionId: viewed.connectionId,
-        );
+  bool _shouldSuppress(
+    PushNotificationController controller,
+    PushNavigationTarget target,
+  ) {
+    final focus = _focus?.read();
+    if (_foreground && focus != null && target.kind != PushEventKind.test) {
+      if (focus.hostId != target.hostId) return false;
+      if (focus.bridgeId != null && target.bridgeId != null) {
+        return focus.bridgeId == target.bridgeId;
+      }
+      if (target.hasWindow &&
+          focus.sessionName != null &&
+          focus.windowId != null) {
+        return focus.sessionName == target.sessionName &&
+            (focus.windowId == target.windowId ||
+                target.kind == PushEventKind.alert);
+      }
+    }
+    return controller.shouldSuppressInForeground(target);
   }
 
   Future<void> _handleInitialMessage(PushMessagingGateway gateway) async {
@@ -285,12 +322,13 @@ class _PushNotificationBridgeState
     final controller = ref.read(pushNotificationControllerProvider.notifier);
     final target = await controller.resolve(message);
     if (!mounted || target == null) return;
-    if (controller.shouldSuppressInForeground(target)) return;
+    if (_shouldSuppress(controller, target)) return;
     // A registration can lag a change to the host's kinds until the host is
     // reached again; what the user turned off does not show here either.
     final prefs = await ref.read(hostNotificationPrefsReaderProvider)(
       target.hostId,
     );
+    if (!mounted) return;
     // The app-wide switch for program notifications turns them off for
     // every host, as it does for registrations.
     final effective = ref.read(terminalNotificationsNotifierProvider)
@@ -299,7 +337,7 @@ class _PushNotificationBridgeState
             HostNotificationKind.shellNotifications,
             enabled: false,
           );
-    if (!mounted ||
+    if (_shouldSuppress(controller, target) ||
         !pushKindAllowedByHost(
           target.kind,
           effective,
@@ -314,19 +352,83 @@ class _PushNotificationBridgeState
         .currentContext;
     if (navigatorContext == null || !navigatorContext.mounted) return;
     final messenger = ScaffoldMessenger.maybeOf(navigatorContext);
-    messenger?.showSnackBar(
-      SnackBar(
-        content: Text(pushForegroundMessage(target.kind)),
-        action: target.kind == PushEventKind.test
-            ? null
-            : SnackBarAction(
-                label: 'Open',
-                onPressed: () => _navigation.add(_PushTap(target)),
-              ),
-      ),
+    if (messenger == null) return;
+    final notice = target.kind == PushEventKind.finished
+        ? _FinishedTurnNotice(target)
+        : null;
+    final snackBar = SnackBar(
+      content: Text(pushForegroundMessage(target.kind)),
+      persist: notice == null ? null : false,
+      action: target.kind == PushEventKind.test
+          ? null
+          : SnackBarAction(
+              label: 'Open',
+              onPressed: () => _navigation.add(_PushTap(target)),
+            ),
     );
+    if (notice == null) {
+      messenger.showSnackBar(snackBar);
+      return;
+    }
+    _finishedNotices.add(notice);
+    final bar = messenger.showSnackBar(_FinishedTurnSnackBar(notice, snackBar));
+    notice.close = bar.close;
+    await bar.closed;
+    _finishedNotices.remove(notice);
+    notice
+      ..close = null
+      ..dispose();
   }
 
   @override
   Widget build(BuildContext context) => widget.child;
+}
+
+/// Becomes true as soon as the user views the turn, even while its snackbar
+/// is queued behind another message.
+class _FinishedTurnNotice extends ValueNotifier<bool> {
+  _FinishedTurnNotice(this.target) : super(false);
+
+  final PushNavigationTarget target;
+  VoidCallback? close;
+}
+
+class _FinishedTurnSnackBar extends SnackBar {
+  _FinishedTurnSnackBar(this.notice, this.bar, {super.key})
+    : super(content: bar.content, persist: false);
+
+  final _FinishedTurnNotice notice;
+  final SnackBar bar;
+
+  @override
+  SnackBar withAnimation(Animation<double> newAnimation, {Key? fallbackKey}) =>
+      _FinishedTurnSnackBar(
+        notice,
+        bar.withAnimation(newAnimation, fallbackKey: fallbackKey),
+        key: fallbackKey,
+      );
+
+  @override
+  State<SnackBar> createState() => _FinishedTurnSnackBarState();
+}
+
+class _FinishedTurnSnackBarState extends State<_FinishedTurnSnackBar> {
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<bool>(
+    valueListenable: widget.notice,
+    child: widget.bar,
+    builder: (context, viewed, child) {
+      if (!viewed) return child!;
+      // Flutter can only close the first snackbar in its queue. Once this
+      // one is mounted it owns that slot. Keep it hidden while removing it.
+      final notice = widget.notice;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !identical(widget.notice, notice)) return;
+        final close = notice.close;
+        notice.close = null;
+        close?.call();
+      });
+      return const SizedBox.shrink();
+    },
+  );
 }

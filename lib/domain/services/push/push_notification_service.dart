@@ -1093,8 +1093,10 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     if (resumed && state.enabled) {
       unawaited(_reconcileRegistration());
     }
-    _restartHeartbeat();
-    if (changed) scheduleSync();
+    if (changed) {
+      _restartHeartbeat();
+      scheduleSync();
+    }
   }
 
   bool _isViewed(PushHostLink link, List<PushHostLink> links) {
@@ -1359,7 +1361,13 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     _registered.removeWhere(
       (key, _) => !registrants.contains(key.connectionId),
     );
-    for (final link in links) {
+    // A MonkeyMux server keeps one presence record per device. When two
+    // connections attach to it, the viewing report must follow any idle one.
+    final viewed = links.where((link) => _isViewed(link, links)).firstOrNull;
+    for (final link in [
+      ...links.where((link) => !identical(link, viewed)),
+      ?viewed,
+    ]) {
       final secrets = _secrets;
       if (!state.enabled ||
           _optingOut ||
@@ -1751,6 +1759,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       kind: event.kind,
       sessionName: event.sessionName,
       windowId: event.windowId,
+      bridgeId: event.bridgeId,
       connectionId: connectionId,
       alertCategories: event.alertCategories,
     );

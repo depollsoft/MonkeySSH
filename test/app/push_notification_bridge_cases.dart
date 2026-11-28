@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:monkeyssh/app/push_notification_bridge.dart';
 import 'package:monkeyssh/app/router.dart';
+import 'package:monkeyssh/app/swipe_snack_bar_messenger.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/host_notification_prefs_reader.dart';
@@ -14,6 +15,7 @@ import 'package:monkeyssh/domain/services/push/push_event.dart';
 import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/presentation/providers/push_page_focus.dart';
 
 class _TerminalNotifications extends TerminalNotificationsNotifier {
   _TerminalNotifications({required this.enabled});
@@ -130,6 +132,10 @@ GoRouter _router() => GoRouter(
           Scaffold(body: Text('home ${state.uri.queryParameters['tab']}')),
     ),
     GoRoute(
+      path: acpAgentChatRoutePath,
+      builder: (_, _) => const Scaffold(body: Text('agent chat')),
+    ),
+    GoRoute(
       path: '/terminal/:hostId',
       builder: (context, state) {
         _terminalTaps.add(state.uri.queryParameters['notificationTap']);
@@ -158,6 +164,7 @@ Future<(_Gateway, _Controller, GoRouter)> _pump(
   PushRemoteMessage? initial,
   PushNavigationTarget? target,
   HostNotificationPrefs prefs = const HostNotificationPrefs(),
+  Future<HostNotificationPrefs> Function(int)? readPrefs,
   bool terminalNotifications = true,
   LocalNotificationService? notifications,
 }) async {
@@ -174,7 +181,7 @@ Future<(_Gateway, _Controller, GoRouter)> _pump(
         routerProvider.overrideWithValue(router),
         authStateProvider.overrideWith(_UnlockedAuth.new),
         hostNotificationPrefsReaderProvider.overrideWithValue(
-          (_) async => prefs,
+          readPrefs ?? (_) async => prefs,
         ),
         terminalNotificationsNotifierProvider.overrideWith(
           () => _TerminalNotifications(enabled: terminalNotifications),
@@ -183,7 +190,10 @@ Future<(_Gateway, _Controller, GoRouter)> _pump(
           localNotificationServiceProvider.overrideWithValue(notifications),
       ],
       child: PushNotificationBridge(
-        child: MaterialApp.router(routerConfig: router),
+        child: MaterialApp.router(
+          routerConfig: router,
+          builder: (_, child) => SwipeSnackBarMessenger(child: child!),
+        ),
       ),
     ),
   );
@@ -415,6 +425,134 @@ void registerAppPushNotificationBridgeTests() {
       final (gateway, controller, _) = await _pump(tester, target: target);
       controller.suppress = true;
       gateway.messages.add(_message);
+      await tester.pumpAndSettle();
+      expect(find.byType(SnackBar), findsNothing);
+    });
+
+    const finished = PushNavigationTarget(
+      hostId: 4,
+      kind: PushEventKind.finished,
+      sessionName: 'main',
+      windowId: '@3',
+    );
+
+    testWidgets('switching windows dismisses the finished turn and drops '
+        'a later delivery for the same window', (tester) async {
+      final (gateway, controller, router) = await _pump(
+        tester,
+        target: finished,
+      );
+      unawaited(router.push<void>('/terminal/4'));
+      await tester.pumpAndSettle();
+      final focus =
+          ProviderScope.containerOf(
+            tester.element(find.byType(PushNotificationBridge)),
+          ).read(pushPageFocusProvider(router.state.pageKey).notifier)..report((
+            bridgeId: null,
+            hostId: 4,
+            connectionId: 21,
+            sessionName: 'main',
+            windowId: '@2',
+          ));
+      await tester.pump();
+      // This route did not carry the connection the terminal opened.
+      expect(controller.connections.last, 21);
+      gateway.messages.add(_message);
+      await tester.pumpAndSettle();
+      expect(find.text(pushForegroundMessage(finished.kind)), findsOneWidget);
+
+      focus.report((
+        bridgeId: null,
+        hostId: 4,
+        connectionId: 21,
+        sessionName: 'main',
+        windowId: '@3',
+      ));
+      await tester.pumpAndSettle();
+      expect(find.byType(SnackBar), findsNothing);
+      gateway.messages.add(_message);
+      await tester.pumpAndSettle();
+      expect(find.byType(SnackBar), findsNothing);
+    });
+
+    testWidgets('only the native agent open in chat consumes its turn', (
+      tester,
+    ) async {
+      const bridge = '0123456789abcdef0123456789abcdef';
+      const native = PushNavigationTarget(
+        hostId: 4,
+        kind: PushEventKind.finished,
+        bridgeId: bridge,
+        sessionName: 'main',
+        windowId: '@3',
+      );
+      final (gateway, controller, router) = await _pump(tester, target: native);
+      unawaited(router.push<void>(acpAgentChatRoutePath));
+      await tester.pumpAndSettle();
+      ProviderScope.containerOf(
+        tester.element(find.byType(PushNotificationBridge)),
+      ).read(pushPageFocusProvider(router.state.pageKey).notifier).report((
+        hostId: 4,
+        connectionId: null,
+        bridgeId: bridge,
+        sessionName: null,
+        windowId: null,
+      ));
+      await tester.pump();
+      gateway.messages.add(_message);
+      await tester.pumpAndSettle();
+      expect(find.byType(SnackBar), findsNothing);
+      // A standalone chat never claims the attached terminal's active window.
+      expect(controller.visibility.last, (true, null));
+      controller.target = const PushNavigationTarget(
+        hostId: 4,
+        kind: PushEventKind.finished,
+        bridgeId: 'ffffffffffffffffffffffffffffffff',
+        sessionName: 'main',
+        windowId: '@6',
+      );
+      gateway.messages.add(_message);
+      await tester.pumpAndSettle();
+      expect(find.text(pushForegroundMessage(native.kind)), findsOneWidget);
+    });
+
+    testWidgets('viewing a queued turn leaves the current snackbar alone', (
+      tester,
+    ) async {
+      final (gateway, controller, router) = await _pump(tester, target: target);
+      gateway.messages.add(_message);
+      await tester.pumpAndSettle();
+      controller.target = finished;
+      gateway.messages.add(_message);
+      await tester.pumpAndSettle();
+
+      controller.suppress = true;
+      unawaited(router.push<void>('/terminal/4?connectionId=21'));
+      await tester.pumpAndSettle();
+      expect(find.text(pushForegroundMessage(target.kind)), findsOneWidget);
+
+      router.pop();
+      controller.suppress = false;
+      await tester.pumpAndSettle();
+      ScaffoldMessenger.of(tester.element(find.byType(Scaffold)))
+          .hideCurrentSnackBar();
+      await tester.pumpAndSettle();
+      expect(find.byType(SnackBar), findsNothing);
+    });
+
+    testWidgets('switching during a host preference read drops the push', (
+      tester,
+    ) async {
+      final read = Completer<HostNotificationPrefs>();
+      final (gateway, controller, _) = await _pump(
+        tester,
+        target: finished,
+        readPrefs: (_) => read.future,
+      );
+      gateway.messages.add(_message);
+      await tester.pump();
+      controller.suppress = true;
+      read.complete(const HostNotificationPrefs());
       await tester.pumpAndSettle();
       expect(find.byType(SnackBar), findsNothing);
     });
