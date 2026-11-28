@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 
+import '../services/shell_quoting.dart';
 import 'agent_launch_preset.dart';
 import 'terminal_backend.dart';
 import 'terminal_program_status.dart';
@@ -417,7 +418,15 @@ class TmuxWindow {
     return _tmuxDisplayTitle;
   }
 
-  String get _tmuxDisplayTitle {
+  ({
+    String? normalizedPaneTitle,
+    String? normalizedName,
+    String? normalizedCommand,
+    String? agentTitle,
+    AgentLaunchTool? foregroundTool,
+    String? agentFallback,
+  })
+  get _baseTitleContext {
     final normalizedPaneTitle = _normalizedTmuxTitle(
       paneTitle,
       stripPlaceholderPrefix: true,
@@ -432,22 +441,40 @@ class TmuxWindow {
     );
     final agentTitle = _agentFallbackContextTitle;
     final foregroundTool = foregroundAgentTool;
-    if (agentTitle != null &&
-        foregroundTool != null &&
-        _isUnhelpfulAgentTitle(
-          normalizedPaneTitle,
-          tool: foregroundTool,
-          contextLabel: _windowContextLabelFromPath(currentPath),
-        )) {
-      return agentTitle;
+    final agentFallback =
+        agentTitle != null &&
+            foregroundTool != null &&
+            _isUnhelpfulAgentTitle(
+              normalizedPaneTitle,
+              tool: foregroundTool,
+              contextLabel: _windowContextLabelFromPath(currentPath),
+            )
+        ? agentTitle
+        : null;
+    return (
+      normalizedPaneTitle: normalizedPaneTitle,
+      normalizedName: normalizedName,
+      normalizedCommand: normalizedCommand,
+      agentTitle: agentTitle,
+      foregroundTool: foregroundTool,
+      agentFallback: agentFallback,
+    );
+  }
+
+  String get _tmuxDisplayTitle {
+    final ctx = _baseTitleContext;
+    if (ctx.agentFallback != null) {
+      return ctx.agentFallback!;
     }
+    final normalizedPaneTitle = ctx.normalizedPaneTitle;
+    final normalizedName = ctx.normalizedName;
     if (normalizedPaneTitle == null ||
         _isUnhelpfulTmuxTitle(
           normalizedPaneTitle,
           normalizedName: normalizedName,
-          normalizedCommand: normalizedCommand,
+          normalizedCommand: ctx.normalizedCommand,
         )) {
-      return agentTitle ?? normalizedName ?? name;
+      return ctx.agentTitle ?? normalizedName ?? name;
     }
     if (normalizedName == null) return normalizedPaneTitle;
     if (_hasPlaceholderPrefix(name)) return normalizedPaneTitle;
@@ -469,35 +496,20 @@ class TmuxWindow {
   String get handleTitle {
     final sessionTitle = agentSessionDisplayTitle;
     if (sessionTitle != null) return sessionTitle;
-    final normalizedPaneTitle = _normalizedTmuxTitle(
-      paneTitle,
-      stripPlaceholderPrefix: true,
-    );
-    final normalizedName = _normalizedTmuxTitle(
-      name,
-      stripPlaceholderPrefix: true,
-    );
-    final normalizedCommand = _normalizedTmuxTitle(
-      currentCommand,
-      stripPlaceholderPrefix: true,
-    );
-    final agentTitle = _agentFallbackContextTitle;
-    final foregroundTool = foregroundAgentTool;
-    if (agentTitle != null &&
-        foregroundTool != null &&
-        _isUnhelpfulAgentTitle(
-          normalizedPaneTitle,
-          tool: foregroundTool,
-          contextLabel: _windowContextLabelFromPath(currentPath),
-        )) {
-      return agentTitle;
+    final ctx = _baseTitleContext;
+    if (ctx.agentFallback != null) {
+      return ctx.agentFallback!;
     }
+    final normalizedPaneTitle = ctx.normalizedPaneTitle;
+    final normalizedName = ctx.normalizedName;
+    final normalizedCommand = ctx.normalizedCommand;
+    final foregroundTool = ctx.foregroundTool;
     if (_isUnhelpfulTmuxTitle(
       normalizedPaneTitle,
       normalizedName: normalizedName,
       normalizedCommand: normalizedCommand,
     )) {
-      return agentTitle ?? normalizedName ?? displayTitle;
+      return ctx.agentTitle ?? normalizedName ?? displayTitle;
     }
     if (normalizedPaneTitle != null &&
         normalizedName != null &&
@@ -1331,9 +1343,9 @@ String buildTmuxCommand({
 }) {
   final parts = <String>[
     'tmux new-session -A',
-    "-s '${sessionName.replaceAll("'", "'\"'\"'")}'",
+    '-s ${shellEscapePosixArg(sessionName)}',
     if (workingDirectory != null && workingDirectory.trim().isNotEmpty)
-      "-c '${workingDirectory.trim().replaceAll("'", "'\"'\"'")}'",
+      '-c ${shellEscapePosixArg(workingDirectory.trim())}',
     // Extra flags are intentionally raw user input; never populate from imports.
     if (extraFlags != null && extraFlags.trim().isNotEmpty) extraFlags.trim(),
     tmuxEnableFocusEventsCommand,

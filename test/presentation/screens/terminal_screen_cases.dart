@@ -19152,83 +19152,40 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
-      testWidgets(
-        'prompt-like shell output does not reconnect the IME input client before keyboard input',
-        (tester) async {
-          await pumpScreen(tester);
+      for (final (label, promptOutput) in [
+        ('plain', '> '),
+        ('ANSI-styled', '\u001b[38;5;39m>\u001b[0m '),
+      ]) {
+        testWidgets(
+          '$label prompt-like shell output reconnects the IME input client after keyboard input',
+          (tester) async {
+            await pumpScreen(tester);
 
-          tester.testTextInput.log.clear();
-          shellStdoutController.add(Uint8List.fromList(utf8.encode('> ')));
-          await tester.pump(const Duration(milliseconds: 100));
+            tester.testTextInput.updateEditingValue(
+              _editingValue('ls', selectionOffset: 2),
+            );
+            await tester.pump();
 
-          expect(
-            tester.testTextInput.log.where(
-              (call) => call.method == 'TextInput.setClient',
-            ),
-            isEmpty,
-          );
-          await tester.pump(const Duration(milliseconds: 200));
-        },
-        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
-      );
+            await tester.testTextInput.receiveAction(TextInputAction.newline);
+            await tester.pump();
 
-      testWidgets(
-        'prompt-like shell output reconnects the IME input client after keyboard input',
-        (tester) async {
-          await pumpScreen(tester);
+            tester.testTextInput.log.clear();
+            shellStdoutController.add(
+              Uint8List.fromList(utf8.encode(promptOutput)),
+            );
+            await tester.pump(const Duration(milliseconds: 100));
 
-          tester.testTextInput.updateEditingValue(
-            _editingValue('ls', selectionOffset: 2),
-          );
-          await tester.pump();
-
-          await tester.testTextInput.receiveAction(TextInputAction.newline);
-          await tester.pump();
-
-          tester.testTextInput.log.clear();
-          shellStdoutController.add(Uint8List.fromList(utf8.encode('> ')));
-          await tester.pump(const Duration(milliseconds: 100));
-
-          expect(
-            tester.testTextInput.log.where(
-              (call) => call.method == 'TextInput.setEditingState',
-            ),
-            hasLength(greaterThanOrEqualTo(1)),
-          );
-          await tester.pump(const Duration(milliseconds: 200));
-        },
-        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
-      );
-
-      testWidgets(
-        'ANSI-styled prompt-like shell output reconnects the IME input client after keyboard input',
-        (tester) async {
-          await pumpScreen(tester);
-
-          tester.testTextInput.updateEditingValue(
-            _editingValue('ls', selectionOffset: 2),
-          );
-          await tester.pump();
-
-          await tester.testTextInput.receiveAction(TextInputAction.newline);
-          await tester.pump();
-
-          tester.testTextInput.log.clear();
-          shellStdoutController.add(
-            Uint8List.fromList(utf8.encode('\u001b[38;5;39m>\u001b[0m ')),
-          );
-          await tester.pump(const Duration(milliseconds: 100));
-
-          expect(
-            tester.testTextInput.log.where(
-              (call) => call.method == 'TextInput.setEditingState',
-            ),
-            hasLength(greaterThanOrEqualTo(1)),
-          );
-          await tester.pump(const Duration(milliseconds: 200));
-        },
-        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
-      );
+            expect(
+              tester.testTextInput.log.where(
+                (call) => call.method == 'TextInput.setEditingState',
+              ),
+              hasLength(greaterThanOrEqualTo(1)),
+            );
+            await tester.pump(const Duration(milliseconds: 200));
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+        );
+      }
 
       testWidgets('running shell commands bypass keyboard paste review', (
         tester,

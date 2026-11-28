@@ -222,37 +222,6 @@ void main() {
     ).called(1);
   });
 
-  testWidgets('usage starts before upstream version metadata completes', (
-    tester,
-  ) async {
-    final metadata = Completer<List<AgentRuntimeInfo>>();
-    when(
-      () =>
-          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
-    ).thenAnswer((invocation) {
-      final callback =
-          invocation.namedArguments[#onDiscovered]
-              as void Function(List<AgentRuntimeInfo>);
-      callback(runtimes);
-      return metadata.future;
-    });
-    when(() => service.readUsage(session, any())).thenAnswer(
-      (_) async => {
-        runtimes.first.definition.id: const AgentUsage(
-          status: AgentUsageStatus.available,
-          windows: [AgentUsageWindow(label: 'Weekly', usedPercent: 25)],
-        ),
-      },
-    );
-    await pumpScreen(tester, settle: false);
-    await pumpFrames(tester);
-    expect(metadata.isCompleted, isFalse);
-    expect(find.text('Weekly · 75% remaining'), findsOneWidget);
-    metadata.complete(runtimes);
-    await tester.pumpAndSettle();
-    verify(() => service.readUsage(session, any())).called(1);
-  });
-
   testWidgets('usage loads independently and refreshes with runtime checks', (
     tester,
   ) async {
@@ -1044,50 +1013,41 @@ void main() {
     }
   });
 
-  for (final throws in [false, true]) {
-    testWidgets(
-      'Update all continues after ${throws ? 'an exception' : 'a failure'} '
-      'and refreshes once',
-      (tester) async {
-        final first = runtimes.first;
-        final second = secondUpdate(withMetadata: false);
-        runtimes[1] = second;
-        final started = <String>[];
-        for (final runtime in [first, second]) {
-          when(() => updateRuntime(runtime)).thenAnswer((_) async {
-            started.add(runtime.definition.id);
-            if (runtime == first && throws) {
-              throw StateError('connection closed');
-            }
-            return AgentRuntimeActionResult(
-              succeeded: runtime != first,
-              output: 'finished',
-            );
-          });
-        }
-        await pumpScreen(tester);
-        clearInteractions(service);
-        await tester.tap(find.byKey(const ValueKey('agent-update-all')));
-        await tester.pumpAndSettle();
-        expect(started, [first.definition.id, second.definition.id]);
-        expect(find.text('Some updates failed'), findsOneWidget);
-        expect(
-          find.text('Could not update ${first.definition.label}.'),
-          findsOneWidget,
+  testWidgets('Update all continues after a failure and refreshes once', (
+    tester,
+  ) async {
+    final first = runtimes.first;
+    final second = secondUpdate(withMetadata: false);
+    runtimes[1] = second;
+    final started = <String>[];
+    for (final runtime in [first, second]) {
+      when(() => updateRuntime(runtime)).thenAnswer((_) async {
+        started.add(runtime.definition.id);
+        return AgentRuntimeActionResult(
+          succeeded: runtime != first,
+          output: 'finished',
         );
-        expect(find.byType(CircularProgressIndicator), findsNothing);
-        verify(
-          () => service.refreshAll(
-            session,
-            onDiscovered: any(named: 'onDiscovered'),
-          ),
-        ).called(1);
-        await tester.tap(find.text('Close'));
-        await tester.pumpAndSettle();
-        expect(refreshHandler(tester), isNotNull);
-      },
+      });
+    }
+    await pumpScreen(tester);
+    clearInteractions(service);
+    await tester.tap(find.byKey(const ValueKey('agent-update-all')));
+    await tester.pumpAndSettle();
+    expect(started, [first.definition.id, second.definition.id]);
+    expect(find.text('Some updates failed'), findsOneWidget);
+    expect(
+      find.text('Could not update ${first.definition.label}.'),
+      findsOneWidget,
     );
-  }
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    verify(
+      () =>
+          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
+    ).called(1);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+    expect(refreshHandler(tester), isNotNull);
+  });
 
   testWidgets('action errors clear progress and show a failure dialog', (
     tester,

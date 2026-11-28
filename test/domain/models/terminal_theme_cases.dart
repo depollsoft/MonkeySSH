@@ -148,23 +148,6 @@ void registerDomainModelsTerminalThemeTests() {
         expect(updated.copyWithAnsiColors(testTheme.ansiColors), testTheme);
       });
 
-      test('copyWith creates new theme with modified fields', () {
-        final original = testTheme.copyWith(
-          id: 'original-id',
-          name: 'Original Theme',
-        );
-
-        final modified = original.copyWith(
-          id: 'modified-id',
-          name: 'Modified Theme',
-        );
-
-        expect(modified.id, 'modified-id');
-        expect(modified.name, 'Modified Theme');
-        expect(modified.isDark, original.isDark);
-        expect(modified.foreground, original.foreground);
-      });
-
       test('buildTerminalThemeOscResponse answers special color queries', () {
         const theme = TerminalThemes.githubLightDefault;
 

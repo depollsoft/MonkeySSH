@@ -682,7 +682,7 @@ void registerDomainModelsAgentLaunchPresetTests() {
       },
     );
 
-    group('agentArgumentsEnableYolo', () {
+    group('agentYoloSwitchesInArguments', () {
       for (final (tool, arguments) in [
         (AgentLaunchTool.copilotCli, '--allow-all-tools'),
         (AgentLaunchTool.copilotCli, '--model gpt-6 --allow-all'),
@@ -698,7 +698,7 @@ void registerDomainModelsAgentLaunchPresetTests() {
         (AgentLaunchTool.grokBuild, '--always-approve'),
       ]) {
         test('flags ${tool.name} $arguments', () {
-          expect(agentArgumentsEnableYolo(tool, arguments), isTrue);
+          expect(agentYoloSwitchesInArguments(tool, arguments), isNotEmpty);
         });
       }
 
@@ -715,18 +715,18 @@ void registerDomainModelsAgentLaunchPresetTests() {
         (AgentLaunchTool.pi, '--yolo'),
       ]) {
         test('ignores ${tool.name} $arguments', () {
-          expect(agentArgumentsEnableYolo(tool, arguments), isFalse);
+          expect(agentYoloSwitchesInArguments(tool, arguments), isEmpty);
         });
       }
 
       test('never throws on unbalanced quotes', () {
         expect(
-          () => agentArgumentsEnableYolo(AgentLaunchTool.codex, "'--yolo"),
+          () => agentYoloSwitchesInArguments(AgentLaunchTool.codex, "'--yolo"),
           returnsNormally,
         );
         expect(
-          agentArgumentsEnableYolo(AgentLaunchTool.codex, '"--yolo'),
-          isTrue,
+          agentYoloSwitchesInArguments(AgentLaunchTool.codex, '"--yolo'),
+          isNotEmpty,
         );
       });
     });
