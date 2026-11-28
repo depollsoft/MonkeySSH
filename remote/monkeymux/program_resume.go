@@ -499,8 +499,10 @@ func (w *muxWindow) programResumeLastReportLocked(pid int, reportTime int64, mac
 	return false, false
 }
 
-// noteProgramResumeTimeLocked remembers the time of pid's last report. Times too old for the clock check to let anything earlier through
-// are forgotten.
+// noteProgramResumeTimeLocked remembers the time of pid's last report. Times
+// too old for the clock check to let anything earlier through are forgotten,
+// and become a floor for every owner: should the clock step back, a report
+// from before a forgotten time still cannot return.
 func (w *muxWindow) noteProgramResumeTimeLocked(pid int, last programResumeTime, now time.Time) {
 	if w.programResumeTimes == nil {
 		w.programResumeTimes = map[int]programResumeTime{}
@@ -508,6 +510,9 @@ func (w *muxWindow) noteProgramResumeTimeLocked(pid int, last programResumeTime,
 	expired := now.Unix() - 2*int64(programResumeTimeWindow/time.Second)
 	for owner, existing := range w.programResumeTimes {
 		if existing.time < expired {
+			if existing.time+1 > w.programResumeTimeFloor {
+				w.programResumeTimeFloor = existing.time + 1
+			}
 			delete(w.programResumeTimes, owner)
 		}
 	}

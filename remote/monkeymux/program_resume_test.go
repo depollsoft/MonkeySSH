@@ -748,9 +748,8 @@ func TestProgramResumeNeedsOptInWhenElevated(t *testing.T) {
 		t.Fatal(err)
 	}
 	state := restoreWindowState{ProgramResume: &programResumeState{Argv: []string{program}}}
-	if !programResumeRunnable(*state.ProgramResume) {
-		t.Skip("the default shell cannot run a reported command")
-	}
+	// Without a shell that can run a command, only the switch is checked.
+	runnable := programResumeRunnable(*state.ProgramResume)
 	for _, test := range []struct {
 		elevated bool
 		setting  string
@@ -769,7 +768,7 @@ func TestProgramResumeNeedsOptInWhenElevated(t *testing.T) {
 		if got := programResumeEnabled(); got != test.want {
 			t.Errorf("elevated %v, setting %q: enabled = %v, want %v", test.elevated, test.setting, got, test.want)
 		}
-		if got := programResumeForRestore(state, "") != nil; got != test.want {
+		if got := programResumeForRestore(state, "") != nil; runnable && got != test.want {
 			t.Errorf("elevated %v, setting %q: restore resumes = %v, want %v", test.elevated, test.setting, got, test.want)
 		}
 	}
@@ -848,13 +847,35 @@ func exitedProcessID(t *testing.T) int {
 	return command.Process.Pid
 }
 
-// The platform's own elevation check runs and, where the answer is known
-// without it, agrees: root on Unix. On Windows the result is logged, since a
-// CI runner may be elevated or not.
+// A smoke call of the platform's own elevation check, which the rest of the
+// suite replaces: it must run without failing. Its answer is logged, not
+// judged: nothing here knows it independently on Windows, and on Unix the
+// comparison below only restates the check.
 func TestProgramResumeNativeElevationCheck(t *testing.T) {
 	elevated := nativeProgramResumeElevated()
 	t.Logf("this process is elevated: %v", elevated)
 	if runtime.GOOS != "windows" && elevated != (os.Geteuid() == 0) {
 		t.Fatalf("elevated = %v with effective uid %d", elevated, os.Geteuid())
+	}
+}
+
+// A time the window has forgotten still bounds what it takes: if the clock
+// steps back, a report from before a cleared command's clear cannot return.
+func TestProgramResumeForgottenTimesStillRefuseOlderReports(t *testing.T) {
+	self := os.Getpid()
+	base := time.Now().Unix()
+	window := &muxWindow{programResumeToken: programResumeTestToken}
+	reportProgramResume(window, programResumeBodyAt(base, self, 0, programResumeArgv("nvim")))
+	reportProgramResume(window, programResumeBodyAt(base, self, 1, "clear=1"))
+	// Another owner's report, long after, expires the first owner's time.
+	later := time.Unix(base+10*int64(programResumeTimeWindow/time.Second), 0)
+	window.noteProgramResumeTimeLocked(self+1, programResumeTime{time: later.Unix()}, later)
+	if _, remembered := window.programResumeTimes[self]; remembered {
+		t.Fatal("the first owner's time was not forgotten")
+	}
+	// The clock is back at base (time.Now), and the first report is shown again.
+	reportProgramResume(window, programResumeBodyAt(base, self, 0, programResumeArgv("nvim")))
+	if got := window.programResumeCandidatesLocked(); len(got) != 0 {
+		t.Fatalf("candidates = %+v: a report from before a forgotten clear came back", got)
 	}
 }
