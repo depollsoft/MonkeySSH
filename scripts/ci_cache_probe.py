@@ -17,10 +17,28 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+
+
+def go_version_from_mod(root: Path, rel_path: str = 'remote/monkeymux/go.mod') -> str:
+    """Resolve the Go toolchain version the same way ``actions/setup-go`` does.
+
+    Prefers the ``toolchain goX.Y.Z`` directive when present and falls back to
+    the ``go X.Y[.Z]`` directive.
+    """
+    target = root / rel_path
+    if not target.is_file():
+        return ''
+    text = target.read_text(encoding='utf-8')
+    toolchain = re.search(r'(?m)^toolchain\s+go(\S+)\s*$', text)
+    if toolchain:
+        return toolchain.group(1)
+    directive = re.search(r'(?m)^go\s+(\S+)\s*$', text)
+    return directive.group(1) if directive else ''
 
 
 def github_hash_files(root: Path, paths: list[str], *, crlf: bool = False) -> str:
@@ -54,7 +72,9 @@ def required_cache_prefixes(root: Path, flutter_version: str) -> dict[str, list[
         root, ['pubspec.lock', 'macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved']
     )
     pub_fp = github_hash_files(root, ['pubspec.lock'], crlf=True)
-    return {
+    go_version = go_version_from_mod(root)
+    go_sum_fp = github_hash_files(root, ['remote/monkeymux/go.sum'], crlf=True)
+    prefixes = {
         'warm_ios': [
             f'ios-compile-v1-macOS-ARM64-{flutter_version}-production-{ios_fp}-',
             f'spm-workspace-v1-macOS-ARM64-{flutter_version}-ios-{ios_fp}-',
@@ -67,6 +87,11 @@ def required_cache_prefixes(root: Path, flutter_version: str) -> dict[str, list[
             f'windows-pub-v1-{flutter_version}-{pub_fp}',
         ],
     }
+    if go_version and go_sum_fp:
+        prefixes['warm_windows_go'] = [
+            f'setup-go-Windows-x64-go-{go_version}-{go_sum_fp}',
+        ]
+    return prefixes
 
 
 def cache_prefix_exists(
@@ -125,7 +150,12 @@ def main() -> int:
     token = os.environ.get('GH_TOKEN', '').strip()
     api_url = os.environ.get('GITHUB_API_URL', 'https://api.github.com')
 
-    results = {'warm_ios': False, 'warm_macos': False, 'warm_windows_pub': False}
+    results = {
+        'warm_ios': False,
+        'warm_macos': False,
+        'warm_windows_pub': False,
+        'warm_windows_go': False,
+    }
     if not flutter_version or not repo or not token:
         print(
             '::warning::Cache probe skipped (missing FLUTTER_VERSION, GITHUB_REPOSITORY, or GH_TOKEN).'

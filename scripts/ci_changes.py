@@ -79,6 +79,8 @@ MOBILE_PATHS = [
     'remote/monkeymux/conpty/**',
     '!remote/monkeymux/README.md',
     'third_party/**',
+    '!third_party/**/test/**',
+    '!third_party/**/android/src/test/**',
     'android/**',
     '!android/fastlane/metadata-*/**',
     'ios/**',

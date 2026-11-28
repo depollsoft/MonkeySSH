@@ -11,7 +11,7 @@ concurrency:
 jobs:
   dispatch:
     name: Handle /deploy command
-    if: github.event.issue.pull_request
+    if: github.event.issue.pull_request && contains(github.event.comment.body, '/deploy')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

@@ -436,6 +436,8 @@ class WorkflowContractsTest(unittest.TestCase):
                 self.assertNotIn('**.dart', triggers[event]['paths'])
                 self.assertIn('remote/monkeymux/**', triggers[event]['paths'])
                 self.assertIn('third_party/**', triggers[event]['paths'])
+                self.assertIn('!third_party/**/test/**', triggers[event]['paths'])
+                self.assertIn('!third_party/**/android/src/test/**', triggers[event]['paths'])
 
     def test_daemon_test_jobs_receive_the_asset_manifest(self):
         jobs = self.workflows['ci.yml']['jobs']
@@ -532,10 +534,15 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertFalse((ROOT / 'third_party/xterm/test/esctest/esctest').exists())
 
     def test_push_to_main_only_warms_caches(self):
-        jobs = self.workflows['ci.yml']['jobs']
+        ci = self.workflows['ci.yml']
+        self.assertEqual(
+            ci['concurrency']['cancel-in-progress'],
+            "${{ github.event_name == 'pull_request' }}",
+        )
+        jobs = ci['jobs']
         warm = {
             'changes', 'cache-probe', 'monkeymux-assets', 'ci',
-            'build-ios', 'build-macos', 'warm-windows-pub',
+            'build-ios', 'build-macos', 'warm-windows-pub', 'warm-windows-go',
         }
         for name, job in jobs.items():
             with self.subTest(job=name):
@@ -543,7 +550,7 @@ class WorkflowContractsTest(unittest.TestCase):
                     continue
                 self.assertIn("github.event_name != 'push'", job['if'])
         # Push-only cache-warming jobs must never run on PRs or merge_group.
-        for name in ['cache-probe', 'warm-windows-pub']:
+        for name in ['cache-probe', 'warm-windows-pub', 'warm-windows-go']:
             self.assertIn("github.event_name == 'push'", jobs[name]['if'])
             self.assertIn("github.ref == 'refs/heads/main'", jobs[name]['if'])
         # The payload cache is written from main, so that job stays enabled on push.
@@ -562,6 +569,30 @@ class WorkflowContractsTest(unittest.TestCase):
             "(needs.changes.outputs.deps == 'true' && needs.changes.outputs.windows == 'true')",
             jobs['warm-windows-pub']['if'],
         )
+        self.assertIn(
+            "needs.cache-probe.outputs.warm_windows_go == 'true'",
+            jobs['warm-windows-go']['if'],
+        )
+        self.assertIn('warm-windows-go', jobs['ci']['needs'])
+        self.assertIn('"warm-windows-go:$WARM_WINDOWS_GO_RESULT"', jobs['ci']['steps'][0]['run'])
+        # CI Apple builds skip dsymutil while deploy builds retain dwarf-with-dsym.
+        for platform in ['ios', 'macos']:
+            build_step = next(s for s in jobs[f'build-{platform}']['steps'] if s.get('id') == 'apple-build')
+            self.assertIn('FLUTTER_XCODE_DEBUG_INFORMATION_FORMAT=dwarf', build_step['run'])
+        deploy_ios_steps = self.workflows['build-deploy.yml']['jobs']['build-ios']['steps']
+        for step in deploy_ios_steps:
+            self.assertNotIn('FLUTTER_XCODE_DEBUG_INFORMATION_FORMAT=dwarf', step.get('run', ''))
+        # Linux Go jobs refresh GOCACHE mtimes immediately after setup-go.
+        for workflow_name, job_name in [
+            ('ci.yml', 'monkeymux-assets'),
+            ('ci.yml', 'go-test'),
+            ('build-deploy.yml', 'monkeymux-assets'),
+            ('deploy-private.yml', 'monkeymux-assets'),
+        ]:
+            steps = self.workflows[workflow_name]['jobs'][job_name]['steps']
+            setup_idx = next(i for i, s in enumerate(steps) if s.get('uses', '').startswith('actions/setup-go@'))
+            self.assertIn('go env GOCACHE', steps[setup_idx + 1].get('run', ''), (workflow_name, job_name))
+            self.assertIn('touch -c', steps[setup_idx + 1].get('run', ''), (workflow_name, job_name))
         # Consumers of fetch-monkeymux-assets must download the artifact whenever
         # monkeymux-assets ran (so a rebuild after a corrupt cache is always used).
         for name in ['check', 'test', 'go-test', 'build-android', 'build-linux']:
@@ -703,10 +734,12 @@ class WorkflowContractsTest(unittest.TestCase):
             ['ruby', '-ryaml', '-rjson', '-e', 'puts JSON.generate(YAML.load_file(ARGV[0]))',
              str(ROOT / '.github/workflows/actions.lock')], text=True))
         self.assertRegex(lock['dependencies'][flutter_action]['commit'], r'^sha1-[0-9a-f]{40}$')
+        self.assertEqual(steps[1]['if'], "inputs.run-pub-get == 'true'")
         self.assertEqual(steps[1]['run'], 'flutter pub get')
-        self.assertEqual(steps[2]['if'], "inputs.sqlite-targets != ''")
+        self.assertEqual(steps[2]['if'], "inputs.run-pub-get == 'true' && inputs.sqlite-targets != ''")
         self.assertEqual(action['inputs']['cache']['default'], 'true')
         self.assertEqual(action['inputs']['pub-cache']['default'], 'true')
+        self.assertEqual(action['inputs']['run-pub-get']['default'], 'true')
         for workflow, expected in [
                 ('ci.yml', {'check', 'test', 'build-android', 'build-ios',
                             'build-macos', 'warm-windows-pub', 'build-windows', 'build-linux'}),
@@ -727,13 +760,24 @@ class WorkflowContractsTest(unittest.TestCase):
         windows = next(s for s in jobs['build-windows']['steps']
                        if s.get('uses') == '$/.github/actions/flutter-setup')
         # The 2.1 GB SDK archive cancelled jobs during post-job save; download it
-        # instead and restore the main-warmed Windows pub cache read-only.
+        # instead and restore the main-warmed Windows pub cache read-only in the
+        # background while the SDK downloads, then run pub get + sqlite3 after wait.
         self.assertEqual(windows['with']['cache'], 'false')
         self.assertEqual(windows['with']['pub-cache'], 'false')
-        win_restore = next(s for s in jobs['build-windows']['steps']
-                           if s.get('name') == 'Restore Windows pub cache')
+        self.assertEqual(windows['with']['run-pub-get'], 'false')
+        win_steps = jobs['build-windows']['steps']
+        win_restore_idx = next(i for i, s in enumerate(win_steps)
+                               if s.get('name') == 'Restore Windows pub cache')
+        win_restore = win_steps[win_restore_idx]
         self.assertEqual(win_restore['uses'], 'actions/cache/restore@v6.1.0')
         self.assertIn('windows-pub-v1-', win_restore['with']['key'])
+        self.assertTrue(win_restore['background'])
+        wait_idx = next(i for i, s in enumerate(win_steps) if 'wait' in s)
+        self.assertIn(win_restore['id'], win_steps[wait_idx]['wait'])
+        pub_get_idx = next(i for i, s in enumerate(win_steps)
+                           if 'flutter pub get' in s.get('run', ''))
+        self.assertGreater(pub_get_idx, wait_idx)
+        self.assertIn('scripts/cache_sqlite3_native_assets.sh windows-x64', win_steps[pub_get_idx]['run'])
 
     def test_background_steps_are_joined_before_their_consumers(self):
         # Setup steps overlap via `background: true`; a later `wait:` in the
@@ -887,6 +931,24 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertNotEqual(expected_win_key, lf_win_key)
         self.assertEqual(prefixes['warm_windows_pub'], [expected_win_key])
 
+        # Windows Go cache: warm-windows-go and go-test (windows) run on Windows
+        # without .gitattributes, so actions/setup-go hashes CRLF go.sum bytes.
+        self.assertTrue(jobs['warm-windows-go']['runs-on'].startswith('windows-'))
+        warm_go = next(s for s in jobs['warm-windows-go']['steps']
+                       if s.get('uses', '').startswith('actions/setup-go@'))
+        self.assertEqual(warm_go['with']['go-version-file'], 'remote/monkeymux/go.mod')
+        self.assertEqual(warm_go['with']['cache-dependency-path'], 'remote/monkeymux/go.sum')
+        go_version = cache_probe.go_version_from_mod(ROOT)
+        self.assertTrue(go_version)
+        go_sum_crlf = cache_probe.github_hash_files(ROOT, ['remote/monkeymux/go.sum'], crlf=True)
+        go_sum_lf = cache_probe.github_hash_files(ROOT, ['remote/monkeymux/go.sum'], crlf=False)
+        self.assertNotEqual(go_sum_crlf, go_sum_lf)
+        self.assertEqual(
+            prefixes['warm_windows_go'],
+            [f'setup-go-Windows-x64-go-{go_version}-{go_sum_crlf}'],
+        )
+        hashed_paths.update({'remote/monkeymux/go.mod', 'remote/monkeymux/go.sum'})
+
         # Apple compilation and SPM workspace caches (LF checkout on macOS ARM64).
         for platform, target in [('ios', 'warm_ios'), ('macos', 'warm_macos')]:
             with self.subTest(platform=platform):
@@ -999,7 +1061,10 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
         import ci_cache_probe as cache_probe
 
         prefixes = cache_probe.required_cache_prefixes(ROOT, '3.47.4')
-        self.assertEqual(set(prefixes.keys()), {'warm_ios', 'warm_macos', 'warm_windows_pub'})
+        self.assertEqual(
+            set(prefixes.keys()),
+            {'warm_ios', 'warm_macos', 'warm_windows_pub', 'warm_windows_go'},
+        )
         for key in prefixes['warm_ios']:
             self.assertIn('-3.47.4-', key)
             self.assertTrue(key.endswith('-'))
@@ -1007,6 +1072,15 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
             self.assertIn('-3.47.4-', key)
             self.assertTrue(key.endswith('-'))
         self.assertTrue(prefixes['warm_windows_pub'][0].startswith('windows-pub-v1-3.47.4-'))
+        self.assertTrue(prefixes['warm_windows_go'][0].startswith('setup-go-Windows-x64-go-'))
+
+        # go_version_from_mod prefers `toolchain goX.Y.Z` and falls back to `go X.Y`.
+        with tempfile.TemporaryDirectory() as temp:
+            tmp = Path(temp)
+            (tmp / 'a.mod').write_text('module m\ngo 1.26.0\ntoolchain go1.26.9\n')
+            (tmp / 'b.mod').write_text('module m\ngo 1.25.1\n')
+            self.assertEqual(cache_probe.go_version_from_mod(tmp, 'a.mod'), '1.26.9')
+            self.assertEqual(cache_probe.go_version_from_mod(tmp, 'b.mod'), '1.25.1')
 
         # github_hash_files normalizes line endings deterministically regardless
         # of host checkout EOL style.
@@ -1042,7 +1116,15 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
             return _FakeResp(0)
 
         result = cache_probe.probe(ROOT, '3.47.4', 'owner/repo', 'tok', urlopen=fake_urlopen)
-        self.assertEqual(result, {'warm_ios': False, 'warm_macos': True, 'warm_windows_pub': True})
+        self.assertEqual(
+            result,
+            {
+                'warm_ios': False,
+                'warm_macos': True,
+                'warm_windows_pub': True,
+                'warm_windows_go': True,
+            },
+        )
 
         # Missing token fails open cleanly with exit 0 and all false.
         with tempfile.TemporaryDirectory() as temp:
@@ -1054,7 +1136,10 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
                      'GH_TOKEN': '', 'GITHUB_OUTPUT': str(out)},
             )
             self.assertIn('::warning::', proc.stdout)
-            self.assertEqual(out.read_text(), 'warm_ios=false\nwarm_macos=false\nwarm_windows_pub=false\n')
+            self.assertEqual(
+                out.read_text(),
+                'warm_ios=false\nwarm_macos=false\nwarm_windows_pub=false\nwarm_windows_go=false\n',
+            )
 
     def test_run_script_tests_discovers_parallel_suites_and_propagates_failures(self):
         import run_script_tests as runner

@@ -10,7 +10,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -137,6 +137,7 @@ jobs:
       warm_ios: ${{ steps.probe.outputs.warm_ios }}
       warm_macos: ${{ steps.probe.outputs.warm_macos }}
       warm_windows_pub: ${{ steps.probe.outputs.warm_windows_pub }}
+      warm_windows_go: ${{ steps.probe.outputs.warm_windows_go }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -145,6 +146,8 @@ jobs:
             pubspec.lock
             ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved
             macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved
+            remote/monkeymux/go.mod
+            remote/monkeymux/go.sum
             scripts/ci_cache_probe.py
           sparse-checkout-cone-mode: false
 
@@ -214,6 +217,12 @@ jobs:
         with:
           go-version-file: remote/monkeymux/go.mod
           cache-dependency-path: remote/monkeymux/go.sum
+
+      # Prevent cmd/go's 5-day GOCACHE trim from evicting entries restored from
+      # an older cache archive before the cross-compilation loop reuses them.
+      - name: Refresh restored Go build cache timestamps
+        if: steps.monkeymux-ready.outputs.ready != 'true'
+        run: find "$(go env GOCACHE)" -type f -exec touch -c {} + 2>/dev/null || true
 
       - name: Build assets
         if: steps.monkeymux-ready.outputs.ready != 'true'
@@ -571,6 +580,12 @@ jobs:
           go-version-file: remote/monkeymux/go.mod
           cache-dependency-path: remote/monkeymux/go.sum
 
+      # Prevent cmd/go's 5-day GOCACHE trim from deleting -race / cross-GOOS
+      # entries when go vet runs first on a cache archive older than 5 days.
+      - name: Refresh restored Go build cache timestamps
+        if: matrix.name == 'linux'
+        run: find "$(go env GOCACHE)" -type f -exec touch -c {} + 2>/dev/null || true
+
       - name: Wait for MonkeyMux assets
         wait: monkeymux-download
 
@@ -909,6 +924,7 @@ jobs:
           export FLUTTER_XCODE_COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
           export FLUTTER_XCODE_COMPILATION_CACHE_CAS_PATH="$HOME/Library/Caches/monkeyssh-xcode"
           export FLUTTER_XCODE_COMPILATION_CACHE_LIMIT_SIZE=2560
+          export FLUTTER_XCODE_DEBUG_INFORMATION_FORMAT=dwarf
           flutter build ios --verbose \
             --flavor production \
             --release \
@@ -1014,6 +1030,7 @@ jobs:
           export FLUTTER_XCODE_COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
           export FLUTTER_XCODE_COMPILATION_CACHE_CAS_PATH="$HOME/Library/Caches/monkeyssh-xcode"
           export FLUTTER_XCODE_COMPILATION_CACHE_LIMIT_SIZE=4096
+          export FLUTTER_XCODE_DEBUG_INFORMATION_FORMAT=dwarf
           flutter build macos --release --no-tree-shake-icons --verbose \
             2>&1 | tee "$RUNNER_TEMP/macos-build.log"
 
@@ -1087,6 +1104,41 @@ jobs:
           path: ~/AppData/Local/Pub/Cache
           key: ${{ steps.win-pub-cache.outputs.cache-primary-key }}
 
+  # Warm the Windows Go module/build cache on push to main when go.mod/go.sum
+  # moved or the main cache is missing, so PR and merge_group `go-test` runs
+  # hit on refs/heads/main instead of missing and writing throwaway caches.
+  warm-windows-go:
+    name: Warm Windows Go Cache
+    needs: [changes, cache-probe]
+    if: >-
+      !cancelled() &&
+      needs.changes.result == 'success' &&
+      (needs.cache-probe.result == 'success' || needs.cache-probe.result == 'skipped') &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      needs.cache-probe.outputs.warm_windows_go == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+        working-directory: remote/monkeymux
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: remote/monkeymux/go.mod
+          cache-dependency-path: remote/monkeymux/go.sum
+
+      - name: Warm Windows Go module and build cache
+        run: |
+          go mod download
+          CGO_ENABLED=0 go vet ./...
+          CGO_ENABLED=0 go test -run='^$' ./...
+
   build-windows:
     name: Build Windows
     needs: [changes, monkeymux-assets]
@@ -1121,10 +1173,12 @@ jobs:
         background: true
         run: node --test test/scripts/agent_usage_windows_test.cjs
 
-      # Read-only restore of the main-warmed Windows pub cache (~3-5s) so both
-      # pull_request and merge_group avoid ~62s uncached `flutter pub get` and
-      # never pay a ~2m45s post-job save.
+      # Read-only restore of the main-warmed Windows pub cache runs in the
+      # background while flutter-setup downloads the ~2.1 GB SDK, hiding the
+      # ~40s Windows cache unpack behind the SDK download.
       - name: Restore Windows pub cache
+        id: win-pub-cache
+        background: true
         uses: actions/cache/restore@v6.1.0
         with:
           path: ~/AppData/Local/Pub/Cache
@@ -1134,15 +1188,21 @@ jobs:
       - uses: $/.github/actions/flutter-setup
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
-          sqlite-targets: windows-x64
           # The ~2.1 GB SDK archive cancelled otherwise successful jobs during
           # post-job save; download the SDK instead, and rely on the read-only
-          # Windows pub cache restored above.
+          # Windows pub cache restoring in the background above.
           cache: 'false'
           pub-cache: 'false'
+          run-pub-get: 'false'
 
-      - name: Wait for MonkeyMux assets and the Node test
-        wait: [monkeymux-download, windows-node-test]
+      - name: Wait for pub cache, MonkeyMux assets and the Node test
+        wait: [win-pub-cache, monkeymux-download, windows-node-test]
+
+      - name: Install dependencies and cache SQLite native assets
+        shell: bash
+        run: |
+          flutter pub get
+          scripts/cache_sqlite3_native_assets.sh windows-x64
 
       # Batch whole-file and name-filtered Windows-only tests into two
       # invocations to avoid redundant Dart VM and test harness cold starts.
@@ -1218,7 +1278,7 @@ jobs:
   ci:
     name: CI
     if: ${{ always() && !cancelled() }}
-    needs: [changes, cache-probe, monkeymux-assets, check, tooling, test, terminal-test, esctest, go-test, functions-test, build-android, build-ios, build-macos, warm-windows-pub, build-windows, build-linux]
+    needs: [changes, cache-probe, monkeymux-assets, check, tooling, test, terminal-test, esctest, go-test, functions-test, build-android, build-ios, build-macos, warm-windows-pub, warm-windows-go, build-windows, build-linux]
     runs-on: ubicloud-standard-4
     timeout-minutes: 2
     steps:
@@ -1238,6 +1298,7 @@ jobs:
           IOS_RESULT: ${{ needs.build-ios.result }}
           MACOS_RESULT: ${{ needs.build-macos.result }}
           WARM_WINDOWS_PUB_RESULT: ${{ needs.warm-windows-pub.result }}
+          WARM_WINDOWS_GO_RESULT: ${{ needs.warm-windows-go.result }}
           WINDOWS_RESULT: ${{ needs.build-windows.result }}
           LINUX_RESULT: ${{ needs.build-linux.result }}
         run: |
@@ -1257,6 +1318,7 @@ jobs:
             "build-ios:$IOS_RESULT" \
             "build-macos:$MACOS_RESULT" \
             "warm-windows-pub:$WARM_WINDOWS_PUB_RESULT" \
+            "warm-windows-go:$WARM_WINDOWS_GO_RESULT" \
             "build-windows:$WINDOWS_RESULT" \
             "build-linux:$LINUX_RESULT"; do
             name="${name_result%%:*}"

@@ -237,8 +237,59 @@ class DeploymentContractsTest(unittest.TestCase):
         self.assertNotIn('push', firebase.get('on', firebase.get('true')))
         groups = [job['with']['deployment-concurrency-group'] for job in jobs.values() if 'uses' in job]
         self.assertEqual(len(groups), len(set(groups)))
-        self.assertNotEqual(jobs['build-android']['with']['monkeymux-assets-artifact-name'],
-                            jobs['build-ios']['with']['monkeymux-assets-artifact-name'])
+        # deploy-private builds MonkeyMux assets once and shares the artifact
+        # across build-android and build-ios.
+        self.assertIn('monkeymux-assets', jobs)
+        upload = next(
+            s for s in jobs['monkeymux-assets']['steps']
+            if s.get('uses', '').startswith('actions/upload-artifact@')
+        )
+        shared_artifact = upload['with']['name']
+        for platform in ['android', 'ios']:
+            self.assertEqual(jobs[f'build-{platform}']['needs'], ['compute-version', 'monkeymux-assets'])
+            self.assertEqual(jobs[f'build-{platform}']['with']['monkeymux-assets-artifact-name'], shared_artifact)
+            self.assertTrue(jobs[f'build-{platform}']['with']['monkeymux-assets-reuse-existing'])
+        # Android source deploy builds use ubicloud-standard-8.
+        self.assertEqual(jobs['build-android']['with']['android-runner'], 'ubicloud-standard-8')
+        self.assertEqual(
+            self.workflows['release.yml']['jobs']['deploy']['with']['android-runner'],
+            'ubicloud-standard-8',
+        )
+        self.assertEqual(
+            self.workflows['preview-deploy.yml']['jobs']['deploy']['with']['android-runner'],
+            'ubicloud-standard-8',
+        )
+
+    def test_build_deploy_skips_monkeymux_when_reusing_artifacts_and_preserves_source_sha(self):
+        jobs = self.workflows['build-deploy.yml']['jobs']
+        mm_if = jobs['monkeymux-assets']['if']
+        self.assertIn('!inputs.monkeymux-assets-reuse-existing', mm_if)
+        self.assertIn("inputs.android-reuse-aab-artifact-name == ''", mm_if)
+        self.assertIn("inputs.ios-reuse-ipa-artifact-name == ''", mm_if)
+        for platform in ['android', 'ios']:
+            job = jobs[f'build-{platform}']
+            self.assertIn('!cancelled()', job['if'])
+            self.assertIn("needs.validate-build-inputs.result == 'success'", job['if'])
+            self.assertIn(
+                "(needs.monkeymux-assets.result == 'success' || needs.monkeymux-assets.result == 'skipped')",
+                job['if'],
+            )
+            expected_sha = (
+                f'${{{{ inputs.{platform}-reuse-source-sha || '
+                f'needs.monkeymux-assets.outputs.{platform}-source-sha || '
+                f'inputs.source-ref || github.sha }}}}'
+            )
+            self.assertEqual(job['env']['SOURCE_SHA'], expected_sha)
+            self.assertEqual(job['outputs']['source-sha'], expected_sha)
+
+    def test_sync_metadata_has_non_cancelling_concurrency_and_deploy_command_prefilters(self):
+        sync = self.workflows['sync-metadata.yml']
+        self.assertEqual(sync['concurrency']['group'], 'sync-metadata')
+        self.assertFalse(sync['concurrency']['cancel-in-progress'])
+        dispatch = self.workflows['preview-deploy-command.yml']['jobs']['dispatch']
+        self.assertIn("contains(github.event.comment.body, '/deploy')", dispatch['if'])
+        script = next(s for s in dispatch['steps'] if s.get('uses', '').startswith('actions/github-script@'))
+        self.assertIn("commandBody !== '/deploy'", script['with']['script'])
 
     def test_platform_previews_start_on_same_event_and_use_same_version_function(self):
         for name in ['preview.yml', 'preview-ios.yml']:

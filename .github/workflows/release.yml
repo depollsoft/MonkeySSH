@@ -170,6 +170,7 @@ jobs:
       build-codename: ${{ needs.compute-version.outputs.build-codename }}
       build-ios: ${{ needs.compute-version.outputs.release-ios == 'true' }}
       build-android: ${{ needs.compute-version.outputs.release-android == 'true' }}
+      android-runner: ubicloud-standard-8
       enable-diagnostics: ${{ needs.compute-version.outputs.channel == 'internal' }}
       flavor: production
       deploy-ios-to: ${{ needs.compute-version.outputs.release-ios == 'true' && (needs.compute-version.outputs.channel == 'production' && 'appstore' || 'testflight') || 'none' }}
