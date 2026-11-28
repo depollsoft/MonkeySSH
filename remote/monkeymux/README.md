@@ -370,7 +370,8 @@ report with the same time as the owner's last one is taken unless the window
 has taken that exact report already, so a program can clear and report a new
 command within one second, while output that is shown again cannot undo what
 followed it. A clear is always taken. An owner gets 8 different reports per
-second, and a report body can be 4087 bytes.
+second, and a report body can be 4087 bytes. A command is taken only when
+MonkeyMux's own report of it, for the longest process ID, fits in that too.
 
 MonkeyMux implements the [Program Status Protocol](https://superlogical.com/rex/docs/build/program-status)
 (OSC 7501, revision 0.4) as each window's terminal. It answers the `OSC 7501 ; ?`

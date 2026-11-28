@@ -645,17 +645,15 @@ func TestProgramResumeBoundsReportsPerSecond(t *testing.T) {
 	}
 }
 
-// A report as long as the limit allows survives every way a PTY can split it,
-// and the helper's own report of a command is never longer than the report
-// the command came from.
+// A report as long as the limit allows survives every way a PTY can split it.
 func TestProgramResumeLongestReportSurvivesAnySplit(t *testing.T) {
 	self := os.Getpid()
-	prefix := fmt.Sprintf("pid=%d:time=%d:argv=%s,", self, time.Now().Unix(), programResumeText("nvim"))
+	now := time.Now().Unix()
+	prefix := fmt.Sprintf("pid=%d:time=%d:argv=%s:pad=", self, now, programResumeText("nvim"))
 	room := programResumeMaxBodyBytes - len(prefix) - len(":mac=") - programResumeMacHexSize
-	body := prefix + strings.Repeat("QUFB", room/4)
-	signed := signedProgramResume(body, programResumeTestToken)
-	if len(signed) > programResumeMaxBodyBytes || len(signed) < programResumeMaxBodyBytes-4 {
-		t.Fatalf("test body is %d bytes, want just under %d", len(signed), programResumeMaxBodyBytes)
+	signed := signedProgramResume(prefix+strings.Repeat("A", room), programResumeTestToken)
+	if len(signed) != programResumeMaxBodyBytes {
+		t.Fatalf("test body is %d bytes, want %d", len(signed), programResumeMaxBodyBytes)
 	}
 	sequence := programResumeOsc(signed)
 	for _, split := range []int{1, 2, len(sequence) / 2, len(sequence) - 2, len(sequence) - 1} {
@@ -666,31 +664,62 @@ func TestProgramResumeLongestReportSurvivesAnySplit(t *testing.T) {
 			t.Fatalf("split at %d of %d: the report was lost", split, len(sequence))
 		}
 	}
+	over := signedProgramResume(prefix+strings.Repeat("A", room+1), programResumeTestToken)
+	window := &muxWindow{programResumeToken: programResumeTestToken}
+	window.observeTerminalMetadataLocked([]byte(programResumeOsc(over)))
+	if got := window.programResumeCandidatesLocked(); len(got) != 0 {
+		t.Fatal("a report over the limit was taken")
+	}
+}
 
-	// 255 ten-byte arguments fit unpadded; padded they would not.
+// A command is taken only when the helper that starts it again can report it
+// too, whatever pid the helper gets and with or without padding.
+func TestProgramResumeCommandsFitTheHelpersReport(t *testing.T) {
+	self := os.Getpid()
+	const longestPid = 1<<31 - 1
+	later := time.Unix(99999999999, 0)
+	fixed := programResumeLongestReportBytes([]string{"nvim", ""}, "")
+	// The second argument's unpadded base64 fills the body exactly.
+	fits := []string{"nvim", strings.Repeat("a", (programResumeMaxBodyBytes-fixed)/4*3)}
+	if size := programResumeLongestReportBytes(fits, ""); size > programResumeMaxBodyBytes || size < programResumeMaxBodyBytes-3 {
+		t.Fatalf("test command needs %d bytes, want just under %d", size, programResumeMaxBodyBytes)
+	}
+	tooLong := []string{"nvim", fits[1] + "aaa"}
+	report := func(arguments []string) []programResumeCandidate {
+		raw := make([]string, len(arguments))
+		for index, argument := range arguments {
+			raw[index] = base64.RawStdEncoding.EncodeToString([]byte(argument))
+		}
+		window := &muxWindow{programResumeToken: programResumeTestToken}
+		reportProgramResume(window, programResumeBodyNow(self, 0, "argv="+strings.Join(raw, ",")))
+		return window.programResumeCandidatesLocked()
+	}
+	if got := report(fits); len(got) != 1 {
+		t.Fatal("a command the helper can report was not taken")
+	}
+	if programResumeReport(longestPid, later, programResumeLaunch{Argv: fits}, programResumeTestToken) == "" {
+		t.Fatal("the helper could not report a command that was taken")
+	}
+	// With this pid the program's own report is within the limit, but the
+	// helper's could be over it.
+	if got := report(tooLong); len(got) != 0 {
+		t.Fatal("a command the helper might not be able to report was taken")
+	}
+	if programResumeReport(longestPid, later, programResumeLaunch{Argv: tooLong}, programResumeTestToken) != "" {
+		t.Fatal("the test's longer command still fits the helper's report")
+	}
+
+	// 255 ten-byte arguments fit; with padding they would not.
 	arguments := []string{"nvim"}
 	for index := 0; index < 255; index++ {
 		arguments = append(arguments, fmt.Sprintf("argument%02d", index%100))
 	}
-	raw := make([]string, len(arguments))
-	for index, argument := range arguments {
-		raw[index] = base64.RawStdEncoding.EncodeToString([]byte(argument))
+	if got := report(arguments); len(got) != 1 || !reflect.DeepEqual(got[0].state.Argv, arguments) {
+		t.Fatal("a long command was not taken")
 	}
-	reported := signedProgramResume(
-		fmt.Sprintf("pid=%d:time=%d:argv=%s", self, time.Now().Unix(), strings.Join(raw, ",")),
-		programResumeTestToken,
-	)
-	if len(reported) > programResumeMaxBodyBytes {
-		t.Fatalf("test report is %d bytes, over the limit", len(reported))
-	}
-	again := programResumeReport(self, time.Now(), programResumeLaunch{Argv: arguments}, programResumeTestToken)
+	again := programResumeReport(longestPid, later, programResumeLaunch{Argv: arguments}, programResumeTestToken)
 	if again == "" {
 		t.Fatal("the helper could not report a command that a program could")
-	}
-	window := &muxWindow{programResumeToken: programResumeTestToken}
-	window.observeTerminalMetadataLocked([]byte(again))
-	if got := window.programResumeCandidatesLocked(); len(got) != 1 || !reflect.DeepEqual(got[0].state.Argv, arguments) {
-		t.Fatal("the helper's report of a long command was not taken")
 	}
 }
 

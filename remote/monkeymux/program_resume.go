@@ -297,7 +297,27 @@ func parseProgramResumeBody(
 	if !isProgramResumeProgram(record.argv[0]) {
 		return rejected()
 	}
+	// The helper that starts the command again reports it for its own pid.
+	// A command that would not fit then could be resumed only once.
+	if programResumeLongestReportBytes(record.argv, record.cwd) > programResumeMaxBodyBytes {
+		return rejected()
+	}
 	return pid, record, programResumeAccepted
+}
+
+// programResumeLongestReportBytes is the size of the longest body
+// programResumeReport writes for a command: with the longest pid the parser
+// takes and a time one digit longer than today's.
+func programResumeLongestReportBytes(argv []string, cwd string) int {
+	const longestPid, longestTime = 10, 11
+	size := len("pid=") + longestPid + len(":time=") + longestTime + len(":argv=") + len(argv) - 1
+	for _, argument := range argv {
+		size += base64.RawStdEncoding.EncodedLen(len(argument))
+	}
+	if cwd != "" {
+		size += len(":cwd=") + base64.RawStdEncoding.EncodedLen(len(cwd))
+	}
+	return size + len(":mac=") + programResumeMacHexSize
 }
 
 func isProgramResumeKey(key string) bool {
