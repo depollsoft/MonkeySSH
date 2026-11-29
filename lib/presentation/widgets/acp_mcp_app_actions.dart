@@ -304,16 +304,27 @@ Future<bool> openMcpUiExternalUrlWithConfirmation(
   return launchUrl(uri, mode: LaunchMode.externalApplication);
 }
 
+/// Maximum formatted character length shown in MCP UI confirmation dialogs.
+///
+/// Payloads exceeding this limit are rejected rather than truncated so a user
+/// can never approve undisplayed tool arguments or chat message content.
+const int kMcpUiMaxConfirmPayloadChars = 64 * 1024;
+
 /// Shows an explicit confirmation dialog before submitting [content] as a chat
 /// prompt from [attachment].
+///
+/// Rejects oversized messages that exceed [kMcpUiMaxConfirmPayloadChars]
+/// without showing an approval dialog so undisplayed content can never be
+/// authorized.
 Future<bool> confirmMcpUiSendMessage(
   BuildContext context, {
   required McpUiAttachment attachment,
   required List<AcpContentBlock> content,
 }) async {
+  final preview = _formatContentBlocksForConfirmation(content);
+  if (preview == null) return false;
   final scheme = Theme.of(context).colorScheme;
   final provenance = mcpUiAttachmentProvenance(attachment);
-  final preview = _formatContentBlocksPreview(content);
   final confirmed = await showDialog<bool>(
     context: context,
     builder: (dialogContext) => AlertDialog(
@@ -367,17 +378,23 @@ Future<bool> confirmMcpUiSendMessage(
 
 /// Shows an explicit confirmation dialog before invoking an MCP tool on
 /// [attachment]'s server.
+///
+/// Always displays the complete formatted [arguments] without truncation.
+/// Rejects oversized requests that exceed [kMcpUiMaxConfirmPayloadChars]
+/// without showing an approval dialog so undisplayed arguments can never be
+/// executed.
 Future<bool> confirmMcpUiCallTool(
   BuildContext context, {
   required McpUiAttachment attachment,
   required String toolName,
   required Map<String, Object?> arguments,
 }) async {
+  final formattedArgs = _formatToolArgumentsForConfirmation(arguments);
+  if (formattedArgs == null) return false;
   final scheme = Theme.of(context).colorScheme;
   final serverLabel = attachment.serverName?.trim().isNotEmpty == true
       ? attachment.serverName!.trim()
       : (attachment.serverId ?? 'MCP server');
-  final formattedArgs = _formatToolArgumentsPreview(arguments);
   final confirmed = await showDialog<bool>(
     context: context,
     builder: (dialogContext) => AlertDialog(
@@ -462,7 +479,7 @@ Future<void> showMcpUiResourceSourceSheet(
   );
 }
 
-String _formatContentBlocksPreview(List<AcpContentBlock> blocks) {
+String? _formatContentBlocksForConfirmation(List<AcpContentBlock> blocks) {
   final parts = <String>[];
   for (final block in blocks) {
     switch (block) {
@@ -483,13 +500,13 @@ String _formatContentBlocksPreview(List<AcpContentBlock> blocks) {
     }
   }
   final combined = parts.isEmpty ? '(empty message)' : parts.join('\n\n');
-  const maxPreviewChars = 4000;
-  return combined.length <= maxPreviewChars
-      ? combined
-      : '${combined.substring(0, maxPreviewChars - 1)}…';
+  if (combined.length > kMcpUiMaxConfirmPayloadChars) {
+    return null;
+  }
+  return combined;
 }
 
-String _formatToolArgumentsPreview(Map<String, Object?> arguments) {
+String? _formatToolArgumentsForConfirmation(Map<String, Object?> arguments) {
   if (arguments.isEmpty) {
     return '{}';
   }
@@ -500,8 +517,8 @@ String _formatToolArgumentsPreview(Map<String, Object?> arguments) {
   } on Object {
     encoded = arguments.toString();
   }
-  const maxPreviewChars = 4000;
-  return encoded.length <= maxPreviewChars
-      ? encoded
-      : '${encoded.substring(0, maxPreviewChars - 1)}…';
+  if (encoded.length > kMcpUiMaxConfirmPayloadChars) {
+    return null;
+  }
+  return encoded;
 }

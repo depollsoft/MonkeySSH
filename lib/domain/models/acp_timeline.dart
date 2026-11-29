@@ -1636,6 +1636,21 @@ AcpToolStatus _mcpUiStatusForEvent(McpUiToolEvent event) =>
       McpUiToolEventPhase.error => AcpToolStatus.failed,
     };
 
+AcpJsonMap? _resolveAcpMergedToolResult(
+  McpUiAttachment existing, {
+  AcpJsonMap? candidateResult,
+  AcpJsonMap? acpResult,
+}) {
+  // Proxy-backed tool results retain full MCP `structuredContent` and app-only
+  // `_meta`. Later ACP `tool_call_update` payloads may carry only a text
+  // summary, so never let an ACP completion overwrite an existing proxy
+  // result; newer proxy events replace it via `_mergeEventIntoAttachment`.
+  if (existing.hasProxyToolResult && existing.toolResult != null) {
+    return existing.toolResult;
+  }
+  return candidateResult ?? acpResult ?? existing.toolResult;
+}
+
 List<McpUiAttachment> _mergeToolCallAttachments({
   required List<McpUiAttachment> existing,
   required List<McpUiAttachment> incoming,
@@ -1649,7 +1664,8 @@ List<McpUiAttachment> _mergeToolCallAttachments({
       for (final item in existing)
         item.copyWith(
           toolInput: toolInput ?? item.toolInput,
-          toolResult: toolResult ?? item.toolResult,
+          toolResult: _resolveAcpMergedToolResult(item, acpResult: toolResult),
+          hasProxyToolResult: item.hasProxyToolResult,
           isCancelled: item.isCancelled || isCancelled,
         ),
     ]);
@@ -1668,7 +1684,12 @@ List<McpUiAttachment> _mergeToolCallAttachments({
           title: candidate.title.isNotEmpty ? candidate.title : item.title,
           toolName: item.toolName ?? candidate.toolName,
           toolInput: candidate.toolInput ?? toolInput ?? item.toolInput,
-          toolResult: candidate.toolResult ?? toolResult ?? item.toolResult,
+          toolResult: _resolveAcpMergedToolResult(
+            item,
+            candidateResult: candidate.toolResult,
+            acpResult: toolResult,
+          ),
+          hasProxyToolResult: item.hasProxyToolResult,
           inlineResource: candidate.inlineResource ?? item.inlineResource,
           isCancelled: item.isCancelled || candidate.isCancelled || isCancelled,
           isLegacyUiResource:
@@ -1682,7 +1703,8 @@ List<McpUiAttachment> _mergeToolCallAttachments({
       merged.add(
         item.copyWith(
           toolInput: toolInput ?? item.toolInput,
-          toolResult: toolResult ?? item.toolResult,
+          toolResult: _resolveAcpMergedToolResult(item, acpResult: toolResult),
+          hasProxyToolResult: item.hasProxyToolResult,
           isCancelled: item.isCancelled || isCancelled,
         ),
       );
@@ -1710,6 +1732,7 @@ McpUiAttachment _mergeEventIntoAttachment(
   toolName: event.toolName,
   toolInput: event.arguments ?? existing.toolInput,
   toolResult: event.result ?? existing.toolResult,
+  hasProxyToolResult: event.result != null || existing.hasProxyToolResult,
   inlineResource: incoming?.inlineResource ?? existing.inlineResource,
   isCancelled:
       existing.isCancelled ||

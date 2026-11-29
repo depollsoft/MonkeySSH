@@ -24,8 +24,11 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 final class _FakeMcpUiTransport implements AcpTransport {
   final _incoming = StreamController<List<int>>(sync: true);
   final List<Map<String, Object?>> sentMessages = <Map<String, Object?>>[];
+  final Map<String, Object> pendingPromptIds = <String, Object>{};
   Map<String, Object?>? readResourceResponse;
   Map<String, Object?>? callToolResponse;
+  bool holdPrompts = false;
+  int _forkCounter = 0;
   bool _closed = false;
 
   @override
@@ -47,7 +50,10 @@ final class _FakeMcpUiTransport implements AcpTransport {
           'id': id,
           'result': {
             'protocolVersion': 1,
-            'agentCapabilities': {'loadSession': true},
+            'agentCapabilities': {
+              'loadSession': true,
+              'sessionCapabilities': {'fork': const <String, Object?>{}},
+            },
           },
         });
       case 'session/new':
@@ -56,6 +62,25 @@ final class _FakeMcpUiTransport implements AcpTransport {
           'id': id,
           'result': {'sessionId': 'acp-session-1'},
         });
+      case 'session/fork':
+        _forkCounter++;
+        emit(<String, Object?>{
+          'jsonrpc': '2.0',
+          'id': id,
+          'result': {'sessionId': 'acp-session-fork-$_forkCounter'},
+        });
+      case 'session/prompt':
+        final params = msg['params']! as Map<String, Object?>;
+        final sessionId = params['sessionId']! as String;
+        if (holdPrompts) {
+          pendingPromptIds[sessionId] = id;
+        } else {
+          emit(<String, Object?>{
+            'jsonrpc': '2.0',
+            'id': id,
+            'result': {'stopReason': 'end_turn'},
+          });
+        }
       case kMcpUiResourcesReadMethod:
         emit(<String, Object?>{
           'jsonrpc': '2.0',
@@ -532,6 +557,328 @@ void main() {
       manager.clearMcpUiModelContext(key, 'app-1');
       expect(manager.mcpUiModelContexts(key), isEmpty);
       expect(manager.state.byKeyValue(key.value)!.mcpUiModelContexts, isEmpty);
+    });
+
+    test('preserves proxy structuredContent and _meta across all ACP completion merge branches', () {
+      const proxyResult = <String, Object?>{
+        'content': [
+          {'type': 'text', 'text': 'Proxy summary'},
+        ],
+        'structuredContent': {'tempF': 72, 'unit': 'F'},
+        '_meta': {'appOnlyToken': 'secret-view-data'},
+      };
+
+      // Branch 1: incoming ACP completion has no attachments (incoming.isEmpty).
+      final builderEmptyIncoming = AcpTimelineBuilder()
+        ..apply(
+          const AcpToolCallUpdate(
+            toolCallId: 'tc-branch-1',
+            isInitial: true,
+            title: 'Weather',
+            name: 'weather_card',
+            status: AcpToolStatus.inProgress,
+          ),
+        )
+        ..applyMcpUiToolEvent(
+          McpUiToolEvent(
+            eventId: 'evt-b1',
+            serverId: 'srv-1',
+            serverName: 'Weather',
+            toolName: 'weather_card',
+            phase: McpUiToolEventPhase.result,
+            resourceUri: 'ui://weather/card',
+            result: proxyResult,
+          ),
+        )
+        ..apply(
+          const AcpToolCallUpdate(
+            toolCallId: 'tc-branch-1',
+            status: AcpToolStatus.completed,
+            content: [
+              AcpToolContentBlock(
+                content: AcpTextContent('ACP text-only summary'),
+              ),
+            ],
+          ),
+        );
+      final entry1 =
+          builderEmptyIncoming.snapshot().entries.single as AcpToolCallEntry;
+      expect(entry1.mcpUiAttachments.single.toolResult, proxyResult);
+
+      // Branch 2: incoming ACP completion carries a matching resourceUri.
+      final builderMatched = AcpTimelineBuilder()
+        ..apply(
+          const AcpToolCallUpdate(
+            toolCallId: 'tc-branch-2',
+            isInitial: true,
+            title: 'Weather',
+            name: 'weather_card',
+            status: AcpToolStatus.inProgress,
+            meta: {
+              'ui': {'resourceUri': 'ui://weather/card'},
+            },
+          ),
+        )
+        ..applyMcpUiToolEvent(
+          McpUiToolEvent(
+            eventId: 'evt-b2',
+            serverId: 'srv-1',
+            serverName: 'Weather',
+            toolName: 'weather_card',
+            phase: McpUiToolEventPhase.result,
+            resourceUri: 'ui://weather/card',
+            result: proxyResult,
+          ),
+        )
+        ..apply(
+          const AcpToolCallUpdate(
+            toolCallId: 'tc-branch-2',
+            status: AcpToolStatus.completed,
+            meta: {
+              'ui': {'resourceUri': 'ui://weather/card'},
+            },
+            content: [
+              AcpToolContentBlock(
+                content: AcpTextContent('ACP text-only summary'),
+              ),
+            ],
+          ),
+        );
+      final entry2 =
+          builderMatched.snapshot().entries.single as AcpToolCallEntry;
+      expect(entry2.mcpUiAttachments.single.toolResult, proxyResult);
+
+      // Branch 3: incoming ACP completion carries a different resourceUri
+      // while existing server-backed attachment is preserved.
+      final builderUnmatched = AcpTimelineBuilder()
+        ..apply(
+          const AcpToolCallUpdate(
+            toolCallId: 'tc-branch-3',
+            isInitial: true,
+            title: 'Weather',
+            name: 'weather_card',
+            status: AcpToolStatus.inProgress,
+          ),
+        )
+        ..applyMcpUiToolEvent(
+          McpUiToolEvent(
+            eventId: 'evt-b3',
+            serverId: 'srv-1',
+            serverName: 'Weather',
+            toolName: 'weather_card',
+            phase: McpUiToolEventPhase.result,
+            resourceUri: 'ui://weather/card',
+            result: proxyResult,
+          ),
+        )
+        ..apply(
+          const AcpToolCallUpdate(
+            toolCallId: 'tc-branch-3',
+            status: AcpToolStatus.completed,
+            meta: {
+              'ui': {'resourceUri': 'ui://weather/other'},
+            },
+            content: [
+              AcpToolContentBlock(
+                content: AcpTextContent('ACP text-only summary'),
+              ),
+            ],
+          ),
+        );
+      final entry3 =
+          builderUnmatched.snapshot().entries.single as AcpToolCallEntry;
+      final serverBacked = entry3.mcpUiAttachments.firstWhere(
+        (item) => item.resourceUri == 'ui://weather/card',
+      );
+      expect(serverBacked.toolResult, proxyResult);
+
+      // Subsequent proxy result event DOES replace the earlier proxy result.
+      const updatedProxyResult = <String, Object?>{
+        'content': [
+          {'type': 'text', 'text': 'Updated proxy summary'},
+        ],
+        'structuredContent': {'tempF': 75},
+      };
+      builderMatched.applyMcpUiToolEvent(
+        McpUiToolEvent(
+          eventId: 'evt-b2',
+          serverId: 'srv-1',
+          serverName: 'Weather',
+          toolName: 'weather_card',
+          phase: McpUiToolEventPhase.result,
+          resourceUri: 'ui://weather/card',
+          result: updatedProxyResult,
+        ),
+      );
+      final entry2Updated =
+          builderMatched.snapshot().entries.single as AcpToolCallEntry;
+      expect(
+        entry2Updated.mcpUiAttachments.single.toolResult,
+        updatedProxyResult,
+      );
+    });
+
+    test('routes MCP UI events to originating forked session across overlapping prompts and delayed results', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final settings = SettingsService(db);
+      final recentSessions = AcpRecentSessionsService(settings);
+      final transport = _FakeMcpUiTransport()..holdPrompts = true;
+      final connector = _FakeBridgeConnector(transport);
+
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: recentSessions,
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final parentLaunch = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/workspace',
+      );
+      final parentKey = (parentLaunch as AcpSessionLaunchStarted).key;
+
+      final forkLaunch = await manager.forkSession(parentKey);
+      expect(forkLaunch, isA<AcpSessionLaunchStarted>());
+      final forkKey = (forkLaunch as AcpSessionLaunchStarted).key;
+
+      // Start overlapping prompts on BOTH parent and forked sessions.
+      final parentPromptFuture = manager.prompt(parentKey, const [
+        AcpTextContent('parent prompt'),
+      ]);
+      final forkPromptFuture = manager.prompt(forkKey, const [
+        AcpTextContent('fork prompt'),
+      ]);
+      await Future<void>.delayed(Duration.zero);
+
+      // Emit events carrying explicit sessionId for both overlapping prompts.
+      transport
+        ..emit(const {
+          'jsonrpc': '2.0',
+          'method': kMcpUiToolEventMethod,
+          'params': {
+            'eventId': 'evt-fork-overlap',
+            'sessionId': 'acp-session-fork-1',
+            'serverId': 'srv-fork',
+            'serverName': 'ForkServer',
+            'toolName': 'fork_tool',
+            'phase': 'input',
+            'resourceUri': 'ui://fork/view',
+            'arguments': {'owner': 'fork'},
+          },
+        })
+        ..emit(const {
+          'jsonrpc': '2.0',
+          'method': kMcpUiToolEventMethod,
+          'params': {
+            'eventId': 'evt-parent-overlap',
+            'sessionId': 'acp-session-1',
+            'serverId': 'srv-parent',
+            'serverName': 'ParentServer',
+            'toolName': 'parent_tool',
+            'phase': 'input',
+            'resourceUri': 'ui://parent/view',
+            'arguments': {'owner': 'parent'},
+          },
+        });
+      await Future<void>.delayed(Duration.zero);
+
+      final parentEntries = manager.state
+          .byKeyValue(parentKey.value)!
+          .timeline
+          .entries
+          .whereType<AcpToolCallEntry>()
+          .toList();
+      final forkEntries = manager.state
+          .byKeyValue(forkKey.value)!
+          .timeline
+          .entries
+          .whereType<AcpToolCallEntry>()
+          .toList();
+      expect(parentEntries, hasLength(1));
+      expect(
+        parentEntries.single.mcpUiAttachments.single.resourceUri,
+        'ui://parent/view',
+      );
+      expect(forkEntries, hasLength(1));
+      expect(
+        forkEntries.single.mcpUiAttachments.single.resourceUri,
+        'ui://fork/view',
+      );
+
+      // Finish both prompts so both sessions become idle.
+      for (final entry in transport.pendingPromptIds.entries) {
+        transport.emit(<String, Object?>{
+          'jsonrpc': '2.0',
+          'id': entry.value,
+          'result': const {'stopReason': 'end_turn'},
+        });
+      }
+      await Future.wait([parentPromptFuture, forkPromptFuture]);
+
+      // Select parent session, emit a legacy event WITHOUT sessionId whose
+      // input binds to parent, then switch selection to fork BEFORE the
+      // delayed result arrives: result must stay pinned to parent!
+      await manager.selectSession(parentKey);
+      transport.emit(const {
+        'jsonrpc': '2.0',
+        'method': kMcpUiToolEventMethod,
+        'params': {
+          'eventId': 'evt-delayed-legacy',
+          'serverId': 'srv-parent',
+          'serverName': 'ParentServer',
+          'toolName': 'delayed_tool',
+          'phase': 'input',
+          'resourceUri': 'ui://parent/delayed',
+          'arguments': {'step': 1},
+        },
+      });
+      await Future<void>.delayed(Duration.zero);
+
+      await manager.selectSession(forkKey);
+      transport.emit(const {
+        'jsonrpc': '2.0',
+        'method': kMcpUiToolEventMethod,
+        'params': {
+          'eventId': 'evt-delayed-legacy',
+          'serverId': 'srv-parent',
+          'serverName': 'ParentServer',
+          'toolName': 'delayed_tool',
+          'phase': 'result',
+          'resourceUri': 'ui://parent/delayed',
+          'result': {
+            'content': [
+              {'type': 'text', 'text': 'Delayed done'},
+            ],
+          },
+        },
+      });
+      await Future<void>.delayed(Duration.zero);
+
+      final parentAfter = manager.state
+          .byKeyValue(parentKey.value)!
+          .timeline
+          .entries
+          .whereType<AcpToolCallEntry>()
+          .toList();
+      final forkAfter = manager.state
+          .byKeyValue(forkKey.value)!
+          .timeline
+          .entries
+          .whereType<AcpToolCallEntry>()
+          .toList();
+      expect(parentAfter, hasLength(2));
+      final delayedEntry = parentAfter.firstWhere(
+        (e) => e.mcpUiAttachments.any(
+          (a) => a.resourceUri == 'ui://parent/delayed',
+        ),
+      );
+      expect(delayedEntry.status, AcpToolStatus.completed);
+      expect(delayedEntry.mcpUiAttachments.single.toolResult, isNotNull);
+      // Fork did NOT steal the delayed result.
+      expect(forkAfter, hasLength(1));
     });
   });
 }

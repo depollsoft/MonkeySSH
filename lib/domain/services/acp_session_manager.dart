@@ -886,25 +886,60 @@ class AcpSessionManager {
     ]);
   }
 
-  bool _shouldHandleMcpUiEvent(_SessionController controller) {
+  bool _shouldHandleMcpUiEvent(
+    _SessionController controller,
+    McpUiToolEvent event,
+  ) {
+    final attachment = controller.attachment;
+    final eventSessionId = event.sessionId;
+    if (eventSessionId != null && eventSessionId.isNotEmpty) {
+      final matches = controller.state.key.acpSessionId == eventSessionId;
+      if (matches) {
+        attachment.bindMcpUiEventOwner(
+          event.eventId,
+          controller.state.key.value,
+        );
+      }
+      return matches;
+    }
+
+    final boundOwnerKey = attachment.mcpUiEventOwner(event.eventId);
+    if (boundOwnerKey != null) {
+      return controller.state.key.value == boundOwnerKey;
+    }
+
     final siblings = _controllers.values
         .where(
           (candidate) =>
               !candidate._disposed &&
-              identical(candidate.attachment, controller.attachment) &&
+              identical(candidate.attachment, attachment) &&
               candidate.state.attached,
         )
         .toList(growable: false);
-    if (siblings.length <= 1) return true;
-    final activePrompt = siblings.firstWhereOrNull(
-      (candidate) => candidate.state.promptStatus != AcpPromptStatus.idle,
-    );
-    if (activePrompt != null) return identical(activePrompt, controller);
-    final selected = siblings.firstWhereOrNull(
-      (candidate) => candidate.state.key.value == _selectedKeyValue,
-    );
-    if (selected != null) return identical(selected, controller);
-    return identical(siblings.first, controller);
+    if (siblings.isEmpty) return false;
+    final _SessionController owner;
+    if (siblings.length == 1) {
+      owner = siblings.first;
+    } else {
+      final activePrompts = siblings
+          .where(
+            (candidate) => candidate.state.promptStatus != AcpPromptStatus.idle,
+          )
+          .toList(growable: false);
+      final selectedActive = activePrompts.firstWhereOrNull(
+        (candidate) => candidate.state.key.value == _selectedKeyValue,
+      );
+      final selected = siblings.firstWhereOrNull(
+        (candidate) => candidate.state.key.value == _selectedKeyValue,
+      );
+      owner =
+          selectedActive ??
+          activePrompts.firstOrNull ??
+          selected ??
+          siblings.first;
+    }
+    attachment.bindMcpUiEventOwner(event.eventId, owner.state.key.value);
+    return identical(owner, controller);
   }
 
   /// Completes an `agent` sign-in [method] on [key]'s live connection.
@@ -1952,16 +1987,31 @@ class _BridgeAttachment {
        _initialization = initialization,
        _capabilityService = capabilityService;
 
+  static const int _maxMcpUiEventOwners = 512;
+
   final AcpBridgeKey bridgeKey;
   final String providerId;
   final AcpBridgeSession _session;
   final Future<AcpClientCapabilityService> Function() _capabilityServiceFactory;
+  final LinkedHashMap<String, String> _mcpUiEventOwners =
+      LinkedHashMap<String, String>();
   int _refCount = 0;
   AcpInitializeResult? _initialization;
   Future<AcpInitializeResult>? _initializeFuture;
   Future<void>? _closeFuture;
   AcpClientCapabilityService? _capabilityService;
   var _terminated = false;
+
+  String? mcpUiEventOwner(String eventId) => _mcpUiEventOwners[eventId];
+
+  void bindMcpUiEventOwner(String eventId, String controllerKeyValue) {
+    if (_mcpUiEventOwners[eventId] == controllerKeyValue) return;
+    _mcpUiEventOwners.remove(eventId);
+    _mcpUiEventOwners[eventId] = controllerKeyValue;
+    while (_mcpUiEventOwners.length > _maxMcpUiEventOwners) {
+      _mcpUiEventOwners.remove(_mcpUiEventOwners.keys.first);
+    }
+  }
 
   AcpClient get client => _session.client;
   Stream<AcpSessionNotification> get notifications => client.updates;
@@ -2946,7 +2996,7 @@ class _SessionController {
   }
 
   void _onMcpUiToolEvent(McpUiToolEvent event) {
-    if (_disposed || !_manager._shouldHandleMcpUiEvent(this)) return;
+    if (_disposed || !_manager._shouldHandleMcpUiEvent(this, event)) return;
     _applyReceivedSessionUpdates();
     (_loadingTimelineBuilder ?? _timelineBuilder).applyMcpUiToolEvent(
       event,

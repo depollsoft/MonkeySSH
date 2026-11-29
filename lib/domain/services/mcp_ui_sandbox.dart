@@ -231,6 +231,38 @@ String injectMcpUiCspIntoHtml(String guestHtml, McpUiCsp csp) {
   return '${guestHtml.substring(0, insertAt)}$injected${guestHtml.substring(insertAt)}';
 }
 
+/// Builds the outer host-shell Content Security Policy header value derived
+/// from the sanitized guest [csp] policy.
+///
+/// Because `<iframe srcdoc="...">` inherits its parent document's CSP and can
+/// only further restrict (never relax) inherited directives, the host shell
+/// derives its `connect-src`, `img-src`, and `base-uri` directives from the
+/// sanitized guest [csp] while keeping `object-src 'none'`,
+/// `form-action 'none'`, and the opaque-origin iframe sandbox intact.
+String buildMcpUiHostShellCspHeader(McpUiCsp csp) {
+  final connectDomains = sanitizeMcpUiCspDomains(csp.connectDomains);
+  final resourceDomains = sanitizeMcpUiCspDomains(csp.resourceDomains);
+  final baseUriDomains = sanitizeMcpUiCspDomains(csp.baseUriDomains);
+
+  final resourceSuffix = resourceDomains.isEmpty
+      ? ''
+      : ' ${resourceDomains.join(' ')}';
+  final connectValue = connectDomains.isEmpty
+      ? "'none'"
+      : connectDomains.join(' ');
+  final baseUriValue = baseUriDomains.isEmpty
+      ? "'none'"
+      : baseUriDomains.join(' ');
+
+  return <String>[
+    'connect-src $connectValue',
+    'img-src data: blob:$resourceSuffix',
+    "object-src 'none'",
+    'base-uri $baseUriValue',
+    "form-action 'none'",
+  ].join('; ');
+}
+
 /// Builds the outer sandboxed host-shell HTML document that mounts [guestHtml]
 /// inside an opaque-origin `<iframe sandbox="allow-scripts allow-forms"
 /// referrerpolicy="no-referrer" srcdoc="...">`.
@@ -246,6 +278,7 @@ String buildMcpUiHostShellHtml({
 }) {
   final securedGuest = injectMcpUiCspIntoHtml(guestHtml, csp);
   final escapedSrcdoc = _escapeHtmlAttribute(securedGuest);
+  final hostCsp = _escapeHtmlAttribute(buildMcpUiHostShellCspHeader(csp));
   final colorScheme = isDarkTheme ? 'dark' : 'light';
 
   return '''
@@ -253,7 +286,7 @@ String buildMcpUiHostShellHtml({
 <html>
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="connect-src 'none'; img-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="$hostCsp">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
 <meta name="referrer" content="no-referrer">
 <style>

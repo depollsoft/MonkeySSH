@@ -104,6 +104,60 @@ void main() {
         bridge.dispose();
       },
     );
+
+    test('ignores premature ui/notifications/initialized received before ui/initialize', () async {
+      final sent = <Map<String, Object?>>[];
+      final bridge =
+          McpUiHostBridge(
+              sendToView: sent.add,
+              initialHostContext: McpUiHostContext(),
+            )
+            ..sendToolInput(const {'city': 'Seattle'})
+            ..sendToolResult(const {
+              'content': [
+                {'type': 'text', 'text': 'Rainy'},
+              ],
+            });
+
+      // Premature initialized notification before ui/initialize must be ignored.
+      await bridge.handleIncomingObject(const {
+        'jsonrpc': '2.0',
+        'method': 'ui/notifications/initialized',
+        'params': <String, Object?>{},
+      });
+
+      expect(bridge.hasReceivedInitialize, isFalse);
+      expect(bridge.isInitialized, isFalse);
+      expect(bridge.pendingNotificationCount, 2);
+      expect(sent, isEmpty);
+
+      // Complete proper two-step handshake: ui/initialize then initialized.
+      await bridge.handleIncomingObject(const {
+        'jsonrpc': '2.0',
+        'id': 1,
+        'method': 'ui/initialize',
+        'params': {
+          'protocolVersion': kMcpUiProtocolVersion,
+          'appInfo': {'name': 'weather-app', 'version': '1.0.0'},
+        },
+      });
+      expect(bridge.hasReceivedInitialize, isTrue);
+      expect(bridge.isInitialized, isFalse);
+      expect(bridge.pendingNotificationCount, 2);
+      expect(sent, hasLength(1));
+
+      await bridge.handleIncomingObject(const {
+        'jsonrpc': '2.0',
+        'method': 'ui/notifications/initialized',
+        'params': <String, Object?>{},
+      });
+      expect(bridge.isInitialized, isTrue);
+      expect(bridge.pendingNotificationCount, 0);
+      expect(sent, hasLength(3));
+      expect(sent[1]['method'], 'ui/notifications/tool-input');
+      expect(sent[2]['method'], 'ui/notifications/tool-result');
+      bridge.dispose();
+    });
   });
 
   group('McpUiHostBridge view-to-host methods', () {
@@ -390,6 +444,15 @@ void main() {
           initialHostContext: McpUiHostContext(),
         );
 
+        await bridge.handleIncomingObject(const {
+          'jsonrpc': '2.0',
+          'id': 'init-teardown',
+          'method': 'ui/initialize',
+          'params': {
+            'protocolVersion': kMcpUiProtocolVersion,
+            'appInfo': {'name': 'teardown-app', 'version': '1.0.0'},
+          },
+        });
         await bridge.handleIncomingObject(const {
           'jsonrpc': '2.0',
           'method': 'ui/notifications/initialized',

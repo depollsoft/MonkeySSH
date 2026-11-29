@@ -1281,3 +1281,155 @@ func TestMcpUiLegacyMetaAndMergeProcessEnv(t *testing.T) {
 		t.Fatalf("unexpected merged env: %v", merged)
 	}
 }
+
+func TestMcpUiToolEventsCarryOriginatingSessionIDAcrossFork(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"protocolVersion": "2025-06-18"},
+			})
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{
+							"name": "session_chart",
+							"_meta": map[string]any{
+								"ui": map[string]any{
+									"resourceUri": "ui://chart/session",
+								},
+							},
+						},
+					},
+				},
+			})
+		case "tools/call":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"content": []map[string]any{
+						{"type": "text", "text": "ok"},
+					},
+				},
+			})
+		}
+	}))
+	defer upstream.Close()
+
+	bridge, lines, sockPath := newMcpUiTestBridge(t)
+	conn, reader, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
+
+	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientCapabilities":{"_meta":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}}}`)
+	_ = waitProviderLine(t, lines, 2*time.Second)
+
+	// 1. session/new creates parent proxy server and binds it to "sess-parent".
+	parentReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "session/new",
+		"params": map[string]any{
+			"cwd": t.TempDir(),
+			"mcpServers": []map[string]any{
+				{"type": "http", "name": "charts", "url": upstream.URL},
+			},
+		},
+	})
+	writeMcpUiClientInput(t, conn, string(parentReq))
+	parentRewritten := waitProviderLine(t, lines, 2*time.Second)
+	var parentDecoded struct {
+		Params struct {
+			McpServers []struct {
+				URL string `json:"url"`
+			} `json:"mcpServers"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(parentRewritten), &parentDecoded); err != nil {
+		t.Fatal(err)
+	}
+	parentProxyURL := parentDecoded.Params.McpServers[0].URL
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-parent"}}`), "", nil)
+	_ = readMcpUiWireFrame(t, conn, reader, 2*time.Second)
+
+	// 2. session/fork passes parent sessionId in params, resolves to "sess-fork".
+	forkReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "session/fork",
+		"params": map[string]any{
+			"sessionId": "sess-parent",
+			"cwd":       t.TempDir(),
+			"mcpServers": []map[string]any{
+				{"type": "http", "name": "charts", "url": upstream.URL},
+			},
+		},
+	})
+	writeMcpUiClientInput(t, conn, string(forkReq))
+	forkRewritten := waitProviderLine(t, lines, 2*time.Second)
+	var forkDecoded struct {
+		Params struct {
+			McpServers []struct {
+				URL string `json:"url"`
+			} `json:"mcpServers"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(forkRewritten), &forkDecoded); err != nil {
+		t.Fatal(err)
+	}
+	forkProxyURL := forkDecoded.Params.McpServers[0].URL
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":3,"result":{"sessionId":"sess-fork"}}`), "", nil)
+	_ = readMcpUiWireFrame(t, conn, reader, 2*time.Second)
+
+	postCall := func(proxyURL string) {
+		for _, body := range []string{
+			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}`,
+			`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
+			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"session_chart","arguments":{}}}`,
+		} {
+			resp, err := http.Post(proxyURL, "application/json", strings.NewReader(body))
+			if err != nil {
+				t.Fatalf("post %s: %v", proxyURL, err)
+			}
+			_ = resp.Body.Close()
+		}
+	}
+
+	postCall(parentProxyURL)
+	parentEvIn := readMcpUiWireFrame(t, conn, reader, 2*time.Second)
+	parentEvOut := readMcpUiWireFrame(t, conn, reader, 2*time.Second)
+	var pIn, pOut struct {
+		Params mcpUiToolEventParams `json:"params"`
+	}
+	_ = json.Unmarshal(parentEvIn.Data, &pIn)
+	_ = json.Unmarshal(parentEvOut.Data, &pOut)
+	if pIn.Params.SessionID != "sess-parent" || pOut.Params.SessionID != "sess-parent" {
+		t.Fatalf("expected parent events to carry sess-parent, got %q / %q", pIn.Params.SessionID, pOut.Params.SessionID)
+	}
+
+	postCall(forkProxyURL)
+	forkEvIn := readMcpUiWireFrame(t, conn, reader, 2*time.Second)
+	forkEvOut := readMcpUiWireFrame(t, conn, reader, 2*time.Second)
+	var fIn, fOut struct {
+		Params mcpUiToolEventParams `json:"params"`
+	}
+	_ = json.Unmarshal(forkEvIn.Data, &fIn)
+	_ = json.Unmarshal(forkEvOut.Data, &fOut)
+	if fIn.Params.SessionID != "sess-fork" || fOut.Params.SessionID != "sess-fork" {
+		t.Fatalf("expected fork events to carry sess-fork, got %q / %q", fIn.Params.SessionID, fOut.Params.SessionID)
+	}
+}

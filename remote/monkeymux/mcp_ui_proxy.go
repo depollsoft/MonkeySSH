@@ -114,6 +114,7 @@ func (t mcpUiCachedTool) visibleToApp() bool {
 
 type mcpUiToolEventParams struct {
 	EventID     string          `json:"eventId"`
+	SessionID   string          `json:"sessionId,omitempty"`
 	ServerID    string          `json:"serverId"`
 	ServerName  string          `json:"serverName"`
 	ToolName    string          `json:"toolName"`
@@ -899,12 +900,18 @@ func (s *mcpUiSessionInterceptor) processSingleServerMessage(raw json.RawMessage
 
 // --- Bridge-side MCP UI registry and hooks ---
 
+type mcpUiPendingSetup struct {
+	method  string
+	entries []*mcpUiServerEntry
+}
+
 type mcpUiBridgeState struct {
-	mu      sync.Mutex
-	enabled bool
-	closed  bool
-	byID    map[string]*mcpUiServerEntry
-	byToken map[string]*mcpUiServerEntry
+	mu           sync.Mutex
+	enabled      bool
+	closed       bool
+	byID         map[string]*mcpUiServerEntry
+	byToken      map[string]*mcpUiServerEntry
+	pendingSetup map[string]mcpUiPendingSetup
 }
 
 type mcpUiServerEntry struct {
@@ -920,8 +927,25 @@ type mcpUiServerEntry struct {
 	tools *mcpUiToolCache
 
 	mu        sync.Mutex
+	sessionID string
 	stdioConn *mcpUiStdioBridgeConn
 	httpProxy *mcpUiHTTPProxy
+}
+
+func (e *mcpUiServerEntry) setSessionID(sessionID string) {
+	if !validAcpSessionID(sessionID) {
+		return
+	}
+	e.mu.Lock()
+	e.sessionID = sessionID
+	e.mu.Unlock()
+}
+
+func (e *mcpUiServerEntry) getSessionID() string {
+	e.mu.Lock()
+	id := e.sessionID
+	e.mu.Unlock()
+	return id
 }
 
 type mcpUiStdioRPCResult struct {
@@ -1050,8 +1074,9 @@ func (b *acpBridge) ensureMcpUiState() *mcpUiBridgeState {
 	defer b.mu.Unlock()
 	if b.mcpUi == nil {
 		b.mcpUi = &mcpUiBridgeState{
-			byID:    map[string]*mcpUiServerEntry{},
-			byToken: map[string]*mcpUiServerEntry{},
+			byID:         map[string]*mcpUiServerEntry{},
+			byToken:      map[string]*mcpUiServerEntry{},
+			pendingSetup: map[string]mcpUiPendingSetup{},
 		}
 	}
 	return b.mcpUi
@@ -1124,10 +1149,54 @@ func (b *acpBridge) closeMcpUiProxies() {
 	}
 	state.byID = map[string]*mcpUiServerEntry{}
 	state.byToken = map[string]*mcpUiServerEntry{}
+	state.pendingSetup = map[string]mcpUiPendingSetup{}
 	state.mu.Unlock()
 	for _, entry := range entries {
 		entry.close()
 	}
+}
+
+func (b *acpBridge) completeMcpUiSessionSetupLocked(
+	requestID string,
+	resultSessionID string,
+	requestedSessionID string,
+	succeeded bool,
+) []*mcpUiServerEntry {
+	state := b.mcpUi
+	if state == nil || requestID == "" {
+		return nil
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	pending, ok := state.pendingSetup[requestID]
+	if !ok {
+		return nil
+	}
+	delete(state.pendingSetup, requestID)
+	if state.closed {
+		return nil
+	}
+	if !succeeded {
+		for _, entry := range pending.entries {
+			delete(state.byID, entry.id)
+			if entry.token != "" {
+				delete(state.byToken, entry.token)
+			}
+		}
+		return pending.entries
+	}
+	sessionID := resultSessionID
+	// For session/fork, params.sessionId identifies the parent session, so
+	// never fall back to it when binding the forked session's proxy servers.
+	if sessionID == "" && pending.method != "session/fork" && validAcpSessionID(requestedSessionID) {
+		sessionID = requestedSessionID
+	}
+	if validAcpSessionID(sessionID) {
+		for _, entry := range pending.entries {
+			entry.setSessionID(sessionID)
+		}
+	}
+	return nil
 }
 
 func (b *acpBridge) publishMcpUiToolEvent(event mcpUiToolEventParams) {
@@ -1138,7 +1207,11 @@ func (b *acpBridge) publishMcpUiToolEvent(event mcpUiToolEventParams) {
 	b.publish("output", notif, "", nil)
 }
 
-func (b *acpBridge) rewriteSessionMcpServers(raw json.RawMessage) (json.RawMessage, func()) {
+func (b *acpBridge) rewriteSessionMcpServers(
+	raw json.RawMessage,
+	method string,
+	requestID string,
+) (json.RawMessage, func()) {
 	if !b.isMcpUiEnabled() {
 		return raw, nil
 	}
@@ -1163,6 +1236,16 @@ func (b *acpBridge) rewriteSessionMcpServers(raw json.RawMessage) (json.RawMessa
 		return raw, nil
 	}
 
+	// For session/load and session/resume, params.sessionId already names the
+	// target session; session/new and session/fork resolve their sessionId in
+	// the provider response.
+	initialSessionID := ""
+	if method == "session/load" || method == "session/resume" {
+		if candidate := acpSessionID(rawParams); validAcpSessionID(candidate) {
+			initialSessionID = candidate
+		}
+	}
+
 	var created []*mcpUiServerEntry
 	rollback := func() {
 		if len(created) == 0 {
@@ -1170,6 +1253,9 @@ func (b *acpBridge) rewriteSessionMcpServers(raw json.RawMessage) (json.RawMessa
 		}
 		state := b.ensureMcpUiState()
 		state.mu.Lock()
+		if requestID != "" {
+			delete(state.pendingSetup, requestID)
+		}
 		for _, entry := range created {
 			delete(state.byID, entry.id)
 			if entry.token != "" {
@@ -1188,6 +1274,9 @@ func (b *acpBridge) rewriteSessionMcpServers(raw json.RawMessage) (json.RawMessa
 		rewritten, entry, didChange := b.wrapSingleMcpServer(item)
 		outServers[i] = rewritten
 		if entry != nil {
+			if initialSessionID != "" {
+				entry.setSessionID(initialSessionID)
+			}
 			created = append(created, entry)
 		}
 		if didChange {
@@ -1214,6 +1303,20 @@ func (b *acpBridge) rewriteSessionMcpServers(raw json.RawMessage) (json.RawMessa
 	if err != nil || len(encodedMsg) > acpMaxFrameBytes {
 		rollback()
 		return raw, nil
+	}
+	if requestID != "" && len(created) > 0 {
+		state := b.ensureMcpUiState()
+		state.mu.Lock()
+		if !state.closed {
+			if state.pendingSetup == nil {
+				state.pendingSetup = map[string]mcpUiPendingSetup{}
+			}
+			state.pendingSetup[requestID] = mcpUiPendingSetup{
+				method:  method,
+				entries: slices.Clone(created),
+			}
+		}
+		state.mu.Unlock()
 	}
 	return encodedMsg, rollback
 }
@@ -1362,6 +1465,12 @@ func (b *acpBridge) wrapHTTPMcpServer(
 	}
 
 	tools := newMcpUiToolCache()
+	entry := &mcpUiServerEntry{
+		id:        serverID,
+		name:      name,
+		transport: "http",
+		tools:     tools,
+	}
 	httpProxy, err := newMcpUiHTTPProxy(
 		serverID,
 		name,
@@ -1369,19 +1478,15 @@ func (b *acpBridge) wrapHTTPMcpServer(
 		headers,
 		pathToken,
 		tools,
-		b.publishMcpUiToolEvent,
+		func(event mcpUiToolEventParams) {
+			event.SessionID = entry.getSessionID()
+			b.publishMcpUiToolEvent(event)
+		},
 	)
 	if err != nil {
 		return raw, nil, false
 	}
-
-	entry := &mcpUiServerEntry{
-		id:        serverID,
-		name:      name,
-		transport: "http",
-		tools:     tools,
-		httpProxy: httpProxy,
-	}
+	entry.httpProxy = httpProxy
 
 	state := b.ensureMcpUiState()
 	state.mu.Lock()
@@ -1523,9 +1628,10 @@ func (b *acpBridge) handleMcpProxyConnection(
 		case mcpProxyEventFrameType:
 			var event mcpUiToolEventParams
 			if json.Unmarshal(msg.Data, &event) == nil {
-				// Enforce server identity from the authenticated entry.
+				// Enforce server and session identity from the authenticated entry.
 				event.ServerID = entry.id
 				event.ServerName = entry.name
+				event.SessionID = entry.getSessionID()
 				b.publishMcpUiToolEvent(event)
 			}
 		case mcpProxyToolsFrameType:

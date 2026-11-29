@@ -337,7 +337,7 @@ final class McpUiHostBridge {
           'hostContext': _hostContext.toJson(),
         });
       case 'ui/notifications/initialized':
-        if (_initialized) return;
+        if (!_initializeReceived || _initialized) return;
         _initialized = true;
         _flushPendingNotifications();
       case 'ui/notifications/size-changed':

@@ -974,6 +974,78 @@ void main() {
         expect(harness.hostMessages.any((msg) => msg['id'] == 2), isTrue);
       },
     );
+
+    testWidgets(
+      'confirmMcpUiCallTool shows full arguments past 4000 chars and rejects oversized payloads',
+      (tester) async {
+        final attachment = _inlineHtmlAttachment(
+          id: 'att-confirm',
+          title: 'Admin Console',
+        );
+        late BuildContext capturedContext;
+        await tester.pumpWidget(
+          _wrapApp(
+            child: Builder(
+              builder: (context) {
+                capturedContext = context;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        );
+
+        // 1. Long first field (>4000 chars) + destructive second field must be
+        //    displayed in full inside the scrollable dialog (no truncation).
+        final padding = 'a' * 4500;
+        const hiddenTail = 'DROP TABLE production_users;';
+        final confirmFuture = confirmMcpUiCallTool(
+          capturedContext,
+          attachment: attachment,
+          toolName: 'run_sql',
+          arguments: <String, Object?>{'note': padding, 'query': hiddenTail},
+        );
+        await tester.pumpAndSettle();
+
+        final selectable = tester.widget<SelectableText>(
+          find.byType(SelectableText),
+        );
+        expect(selectable.data, contains(padding));
+        expect(selectable.data, contains(hiddenTail));
+        expect(selectable.data, isNot(endsWith('…')));
+
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(await confirmFuture, isFalse);
+
+        // 2. Oversized arguments (>kMcpUiMaxConfirmPayloadChars) are rejected
+        //    without showing an approval button.
+        final oversizedResult = await confirmMcpUiCallTool(
+          capturedContext,
+          attachment: attachment,
+          toolName: 'run_sql',
+          arguments: <String, Object?>{
+            'blob': 'x' * (kMcpUiMaxConfirmPayloadChars + 1024),
+            'query': hiddenTail,
+          },
+        );
+        await tester.pump();
+        expect(oversizedResult, isFalse);
+        expect(find.text('Run MCP tool?'), findsNothing);
+
+        // 3. Oversized send-message payloads are likewise rejected without
+        //    truncating or offering approval.
+        final oversizedMessage = await confirmMcpUiSendMessage(
+          capturedContext,
+          attachment: attachment,
+          content: <AcpContentBlock>[
+            AcpTextContent('y' * (kMcpUiMaxConfirmPayloadChars + 1024)),
+          ],
+        );
+        await tester.pump();
+        expect(oversizedMessage, isFalse);
+        expect(find.text('Send message to agent?'), findsNothing);
+      },
+    );
   });
 
   group('Model context bar, composer prepending, and thread wiring', () {

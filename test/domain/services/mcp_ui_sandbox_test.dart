@@ -296,15 +296,72 @@ void main() {
       expect(shell, contains('window.$kMcpUiHostDeliverFunction'));
       expect(shell, contains('connect-src https://api.example.com'));
       expect(shell, contains('&quot;quoted&quot;'));
-      // Defensive host-shell CSP in <head> without breaking srcdoc.
+      // Defensive host-shell CSP in <head> derived from the sanitized guest
+      // policy so srcdoc inheritance does not block allowlisted connections,
+      // data/blob/allowlisted images, or base-uri domains.
       final shellHeadEnd = shell.indexOf('</head>');
       final shellCspIndex = shell.indexOf(
         '<meta http-equiv="Content-Security-Policy" '
-        'content="connect-src \'none\'; img-src \'none\'; '
-        'object-src \'none\'; base-uri \'none\'; form-action \'none\'">',
+        'content="connect-src https://api.example.com; img-src data: blob:; '
+        'object-src &#39;none&#39;; base-uri &#39;none&#39;; '
+        'form-action &#39;none&#39;">',
       );
       expect(shellCspIndex, greaterThan(0));
       expect(shellCspIndex, lessThan(shellHeadEnd));
+    });
+
+    test('derives host shell CSP from sanitized guest policy while keeping opaque-origin sandbox', () {
+      final emptyHostCsp = buildMcpUiHostShellCspHeader(const McpUiCsp.empty());
+      expect(
+        emptyHostCsp,
+        "connect-src 'none'; img-src data: blob:; object-src 'none'; "
+        "base-uri 'none'; form-action 'none'",
+      );
+
+      final customCsp = McpUiCsp(
+        connectDomains: const [
+          'https://api.example.com',
+          'http://insecure.example.com',
+          'https://evil.example.com; script-src *',
+        ],
+        resourceDomains: const [
+          'https://cdn.example.com',
+          'javascript:alert(1)',
+        ],
+        baseUriDomains: const ['https://base.example.com', 'https://localhost'],
+      );
+      final hostCsp = buildMcpUiHostShellCspHeader(customCsp);
+      expect(
+        hostCsp,
+        'connect-src https://api.example.com; '
+        'img-src data: blob: https://cdn.example.com; '
+        "object-src 'none'; "
+        'base-uri https://base.example.com; '
+        "form-action 'none'",
+      );
+
+      final shell = buildMcpUiHostShellHtml(
+        guestHtml: '<html><head></head><body><img src="data:image/png;base64,AA=="></body></html>',
+        csp: customCsp,
+      );
+      final shellHead = shell.substring(0, shell.indexOf('</head>'));
+      final escapedHostCsp = hostCsp.replaceAll("'", '&#39;');
+      expect(
+        shellHead,
+        contains(
+          '<meta http-equiv="Content-Security-Policy" content="$escapedHostCsp">',
+        ),
+      );
+      expect(shellHead, isNot(contains('insecure.example.com')));
+      expect(shellHead, isNot(contains('evil.example.com')));
+      expect(shellHead, isNot(contains('localhost')));
+      expect(
+        shell,
+        contains(
+          'sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer"',
+        ),
+      );
+      expect(shell, isNot(contains('allow-same-origin')));
     });
 
     test('host shell marks frame ready and flushes pending messages on first valid guest message', () {

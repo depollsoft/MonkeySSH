@@ -1438,6 +1438,7 @@ func (b *acpBridge) publish(
 	if cancelledID != "" {
 		cancelResponse = b.cancelPendingRequestLocked(cancelledID)
 	}
+	var failedMcpUiEntries []*mcpUiServerEntry
 	if providerResponseID != "" {
 		delete(b.inFlightTurns, providerResponseID)
 		b.push.observeProviderResponseLocked(providerResponseID)
@@ -1448,13 +1449,22 @@ func (b *acpBridge) publish(
 			delete(b.initializeRequestIDs, providerResponseID)
 		}
 		if requestedSessionID, ok := b.sessionSetupRequests[providerResponseID]; ok {
-			if len(envelope.Error) == 0 && len(envelope.Result) > 0 {
-				if sessionID := acpSessionID(envelope.Result); sessionID != "" {
-					b.sessionID = sessionID
+			resultSessionID := ""
+			succeeded := len(envelope.Error) == 0
+			if succeeded && len(envelope.Result) > 0 {
+				resultSessionID = acpSessionID(envelope.Result)
+				if resultSessionID != "" {
+					b.sessionID = resultSessionID
 				} else if validAcpSessionID(requestedSessionID) {
 					b.sessionID = requestedSessionID
 				}
 			}
+			failedMcpUiEntries = b.completeMcpUiSessionSetupLocked(
+				providerResponseID,
+				resultSessionID,
+				requestedSessionID,
+				succeeded,
+			)
 			delete(b.sessionSetupRequests, providerResponseID)
 		}
 	}
@@ -1486,6 +1496,9 @@ func (b *acpBridge) publish(
 		detached = append(detached, client)
 	}
 	b.mu.Unlock()
+	for _, entry := range failedMcpUiEntries {
+		entry.close()
+	}
 	for _, client := range detached {
 		client.cancel()
 	}
@@ -1908,10 +1921,14 @@ func (b *acpBridge) handleAttach(
 			}
 			providerData := message.Data
 			var rollbackMcpServers func()
-			if isAcpSessionSetupMethod(envelope.method) {
-				providerData, rollbackMcpServers = b.rewriteSessionMcpServers(message.Data)
-			}
 			requestID, trackedRequest := b.trackClientRequest(envelope)
+			if isAcpSessionSetupMethod(envelope.method) {
+				providerData, rollbackMcpServers = b.rewriteSessionMcpServers(
+					message.Data,
+					envelope.method,
+					requestID,
+				)
+			}
 			if err := b.writeProvider(providerData); err != nil {
 				if rollbackMcpServers != nil {
 					rollbackMcpServers()

@@ -933,6 +933,7 @@ final class McpUiToolEvent {
     required this.serverName,
     required this.toolName,
     required this.phase,
+    this.sessionId,
     this.resourceUri,
     List<String> visibility = kMcpUiDefaultVisibility,
     AcpJsonMap? arguments,
@@ -961,6 +962,7 @@ final class McpUiToolEvent {
         phase == null) {
       return null;
     }
+    final rawSessionId = AcpJson.identifier(json, 'sessionId')?.trim();
     final serverName = AcpJson.string(json, 'serverName')?.trim();
     final rawUri = AcpJson.string(json, 'resourceUri')?.trim();
     final hasVisibility = json.containsKey('visibility');
@@ -969,6 +971,9 @@ final class McpUiToolEvent {
         : kMcpUiDefaultVisibility;
     return McpUiToolEvent(
       eventId: eventId,
+      sessionId: rawSessionId != null && rawSessionId.isNotEmpty
+          ? rawSessionId
+          : null,
       serverId: serverId,
       serverName: (serverName != null && serverName.isNotEmpty)
           ? serverName
@@ -986,6 +991,9 @@ final class McpUiToolEvent {
 
   /// Opaque correlation identifier shared across `input` and `result`/`error`.
   final String eventId;
+
+  /// Originating ACP session identifier reported by the proxy, if known.
+  final String? sessionId;
 
   /// Opaque proxy-assigned MCP server identifier used for `resources/read` and
   /// `tools/call`.
@@ -1022,6 +1030,7 @@ final class McpUiToolEvent {
   /// Encodes this event to JSON.
   AcpJsonMap toJson() => <String, Object?>{
     'eventId': eventId,
+    if (sessionId != null) 'sessionId': sessionId,
     'serverId': serverId,
     'serverName': serverName,
     'toolName': toolName,
@@ -1039,6 +1048,7 @@ final class McpUiToolEvent {
       identical(this, other) ||
       other is McpUiToolEvent &&
           eventId == other.eventId &&
+          sessionId == other.sessionId &&
           serverId == other.serverId &&
           serverName == other.serverName &&
           toolName == other.toolName &&
@@ -1053,6 +1063,7 @@ final class McpUiToolEvent {
   @override
   int get hashCode => Object.hash(
     eventId,
+    sessionId,
     serverId,
     serverName,
     toolName,
@@ -1080,6 +1091,7 @@ final class McpUiAttachment {
     this.toolName,
     AcpJsonMap? toolInput,
     AcpJsonMap? toolResult,
+    bool? hasProxyToolResult,
     this.inlineResource,
     this.isCancelled = false,
     this.isLegacyUiResource = false,
@@ -1090,6 +1102,8 @@ final class McpUiAttachment {
        toolResult = toolResult == null
            ? null
            : AcpJson.immutableObject(toolResult),
+       hasProxyToolResult =
+           hasProxyToolResult ?? (serverId != null && toolResult != null),
        visibility = List<String>.unmodifiable(visibility);
 
   /// Stable identifier for this attachment within the timeline.
@@ -1116,6 +1130,11 @@ final class McpUiAttachment {
 
   /// Structured `CallToolResult` delivered via `ui/notifications/tool-result`.
   final AcpJsonMap? toolResult;
+
+  /// Whether [toolResult] originated from the MonkeyMux MCP proxy (preserving
+  /// `structuredContent` and app-only `_meta`) rather than a text-only ACP
+  /// completion.
+  final bool hasProxyToolResult;
 
   /// Inline decoded resource payload when embedded directly in tool/message
   /// content (no `resources/read` fetch needed).
@@ -1177,6 +1196,7 @@ final class McpUiAttachment {
     String? toolName,
     AcpJsonMap? toolInput,
     AcpJsonMap? toolResult,
+    bool? hasProxyToolResult,
     McpUiResourcePayload? inlineResource,
     bool? isCancelled,
     bool? isLegacyUiResource,
@@ -1190,6 +1210,7 @@ final class McpUiAttachment {
     toolName: toolName ?? this.toolName,
     toolInput: toolInput ?? this.toolInput,
     toolResult: toolResult ?? this.toolResult,
+    hasProxyToolResult: hasProxyToolResult ?? this.hasProxyToolResult,
     inlineResource: inlineResource ?? this.inlineResource,
     isCancelled: isCancelled ?? this.isCancelled,
     isLegacyUiResource: isLegacyUiResource ?? this.isLegacyUiResource,
@@ -1206,6 +1227,7 @@ final class McpUiAttachment {
           serverId == other.serverId &&
           serverName == other.serverName &&
           toolName == other.toolName &&
+          hasProxyToolResult == other.hasProxyToolResult &&
           inlineResource == other.inlineResource &&
           isCancelled == other.isCancelled &&
           isLegacyUiResource == other.isLegacyUiResource &&
@@ -1221,6 +1243,7 @@ final class McpUiAttachment {
     serverId,
     serverName,
     toolName,
+    hasProxyToolResult,
     inlineResource,
     isCancelled,
     isLegacyUiResource,
@@ -1483,6 +1506,7 @@ McpUiAttachment? attachmentFromMcpUiToolEvent(McpUiToolEvent event) {
     toolName: event.toolName,
     toolInput: event.arguments,
     toolResult: event.result,
+    hasProxyToolResult: event.result != null,
     inlineResource: inlineResource,
     isCancelled:
         event.phase == McpUiToolEventPhase.error ||
