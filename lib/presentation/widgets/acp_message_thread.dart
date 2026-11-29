@@ -24,6 +24,7 @@ import 'acp_thread_projection.dart';
 import 'acp_tool_call.dart';
 import 'acp_usage.dart';
 import 'acp_user_prompt.dart';
+import 'viewport_end_anchored_scroll_physics.dart';
 
 export 'acp_thread_projection.dart' show acpUserPromptSummary;
 
@@ -1382,7 +1383,15 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                 builder: (context, constraints) => CustomScrollView(
                   controller: _controller,
                   shrinkWrap: widget.shrinkWrap,
-                  physics: widget.physics,
+                  // The keyboard or a panel opening below the thread pushes
+                  // its newest lines up instead of covering them. A
+                  // shrink-wrapped thread's viewport grows with its content,
+                  // so it keeps the plain physics.
+                  physics: widget.shrinkWrap
+                      ? widget.physics
+                      : ViewportEndAnchoredScrollPhysics(
+                          parent: widget.physics,
+                        ),
                   semanticChildCount: visibleTranscriptChildCount,
                   slivers: [
                     SliverPadding(

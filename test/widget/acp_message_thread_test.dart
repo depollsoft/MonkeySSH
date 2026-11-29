@@ -18,6 +18,7 @@ import 'package:monkeyssh/presentation/widgets/acp_status_entry.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
 import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
+import 'package:monkeyssh/presentation/widgets/viewport_end_anchored_scroll_physics.dart';
 
 import '../helpers/tap_selectable_text.dart';
 
@@ -670,6 +671,129 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a resize keeps the end of the viewport, new content the start', (
+    tester,
+  ) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    final height = ValueNotifier<double>(600);
+    addTearDown(height.dispose);
+    List<AcpTimelineEntry> entries(int count) => [
+      for (var index = 0; index < count; index++)
+        AcpStatusEntry(id: 'resize-status-$index', message: 'status $index'),
+    ];
+    var shown = entries(40);
+    late StateSetter setEntries;
+    await tester.pumpWidget(
+      wrap(
+        StatefulBuilder(
+          builder: (context, setState) {
+            setEntries = setState;
+            return ValueListenableBuilder<double>(
+              valueListenable: height,
+              builder: (_, value, _) => Align(
+                alignment: Alignment.topCenter,
+                child: SizedBox(
+                  height: value,
+                  child: AcpMessageThread(
+                    controller: controller,
+                    entries: shown,
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+    await tester.pump();
+    final position = controller.position;
+    // The first jump lays out the end, which settles the lazy list's
+    // estimated extent.
+    position.jumpTo(position.maxScrollExtent);
+    await tester.pump();
+    position.jumpTo(position.maxScrollExtent - 30);
+    await tester.pump();
+    final fromEnd = position.maxScrollExtent - position.pixels;
+    expect(fromEnd, closeTo(30, 0.01));
+
+    // Taking room from the viewport, as the keyboard does, moves the lines
+    // at its end up with the edge in the same frame.
+    for (final value in [560.0, 450.0, 300.0]) {
+      height.value = value;
+      await tester.pump();
+      expect(position.maxScrollExtent - position.pixels, closeTo(fromEnd, 1));
+    }
+    // Giving it back brings them down again.
+    height.value = 600;
+    await tester.pump();
+    expect(position.maxScrollExtent - position.pixels, closeTo(fromEnd, 1));
+
+    // Output appended below the viewport moves nothing on screen.
+    final pixels = position.pixels;
+    setEntries(() => shown = entries(44));
+    await tester.pump();
+    expect(position.pixels, pixels);
+    expect(position.maxScrollExtent - position.pixels, greaterThan(fromEnd));
+
+    // Content shorter than the viewport stays at the start.
+    setEntries(() => shown = entries(2));
+    await tester.pump();
+    height.value = 200;
+    await tester.pump();
+    expect(position.pixels, position.minScrollExtent);
+  });
+
+  test('viewport-end anchoring leaves an animating or overscrolled position '
+      'to the parent physics', () {
+    const physics = ViewportEndAnchoredScrollPhysics();
+    FixedScrollMetrics metrics({
+      required double pixels,
+      required double viewport,
+      required double max,
+    }) => FixedScrollMetrics(
+      minScrollExtent: 0,
+      maxScrollExtent: max,
+      pixels: pixels,
+      viewportDimension: viewport,
+      axisDirection: AxisDirection.down,
+      devicePixelRatio: 1,
+    );
+    double adjust(
+      FixedScrollMetrics oldPosition, {
+      double velocity = 0,
+      double viewport = 300,
+      double max = 700,
+    }) => physics.adjustPositionForNewDimensions(
+      oldPosition: oldPosition,
+      newPosition: metrics(
+        pixels: oldPosition.pixels,
+        viewport: viewport,
+        max: max,
+      ),
+      isScrolling: velocity != 0,
+      velocity: velocity,
+    );
+
+    final atEnd = metrics(pixels: 500, viewport: 500, max: 500);
+    expect(adjust(atEnd), 700);
+    expect(adjust(atEnd, velocity: 900), 500);
+    expect(
+      adjust(metrics(pixels: 540, viewport: 500, max: 500)),
+      540,
+      reason: 'an overscrolled position springs back on its own',
+    );
+    expect(
+      adjust(
+        metrics(pixels: 100, viewport: 500, max: 500),
+        viewport: 900,
+        max: 100,
+      ),
+      0,
+      reason: 'a grown viewport clamps to the start',
+    );
   });
 
   testWidgets('preserves loaded history until new followed content arrives', (

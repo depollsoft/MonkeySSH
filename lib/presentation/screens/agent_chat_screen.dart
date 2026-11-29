@@ -1870,8 +1870,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         )
       else
         NotificationListener<ScrollMetricsNotification>(
-          onNotification: (_) {
+          onNotification: (notification) {
             _scheduleAutoScroll();
+            // A resize moves the offset by correcting it, which notifies no
+            // scroll listener.
+            if (notification.depth == 0) _publishScrollState();
             return false;
           },
           child: NotificationListener<ScrollNotification>(
