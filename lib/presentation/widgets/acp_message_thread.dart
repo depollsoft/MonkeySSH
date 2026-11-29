@@ -6,12 +6,15 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 
 import '../../app/theme.dart';
+import '../../domain/models/mcp_ui.dart';
 import '../models/acp_timeline.dart';
 import 'acp_audio_player.dart';
 import 'acp_inline_image.dart';
 import 'acp_markdown.dart';
 import 'acp_markdown_data_images.dart';
 import 'acp_markdown_paths.dart';
+import 'acp_mcp_app_actions.dart';
+import 'acp_mcp_app_card.dart';
 import 'acp_plan.dart';
 import 'acp_resource_chip.dart';
 import 'acp_status_entry.dart';
@@ -172,6 +175,7 @@ class AcpMessageThread extends StatefulWidget {
     this.onTapImage,
     this.onOpenResource,
     this.onCopyResource,
+    this.mcpAppActions,
     this.onTapLink,
     this.onCopyCode,
     this.onOpenLocation,
@@ -224,6 +228,9 @@ class AcpMessageThread extends StatefulWidget {
 
   /// Called when a resource chip is copied.
   final ValueChanged<AcpResourceRef>? onCopyResource;
+
+  /// Host callbacks and overrides for interactive MCP App surfaces.
+  final AcpMcpAppActionsData? mcpAppActions;
 
   /// Custom Markdown link handler; defaults to a safe launcher.
   final MarkdownTapLinkCallback? onTapLink;
@@ -1192,7 +1199,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         visibleTranscriptChildCount +
         _leadingWindowChildCount +
         (widget.footer == null ? 0 : 1);
-    return AcpImageActions(
+    final threadContent = AcpImageActions(
       resolver: widget.imageResolver,
       onTap: widget.onTapImage,
       child: Stack(
@@ -1309,6 +1316,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         ],
       ),
     );
+    final mcpActions = widget.mcpAppActions;
+    if (mcpActions == null) return threadContent;
+    return AcpMcpAppActions(data: mcpActions, child: threadContent);
   }
 
   double _gutter(double width) => acpColumnGutter(
@@ -1766,10 +1776,13 @@ class _AssistantMessage extends StatelessWidget {
         ? ', part ${part + 1} of $count'
         : '';
     final isFinalPart = part == null || count == null || part == count - 1;
-    // Audio clips follow the message text, on its final virtual segment only,
-    // so a player is built (and can decode) only once that segment is laid
-    // out and is disposed with it when scrolled away.
+    // Audio clips and MCP App cards follow the message text, on its final
+    // virtual segment only, so players and cards are built only once that
+    // segment is laid out and disposed with it when scrolled away.
     final audio = isFinalPart ? entry.audio : const <AcpAudioClip>[];
+    final mcpApps = isFinalPart
+        ? entry.mcpUiAttachments
+        : const <McpUiAttachment>[];
     final showMarkdown = (markdown ?? entry.markdown).isNotEmpty;
     return Semantics(
       container: true,
@@ -1777,10 +1790,10 @@ class _AssistantMessage extends StatelessWidget {
       label: streaming
           ? 'Agent response streaming$partDescription'
           : 'Agent response complete$partDescription',
-      child: audio.isEmpty
+      child: audio.isEmpty && mcpApps.isEmpty
           ? markdownView
           : Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               mainAxisSize: MainAxisSize.min,
               children: [
                 if (showMarkdown) markdownView,
@@ -1791,7 +1804,22 @@ class _AssistantMessage extends StatelessWidget {
                           ? FluttyTheme.spacingSm
                           : 0,
                     ),
-                    child: AcpAudioPlayer(clip: audio[index]),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: AcpAudioPlayer(clip: audio[index]),
+                    ),
+                  ),
+                for (var index = 0; index < mcpApps.length; index++)
+                  Padding(
+                    padding: EdgeInsets.only(
+                      top: showMarkdown || audio.isNotEmpty || index > 0
+                          ? FluttyTheme.spacingSm
+                          : 0,
+                    ),
+                    child: AcpMcpAppCard(
+                      key: ValueKey('msg-mcp-app-${mcpApps[index].id}'),
+                      attachment: mcpApps[index],
+                    ),
                   ),
               ],
             ),

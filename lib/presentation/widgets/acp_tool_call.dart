@@ -9,6 +9,7 @@ import 'acp_diff.dart';
 import 'acp_inline_image.dart';
 import 'acp_markdown.dart';
 import 'acp_markdown_paths.dart';
+import 'acp_mcp_app_card.dart';
 import 'acp_path_text.dart';
 import 'acp_resource_chip.dart';
 import 'acp_terminal_output.dart';
@@ -307,6 +308,36 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
                     if (index > 0)
                       const SizedBox(height: FluttyTheme.spacingSm),
                     AcpAudioPlayer(clip: call.audio[index]),
+                  ],
+                ],
+              ),
+            ),
+          if (call.mcpUiAttachments.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                FluttyTheme.spacingSm,
+                0,
+                FluttyTheme.spacingSm,
+                FluttyTheme.spacingSm,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (
+                    var index = 0;
+                    index < call.mcpUiAttachments.length;
+                    index++
+                  ) ...[
+                    if (index > 0)
+                      const SizedBox(height: FluttyTheme.spacingSm),
+                    AcpMcpAppCard(
+                      key: ValueKey(
+                        'tool-mcp-app-${call.mcpUiAttachments[index].id}',
+                      ),
+                      attachment: call.mcpUiAttachments[index],
+                      toolStatus: call.status,
+                    ),
                   ],
                 ],
               ),
