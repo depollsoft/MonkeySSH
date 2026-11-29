@@ -61,8 +61,9 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-          # The checked-out PR/merge commit contains both diff parents. Avoid
-          # fetching the binary-heavy full history just to classify changed files.
+          # Depth 2 holds the PR merge commit's parents and a single-commit
+          # push's `before`; ci_changes.py fetches an older `before` by itself.
+          # Avoid fetching the binary-heavy full history to classify changed files.
           fetch-depth: 2
 
       - name: Detect platform changes

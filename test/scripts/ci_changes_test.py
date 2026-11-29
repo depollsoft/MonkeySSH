@@ -224,6 +224,24 @@ class GitDiffTest(unittest.TestCase):
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(text)
 
+    def commit(self, path, text, message):
+        self.write(path, text)
+        self.git('add', '.')
+        self.git('commit', '-qm', message)
+
+    def has_commit(self, sha):
+        return subprocess.run(['git', 'cat-file', '-e', f'{sha}^{{commit}}'], cwd=self.root,
+                              capture_output=True).returncode == 0
+
+    def shallow_clone(self):
+        """Switch to a depth-2 clone, as actions/checkout leaves Detect Changes."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        clone = Path(temp.name) / 'clone'
+        self.git('clone', '-q', '--depth=2', self.root.as_uri(), str(clone))
+        self.root = clone
+        self.assertFalse(self.has_commit(self.base))
+
     def classify(self, event='pull_request', base=None):
         output = self.root / 'output'
         output.write_text('')
@@ -246,6 +264,40 @@ class GitDiffTest(unittest.TestCase):
                 result = self.classify(event)
                 self.assertEqual(result['android'], 'true')
                 self.assertEqual(result['ios'], 'false')
+
+    def test_pull_request_diffs_the_merge_commit_against_its_first_parent(self):
+        # GitHub's refs/pull/N/merge is "Merge <head> into <base>" with the
+        # current base branch as its first parent, while pull_request.base.sha
+        # (self.base here) can be an older main commit. Main's newer native
+        # change is not the PR's, and a depth-2 checkout that lacks the stale
+        # base must not fall back to every Apple and Windows build.
+        trunk = self.git('rev-parse', '--abbrev-ref', 'HEAD')
+        self.git('checkout', '-qb', 'feature')
+        self.commit('lib/feature.dart', 'feature', 'feature')
+        self.git('checkout', '-q', trunk)
+        self.commit('ios/Runner/Moved.swift', 'main moved on', 'main moved on')
+        self.git('merge', '-q', '--no-ff', '--no-edit', 'feature')
+        expected = {'run_check': 'true', 'ios': 'false', 'ios_native': 'false',
+                    'macos_native': 'false', 'windows_native': 'false', 'third_party': 'false'}
+        for shallow in [False, True]:
+            with self.subTest(shallow=shallow):
+                if shallow:
+                    self.shallow_clone()
+                result = self.classify()
+                self.assertEqual({name: result[name] for name in expected}, expected)
+
+    def test_push_fetches_a_before_commit_the_shallow_checkout_lacks(self):
+        # The merge queue can land several PRs in one push, which moves main by
+        # more commits than the depth-2 checkout holds.
+        for index in range(3):
+            self.commit('lib/feature.dart', str(index), f'landed PR {index}')
+        self.shallow_clone()
+        result = self.classify('push')
+        self.assertEqual(result['run_check'], 'true')
+        self.assertEqual(result['deps'], 'false')
+        self.assertEqual(result['ios'], 'false')
+        self.assertTrue(self.has_commit(self.base))
+        self.assertEqual(self.git('rev-parse', '--is-shallow-repository'), 'true')
 
     def test_daemon_renames_classify_both_old_and_new_paths(self):
         # The payload never triggers the platform builds, so `run_check` and the
