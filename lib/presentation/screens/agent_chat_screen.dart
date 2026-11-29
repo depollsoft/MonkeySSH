@@ -941,7 +941,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           onSelect: (optionId) =>
               manager.respondToPermission(_key, pending.requestKey, optionId),
           onCancel: () => manager.cancelPermission(_key, pending.requestKey),
-          toolTitle: toolTitles[pending.toolCallId],
+          // A request borrowed from a session still loading names a tool
+          // call in that session; an id it shares with this transcript is a
+          // different action.
+          toolTitle: pending.sessionId == _key.acpSessionId
+              ? toolTitles[pending.toolCallId]
+              : null,
         ),
       for (final write in session.pendingWrites)
         AcpWritePermissionPrompt(

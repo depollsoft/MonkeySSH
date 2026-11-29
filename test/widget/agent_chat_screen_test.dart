@@ -1214,6 +1214,72 @@ void main() {
     expect(manager.reconnects.single.bridgeId, oldKey.bridgeId);
   });
 
+  testWidgets('an approval for a session still loading does not take a '
+      'title from this transcript', (tester) async {
+    AcpPendingPermission pending(String requestKey, String sessionId) =>
+        AcpPendingPermission(
+          requestKey: requestKey,
+          sessionId: sessionId,
+          toolCallId: 'tool-1',
+          options: const [
+            AcpPermissionOption(
+              id: 'allow-1',
+              name: 'Allow once',
+              kind: AcpPermissionOptionKind.allowOnce,
+            ),
+          ],
+          requestedAt: DateTime(2026),
+        );
+    AcpSessionState session(AcpPendingPermission permission) => fakeAcpSession(
+      pendingPermissions: [permission],
+      timeline: AcpTimeline(
+        entries: [
+          AcpToolCallEntry(
+            toolCallId: 'tool-1',
+            order: 0,
+            title: 'Delete the build folder',
+          ),
+        ],
+      ),
+    );
+
+    // Its own request takes the transcript's title for the same tool call.
+    await tester.pumpWidget(
+      _wrap(
+        FakeAcpSessionManager(
+          sessions: [session(pending('req-own', 'session-1'))],
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: find.byType(AcpPermissionSurface),
+        matching: find.textContaining('Delete the build folder'),
+      ),
+      findsOneWidget,
+    );
+
+    // One borrowed from another session shares only the id.
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(
+      _wrap(
+        FakeAcpSessionManager(
+          sessions: [session(pending('req-other', 'stored-1'))],
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(AcpPermissionSurface), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(AcpPermissionSurface),
+        matching: find.textContaining('Delete the build folder'),
+      ),
+      findsNothing,
+    );
+  });
+
   testWidgets('surfaces a pending permission and resolves with the exact '
       'option id', (tester) async {
     final manager = FakeAcpSessionManager(
