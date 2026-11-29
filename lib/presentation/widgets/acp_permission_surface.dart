@@ -62,11 +62,15 @@ final class AcpWritePermissionPrompt extends AcpPermissionPrompt {
     required this.contentBytes,
     required this.onApprove,
     required this.onReject,
+    this.owner,
     this.revealContent,
   });
 
   @override
   final String stableKey;
+
+  /// Child agent requesting this write.
+  final String? owner;
 
   /// Basename of the target path, shown as metadata only.
   final String fileName;
@@ -84,7 +88,8 @@ final class AcpWritePermissionPrompt extends AcpPermissionPrompt {
   final String Function()? revealContent;
 
   @override
-  String get title => 'Write to $fileName';
+  String get title =>
+      [if (owner != null) owner, 'Write to $fileName'].join(' · ');
 }
 
 /// Longest tool title shown in a permission prompt.
@@ -92,7 +97,6 @@ const kAcpPermissionTitleMaxCharacters = 120;
 
 /// Puts an agent-supplied tool title on one bounded line, so a long or
 /// multi-line title cannot crowd out or imitate the approval controls.
-@visibleForTesting
 String? acpPermissionTitleText(String? value) {
   final collapsed = value?.replaceAll(RegExp(r'\s+'), ' ').trim();
   if (collapsed == null || collapsed.isEmpty) return null;
@@ -111,6 +115,7 @@ AcpToolPermissionPrompt acpToolPromptFromSession(
   required Future<void> Function(String optionId) onSelect,
   required Future<void> Function() onCancel,
   String? toolTitle,
+  String? owner,
 }) {
   String? nonEmpty(String? value) {
     final trimmed = value?.trim();
@@ -123,7 +128,10 @@ AcpToolPermissionPrompt acpToolPromptFromSession(
   final subject = nonEmpty(pending.subject);
   return AcpToolPermissionPrompt(
     stableKey: 'session:${pending.sessionId}:${pending.requestKey}',
-    title: title == null ? 'Allow this tool action?' : 'Allow $title?',
+    title: [
+      ?owner,
+      if (title == null) 'Allow this tool action?' else 'Allow $title?',
+    ].join(' · '),
     contextLine: subject != null && subject != title ? subject : null,
     options: pending.options,
     onSelect: onSelect,

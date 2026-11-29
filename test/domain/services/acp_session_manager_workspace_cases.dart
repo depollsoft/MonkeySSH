@@ -17,6 +17,7 @@ import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
 import 'package:monkeyssh/domain/services/acp_mcp_server_service.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/acp_workspace_instructions_store.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
@@ -49,22 +50,71 @@ class _MemoryFileSystem implements AcpRemoteFileSystem {
 }
 
 class _NoTerminals implements AcpTerminalExecutor {
+  String? lastCommand;
   @override
-  Future<AcpTerminalProcess> start(String command) =>
-      throw UnimplementedError();
+  Future<AcpTerminalProcess> start(String command) {
+    lastCommand = command;
+    throw UnimplementedError();
+  }
 }
 
 class _Connector extends FakeAcpBridgeConnector {
   _Connector({
     bool http = false,
+    bool systemPrompt = false,
+    bool announceDuringSetup = false,
+    void Function(FakeAcpTransport, Object)? onLoad,
     bool additionalDirectories = true,
     super.capabilityBinding,
   }) : super(
          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+           onRequest: (transport, id, method, _) {
+             if (method == 'session/load' && onLoad != null) {
+               onLoad(transport, id);
+               return true;
+             }
+             if (!announceDuringSetup || method != 'session/new') return false;
+             transport
+               ..reply(id, {'sessionId': 'root'})
+               ..notify('session/update', {
+                 'sessionId': 'root',
+                 'update': {
+                   'sessionUpdate': 'subagent_update',
+                   'sessionId': 'child',
+                   'title': 'Scout',
+                   'cwd': '/repo/work',
+                 },
+               })
+               ..notify('session/update', {
+                 'sessionId': 'child',
+                 'update': {
+                   'sessionUpdate': 'agent_message_chunk',
+                   'content': {'type': 'text', 'text': 'Ready'},
+                 },
+               })
+               ..request('earlier-terminal', 'terminal/create', {
+                 'sessionId': 'child',
+                 'command': 'whoami',
+               })
+               ..notify('session/update', {
+                 'sessionId': 'root',
+                 'update': {
+                   'sessionUpdate': 'subagent_update',
+                   'sessionId': 'child',
+                   'state': {'state': 'idle', 'stopReason': 'cancelled'},
+                 },
+               })
+               ..sendServerRequest('terminal/create', {
+                 'sessionId': 'child',
+                 'command': 'pwd',
+               });
+             return true;
+           },
            agentCapabilities: <String, Object?>{
              'loadSession': true,
              'mcpCapabilities': <String, Object?>{'http': http, 'sse': false},
              'sessionCapabilities': <String, Object?>{
+               if (systemPrompt) 'systemPrompt': <String, Object?>{},
                'resume': <String, Object?>{},
                'fork': <String, Object?>{},
                if (additionalDirectories)
@@ -125,11 +175,13 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
     late SettingsService settings;
     late AcpRecentSessionsService recents;
     late AcpMcpServerService mcpServers;
+    late AcpWorkspaceInstructionsStore instructions;
 
     AcpSessionManager build(_Connector connector) {
       final manager = AcpSessionManager(
         connector: connector,
         recentSessions: recents,
+        workspaceInstructions: instructions,
         mcpServerService: mcpServers,
         isProUnlocked: () => true,
         diagnostics: const NoopDiagnosticsLogger(),
@@ -142,6 +194,10 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       database = AppDatabase.forTesting(NativeDatabase.memory());
       settings = SettingsService(database);
       recents = AcpRecentSessionsService(settings);
+      instructions = AcpWorkspaceInstructionsStore(
+        settings,
+        SecretEncryptionService.forTesting(),
+      );
       mcpServers = AcpMcpServerService(
         settings,
         SecretEncryptionService.forTesting(),
@@ -168,6 +224,210 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       expect(result, isA<AcpSessionLaunchStarted>());
       return (result as AcpSessionLaunchStarted).key;
     }
+
+    test(
+      'setup preserves child workspace and cancels only earlier requests',
+      () async {
+        final terminals = _NoTerminals();
+        final connector = _Connector(
+          announceDuringSetup: true,
+          capabilityBinding: AcpHostCapabilityBinding(
+            fileSystem: _MemoryFileSystem(),
+            terminalExecutor: terminals,
+          ),
+        );
+        final manager = build(connector);
+        final key = await start(manager);
+        await _pump();
+        final wire = connector.transports[key.bridgeId]!;
+        expect(
+          wire.responses['earlier-terminal']?['error'],
+          containsPair('code', -32800),
+        );
+        expect(terminals.lastCommand, contains('/repo/work'));
+        expect(
+          manager.state.byKeyValue(key.value)!.timeline.entries,
+          hasLength(2),
+        );
+      },
+    );
+
+    test(
+      'a child workspace narrows file access and inherits later parent patches',
+      () async {
+        final fs = _MemoryFileSystem()
+          ..files.addAll({
+            '/repo/work/a': 'a',
+            '/repo/b': 'b',
+            '/outside/c': 'c',
+          });
+        final connector = _Connector(
+          capabilityBinding: AcpHostCapabilityBinding(
+            fileSystem: fs,
+            terminalExecutor: _NoTerminals(),
+          ),
+        );
+        final manager = build(connector);
+        final key = await start(manager);
+        final wire = connector.transports[key.bridgeId]!;
+        void announce(
+          String parent,
+          String child,
+          Map<String, Object?> patch,
+        ) => wire.notify('session/update', {
+          'sessionId': parent,
+          'update': {
+            'sessionUpdate': 'subagent_update',
+            'sessionId': child,
+            ...patch,
+          },
+        });
+        Future<bool> canRead(String path) async {
+          final id = wire.sendServerRequest('fs/read_text_file', {
+            'sessionId': 'nested',
+            'path': path,
+          });
+          await _pump();
+          return wire.responses[id]!.containsKey('result');
+        }
+
+        announce(key.acpSessionId, 'child', {
+          'cwd': '/repo/work',
+          'additionalDirectories': ['/outside'],
+        });
+        announce('child', 'nested', {});
+        expect(await canRead('/repo/work/a'), isTrue);
+        expect(manager.childWorkingDirectory(key, 'nested'), '/repo/work');
+        expect(await canRead('/repo/b'), isFalse);
+        expect(await canRead('/outside/c'), isFalse);
+        announce(key.acpSessionId, 'child', {'cwd': null});
+        expect(await canRead('/repo/b'), isTrue);
+        expect(manager.childWorkingDirectory(key, 'nested'), '/repo');
+        announce(key.acpSessionId, 'child', {
+          'cwd': '/${'é' * 5000}',
+          'additionalDirectories': null,
+        });
+        expect(await canRead('/repo/b'), isFalse);
+        announce(key.acpSessionId, 'child', {
+          'cwd': '/repo/work',
+          'additionalDirectories': [
+            '/repo',
+            for (var i = 0; i < 5; i++) '/${'a' * 7000}',
+          ],
+        });
+        expect(await canRead('/repo/b'), isFalse);
+      },
+    );
+
+    test('announced children keep their own approvals and live notices stay ephemeral', () async {
+      final connector = _Connector(
+        capabilityBinding: AcpHostCapabilityBinding(
+          fileSystem: _MemoryFileSystem(),
+          terminalExecutor: _NoTerminals(),
+        ),
+      );
+      final manager = build(connector);
+      final key = await start(manager);
+      final transport = connector.transports[key.bridgeId]!;
+      void update(String id, Map<String, Object?> payload) => transport.notify(
+        'session/update',
+        {'sessionId': id, 'update': payload},
+      );
+      AcpSessionState state() => manager.state.byKeyValue(key.value)!;
+      update(key.acpSessionId, {
+        'sessionUpdate': 'subagent_update',
+        'sessionId': 'child',
+        'title': 'Scout',
+      });
+      update(key.acpSessionId, {
+        'sessionUpdate': 'notice',
+        'severity': 'warning',
+        'title': 'Quota running low',
+      });
+      transport.requestPermission('child', id: 'approval');
+      await _pump();
+      final permission = state().pendingPermissions.single;
+      expect(permission.sessionId, 'child');
+      expect(state().notice?.title, 'Quota running low');
+      final notice = state().notice!;
+      update(key.acpSessionId, {
+        'sessionUpdate': 'notice',
+        'severity': 'warning',
+        'title': notice.title,
+      });
+      await _pump();
+      manager.dismissNotice(key, notice);
+      expect(state().notice, isNotNull);
+      manager.dismissNotice(key, state().notice!);
+      expect(state().notice, isNull);
+      transport.requestPermission(key.acpSessionId, id: 'root-approval');
+      update(key.acpSessionId, {
+        'sessionUpdate': 'subagent_update',
+        'sessionId': 'child',
+        'state': {'state': 'idle', 'stopReason': 'cancelled'},
+      });
+      await _pump();
+      expect(state().pendingPermissions.single.sessionId, key.acpSessionId);
+      expect(state().childStates['child'], 'idle');
+      await manager.respondToPermission(
+        key,
+        state().pendingPermissions.single.requestKey,
+        'allow',
+      );
+      await _pump();
+      expect(state().pendingPermissions, isEmpty);
+    });
+
+    test(
+      'stores instructions per host and folder and negotiates append mode',
+      () async {
+        final connector = _Connector(systemPrompt: true);
+        final manager = build(connector);
+        final key = await start(
+          manager,
+          workspace: AcpSessionWorkspaceOptions(instructions: 'Use tabs.'),
+        );
+        final prompt = connector.transports[key.bridgeId]!
+            .paramsFor('session/new')
+            .single['systemPrompt'];
+        expect(prompt, {
+          'mode': 'append',
+          'content': [
+            {'type': 'text', 'text': 'Use tabs.'},
+          ],
+        });
+        expect(await instructions.read(1, '/repo'), 'Use tabs.');
+        expect(await instructions.read(2, '/repo'), isNull);
+        expect(await instructions.read(1, '/other'), isNull);
+        final unsupported = _Connector();
+        final next = build(unsupported);
+        final restored = await start(next);
+        expect(
+          unsupported.transports[restored.bridgeId]!
+              .paramsFor('session/new')
+              .single
+              .containsKey('systemPrompt'),
+          isFalse,
+        );
+        expect(
+          next.state.byKeyValue(restored.value)!.warning?.message,
+          contains('instructions'),
+        );
+        final cleared = _Connector(systemPrompt: true);
+        final clearKey = await start(
+          build(cleared),
+          workspace: AcpSessionWorkspaceOptions(instructions: ''),
+        );
+        expect(
+          cleared.transports[clearKey.bridgeId]!
+              .paramsFor('session/new')
+              .single
+              .containsKey('systemPrompt'),
+          isFalse,
+        );
+        expect(await instructions.read(1, '/repo'), isNull);
+      },
+    );
 
     test('session/new sends the default servers and resolved directories when '
         'the agent supports them', () async {
@@ -245,11 +505,12 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
 
     test('persists the chosen ids and directories with the recent session and '
         're-sends them on reconnect', () async {
-      final connector = _Connector(http: true);
+      final connector = _Connector(http: true, systemPrompt: true);
       final first = build(connector);
       final key = await start(
         first,
         workspace: AcpSessionWorkspaceOptions(
+          instructions: 'Preserve the public API.',
           mcpServerIds: const ['mcp-http'],
           additionalDirectories: const ['/docs'],
         ),
@@ -274,14 +535,74 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       final resume = connector.transports[key.bridgeId]!
           .paramsFor('session/resume')
           .single;
+      expect((resume['systemPrompt']! as Map)['content'], [
+        {'type': 'text', 'text': 'Preserve the public API.'},
+      ]);
       expect(resume['sessionId'], key.acpSessionId);
       expect(resume['mcpServers'], [_http.toAcpJson()]);
       expect(resume['additionalDirectories'], ['/docs']);
     });
 
+    test('load replays child history without authorizing its folders or confirming its state', () async {
+      final terminals = _NoTerminals();
+      final connector = _Connector(
+        capabilityBinding: AcpHostCapabilityBinding(
+          fileSystem: _MemoryFileSystem(),
+          terminalExecutor: terminals,
+        ),
+        onLoad: (transport, id) {
+          void update(Map<String, Object?> value) => transport.notify(
+            'session/update',
+            {'sessionId': 'root', 'update': value},
+          );
+          update({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'old',
+            'title': 'Earlier worker',
+            'cwd': '/history',
+            'state': {'state': 'running'},
+          });
+          update({
+            'sessionUpdate': 'notice',
+            'title': 'Partial history',
+            'severity': 'warning',
+          });
+          transport.reply(id, {});
+          update({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'current',
+            'state': {'state': 'idle'},
+          });
+        },
+      );
+      final manager = build(connector);
+      final result = await manager.resumeProviderSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        acpSessionId: 'root',
+        cwd: '/repo',
+        workspace: AcpSessionWorkspaceOptions(
+          additionalDirectories: const ['/history'],
+        ),
+      );
+      final key = (result as AcpSessionLaunchStarted).key;
+      final state = manager.state.byKeyValue(key.value)!;
+      expect(state.childStates, {'current': 'idle'});
+      expect(state.notice?.title, 'Partial history');
+      connector.transports[key.bridgeId]!.sendServerRequest('terminal/create', {
+        'sessionId': 'old',
+        'command': 'pwd',
+      });
+      await _pump();
+      expect(terminals.lastCommand, contains('/repo'));
+      await manager.detachSession(key);
+      expect(manager.state.byKeyValue(key.value)!.childStates, isEmpty);
+    });
+
     test('resuming a discovered session through session/load sends the '
         'workspace', () async {
-      final connector = _Connector();
+      final connector = _Connector(systemPrompt: true);
+      await instructions.write(1, '/repo', 'Review formatting.');
       final manager = build(connector);
       final result = await manager.resumeProviderSession(
         hostId: 1,
@@ -296,6 +617,9 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       final load = connector.transports[key.bridgeId]!
           .paramsFor('session/load')
           .single;
+      expect((load['systemPrompt']! as Map)['content'], [
+        {'type': 'text', 'text': 'Review formatting.'},
+      ]);
       expect(load['sessionId'], 'discovered-1');
       // Defaults apply without an explicit choice; HTTP is unsupported here.
       expect(load['mcpServers'], [_stdio.toAcpJson()]);

@@ -16,11 +16,15 @@ class AcpTerminalOutputScope extends InheritedWidget {
   const AcpTerminalOutputScope({
     required this.resolver,
     required super.child,
+    this.forSession,
     super.key,
   });
 
   /// Looks up a terminal's live display.
   final AcpTerminalDisplayResolver resolver;
+
+  /// Looks up a resolver restricted to a particular child session.
+  final AcpTerminalDisplayResolver Function(String)? forSession;
 
   /// Returns the nearest scope, if any.
   static AcpTerminalOutputScope? maybeOf(BuildContext context) =>
@@ -28,7 +32,7 @@ class AcpTerminalOutputScope extends InheritedWidget {
 
   @override
   bool updateShouldNotify(AcpTerminalOutputScope oldWidget) =>
-      resolver != oldWidget.resolver;
+      resolver != oldWidget.resolver || forSession != oldWidget.forSession;
 }
 
 final _terminalToken = RegExp(

@@ -1721,6 +1721,30 @@ void registerDomainServicesAcpSessionManagerTests() {
         },
       );
 
+      test('background child output does not turn a refused root prompt into a mid-turn failure', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!
+          ..holdPrompts = true
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'background',
+          });
+        final prompt = manager.prompt(key, const [AcpTextContent('migrate')]);
+        await _pump();
+        server
+          ..pushUpdate('background', {
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': 'still working'},
+          })
+          ..failNextPrompt('Rate limited');
+
+        await expectLater(prompt, throwsA(isA<AcpRemoteException>()));
+        final entries = manager.state.byKeyValue(key.value)!.timeline.entries;
+        expect(entries.whereType<AcpMessageEntry>().map((e) => e.role), [
+          AcpMessageRole.agent,
+        ]);
+      });
+
       test('an agent error after the turn produced output is a mid-turn '
           'failure and keeps the prompt', () async {
         final key = await startCopilot();

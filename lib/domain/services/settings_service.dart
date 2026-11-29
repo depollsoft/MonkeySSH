@@ -141,6 +141,9 @@ abstract final class SettingKeys {
   /// Canonical key of the last selected ACP session (JSON string).
   static const acpLastSelectedSession = 'acp_last_selected_session';
 
+  /// Device-local encrypted instructions for a host and working directory.
+  static const acpWorkspaceInstructionsPrefix = 'acp_workspace_instructions:';
+
   /// Key prefix for unsent native chat composer drafts, one row per session.
   ///
   /// The rest of the key is the session's draft identity, the JSON array

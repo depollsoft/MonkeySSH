@@ -29,7 +29,9 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../app/theme.dart';
 import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_authentication.dart';
+import '../../domain/models/acp_content.dart' show AcpTextContent;
 import '../../domain/models/acp_native_preview.dart';
+import '../../domain/models/acp_protocol.dart' show AcpStopReason;
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
@@ -74,6 +76,7 @@ import '../widgets/acp_permission_surface.dart';
 import '../widgets/acp_resource_text_sheet.dart';
 import '../widgets/acp_session_presentation.dart';
 import '../widgets/acp_session_switcher.dart';
+import '../widgets/acp_status_entry.dart';
 import '../widgets/acp_terminal_output.dart';
 import '../widgets/acp_transcript_export_sheet.dart';
 import '../widgets/acp_transcript_search_bar.dart';
@@ -264,11 +267,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   String? _piModelScopeIdentity;
   List<String>? _piEnabledModelPatterns;
   var _piModelScopeLoading = false;
+
+  /// The Copilot Fusion tier last set from this screen.
+  String? _copilotFusionTier;
   late final AcpUnreadVisit _unread;
   AcpSessionState? _lastSession;
   List<ui.AcpTimelineEntry>? _lastEntries;
   int? _lastVisibleEntryIndex;
   String? _lastVisibleRowId;
+  Set<String> _collapsedTranscripts = const {};
 
   @override
   void initState() {
@@ -315,6 +322,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     followingTail: _autoScroll,
     lastVisibleEntryIndex: _lastVisibleEntryIndex,
     lastVisibleRowId: _lastVisibleRowId,
+    collapsedTranscripts: _collapsedTranscripts,
   );
 
   /// What the user has seen counts as seen; the next visit compares with it.
@@ -859,6 +867,18 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       setMode: (value) => manager.setMode(_key, value),
       setAutoApprovePermissions: ({required enabled}) =>
           manager.setAutoApprovePermissions(_key, enabled: enabled),
+      copilotFusionTier: _copilotFusionTier,
+      setCopilotFusionTier: (tier) async {
+        final result = await manager.prompt(_key, [
+          AcpTextContent(copilotFusionTierCommand(tier)),
+        ]);
+        if (result.stopReason != AcpStopReason.endTurn) {
+          throw StateError('Copilot did not set the Fusion tier');
+        }
+        if (mounted) {
+          setState(() => _copilotFusionTier = tier);
+        }
+      },
     );
     if (selectors.isEmpty) {
       return null;
@@ -916,6 +936,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     };
   }
 
+  String? _childLabel(AcpSessionState session, String id) {
+    if (id == session.key.acpSessionId) return null;
+    final child = session.timeline.entries
+        .whereType<domain.AcpActivityRecord>()
+        .where((record) => record.kind == 'child' && record.id == id)
+        .firstOrNull;
+    final title = child?.fields['title'];
+    return acpPermissionTitleText(title is String ? title : null) ?? 'Subagent';
+  }
+
   List<AcpPermissionPrompt> _prompts(
     AcpSessionState session,
     Map<String, String> toolTitles,
@@ -928,11 +958,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           onSelect: (optionId) =>
               manager.respondToPermission(_key, pending.requestKey, optionId),
           onCancel: () => manager.cancelPermission(_key, pending.requestKey),
+          owner: _childLabel(session, pending.sessionId),
           toolTitle: toolTitles[pending.toolCallId],
         ),
       for (final write in session.pendingWrites)
         AcpWritePermissionPrompt(
           stableKey: 'write:${write.sessionId}:${write.requestKey}',
+          owner: _childLabel(session, write.sessionId),
           fileName: _basename(write.path),
           contentBytes: write.contentByteLength,
           onApprove: () => manager.approveWrite(_key, write.requestKey),
@@ -950,6 +982,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     final manager = ref.read(acpSessionManagerProvider);
     return AcpElicitationSurface(
       agentLabel: session.providerLabel,
+      labelForSession: (id) => _childLabel(session, id),
+      titleForScopedTool: (id, tool) =>
+          toolTitles[domain.acpScopedToolId(
+            id == _key.acpSessionId ? null : id,
+            tool,
+          )],
       elicitations: session.pendingElicitations,
       awaiting: session.awaitingElicitations,
       toolTitles: toolTitles,
@@ -1051,6 +1089,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                       resolver: _resolveChatImage,
                       maxWidth: size.width,
                       maxHeight: size.height,
+                      defaultDecodeDimension: kAcpMaxImageDecodeDimension,
                       showFrame: false,
                     ),
                   ),
@@ -1086,12 +1125,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   /// Opens remote paths and `file:` URIs in SFTP, and web or mail links
   /// externally. Other schemes, such as local attachments, are ignored.
-  void _openLink(String? href) {
+  void _openLink(String? href, {String? cwd}) {
     final target = href?.trim();
     if (target == null || target.isEmpty) return;
     final path = resolveAcpMarkdownPath(target);
     if (path != null) {
-      unawaited(_openRemotePath(path));
+      unawaited(_openRemotePath(path, cwd: cwd));
       return;
     }
     final uri = Uri.tryParse(target);
@@ -1108,13 +1147,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       ref.read(acpSessionManagerProvider).terminalDisplay(_key, terminalId);
 
   /// Shows embedded text in a viewer and opens linked resources like links.
-  void _openResource(ui.AcpResourceRef resource) {
+  void _openResource(ui.AcpResourceRef resource, {String? cwd}) {
     final text = resource.text;
     if (text != null) {
-      unawaited(_showResourceText(resource, text));
+      unawaited(_showResourceText(resource, text, cwd: cwd));
       return;
     }
-    _openLink(resource.uri);
+    _openLink(resource.uri, cwd: cwd);
   }
 
   AcpMcpAppActionsData _mcpAppActions(BuildContext context) {
@@ -1150,23 +1189,26 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   /// Shows a resource whose contents the agent embedded, which may have no
   /// path this client can open.
-  Future<void> _showResourceText(ui.AcpResourceRef resource, String text) =>
-      showModalBottomSheet<void>(
-        context: context,
-        isScrollControlled: true,
-        showDragHandle: true,
-        builder: (sheetContext) => AcpResourceTextSheet(
-          resource: resource,
-          text: text,
-          onCopy: () => _copyToClipboard(text, 'Contents'),
-          onOpenPath: (path) {
-            Navigator.of(sheetContext).pop();
-            unawaited(_openRemotePath(path));
-          },
-        ),
-      );
+  Future<void> _showResourceText(
+    ui.AcpResourceRef resource,
+    String text, {
+    String? cwd,
+  }) => showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    showDragHandle: true,
+    builder: (sheetContext) => AcpResourceTextSheet(
+      resource: resource,
+      text: text,
+      onCopy: () => _copyToClipboard(text, 'Contents'),
+      onOpenPath: (path) {
+        Navigator.of(sheetContext).pop();
+        unawaited(_openRemotePath(path, cwd: cwd));
+      },
+    ),
+  );
 
-  Future<void> _openRemotePath(String path) async {
+  Future<void> _openRemotePath(String path, {String? cwd}) async {
     final session = ref
         .read(acpSessionManagerProvider)
         .state
@@ -1176,7 +1218,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       path: '/sftp/${widget.hostId}',
       queryParameters: {
         'path': path,
-        if (session != null) 'cwd': session.cwd,
+        'cwd': ?(cwd ?? session?.cwd),
         if (connectionId != null) 'connectionId': '$connectionId',
       },
     ).toString();
@@ -1296,6 +1338,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           ),
           child: AcpTerminalOutputScope(
             resolver: _terminalDisplay,
+            forSession: (child) =>
+                (id) => ref
+                    .read(acpSessionManagerProvider)
+                    .terminalDisplay(_key, id, childSessionId: child),
             child: child,
           ),
         ),
@@ -1346,7 +1392,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       if (lines.length > 6) lines.removeLast();
     }
 
-    for (final entry in entries.reversed) {
+    for (final item in entries.reversed) {
+      final entry = item is ui.AcpSubagentTranscriptEntry ? item.owner : item;
+      if (entry == null) continue;
       switch (entry) {
         case ui.AcpUserPromptEntry(:final parts):
           final content = parts
@@ -1516,6 +1564,50 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                       return Column(
                         children: [
                           ?_buildBanner(session, activity, gutter: gutter),
+                          if (session.notice case final notice?)
+                            Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: gutter + FluttyTheme.spacingMd,
+                              ),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: ConstrainedBox(
+                                      constraints: BoxConstraints(
+                                        maxHeight: constraints.maxHeight * 0.22,
+                                      ),
+                                      child: SingleChildScrollView(
+                                        child: Semantics(
+                                          liveRegion: true,
+                                          child: AcpStatusEntryView(
+                                            entry: ui.AcpStatusEntry(
+                                              id: 'live-notice',
+                                              message: notice.title,
+                                              detail: notice.description,
+                                              severity: switch (notice
+                                                  .severity) {
+                                                'error' =>
+                                                  ui.AcpStatusSeverity.error,
+                                                'warning' =>
+                                                  ui.AcpStatusSeverity.warning,
+                                                _ => ui.AcpStatusSeverity.info,
+                                              },
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  IconButton(
+                                    tooltip: 'Dismiss notice',
+                                    icon: const Icon(Icons.close),
+                                    onPressed: () => ref
+                                        .read(acpSessionManagerProvider)
+                                        .dismissNotice(_key, notice),
+                                  ),
+                                ],
+                              ),
+                            ),
                           Expanded(
                             child: _buildTranscript(
                               session,
@@ -1810,6 +1902,21 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               onCopyCode: (code) => _copyToClipboard(code, 'Code'),
               onOpenLocation: (location) =>
                   unawaited(_openRemotePath(location.path)),
+              childNavigation: (child) {
+                String? directory() => ref
+                    .read(acpSessionManagerProvider)
+                    .childWorkingDirectory(_key, child);
+                return (
+                  onTapLink: (_, href, _) => _openLink(href, cwd: directory()),
+                  onOpenResource: (resource) =>
+                      _openResource(resource, cwd: directory()),
+                  onOpenLocation: (location) => unawaited(
+                    _openRemotePath(location.path, cwd: directory()),
+                  ),
+                );
+              },
+              onCollapsedTranscriptsChanged: (ids) =>
+                  _collapsedTranscripts = ids,
               onLastVisibleEntryChanged: (index, rowId) {
                 _lastVisibleEntryIndex = index;
                 _lastVisibleRowId = rowId;
@@ -2371,13 +2478,14 @@ class _AcpQuickSelector extends StatefulWidget {
           .where((choice) => choice.value == selector.currentValue)
           .firstOrNull
           ?.label ??
-      selector.currentValue;
+      (selector.currentValue.isEmpty ? selector.label : selector.currentValue);
 
+  // Keeps the theme's line height: an ellipsized label clips to its line box,
+  // and one shorter than the font cuts off descenders.
   static TextStyle? _labelStyle(ThemeData theme) =>
       theme.textTheme.labelMedium?.copyWith(
         color: theme.colorScheme.onSurface,
         fontSize: 12,
-        height: 1.15,
         fontWeight: FontWeight.w600,
       );
 
@@ -2520,6 +2628,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
       child: PopupMenuButton<Object>(
         key: _menuKey,
         tooltip: 'Change ${selector.label.toLowerCase()}',
+        enabled: selector.enabled,
         borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
         onSelected: _onSelected,
         itemBuilder: (context) => <PopupMenuEntry<Object>>[
@@ -2592,7 +2701,11 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
                       _AcpQuickSelector._labelOf(selector),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: _AcpQuickSelector._labelStyle(theme),
+                      style: _AcpQuickSelector._labelStyle(theme)?.copyWith(
+                        color: selector.enabled
+                            ? null
+                            : scheme.onSurface.withValues(alpha: 0.38),
+                      ),
                     ),
                   ),
                   const SizedBox(width: FluttyTheme.spacingXs),

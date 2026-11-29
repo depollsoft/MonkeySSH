@@ -5,6 +5,9 @@ import 'acp_json.dart';
 import 'acp_mcp_server.dart';
 import 'acp_protocol.dart';
 
+/// Maximum length of locally saved workspace instructions.
+const kAcpWorkspaceInstructionsMaxLength = 8192;
+
 /// Maximum additional workspace directories on one session.
 const kAcpMaxAdditionalDirectories = 16;
 
@@ -21,12 +24,16 @@ final class AcpSessionWorkspaceOptions {
   /// A `null` [mcpServerIds] means "no explicit choice": the servers marked
   /// "use by default" are attached. An empty list attaches none.
   AcpSessionWorkspaceOptions({
+    this.instructions,
     List<String>? mcpServerIds,
     List<String> additionalDirectories = const <String>[],
   }) : mcpServerIds = mcpServerIds == null
            ? null
            : List<String>.unmodifiable(mcpServerIds),
        additionalDirectories = List<String>.unmodifiable(additionalDirectories);
+
+  /// User-authored instructions to append on session setup.
+  final String? instructions;
 
   /// Local ids of the configured MCP servers to attach, or `null` to attach
   /// the defaults.
@@ -40,6 +47,7 @@ final class AcpSessionWorkspaceOptions {
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is AcpSessionWorkspaceOptions &&
+          instructions == other.instructions &&
           const ListEquality<String>().equals(
             mcpServerIds,
             other.mcpServerIds,
@@ -51,6 +59,7 @@ final class AcpSessionWorkspaceOptions {
 
   @override
   int get hashCode => Object.hash(
+    instructions,
     mcpServerIds == null
         ? null
         : const ListEquality<String>().hash(mcpServerIds),
@@ -75,8 +84,16 @@ final class AcpSessionWorkspaceSetup {
     this.unsupportedMcpServerCount = 0,
     this.unreadableMcpServerCount = 0,
     this.additionalDirectoriesUnsupported = false,
+    this.instructions,
+    this.instructionsUnsupported = false,
   }) : mcpServers = List<AcpJsonMap>.unmodifiable(mcpServers),
        additionalDirectories = List<String>.unmodifiable(additionalDirectories);
+
+  /// Instructions accepted by the agent.
+  final String? instructions;
+
+  /// Whether the user requested instructions on an unsupported agent.
+  final bool instructionsUnsupported;
 
   /// ACP `McpServer` objects to send.
   final List<AcpJsonMap> mcpServers;
@@ -97,7 +114,10 @@ final class AcpSessionWorkspaceSetup {
   /// A short, content-free notice describing anything that was not sent, or
   /// `null` when everything requested was sent.
   String? get notice {
-    final parts = <String>[];
+    final parts = <String>[
+      if (instructionsUnsupported)
+        'This agent does not support workspace instructions.',
+    ];
     if (unsupportedMcpServerCount > 0) {
       final count = unsupportedMcpServerCount;
       parts.add(
@@ -136,6 +156,7 @@ AcpSessionWorkspaceSetup planAcpSessionWorkspaceSetup({
   required List<AcpMcpServerConfig> mcpServers,
   required List<String> additionalDirectories,
   required AcpAgentCapabilities capabilities,
+  String? instructions,
 }) {
   final sent = <AcpJsonMap>[];
   var unsupported = 0;
@@ -159,6 +180,9 @@ AcpSessionWorkspaceSetup planAcpSessionWorkspaceSetup({
   final directoriesSupported = capabilities.session.additionalDirectories;
   return AcpSessionWorkspaceSetup(
     mcpServers: sent,
+    instructions: capabilities.session.systemPrompt ? instructions : null,
+    instructionsUnsupported:
+        instructions != null && !capabilities.session.systemPrompt,
     additionalDirectories: directoriesSupported
         ? additionalDirectories
         : const <String>[],

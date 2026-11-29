@@ -92,25 +92,27 @@ type acpProviderInput struct {
 // channel. Data is intentionally opaque: MonkeyMux relays it but never logs or
 // writes ACP content to disk.
 type acpWireMessage struct {
-	Version       int             `json:"version,omitempty"`
-	Type          string          `json:"type"`
-	BridgeID      string          `json:"bridgeId,omitempty"`
-	WindowID      string          `json:"windowId,omitempty"`
-	ClientID      string          `json:"clientId,omitempty"`
-	Sequence      uint64          `json:"sequence,omitempty"`
-	Ack           uint64          `json:"ack,omitempty"`
-	LastAck       uint64          `json:"lastAck,omitempty"`
-	RetainedFrom  uint64          `json:"retainedFrom,omitempty"`
-	Data          json.RawMessage `json:"data,omitempty"`
-	State         string          `json:"state,omitempty"`
-	CanSend       bool            `json:"canSend,omitempty"`
-	Error         string          `json:"error,omitempty"`
-	Command       string          `json:"command,omitempty"`
-	Bridge        *acpBridgeInfo  `json:"bridge,omitempty"`
-	Bridges       []acpBridgeInfo `json:"bridges,omitempty"`
-	ProviderState string          `json:"providerState,omitempty"`
-	ReplayMode    string          `json:"replayMode,omitempty"`
-	ExitCode      *int            `json:"exitCode,omitempty"`
+	Version           int             `json:"version,omitempty"`
+	Type              string          `json:"type"`
+	BridgeID          string          `json:"bridgeId,omitempty"`
+	WindowID          string          `json:"windowId,omitempty"`
+	ClientID          string          `json:"clientId,omitempty"`
+	Sequence          uint64          `json:"sequence,omitempty"`
+	Ack               uint64          `json:"ack,omitempty"`
+	LastAck           uint64          `json:"lastAck,omitempty"`
+	RetainedFrom      uint64          `json:"retainedFrom,omitempty"`
+	Data              json.RawMessage `json:"data,omitempty"`
+	State             string          `json:"state,omitempty"`
+	CanSend           bool            `json:"canSend,omitempty"`
+	Error             string          `json:"error,omitempty"`
+	Command           string          `json:"command,omitempty"`
+	Bridge            *acpBridgeInfo  `json:"bridge,omitempty"`
+	Bridges           []acpBridgeInfo `json:"bridges,omitempty"`
+	childAnnouncement bool            // marks a replay copy after its latest workspace snapshot is sent
+	HistoricalChild   bool            `json:"historicalChild,omitempty"`
+	ProviderState     string          `json:"providerState,omitempty"`
+	ReplayMode        string          `json:"replayMode,omitempty"`
+	ExitCode          *int            `json:"exitCode,omitempty"`
 	// Writer lease fields; see acp_writer_lease.go.
 	Capabilities []string       `json:"capabilities,omitempty"`
 	DeviceLabel  string         `json:"deviceLabel,omitempty"`
@@ -246,6 +248,10 @@ type acpBridge struct {
 	startedAt            time.Time
 	lastActivity         time.Time
 	nextSequence         uint64
+	childAssociations    []acpChildAssociation
+	childIndex           map[string]int
+	rootChildCounts      map[string]int // only roots established by client session setup
+	provisionalChildren  int
 	replay               []acpReplayEvent
 	replayBytes          int
 	pendingReplayEvents  int
@@ -269,6 +275,7 @@ type acpBridge struct {
 	cancelledRequests    map[string]struct{}
 	cancelledOrder       []string
 	inFlightTurns        map[string]struct{}
+	loadingSessions      map[string]string // request ID to session/load root
 	sessionSetupRequests map[string]string
 	initializeRequestIDs map[string]struct{}
 	initializeResult     json.RawMessage
@@ -1098,6 +1105,130 @@ func (b *acpBridge) waitForProviderOutput() {
 	<-b.providerOutputDone
 }
 
+const acpMaxChildrenPerRoot = 256
+
+// Keep just the association, in announcement order, so an evicted transcript
+// cannot orphan a live child request during a pending-only reattachment.
+type acpChildAssociation struct {
+	root   string
+	Parent string `json:"sessionId"`
+	Update struct {
+		Kind        string          `json:"sessionUpdate"`
+		Child       string          `json:"sessionId"`
+		Cwd         json.RawMessage `json:"cwd,omitempty"`
+		Directories json.RawMessage `json:"additionalDirectories,omitempty"`
+	} `json:"update"`
+}
+
+func announcedChild(envelope acpEnvelope) *acpChildAssociation {
+	if envelope.method != "session/update" || len(envelope.ID) != 0 {
+		return nil
+	}
+	var association acpChildAssociation
+	if json.Unmarshal(envelope.Params, &association) != nil ||
+		association.Update.Kind != "subagent_update" ||
+		!validAcpSessionID(association.Parent) || !validAcpSessionID(association.Update.Child) ||
+		association.Update.Child == association.Parent {
+		return nil
+	}
+	// A malformed or excessive workspace must not widen access on replay.
+	if len(association.Update.Cwd) > 8192 {
+		association.Update.Cwd = json.RawMessage(`""`)
+	}
+	if len(association.Update.Directories) > 32768 {
+		association.Update.Directories = json.RawMessage(`[]`)
+	}
+	return &association
+}
+
+// A load replays child announcements for the root and its descendants. Their
+// workspace fields belong to history, even if a later attachment replays them.
+func (b *acpBridge) childInLoadLocked(parent string) bool {
+	if len(b.loadingSessions) == 0 {
+		return false
+	}
+	for depth := 0; depth <= len(b.childAssociations); depth++ {
+		for _, root := range b.loadingSessions {
+			if parent == root {
+				return true
+			}
+		}
+		index, ok := b.childIndex[parent]
+		if !ok {
+			return false
+		}
+		parent = b.childAssociations[index].Parent
+	}
+	return false
+}
+
+func (b *acpBridge) confirmChildRootLocked(root string) {
+	if !validAcpSessionID(root) {
+		return
+	}
+	if _, ok := b.rootChildCounts[root]; ok {
+		return
+	}
+	if b.rootChildCounts == nil {
+		b.rootChildCounts = make(map[string]int)
+	}
+	b.rootChildCounts[root] = 0
+	// A provider can announce children before the setup response names the root.
+	if b.provisionalChildren > 0 {
+		for _, child := range b.childAssociations {
+			if child.root == root {
+				b.provisionalChildren--
+				b.rootChildCounts[root]++
+			}
+		}
+	}
+}
+
+func (b *acpBridge) retainChildLocked(child *acpChildAssociation) bool {
+	if child == nil {
+		return false
+	}
+	if index, ok := b.childIndex[child.Update.Child]; ok {
+		known := &b.childAssociations[index]
+		if known.Parent != child.Parent {
+			return false
+		}
+		if child.Update.Cwd != nil {
+			known.Update.Cwd = child.Update.Cwd
+		}
+		if child.Update.Directories != nil {
+			known.Update.Directories = child.Update.Directories
+		}
+		return true
+	}
+	root := child.Parent
+	if index, ok := b.childIndex[child.Parent]; ok {
+		root = b.childAssociations[index].root
+	}
+	if _, isRoot := b.rootChildCounts[child.Update.Child]; isRoot || root == child.Update.Child {
+		return false
+	}
+	if count, confirmed := b.rootChildCounts[root]; confirmed {
+		if count >= acpMaxChildrenPerRoot {
+			return false
+		}
+		b.rootChildCounts[root]++
+	} else {
+		// Unconfirmed parent IDs share one bounded allowance until setup completes.
+		if b.provisionalChildren >= acpMaxChildrenPerRoot {
+			return false
+		}
+		b.provisionalChildren++
+	}
+	child.root = root
+	if b.childIndex == nil {
+		b.childIndex = make(map[string]int)
+	}
+	b.childIndex[child.Update.Child] = len(b.childAssociations)
+	b.childAssociations = append(b.childAssociations, *child)
+	return true
+}
+
 type acpEnvelope struct {
 	ID     json.RawMessage `json:"id"`
 	Method json.RawMessage `json:"method"`
@@ -1139,6 +1270,10 @@ func parseAcpProviderOutput(raw json.RawMessage) (acpEnvelope, string) {
 		_ = json.Unmarshal(envelope.Method, &envelope.method)
 	}
 	if len(envelope.ID) > 0 && string(envelope.ID) != "null" {
+		return envelope, ""
+	}
+	if envelope.method == "session/update" {
+		envelope.ID = nil
 		return envelope, ""
 	}
 	if envelope.method != acpCancelRequestMethod {
@@ -1189,6 +1324,12 @@ func (b *acpBridge) trackClientRequest(envelope acpEnvelope) (string, bool) {
 	if isAcpSessionSetupMethod(envelope.method) {
 		b.sessionSetupRequests[id] = acpSessionID(envelope.Params)
 	}
+	if envelope.method == "session/load" {
+		if b.loadingSessions == nil {
+			b.loadingSessions = make(map[string]string)
+		}
+		b.loadingSessions[id] = acpSessionID(envelope.Params)
+	}
 	if envelope.method == "initialize" {
 		if b.initializeRequestIDs == nil {
 			b.initializeRequestIDs = map[string]struct{}{}
@@ -1203,6 +1344,7 @@ func (b *acpBridge) untrackClientRequest(id string) {
 	b.mu.Lock()
 	delete(b.inFlightTurns, id)
 	delete(b.sessionSetupRequests, id)
+	delete(b.loadingSessions, id)
 	delete(b.initializeRequestIDs, id)
 	b.push.forgetClientRequestLocked(id)
 	b.mu.Unlock()
@@ -1416,18 +1558,26 @@ func (b *acpBridge) publish(
 	// and every resume from an earlier ACK, would fail on it. Checked before
 	// it takes a sequence; the caller fails the provider instead.
 	if !acpWireFrameFits(acpWireMessage{
-		Version:  acpBridgeProtocolVersion,
-		Type:     eventType,
-		BridgeID: b.id,
-		Sequence: math.MaxUint64,
-		Data:     data,
-		State:    state,
-		ExitCode: exitCode,
+		Version:         acpBridgeProtocolVersion,
+		Type:            eventType,
+		BridgeID:        b.id,
+		Sequence:        math.MaxUint64,
+		HistoricalChild: envelope.method == "session/update",
+		Data:            data,
+		State:           state,
+		ExitCode:        exitCode,
 	}) {
 		return false
 	}
+	child := announcedChild(envelope)
 	messageBytes := len(data) + acpReplayEventOverheadBytes
 	b.mu.Lock()
+	historicalChild := child != nil && b.childInLoadLocked(child.Parent)
+	if historicalChild {
+		child.Update.Cwd = nil
+		child.Update.Directories = nil
+	}
+	retainedChild := b.retainChildLocked(child)
 	if pendingID != "" &&
 		(b.pendingReplayEvents >= acpPendingReplayMaxEvents ||
 			b.pendingReplayBytes+messageBytes > b.maxPendingReplayBytes()) {
@@ -1450,6 +1600,7 @@ func (b *acpBridge) publish(
 	var failedMcpUiEntries []*mcpUiServerEntry
 	if providerResponseID != "" {
 		delete(b.inFlightTurns, providerResponseID)
+		delete(b.loadingSessions, providerResponseID)
 		b.push.observeProviderResponseLocked(providerResponseID)
 		if _, ok := b.initializeRequestIDs[providerResponseID]; ok {
 			if len(envelope.Error) == 0 && len(envelope.Result) > 0 && string(envelope.Result) != "null" {
@@ -1462,6 +1613,8 @@ func (b *acpBridge) publish(
 			succeeded := len(envelope.Error) == 0
 			if succeeded && len(envelope.Result) > 0 {
 				resultSessionID = acpSessionID(envelope.Result)
+				b.confirmChildRootLocked(requestedSessionID)
+				b.confirmChildRootLocked(resultSessionID)
 				if resultSessionID != "" {
 					b.sessionID = resultSessionID
 				} else if validAcpSessionID(requestedSessionID) {
@@ -1479,13 +1632,15 @@ func (b *acpBridge) publish(
 	}
 	b.nextSequence++
 	message := acpWireMessage{
-		Version:  acpBridgeProtocolVersion,
-		Type:     eventType,
-		BridgeID: b.id,
-		Sequence: b.nextSequence,
-		Data:     data,
-		State:    state,
-		ExitCode: exitCode,
+		Version:           acpBridgeProtocolVersion,
+		Type:              eventType,
+		BridgeID:          b.id,
+		Sequence:          b.nextSequence,
+		HistoricalChild:   historicalChild,
+		childAnnouncement: retainedChild,
+		Data:              data,
+		State:             state,
+		ExitCode:          exitCode,
 	}
 	b.appendReplayLocked(message, pendingID)
 	b.lastActivity = time.Now()
@@ -1790,6 +1945,19 @@ func (b *acpBridge) handleAttach(
 		// process's old connection.
 		PreviousAcceptedInputs: b.previousAcceptedInputsLocked(lease),
 	}}
+	if pendingOnly || replayIncomplete || hello.LastAck < b.nextSequence {
+		// Unsequenced association snapshots precede the pending RPCs and live
+		// output. Repeating an association does not reset its title or state.
+		for _, child := range b.childAssociations {
+			data, _ := json.Marshal(struct {
+				Version string              `json:"jsonrpc"`
+				Method  string              `json:"method"`
+				Params  acpChildAssociation `json:"params"`
+			}{"2.0", "session/update", child})
+			primed = append(primed, acpWireMessage{Version: acpBridgeProtocolVersion,
+				Type: "output", BridgeID: b.id, Data: data})
+		}
+	}
 	if pendingOnly {
 		// A fresh native view rebuilds transcript history with session/load.
 		// Replaying up to 40 MiB of superseded responses first delays that
@@ -2091,7 +2259,13 @@ func (b *acpBridge) writeClientReplay(client *acpBridgeClient) bool {
 		if replay[index].message.Sequence <= client.replayAfter {
 			continue
 		}
-		if !write(replay[index].message) {
+		message := replay[index].message
+		if message.childAnnouncement {
+			// Its current policy was primed before replay. A past directory
+			// patch cannot authorize requests interleaved with replay frames.
+			message.HistoricalChild = true
+		}
+		if !write(message) {
 			return false
 		}
 	}

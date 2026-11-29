@@ -234,10 +234,12 @@ class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
                                           summary.headline,
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
+                                          // No line height: an ellipsized line
+                                          // clips to its box, and one shorter
+                                          // than the font cuts off descenders.
                                           style: monoStyle.copyWith(
                                             color: scheme.onSurface,
                                             fontSize: 12.5,
-                                            height: 1.2,
                                             fontWeight: FontWeight.w600,
                                           ),
                                         ),
@@ -252,7 +254,6 @@ class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
                                             style: monoStyle.copyWith(
                                               color: scheme.onSurfaceVariant,
                                               fontSize: 11.5,
-                                              height: 1.2,
                                               fontWeight: FontWeight.w400,
                                             ),
                                           ),
@@ -487,7 +488,6 @@ class _CollapsedLiveTicker extends StatelessWidget {
                     style: monoStyle.copyWith(
                       color: scheme.onSurface,
                       fontSize: 11.5,
-                      height: 1.2,
                     ),
                   ),
                 ),
@@ -501,7 +501,6 @@ class _CollapsedLiveTicker extends StatelessWidget {
                       style: monoStyle.copyWith(
                         color: scheme.onSurfaceVariant,
                         fontSize: 11,
-                        height: 1.2,
                       ),
                     ),
                   ),

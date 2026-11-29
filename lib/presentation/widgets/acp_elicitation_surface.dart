@@ -37,12 +37,20 @@ class AcpElicitationSurface extends StatefulWidget {
     required this.onCancel,
     required this.onOpenUrl,
     required this.onDismissAwaiting,
+    this.labelForSession,
+    this.titleForScopedTool,
     this.toolTitles = const <String, String>{},
     super.key,
   });
 
   /// Display name of the agent asking.
   final String agentLabel;
+
+  /// Identifies the agent that owns a session-scoped request.
+  final String? Function(String sessionId)? labelForSession;
+
+  /// Resolves a tool title within its own session.
+  final String? Function(String sessionId, String toolId)? titleForScopedTool;
 
   /// Requests awaiting a decision.
   final List<AcpSessionElicitation> elicitations;
@@ -120,7 +128,11 @@ class _AcpElicitationSurfaceState extends State<AcpElicitationSurface> {
         case final AcpFormElicitation form:
           final outcome = await showAcpElicitationFormSheet(
             context,
-            agentLabel: widget.agentLabel,
+            agentLabel: switch (item.request.scope.sessionId) {
+              final id? =>
+                widget.labelForSession?.call(id) ?? widget.agentLabel,
+              null => widget.agentLabel,
+            },
             request: form,
             withdrawn: withdrawn.future,
           );
@@ -139,7 +151,11 @@ class _AcpElicitationSurfaceState extends State<AcpElicitationSurface> {
         case final AcpUrlElicitation link:
           final outcome = await showAcpElicitationUrlSheet(
             context,
-            agentLabel: widget.agentLabel,
+            agentLabel: switch (item.request.scope.sessionId) {
+              final id? =>
+                widget.labelForSession?.call(id) ?? widget.agentLabel,
+              null => widget.agentLabel,
+            },
             request: link,
             withdrawn: withdrawn.future,
           );
@@ -207,10 +223,21 @@ class _AcpElicitationSurfaceState extends State<AcpElicitationSurface> {
             key: ValueKey('elicitation:${item.requestKey}'),
             padding: const EdgeInsets.only(bottom: FluttyTheme.spacingSm),
             child: _ElicitationCard(
-              agentLabel: widget.agentLabel,
+              agentLabel: switch (item.request.scope.sessionId) {
+                final id? =>
+                  widget.labelForSession?.call(id) ?? widget.agentLabel,
+                null => widget.agentLabel,
+              },
               item: item,
               toolTitle: switch (item.request.scope.toolCallId) {
-                final id? => widget.toolTitles[id],
+                final id? =>
+                  item.request.scope.sessionId != null &&
+                          widget.titleForScopedTool != null
+                      ? widget.titleForScopedTool!(
+                          item.request.scope.sessionId!,
+                          id,
+                        )
+                      : widget.toolTitles[id],
                 null => null,
               },
               busy: _resolving.contains(item.requestKey),

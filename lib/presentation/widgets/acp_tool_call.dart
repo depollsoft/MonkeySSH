@@ -71,10 +71,18 @@ class AcpToolCallView extends StatefulWidget {
     this.initiallyExpanded = false,
     this.grouped = false,
     this.autoExpandWhenActive = true,
+    this.subagentExpanded,
+    this.onToggleSubagent,
     this.revealToken,
     this.onOpenLocation,
     this.onTapLink,
   });
+
+  /// Shared disclosure state when this call owns a subagent transcript.
+  final bool? subagentExpanded;
+
+  /// Toggles both the launch details and its descendants.
+  final VoidCallback? onToggleSubagent;
 
   /// The merged tool call state to render.
   final AcpToolCall toolCall;
@@ -178,8 +186,9 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
     Color primaryText,
     Color errorText,
     TextStyle monoStyle,
-    AcpToolCall call,
-  ) {
+    AcpToolCall call, {
+    required bool expanded,
+  }) {
     switch (call.status) {
       case AcpToolStatus.completed:
         return Icon(
@@ -189,7 +198,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
         );
       case AcpToolStatus.running:
         final showsLiveTerminal =
-            _expanded &&
+            expanded &&
             call.terminalIds.isNotEmpty &&
             AcpTerminalOutputScope.maybeOf(context) != null;
         return Row(
@@ -315,15 +324,23 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
       );
     }
 
+    final expanded = widget.subagentExpanded ?? _expanded;
+    final hasDisclosure = widget.subagentExpanded != null || _hasDetails;
+    final onHeaderTap =
+        widget.onToggleSubagent ?? (_hasDetails ? _toggleExpanded : null);
+    final title = widget.subagentExpanded == null || call.title == 'Subagent'
+        ? call.title
+        : '${call.title} (subagent)';
+
     final header = ExcludeSemantics(
       child: InkWell(
-        onTap: _hasDetails ? _toggleExpanded : null,
+        onTap: onHeaderTap,
         borderRadius: widget.grouped
             ? BorderRadius.zero
             : BorderRadius.circular(FluttyTheme.radiusSm),
         child: ConstrainedBox(
           constraints: BoxConstraints(
-            minHeight: _hasDetails || !widget.grouped ? 44 : 36,
+            minHeight: hasDisclosure || !widget.grouped ? 44 : 36,
           ),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -345,18 +362,21 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
                           Flexible(
                             flex: 2,
                             child: Text(
-                              call.title,
+                              title,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
+                              // No line height: an ellipsized line clips to its
+                              // box, and one shorter than the font cuts off
+                              // descenders.
                               style: monoStyle.copyWith(
                                 color: scheme.onSurface,
                                 fontSize: 12.5,
-                                height: 1.2,
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
                           ),
-                          if (_headerPreview case final target?)
+                          if (_headerPreview case final target?
+                              when widget.subagentExpanded != false)
                             Flexible(
                               flex: 3,
                               child: Text(
@@ -366,7 +386,6 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
                                 style: monoStyle.copyWith(
                                   color: scheme.onSurfaceVariant,
                                   fontSize: 11.5,
-                                  height: 1.2,
                                   fontWeight: FontWeight.w400,
                                 ),
                               ),
@@ -400,11 +419,12 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
                               errorText,
                               monoStyle,
                               call,
+                              expanded: expanded,
                             ),
-                            if (_hasDetails) ...[
+                            if (hasDisclosure) ...[
                               const SizedBox(width: 4),
                               Icon(
-                                _expanded
+                                expanded
                                     ? Icons.expand_less
                                     : Icons.expand_more,
                                 size: 18,
@@ -430,7 +450,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
       mainAxisSize: MainAxisSize.min,
       children: [
         header,
-        if (call.images.isNotEmpty)
+        if (widget.subagentExpanded != false && call.images.isNotEmpty)
           Padding(
             padding: const EdgeInsets.fromLTRB(
               FluttyTheme.spacingSm,
@@ -453,7 +473,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
               ],
             ),
           ),
-        if (call.audio.isNotEmpty)
+        if (widget.subagentExpanded != false && call.audio.isNotEmpty)
           Padding(
             padding: const EdgeInsets.fromLTRB(
               FluttyTheme.spacingSm,
@@ -472,7 +492,8 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
               ],
             ),
           ),
-        if (call.mcpUiAttachments.isNotEmpty)
+        if (widget.subagentExpanded != false &&
+            call.mcpUiAttachments.isNotEmpty)
           Padding(
             padding: const EdgeInsets.fromLTRB(
               FluttyTheme.spacingSm,
@@ -502,7 +523,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
           ),
         _ToolCallDetailsBody(
           reduceMotion: reduceMotion,
-          child: _expanded && _hasDetails
+          child: expanded && _hasDetails
               ? Padding(
                   padding: const EdgeInsets.fromLTRB(
                     FluttyTheme.spacingSm,
@@ -537,17 +558,17 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
           );
 
     final semanticLabel = <String>[
-      call.title,
-      ?_headerPreview,
+      title,
+      if (widget.subagentExpanded != false) ?_headerPreview,
       ?diffTally,
       status.label,
     ].join(', ');
 
     return Semantics(
       container: true,
-      button: _hasDetails,
-      expanded: _hasDetails ? _expanded : null,
-      onTap: _hasDetails ? _toggleExpanded : null,
+      button: hasDisclosure,
+      expanded: hasDisclosure ? expanded : null,
+      onTap: onHeaderTap,
       label: semanticLabel,
       child: surface,
     );

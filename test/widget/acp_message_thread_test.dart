@@ -52,6 +52,100 @@ void main() {
   setUp(() => FluttyTheme.debugUseSystemFonts = true);
   tearDown(() => FluttyTheme.debugUseSystemFonts = false);
 
+  testWidgets(
+    'opens the reported plan file and reveals the compaction summary',
+    (tester) async {
+      String? opened;
+      var pausedFollowing = false;
+      await tester.pumpWidget(
+        wrap(
+          AcpMessageThread(
+            onStickyPromptTap: () => pausedFollowing = true,
+            onOpenLocation: (location) => opened = location.path,
+            entries: [
+              AcpPlanEntry(
+                id: 'plan',
+                plan: AcpPlan(
+                  markdown: 'Review the changes.',
+                  path: '/repo/plan.md',
+                ),
+              ),
+              const AcpStatusEntry(
+                id: 'summary',
+                message: 'Context compacted',
+                body: AcpAssistantMessageEntry(
+                  id: 'body',
+                  markdown: 'Retained decisions',
+                ),
+              ),
+              const AcpUsageEntry(
+                id: 'credits',
+                usage: AcpUsage(costAmount: 1.25, currency: 'credits'),
+              ),
+              const AcpUsageEntry(
+                id: 'usage',
+                usage: AcpUsage(
+                  contextUsedTokens: 50,
+                  contextWindow: 100,
+                  costAmount: 0.001,
+                  currency: 'USD',
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('<USD 0.01'), findsOneWidget);
+      expect(find.text('1.25 credits'), findsOneWidget);
+      await tester.tap(find.text('Open plan file'));
+      expect(opened, '/repo/plan.md');
+      expect(find.text('Retained decisions', findRichText: true), findsNothing);
+      await tester.tap(find.text('Context compacted'));
+      expect(pausedFollowing, isTrue);
+      await tester.pumpAndSettle();
+      expect(find.text('Retained decisions', findRichText: true), findsWidgets);
+    },
+  );
+
+  testWidgets('child tool paths use the enclosing session navigation', (
+    tester,
+  ) async {
+    String? opened;
+    await tester.pumpWidget(
+      wrap(
+        AcpMessageThread(
+          entries: [
+            AcpSubagentTranscriptEntry(
+              id: 'worker',
+              launchToolCallId: 'child\u0000worker',
+              entries: [
+                AcpToolCallEntry(
+                  id: 'tool',
+                  toolCall: AcpToolCall(
+                    id: 'tool',
+                    title: 'Read source',
+                    status: AcpToolStatus.running,
+                    rawOutput: '`lib/main.dart`',
+                  ),
+                ),
+              ],
+            ),
+          ],
+          childNavigation: (session) => (
+            onOpenLocation: null,
+            onOpenResource: null,
+            onTapLink: (_, href, _) =>
+                opened = '$session/${resolveAcpMarkdownPath(href!)}',
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('lib/main.dart', findRichText: true).first);
+    expect(opened, 'worker/lib/main.dart');
+  });
+
   testWidgets('tool-result paths use the native thread link handler', (
     tester,
   ) async {
@@ -1223,14 +1317,18 @@ void main() {
       wrap(
         AcpMessageThread(
           entries: [
-            AcpToolCallEntry(
-              id: 'agent-launch',
-              isSubagent: true,
-              toolCall: AcpToolCall(id: 'agent-launch', title: 'Agent'),
-            ),
             AcpSubagentTranscriptEntry(
               id: 'subagent-agent-launch',
               launchToolCallId: 'agent-launch',
+              owner: AcpToolCallEntry(
+                id: 'tool-agent-launch',
+                isSubagent: true,
+                toolCall: AcpToolCall(
+                  id: 'agent-launch',
+                  title: 'Agent',
+                  rawOutput: 'Launch details',
+                ),
+              ),
               entries: const [
                 AcpAssistantMessageEntry(
                   id: 'nested-message',
@@ -1245,18 +1343,98 @@ void main() {
     );
     await tester.pump();
 
-    expect(find.text('Subagent'), findsOneWidget);
-    expect(find.text('Subagent transcript'), findsOneWidget);
+    final header = find.text('Agent (subagent)');
+    expect(header, findsOneWidget);
+    expect(find.text('Subagent transcript'), findsNothing);
     expect(find.text('Nested response'), findsOneWidget);
-    final rail = tester.widget<Container>(
-      find.byKey(const ValueKey('acp-subagent-transcript-agent-launch')),
-    );
-    expect(rail.margin, const EdgeInsets.only(left: FluttyTheme.spacingSm));
-    expect(rail.padding, const EdgeInsets.only(left: FluttyTheme.spacingMd));
-    final decoration = rail.decoration! as BoxDecoration;
-    final border = decoration.border! as Border;
-    expect(border.left.width, 2);
+    expect(find.text('result:\n  Launch details'), findsWidgets);
+    await tester.tap(header);
+    await tester.pumpAndSettle();
+    expect(header, findsOneWidget);
+    expect(find.text('Nested response'), findsNothing);
+    expect(find.text('result:\n  Launch details'), findsNothing);
   });
+
+  testWidgets(
+    'subagent disclosures keep independent state and reveal nested search matches',
+    (tester) async {
+      AcpSubagentTranscriptEntry transcript(
+        String id,
+        List<AcpTimelineEntry> entries,
+      ) => AcpSubagentTranscriptEntry(
+        id: id,
+        launchToolCallId: id,
+        owner: AcpStatusEntry(
+          id: 'owner-$id',
+          message: id,
+          detail: '$id status',
+          groupId: id,
+        ),
+        entries: entries,
+      );
+      Future<void> show(String text, {AcpThreadSearchFocus? focus}) async {
+        await tester.pumpWidget(
+          wrap(
+            AcpMessageThread(
+              searchFocus: focus,
+              entries: [
+                transcript('parent', [
+                  const AcpAssistantMessageEntry(
+                    id: 'note',
+                    markdown: 'Parent note',
+                  ),
+                  transcript('child', [
+                    AcpAssistantMessageEntry(id: 'report', markdown: text),
+                  ]),
+                ]),
+                transcript('sibling', [
+                  const AcpAssistantMessageEntry(
+                    id: 'other',
+                    markdown: 'Sibling note',
+                  ),
+                ]),
+              ],
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> toggle(String id) async {
+        await tester.tap(find.text('$id (subagent)'));
+        await tester.pumpAndSettle();
+      }
+
+      await show('First report');
+      await toggle('child');
+      expect(find.text('child status'), findsNothing);
+      expect(find.text('First report'), findsNothing);
+      expect(find.text('Sibling note'), findsOneWidget);
+      await toggle('parent');
+      expect(find.text('Parent note'), findsNothing);
+      await show('Latest report');
+      await toggle('parent');
+      expect(find.text('Parent note'), findsOneWidget);
+      expect(find.text('Latest report'), findsNothing);
+      await toggle('sibling');
+      await toggle('parent');
+      await show(
+        'Latest report',
+        focus: const AcpThreadSearchFocus(
+          entryIndex: 0,
+          childKey: 'report',
+          entryId: 'report',
+          serial: 1,
+        ),
+      );
+      expect(find.text('Latest report'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('acp-search-match-highlight')),
+        findsOneWidget,
+      );
+      expect(find.text('Sibling note'), findsNothing);
+    },
+  );
 
   testWidgets('mounts only the tail of a long subagent transcript', (
     tester,

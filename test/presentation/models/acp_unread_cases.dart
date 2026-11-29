@@ -396,6 +396,50 @@ void registerAcpUnreadTests() {
       expect(waiting.digest!.summary, '1 request waiting · 1 error');
     });
 
+    for (final kind in ['compaction', 'message']) {
+      test('additional $kind content at the same order is unread', () {
+        d.AcpTimeline activity(String text) => _timeline([
+          ...seen,
+          d.AcpActivityRecord(
+            order: 2,
+            kind: kind,
+            id: 'x',
+            scope: null,
+            fields: const {},
+            body: _agent(2, text),
+          ),
+        ], source: source);
+        final before = activity('First');
+        final marker = AcpLastSeenMarker.of(before)!;
+        expect(acpChangedSince(marker, before), isFalse);
+        final after = activity('First and second');
+        expect(acpChangedSince(marker, after), isTrue);
+        expect(_unread(marker, after)!.dividerEntryIndex, 2);
+      });
+    }
+
+    test('same-size and shorter activity replacements are unread', () {
+      final builder = d.AcpTimelineBuilder();
+      void update(String text) => builder.apply(
+        d.AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'compaction_update',
+          'compactionId': 'c',
+          'summary': [
+            {'type': 'text', 'text': text},
+          ],
+        }),
+      );
+      update('Notes');
+      final marker = AcpLastSeenMarker.of(builder.snapshot())!;
+      update('Notes');
+      expect(acpChangedSince(marker, builder.snapshot()), isFalse);
+      for (final text in ['Other', 'Tiny']) {
+        update(text);
+        expect(acpChangedSince(marker, builder.snapshot()), isTrue);
+        expect(_unread(marker, builder.snapshot())!.dividerEntryIndex, 0);
+      }
+    });
+
     test('a reply that kept streaming while away is unread', () {
       final marker = AcpLastSeenMarker.of(
         _timeline([...seen, _agent(2, 'Still')], source: source),
@@ -944,6 +988,19 @@ void registerAcpUnreadTests() {
       // The nested reply is on screen, the nested run below it is not.
       expect(seenUpTo(block.entries.first.id), 2);
       expect(seenUpTo(block.entries.last.id), 3);
+      for (final followingTail in [false, true]) {
+        expect(
+          acpSeenSnapshot(
+            session,
+            entries,
+            followingTail: followingTail,
+            lastVisibleEntryIndex: entries.length - 1,
+            lastVisibleRowId: entries.last.id,
+            collapsedTranscripts: {block.id},
+          )!.upToOrder,
+          1,
+        );
+      }
     });
 
     test('an entry with no row does not stop the read boundary', () {
