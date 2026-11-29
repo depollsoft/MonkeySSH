@@ -2,6 +2,7 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ui' show Tristate;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -151,6 +152,75 @@ void main() {
             contains('Run tests, ${entry.key.label}'),
           );
         }
+        semantics.dispose();
+      });
+
+      testWidgets('exposes conditional button/tap/expanded semantics', (
+        tester,
+      ) async {
+        final semantics = tester.ensureSemantics();
+        await tester.pumpWidget(
+          wrap(
+            AcpToolCallView(
+              toolCall: AcpToolCall(
+                id: 'expandable',
+                title: 'Read file',
+                status: AcpToolStatus.completed,
+                rawInput: 'path: pubspec.yaml',
+                rawOutput: 'name: monkeyssh',
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(
+          tester.getSemantics(find.byType(AcpToolCallView)),
+          isSemantics(isButton: true, isExpanded: false, hasTapAction: true),
+        );
+        expect(find.textContaining('name: monkeyssh'), findsNothing);
+
+        final expandableNode = find.semantics.byLabel('Read file, Completed');
+        tester.semantics.tap(expandableNode);
+        await tester.pump();
+        expect(find.textContaining('name: monkeyssh'), findsOneWidget);
+        expect(
+          tester.getSemantics(find.byType(AcpToolCallView)),
+          isSemantics(isButton: true, isExpanded: true, hasTapAction: true),
+        );
+
+        tester.semantics.tap(expandableNode);
+        await tester.pump();
+        expect(find.textContaining('name: monkeyssh'), findsNothing);
+        expect(
+          tester.getSemantics(find.byType(AcpToolCallView)),
+          isSemantics(isButton: true, isExpanded: false, hasTapAction: true),
+        );
+
+        await tester.pumpWidget(
+          wrap(
+            AcpToolCallView(
+              toolCall: AcpToolCall(
+                id: 'no-details',
+                title: 'Ping server',
+                status: AcpToolStatus.completed,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        final noDetailsSemantics = tester.getSemantics(
+          find.byType(AcpToolCallView),
+        );
+        expect(
+          noDetailsSemantics,
+          isSemantics(isButton: false, hasTapAction: false),
+        );
+        expect(
+          noDetailsSemantics.getSemanticsData().flagsCollection.isExpanded,
+          Tristate.none,
+        );
         semantics.dispose();
       });
 

@@ -408,5 +408,57 @@ void main() {
         semantics.dispose();
       },
     );
+
+    testWidgets(
+      'supports VoiceOver/TalkBack tap semantics on group and child rows',
+      (tester) async {
+        final semantics = tester.ensureSemantics();
+        final entries = [
+          _entry(
+            'g1',
+            title: 'Read first',
+            rawInput: 'path: lib/a.dart',
+            rawOutput: 'alpha output',
+          ),
+          _entry('g2', title: 'Read second', rawInput: 'path: lib/b.dart'),
+        ];
+
+        await tester.pumpWidget(_wrap(AcpToolCallGroupView(entries: entries)));
+        await tester.pump();
+
+        final groupNode = find.semantics.byLabel(RegExp('^2 reads'));
+        expect(
+          tester.getSemantics(find.bySemanticsLabel(RegExp('^2 reads'))),
+          isSemantics(isButton: true, isExpanded: false, hasTapAction: true),
+        );
+        expect(find.byType(AcpToolCallView), findsNothing);
+
+        tester.semantics.tap(groupNode);
+        await tester.pump();
+        expect(find.byType(AcpToolCallView), findsNWidgets(2));
+        expect(
+          tester.getSemantics(find.bySemanticsLabel(RegExp('^2 reads'))),
+          isSemantics(isButton: true, isExpanded: true, hasTapAction: true),
+        );
+
+        final childNode = find.semantics.byLabel('Read first, Completed');
+        expect(
+          tester.getSemantics(find.byKey(const ValueKey('group-tool-g1'))),
+          isSemantics(isButton: true, isExpanded: false, hasTapAction: true),
+        );
+        tester.semantics.tap(childNode);
+        await tester.pump();
+        expect(find.textContaining('alpha output'), findsOneWidget);
+        expect(
+          tester.getSemantics(find.byKey(const ValueKey('group-tool-g1'))),
+          isSemantics(isButton: true, isExpanded: true, hasTapAction: true),
+        );
+
+        tester.semantics.tap(groupNode);
+        await tester.pump();
+        expect(find.byType(AcpToolCallView), findsNothing);
+        semantics.dispose();
+      },
+    );
   });
 }

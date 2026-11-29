@@ -538,8 +538,10 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
 
     return Semantics(
       container: true,
+      button: _hasDetails,
+      expanded: _hasDetails ? _expanded : null,
+      onTap: _hasDetails ? _toggleExpanded : null,
       label: '${call.title}, ${status.label}',
-      value: _hasDetails ? (_expanded ? 'expanded' : 'collapsed') : null,
       child: surface,
     );
   }

@@ -359,6 +359,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         _scrollEntryIntoView(
           focus.entryIndex,
           childKey: focus.childKey,
+          groupedEntryId: focus.entryId,
           topInset: _stickyPromptFits ? _stickyPromptHeight : 0,
           isCurrent: () => generation == _searchRevealGeneration,
         ).whenComplete(() {
@@ -903,12 +904,147 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     );
   }
 
+  RenderBox? _findMaterializedSliverChild(int targetChildIndex) {
+    final sliver = _sliverListKey.currentContext?.findRenderObject();
+    if (sliver is! RenderSliverMultiBoxAdaptor) return null;
+    var child = sliver.firstChild;
+    while (child != null) {
+      if (sliver.indexOf(child) == targetChildIndex) {
+        return child;
+      }
+      child = sliver.childAfter(child);
+    }
+    return null;
+  }
+
+  RenderBox? _findGroupedToolRenderBox(String groupKeyValue, String entryId) {
+    final sliverElement = _sliverListKey.currentContext;
+    if (sliverElement == null) return null;
+    final groupKey = ValueKey<String>(groupKeyValue);
+    Element? groupElement;
+
+    void findGroupElement(Element element, int depth) {
+      if (groupElement != null || depth > 10) return;
+      final key = element.widget.key;
+      if (key is ValueKey<String>) {
+        if (key == groupKey) {
+          groupElement = element;
+        }
+        return;
+      }
+      element.visitChildren((child) => findGroupElement(child, depth + 1));
+    }
+
+    sliverElement.visitChildElements((child) => findGroupElement(child, 0));
+    final root = groupElement;
+    if (root == null) return null;
+
+    final targetKey = ValueKey<String>('group-tool-$entryId');
+    RenderBox? targetBox;
+
+    void findTargetBox(Element element) {
+      if (targetBox != null) return;
+      if (element.widget.key == targetKey) {
+        final renderObject = element.renderObject;
+        if (renderObject is RenderBox && renderObject.attached) {
+          targetBox = renderObject;
+        }
+        return;
+      }
+      if (element.widget is AcpToolCallView) return;
+      element.visitChildren(findTargetBox);
+    }
+
+    root.visitChildren(findTargetBox);
+    return targetBox;
+  }
+
+  Future<void> _revealGroupedToolTarget({
+    required int targetChildIndex,
+    required String groupKeyValue,
+    required String entryId,
+    required double topInset,
+    required bool reduceMotion,
+    required bool Function() superseded,
+  }) async {
+    var groupBox = _findMaterializedSliverChild(targetChildIndex);
+    var targetBox = _findGroupedToolRenderBox(groupKeyValue, entryId);
+    if (reduceMotion) {
+      if (targetBox == null) {
+        await WidgetsBinding.instance.endOfFrame;
+        if (superseded()) return;
+        groupBox = _findMaterializedSliverChild(targetChildIndex);
+        targetBox = _findGroupedToolRenderBox(groupKeyValue, entryId);
+      }
+    } else {
+      double? priorGroupHeight;
+      double? priorTargetHeight;
+      double? priorMaxExtent;
+      var stableFrames = 0;
+      for (var frame = 0; frame < 48; frame++) {
+        if (superseded()) return;
+        groupBox = _findMaterializedSliverChild(targetChildIndex);
+        targetBox = _findGroupedToolRenderBox(groupKeyValue, entryId);
+        final currentTarget = targetBox;
+        if (groupBox != null &&
+            groupBox.attached &&
+            currentTarget != null &&
+            currentTarget.attached) {
+          final groupHeight = groupBox.size.height;
+          final targetHeight = currentTarget.size.height;
+          final maxExtent = _controller.position.maxScrollExtent;
+          final stable =
+              priorGroupHeight != null &&
+              priorTargetHeight != null &&
+              priorMaxExtent != null &&
+              (groupHeight - priorGroupHeight).abs() <= 0.5 &&
+              (targetHeight - priorTargetHeight).abs() <= 0.5 &&
+              (maxExtent - priorMaxExtent).abs() <= 0.5;
+          stableFrames = stable ? stableFrames + 1 : 0;
+          if (stableFrames >= 2) break;
+          priorGroupHeight = groupHeight;
+          priorTargetHeight = targetHeight;
+          priorMaxExtent = maxExtent;
+        } else {
+          stableFrames = 0;
+        }
+        await WidgetsBinding.instance.endOfFrame;
+      }
+      if (superseded()) return;
+      groupBox = _findMaterializedSliverChild(targetChildIndex);
+      targetBox = _findGroupedToolRenderBox(groupKeyValue, entryId);
+    }
+
+    final revealTarget =
+        (targetBox != null && targetBox.attached ? targetBox : null) ??
+        (groupBox != null && groupBox.attached ? groupBox : null);
+    if (revealTarget == null) return;
+    final viewport = RenderAbstractViewport.maybeOf(revealTarget);
+    if (viewport == null) return;
+    final position = _controller.position;
+    final destination =
+        (viewport.getOffsetToReveal(revealTarget, 0).offset - topInset).clamp(
+          position.minScrollExtent,
+          position.maxScrollExtent,
+        );
+    if (reduceMotion) {
+      _controller.jumpTo(destination);
+    } else {
+      await _controller.animateTo(
+        destination,
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
+
   /// Scrolls the first child of [entryIndex], or the child keyed [childKey]
   /// when given, to the viewport top, leaving [topInset] above it. Stops as
   /// soon as [isCurrent] reports that a newer scroll has superseded it.
   Future<void> _scrollEntryIntoView(
     int entryIndex, {
     String? childKey,
+    String? groupedEntryId,
     double topInset = 0,
     bool Function()? isCurrent,
   }) async {
@@ -944,6 +1080,17 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
     final absoluteTarget = absoluteTargetChildIndex;
     if (absoluteTarget == null) return;
+    final targetRow = _threadChildren[absoluteTarget];
+    String? targetGroupEntryId;
+    if (targetRow.toolGroupEntries case final groupEntries?) {
+      for (final groupEntry in groupEntries) {
+        if ((groupedEntryId != null && groupEntry.id == groupedEntryId) ||
+            (childKey != null && groupEntry.id == childKey)) {
+          targetGroupEntryId = groupEntry.id;
+          break;
+        }
+      }
+    }
     widget.onStickyPromptTap?.call();
     if (absoluteTarget < _renderStartChildIndex) {
       setState(() => _renderStartChildIndex = absoluteTarget);
@@ -973,6 +1120,17 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       var child = sliver.firstChild;
       while (child != null) {
         if (sliver.indexOf(child) == targetChildIndex) {
+          if (targetGroupEntryId != null) {
+            await _revealGroupedToolTarget(
+              targetChildIndex: targetChildIndex,
+              groupKeyValue: targetRow.keyValue,
+              entryId: targetGroupEntryId,
+              topInset: topInset,
+              reduceMotion: reduceMotion,
+              superseded: superseded,
+            );
+            return;
+          }
           final viewport = RenderAbstractViewport.of(child);
           final destination =
               (viewport.getOffsetToReveal(child, 0).offset - topInset).clamp(

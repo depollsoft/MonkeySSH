@@ -56,6 +56,8 @@ class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
   late bool _expanded = widget.initiallyExpanded || widget.revealToken != null;
   late AcpToolGroupSummary _summary = acpSummarizeToolCallGroup(widget.entries);
 
+  void _toggleExpanded() => setState(() => _expanded = !_expanded);
+
   @override
   void didUpdateWidget(covariant AcpToolCallGroupView oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -147,11 +149,12 @@ class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
             container: true,
             button: true,
             expanded: _expanded,
+            onTap: _toggleExpanded,
             label: summary.semanticsLabel,
             child: ExcludeSemantics(
               child: InkWell(
                 key: const ValueKey('acp-tool-group-header'),
-                onTap: () => setState(() => _expanded = !_expanded),
+                onTap: _toggleExpanded,
                 borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
