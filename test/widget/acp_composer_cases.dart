@@ -889,12 +889,11 @@ void registerWidgetAcpComposerTests() {
       final context = tester.element(surface);
       final scheme = Theme.of(context).colorScheme;
       BoxDecoration decoration() =>
-          tester.widget<AnimatedContainer>(surface).decoration!
-              as BoxDecoration;
+          tester.widget<DecoratedBox>(surface).decoration as BoxDecoration;
 
       expect(decoration().border?.top.color, scheme.outlineVariant);
       await tester.tap(find.byType(TextField));
-      await tester.pump(const Duration(milliseconds: 120));
+      await tester.pumpAndSettle();
       expect(decoration().border?.top.color, scheme.primary);
     });
 
@@ -912,6 +911,8 @@ void registerWidgetAcpComposerTests() {
           child: Text('Model: Sonnet'),
         ),
       );
+      await tester.tap(find.byType(TextField));
+      await tester.pumpAndSettle();
 
       final field = tester.widget<TextField>(find.byType(TextField));
       expect(field.textAlignVertical, TextAlignVertical.top);
@@ -956,6 +957,8 @@ void registerWidgetAcpComposerTests() {
       final controller = _makeController(_RecordingManager());
       addTearDown(controller.dispose);
       await _pump(tester, controller, size: const Size(360, 700));
+      await tester.tap(find.byType(TextField));
+      await tester.pumpAndSettle();
 
       final surface = find.byKey(const ValueKey('acp-composer-surface'));
       final send = findTooltip('Send');
@@ -1032,6 +1035,230 @@ void registerWidgetAcpComposerTests() {
       focusController.dismissKeyboard();
       await tester.pump();
       expect(focusController.hasFocus, isFalse);
+    });
+
+    group('folding', () {
+      final surface = find.byKey(const ValueKey('acp-composer-surface'));
+      final add = find.ancestor(
+        of: find.byKey(const ValueKey('acp-add-button-visual')),
+        matching: find.byType(IconButton),
+      );
+      final send = findTooltip('Send');
+      const controlsKey = ValueKey('test-composer-controls');
+      const controls = SizedBox(
+        key: controlsKey,
+        height: 44,
+        child: Text('Model: Sonnet'),
+      );
+      TextField field(WidgetTester tester) =>
+          tester.widget<TextField>(find.byType(TextField));
+
+      testWidgets('folds to add, one line and send until focused', (
+        tester,
+      ) async {
+        final controller = _makeController(_RecordingManager())
+          ..setText('first line\nsecond line');
+        final focusController = AcpComposerFocusController();
+        addTearDown(controller.dispose);
+        await _pump(
+          tester,
+          controller,
+          actions: AcpComposerAttachmentActions(
+            pickFiles: (_) async => const [],
+          ),
+          controls: controls,
+          focusController: focusController,
+        );
+
+        // One 52 px row inside a 1.5 px border inset, showing the draft on one line.
+        expect(tester.getSize(surface).height, 55);
+        expect(field(tester).maxLines, 1);
+        expect(find.byKey(controlsKey).hitTestable(), findsNothing);
+        final addRect = tester.getRect(add);
+        final sendRect = tester.getRect(send);
+        expect(sendRect.center.dy, closeTo(addRect.center.dy, 0.1));
+        // The folded line sits between the buttons, so a tap there focuses.
+        final fieldRect = tester.getRect(find.byType(TextField));
+        expect(fieldRect.left, lessThan(addRect.right));
+        expect(fieldRect.right, greaterThan(sendRect.left));
+
+        await tester.tapAt(
+          Offset((addRect.right + sendRect.left) / 2, addRect.center.dy),
+        );
+        await tester.pump();
+        expect(focusController.hasFocus, isTrue);
+        expect(field(tester).maxLines, isNull);
+        await tester.pumpAndSettle();
+
+        expect(tester.getSize(surface).height, greaterThan(55 + 48));
+        expect(find.byKey(controlsKey).hitTestable(), findsOneWidget);
+        // Add and send never move: the editor opens upward above them.
+        expect(tester.getRect(add), addRect);
+        expect(tester.getRect(send), sendRect);
+
+        focusController.dismissKeyboard();
+        await tester.pump();
+        // Multiline until it has finished folding, so it does not jump.
+        expect(field(tester).maxLines, isNull);
+        await tester.pumpAndSettle();
+        expect(tester.getSize(surface).height, 55);
+        expect(field(tester).maxLines, 1);
+        expect(tester.getRect(add), addRect);
+        expect(tester.getRect(send), sendRect);
+      });
+
+      testWidgets('folded, the add button counts what is attached', (
+        tester,
+      ) async {
+        final controller = _makeController(
+          _RecordingManager(),
+          session: _session(
+            promptCapabilities: const AcpPromptCapabilities(image: true),
+          ),
+        );
+        addTearDown(controller.dispose);
+        controller.addAttachment(
+          AcpAttachmentCandidate.memory(
+            name: 'shot.png',
+            bytes: Uint8List.fromList(const [1, 2, 3]),
+            mimeType: 'image/png',
+          ),
+        );
+        await _pump(
+          tester,
+          controller,
+          actions: AcpComposerAttachmentActions(
+            pickFiles: (_) async => const [],
+          ),
+        );
+
+        final count = find.byKey(const ValueKey('acp-attachment-count'));
+        final strip = find.byKey(const ValueKey('acp-attachments'));
+        expect(count, findsOneWidget);
+        expect(find.bySemanticsLabel('1 attachment'), findsOneWidget);
+        expect(strip.hitTestable(), findsNothing);
+
+        await tester.tap(find.byType(TextField));
+        await tester.pumpAndSettle();
+        expect(count, findsNothing);
+        expect(strip.hitTestable(), findsOneWidget);
+      });
+
+      testWidgets(
+        'a menu opened from a control keeps it open and delivers the choice',
+        (tester) async {
+          final controller = _makeController(_RecordingManager());
+          final focusController = AcpComposerFocusController();
+          addTearDown(controller.dispose);
+          String? chosen;
+          await _pump(
+            tester,
+            controller,
+            focusController: focusController,
+            controls: Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: PopupMenuButton<String>(
+                onSelected: (value) => chosen = value,
+                itemBuilder: (context) => const [
+                  PopupMenuItem(value: 'opus', child: Text('Opus')),
+                ],
+                child: const Text('Model'),
+              ),
+            ),
+          );
+          await tester.tap(find.byType(TextField));
+          await tester.pumpAndSettle();
+          final openHeight = tester.getSize(surface).height;
+
+          await tester.tap(find.text('Model'));
+          await tester.pumpAndSettle();
+          // The menu's route has focus, but the composer gets it back.
+          expect(focusController.hasFocus, isFalse);
+          expect(tester.getSize(surface).height, openHeight);
+
+          await tester.tap(find.text('Opus'));
+          await tester.pumpAndSettle();
+          expect(chosen, 'opus');
+          expect(focusController.hasFocus, isTrue);
+          expect(tester.getSize(surface).height, openHeight);
+        },
+      );
+
+      testWidgets('Reduce Motion opens and folds it without animating', (
+        tester,
+      ) async {
+        tester.platformDispatcher.accessibilityFeaturesTestValue =
+            const FakeAccessibilityFeatures(disableAnimations: true);
+        addTearDown(
+          tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+        );
+        final controller = _makeController(_RecordingManager());
+        final focusController = AcpComposerFocusController();
+        addTearDown(controller.dispose);
+        await _pump(tester, controller, focusController: focusController);
+
+        // Full height on the frame focus arrives, with no frames between.
+        focusController.requestFocus();
+        await tester.pump();
+        expect(tester.getSize(surface).height, 107);
+
+        focusController.dismissKeyboard();
+        await tester.pump();
+        expect(tester.getSize(surface).height, 55);
+      });
+
+      testWidgets(
+        'a desktop keeps the full composer without focus',
+        (tester) async {
+          final controller = _makeController(_RecordingManager());
+          addTearDown(controller.dispose);
+          await _pump(tester, controller, controls: controls);
+
+          expect(tester.getSize(surface).height, 107);
+          expect(field(tester).maxLines, isNull);
+          expect(find.byKey(controlsKey).hitTestable(), findsOneWidget);
+        },
+        variant: const TargetPlatformVariant({
+          TargetPlatform.macOS,
+          TargetPlatform.windows,
+          TargetPlatform.linux,
+        }),
+      );
+
+      testWidgets('showKeyboard reopens the keyboard over a focused composer', (
+        tester,
+      ) async {
+        final controller = _makeController(_RecordingManager());
+        var focusChanges = 0;
+        final focusController = AcpComposerFocusController()
+          ..onFocusChanged = () => focusChanges++;
+        addTearDown(controller.dispose);
+        await _pump(tester, controller, focusController: focusController);
+
+        await tester.tap(find.byType(TextField));
+        await tester.pump();
+        expect(tester.testTextInput.isVisible, isTrue);
+        expect(focusChanges, 1);
+
+        // Android's Back closes the keyboard and leaves focus where it was.
+        await SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
+        expect(tester.testTextInput.isVisible, isFalse);
+        expect(focusController.hasFocus, isTrue);
+
+        // Focus it already has changes nothing.
+        focusController.requestFocus();
+        await tester.pump();
+        expect(tester.testTextInput.isVisible, isFalse);
+
+        focusController.showKeyboard();
+        await tester.pump();
+        expect(tester.testTextInput.isVisible, isTrue);
+        expect(focusChanges, 1);
+
+        focusController.dismissKeyboard();
+        await tester.pump();
+        expect(focusChanges, 2);
+      });
     });
   });
 }

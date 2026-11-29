@@ -180,6 +180,18 @@ Future<void> _pumpWithSftpRoute(
   await tester.pumpAndSettle();
 }
 
+/// Opens the composer, which on a phone shows its model and mode pills only
+/// while it has focus.
+Future<void> _openComposer(WidgetTester tester) async {
+  await tester.tap(
+    find.descendant(
+      of: find.byType(AcpComposer),
+      matching: find.byType(TextField),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
 void main() {
   for (final (markdown, path) in [
     ('lib/main.dart:42', 'lib/main.dart'),
@@ -392,6 +404,7 @@ void main() {
     expect(find.text('Ask'), findsOneWidget);
     expect(find.text('Permission'), findsNothing);
 
+    await _openComposer(tester);
     await tester.tap(findTooltip('Change permission'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('YOLO').last);
@@ -498,6 +511,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    await _openComposer(tester);
     await tester.tap(findTooltip('Change model'));
     await tester.pumpAndSettle();
     expect(find.text('Model'), findsOneWidget);
@@ -581,6 +595,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.getSize(find.byType(AgentChatScreen)).width, 320);
       expect(tester.takeException(), isNull);
+      await _openComposer(tester);
 
       expect(find.byType(AppBar), findsNothing);
       expect(find.text('Sonnet'), findsOneWidget);
@@ -789,6 +804,7 @@ void main() {
       findsOneWidget,
     );
 
+    await _openComposer(tester);
     await tester.tap(findTooltip('Change fusion tier'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('High').last);
@@ -879,6 +895,7 @@ void main() {
 
     expect(find.text('Ask'), findsOneWidget);
     expect(find.text('Permission'), findsNothing);
+    await _openComposer(tester);
     await tester.tap(findTooltip('Change permission'));
     await tester.pumpAndSettle();
     expect(find.text('Permission'), findsOneWidget);
@@ -1237,6 +1254,7 @@ void main() {
           tester.state<ScrollEdgeFadeState>(find.byType(ScrollEdgeFade));
       expect((fade().fadesStart, fade().fadesEnd), (false, true));
 
+      await _openComposer(tester);
       await tester.drag(row, const Offset(-60, 0));
       await tester.pumpAndSettle();
       expect((fade().fadesStart, fade().fadesEnd), (true, true));
