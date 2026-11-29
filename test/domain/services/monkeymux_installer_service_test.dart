@@ -694,6 +694,7 @@ void main() {
       expect(previous.existsSync(), isTrue);
     },
     skip: !Platform.isWindows,
+    tags: ['windows-ci'],
   );
 
   test(

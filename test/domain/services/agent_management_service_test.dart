@@ -3811,118 +3811,131 @@ exit "$result"
         }
       },
     );
-    test('full Windows probe executes through cmd and PowerShell', () async {
-      final root = await Directory.systemTemp.createTemp('agent-probe-');
-      addTearDown(() => root.delete(recursive: true));
-      final launcher = File('${root.path}/copilot.cmd');
-      await launcher.writeAsString('@echo off\r\necho 1.2.3\r\n');
-      await File('${root.path}/opencode.cmd').writeAsString(
-        '@echo off\r\necho postinstall script was not run 1>&2\r\nexit /b 1\r\n',
-      );
-      final original = decodeEncodedPowerShell(
-        buildAgentBatchProbeCommand(agentRuntimeDefinitions, windows: true),
-      );
-      // Isolate the fixture from installed agents and user profile side effects.
-      final isolated = original.replaceFirst(
-        powerShellProfilePathPreamble,
-        '\$env:Path=${powerShellSingleQuote(root.path)} + \';\' + '
-        r"$env:SystemRoot + '\System32;' + $env:SystemRoot + '\System32\WindowsPowerShell\v1.0';",
-      );
-      // Force the oversized-command regression independently of future
-      // reductions in the catalog or generated probe script.
-      final script = '$isolated\n${'# oversized fixture\n' * 1800}';
-      expect(buildWindowsPowerShellCommand(script).length, greaterThan(32767));
-      final command = buildCompactWindowsPowerShellCommand(script);
-      expect(command.length, lessThan(7500));
-      for (final shell in ['cmd.exe', 'powershell.exe']) {
-        final batch = File('${root.path}/probe.cmd');
-        await batch.writeAsString('@echo off\r\n$command\r\n');
-        final result = await Process.run(shell, [
-          if (shell == 'cmd.exe') ...[
-            '/d',
-            '/c',
-            batch.path,
-          ] else ...[
-            '-NoProfile',
-            '-NonInteractive',
-            '-Command',
-            command,
-          ],
-        ]).timeout(const Duration(seconds: 60));
-        expect(result.exitCode, 0, reason: '${result.stderr}');
-        final snapshots = parseAgentBatchProbeOutput(result.stdout as String);
+    test(
+      'full Windows probe executes through cmd and PowerShell',
+      () async {
+        final root = await Directory.systemTemp.createTemp('agent-probe-');
+        addTearDown(() => root.delete(recursive: true));
+        final launcher = File('${root.path}/copilot.cmd');
+        await launcher.writeAsString('@echo off\r\necho 1.2.3\r\n');
+        await File('${root.path}/opencode.cmd').writeAsString(
+          '@echo off\r\necho postinstall script was not run 1>&2\r\nexit /b 1\r\n',
+        );
+        final original = decodeEncodedPowerShell(
+          buildAgentBatchProbeCommand(agentRuntimeDefinitions, windows: true),
+        );
+        // Isolate the fixture from installed agents and user profile side effects.
+        final isolated = original.replaceFirst(
+          powerShellProfilePathPreamble,
+          '\$env:Path=${powerShellSingleQuote(root.path)} + \';\' + '
+          r"$env:SystemRoot + '\System32;' + $env:SystemRoot + '\System32\WindowsPowerShell\v1.0';",
+        );
+        // Force the oversized-command regression independently of future
+        // reductions in the catalog or generated probe script.
+        final script = '$isolated\n${'# oversized fixture\n' * 1800}';
         expect(
-          snapshots.keys,
-          unorderedEquals(agentRuntimeDefinitions.map((d) => d.id)),
-          reason: '$shell: ${result.stdout} ${result.stderr}',
+          buildWindowsPowerShellCommand(script).length,
+          greaterThan(32767),
         );
-        final copilot = snapshots['cli:copilot']!;
-        expect(copilot.executablePath, launcher.path.replaceAll('/', r'\'));
-        expect(parseAgentVersion(copilot.versionOutput ?? ''), '1.2.3');
-        expect(copilot.needsRepair, isFalse);
-        expect(snapshots['cli:opencode']!.needsRepair, isTrue, reason: shell);
-        expect(snapshots['cli:claude']!.executablePath, isNull);
-      }
-    }, skip: !Platform.isWindows);
+        final command = buildCompactWindowsPowerShellCommand(script);
+        expect(command.length, lessThan(7500));
+        for (final shell in ['cmd.exe', 'powershell.exe']) {
+          final batch = File('${root.path}/probe.cmd');
+          await batch.writeAsString('@echo off\r\n$command\r\n');
+          final result = await Process.run(shell, [
+            if (shell == 'cmd.exe') ...[
+              '/d',
+              '/c',
+              batch.path,
+            ] else ...[
+              '-NoProfile',
+              '-NonInteractive',
+              '-Command',
+              command,
+            ],
+          ]).timeout(const Duration(seconds: 60));
+          expect(result.exitCode, 0, reason: '${result.stderr}');
+          final snapshots = parseAgentBatchProbeOutput(result.stdout as String);
+          expect(
+            snapshots.keys,
+            unorderedEquals(agentRuntimeDefinitions.map((d) => d.id)),
+            reason: '$shell: ${result.stdout} ${result.stderr}',
+          );
+          final copilot = snapshots['cli:copilot']!;
+          expect(copilot.executablePath, launcher.path.replaceAll('/', r'\'));
+          expect(parseAgentVersion(copilot.versionOutput ?? ''), '1.2.3');
+          expect(copilot.needsRepair, isFalse);
+          expect(snapshots['cli:opencode']!.needsRepair, isTrue, reason: shell);
+          expect(snapshots['cli:claude']!.executablePath, isNull);
+        }
+      },
+      skip: !Platform.isWindows,
+      tags: ['windows-ci'],
+    );
 
-    // Named so the Windows CI step's --plain-name filter runs it too.
-    test('full Windows probe executes through cmd and PowerShell for the Pi installer layout', () async {
-      final root = await Directory.systemTemp.createTemp('agent-pi-layout-');
-      addTearDown(() => root.delete(recursive: true));
-      final agent = '${root.path}\\.pi\\agent';
-      final bin = Directory('$agent\\bin')..createSync(recursive: true);
-      Directory('$agent\\install').createSync();
-      File('${bin.path}\\pi.cmd')
-          .writeAsStringSync('@echo off\r\necho 1.4.0\r\n');
-      final marker = File('$agent\\install\\managed-install.json')
-        ..writeAsStringSync('{"kind":"pi-managed-install","schemaVersion":1}');
-      final definition = agentCliRuntimeDefinitions.singleWhere(
-        (d) => d.id == 'cli:pi',
-      );
-      final script =
-          decodeEncodedPowerShell(
-                buildAgentMetadataProbeCommand([definition], windows: true),
-              )
-              .replaceFirst(
-                powerShellProfilePathPreamble,
-                '\$env:Path=${powerShellSingleQuote(bin.path)} + \';\' + '
-                r"$env:SystemRoot + '\System32;' + $env:SystemRoot + '\System32\WindowsPowerShell\v1.0';",
-              )
-              // Offline: the latest-version lookup fails at once.
-              .replaceAll(
-                'https://pi.dev/api/latest-version',
-                'http://127.0.0.1:9/',
-              );
-      final command = buildCompactWindowsPowerShellCommand(script);
-      Future<String?> source(String shell) async {
-        final batch = File('${root.path}\\metadata.cmd');
-        await batch.writeAsString('@echo off\r\n$command\r\n');
-        final result = await Process.run(shell, [
-          if (shell == 'cmd.exe') ...[
-            '/d',
-            '/c',
-            batch.path,
-          ] else ...[
-            '-NoProfile',
-            '-NonInteractive',
-            '-Command',
-            command,
-          ],
-        ]).timeout(const Duration(seconds: 60));
-        expect(result.exitCode, 0, reason: '${result.stderr}');
-        final snapshots = parseAgentMetadataProbeOutput(
-          result.stdout as String,
+    test(
+      'full Windows probe executes through cmd and PowerShell for the Pi installer layout',
+      () async {
+        final root = await Directory.systemTemp.createTemp('agent-pi-layout-');
+        addTearDown(() => root.delete(recursive: true));
+        final agent = '${root.path}\\.pi\\agent';
+        final bin = Directory('$agent\\bin')..createSync(recursive: true);
+        Directory('$agent\\install').createSync();
+        File('${bin.path}\\pi.cmd')
+            .writeAsStringSync('@echo off\r\necho 1.4.0\r\n');
+        final marker = File(
+          '$agent\\install\\managed-install.json',
+        )..writeAsStringSync('{"kind":"pi-managed-install","schemaVersion":1}');
+        final definition = agentCliRuntimeDefinitions.singleWhere(
+          (d) => d.id == 'cli:pi',
         );
-        expect(snapshots.keys, ['cli:pi'], reason: '${result.stdout}');
-        return snapshots['cli:pi']!.detectionSource;
-      }
+        final script =
+            decodeEncodedPowerShell(
+                  buildAgentMetadataProbeCommand([definition], windows: true),
+                )
+                .replaceFirst(
+                  powerShellProfilePathPreamble,
+                  '\$env:Path=${powerShellSingleQuote(bin.path)} + \';\' + '
+                  r"$env:SystemRoot + '\System32;' + $env:SystemRoot + '\System32\WindowsPowerShell\v1.0';",
+                )
+                // Offline: the latest-version lookup fails at once.
+                .replaceAll(
+                  'https://pi.dev/api/latest-version',
+                  'http://127.0.0.1:9/',
+                );
+        final command = buildCompactWindowsPowerShellCommand(script);
+        Future<String?> source(String shell) async {
+          final batch = File('${root.path}\\metadata.cmd');
+          await batch.writeAsString('@echo off\r\n$command\r\n');
+          final result = await Process.run(shell, [
+            if (shell == 'cmd.exe') ...[
+              '/d',
+              '/c',
+              batch.path,
+            ] else ...[
+              '-NoProfile',
+              '-NonInteractive',
+              '-Command',
+              command,
+            ],
+          ]).timeout(const Duration(seconds: 60));
+          expect(result.exitCode, 0, reason: '${result.stderr}');
+          final snapshots = parseAgentMetadataProbeOutput(
+            result.stdout as String,
+          );
+          expect(snapshots.keys, ['cli:pi'], reason: '${result.stdout}');
+          return snapshots['cli:pi']!.detectionSource;
+        }
 
-      for (final shell in ['cmd.exe', 'powershell.exe']) {
-        expect(await source(shell), 'Pi installer', reason: shell);
-      }
-      marker.deleteSync();
-      expect(await source('powershell.exe'), isNull);
-    }, skip: !Platform.isWindows);
+        for (final shell in ['cmd.exe', 'powershell.exe']) {
+          expect(await source(shell), 'Pi installer', reason: shell);
+        }
+        marker.deleteSync();
+        expect(await source('powershell.exe'), isNull);
+      },
+      skip: !Platform.isWindows,
+      tags: ['windows-ci'],
+    );
 
     test('parses installed and missing runtimes independently', () {
       final snapshots = parseAgentBatchProbeOutput(
@@ -4261,7 +4274,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       ]) {
         expect(result.stdout, contains('$scenario: passed'));
       }
-    });
+    }, tags: ['windows-ci']);
 
     test('uses Get-Command and one-line markers on Windows', () {
       final command = buildAgentBatchProbeCommand([

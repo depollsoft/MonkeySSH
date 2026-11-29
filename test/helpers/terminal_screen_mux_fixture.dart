@@ -18,6 +18,8 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 
+final ThemeData _defaultLightTheme = ThemeData.light();
+
 class TerminalScreenMuxFixture {
   TerminalScreenMuxFixture({
     required this.database,
@@ -129,6 +131,7 @@ class TerminalScreenMuxFixture {
           ...overrides,
         ],
         child: MaterialApp(
+          theme: _defaultLightTheme,
           home: TerminalScreen(
             hostId: host.id,
             connectionId: session.connectionId,
