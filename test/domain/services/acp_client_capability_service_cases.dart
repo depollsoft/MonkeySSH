@@ -229,7 +229,13 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
             registry: AcpPendingRequestRegistry(),
           ).capabilities.toJson(),
           {
-            '_meta': {'subagent-transcript': true, 'terminal-auth': true},
+            '_meta': {
+              'subagent-transcript': true,
+              'terminal-auth': true,
+              'io.modelcontextprotocol/ui': {
+                'mimeTypes': ['text/html;profile=mcp-app'],
+              },
+            },
             'terminal': false,
             'session': {
               'configOptions': {'boolean': {}},

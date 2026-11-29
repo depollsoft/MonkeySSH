@@ -67,6 +67,8 @@ import '../widgets/acp_connection_support.dart';
 import '../widgets/acp_elicitation_surface.dart';
 import '../widgets/acp_inline_image.dart';
 import '../widgets/acp_markdown_paths.dart';
+import '../widgets/acp_mcp_app_actions.dart';
+import '../widgets/acp_mcp_app_card.dart';
 import '../widgets/acp_message_thread.dart';
 import '../widgets/acp_permission_surface.dart';
 import '../widgets/acp_resource_text_sheet.dart';
@@ -1115,6 +1117,37 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     _openLink(resource.uri);
   }
 
+  AcpMcpAppActionsData _mcpAppActions(BuildContext context) {
+    final inherited = AcpMcpAppActions.maybeOf(context);
+    final manager = ref.read(acpSessionManagerProvider);
+    return AcpMcpAppActionsData(
+      readResource: ({required serverId, required uri}) =>
+          manager.readMcpUiResource(_key, serverId: serverId, uri: uri),
+      readResourceRaw: ({required serverId, required uri}) =>
+          manager.readMcpUiResourceRaw(_key, serverId: serverId, uri: uri),
+      callTool: ({required serverId, required name, arguments}) =>
+          manager.callMcpUiTool(
+            _key,
+            serverId: serverId,
+            name: name,
+            arguments: arguments,
+          ),
+      sendMessage: (content) async {
+        await manager.promptWithMcpUiModelContext(_key, content);
+      },
+      updateModelContext: (appId, content, {title}) =>
+          manager.updateMcpUiModelContext(_key, appId, content, title: title),
+      openLink:
+          inherited?.openLink ??
+          (uri) => launchUrl(uri, mode: LaunchMode.externalApplication),
+      inspectResourceText:
+          inherited?.inspectResourceText ??
+          (resource, text) => unawaited(_showResourceText(resource, text)),
+      isWebViewSupported: inherited?.isWebViewSupported,
+      webViewBuilder: inherited?.webViewBuilder,
+    );
+  }
+
   /// Shows a resource whose contents the agent embedded, which may have no
   /// path this client can open.
   Future<void> _showResourceText(ui.AcpResourceRef resource, String text) =>
@@ -1562,6 +1595,31 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                                   .read(acpSessionManagerProvider)
                                   .refreshHeldSession(_key),
                             ),
+                          AnimatedSize(
+                            duration:
+                                MediaQuery.maybeOf(context)
+                                        ?.disableAnimations ??
+                                    false
+                                ? Duration.zero
+                                : const Duration(milliseconds: 160),
+                            curve: Curves.easeOutCubic,
+                            alignment: Alignment.bottomCenter,
+                            child:
+                                session.mcpUiModelContexts.isNotEmpty &&
+                                    composerVisible
+                                ? Padding(
+                                    padding: EdgeInsets.symmetric(
+                                      horizontal: gutter,
+                                    ),
+                                    child: AcpMcpUiModelContextBar(
+                                      contexts: session.mcpUiModelContexts,
+                                      onClear: () => ref
+                                          .read(acpSessionManagerProvider)
+                                          .clearMcpUiModelContext(_key),
+                                    ),
+                                  )
+                                : const SizedBox.shrink(),
+                          ),
                           Visibility(
                             key: const ValueKey('acp-chat-composer-slot'),
                             visible: composerVisible,
@@ -1747,6 +1805,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               onOpenResource: _openResource,
               onCopyResource: (resource) =>
                   _copyToClipboard(resource.uri, 'Resource'),
+              mcpAppActions: _mcpAppActions(context),
               onTapLink: _openMarkdownLink,
               onCopyCode: (code) => _copyToClipboard(code, 'Code'),
               onOpenLocation: (location) =>

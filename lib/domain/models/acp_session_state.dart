@@ -6,6 +6,7 @@ import 'acp_protocol.dart';
 import 'acp_session_keys.dart';
 import 'acp_timeline.dart';
 import 'acp_updates.dart';
+import 'mcp_ui.dart';
 import 'monkeymux_acp_bridge.dart';
 
 /// High-level connection status of an ACP session as seen by the local app.
@@ -313,6 +314,7 @@ final class AcpSessionState {
         const <AcpSessionElicitation>[],
     List<AcpAwaitingElicitation> awaitingElicitations =
         const <AcpAwaitingElicitation>[],
+    List<McpUiModelContext> mcpUiModelContexts = const <McpUiModelContext>[],
     this.transportState,
     this.error,
     this.warning,
@@ -332,6 +334,9 @@ final class AcpSessionState {
        ),
        awaitingElicitations = List<AcpAwaitingElicitation>.unmodifiable(
          awaitingElicitations,
+       ),
+       mcpUiModelContexts = List<McpUiModelContext>.unmodifiable(
+         mcpUiModelContexts,
        );
 
   /// Stable composite identity of this session.
@@ -407,6 +412,10 @@ final class AcpSessionState {
 
   /// Accepted URL elicitations the user is finishing in a browser.
   final List<AcpAwaitingElicitation> awaitingElicitations;
+
+  /// Active per-app MCP UI model-context entries waiting to accompany the next
+  /// prompt turn.
+  final List<McpUiModelContext> mcpUiModelContexts;
 
   /// Latest transport state, when connected through a MonkeyMux bridge.
   final MonkeyMuxAcpTransportState? transportState;
@@ -510,6 +519,7 @@ final class AcpSessionState {
     List<AcpPendingWrite>? pendingWrites,
     List<AcpSessionElicitation>? pendingElicitations,
     List<AcpAwaitingElicitation>? awaitingElicitations,
+    List<McpUiModelContext>? mcpUiModelContexts,
     MonkeyMuxAcpTransportState? transportState,
     AcpSessionError? error,
     bool clearError = false,
@@ -544,6 +554,7 @@ final class AcpSessionState {
     pendingWrites: pendingWrites ?? this.pendingWrites,
     pendingElicitations: pendingElicitations ?? this.pendingElicitations,
     awaitingElicitations: awaitingElicitations ?? this.awaitingElicitations,
+    mcpUiModelContexts: mcpUiModelContexts ?? this.mcpUiModelContexts,
     transportState: transportState ?? this.transportState,
     error: clearError ? null : (error ?? this.error),
     warning: clearWarning ? null : (warning ?? this.warning),
@@ -602,6 +613,10 @@ final class AcpSessionState {
           const ListEquality<AcpAwaitingElicitation>().equals(
             awaitingElicitations,
             other.awaitingElicitations,
+          ) &&
+          const ListEquality<McpUiModelContext>().equals(
+            mcpUiModelContexts,
+            other.mcpUiModelContexts,
           );
 
   @override
@@ -633,6 +648,7 @@ final class AcpSessionState {
       const ListEquality<AcpPendingWrite>().hash(pendingWrites),
       const ListEquality<AcpSessionElicitation>().hash(pendingElicitations),
       const ListEquality<AcpAwaitingElicitation>().hash(awaitingElicitations),
+      const ListEquality<McpUiModelContext>().hash(mcpUiModelContexts),
     ),
   );
 }

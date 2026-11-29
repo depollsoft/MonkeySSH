@@ -194,6 +194,16 @@ func commandShellPath() string {
 	}
 }
 
+func setCommandProcessGroup(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.Setpgid = true
+}
+
 func killCommandProcessGroup(cmd *exec.Cmd) {
 	signalCommandProcessGroup(cmd, syscall.SIGKILL)
 }

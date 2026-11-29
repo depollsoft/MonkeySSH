@@ -14,6 +14,7 @@ import '../models/acp_json.dart';
 import '../models/acp_protocol.dart';
 import '../models/acp_terminal_display.dart';
 import '../models/acp_updates.dart';
+import '../models/mcp_ui.dart';
 import 'acp_client.dart';
 import 'acp_json_rpc_connection.dart';
 import 'diagnostics_log_service.dart';
@@ -605,6 +606,9 @@ final class AcpClientCapabilityService {
     meta: const <String, Object?>{
       'subagent-transcript': true,
       'terminal-auth': true,
+      kMcpUiExtensionId: <String, Object?>{
+        'mimeTypes': <String>[kMcpUiHtmlMimeType],
+      },
     },
     fileSystem: fileSystem == null
         ? null
