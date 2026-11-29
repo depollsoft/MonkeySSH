@@ -15,6 +15,7 @@ import 'package:monkeyssh/domain/services/push/push_event.dart';
 import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/providers/push_page_focus.dart';
 
 class _TerminalNotifications extends TerminalNotificationsNotifier {
@@ -147,6 +148,9 @@ class _Controller extends PushNotificationController {
 
 const _message = PushRemoteMessage(data: {'v': '1', 'p': 'sealed'});
 
+/// Terminal notifications the bridge reported as removed on view.
+final _viewedTerminalNotifications = <TerminalNotificationPayload>[];
+
 /// Notification taps whose terminal page was built. A real terminal starts
 /// connecting when it is built, even if a later navigation replaces it.
 final _terminalTaps = <String?>{};
@@ -215,6 +219,9 @@ Future<(_Gateway, _Controller, GoRouter)> _pump(
         ),
         if (notifications != null)
           localNotificationServiceProvider.overrideWithValue(notifications),
+        terminalNotificationViewedHandlerProvider.overrideWithValue(
+          _viewedTerminalNotifications.add,
+        ),
       ],
       child: PushNotificationBridge(
         child: MaterialApp.router(
@@ -650,6 +657,19 @@ void registerAppPushNotificationBridgeTests() {
           windowId: '@2',
         ).encode(),
       );
+      // Raised over another connection to the same session.
+      const programNotice = TerminalNotificationPayload(
+        hostId: 4,
+        connectionId: 22,
+        notificationIdentifier: 'build',
+        tmuxSessionName: 'main',
+        tmuxWindowIndex: 2,
+        tmuxWindowId: '@3',
+      );
+      final program = DeliveredNotification.local(
+        6,
+        payload: programNotice.encode(),
+      );
       final chat = DeliveredNotification.local(
         3,
         payload: const AcpNotificationPayload(
@@ -675,8 +695,17 @@ void registerAppPushNotificationBridgeTests() {
         bool available = true,
       }) async {
         final notifications = _ActivityNotifications()
-          ..delivered = [bell, otherBell, chat, push, otherPush, unreadable];
+          ..delivered = [
+            bell,
+            program,
+            otherBell,
+            chat,
+            push,
+            otherPush,
+            unreadable,
+          ];
         addTearDown(notifications.dispose);
+        _viewedTerminalNotifications.clear();
         final (_, controller, router) = await _pump(
           tester,
           available: available,
@@ -714,7 +743,9 @@ void registerAppPushNotificationBridgeTests() {
 
         focus.report(viewing('@3'));
         await tester.pumpAndSettle();
-        expect(notifications.removed, [bell, push]);
+        expect(notifications.removed, [bell, program, push]);
+        // Its program is told it no longer shows.
+        expect(_viewedTerminalNotifications, [programNotice]);
 
         // A rebuild of the same page lists nothing again.
         final listings = notifications.listings;
@@ -724,16 +755,62 @@ void registerAppPushNotificationBridgeTests() {
 
         focus.report(viewing('@2'));
         await tester.pumpAndSettle();
-        expect(notifications.removed, [bell, push, otherBell, otherPush]);
+        expect(notifications.removed, [
+          bell,
+          program,
+          push,
+          otherBell,
+          otherPush,
+        ]);
 
         // The chat's own notification goes when that chat is on screen.
         focus.report(viewing('@2', chat: 'chat-b'));
         await tester.pumpAndSettle();
-        expect(notifications.removed, hasLength(4));
+        expect(notifications.removed, hasLength(5));
         focus.report(viewing('@2', chat: 'chat-a'));
         await tester.pumpAndSettle();
         expect(notifications.removed.last, chat);
         expect(notifications.delivered, [unreadable]);
+      });
+
+      testWidgets('a push that could not be read is tried again', (
+        tester,
+      ) async {
+        final (notifications, focus) = await open(tester);
+        final controller = ProviderScope.containerOf(
+          tester.element(find.byType(PushNotificationBridge)),
+        ).read(pushNotificationControllerProvider.notifier) as _Controller;
+        focus.report(viewing('@3'));
+        await tester.pumpAndSettle();
+        expect(notifications.delivered, contains(unreadable));
+
+        // The keychain or the host list was only out of reach.
+        controller.delivered['sealed-c'] = target;
+        focus.report(viewing('@2'));
+        await tester.pumpAndSettle();
+        focus.report(viewing('@3'));
+        await tester.pumpAndSettle();
+        expect(notifications.removed.last, unreadable);
+      });
+
+      testWidgets('returning from a system overlay lists them again', (
+        tester,
+      ) async {
+        final (notifications, focus) = await open(tester);
+        notifications.delivered = [];
+        focus.report(viewing('@3'));
+        await tester.pumpAndSettle();
+
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        await tester.pumpAndSettle();
+        notifications.delivered = [bell, otherBell];
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pumpAndSettle();
+        expect(notifications.removed, [bell]);
       });
 
       testWidgets('coming back to the app removes what arrived meanwhile', (
@@ -789,7 +866,7 @@ void registerAppPushNotificationBridgeTests() {
         final (notifications, focus) = await open(tester, available: false);
         focus.report(viewing('@3'));
         await tester.pumpAndSettle();
-        expect(notifications.removed, [bell]);
+        expect(notifications.removed, [bell, program]);
       });
     });
 
@@ -827,8 +904,23 @@ void registerAppPushNotificationBridgeTests() {
         pushFocusShowsLocalNotification(window, notice(id: '@2')),
         isFalse,
       );
+      // Another connection to the session shows the same window.
       expect(
         pushFocusShowsLocalNotification(window, notice(connection: 22)),
+        isTrue,
+      );
+      expect(
+        pushFocusShowsLocalNotification(
+          shell,
+          notice(connection: 22, session: null, id: null),
+        ),
+        isFalse,
+      );
+      expect(
+        pushFocusShowsLocalNotification(
+          window,
+          notice(session: null, id: null),
+        ),
         isFalse,
       );
       expect(

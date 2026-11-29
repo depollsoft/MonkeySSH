@@ -539,6 +539,14 @@ class DeliveredNotification {
   final String? _tag;
   final String? _remoteId;
 
+  /// Whether [active] is this notification and not one that replaced it.
+  bool _isStill(ActiveNotification active) =>
+      active.id == _id &&
+      active.tag == _tag &&
+      (payload != null
+          ? active.payload == payload
+          : decodePushTapPayload(active.payload) == pushPayload);
+
   /// The tap payload of a notification the app raised itself (a
   /// [TmuxAlertNotificationPayload], [TerminalNotificationPayload] or
   /// [AcpNotificationPayload]); null for a push.
@@ -1113,6 +1121,10 @@ class LocalNotificationService {
         removals.add(
           _enqueueNotification(id, () async {
             try {
+              // A newer notification may have taken this id since the list
+              // was read; that one is about something else.
+              final active = await _plugin.getActiveNotifications();
+              if (!active.any(notification._isStill)) return;
               await _plugin.cancel(id: id, tag: notification._tag);
             } on MissingPluginException {
               // Widget and unit tests don't register notification plugins.

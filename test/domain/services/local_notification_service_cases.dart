@@ -230,6 +230,7 @@ void registerDomainServicesLocalNotificationServiceTests() {
           final cancelled = <Object?>[];
           final removed = <Object?>[];
           const bell = '{"type":"tmux-alert"}';
+          var showing = bell;
           final messenger =
               TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
                 ..setMockMethodCallHandler(channel, (call) async {
@@ -239,7 +240,7 @@ void registerDomainServicesLocalNotificationServiceTests() {
                     case 'getActiveNotifications':
                       return [
                         {'id': 7, 'payload': pushTapPayload('sealed')},
-                        {'id': 9, 'payload': bell},
+                        {'id': 9, 'payload': showing},
                         // Nothing says what these were about.
                         {'id': 10},
                         {'id': 0, 'payload': ''},
@@ -288,6 +289,12 @@ void registerDomainServicesLocalNotificationServiceTests() {
           expect(removed, [
             if (platform == TargetPlatform.iOS) ['collapse'],
           ]);
+
+          // A newer notification that took the id meanwhile stays.
+          showing = '{"type":"terminal-notification"}';
+          cancelled.clear();
+          await service.removeDeliveredNotifications(delivered);
+          expect(cancelled, [7]);
         });
       }
 

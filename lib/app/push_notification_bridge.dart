@@ -12,6 +12,7 @@ import '../domain/services/push/push_event.dart';
 import '../domain/services/push/push_messaging_gateway.dart';
 import '../domain/services/push/push_notification_service.dart';
 import '../domain/services/settings_service.dart';
+import '../domain/services/ssh_service.dart';
 import '../presentation/providers/push_page_focus.dart';
 import 'notification_navigation.dart';
 import 'router.dart';
@@ -97,13 +98,17 @@ bool pushFocusShowsLocalNotification(PushPageFocus focus, String payload) {
         alert.tmuxSessionName == focus.sessionName;
   }
   if (TerminalNotificationPayload.decode(payload) case final notice?) {
-    // Raised by the window its connection showed; a plain shell has neither
-    // a session nor a window.
-    return notice.hostId == focus.hostId &&
-        notice.connectionId == focus.connectionId &&
-        notice.tmuxSessionName == focus.sessionName &&
+    if (notice.hostId != focus.hostId) return false;
+    // A plain shell has neither a session nor a window, only its connection.
+    if (notice.tmuxSessionName == null && notice.tmuxWindowId == null) {
+      return focus.sessionName == null &&
+          focus.windowId == null &&
+          notice.connectionId == focus.connectionId;
+    }
+    // Any connection to the session shows the same window.
+    return notice.tmuxWindowId != null &&
         notice.tmuxWindowId == focus.windowId &&
-        (notice.tmuxSessionName == null) == (notice.tmuxWindowId == null);
+        notice.tmuxSessionName == focus.sessionName;
   }
   if (AcpNotificationPayload.decode(payload) case final chat?) {
     return chat.hostId == focus.hostId &&
@@ -157,8 +162,9 @@ class _PushNotificationBridgeState
   bool _sweepAgain = false;
 
   /// What each delivered push names, so one that stays in the list is opened
-  /// once.
-  final _deliveredTargets = <String, PushNavigationTarget?>{};
+  /// once. One that could not be read is tried again: the keychain or the
+  /// host list may only have been out of reach.
+  final _deliveredTargets = <String, PushNavigationTarget>{};
 
   /// Payloads of the taps already opened. When FCM started the process just
   /// before the tap, Android delivers that tap through both
@@ -252,10 +258,14 @@ class _PushNotificationBridgeState
       AppLifecycleState.paused ||
       AppLifecycleState.detached => false,
     };
-    if (foreground == _foreground) return;
+    // What arrived while the app was away, or under a system overlay, is
+    // listed again.
+    if (state == AppLifecycleState.resumed) _sweptFocus = null;
+    if (foreground == _foreground) {
+      _sweepViewedNotifications();
+      return;
+    }
     _foreground = foreground;
-    // What arrived while the app was away is listed again.
-    _sweptFocus = null;
     _reportVisibility();
     if (foreground && _active) unawaited(_handleActivityPush());
   }
@@ -371,7 +381,7 @@ class _PushNotificationBridgeState
             PushRemoteMessage(data: {'v': '1', 'p': payload}),
           );
           if (!mounted) return;
-          _deliveredTargets[payload] = target;
+          if (target != null) _deliveredTargets[payload] = target;
         }
       }
       // The user may have moved on while the pushes were opened.
@@ -391,9 +401,18 @@ class _PushNotificationBridgeState
           })
             notification,
       ];
-      if (viewed.isNotEmpty) {
-        await notifications.removeDeliveredNotifications(viewed);
+      if (viewed.isEmpty) return;
+      // A program must not be told its notification still shows.
+      final closeTerminalNotification = ref.read(
+        terminalNotificationViewedHandlerProvider,
+      );
+      for (final notification in viewed) {
+        if (TerminalNotificationPayload.decode(notification.payload)
+            case final notice?) {
+          closeTerminalNotification(notice);
+        }
       }
+      await notifications.removeDeliveredNotifications(viewed);
     } on Object {
       // Best effort: what could not be removed stays until the user clears
       // it.
