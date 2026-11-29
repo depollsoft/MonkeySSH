@@ -371,7 +371,11 @@ class AcpBuiltinProvider implements AcpProvider {
   /// credentials.
   final AcpLaunchCommand? terminalAuthCommand;
 
-  /// Pinned npx command offered when the adapter executable is missing.
+  /// Pinned npx command that runs the adapter without installing it.
+  ///
+  /// A launch no longer offers it: a missing adapter is installed the way
+  /// Agent Management installs it. It stays an approved launch, and its
+  /// executable tells a launch whether the host has npm.
   final AcpLaunchCommand? adapterFallbackCommand;
 
   /// Optional capability for discovering and selecting isolated CLI profiles.

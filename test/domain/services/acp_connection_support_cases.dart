@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
@@ -164,7 +165,7 @@ void registerAcpConnectionSupportTests() {
                 find.textContaining('Install or update Antigravity CLI'),
                 findsOneWidget,
               );
-              expect(find.text('Run adapter'), findsNothing);
+              expect(find.text('Install and start'), findsNothing);
               await tester.tap(find.text('Cancel'));
               await tester.pumpAndSettle();
               expect(await launch, isNull);
@@ -238,11 +239,13 @@ void registerAcpConnectionSupportTests() {
       });
     }
     for (final windows in [false, true]) {
-      for (final installedAdapter in [false, true]) {
+      for (final adapterWasInstalled in [false, true]) {
         for (final installedMuse in [false, true]) {
           testWidgets(
-            'Muse launch requires CLI: windows=$windows adapter=$installedAdapter muse=$installedMuse',
+            'Muse launch requires CLI: windows=$windows adapter=$adapterWasInstalled muse=$installedMuse',
             (tester) async {
+              var installedAdapter = adapterWasInstalled;
+              final installs = <String>[];
               final client = MockSshClient();
               when(() => client.remoteVersion).thenReturn(
                 windows
@@ -251,8 +254,15 @@ void registerAcpConnectionSupportTests() {
               );
               final prefix = windows ? 'C:/tools' : '/opt/tools';
               when(() => client.execute(any(), pty: any(named: 'pty')))
-                  .thenAnswer((_) async {
+                  .thenAnswer((invocation) async {
+                    final command = decodeEncodedPowerShell(
+                      invocation.positionalArguments.single as String,
+                    );
                     final channel = MockSSHSession();
+                    if (command.contains('npm install -g')) {
+                      installs.add(command);
+                      installedAdapter = true;
+                    }
                     final output = [
                       'npx\u001f$prefix/npx',
                       if (installedAdapter)
@@ -308,35 +318,160 @@ void registerAcpConnectionSupportTests() {
               if (!installedMuse) {
                 expect(find.text('Muse Code unavailable'), findsOneWidget);
                 expect(find.textContaining('Install muse'), findsOneWidget);
-                expect(find.text('Run adapter'), findsNothing);
+                expect(find.text('Install and start'), findsNothing);
                 expect(find.text('Use terminal CLI'), findsNothing);
                 await tester.tap(find.text('OK'));
                 await tester.pumpAndSettle();
                 expect(completed, isTrue);
                 expect(result, isNull);
               } else {
-                if (!installedAdapter) {
-                  expect(find.text('Run adapter'), findsOneWidget);
-                  await tester.tap(find.text('Run adapter'));
+                if (!adapterWasInstalled) {
+                  expect(
+                    find.text('Install the Muse Code adapter?'),
+                    findsOneWidget,
+                  );
+                  expect(
+                    find.text('npm install -g @bex-co/muse-code-acp@latest'),
+                    findsOneWidget,
+                  );
+                  await tester.tap(find.text('Install and start'));
                   await tester.pumpAndSettle();
                 }
+                // The install is the command Agent Management runs.
+                expect(installs, [
+                  if (!adapterWasInstalled)
+                    decodeEncodedPowerShell(
+                      buildAgentInstallCommand(
+                        agentAcpRuntimeDefinitions.singleWhere(
+                          (definition) => definition.id == 'acp:muse',
+                        ),
+                        windows: windows,
+                        update: false,
+                      )!,
+                    ),
+                ]);
                 expect(completed, isTrue);
                 expect(result!.terminal, isFalse);
-                expect(
-                  result!.override!.argv,
-                  installedAdapter
-                      ? ['$prefix/muse-code-acp']
-                      : [
-                          '$prefix/npx',
-                          '--yes',
-                          '@bex-co/muse-code-acp@0.11.0',
-                        ],
-                );
+                expect(result!.override!.argv, ['$prefix/muse-code-acp']);
               }
             },
           );
         }
       }
+    }
+
+    for (final (npm, choice, onPath, installExit) in [
+      (true, 'Install and start', false, 0),
+      (true, 'Install and start', true, 1),
+      (true, 'Use terminal CLI', true, 0),
+      (true, 'Cancel', true, 0),
+      (false, 'Use terminal CLI', true, 0),
+    ]) {
+      testWidgets('Codex adapter dialog: npm=$npm choice=$choice '
+          'onPath=$onPath installExit=$installExit', (tester) async {
+        final client = MockSshClient();
+        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+        var installs = 0;
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((invocation) async {
+              final command = invocation.positionalArguments.single as String;
+              var stdout = npm ? 'npx\u001f/opt/tools/npx\n' : '';
+              var stderr = '';
+              var exitCode = 0;
+              if (command.contains('npm install -g')) {
+                installs++;
+                exitCode = installExit;
+                stdout = '';
+                if (exitCode != 0) stderr = 'npm error code EACCES\n';
+              } else if (installs > 0 && onPath) {
+                stdout += 'codex-acp\u001f/opt/tools/codex-acp\n';
+              }
+              final channel = MockSSHSession();
+              when(() => channel.stdout).thenAnswer(
+                (_) => Stream<Uint8List>.value(
+                  Uint8List.fromList(utf8.encode(stdout)),
+                ),
+              );
+              when(() => channel.stderr).thenAnswer(
+                (_) => Stream<Uint8List>.value(
+                  Uint8List.fromList(utf8.encode(stderr)),
+                ),
+              );
+              when(() => channel.done).thenAnswer((_) async {});
+              when(() => channel.exitCode).thenReturn(exitCode);
+              when(channel.close).thenReturn(null);
+              return channel;
+            });
+        final session = SshSession(
+          connectionId: 97,
+          hostId: 3,
+          client: client,
+          config: const SshConnectionConfig(
+            hostname: 'example.test',
+            port: 22,
+            username: 'dev',
+          ),
+        );
+        final results = <({AcpLaunchCommand? override, bool terminal})?>[];
+        // A narrow phone: the three actions must still fit.
+        tester.view
+          ..physicalSize = const Size(320, 640)
+          ..devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: TextButton(
+                  onPressed: () async => results.add(
+                    await resolveAcpRemoteProviderLaunch(
+                      context: context,
+                      session: session,
+                      provider: acpCodexProvider,
+                      canUseTerminalCli: true,
+                    ),
+                  ),
+                  child: const Text('Launch'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Launch'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(
+          find.text(
+            npm ? 'Install the Codex adapter?' : 'Codex adapter not installed',
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.text('Install and start'),
+          npm ? findsOneWidget : findsNothing,
+        );
+        await tester.tap(find.text(choice));
+        await tester.pumpAndSettle();
+        if (choice != 'Install and start') {
+          expect(installs, 0);
+          expect(
+            results.single,
+            choice == 'Cancel' ? isNull : (override: null, terminal: true),
+          );
+          return;
+        }
+        expect(installs, 1);
+        expect(find.text('Could not install Codex adapter'), findsOneWidget);
+        expect(
+          installExit == 0
+              ? find.textContaining('codex-acp is not on this host’s PATH')
+              : find.text('npm error code EACCES'),
+          findsOneWidget,
+        );
+        await tester.tap(find.text('Close'));
+        await tester.pumpAndSettle();
+        expect(results.single, isNull);
+      });
     }
 
     for (final windows in [false, true]) {

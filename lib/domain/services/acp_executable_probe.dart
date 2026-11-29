@@ -106,6 +106,14 @@ Future<Map<String, String>> loadAcpRemoteExecutables(SshSession session) async {
   }
 }
 
+/// Forgets the cached lookup for [session], so the next one sees a command
+/// installed since.
+void invalidateAcpRemoteExecutables(SshSession session) {
+  _acpExecutableProbeCaches[session]
+    ?..value = null
+    ..loadedAt = null;
+}
+
 /// Runs [command] in the exec queue, bounded by one [timeout] from opening
 /// the channel to its exit, and returns stdout, all output, and the exit
 /// status.
