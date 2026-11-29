@@ -73,6 +73,93 @@ void registerAcpConnectionSupportTests() {
         );
       }
     }
+    for (final windows in [false, true]) {
+      for (final (native, standalone) in [
+        (true, true),
+        (false, true),
+        (false, false),
+      ]) {
+        testWidgets('Antigravity chooses the swarm-aware server when available: '
+            'windows=$windows native=$native standalone=$standalone', (tester) async {
+          final client = MockSshClient();
+          when(() => client.remoteVersion).thenReturn(
+            windows ? 'SSH-2.0-OpenSSH_for_Windows_9.5' : 'SSH-2.0-OpenSSH_9.6',
+          );
+          final prefix = windows ? 'C:/tools' : '/opt/tools';
+          when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+            call,
+          ) async {
+            final command = decodeEncodedPowerShell(
+              call.positionalArguments.single as String,
+            );
+            final help = command.contains('--help');
+            final channel = MockSSHSession();
+            Stream<Uint8List> output(String text) =>
+                Stream.value(Uint8List.fromList(utf8.encode(text)));
+            when(() => channel.stdout).thenAnswer(
+              (_) => output(
+                help
+                    ? ''
+                    : 'agy\u001f$prefix/agy\nnpx\u001f$prefix/npx\n'
+                          '${standalone ? 'agy-acp\u001f$prefix/agy-acp\n' : ''}',
+              ),
+            );
+            // agy prints its subcommand list to stderr.
+            when(() => channel.stderr).thenAnswer(
+              (_) => output(
+                help
+                    ? 'Available subcommands:\n  help   Show help\n${native ? '  acp    Start the ACP server\n' : ''}'
+                    : '',
+              ),
+            );
+            when(() => channel.done).thenAnswer((_) async {});
+            when(() => channel.exitCode).thenReturn(0);
+            when(channel.close).thenReturn(null);
+            return channel;
+          });
+          final session = SshSession(
+            connectionId: 95,
+            hostId: 3,
+            client: client,
+            config: const SshConnectionConfig(
+              hostname: 'example.test',
+              port: 22,
+              username: 'dev',
+            ),
+          );
+          await tester.pumpWidget(
+            const MaterialApp(home: Scaffold(body: SizedBox())),
+          );
+          final launch = resolveAcpRemoteProviderLaunch(
+            context: tester.element(find.byType(Scaffold)),
+            session: session,
+            provider: acpAntigravityProvider,
+            canUseTerminalCli: true,
+          );
+          await tester.pumpAndSettle();
+          if (!native && !standalone) {
+            await tester.tap(find.text('Run adapter'));
+            await tester.pumpAndSettle();
+          }
+          final command = (await launch)!.override!;
+          expect(
+            command.argv,
+            native
+                ? ['$prefix/agy', 'acp']
+                : standalone
+                ? ['$prefix/agy-acp']
+                : [
+                    '$prefix/npx',
+                    ...acpAntigravityProvider.adapterFallbackCommand!.arguments,
+                  ],
+          );
+          expect(
+            isApprovedAcpBuiltinLaunchOverride(acpAntigravityProvider, command),
+            isTrue,
+          );
+        });
+      }
+    }
     for (final (providerId, installed, expectedArgv) in [
       (
         AcpBuiltinProviderIds.copilotCli,

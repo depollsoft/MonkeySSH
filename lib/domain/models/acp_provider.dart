@@ -448,6 +448,10 @@ bool isApprovedAcpBuiltinLaunchOverride(
   if (command == provider.adapterFallbackCommand) return true;
   final executableName = _resolvedAcpExecutableName(command.executable);
   if (executableName == null) return false;
+  if (provider.id == AcpBuiltinProviderIds.antigravity &&
+      acpAntigravityLegacyExecutables.contains(executableName)) {
+    return command.arguments.isEmpty;
+  }
 
   final baseArguments = provider.launchCommand.arguments;
   var launchArgumentsApproved =
@@ -611,18 +615,20 @@ final acpCursorAgentProvider = AcpBuiltinProvider(
   ),
 );
 
+/// Standalone adapters used on hosts whose Antigravity CLI predates ACP.
+const acpAntigravityLegacyExecutables = ['agy-acp', 'antigravity-acp'];
+
 /// Built-in Antigravity ACP provider.
 final acpAntigravityProvider = AcpBuiltinProvider(
   id: AcpBuiltinProviderIds.antigravity,
   tool: AgentLaunchTool.antigravity,
   telemetryCategory: 'antigravity',
   label: 'Antigravity',
-  launchCommand: AcpLaunchCommand(
-    executable: 'npx',
-    arguments: const ['--yes', '--prefer-offline', 'agy-acp@0.5.2'],
-  ),
+  // The CLI's own prompt stays open while swarm workers run. The legacy
+  // adapter infers completion by polling the coordinator's conversation.
+  launchCommand: AcpLaunchCommand(executable: 'agy', arguments: const ['acp']),
   executableProbe: AcpExecutableProbe(
-    candidateExecutableNames: const ['agy-acp', 'antigravity-acp', 'npx'],
+    candidateExecutableNames: AgentLaunchTool.antigravity.candidateCommandNames,
   ),
   terminalAuthCommand: AcpLaunchCommand(executable: 'agy'),
   adapterFallbackCommand: AcpLaunchCommand(

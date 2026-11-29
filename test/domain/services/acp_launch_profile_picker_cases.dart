@@ -50,6 +50,24 @@ void registerAcpLaunchProfilePickerTests() {
         isTrue,
       );
 
+      final antigravity = applyAcpAgentLaunchSettings(
+        provider: acpAntigravityProvider,
+        command: AcpLaunchCommand(
+          executable: '/bin/agy',
+          arguments: const ['acp'],
+        ),
+        startInYoloMode: true,
+      );
+      expect(antigravity.argv, [
+        '/bin/agy',
+        '--dangerously-skip-permissions',
+        'acp',
+      ]);
+      expect(
+        isApprovedAcpBuiltinLaunchOverride(acpAntigravityProvider, antigravity),
+        isTrue,
+      );
+
       final cursor = applyAcpAgentLaunchSettings(
         provider: acpCursorAgentProvider,
         command: AcpLaunchCommand(
@@ -121,7 +139,6 @@ void registerAcpLaunchProfilePickerTests() {
       for (final provider in [
         acpClaudeAgentProvider,
         acpCodexProvider,
-        acpAntigravityProvider,
         acpPiProvider,
       ]) {
         final adapter = AcpLaunchCommand(

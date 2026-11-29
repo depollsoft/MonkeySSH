@@ -458,7 +458,7 @@ const agentAcpRuntimeDefinitions = <AgentRuntimeDefinition>[
   ),
   AgentRuntimeDefinition(
     id: 'acp:antigravity',
-    label: 'Antigravity ACP',
+    label: 'Antigravity legacy ACP adapter',
     kind: AgentRuntimeKind.acpAdapter,
     tool: AgentLaunchTool.antigravity,
     executableNames: ['agy-acp', 'antigravity-acp', 'npx'],
