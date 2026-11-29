@@ -215,10 +215,11 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
                       call.title,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
+                      // No line height: an ellipsized line clips to its box,
+                      // and one shorter than the font cuts off descenders.
                       style: AcpChatTypography.monoStyleOf(context).copyWith(
                         color: scheme.onSurface,
                         fontSize: 12.5,
-                        height: 1.15,
                         fontWeight: FontWeight.w600,
                       ),
                     ),
@@ -230,7 +231,6 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
                         style: AcpChatTypography.monoStyleOf(context).copyWith(
                           color: scheme.onSurfaceVariant,
                           fontSize: 10.5,
-                          height: 1.15,
                         ),
                       ),
                   ],

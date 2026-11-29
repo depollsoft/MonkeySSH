@@ -2391,11 +2391,12 @@ class _AcpQuickSelector extends StatefulWidget {
           ?.label ??
       (selector.currentValue.isEmpty ? selector.label : selector.currentValue);
 
+  // Keeps the theme's line height: an ellipsized label clips to its line box,
+  // and one shorter than the font cuts off descenders.
   static TextStyle? _labelStyle(ThemeData theme) =>
       theme.textTheme.labelMedium?.copyWith(
         color: theme.colorScheme.onSurface,
         fontSize: 12,
-        height: 1.15,
         fontWeight: FontWeight.w600,
       );
 
