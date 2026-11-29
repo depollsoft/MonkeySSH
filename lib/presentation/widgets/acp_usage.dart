@@ -13,10 +13,13 @@ import 'acp_chat_typography.dart';
 /// Renders nothing when [usage] carries no data.
 class AcpUsageView extends StatelessWidget {
   /// Creates a usage view.
-  const AcpUsageView({required this.usage, super.key});
+  const AcpUsageView({required this.usage, this.trailing, super.key});
 
   /// The usage metrics to render.
   final AcpUsage usage;
+
+  /// Live indicator kept beside the final detail when the metrics wrap.
+  final Widget? trailing;
 
   String _formatTokens(int tokens) {
     if (tokens < 1000) {
@@ -71,6 +74,42 @@ class AcpUsageView extends StatelessWidget {
     final cost = _formatCost(context);
     final fraction = usage.contextFraction;
 
+    Widget withTrailing(Widget detail) {
+      final indicator = trailing;
+      if (indicator == null) return detail;
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: FluttyTheme.spacingXs,
+        children: [
+          Flexible(child: detail),
+          indicator,
+        ],
+      );
+    }
+
+    final contextDetails = <Widget>[
+      Icon(Icons.data_usage_rounded, size: 13, color: scheme.onSurfaceVariant),
+      if (stats.isNotEmpty) Text(stats, style: labelStyle),
+      if (fraction != null) ...[
+        SizedBox(
+          width: 48,
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(2),
+            child: LinearProgressIndicator(
+              value: fraction,
+              minHeight: 4,
+              backgroundColor: scheme.surfaceContainerHighest,
+              valueColor: AlwaysStoppedAnimation<Color>(scheme.primary),
+            ),
+          ),
+        ),
+        Text('${(fraction * 100).round()}%', style: labelStyle),
+      ],
+    ];
+    if (cost == null && trailing != null) {
+      contextDetails.last = withTrailing(contextDetails.last);
+    }
+
     return Semantics(
       container: true,
       label:
@@ -84,31 +123,9 @@ class AcpUsageView extends StatelessWidget {
           Wrap(
             crossAxisAlignment: WrapCrossAlignment.center,
             spacing: FluttyTheme.spacingXs,
-            children: [
-              Icon(
-                Icons.data_usage_rounded,
-                size: 13,
-                color: scheme.onSurfaceVariant,
-              ),
-              if (stats.isNotEmpty) Text(stats, style: labelStyle),
-              if (fraction != null) ...[
-                SizedBox(
-                  width: 48,
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(2),
-                    child: LinearProgressIndicator(
-                      value: fraction,
-                      minHeight: 4,
-                      backgroundColor: scheme.surfaceContainerHighest,
-                      valueColor: AlwaysStoppedAnimation<Color>(scheme.primary),
-                    ),
-                  ),
-                ),
-                Text('${(fraction * 100).round()}%', style: labelStyle),
-              ],
-            ],
+            children: contextDetails,
           ),
-          if (cost != null) Text(cost, style: labelStyle),
+          if (cost != null) withTrailing(Text(cost, style: labelStyle)),
         ],
       ),
     );

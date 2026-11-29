@@ -219,7 +219,8 @@ class AcpMessageThread extends StatefulWidget {
   /// Optional scroll physics.
   final ScrollPhysics? physics;
 
-  /// Optional live-state footer rendered after the final transcript entry.
+  /// Optional live indicator shown inline with a final usage entry, or below
+  /// the last entry when the thread ends with other content.
   final Widget? footer;
 
   /// Called synchronously before a sticky prompt starts navigating upward.
@@ -1348,6 +1349,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     AcpTimelineEntry entry, {
     required AcpThreadNavigation navigation,
     AcpSubagentTranscriptEntry? subagent,
+    Widget? usageTrailing,
   }) {
     final expanded = subagent == null
         ? null
@@ -1428,7 +1430,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           onTap: () => _toggleDisclosure(_collapsedTranscripts, subagent.id),
         );
       case AcpUsageEntry():
-        return AcpUsageView(usage: entry.usage);
+        return AcpUsageView(usage: entry.usage, trailing: usageTrailing);
       case AcpStatusEntry():
         final body = entry.body;
         if (body == null) return AcpStatusEntryView(entry: entry);
@@ -1450,6 +1452,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         );
     }
   }
+
+  bool get _endsWithUsage => switch (_threadChildren.lastOrNull) {
+    AcpThreadChild(depth: 0, entry: AcpUsageEntry(:final usage)) =>
+      usage.hasData,
+    _ => false,
+  };
 
   Widget _buildListChild(BuildContext context, int index) {
     if (_hasEarlierTranscript && index == 0) {
@@ -1564,6 +1572,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         entry,
         navigation: navigation,
         subagent: threadChild.subagent,
+        usageTrailing:
+            absoluteIndex == _threadChildren.length - 1 && _endsWithUsage
+            ? widget.footer
+            : null,
       );
     }
     // Always wrapped so moving the highlight never remounts a child's state.
@@ -1644,10 +1656,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         .length;
     final visibleTranscriptChildCount =
         _threadChildren.length - _renderStartChildIndex;
+    final hasFooterRow = widget.footer != null && !_endsWithUsage;
     final childCount =
         visibleTranscriptChildCount +
         _leadingWindowChildCount +
-        (widget.footer == null ? 0 : 1);
+        (hasFooterRow ? 1 : 0);
     final threadContent = AcpImageActions(
       resolver: widget.imageResolver,
       onTap: widget.onTapImage,
@@ -1694,9 +1707,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                                 const ValueKey<String>(
                                   'acp-message-thread-footer',
                                 )) {
-                              return widget.footer == null
-                                  ? null
-                                  : childCount - 1;
+                              return hasFooterRow ? childCount - 1 : null;
                             }
                             if (key is! ValueKey<String>) return null;
                             final absoluteIndex = _childIndexByKey[key.value];
