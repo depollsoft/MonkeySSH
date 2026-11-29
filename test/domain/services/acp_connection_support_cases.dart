@@ -146,6 +146,7 @@ void registerAcpConnectionSupportTests() {
               session: session,
               provider: acpAntigravityProvider,
               canUseTerminalCli: true,
+              requireAgentManagementAccess: () async => true,
             );
             if (native) {
               final failed = launchChat();
@@ -316,6 +317,7 @@ void registerAcpConnectionSupportTests() {
                             session: session,
                             provider: acpMuseCodeProvider,
                             canUseTerminalCli: true,
+                            requireAgentManagementAccess: () async => true,
                           );
                           completed = true;
                         },
@@ -451,6 +453,7 @@ void registerAcpConnectionSupportTests() {
                         session: session,
                         provider: provider,
                         canUseTerminalCli: true,
+                        requireAgentManagementAccess: () async => true,
                       ),
                     ),
                     child: const Text('Launch'),
@@ -475,15 +478,17 @@ void registerAcpConnectionSupportTests() {
       }
     }
 
-    for (final (npm, choice, onPath, installExit) in [
-      (true, 'Install and start', false, 0),
-      (true, 'Install and start', true, 1),
-      (true, 'Use terminal CLI', true, 0),
-      (true, 'Cancel', true, 0),
-      (false, 'Use terminal CLI', true, 0),
+    for (final (npm, choice, onPath, installExit, pro) in [
+      (true, 'Install and start', false, 0, true),
+      (true, 'Install and start', true, 1, true),
+      (true, 'Install and start', true, 0, false),
+      (true, 'Use terminal CLI', true, 0, true),
+      (true, 'Cancel', true, 0, true),
+      (false, 'Use terminal CLI', true, 0, true),
     ]) {
       testWidgets('Codex adapter dialog: npm=$npm choice=$choice '
-          'onPath=$onPath installExit=$installExit', (tester) async {
+          'onPath=$onPath installExit=$installExit pro=$pro', (tester) async {
+        var accessChecks = 0;
         final client = MockSshClient();
         when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
         var installs = 0;
@@ -544,6 +549,10 @@ void registerAcpConnectionSupportTests() {
                       session: session,
                       provider: acpCodexProvider,
                       canUseTerminalCli: true,
+                      requireAgentManagementAccess: () async {
+                        accessChecks++;
+                        return pro;
+                      },
                     ),
                   ),
                   child: const Text('Launch'),
@@ -567,6 +576,20 @@ void registerAcpConnectionSupportTests() {
         );
         await tester.tap(find.text(choice));
         await tester.pumpAndSettle();
+        // Only an install asks for Agent Management access.
+        expect(accessChecks, choice == 'Install and start' ? 1 : 0);
+        if (!pro) {
+          // Without Pro nothing is installed and the dialog is back, with
+          // the terminal CLI still on offer.
+          expect(installs, 0);
+          expect(results, isEmpty);
+          expect(find.text('Install the Codex adapter?'), findsOne);
+          await tester.tap(find.text('Use terminal CLI'));
+          await tester.pumpAndSettle();
+          expect(installs, 0);
+          expect(results.single, (override: null, terminal: true));
+          return;
+        }
         if (choice != 'Install and start') {
           expect(installs, 0);
           expect(
@@ -668,6 +691,7 @@ void registerAcpConnectionSupportTests() {
                         session: session,
                         provider: acpHermesProvider,
                         canUseTerminalCli: true,
+                        requireAgentManagementAccess: () async => true,
                       ),
                     ),
                     child: const Text('Launch'),
@@ -777,6 +801,7 @@ void registerAcpConnectionSupportTests() {
                     session: session,
                     provider: acpHermesProvider,
                     canUseTerminalCli: true,
+                    requireAgentManagementAccess: () async => true,
                   ),
                 ),
                 child: const Text('Launch'),
@@ -863,6 +888,7 @@ void registerAcpConnectionSupportTests() {
                     session: session,
                     provider: acpHermesProvider,
                     canUseTerminalCli: true,
+                    requireAgentManagementAccess: () async => true,
                   ),
                 ),
                 child: const Text('Launch'),

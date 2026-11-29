@@ -8901,6 +8901,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       session: session,
       provider: provider,
       canUseTerminalCli: agentLaunchToolForAcpProviderId(providerId) != null,
+      requireAgentManagementAccess: () => requireMonetizationFeatureAccess(
+        context: context,
+        ref: ref,
+        feature: MonetizationFeature.agentManagement,
+      ),
       startInYoloMode: _startClisInYoloMode,
       onProfileSelected: (profile) => selectedProfile = profile,
     );

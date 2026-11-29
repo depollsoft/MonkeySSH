@@ -154,12 +154,17 @@ Future<void> prewarmAcpRemoteExecutables(SshSession session) async {
 /// Only absolute external executable paths survive the probe. Shell aliases and
 /// functions are ignored, and adapter fallbacks remain pinned to their bundled
 /// arguments.
+///
+/// Installing a missing agent or adapter is Agent Management's install, so it
+/// is gated the same way: [requireAgentManagementAccess] runs first and
+/// offers Pro to a user without it.
 Future<({AcpLaunchCommand? override, bool terminal})?>
 resolveAcpRemoteProviderLaunch({
   required BuildContext context,
   required SshSession session,
   required AcpBuiltinProvider provider,
   required bool canUseTerminalCli,
+  required Future<bool> Function() requireAgentManagementAccess,
   bool startInYoloMode = false,
   ValueChanged<AcpLaunchProfile>? onProfileSelected,
 }) async {
@@ -317,6 +322,20 @@ resolveAcpRemoteProviderLaunch({
     case _AcpUnavailableChoice.terminal:
       return (override: null, terminal: true);
     case _AcpUnavailableChoice.install:
+      if (!await requireAgentManagementAccess()) {
+        // Back from the Pro screen without it: the terminal CLI is still a
+        // way forward, so ask again.
+        if (!context.mounted) return null;
+        return resolveAcpRemoteProviderLaunch(
+          context: context,
+          session: session,
+          provider: provider,
+          canUseTerminalCli: canUseTerminalCli,
+          requireAgentManagementAccess: requireAgentManagementAccess,
+          startInYoloMode: startInYoloMode,
+          onProfileSelected: onProfileSelected,
+        );
+      }
       if (!context.mounted ||
           !await _runAcpInstall(
             context,
@@ -356,6 +375,7 @@ resolveAcpRemoteProviderLaunch({
         session: session,
         provider: provider,
         canUseTerminalCli: canUseTerminalCli,
+        requireAgentManagementAccess: requireAgentManagementAccess,
         startInYoloMode: startInYoloMode,
         onProfileSelected: onProfileSelected,
       );
