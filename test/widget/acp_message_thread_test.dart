@@ -857,13 +857,115 @@ void main() {
     expect(position.maxScrollExtent - position.pixels, closeTo(fromEnd, 1));
   });
 
-  test('viewport-end anchoring leaves an animating or overscrolled position '
-      'to the parent physics', () {
+  testWidgets('a resize keeps a search match near the end at the end', (
+    tester,
+  ) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    final height = ValueNotifier<double>(600);
+    addTearDown(height.dispose);
+    await tester.pumpWidget(
+      wrap(
+        ValueListenableBuilder<double>(
+          valueListenable: height,
+          builder: (_, value, _) => Align(
+            alignment: Alignment.topCenter,
+            child: SizedBox(
+              height: value,
+              child: AcpMessageThread(
+                controller: controller,
+                entries: [
+                  for (var index = 0; index < 60; index++)
+                    AcpStatusEntry(
+                      id: 'end-status-$index',
+                      message: 'status $index',
+                    ),
+                ],
+                // Too near the end to reach the top, so the reveal stops at
+                // the end.
+                searchFocus: const AcpThreadSearchFocus(
+                  entryIndex: 58,
+                  childKey: 'end-status-58',
+                  entryId: 'end-status-58',
+                  serial: 1,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final position = controller.position;
+    expect(position.pixels, closeTo(position.maxScrollExtent, 0.5));
+
+    height.value = 300;
+    await tester.pump();
+    expect(position.pixels, closeTo(position.maxScrollExtent, 0.5));
+    expect(find.byKey(const ValueKey('end-status-59')), findsOneWidget);
+  });
+
+  testWidgets('a resize keeps the end after the offset jumped since the last '
+      'layout', (tester) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    final height = ValueNotifier<double>(600);
+    addTearDown(height.dispose);
+    var count = 40;
+    late StateSetter setEntries;
+    await tester.pumpWidget(
+      wrap(
+        StatefulBuilder(
+          builder: (context, setState) {
+            setEntries = setState;
+            return ValueListenableBuilder<double>(
+              valueListenable: height,
+              builder: (_, value, _) => Align(
+                alignment: Alignment.topCenter,
+                child: SizedBox(
+                  height: value,
+                  child: AcpMessageThread(
+                    controller: controller,
+                    entries: [
+                      for (var index = 0; index < count; index++)
+                        AcpStatusEntry(
+                          id: 'jump-status-$index',
+                          message: 'status $index',
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+    await tester.pump();
+    final position = controller.position;
+    position.jumpTo(position.maxScrollExtent);
+    await tester.pump();
+
+    // Output streams in while the keyboard rises, and each frame the chat's
+    // tail follow jumps to the end after layout, so every resize finds the
+    // offset moved since the layout before it.
+    for (final value in [540.0, 480.0, 420.0, 360.0]) {
+      setEntries(() => count += 1);
+      await tester.pump();
+      position.jumpTo(position.maxScrollExtent);
+      height.value = value;
+      await tester.pump();
+      expect(position.pixels, closeTo(position.maxScrollExtent, 0.5));
+    }
+  });
+
+  test('viewport-end anchoring anchors a resize once and leaves an animating '
+      'or overscrolled position to the parent physics', () {
     const physics = ViewportEndAnchoredScrollPhysics();
     FixedScrollMetrics metrics({
       required double pixels,
-      required double viewport,
-      required double max,
+      double viewport = 300,
+      double max = 700,
     }) => FixedScrollMetrics(
       minScrollExtent: 0,
       maxScrollExtent: max,
@@ -873,34 +975,44 @@ void main() {
       devicePixelRatio: 1,
     );
     double adjust(
-      FixedScrollMetrics oldPosition, {
+      FixedScrollMetrics oldPosition,
+      FixedScrollMetrics newPosition, {
       double velocity = 0,
-      double viewport = 300,
-      double max = 700,
     }) => physics.adjustPositionForNewDimensions(
       oldPosition: oldPosition,
-      newPosition: metrics(
-        pixels: oldPosition.pixels,
-        viewport: viewport,
-        max: max,
-      ),
+      newPosition: newPosition,
       isScrolling: velocity != 0,
       velocity: velocity,
     );
+    FixedScrollMetrics atEnd() => metrics(pixels: 500, viewport: 500, max: 500);
 
-    final atEnd = metrics(pixels: 500, viewport: 500, max: 500);
-    expect(adjust(atEnd), 700);
-    expect(adjust(atEnd, velocity: 900), 500);
+    final settled = atEnd();
+    expect(adjust(settled, metrics(pixels: 500)), 700);
+    // A retry of that layout reports the same old metrics: the offset holds
+    // the lost height already, and only stays within the new extents.
+    expect(adjust(settled, metrics(pixels: 704, max: 710)), 704);
+    expect(adjust(settled, metrics(pixels: 704, max: 690)), 690);
+    // A jump since the last layout moved the offset: anchor from there.
     expect(
-      adjust(metrics(pixels: 540, viewport: 500, max: 500)),
+      adjust(
+        metrics(pixels: 400, viewport: 500, max: 500),
+        metrics(pixels: 500),
+      ),
+      700,
+    );
+    expect(adjust(atEnd(), metrics(pixels: 500), velocity: 900), 500);
+    expect(
+      adjust(
+        metrics(pixels: 540, viewport: 500, max: 500),
+        metrics(pixels: 540),
+      ),
       540,
       reason: 'an overscrolled position springs back on its own',
     );
     expect(
       adjust(
         metrics(pixels: 100, viewport: 500, max: 500),
-        viewport: 900,
-        max: 100,
+        metrics(pixels: 100, viewport: 900, max: 100),
       ),
       0,
       reason: 'a grown viewport clamps to the start',

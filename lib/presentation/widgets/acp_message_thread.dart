@@ -1043,11 +1043,16 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       while (child != null) {
         if (sliver.indexOf(child) == targetChildIndex) {
           final viewport = RenderAbstractViewport.of(child);
-          final destination =
-              (viewport.getOffsetToReveal(child, 0).offset - topInset).clamp(
-                position.minScrollExtent,
-                position.maxScrollExtent,
-              );
+          final reveal = viewport.getOffsetToReveal(child, 0).offset - topInset;
+          final destination = reveal.clamp(
+            position.minScrollExtent,
+            position.maxScrollExtent,
+          );
+          // A target too near the end to reach the top leaves the view at
+          // the end, where a resize keeps the newest lines.
+          if (reveal > position.maxScrollExtent + 0.5) {
+            _targetAtViewportTop = false;
+          }
           if (reduceMotion) {
             _controller.jumpTo(destination);
           } else {

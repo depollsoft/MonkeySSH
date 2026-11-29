@@ -11,10 +11,9 @@ import 'package:flutter/widgets.dart';
 /// the start of the viewport, so output appended below it does not move what
 /// the reader sees.
 ///
-/// The parent physics decide instead when [anchorsEnd] returns false, when
-/// the position is animating or out of range (overscrolled, or springing
-/// back), and when something else has moved the offset since the last
-/// layout.
+/// The parent physics decide instead when [anchorsEnd] returns false, and
+/// when the position is animating or out of range (overscrolled, or
+/// springing back).
 class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
   /// Creates physics that anchor the end of the viewport, on top of [parent].
   const ViewportEndAnchoredScrollPhysics({super.parent, this.anchorsEnd});
@@ -39,17 +38,22 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
     required bool isScrolling,
     required double velocity,
   }) {
+    if (_anchoredFor[oldPosition] ?? false) {
+      // A retry of the layout this resize was anchored in, which a lazy
+      // list's new extent estimate or a sliver's offset correction causes.
+      // The offset already holds the lost height; adding it again would
+      // jump past the lines the anchor keeps.
+      return clampDouble(
+        newPosition.pixels,
+        newPosition.minScrollExtent,
+        newPosition.maxScrollExtent,
+      );
+    }
     final lost = oldPosition.viewportDimension - newPosition.viewportDimension;
     if (velocity != 0 ||
         lost.abs() <= precisionErrorTolerance ||
         oldPosition.outOfRange ||
         oldPosition.axis != newPosition.axis ||
-        // A drag or a jump moved the offset since the last layout, or this
-        // is a layout retry after the correction below: the scroll position
-        // keeps reporting the old metrics until a layout completes, so
-        // anchoring again would add the same height a second time.
-        (newPosition.pixels - oldPosition.pixels).abs() >
-            precisionErrorTolerance ||
         !(anchorsEnd?.call() ?? true)) {
       return super.adjustPositionForNewDimensions(
         oldPosition: oldPosition,
@@ -58,10 +62,21 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
         velocity: velocity,
       );
     }
+    _anchoredFor[oldPosition] = true;
+    // Relative to the current offset, which a jump since the last layout or
+    // a sliver's correction earlier in this one may have moved.
     return clampDouble(
       newPosition.pixels + lost,
       newPosition.minScrollExtent,
       newPosition.maxScrollExtent,
     );
   }
+
+  /// The old metrics each resize has been anchored for.
+  ///
+  /// A scroll position reports the metrics of its last completed layout as
+  /// the old position, the same object for every retry until a layout
+  /// completes, and a new one after it. So a resize is anchored once however
+  /// often its layout runs, and the next resize is anchored again.
+  static final Expando<bool> _anchoredFor = Expando('anchoredFor');
 }
