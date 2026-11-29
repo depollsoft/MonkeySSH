@@ -416,12 +416,12 @@ function antigravityVersionAtLeast(version, minMajor, minMinor, minPatch) {
 function antigravitySupportsHeadlessUsage(versionText) {
   return antigravityVersionAtLeast(parseAntigravityVersion(versionText), 1, 1, 11);
 }
-async function antigravityCli(executable, run = runJson, deadline = Date.now() + 14000) {
+async function antigravityCli(executable, run = runJson, deadline = Date.now() + 14000, versionTimeoutMs = 3000) {
   if (!executable) return null;
   const versionRemaining = deadline - Date.now();
   if (versionRemaining <= 250) throw new Error('timeout');
   let versionText = '';
-  try { versionText = await run(executable, ['--version'], String, Math.min(3000, versionRemaining)); } catch { return null; }
+  try { versionText = await run(executable, ['--version'], String, Math.min(versionTimeoutMs, versionRemaining)); } catch { return null; }
   const version = parseAntigravityVersion(versionText);
   if (!antigravityVersionAtLeast(version, 1, 1, 11)) return null;
   const remaining = deadline - Date.now();
@@ -641,6 +641,7 @@ async function antigravity(executable = '', options = {}) {
     request = requestJson,
     cli = antigravityCli,
     timeoutMs = 14000,
+    versionTimeoutMs = 3000,
   } = options;
   const deadline = Date.now() + timeoutMs;
 
@@ -648,7 +649,7 @@ async function antigravity(executable = '', options = {}) {
   let cliSupported = false;
   if (executable) {
     try {
-      const cliResult = await cli(executable, runJson, deadline);
+      const cliResult = await cli(executable, runJson, deadline, versionTimeoutMs);
       if (cliResult != null) {
         cliSupported = true;
         if (cliResult.windows?.length || cliResult.status) return cliResult;

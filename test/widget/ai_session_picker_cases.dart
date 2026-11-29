@@ -22,9 +22,67 @@ void registerWidgetAiSessionPickerTests() {
       expect(aiSessionSubtitle(session), '…/named-subtree');
       expect(
         aiSessionSubtitle(
-          const ToolSessionInfo(toolName: 'Codex', sessionId: 'codex'),
+          const ToolSessionInfo(
+            toolName: 'Codex',
+            sessionId: 'codex',
+            summary: 'Only a title',
+          ),
         ),
         'Codex',
+      );
+    });
+
+    test('subtitle gives recency as a time, then as a date', () {
+      final now = DateTime.now();
+      ToolSessionInfo used(Duration ago) => ToolSessionInfo(
+        toolName: 'Codex',
+        sessionId: 'codex',
+        summary: 'Fix discovery',
+        workingDirectory: '/srv/app',
+        lastActive: now.subtract(ago),
+      );
+      final old = now.subtract(const Duration(days: 400));
+      const months = [
+        'Jan',
+        'Feb',
+        'Mar',
+        'Apr',
+        'May',
+        'Jun',
+        'Jul',
+        'Aug',
+        'Sep',
+        'Oct',
+        'Nov',
+        'Dec',
+      ];
+
+      expect(
+        aiSessionSubtitle(used(const Duration(hours: 3))),
+        '…/app · 3h ago',
+      );
+      expect(
+        aiSessionSubtitle(used(const Duration(days: 400))),
+        '…/app · ${months[old.month - 1]} ${old.day}, ${old.year}',
+      );
+    });
+
+    test('an untitled session is told apart by the start of its id', () {
+      expect(
+        aiSessionSubtitle(
+          const ToolSessionInfo(
+            toolName: 'Codex',
+            sessionId: '3f9a1c2e-77aa-4c10',
+            workingDirectory: '/srv/app',
+          ),
+        ),
+        '…/app · 3f9a1c2e',
+      );
+      expect(
+        aiSessionSubtitle(
+          const ToolSessionInfo(toolName: 'Codex', sessionId: 'codex'),
+        ),
+        'codex',
       );
     });
 
@@ -232,64 +290,124 @@ void registerWidgetAiSessionPickerTests() {
       });
     });
 
-    group('AiSessionPickerDialog', () {
-      testWidgets('loads more sessions while scrolling', (tester) async {
-        final requests = <int>[];
-        final allSessions = List.generate(
-          24,
-          (index) => ToolSessionInfo(
-            toolName: 'Codex',
-            sessionId: 'session-$index',
-            summary: 'Session $index',
-          ),
+    group('mergeAiSessionRows', () {
+      ToolSessionInfo row(String id, [String? summary]) =>
+          ToolSessionInfo(toolName: 'Codex', sessionId: id, summary: summary);
+      List<String> ids(List<ToolSessionInfo> rows) => [
+        for (final row in rows) row.sessionId,
+      ];
+
+      test('keeps shown rows in place and takes their newer data', () {
+        final merged = mergeAiSessionRows(
+          [row('a', 'old'), row('b')],
+          [row('b'), row('a', 'new')],
+          prune: false,
         );
 
-        await tester.pumpWidget(
-          _wrap(
-            Builder(
-              builder: (context) => TextButton(
-                onPressed: () {
-                  unawaited(
-                    showAiSessionPickerDialog(
-                      context: context,
-                      toolName: 'Codex',
-                      loadSessions: (maxSessions) {
-                        requests.add(maxSessions);
-                        return Stream<DiscoveredSessionsResult>.value(
-                          DiscoveredSessionsResult(
-                            sessions: allSessions.take(maxSessions).toList(),
-                            attemptedTools: const <String>{'Codex'},
-                          ),
-                        );
-                      },
-                    ),
-                  );
-                },
-                child: const Text('Open'),
-              ),
-            ),
-          ),
-        );
-
-        await tester.tap(find.text('Open'));
-        await tester.pumpAndSettle();
-
-        expect(requests, [12]);
-
-        await tester.drag(find.byType(ListView), const Offset(0, -1200));
-        await tester.pumpAndSettle();
-
-        expect(requests, [12, 24]);
+        expect(ids(merged.rows), ['a', 'b']);
+        expect(merged.rows.first.summary, 'new');
+        expect(merged.shifted, isFalse);
       });
 
-      testWidgets('returns the tapped session', (tester) async {
-        const selectedSession = ToolSessionInfo(
-          toolName: 'Codex',
-          sessionId: 'session-1',
-          summary: 'Fix the tmux menu refresh',
+      test('appends a new row below every shown row that precedes it', () {
+        final merged = mergeAiSessionRows(
+          [row('a'), row('b')],
+          [row('b'), row('a'), row('c')],
+          prune: false,
         );
-        ToolSessionInfo? picked;
 
+        expect(ids(merged.rows), ['a', 'b', 'c']);
+        expect(merged.shifted, isFalse);
+      });
+
+      test('reports a shift when a new row lands above a shown one', () {
+        final merged = mergeAiSessionRows(
+          [row('a'), row('b')],
+          [row('n'), row('a'), row('m'), row('b')],
+          prune: false,
+        );
+
+        expect(ids(merged.rows), ['n', 'a', 'm', 'b']);
+        expect(merged.shifted, isTrue);
+      });
+
+      test('keeps rows a partial result omits until asked to prune', () {
+        final shown = [row('a'), row('b'), row('c')];
+
+        final kept = mergeAiSessionRows(shown, [row('c')], prune: false);
+        expect(ids(kept.rows), ['a', 'b', 'c']);
+        expect(kept.shifted, isFalse);
+
+        final pruned = mergeAiSessionRows(shown, [row('c')], prune: true);
+        expect(ids(pruned.rows), ['c']);
+        expect(pruned.shifted, isTrue);
+      });
+
+      test('the first rows never count as a shift', () {
+        final merged = mergeAiSessionRows(const [], [
+          row('a'),
+          row('b'),
+        ], prune: false);
+
+        expect(ids(merged.rows), ['a', 'b']);
+        expect(merged.shifted, isFalse);
+      });
+    });
+
+    group('AiSessionPickerSheet', () {
+      const filterKey = ValueKey<String>('ai-session-picker-filter');
+      const loadingKey = ValueKey<String>('ai-session-picker-loading');
+      const placeholdersKey = ValueKey<String>(
+        'ai-session-picker-placeholders',
+      );
+
+      ToolSessionInfo codex(String id, {String? summary, String? cwd}) =>
+          ToolSessionInfo(
+            toolName: 'Codex',
+            sessionId: id,
+            summary: summary,
+            workingDirectory: cwd,
+          );
+
+      DiscoveredSessionsResult result(List<ToolSessionInfo> sessions) =>
+          DiscoveredSessionsResult(
+            sessions: sessions,
+            attemptedTools: const <String>{'Codex'},
+          );
+
+      /// Delivers pending stream events, then draws the frame they asked
+      /// for. A pump with no frame scheduled only does the first half.
+      Future<void> pumpStream(WidgetTester tester) async {
+        await tester.pump();
+        await tester.pump();
+      }
+
+      /// Closes [controller] after the test unless the test already did.
+      /// Awaiting the done future of one closed inside the test would wait
+      /// on the test's own zone, which no longer runs by then.
+      void closeAtTearDown(
+        StreamController<DiscoveredSessionsResult> controller,
+      ) => addTearDown(() async {
+        if (!controller.isClosed) await controller.close();
+      });
+
+      List<ToolSessionInfo> numbered(int count) => [
+        for (var index = 0; index < count; index++)
+          codex('session-$index', summary: 'Session $index'),
+      ];
+
+      /// Pumps a host with an Open button that shows the picker. The returned
+      /// reader gives what the picker resolved to, once it has closed.
+      Future<ToolSessionInfo? Function()> openPicker(
+        WidgetTester tester, {
+        required AiSessionLoader loadSessions,
+        int initialMaxSessions = 12,
+        ValueChanged<ToolSessionInfo>? onSessionLongPress,
+        String? longPressHint,
+        String? currentSessionId,
+        String? title,
+      }) async {
+        ToolSessionInfo? picked;
         await tester.pumpWidget(
           _wrap(
             Builder(
@@ -298,12 +416,12 @@ void registerWidgetAiSessionPickerTests() {
                   picked = await showAiSessionPickerDialog(
                     context: context,
                     toolName: 'Codex',
-                    loadSessions: (_) => Stream<DiscoveredSessionsResult>.value(
-                      DiscoveredSessionsResult(
-                        sessions: const <ToolSessionInfo>[selectedSession],
-                        attemptedTools: const <String>{'Codex'},
-                      ),
-                    ),
+                    loadSessions: loadSessions,
+                    initialMaxSessions: initialMaxSessions,
+                    onSessionLongPress: onSessionLongPress,
+                    longPressHint: longPressHint,
+                    currentSessionId: currentSessionId,
+                    title: title,
                   );
                 },
                 child: const Text('Open'),
@@ -311,59 +429,736 @@ void registerWidgetAiSessionPickerTests() {
             ),
           ),
         );
-
         await tester.tap(find.text('Open'));
         await tester.pumpAndSettle();
+        return () => picked;
+      }
 
-        expect(find.byType(AlertDialog), findsOneWidget);
+      testWidgets('loads more sessions while scrolling', (tester) async {
+        final requests = <int>[];
+        final allSessions = numbered(24);
+
+        await openPicker(
+          tester,
+          loadSessions: (maxSessions) {
+            requests.add(maxSessions);
+            return Stream<DiscoveredSessionsResult>.value(
+              result(allSessions.take(maxSessions).toList()),
+            );
+          },
+        );
+
+        expect(requests, [12]);
+
+        await tester.drag(
+          find.byType(CustomScrollView),
+          const Offset(0, -1200),
+        );
+        await tester.pumpAndSettle();
+
+        expect(requests, [12, 24]);
+        expect(find.text('Show older sessions'), findsNothing);
+      });
+
+      testWidgets('offers older sessions when the list does not scroll', (
+        tester,
+      ) async {
+        final requests = <int>[];
+        final allSessions = numbered(5);
+
+        await openPicker(
+          tester,
+          initialMaxSessions: 3,
+          loadSessions: (maxSessions) {
+            requests.add(maxSessions);
+            return Stream<DiscoveredSessionsResult>.value(
+              result(allSessions.take(maxSessions).toList()),
+            );
+          },
+        );
+
+        expect(find.text('Session 4'), findsNothing);
+
+        await tester.tap(find.text('Show older sessions'));
+        await tester.pumpAndSettle();
+
+        expect(requests, [3, 15]);
+        expect(find.text('Session 4'), findsOneWidget);
+        expect(find.text('Show older sessions'), findsNothing);
+      });
+
+      testWidgets('returns the tapped session', (tester) async {
+        final selectedSession = codex(
+          'session-1',
+          summary: 'Fix the tmux menu refresh',
+        );
+
+        final picked = await openPicker(
+          tester,
+          loadSessions: (_) =>
+              Stream<DiscoveredSessionsResult>.value(result([selectedSession])),
+        );
+
+        expect(find.byType(BottomSheet), findsOneWidget);
+        expect(find.text('Resume Codex session'), findsOneWidget);
         expect(find.text('Fix the tmux menu refresh'), findsOneWidget);
+        // Too few rows to need a filter.
+        expect(find.byKey(filterKey), findsNothing);
 
         await tester.tap(find.text('Fix the tmux menu refresh'));
         await tester.pumpAndSettle();
 
-        expect(picked, selectedSession);
+        expect(picked(), selectedSession);
+        expect(find.byType(BottomSheet), findsNothing);
       });
 
       testWidgets('reports a held session as a mode override', (tester) async {
-        const selectedSession = ToolSessionInfo(
-          toolName: 'Codex',
-          sessionId: 'session-held',
+        final selectedSession = codex(
+          'session-held',
           summary: 'Choose a native window',
         );
-        ToolSessionInfo? tapped;
         ToolSessionInfo? held;
 
-        await tester.pumpWidget(
-          _wrap(
-            Builder(
-              builder: (context) => TextButton(
-                onPressed: () async {
-                  tapped = await showAiSessionPickerDialog(
-                    context: context,
-                    toolName: 'Codex',
-                    loadSessions: (_) => Stream<DiscoveredSessionsResult>.value(
-                      DiscoveredSessionsResult(
-                        sessions: const <ToolSessionInfo>[selectedSession],
-                        attemptedTools: const <String>{'Codex'},
-                      ),
-                    ),
-                    onSessionLongPress: (session) => held = session,
-                  );
-                },
-                child: const Text('Open'),
-              ),
-            ),
-          ),
+        final tapped = await openPicker(
+          tester,
+          loadSessions: (_) =>
+              Stream<DiscoveredSessionsResult>.value(result([selectedSession])),
+          onSessionLongPress: (session) => held = session,
+          longPressHint: 'Hold a session to choose a mode.',
+          title: 'Pick up where you left off',
         );
 
-        await tester.tap(find.text('Open'));
-        await tester.pumpAndSettle();
+        expect(find.text('Pick up where you left off'), findsOneWidget);
+        expect(find.text('Resume Codex session'), findsNothing);
+        expect(find.text('Hold a session to choose a mode.'), findsOneWidget);
+
         await tester.longPress(find.text('Choose a native window'));
         await tester.pumpAndSettle();
 
         expect(held, selectedSession);
-        expect(tapped, isNull);
-        expect(find.byType(AlertDialog), findsNothing);
+        expect(tapped(), isNull);
+        expect(find.byType(BottomSheet), findsNothing);
+      });
+
+      testWidgets('says nothing about holding when holding does nothing', (
+        tester,
+      ) async {
+        await openPicker(
+          tester,
+          loadSessions: (_) => Stream<DiscoveredSessionsResult>.value(
+            result([codex('session-1', summary: 'Only tap')]),
+          ),
+          longPressHint: 'Hold a session to choose a mode.',
+        );
+
+        expect(find.text('Hold a session to choose a mode.'), findsNothing);
+      });
+
+      testWidgets('streamed updates fill rows in without moving them', (
+        tester,
+      ) async {
+        final controller = StreamController<DiscoveredSessionsResult>();
+        closeAtTearDown(controller);
+
+        await openPicker(tester, loadSessions: (_) => controller.stream);
+
+        // Nothing is known yet: outlines of rows, not a blank sheet.
+        expect(find.byKey(placeholdersKey), findsOneWidget);
+        expect(find.byKey(loadingKey), findsOneWidget);
+
+        controller.add(
+          result([
+            codex('alpha', summary: 'Alpha'),
+            codex('beta', summary: 'Beta'),
+          ]),
+        );
+        await pumpStream(tester);
+
+        expect(find.byKey(placeholdersKey), findsNothing);
+        expect(find.byKey(loadingKey), findsOneWidget);
+        final betaTop = tester.getTopLeft(find.text('Beta'));
+
+        // The full result reorders, retitles the first row with text that
+        // would wrap, and adds a session.
+        const longTitle =
+            'Alpha grew a much longer title once its transcript was read, '
+            'long enough that it would wrap onto a second line of the sheet';
+        controller.add(
+          result([
+            codex('beta', summary: 'Beta'),
+            codex('alpha', summary: longTitle),
+            codex('gamma', summary: 'Gamma'),
+          ]),
+        );
+        await pumpStream(tester);
+
+        expect(find.text('Alpha'), findsNothing);
+        expect(tester.getTopLeft(find.text('Beta')), betaTop);
+        expect(
+          tester.getTopLeft(find.text(longTitle)).dy,
+          lessThan(betaTop.dy),
+        );
+        expect(
+          tester.getTopLeft(find.text('Gamma')).dy,
+          greaterThan(betaTop.dy),
+        );
+
+        unawaited(controller.close());
+        await pumpStream(tester);
+
+        expect(find.byKey(loadingKey), findsNothing);
+        expect(tester.getTopLeft(find.text('Beta')), betaTop);
+      });
+
+      testWidgets('drops sessions a finished load no longer lists', (
+        tester,
+      ) async {
+        final controller = StreamController<DiscoveredSessionsResult>();
+        closeAtTearDown(controller);
+
+        await openPicker(tester, loadSessions: (_) => controller.stream);
+        controller.add(
+          result([
+            codex('stale', summary: 'Stale'),
+            codex('kept', summary: 'Kept'),
+          ]),
+        );
+        await pumpStream(tester);
+        controller.add(result([codex('kept', summary: 'Kept')]));
+        await pumpStream(tester);
+
+        // A partial result can list fewer rows than the one before it.
+        expect(find.text('Stale'), findsOneWidget);
+
+        unawaited(controller.close());
+        await pumpStream(tester);
+
+        expect(find.text('Stale'), findsNothing);
+        expect(find.text('Kept'), findsOneWidget);
+      });
+
+      testWidgets('ignores a tap right after a row moved under it', (
+        tester,
+      ) async {
+        final controller = StreamController<DiscoveredSessionsResult>();
+        closeAtTearDown(controller);
+        final beta = codex('beta', summary: 'Beta');
+
+        final picked = await openPicker(
+          tester,
+          loadSessions: (_) => controller.stream,
+        );
+        controller.add(result([codex('alpha', summary: 'Alpha'), beta]));
+        await pumpStream(tester);
+        controller.add(
+          result([
+            codex('newest', summary: 'Newest'),
+            codex('alpha', summary: 'Alpha'),
+            beta,
+          ]),
+        );
+        await pumpStream(tester);
+
+        await tester.tap(find.text('Beta'));
+        await tester.pump();
+
+        expect(picked(), isNull);
+        expect(find.byType(BottomSheet), findsOneWidget);
+
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.tap(find.text('Beta'));
+        await tester.pumpAndSettle();
+
+        expect(picked(), beta);
+      });
+
+      testWidgets('ignores a tap right after the filter appears above the '
+          'rows', (tester) async {
+        final controller = StreamController<DiscoveredSessionsResult>();
+        closeAtTearDown(controller);
+        final sessions = numbered(8);
+
+        final picked = await openPicker(
+          tester,
+          loadSessions: (_) => controller.stream,
+        );
+        controller.add(result(sessions.take(7).toList()));
+        await pumpStream(tester);
+        expect(find.byType(TextField), findsNothing);
+
+        // The eighth row is appended, so no row changes order, but the
+        // filter it brings in pushes every row down.
+        controller.add(result(sessions));
+        await pumpStream(tester);
+        expect(find.byType(TextField), findsOneWidget);
+
+        await tester.tap(find.text('Session 1'));
+        await tester.pump();
+
+        expect(picked(), isNull);
+        expect(find.byType(BottomSheet), findsOneWidget);
+
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.tap(find.text('Session 1'));
+        await tester.pumpAndSettle();
+
+        expect(picked(), sessions[1]);
+      });
+
+      testWidgets('ignores a tap right after a late title adds a match above '
+          'the filtered rows', (tester) async {
+        final controller = StreamController<DiscoveredSessionsResult>();
+        closeAtTearDown(controller);
+        final keys = codex('keys', summary: 'Rotate the deploy keys');
+        List<ToolSessionInfo> rows({required String? firstTitle}) => [
+          codex('first', summary: firstTitle),
+          ...numbered(7),
+          keys,
+        ];
+
+        final picked = await openPicker(
+          tester,
+          loadSessions: (_) => controller.stream,
+        );
+        controller.add(result(rows(firstTitle: null)));
+        await pumpStream(tester);
+        await tester.enterText(find.byType(TextField), 'deploy');
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(find.text('Rotate the deploy keys'), findsOneWidget);
+
+        // No row changes place in the full list, but the first one now
+        // matches and slots in above the match already shown.
+        controller.add(result(rows(firstTitle: 'Deploy configuration')));
+        await pumpStream(tester);
+        expect(find.text('Deploy configuration'), findsOneWidget);
+
+        await tester.tap(find.text('Rotate the deploy keys'));
+        await tester.pump();
+
+        expect(picked(), isNull);
+        expect(find.byType(BottomSheet), findsOneWidget);
+
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.tap(find.text('Rotate the deploy keys'));
+        await tester.pumpAndSettle();
+
+        expect(picked()?.sessionId, 'keys');
+      });
+
+      testWidgets('filters a long list by title, directory and id', (
+        tester,
+      ) async {
+        final sessions = [
+          ...numbered(8),
+          codex(
+            'deploy-session',
+            summary: 'Rotate the deploy keys',
+            cwd: '/srv/infra',
+          ),
+          codex('3f9a1c2e-untitled', cwd: '/srv/website'),
+        ];
+
+        await openPicker(
+          tester,
+          loadSessions: (_) =>
+              Stream<DiscoveredSessionsResult>.value(result(sessions)),
+        );
+
+        expect(find.byKey(filterKey), findsOneWidget);
+
+        await tester.enterText(find.byKey(filterKey), 'DEPLOY keys');
+        await tester.pump();
+
+        expect(find.text('Rotate the deploy keys'), findsOneWidget);
+        expect(find.text('Session 0'), findsNothing);
+
+        await tester.enterText(find.byKey(filterKey), 'website');
+        await tester.pump();
+
+        expect(find.text('Untitled session'), findsOneWidget);
+        expect(find.text('Rotate the deploy keys'), findsNothing);
+
+        await tester.enterText(find.byKey(filterKey), '3f9a');
+        await tester.pump();
+
+        expect(find.text('Untitled session'), findsOneWidget);
+
+        await tester.enterText(find.byKey(filterKey), 'kubernetes');
+        await tester.pump();
+
+        expect(find.text('no matches'), findsOneWidget);
+        expect(find.text('Session 0'), findsNothing);
+
+        await tester.tap(find.text('Clear filter'));
+        await tester.pump();
+
+        expect(find.text('no matches'), findsNothing);
+        expect(find.text('Session 0'), findsOneWidget);
+        expect(find.byKey(filterKey), findsOneWidget);
+      });
+
+      testWidgets('an empty result says so and can refresh', (tester) async {
+        var loads = 0;
+
+        await openPicker(
+          tester,
+          loadSessions: (_) {
+            loads++;
+            return Stream<DiscoveredSessionsResult>.value(
+              result(
+                loads == 1
+                    ? const []
+                    : [codex('session-1', summary: 'Started since')],
+              ),
+            );
+          },
+        );
+
+        expect(find.text('no sessions yet'), findsOneWidget);
+        expect(find.byKey(placeholdersKey), findsNothing);
+        expect(find.byKey(loadingKey), findsNothing);
+
+        await tester.tap(find.text('Refresh'));
+        await tester.pumpAndSettle();
+
+        expect(loads, 2);
+        expect(find.text('no sessions yet'), findsNothing);
+        expect(find.text('Started since'), findsOneWidget);
+      });
+
+      testWidgets('a failed refresh keeps the rows and offers a retry', (
+        tester,
+      ) async {
+        var loads = 0;
+        final first = StreamController<DiscoveredSessionsResult>();
+        closeAtTearDown(first);
+
+        await openPicker(
+          tester,
+          loadSessions: (_) {
+            loads++;
+            return loads == 1
+                ? first.stream
+                : Stream<DiscoveredSessionsResult>.value(
+                    result([
+                      codex('session-1', summary: 'Kept through the failure'),
+                      codex('session-2', summary: 'Arrived on retry'),
+                    ]),
+                  );
+          },
+        );
+        first.add(
+          result([codex('session-1', summary: 'Kept through the failure')]),
+        );
+        await pumpStream(tester);
+        first.addError(StateError('connection dropped'));
+        await pumpStream(tester);
+
+        expect(find.text('Kept through the failure'), findsOneWidget);
+        expect(
+          find.text('Couldn’t refresh. This list may be out of date.'),
+          findsOneWidget,
+        );
+        expect(find.byKey(loadingKey), findsNothing);
+
+        await tester.tap(find.text('Retry'));
+        await tester.pumpAndSettle();
+
+        expect(loads, 2);
+        expect(find.text('Kept through the failure'), findsOneWidget);
+        expect(find.text('Arrived on retry'), findsOneWidget);
+        expect(
+          find.text('Couldn’t refresh. This list may be out of date.'),
+          findsNothing,
+        );
+      });
+
+      testWidgets('a list the host cut short says sessions may be missing', (
+        tester,
+      ) async {
+        var loads = 0;
+        await openPicker(
+          tester,
+          loadSessions: (_) {
+            loads++;
+            return Stream<DiscoveredSessionsResult>.value(
+              DiscoveredSessionsResult(
+                sessions: [codex('session-1', summary: 'Read in time')],
+                attemptedTools: const <String>{'Codex'},
+                incompleteTools: loads == 1
+                    ? const <String>{'Codex'}
+                    : const <String>{},
+              ),
+            );
+          },
+        );
+        await tester.pumpAndSettle();
+
+        const notice =
+            'The host answered slowly. Some sessions may be missing.';
+        expect(find.text('Read in time'), findsOneWidget);
+        expect(find.text(notice), findsOneWidget);
+
+        await tester.tap(find.text('Retry'));
+        await tester.pumpAndSettle();
+
+        expect(loads, 2);
+        expect(find.text('Read in time'), findsOneWidget);
+        expect(find.text(notice), findsNothing);
+      });
+
+      testWidgets('a list the host cut short keeps rows it did not reach', (
+        tester,
+      ) async {
+        final controller = StreamController<DiscoveredSessionsResult>();
+        closeAtTearDown(controller);
+
+        await openPicker(tester, loadSessions: (_) => controller.stream);
+        // The cached list, then a refresh that stalled after the first row.
+        controller.add(
+          result([
+            codex('a', summary: 'Alpha'),
+            codex('b', summary: 'Beta'),
+            codex('c', summary: 'Gamma'),
+          ]),
+        );
+        await pumpStream(tester);
+        controller.add(
+          DiscoveredSessionsResult(
+            sessions: [codex('a', summary: 'Alpha')],
+            attemptedTools: const <String>{'Codex'},
+            incompleteTools: const <String>{'Codex'},
+          ),
+        );
+        await pumpStream(tester);
+        await controller.close();
+        await tester.pumpAndSettle();
+
+        expect(find.text('Alpha'), findsOneWidget);
+        expect(find.text('Beta'), findsOneWidget);
+        expect(find.text('Gamma'), findsOneWidget);
+        expect(
+          find.text('The host answered slowly. Some sessions may be missing.'),
+          findsOneWidget,
+        );
+        // A slow host is not shown as an error.
+        expect(find.byIcon(Icons.error_outline), findsNothing);
+      });
+
+      testWidgets('a failed result after rows were shown keeps them', (
+        tester,
+      ) async {
+        final controller = StreamController<DiscoveredSessionsResult>();
+        closeAtTearDown(controller);
+
+        await openPicker(tester, loadSessions: (_) => controller.stream);
+        controller.add(result([codex('cached', summary: 'From the cache')]));
+        await pumpStream(tester);
+        controller.add(
+          DiscoveredSessionsResult(
+            sessions: const <ToolSessionInfo>[],
+            failedTools: const <String>{'Codex'},
+            attemptedTools: const <String>{'Codex'},
+          ),
+        );
+        unawaited(controller.close());
+        await pumpStream(tester);
+
+        expect(find.text('From the cache'), findsOneWidget);
+        expect(
+          find.text('Couldn’t refresh. This list may be out of date.'),
+          findsOneWidget,
+        );
+      });
+
+      testWidgets('a failure with nothing to show explains and retries', (
+        tester,
+      ) async {
+        var loads = 0;
+
+        await openPicker(
+          tester,
+          loadSessions: (_) {
+            loads++;
+            return loads == 1
+                ? Stream<DiscoveredSessionsResult>.value(
+                    DiscoveredSessionsResult(
+                      sessions: const <ToolSessionInfo>[],
+                      failedTools: const <String>{'Codex'},
+                      attemptedTools: const <String>{'Codex'},
+                    ),
+                  )
+                : Stream<DiscoveredSessionsResult>.error(StateError('down'));
+          },
+        );
+
+        expect(find.text('Could not load Codex sessions.'), findsOneWidget);
+        expect(find.text('no sessions yet'), findsNothing);
+
+        await tester.tap(find.text('Retry'));
+        await tester.pumpAndSettle();
+
+        expect(loads, 2);
+        expect(
+          find.text('Couldn’t load sessions. Check the connection.'),
+          findsOneWidget,
+        );
+      });
+
+      testWidgets('marks the current session and does not pick it', (
+        tester,
+      ) async {
+        final other = codex('session-2', summary: 'Another conversation');
+
+        final picked = await openPicker(
+          tester,
+          currentSessionId: 'session-1',
+          onSessionLongPress: (_) => fail('the current session was held'),
+          loadSessions: (_) => Stream<DiscoveredSessionsResult>.value(
+            result([
+              codex('session-1', summary: 'The open conversation'),
+              other,
+            ]),
+          ),
+        );
+
+        expect(find.text('current'), findsOneWidget);
+
+        await tester.tap(find.text('The open conversation'));
+        await tester.pumpAndSettle();
+        await tester.longPress(find.text('The open conversation'));
+        await tester.pumpAndSettle();
+
+        expect(picked(), isNull);
+        expect(find.byType(BottomSheet), findsOneWidget);
+
+        await tester.tap(find.text('Another conversation'));
+        await tester.pumpAndSettle();
+
+        expect(picked(), other);
+      });
+
+      testWidgets('rows read as title, folder and time, at least 44 high', (
+        tester,
+      ) async {
+        final semantics = tester.ensureSemantics();
+        await openPicker(
+          tester,
+          currentSessionId: '3f9a1c2e-77aa',
+          loadSessions: (_) => Stream<DiscoveredSessionsResult>.value(
+            result([
+              ToolSessionInfo(
+                toolName: 'Codex',
+                sessionId: 'session-1',
+                summary: 'Fix   discovery\nfor worktrees',
+                workingDirectory: '/Users/demo/Code/MonkeySSH',
+                lastActive: DateTime.now().subtract(const Duration(hours: 2)),
+              ),
+              codex('3f9a1c2e-77aa', cwd: '/Users/demo/Code/infra'),
+            ]),
+          ),
+        );
+
+        expect(find.text('Fix discovery for worktrees'), findsOneWidget);
+        expect(find.text('…/MonkeySSH · 2h ago'), findsOneWidget);
+        expect(
+          find.bySemanticsLabel(
+            'Fix discovery for worktrees, in MonkeySSH, 2h ago',
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.bySemanticsLabel(
+            'Untitled session, 3f9a1c2e, in infra, current session',
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('…/infra · 3f9a1c2e'), findsOneWidget);
+        for (final element
+            in find
+                .descendant(
+                  of: find.byType(CustomScrollView),
+                  matching: find.byType(InkWell),
+                )
+                .evaluate()) {
+          expect(element.size!.height, greaterThanOrEqualTo(44));
+        }
+        semantics.dispose();
+      });
+
+      testWidgets('large text and a narrow screen do not overflow', (
+        tester,
+      ) async {
+        tester.view.physicalSize = const Size(320, 568);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        ToolSessionInfo? picked;
+        final sessions = [
+          codex(
+            'session-long',
+            summary:
+                'A long first prompt that keeps going well past the width of '
+                'a small phone held upright',
+            cwd: '/Users/demo/Code/a-directory-with-a-long-name',
+          ),
+          ...numbered(9),
+        ];
+
+        await tester.pumpWidget(
+          MaterialApp(
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context)
+                  .copyWith(textScaler: const TextScaler.linear(2)),
+              child: child!,
+            ),
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => TextButton(
+                  onPressed: () async {
+                    picked = await showAiSessionPickerDialog(
+                      context: context,
+                      toolName: 'Codex',
+                      currentSessionId: 'session-3',
+                      onSessionLongPress: (_) {},
+                      longPressHint: 'Hold a session to choose a mode.',
+                      loadSessions: (_) =>
+                          Stream<DiscoveredSessionsResult>.value(
+                            result(sessions),
+                          ),
+                    );
+                  },
+                  child: const Text('Open'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Open'));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(filterKey), findsOneWidget);
+
+        // The header takes most of this sheet. It scrolls away with the rows
+        // and leaves only the filter in place.
+        await tester.drag(find.byType(CustomScrollView), const Offset(0, -600));
+        await tester.pumpAndSettle();
+        expect(find.text('Resume Codex session').hitTestable(), findsNothing);
+        expect(find.byKey(filterKey).hitTestable(), findsOneWidget);
+
+        final firstRow = find.textContaining('A long first prompt');
+        await tester.scrollUntilVisible(
+          firstRow,
+          -80,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await Scrollable.ensureVisible(tester.element(firstRow), alignment: 1);
+        await tester.pumpAndSettle();
+        await tester.tap(firstRow);
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(picked?.sessionId, 'session-long');
       });
     });
   });

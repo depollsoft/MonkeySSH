@@ -1207,9 +1207,10 @@ void main() {
         expect(find.text('Tool Dashboard'), findsOneWidget);
         expect(find.text('Inline Assistant Widget'), findsOneWidget);
         expect(find.text('Here is the interactive view:'), findsOneWidget);
-        // Tool status appears once in the tool header, not duplicated inside
-        // the nested MCP App card.
-        expect(find.text('Completed'), findsOneWidget);
+        // Completed tool calls show only a quiet checkmark in the header, and
+        // status is not duplicated inside the nested MCP App card.
+        expect(find.byIcon(Icons.check_rounded), findsOneWidget);
+        expect(find.text('Completed'), findsNothing);
         // Collapsed by default in SliverList -> zero WebViews mounted.
         expect(harness.mountCount, 0);
       },

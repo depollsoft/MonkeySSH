@@ -1,5 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:math' as math;
+
 import '../../domain/models/acp_timeline.dart' show acpChildSessionId;
 import '../models/acp_timeline.dart';
 import 'acp_markdown_virtualization.dart';
@@ -107,6 +109,38 @@ final Expando<List<List<AcpPromptPart>>> _userPromptSegments =
 const int _maxInitialTailChildren = 48;
 const int _maxInitialTailSourceChars = 16 * 1024;
 
+/// Whether [entry] can be coalesced with adjacent tool calls into a compact
+/// summary row.
+bool isGroupableAcpToolCall(AcpToolCallEntry entry) =>
+    !entry.isSubagent &&
+    entry.toolCall.images.isEmpty &&
+    entry.toolCall.audio.isEmpty &&
+    entry.toolCall.mcpUiAttachments.isEmpty;
+
+/// Returns the index where the contiguous groupable tool-call run containing
+/// [entryIndex] begins, stopping at [splitBeforeEntryIndex] when provided.
+int acpToolRunStart(
+  List<AcpTimelineEntry> entries,
+  int entryIndex, {
+  int? splitBeforeEntryIndex,
+}) {
+  if (entryIndex < 0 || entryIndex >= entries.length) return entryIndex;
+  final target = entries[entryIndex];
+  if (target is! AcpToolCallEntry || !isGroupableAcpToolCall(target)) {
+    return entryIndex;
+  }
+  var start = entryIndex;
+  while (start > 0 &&
+      (splitBeforeEntryIndex == null || start != splitBeforeEntryIndex)) {
+    final previous = entries[start - 1];
+    if (previous is! AcpToolCallEntry || !isGroupableAcpToolCall(previous)) {
+      break;
+    }
+    start -= 1;
+  }
+  return start;
+}
+
 final class AcpThreadChild {
   const AcpThreadChild({
     required this.entry,
@@ -120,6 +154,8 @@ final class AcpThreadChild {
     this.userParts,
     this.userPartIndex,
     this.userPartCount,
+    this.toolGroupEntries,
+    this.toolGroupEntryIndices,
   });
 
   /// The entry this child renders: a top-level entry, or a descendant of a
@@ -143,11 +179,22 @@ final class AcpThreadChild {
   final List<AcpPromptPart>? userParts;
   final int? userPartIndex;
   final int? userPartCount;
+  final List<AcpToolCallEntry>? toolGroupEntries;
+  final List<int>? toolGroupEntryIndices;
 
   bool get isEntryContinuation =>
       (markdownPartIndex ?? 0) > 0 || (userPartIndex ?? 0) > 0;
 
+  bool get isToolGroup => (toolGroupEntries?.length ?? 0) >= 2;
+
+  AcpTimelineEntry get lastEntry => toolGroupEntries?.last ?? entry;
+
+  int get lastEntryIndex => toolGroupEntryIndices?.last ?? entryIndex;
+
   String get keyValue {
+    if (toolGroupEntries case final group? when group.length >= 2) {
+      return 'tool-group-${group.first.id}';
+    }
     final markdownPart = markdownPartIndex;
     if (entry is AcpStatusEntry && markdownPart != null) {
       return '${entry.id}-body-part-$markdownPart';
@@ -167,23 +214,82 @@ List<AcpThreadChild> buildAcpThreadChildren(
   List<AcpTimelineEntry> entries, {
   required int startEntryIndex,
   int? endEntryIndex,
+  int? splitBeforeEntryIndex,
   Set<String> collapsedTranscripts = const {},
   Set<String>? expandedActivities = const {},
 }) {
   final children = <AcpThreadChild>[];
   final end = endEntryIndex ?? entries.length;
-  for (var entryIndex = startEntryIndex; entryIndex < end; entryIndex++) {
+  var entryIndex = startEntryIndex;
+  while (entryIndex < end) {
+    final entry = entries[entryIndex];
+    if (entry is AcpToolCallEntry && isGroupableAcpToolCall(entry)) {
+      final run = <AcpToolCallEntry>[entry];
+      final runIndices = <int>[entryIndex];
+      entryIndex += 1;
+      while (entryIndex < end &&
+          (splitBeforeEntryIndex == null ||
+              entryIndex != splitBeforeEntryIndex)) {
+        final next = entries[entryIndex];
+        if (next is! AcpToolCallEntry || !isGroupableAcpToolCall(next)) {
+          break;
+        }
+        run.add(next);
+        runIndices.add(entryIndex);
+        entryIndex += 1;
+      }
+      _addToolRunChild(
+        children,
+        run,
+        entryIndex: runIndices.first,
+        depth: 0,
+        toolGroupEntryIndices: List.unmodifiable(runIndices),
+      );
+      continue;
+    }
     _addEntryChildren(
       children,
-      entries[entryIndex],
+      entry,
       entryIndex,
       0,
       null,
       collapsedTranscripts,
       expandedActivities,
     );
+    entryIndex += 1;
   }
   return children;
+}
+
+void _addToolRunChild(
+  List<AcpThreadChild> children,
+  List<AcpToolCallEntry> run, {
+  required int entryIndex,
+  required int depth,
+  required List<int> toolGroupEntryIndices,
+  String? sessionId,
+}) {
+  if (run.length >= 2) {
+    children.add(
+      AcpThreadChild(
+        entry: run.first,
+        entryIndex: entryIndex,
+        depth: depth,
+        sessionId: sessionId,
+        toolGroupEntries: List.unmodifiable(run),
+        toolGroupEntryIndices: toolGroupEntryIndices,
+      ),
+    );
+    return;
+  }
+  children.add(
+    AcpThreadChild(
+      entry: run.first,
+      entryIndex: entryIndex,
+      depth: depth,
+      sessionId: sessionId,
+    ),
+  );
 }
 
 /// Adds [entry]'s children. A subagent transcript flattens into a header row
@@ -209,16 +315,45 @@ void _addEntryChildren(
       ),
     );
     if (collapsedTranscripts.contains(entry.id)) return;
-    for (final descendant in descendants) {
+    final childSessionId =
+        acpChildSessionId(entry.launchToolCallId) ?? sessionId;
+    var descendantIndex = 0;
+    while (descendantIndex < descendants.length) {
+      final descendant = descendants[descendantIndex];
+      if (descendant is AcpToolCallEntry &&
+          isGroupableAcpToolCall(descendant)) {
+        final run = <AcpToolCallEntry>[descendant];
+        descendantIndex += 1;
+        while (descendantIndex < descendants.length) {
+          final next = descendants[descendantIndex];
+          if (next is! AcpToolCallEntry || !isGroupableAcpToolCall(next)) {
+            break;
+          }
+          run.add(next);
+          descendantIndex += 1;
+        }
+        _addToolRunChild(
+          children,
+          run,
+          entryIndex: entryIndex,
+          depth: depth + 1,
+          sessionId: childSessionId,
+          toolGroupEntryIndices: run.length >= 2
+              ? List.filled(run.length, entryIndex)
+              : const <int>[],
+        );
+        continue;
+      }
       _addEntryChildren(
         children,
         descendant,
         entryIndex,
         depth + 1,
-        acpChildSessionId(entry.launchToolCallId) ?? sessionId,
+        childSessionId,
         collapsedTranscripts,
         expandedActivities,
       );
+      descendantIndex += 1;
     }
     return;
   }
@@ -304,6 +439,7 @@ void _addEntryChildren(
 })
 projectAcpThreadWindow(
   List<AcpTimelineEntry> entries, {
+  int? splitBeforeEntryIndex,
   Set<String> collapsedTranscripts = const {},
   Set<String>? expandedActivities = const {},
 }) {
@@ -315,39 +451,49 @@ projectAcpThreadWindow(
   while (startEntryIndex > 0 &&
       initialVisibleChildren < _maxInitialTailChildren &&
       sourceChars < _maxInitialTailSourceChars) {
-    startEntryIndex -= 1;
+    final runStart = acpToolRunStart(
+      entries,
+      startEntryIndex - 1,
+      splitBeforeEntryIndex: splitBeforeEntryIndex,
+    );
     final entryChildren = buildAcpThreadChildren(
       entries,
-      startEntryIndex: startEntryIndex,
-      endEntryIndex: startEntryIndex + 1,
+      startEntryIndex: runStart,
+      endEntryIndex: startEntryIndex,
+      splitBeforeEntryIndex: splitBeforeEntryIndex,
       collapsedTranscripts: collapsedTranscripts,
       expandedActivities: expandedActivities,
     );
+    startEntryIndex = runStart;
     children.insertAll(0, entryChildren);
     // Budget each rendered entry newest first: the top-level entry itself, or
     // each descendant (and the header) of a flattened subagent transcript.
     var unitEnd = entryChildren.length;
     while (unitEnd > 0) {
-      final unitEntry = entryChildren[unitEnd - 1].entry;
+      final unitChild = entryChildren[unitEnd - 1];
+      final unitEntry = unitChild.entry;
       var unitStart = unitEnd - 1;
       while (unitStart > 0 &&
           identical(entryChildren[unitStart - 1].entry, unitEntry)) {
         unitStart -= 1;
       }
-      final unitSourceChars = switch (unitEntry) {
-        AcpUserPromptEntry(:final parts) => parts.whereType<AcpTextPart>().fold(
-          0,
-          (length, part) => length + part.text.length,
-        ),
-        AcpThoughtEntry(:final markdown) => markdown.length,
-        AcpPlanEntry(:final plan) => plan.markdown?.length ?? 128,
-        AcpAssistantMessageEntry(:final markdown) => markdown.length,
-        AcpStatusEntry(:final body?)
-            when expandedActivities == null ||
-                expandedActivities.contains(unitEntry.id) =>
-          body.markdown.length,
-        _ => 128,
-      };
+      final unitSourceChars = unitChild.isToolGroup
+          ? math.min(1024, 128 * unitChild.toolGroupEntries!.length)
+          : switch (unitEntry) {
+              AcpUserPromptEntry(:final parts) =>
+                parts.whereType<AcpTextPart>().fold(
+                  0,
+                  (length, part) => length + part.text.length,
+                ),
+              AcpThoughtEntry(:final markdown) => markdown.length,
+              AcpPlanEntry(:final plan) => plan.markdown?.length ?? 128,
+              AcpAssistantMessageEntry(:final markdown) => markdown.length,
+              AcpStatusEntry(:final body?)
+                  when expandedActivities == null ||
+                      expandedActivities.contains(unitEntry.id) =>
+                body.markdown.length,
+              _ => 128,
+            };
       final last = entryChildren[unitEnd - 1];
       if ((last.markdownPartCount ?? last.userPartCount ?? 1) > 1 ||
           unitSourceChars > _maxInitialTailSourceChars) {

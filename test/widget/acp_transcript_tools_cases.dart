@@ -13,6 +13,7 @@ import 'package:monkeyssh/presentation/models/acp_transcript_markdown.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_thought.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
+import 'package:monkeyssh/presentation/widgets/acp_tool_call_group.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_export_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 
@@ -508,6 +509,130 @@ void registerAcpTranscriptToolsTests() {
         findsWidgets,
       );
     });
+
+    testWidgets('a focused tool call inside a collapsed group expands both', (
+      tester,
+    ) async {
+      final entries = <AcpTimelineEntry>[
+        AcpToolCallEntry(
+          id: 'tool-1',
+          toolCall: AcpToolCall(
+            id: 'tool-1',
+            title: 'Read first',
+            kind: AcpToolKind.read,
+            status: AcpToolStatus.completed,
+            rawOutput: 'ordinary output',
+          ),
+        ),
+        AcpToolCallEntry(
+          id: 'tool-2',
+          toolCall: AcpToolCall(
+            id: 'tool-2',
+            title: 'Run checks',
+            kind: AcpToolKind.execute,
+            status: AcpToolStatus.completed,
+            rawOutput: 'needle inside grouped tool',
+          ),
+        ),
+      ];
+      Widget thread(AcpThreadSearchFocus? focus) =>
+          _app(AcpMessageThread(entries: entries, searchFocus: focus));
+      await tester.pumpWidget(thread(null));
+      await tester.pumpAndSettle();
+      expect(find.byType(AcpToolCallGroupView), findsOneWidget);
+      expect(find.textContaining('needle inside grouped tool'), findsNothing);
+
+      await tester.pumpWidget(
+        thread(
+          const AcpThreadSearchFocus(
+            entryIndex: 1,
+            childKey: 'tool-2',
+            entryId: 'tool-2',
+            serial: 1,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('needle inside grouped tool', findRichText: true),
+        findsWidgets,
+      );
+      expect(find.textContaining('ordinary output'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('acp-search-match-highlight')),
+        findsOneWidget,
+      );
+    });
+
+    for (final disableAnimations in [true, false]) {
+      testWidgets(
+        'scrolls a search match near the end of a long tool group into view '
+        '(disableAnimations: $disableAnimations)',
+        (tester) async {
+          final entries = <AcpTimelineEntry>[
+            for (var i = 0; i < 25; i++)
+              AcpToolCallEntry(
+                id: 'tool-$i',
+                toolCall: AcpToolCall(
+                  id: 'tool-$i',
+                  title: 'Tool step $i',
+                  kind: AcpToolKind.execute,
+                  status: AcpToolStatus.completed,
+                  rawOutput: i == 24
+                      ? 'needle at end of group'
+                      : 'output $i\nline 2',
+                ),
+              ),
+          ];
+          final controller = ScrollController();
+          addTearDown(controller.dispose);
+          Widget thread(AcpThreadSearchFocus? focus) => _app(
+            SizedBox(
+              height: 300,
+              child: AcpMessageThread(
+                entries: entries,
+                controller: controller,
+                searchFocus: focus,
+              ),
+            ),
+            disableAnimations: disableAnimations,
+          );
+
+          await tester.pumpWidget(thread(null));
+          await tester.pumpAndSettle();
+          expect(find.byType(AcpToolCallGroupView), findsOneWidget);
+          expect(controller.offset, 0);
+
+          await tester.pumpWidget(
+            thread(
+              const AcpThreadSearchFocus(
+                entryIndex: 24,
+                childKey: 'tool-24',
+                entryId: 'tool-24',
+                serial: 1,
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          expect(controller.offset, greaterThan(0));
+          final threadRect = tester.getRect(find.byType(AcpMessageThread));
+          final toolRect = tester.getRect(
+            find.byKey(const ValueKey('group-tool-tool-24')),
+          );
+          final matchText = find.textContaining(
+            'needle at end of group',
+            findRichText: true,
+          );
+          expect(matchText, findsWidgets);
+          final matchRect = tester.getRect(matchText.first);
+          expect(toolRect.top, greaterThanOrEqualTo(threadRect.top - 1));
+          expect(toolRect.top, lessThan(threadRect.bottom));
+          expect(matchRect.top, greaterThanOrEqualTo(threadRect.top - 1));
+          expect(matchRect.top, lessThan(threadRect.bottom));
+        },
+      );
+    }
   });
 
   group('transcript export sheet', () {

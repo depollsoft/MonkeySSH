@@ -246,10 +246,11 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
           containsPair('code', -32800),
         );
         expect(terminals.lastCommand, contains('/repo/work'));
-        expect(
-          manager.state.byKeyValue(key.value)!.timeline.entries,
-          hasLength(2),
+        final published = await manager.states.firstWhere(
+          (snapshot) =>
+              snapshot.byKeyValue(key.value)!.timeline.entries.isNotEmpty,
         );
+        expect(published.byKeyValue(key.value)!.timeline.entries, hasLength(2));
       },
     );
 
@@ -355,19 +356,15 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
             'status': 'completed',
           });
         }
-        Future<bool> trimmed() async {
-          for (var i = 0; i < 100; i++) {
-            await _pump();
-            if (state().timeline.entries.lastOrNull
-                case AcpToolCallEntry(toolCallId: final id)
-                when id == 'done-${count - 1}') {
-              return true;
-            }
-          }
-          return false;
-        }
-
-        expect(await trimmed(), isTrue);
+        await manager.states.firstWhere((snapshot) {
+          final last = snapshot
+              .byKeyValue(key.value)!
+              .timeline
+              .entries
+              .lastOrNull;
+          return last is AcpToolCallEntry &&
+              last.toolCallId == 'done-${count - 1}';
+        });
         expect(state().timeline.overflowed, isTrue);
         expect(
           state().timeline.entries.whereType<AcpActivityRecord>(),
