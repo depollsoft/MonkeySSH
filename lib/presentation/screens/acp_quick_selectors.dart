@@ -163,6 +163,9 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
       AcpQuickSelectorData(
         label: 'Fusion tier',
         currentValue: copilotFusionTier ?? '',
+        // The command is a prompt, and one sent during a turn waits for it.
+        // A model picked meanwhile would then lose to the older tier choice.
+        enabled: session.promptStatus == AcpPromptStatus.idle,
         choices: const [
           AcpQuickChoice(
             value: 'standard',
@@ -362,6 +365,7 @@ class AcpQuickSelectorData {
     required this.choices,
     required this.onSelected,
     this.hiddenChoices = const <AcpQuickChoice>[],
+    this.enabled = true,
   });
 
   final String label;
@@ -369,4 +373,7 @@ class AcpQuickSelectorData {
   final List<AcpQuickChoice> choices;
   final List<AcpQuickChoice> hiddenChoices;
   final Future<void> Function(String value) onSelected;
+
+  /// Whether a choice can be made now.
+  final bool enabled;
 }

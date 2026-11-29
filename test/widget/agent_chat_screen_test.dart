@@ -793,7 +793,7 @@ void main() {
     );
 
     // Copilot refuses a tier that a managed setting locks.
-    manager.throwOnPrompt = StateError('locked');
+    manager.promptError = StateError('locked');
     await tester.tap(findTooltip('Change fusion tier'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Max').last);
@@ -803,10 +803,47 @@ void main() {
       find.descendant(of: pill, matching: find.text('High')),
       findsOneWidget,
     );
-    expect(manager.prompts.map((prompt) => prompt.single), [
+    // A command Copilot refuses or the user cancels ends without an error.
+    manager
+      ..promptError = null
+      ..promptStopReason = AcpStopReason.refusal;
+    ScaffoldMessenger.of(tester.element(pill)).clearSnackBars();
+    await tester.pumpAndSettle();
+    await tester.tap(findTooltip('Change fusion tier'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Standard').last);
+    await tester.pumpAndSettle();
+    expect(find.text('Could not change fusion tier.'), findsOneWidget);
+    expect(
+      find.descendant(of: pill, matching: find.text('High')),
+      findsOneWidget,
+    );
+    expect(manager.sentPrompts.map((prompt) => prompt.single), [
       isA<AcpTextContent>().having((c) => c.text, 'text', '/model fusion high'),
       isA<AcpTextContent>().having((c) => c.text, 'text', '/model fusion max'),
+      isA<AcpTextContent>().having(
+        (c) => c.text,
+        'text',
+        '/model fusion standard',
+      ),
     ]);
+
+    // During a turn the command would wait behind it, so the pill is off.
+    manager.emit(
+      AcpSessionManagerState(
+        sessions: [
+          manager.state.sessions.single.copyWith(
+            promptStatus: AcpPromptStatus.streaming,
+          ),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    ScaffoldMessenger.of(tester.element(pill)).clearSnackBars();
+    await tester.pumpAndSettle();
+    await tester.tap(findTooltip('Change fusion tier'), warnIfMissed: false);
+    await tester.pumpAndSettle();
+    expect(find.text('Max'), findsNothing);
   });
 
   testWidgets('permission pill preserves provider-supported modes', (

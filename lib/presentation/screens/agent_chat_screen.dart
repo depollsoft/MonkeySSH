@@ -31,6 +31,7 @@ import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_authentication.dart';
 import '../../domain/models/acp_content.dart' show AcpTextContent;
 import '../../domain/models/acp_native_preview.dart';
+import '../../domain/models/acp_protocol.dart' show AcpStopReason;
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
@@ -865,9 +866,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           manager.setAutoApprovePermissions(_key, enabled: enabled),
       copilotFusionTier: _copilotFusionTier,
       setCopilotFusionTier: (tier) async {
-        await manager.prompt(_key, [
+        final result = await manager.prompt(_key, [
           AcpTextContent(copilotFusionTierCommand(tier)),
         ]);
+        if (result.stopReason != AcpStopReason.endTurn) {
+          throw StateError('Copilot did not set the Fusion tier');
+        }
         if (mounted) {
           setState(() => _copilotFusionTier = tier);
         }
@@ -2533,6 +2537,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
       child: PopupMenuButton<Object>(
         key: _menuKey,
         tooltip: 'Change ${selector.label.toLowerCase()}',
+        enabled: selector.enabled,
         borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
         onSelected: _onSelected,
         itemBuilder: (context) => <PopupMenuEntry<Object>>[
@@ -2605,7 +2610,11 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
                       _AcpQuickSelector._labelOf(selector),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: _AcpQuickSelector._labelStyle(theme),
+                      style: _AcpQuickSelector._labelStyle(theme)?.copyWith(
+                        color: selector.enabled
+                            ? null
+                            : scheme.onSurface.withValues(alpha: 0.38),
+                      ),
                     ),
                   ),
                   const SizedBox(width: FluttyTheme.spacingXs),

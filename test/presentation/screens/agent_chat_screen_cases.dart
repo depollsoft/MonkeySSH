@@ -92,6 +92,16 @@ void registerPresentationScreensAgentChatScreenTests() {
         expect(result[1].currentValue, 'high');
       });
 
+      test('holds tier changes during a turn', () {
+        expect(selectors(copilot())[1].enabled, isTrue);
+        final busy = copilot().copyWith(
+          promptStatus: AcpPromptStatus.streaming,
+        );
+        final result = selectors(busy);
+        expect(result[1].enabled, isFalse);
+        expect(result.first.enabled, isTrue);
+      });
+
       test('offers no tier for another model', () {
         final result = selectors(copilot(model: 'claude-sonnet-5.5'));
         expect(result.map((item) => item.label), ['Model', 'Permission']);
