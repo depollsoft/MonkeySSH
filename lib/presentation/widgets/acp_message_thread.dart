@@ -305,6 +305,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   bool _stickyUpdateScheduled = false;
   bool _tailAnchorScheduled = false;
   bool _userOwnsScrollPosition = false;
+
+  /// Whether the thread last scrolled a target to the top of the viewport
+  /// (a search match, a prompt, the unread divider, the first message). A
+  /// resize then keeps the top, so the target stays in view, until the
+  /// reader scrolls or follows the live tail again.
+  bool _targetAtViewportTop = false;
   int _tailAnchorAttempts = 0;
   int _tailAnchorStableFrames = 0;
   double? _lastTailMaxExtent;
@@ -338,6 +344,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _syncThreadChildren();
     if (!oldWidget.followTail && widget.followTail) {
       _userOwnsScrollPosition = false;
+      _targetAtViewportTop = false;
     }
     if (oldWidget.controller != widget.controller) {
       (oldWidget.controller ?? _ownedController)?.removeListener(
@@ -609,6 +616,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     });
   }
 
+  bool _anchorsViewportEnd() => !_targetAtViewportTop;
+
   void _scheduleStickyUpdate() {
     if (_stickyUpdateScheduled) return;
     _stickyUpdateScheduled = true;
@@ -810,6 +819,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   void _revealEarlierMessagesFromButton() {
     if (!_hasEarlierTranscript) return;
     widget.onStickyPromptTap?.call();
+    _targetAtViewportTop = true;
     // A button promises navigation, not an invisible anchor-preserving prepend.
     // Cancel any pending automatic page and expose the newly materialized
     // history at the top of the viewport immediately.
@@ -920,6 +930,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _searchRevealGeneration++;
       _searchRevealSeeking = false;
       _userOwnsScrollPosition = true;
+      _targetAtViewportTop = false;
       _earlierTranscriptAnchorGeneration += 1;
       _earlierTranscriptLoadScheduled = false;
       _showPromptNavigation();
@@ -941,6 +952,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     if (!_controller.hasClients) return;
     _showPromptNavigation();
     widget.onStickyPromptTap?.call();
+    _targetAtViewportTop = true;
     if (_hasEarlierTranscript) {
       setState(_revealEarlierTranscriptPage);
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1001,6 +1013,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     final absoluteTarget = absoluteTargetChildIndex;
     if (absoluteTarget == null) return;
     widget.onStickyPromptTap?.call();
+    _targetAtViewportTop = true;
     if (absoluteTarget < _renderStartChildIndex) {
       setState(() => _renderStartChildIndex = absoluteTarget);
       await WidgetsBinding.instance.endOfFrame;
@@ -1391,6 +1404,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                       ? widget.physics
                       : ViewportEndAnchoredScrollPhysics(
                           parent: widget.physics,
+                          anchorsEnd: _anchorsViewportEnd,
                         ),
                   semanticChildCount: visibleTranscriptChildCount,
                   slivers: [

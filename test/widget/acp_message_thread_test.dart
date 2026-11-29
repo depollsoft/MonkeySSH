@@ -746,6 +746,117 @@ void main() {
     expect(position.pixels, position.minScrollExtent);
   });
 
+  testWidgets('a resize mid-history moves the end once while the lazy '
+      'extent changes', (tester) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    final height = ValueNotifier<double>(600);
+    addTearDown(height.dispose);
+    // Rows of very different heights make the lazy list re-estimate its
+    // extent whenever a different set of them is laid out.
+    final entries = [
+      for (var index = 0; index < 120; index++)
+        AcpStatusEntry(
+          id: 'mixed-$index',
+          message: List.filled(1 + index * 7 % 9, 'status $index').join('\n'),
+        ),
+    ];
+    await tester.pumpWidget(
+      wrap(
+        ValueListenableBuilder<double>(
+          valueListenable: height,
+          builder: (_, value, _) => Align(
+            alignment: Alignment.topCenter,
+            child: SizedBox(
+              height: value,
+              child: AcpMessageThread(controller: controller, entries: entries),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    controller.jumpTo(controller.position.maxScrollExtent / 2);
+    await tester.pump();
+    await tester.pump();
+
+    final viewport = find.byType(CustomScrollView);
+    // A row in the bottom 250 points, which still fit after the resize.
+    final bottom = tester.getRect(viewport).bottom;
+    final row =
+        [
+          for (var index = 0; index < entries.length; index++)
+            find.byKey(ValueKey('mixed-$index')),
+        ].lastWhere((row) {
+          if (row.evaluate().isEmpty) return false;
+          final rect = tester.getRect(row);
+          return rect.top > bottom - 250 && rect.bottom < bottom;
+        });
+    final fromBottom = bottom - tester.getRect(row).bottom;
+
+    height.value = 300;
+    await tester.pump();
+    expect(row, findsOneWidget);
+    expect(
+      tester.getRect(viewport).bottom - tester.getRect(row).bottom,
+      closeTo(fromBottom, 1),
+    );
+  });
+
+  testWidgets('a resize keeps a target the thread placed at the top', (
+    tester,
+  ) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    final height = ValueNotifier<double>(600);
+    addTearDown(height.dispose);
+    final entries = [
+      for (var index = 0; index < 60; index++)
+        AcpStatusEntry(id: 'top-status-$index', message: 'status $index'),
+    ];
+    await tester.pumpWidget(
+      wrap(
+        ValueListenableBuilder<double>(
+          valueListenable: height,
+          builder: (_, value, _) => Align(
+            alignment: Alignment.topCenter,
+            child: SizedBox(
+              height: value,
+              child: AcpMessageThread(
+                controller: controller,
+                entries: entries,
+                searchFocus: const AcpThreadSearchFocus(
+                  entryIndex: 20,
+                  childKey: 'top-status-20',
+                  entryId: 'top-status-20',
+                  serial: 1,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final match = find.byKey(const ValueKey('top-status-20'));
+    final top = tester.getRect(match).top;
+
+    // The composer coming back below a search match, or the keyboard,
+    // leaves the match where search put it.
+    height.value = 300;
+    await tester.pump();
+    expect(tester.getRect(match).top, closeTo(top, 0.01));
+
+    // Once the reader scrolls, a resize keeps the end again.
+    await tester.drag(find.byType(AcpMessageThread), const Offset(0, -40));
+    await tester.pumpAndSettle();
+    final position = controller.position;
+    final fromEnd = position.maxScrollExtent - position.pixels;
+    height.value = 200;
+    await tester.pump();
+    expect(position.maxScrollExtent - position.pixels, closeTo(fromEnd, 1));
+  });
+
   test('viewport-end anchoring leaves an animating or overscrolled position '
       'to the parent physics', () {
     const physics = ViewportEndAnchoredScrollPhysics();
