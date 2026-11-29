@@ -4904,7 +4904,9 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         // malformed bytes above.
         shell.stdout.add(Uint8List.fromList(utf8.encode(' ok')));
 
-        await Future<void>.delayed(const Duration(milliseconds: 25));
+        // Output is batched on a timer, so wait for the second chunk rather
+        // than for a fixed delay that a loaded machine can outlast.
+        await _waitUntil(() => stdoutEvents.join().contains(' ok'));
 
         expect(stdoutErrors, isEmpty);
         final joined = stdoutEvents.join();
