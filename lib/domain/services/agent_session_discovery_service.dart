@@ -5014,7 +5014,11 @@ function json_string(line, key,    marker, pos, rest, value, escaped, i, ch) {
   for (i = 1; i <= length(rest); i++) {
     ch = substr(rest, i, 1)
     if (escaped) {
-      value = value ch
+      if (ch == "t" || ch == "n" || ch == "r") {
+        value = value " "
+      } else {
+        value = value ch
+      }
       escaped = 0
     } else if (ch == "\\") {
       escaped = 1

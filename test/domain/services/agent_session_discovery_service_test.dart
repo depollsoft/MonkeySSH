@@ -2243,6 +2243,10 @@ branch refs/heads/main
                     }),
                     jsonEncode({
                       'conversationId': 'prompted',
+                      'display': '\t/model',
+                    }),
+                    jsonEncode({
+                      'conversationId': 'prompted',
                       'display': '   ',
                     }),
                     jsonEncode({
