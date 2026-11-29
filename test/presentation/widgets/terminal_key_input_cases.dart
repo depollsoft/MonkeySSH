@@ -234,6 +234,22 @@ void registerPresentationWidgetsTerminalKeyInputTests() {
         });
       });
 
+      test('measures the gap on the zone clock by default', () {
+        // The terminal screen builds its pacer without a clock. On wall
+        // time, a widget test's fake timers and a busy machine's real stalls
+        // disagree about how long ago the text went out.
+        fakeAsync((async) {
+          final written = <String>[];
+          final pacer = TerminalEnterPacer(write: written.add)
+            ..add('hi?', enter: false);
+          async.elapse(const Duration(milliseconds: 149));
+          pacer.add('\r', enter: true);
+          expect(written, ['hi?']);
+          async.elapse(const Duration(milliseconds: 1));
+          expect(written, ['hi?', '\r']);
+        });
+      });
+
       test('drops the space a keyboard commits with a Return', () {
         fakeAsync((async) {
           final clock = async.getClock(DateTime(2026));

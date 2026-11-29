@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 
+import 'package:clock/clock.dart';
 import 'package:xterm/xterm.dart';
 
 /// Whether keys should go through the kitty keyboard encoding: the program
@@ -168,7 +169,10 @@ class TerminalEnterPacer {
     this.spaceHold = defaultSpaceHold,
     DateTime Function()? now,
   }) : _write = write,
-       _now = now ?? DateTime.now;
+       // The zone's clock, not DateTime.now: widget tests run the pacer's
+       // timers on fake time, and a wall-clock gap then let a stall between
+       // text and its Enter release the Enter early.
+       _now = now ?? clock.now;
 
   /// The default distance between text and a following Enter: the longest
   /// such window among the agents the app launches, with room for jitter.
