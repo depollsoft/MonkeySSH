@@ -108,6 +108,7 @@ type acpWireMessage struct {
 	Command           string          `json:"command,omitempty"`
 	Bridge            *acpBridgeInfo  `json:"bridge,omitempty"`
 	Bridges           []acpBridgeInfo `json:"bridges,omitempty"`
+	transcriptChunk   bool            // display-only provider notification eligible for compact replay
 	childAnnouncement bool            // marks a replay copy after its latest workspace snapshot is sent
 	HistoricalChild   bool            `json:"historicalChild,omitempty"`
 	ProviderState     string          `json:"providerState,omitempty"`
@@ -1120,16 +1121,24 @@ type acpChildAssociation struct {
 	} `json:"update"`
 }
 
-func announcedChild(envelope acpEnvelope) *acpChildAssociation {
+func classifySessionUpdate(envelope acpEnvelope) (child *acpChildAssociation, transcript bool) {
 	if envelope.method != "session/update" || len(envelope.ID) != 0 {
-		return nil
+		return nil, false
 	}
 	var association acpChildAssociation
-	if json.Unmarshal(envelope.Params, &association) != nil ||
-		association.Update.Kind != "subagent_update" ||
-		!validAcpSessionID(association.Parent) || !validAcpSessionID(association.Update.Child) ||
+	if json.Unmarshal(envelope.Params, &association) != nil || !validAcpSessionID(association.Parent) {
+		return nil, false
+	}
+	switch association.Update.Kind {
+	case "user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update":
+		return nil, true
+	case "subagent_update":
+	default:
+		return nil, false
+	}
+	if !validAcpSessionID(association.Update.Child) ||
 		association.Update.Child == association.Parent {
-		return nil
+		return nil, false
 	}
 	// A malformed or excessive workspace must not widen access on replay.
 	if len(association.Update.Cwd) > 8192 {
@@ -1138,7 +1147,7 @@ func announcedChild(envelope acpEnvelope) *acpChildAssociation {
 	if len(association.Update.Directories) > 32768 {
 		association.Update.Directories = json.RawMessage(`[]`)
 	}
-	return &association
+	return &association, false
 }
 
 // A load replays child announcements for the root and its descendants. Their
@@ -1569,7 +1578,7 @@ func (b *acpBridge) publish(
 	}) {
 		return false
 	}
-	child := announcedChild(envelope)
+	child, transcript := classifySessionUpdate(envelope)
 	messageBytes := len(data) + acpReplayEventOverheadBytes
 	b.mu.Lock()
 	historicalChild := child != nil && b.childInLoadLocked(child.Parent)
@@ -1638,6 +1647,7 @@ func (b *acpBridge) publish(
 		Sequence:          b.nextSequence,
 		HistoricalChild:   historicalChild,
 		childAnnouncement: retainedChild,
+		transcriptChunk:   transcript,
 		Data:              data,
 		State:             state,
 		ExitCode:          exitCode,
@@ -1959,10 +1969,13 @@ func (b *acpBridge) handleAttach(
 		}
 	}
 	if pendingOnly {
-		// A fresh native view rebuilds transcript history with session/load.
-		// Replaying up to 40 MiB of superseded responses first delays that
-		// request behind stale bytes. Preserve only unresolved provider requests
-		// (notably permissions), delivered outside the live sequence baseline.
+		// A busy or already-loaded agent may not replay its durable history.
+		// Send a bounded tail of display notifications through the same atomic
+		// baseline as pending requests. Older clients keep pending-only replay.
+		if slices.Contains(hello.Capabilities, "transcript_tail") {
+			primed = appendTranscriptTail(primed, replay)
+		}
+		// Preserve unresolved provider requests independently of the tail budget.
 		for _, event := range replay {
 			if event.pendingID == "" || event.message.Type != "output" {
 				continue
@@ -2138,6 +2151,31 @@ func (b *acpBridge) handleAttach(
 			})
 		}
 	}
+}
+
+func appendTranscriptTail(frames []acpWireMessage, replay []acpReplayEvent) []acpWireMessage {
+	// Charge event overhead too, so tiny streaming deltas cannot flood a
+	// reconnect. Leave the rest of the bridge buffer for strict ACK resumes.
+	remaining := acpAdaptiveReplayMaxBytes
+	start := len(frames)
+	for i := len(replay) - 1; i >= 0; i-- {
+		event := &replay[i]
+		if !event.message.transcriptChunk {
+			continue
+		}
+		if event.bytes > remaining {
+			break
+		}
+		remaining -= event.bytes
+		frames = append(frames, acpWireMessage{
+			Version:  acpBridgeProtocolVersion,
+			Type:     "pending",
+			BridgeID: event.message.BridgeID,
+			Data:     event.message.Data,
+		})
+	}
+	slices.Reverse(frames[start:])
+	return frames
 }
 
 func replayModeForAttach(

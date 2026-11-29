@@ -6,16 +6,17 @@
 /// unset; values never leave the host.
 library;
 
-import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/acp_protocol.dart';
 import '../models/acp_provider.dart';
+import 'acp_executable_probe.dart';
 import 'acp_ssh_exec_transport.dart';
 import 'diagnostics_log_service.dart';
 import 'monkeymux_acp_bridge_service.dart';
+import 'monkeymux_service.dart';
 import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
 import 'windows_remote_powershell.dart';
@@ -121,12 +122,16 @@ final class AcpCustomAgentSessionListing {
   final List<AcpSessionInfo> sessions;
 }
 
-/// Runs host-side checks for user-defined ACP agents over SSH exec.
+/// Runs host-side checks for user-defined ACP agents.
 class AcpCustomProviderHostService {
   /// Creates the service.
-  AcpCustomProviderHostService({DiagnosticsLogger? diagnostics})
-    : _diagnostics = diagnostics ?? DiagnosticsLogService.instance;
+  AcpCustomProviderHostService({
+    DiagnosticsLogger? diagnostics,
+    MonkeyMuxService? monkeyMux,
+  }) : _monkeyMux = monkeyMux,
+       _diagnostics = diagnostics ?? DiagnosticsLogService.instance;
 
+  final MonkeyMuxService? _monkeyMux;
   final DiagnosticsLogger _diagnostics;
 
   /// Returns the names in [definition] that are unset or empty on the host,
@@ -140,33 +145,17 @@ class AcpCustomProviderHostService {
     if (names.isEmpty) return const <String>[];
     final startedAt = DateTime.now();
     try {
-      final output = await session.runQueuedExec(() async {
-        final exec = await openSshExec(
-          session.execute(
-            buildAcpEnvironmentProbeCommand(
-              names,
-              isWindows: session.remoteIsWindows,
-            ),
-          ),
-          _environmentProbeTimeout,
-        );
-        var finished = false;
-        try {
-          exec.stderr.drain<void>().ignore();
-          final text = await utf8
-              .decodeStream(exec.stdout)
-              .timeout(_environmentProbeTimeout);
-          finished = true;
-          return text;
-        } finally {
-          if (finished) {
-            exec.close();
-          } else {
-            await closeAbandonedSshExec(exec);
-          }
-        }
-      });
-      final unset = parseAcpEnvironmentProbeOutput(output, names);
+      final result = await runAcpSupportCommand(
+        session,
+        buildAcpEnvironmentProbeCommand(
+          names,
+          isWindows: session.remoteIsWindows,
+        ),
+        _environmentProbeTimeout,
+        monkeyMux: _monkeyMux,
+      );
+      if (result.exitCode != null && result.exitCode != 0) return null;
+      final unset = parseAcpEnvironmentProbeOutput(result.stdout, names);
       _diagnostics.info(
         'acp.custom',
         'env_probe_complete',
@@ -293,5 +282,7 @@ DateTime acpSessionInfoUpdatedAt(AcpSessionInfo info) =>
 /// Provider for [AcpCustomProviderHostService].
 final acpCustomProviderHostServiceProvider =
     Provider<AcpCustomProviderHostService>(
-      (ref) => AcpCustomProviderHostService(),
+      (ref) => AcpCustomProviderHostService(
+        monkeyMux: ref.watch(monkeyMuxServiceProvider),
+      ),
     );

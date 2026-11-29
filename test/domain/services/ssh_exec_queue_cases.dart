@@ -82,6 +82,97 @@ void registerDomainServicesSshExecQueueTests() {
         });
       }
 
+      test(
+        'a native attachment and short commands share the last server slot',
+        () async {
+          final existing = Completer<void>();
+          final opening = Completer<SSHSession>();
+          final closed = Completer<void>();
+          final channel = MockSSHSession();
+          when(() => channel.done).thenAnswer((_) => closed.future);
+          final first = runQueuedSshExec(1, () => existing.future);
+          var opens = 0;
+          final chat = openNativeChatSshChannel(1, () {
+            opens++;
+            return opening.future;
+          });
+          final poll = Completer<void>();
+          final background = runQueuedSshExec(1, () => poll.future);
+          final probe = runQueuedSshExec(1, () async => 'ready');
+          expect(opens, 0);
+          existing.complete();
+          await first;
+          expect(opens, 1);
+          opening.complete(channel);
+          await chat;
+          expect(activeQueuedSshExecCountForTesting(1), 1);
+          expect(pendingQueuedSshExecCountForTesting(1), 1);
+          expect(
+            await runQueuedSshExec(2, () async => 'other host'),
+            'other host',
+          );
+          poll.complete();
+          await background;
+          expect(await probe, 'ready');
+          closed.complete();
+          await pumpEventQueue();
+          final blocker = Completer<void>();
+          final later = runQueuedSshExec(1, () => blocker.future);
+          expect(await runQueuedSshExec(1, () async => 'parallel'), 'parallel');
+          blocker.complete();
+          await later;
+        },
+      );
+
+      testWidgets('held native channels count until the peer closes them', (
+        tester,
+      ) async {
+        final ends = List.generate(3, (_) => Completer<void>());
+        var opens = 0;
+        Future<SSHSession> open() async {
+          final end = ends[opens++];
+          final channel = MockSSHSession();
+          when(() => channel.done).thenAnswer((_) => end.future);
+          return channel;
+        }
+
+        final first = openNativeChatSshChannel(1, open);
+        final second = openNativeChatSshChannel(1, open);
+        await tester.pump();
+        await Future.wait([first, second]);
+        var probes = 0;
+        final probe = runQueuedSshExec(1, () async => ++probes);
+        final third = openNativeChatSshChannel(1, open);
+        await tester.pump();
+        expect(opens, 2);
+        expect(probes, 0);
+        expect(pendingQueuedSshExecCountForTesting(1), 2);
+
+        ends.first.complete();
+        await tester.pump();
+        expect(await probe, 1);
+        await third;
+        expect(opens, 3);
+        final expired = expectLater(
+          openNativeChatSshChannel(1, open),
+          throwsA(isA<TimeoutException>()),
+        );
+        final staleProbe = expectLater(
+          runQueuedSshExec(1, () async => ++probes),
+          throwsA(isA<TimeoutException>()),
+        );
+        await tester.pump(const Duration(seconds: 11));
+        await Future.wait([expired, staleProbe]);
+        expect(pendingQueuedSshExecCountForTesting(1), 0);
+
+        ends[1].completeError(StateError('connection lost'));
+        ends[2].complete();
+        await tester.pump();
+        expect(opens, 3);
+        expect(probes, 1);
+        expect(await runQueuedSshExec(1, () async => 'ready'), 'ready');
+      });
+
       test('limits normal exec jobs per connection', () async {
         final startedJobs = <int>[];
         final completers = List.generate(5, (_) => Completer<int>());

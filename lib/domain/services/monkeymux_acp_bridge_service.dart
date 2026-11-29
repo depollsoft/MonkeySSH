@@ -16,7 +16,6 @@ import '../models/acp_provider.dart';
 import '../models/acp_writer_lease.dart';
 import '../models/command_names.dart';
 import '../models/monkeymux_acp_bridge.dart';
-import '../models/remote_multiplexer.dart';
 import 'acp_device_label.dart';
 import 'acp_transport.dart';
 import 'diagnostics_log_service.dart';
@@ -737,13 +736,9 @@ final class MonkeyMuxAcpBridgeService {
       '--cwd',
       cwd,
     ];
-    final sessionName = session.remoteMuxBackend == RemoteMuxBackend.monkeyMux
-        ? session.remoteMuxSessionName?.trim()
-        : null;
+    final sessionName = MonkeyMuxService.workspaceName(session);
     final monkeyMuxService = _monkeyMuxService;
-    if (monkeyMuxService == null ||
-        sessionName == null ||
-        sessionName.isEmpty) {
+    if (monkeyMuxService == null || sessionName == null) {
       return _runHelper(session, installation, arguments);
     }
 
@@ -920,27 +915,31 @@ final class MonkeyMuxAcpBridgeService {
     MonkeyMuxInstallation installation,
     List<String> arguments, {
     SshExecPriority priority = SshExecPriority.normal,
-  }) => session.runQueuedExec(priority: priority, () async {
-    SSHSession? channel;
-    StreamSubscription<Uint8List>? stderrSubscription;
+  }) async {
+    final command = _buildHelperCommand(installation, arguments);
+    final workspace = MonkeyMuxService.workspaceName(session);
+    final mux = _monkeyMuxService;
     try {
-      channel = await openSshExec(
-        session.execute(_buildHelperCommand(installation, arguments)),
-        _helperTimeout,
-      );
-      stderrSubscription = channel.stderr.listen(
-        (_) {},
-        onError: _ignoreStreamError,
-      );
-      final bytes = <int>[];
-      await for (final chunk in channel.stdout.timeout(_helperTimeout)) {
-        bytes.addAll(chunk);
-        if (bytes.length > _metadataMaxBytes) {
+      final List<int> bytes;
+      if (workspace != null && mux != null) {
+        final result = await mux.runClientCommand(
+          session,
+          workspace,
+          command,
+          priority: priority,
+        );
+        if (result.exitCode != 0) {
           throw const MonkeyMuxAcpBridgeException(
-            MonkeyMuxAcpBridgeErrorKind.invalidMetadata,
-            'The helper response exceeded the metadata limit.',
+            MonkeyMuxAcpBridgeErrorKind.helperProcess,
+            'The helper command failed.',
           );
         }
+        bytes = utf8.encode(result.output);
+      } else {
+        bytes = await session.runQueuedExec(
+          () => _readHelperOutput(session, command),
+          priority: priority,
+        );
       }
       if (bytes.isEmpty) {
         throw const MonkeyMuxAcpBridgeException(
@@ -956,11 +955,32 @@ final class MonkeyMuxAcpBridgeService {
         MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
         'The helper command failed (${error.runtimeType}).',
       );
-    } finally {
-      await stderrSubscription?.cancel();
-      channel?.close();
     }
-  });
+  }
+
+  Future<List<int>> _readHelperOutput(
+    SshSession session,
+    String command,
+  ) async {
+    final channel = await openSshExec(session.execute(command), _helperTimeout);
+    final stderr = channel.stderr.listen((_) {}, onError: _ignoreStreamError);
+    try {
+      final bytes = <int>[];
+      await for (final chunk in channel.stdout.timeout(_helperTimeout)) {
+        bytes.addAll(chunk);
+        if (bytes.length > _metadataMaxBytes) {
+          throw const MonkeyMuxAcpBridgeException(
+            MonkeyMuxAcpBridgeErrorKind.invalidMetadata,
+            'The helper response exceeded the metadata limit.',
+          );
+        }
+      }
+      return bytes;
+    } finally {
+      await stderr.cancel();
+      channel.close();
+    }
+  }
 }
 
 /// Reconnecting MonkeyMux bridge transport with byte and decoded ACP input.
@@ -1072,8 +1092,8 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
   var _connected = false;
   var _closed = false;
   var _terminalFailure = false;
-  Completer<void>? _replayWaiter;
-  var _replayStatusRequested = false;
+  Completer<MonkeyMuxAcpBridgeMetadata>? _statusWaiter;
+  var _statusRequested = false;
   var _replayComplete = false;
   int? _handshakeHighWaterSequence;
   var _pendingHandshakeRequestCount = 0;
@@ -1108,22 +1128,43 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
   /// Waits for a status response queued after the attachment's buffered replay.
   /// This also works when overflow omitted the advertised final sequence.
   Future<void> waitForReplay({Duration timeout = const Duration(seconds: 60)}) {
+    if (_replayComplete && !_closed && !_terminalFailure) return Future.value();
+    return readStatus(timeout: timeout).then<void>((_) {});
+  }
+
+  /// Reads current turn state on this attachment's existing SSH channel.
+  Future<MonkeyMuxAcpBridgeMetadata> readStatus({
+    Duration timeout = const Duration(seconds: 60),
+  }) {
     if (_closed || _terminalFailure) {
-      return Future<void>.error(
+      return Future.error(
         const AcpTransportClosedException(
           'The ACP bridge transport is closed.',
         ),
       );
     }
-    if (_replayComplete) return Future<void>.value();
-    final waiter = _replayWaiter ??= Completer<void>();
-    _requestReplayStatus();
-    return waiter.future.timeout(timeout);
+    final waiter = _statusWaiter ??= Completer<MonkeyMuxAcpBridgeMetadata>();
+    _requestStatus();
+    return waiter.future.timeout(
+      timeout,
+      onTimeout: () {
+        final error = TimeoutException(
+          'Timed out reading ACP bridge status',
+          timeout,
+        );
+        if (identical(_statusWaiter, waiter) && _statusRequested) {
+          // Status frames carry no request id. Reconnect before retrying so
+          // a late idle response cannot complete a newer turn's poll.
+          _handleChannelLoss(_generation, error);
+        }
+        throw error;
+      },
+    );
   }
 
-  void _requestReplayStatus() {
-    if (!_connected || _replayWaiter == null || _replayStatusRequested) return;
-    _replayStatusRequested = true;
+  void _requestStatus() {
+    if (!_connected || _statusWaiter == null || _statusRequested) return;
+    _statusRequested = true;
     try {
       _sendWire({
         'version': monkeyMuxAcpBridgeProtocolVersion,
@@ -1134,9 +1175,9 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     }
   }
 
-  void _failReplayWait(Object error) {
-    final waiter = _replayWaiter;
-    _replayWaiter = null;
+  void _failStatusWait(Object error) {
+    final waiter = _statusWaiter;
+    _statusWaiter = null;
     waiter?.completeError(error);
   }
 
@@ -1199,12 +1240,18 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
         priority: SshExecPriority.normal,
       );
       if (_closed || _terminalFailure || generation != _generation) return;
-      channel = await openSshExec(
-        session.execute(
-          _buildHelperCommand(installation, ['acp', 'connect', _bridgeId]),
-        ),
-        _handshakeTimeout,
-      );
+      final ssh = session;
+      channel = await openNativeChatSshChannel(ssh.connectionId, () {
+        if (_closed || _terminalFailure || generation != _generation) {
+          throw const AcpTransportClosedException('The ACP attachment closed.');
+        }
+        return openSshExec(
+          ssh.execute(
+            _buildHelperCommand(installation, ['acp', 'connect', _bridgeId]),
+          ),
+          _handshakeTimeout,
+        );
+      });
       if (_closed || _terminalFailure || generation != _generation) {
         channel.close();
         return;
@@ -1239,7 +1286,10 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
         'lastAck': _lastDeliveredSequence,
         if (_pendingOnlyHandshakeRequested) 'replayMode': 'adaptive',
         // Bridges without the writer lease ignore these fields.
-        'capabilities': const [monkeyMuxAcpWriterLeaseCapability],
+        'capabilities': [
+          monkeyMuxAcpWriterLeaseCapability,
+          if (_pendingOnlyHandshakeRequested) 'transcript_tail',
+        ],
         'deviceLabel': _deviceLabel,
         'clientToken': _clientToken,
         if (_takeOverRequested) 'takeover': true,
@@ -1486,11 +1536,11 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
                 : MonkeyMuxAcpTransportStatus.connecting,
             providerState: metadata.state,
           );
-          if (_replayStatusRequested) {
+          if (_statusRequested) {
             _replayComplete = true;
-            _replayStatusRequested = false;
-            _replayWaiter?.complete();
-            _replayWaiter = null;
+            _statusRequested = false;
+            _statusWaiter?.complete(metadata);
+            _statusWaiter = null;
           }
         case 'error':
           _handleBridgeError(message);
@@ -1655,7 +1705,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     );
     if (directReplay) _finishDirectReplayIfComplete();
     if (!pendingOnly && !directReplay) _flushPendingInput();
-    _requestReplayStatus();
+    _requestStatus();
   }
 
   void _finishDirectReplayIfComplete() {
@@ -2018,7 +2068,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     _terminalFailure = true;
     _connected = false;
     _stopHeartbeat();
-    _failReplayWait(
+    _failStatusWait(
       const AcpTransportClosedException('The input lease was lost.'),
     );
     _promptDeliveries = _settlePromptDeliveries(acceptedInputs);
@@ -2312,7 +2362,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     if (generation != _generation || _closed || _terminalFailure) return;
     _connected = false;
     _replayComplete = false;
-    _replayStatusRequested = false;
+    _statusRequested = false;
     _stopHeartbeat();
     _discardWireInput();
     _handshakeHighWaterSequence = null;
@@ -2382,7 +2432,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     if (_closed || _terminalFailure) return;
     _terminalFailure = true;
     _connected = false;
-    _failReplayWait(error);
+    _failStatusWait(error);
     _errors.add(error);
     if (emitFailedState) {
       _emitState(MonkeyMuxAcpTransportStatus.failed);
@@ -2405,7 +2455,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     if (_closed) return;
     _closed = true;
     _connected = false;
-    _failReplayWait(
+    _failStatusWait(
       const AcpTransportClosedException('The ACP bridge transport is closed.'),
     );
     _emitState(MonkeyMuxAcpTransportStatus.closed);
@@ -2527,7 +2577,14 @@ _PreparedWireFrame _prepareWireFrame(Uint8List bytes) {
     final immutable = AcpJson.immutableObject(AcpJson.object(data)!);
     // The wire frame bounds the ACP payload it wraps, so its length is a
     // safe upper bound without re-encoding the payload.
-    output = AcpDecodedFrame(message: immutable, byteLength: bytes.length);
+    output = AcpDecodedFrame(
+      message: immutable,
+      byteLength: bytes.length,
+      isReplay:
+          message['type'] == 'pending' &&
+          immutable['method'] == 'session/update' &&
+          !immutable.containsKey('id'),
+    );
     // Do not retain both the mutable decode and its immutable copy.
     message['data'] = immutable;
   }

@@ -28,6 +28,7 @@ import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
+import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart' as monkey_themes;
 import 'package:monkeyssh/domain/services/app_review_prompt_service.dart';
@@ -40,6 +41,7 @@ import 'package:monkeyssh/domain/services/kitty_clipboard_protocol.dart';
 import 'package:monkeyssh/domain/services/kitty_clipboard_service.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 
+import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/port_forward_browser_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_agent_forwarding.dart';
@@ -777,6 +779,7 @@ class _RecordingAutomaticForwardSession extends SshSession {
   Future<void> configureAutomaticPortForwarding({
     required bool enabled,
     String? proxyHost,
+    MonkeyMuxService? monkeyMux,
     Set<RemoteTcpListenerKey> excludedRemoteListeners = const {},
     Set<String> shellLineageTokens = const {},
     bool includeHostLevelListeners = true,
@@ -1449,6 +1452,75 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       expect(reconnected.shellLineageToken, first.shellLineageToken);
       expect(differentHost.shellLineageToken, isNot(first.shellLineageToken));
     });
+
+    for (final windows in [false, true]) {
+      test(
+        'fallback port snapshots reuse the MonkeyMux workspace (Windows: $windows)',
+        () async {
+          final client = MockSshClient();
+          when(() => client.remoteVersion).thenReturn(
+            windows ? 'SSH-2.0-OpenSSH_for_Windows_9.5' : 'SSH-2.0-OpenSSH_9.9',
+          );
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenThrow(Exception('watcher unavailable'));
+          final session = _testSession(client)
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'work';
+          final mux = MockMonkeyMuxService();
+          const done = '__monkeyssh_port_discovery_done__\n';
+          var snapshot = done;
+          var exitCode = 0;
+          when(
+            () => mux.runClientCommand(
+              session,
+              'work',
+              any(),
+              priority: SshExecPriority.low,
+            ),
+          ).thenAnswer(
+            (_) async => TerminalClientCommandResult(
+              output: snapshot,
+              exitCode: exitCode,
+            ),
+          );
+          await session.configureAutomaticPortForwarding(
+            enabled: true,
+            proxyHost: 'test.localhost',
+            monkeyMux: mux,
+          );
+          addTearDown(
+            () => session.configureAutomaticPortForwarding(enabled: false),
+          );
+
+          snapshot = 'LISTEN 127.0.0.1:3456\n${done}LISTEN 127.0.0.1:9999\n';
+          expect((await session.discoverRemoteListeningTcpListeners())!.keys, [
+            remoteTcpListenerKey('127.0.0.1', 3456),
+          ]);
+          snapshot = 'LISTEN 127.0.0.1:3456\n';
+          await expectLater(
+            session.discoverRemoteListeningTcpListeners(),
+            throwsStateError,
+          );
+          snapshot = '__monkeyssh_port_discovery_unavailable__\n$done';
+          expect(await session.discoverRemoteListeningTcpListeners(), isNull);
+          exitCode = 1;
+          await expectLater(
+            session.discoverRemoteListeningTcpListeners(),
+            throwsStateError,
+          );
+          // Only the initial streaming watcher needs a separate SSH channel.
+          verify(() => client.execute(any(), pty: any(named: 'pty'))).called(1);
+          verify(
+            () => mux.runClientCommand(
+              session,
+              'work',
+              any(),
+              priority: SshExecPriority.low,
+            ),
+          ).called(5);
+        },
+      );
+    }
 
     test('rejects listener scans that end without a completion marker', () {
       final client = MockSshClient();

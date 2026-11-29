@@ -44,6 +44,7 @@ import 'interactive_auth_prompt.dart';
 import 'kitty_clipboard_protocol.dart';
 import 'kitty_clipboard_service.dart';
 import 'local_notification_service.dart';
+import 'monkeymux_service.dart';
 import 'openssh_key_generator.dart';
 import 'port_forward_browser_service.dart';
 import 'serial_task_queue.dart';
@@ -4364,6 +4365,7 @@ class SshSession {
   Completer<bool>? _automaticPortForwardWatcherReady;
   bool _automaticPortForwardWatcherSnapshotUnavailable = false;
   bool _automaticPortDiscoveryUnavailable = false;
+  MonkeyMuxService? _portDiscoveryMux;
   String? _automaticPortProxyHost;
   int _automaticPortForwardGeneration = 0;
   Future<void>? _automaticPortForwardRefresh;
@@ -5346,19 +5348,21 @@ class SshSession {
   Future<void> configureAutomaticPortForwarding({
     required bool enabled,
     String? proxyHost,
+    MonkeyMuxService? monkeyMux,
     Set<RemoteTcpListenerKey> excludedRemoteListeners = const {},
     Set<String> shellLineageTokens = const {},
     bool includeHostLevelListeners = true,
-  }) => _automaticPortForwardConfiguration.run(
-    () => enabled
+  }) => _automaticPortForwardConfiguration.run(() {
+    _portDiscoveryMux = enabled ? monkeyMux : null;
+    return enabled
         ? _startAutomaticPortForwarding(
             proxyHost,
             excludedRemoteListeners,
             shellLineageTokens,
             includeHostLevelListeners,
           )
-        : _stopAutomaticPortForwarding(),
-  );
+        : _stopAutomaticPortForwarding();
+  });
 
   /// Updates persistent mux pane/process roots used for shell-owned detection.
   Future<void> updateAutomaticPortForwardProcessRoots(Set<int> processRoots) {
@@ -5996,18 +6000,43 @@ class SshSession {
     final command = remoteIsWindows
         ? _windowsAutomaticPortDiscoveryCommand()
         : _posixAutomaticPortDiscoveryCommand();
-    final output = await runQueuedExec(() async {
-      final execSession = await openSshExec(
-        execute(command),
-        _automaticPortDiscoveryTimeout,
+    final workspace = MonkeyMuxService.workspaceName(this);
+    final mux = _portDiscoveryMux;
+    final String output;
+    if (workspace != null && mux != null) {
+      // run_command bounds the remote process. Keep the refresh in flight
+      // until it replies so the next poll cannot start a duplicate scan.
+      final result = await mux.runClientCommand(
+        this,
+        workspace,
+        command,
+        priority: SshExecPriority.low,
       );
-      try {
-        execSession.stderr.drain<void>().ignore();
-        return await _readAutomaticPortDiscoveryOutput(execSession);
-      } finally {
-        execSession.close();
+      if ((result.exitCode ?? 0) != 0) {
+        throw StateError('Remote listener scan failed');
       }
-    }, priority: SshExecPriority.low);
+      output = await _readAutomaticPortDiscoveryOutput(
+        Stream.value(result.output),
+      );
+    } else {
+      output = await runQueuedExec(() async {
+        final execSession = await openSshExec(
+          execute(command),
+          _automaticPortDiscoveryTimeout,
+        );
+        try {
+          execSession.stderr.drain<void>().ignore();
+          return await _readAutomaticPortDiscoveryOutput(
+            execSession.stdout
+                .cast<List<int>>()
+                .transform(utf8.decoder)
+                .timeout(_automaticPortDiscoveryTimeout),
+          );
+        } finally {
+          execSession.close();
+        }
+      }, priority: SshExecPriority.low);
+    }
     if (output.contains(_automaticPortDiscoveryUnavailableMarker)) {
       return null;
     }
@@ -6207,18 +6236,14 @@ while($true){
   }
 
   Future<String> _readAutomaticPortDiscoveryOutput(
-    SSHSession execSession,
+    Stream<String> chunks,
   ) async {
     const marker = _automaticPortDiscoveryDoneMarker;
     final output = StringBuffer();
     // Only the previous chunk's tail can hold a marker that straddles chunks,
     // so search that window rather than the whole accumulated output.
     var tail = '';
-    await for (final chunk
-        in execSession.stdout
-            .cast<List<int>>()
-            .transform(utf8.decoder)
-            .timeout(_automaticPortDiscoveryTimeout)) {
+    await for (final chunk in chunks) {
       output.write(chunk);
       final window = tail + chunk;
       final markerIndex = window.indexOf(marker);
@@ -8127,6 +8152,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
         }
         await session.configureAutomaticPortForwarding(
           enabled: enabled,
+          monkeyMux: enabled ? ref.read(monkeyMuxServiceProvider) : null,
           proxyHost: proxyHost,
           excludedRemoteListeners: excludedRemoteListeners,
           shellLineageTokens: shellLineageTokens,

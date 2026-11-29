@@ -16,6 +16,7 @@ import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
+import 'package:monkeyssh/domain/services/acp_executable_probe.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
@@ -142,6 +143,7 @@ final class _FakeInstaller extends MonkeyMuxInstallerService {
 
 final class _TestChannel {
   _TestChannel({this.onWrite}) {
+    when(() => session.done).thenAnswer((_) => _done.future);
     when(() => session.stdout).thenAnswer((_) => stdout.stream);
     when(() => session.stderr).thenAnswer((_) => stderr.stream);
     when(() => session.write(any())).thenAnswer((invocation) {
@@ -151,9 +153,11 @@ final class _TestChannel {
     });
     when(session.close).thenAnswer((_) {
       localCloseCount += 1;
+      if (!_done.isCompleted) _done.complete();
     });
   }
 
+  final _done = Completer<void>();
   final session = MockSessionWithChannel();
   final stdout = StreamController<Uint8List>();
   final stderr = StreamController<Uint8List>();
@@ -179,6 +183,7 @@ final class _TestChannel {
   /// subscription was cancelled from stdout's onDone can strand a widget
   /// test's next pump outside the fake-async microtask flush.
   Future<void> remoteClose() {
+    if (!_done.isCompleted) _done.complete();
     unawaited(stdout.close());
     unawaited(stderr.close());
     return Future<void>.value();
@@ -854,6 +859,101 @@ void main() {
         ),
       );
       verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+    },
+  );
+
+  test(
+    'a cold native window shares one workspace channel for launch and metadata',
+    () async {
+      final client = MockSshClient();
+      final session = _sshSession(client, connectionId: 1705)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'work';
+      final installer = _FakeInstaller(
+        const MonkeyMuxInstallation(
+          executablePath: '/bin/monkeymux',
+          platform: 'darwin-arm64',
+          version: 'test',
+        ),
+      );
+      final mux = MonkeyMuxService(installer: installer);
+      final bridge = MonkeyMuxAcpBridgeService(
+        installer: installer,
+        monkeyMuxService: mux,
+      );
+      final opening = Completer<SSHSession>();
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) => opening.future);
+      // Two callers arrive before the workspace watcher has connected.
+      final executables = loadAcpRemoteExecutables(session, monkeyMux: mux);
+      final bridges = bridge.list(session);
+      late final _TestChannel control;
+      control = _TestChannel(
+        onWrite: (line) {
+          final request = jsonDecode(line) as Map<String, Object?>;
+          final command = request['command'] as String?;
+          final String data;
+          if (request['type'] == 'start_acp_bridge') {
+            data = _frame({
+              'version': 1,
+              'type': 'started',
+              'bridgeId': _bridgeId,
+            });
+          } else {
+            expect(request['type'], 'run_command');
+            if (command!.contains('command -v')) {
+              data = 'opencode\u001f/bin/opencode\n';
+            } else if (command.contains('list')) {
+              data = _frame({
+                'version': 1,
+                'type': 'list',
+                'bridges': [_metadata()],
+              });
+            } else if (command.contains('status')) {
+              data = _frame({
+                'version': 1,
+                'type': 'status',
+                'bridge': _metadata(),
+              });
+            } else {
+              expect(command, contains('stop'));
+              data = _frame({
+                'version': 1,
+                'type': 'stopping',
+                'bridgeId': _bridgeId,
+              });
+            }
+          }
+          control.addText(
+            _frame({
+              'id': request['id'],
+              'type': 'command_output',
+              'status': 'ok',
+              'data': data,
+              'exitCode': 0,
+            }),
+          );
+        },
+      );
+      opening.complete(control.session);
+      addTearDown(() => mux.clearCache(session.connectionId));
+      expect((await executables)['opencode'], '/bin/opencode');
+      expect((await bridges).single.id, _bridgeId);
+      final started = await bridge.start(
+        session: session,
+        providerId: 'builtin:opencode',
+        providerLabel: 'OpenCode',
+        launchArgv: ['/bin/opencode', 'acp'],
+        cwd: '~',
+      );
+      expect(started.bridgeId, _bridgeId);
+      expect((await bridge.status(session, _bridgeId)).id, _bridgeId);
+      await bridge.stop(session, _bridgeId);
+      final commands = verify(
+        () => client.execute(captureAny(), pty: any(named: 'pty')),
+      ).captured;
+      expect(commands, [contains('control')]);
+      await control.remoteClose();
     },
   );
 
@@ -1717,11 +1817,22 @@ touch "$HOME/installed"
         await replay;
         expect(finished, isTrue);
         await transport.waitForReplay();
+        final status = transport.readStatus();
+        final concurrentPoll = transport.readStatus();
+        channel.addText(
+          _frame({
+            'version': 1,
+            'type': 'status',
+            'bridge': {..._metadata(nextSequence: 26), 'inFlightTurnCount': 1},
+          }),
+        );
+        expect((await status).inFlightTurnCount, 1);
+        expect((await concurrentPoll).nextSequence, 26);
         expect(
           channel.writes
               .map(_decodeFrame)
               .where((frame) => frame['type'] == 'status'),
-          hasLength(1),
+          hasLength(2),
         );
       },
     );
@@ -2114,6 +2225,25 @@ touch "$HOME/installed"
                 'bridgeId': _bridgeId,
                 'data': {
                   'jsonrpc': '2.0',
+                  'method': 'session/update',
+                  'params': {
+                    'sessionId': 's',
+                    'update': {
+                      'sessionUpdate': 'tool_call',
+                      'toolCallId': 'past',
+                      'status': 'in_progress',
+                    },
+                  },
+                },
+              }),
+            )
+            ..addText(
+              _frame({
+                'version': 1,
+                'type': 'pending',
+                'bridgeId': _bridgeId,
+                'data': {
+                  'jsonrpc': '2.0',
                   'id': 'permission-1',
                   'method': 'session/request_permission',
                 },
@@ -2148,17 +2278,15 @@ touch "$HOME/installed"
       );
       addTearDown(transport.close);
 
-      final incoming = await transport.incoming
-          .take(2)
-          .map(
-            (bytes) => jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>,
-          )
-          .toList();
-
-      expect(incoming.map((message) => message['method']), [
-        'session/request_permission',
-        'live',
-      ]);
+      final incoming = await transport.incomingFrames.take(3).toList();
+      expect(
+        incoming.map((frame) => (frame.message['method'], frame.isReplay)),
+        [
+          ('session/update', true),
+          ('session/request_permission', false),
+          ('live', false),
+        ],
+      );
       expect(transport.lastDeliveredSequence, 40001);
       await _waitUntil(
         () => channel.writes

@@ -1325,10 +1325,10 @@ void main() {
     );
     await tester.pump();
     await tester.pump();
+    expect(find.byKey(finalChunkKey), findsOneWidget);
     controller.jumpTo(controller.position.minScrollExtent);
     await tester.pump();
 
-    expect(find.byKey(finalChunkKey), findsOneWidget);
     expect(find.byKey(const ValueKey('paged-large')), findsNothing);
     expect(find.byKey(const ValueKey('paged-older')), findsNothing);
     final childCountBefore = tester
@@ -1408,6 +1408,36 @@ void main() {
       findsNothing,
     );
   });
+
+  testWidgets(
+    'a collapsed thought at the end leaves earlier messages scrollable',
+    (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(
+        wrap(
+          SizedBox(
+            height: 240,
+            child: AcpMessageThread(
+              controller: controller,
+              followTail: true,
+              entries: [
+                for (var i = 0; i < 80; i++)
+                  AcpStatusEntry(id: 'prior-$i', message: 'Earlier message $i'),
+                AcpThoughtEntry(id: 'thought', markdown: 'reasoning ' * 5000),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(controller.position.maxScrollExtent, greaterThan(0));
+      final tail = controller.offset;
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, 200));
+      await tester.pump();
+      expect(controller.offset, lessThan(tail));
+    },
+  );
 
   testWidgets('underfilled last-image tail remains scrollable', (tester) async {
     final controller = ScrollController();

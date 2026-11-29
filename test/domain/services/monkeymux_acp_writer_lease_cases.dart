@@ -56,6 +56,10 @@ final class _Channel extends Fake implements SSHSession {
   final _stdout = StreamController<Uint8List>();
   final frames = <Map<String, Object?>>[];
   bool closed = false;
+  final _done = Completer<void>();
+
+  @override
+  Future<void> get done => _done.future;
 
   @override
   Stream<Uint8List> get stdout => _stdout.stream;
@@ -72,7 +76,10 @@ final class _Channel extends Fake implements SSHSession {
   }
 
   @override
-  void close() => closed = true;
+  void close() {
+    closed = true;
+    if (!_done.isCompleted) _done.complete();
+  }
 
   void send(Map<String, Object?> message) => _stdout.add(
     Uint8List.fromList(
@@ -80,7 +87,10 @@ final class _Channel extends Fake implements SSHSession {
     ),
   );
 
-  Future<void> remoteClose() => _stdout.close();
+  Future<void> remoteClose() {
+    if (!_done.isCompleted) _done.complete();
+    return _stdout.close();
+  }
 
   Iterable<String?> get types =>
       frames.map((frame) => frame['type'] as String?);
@@ -185,7 +195,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
       await _waitUntil(() => transport.isConnected);
 
       final hello = channels.single.frames.first;
-      expect(hello['capabilities'], ['writer_lease']);
+      expect(hello['capabilities'], ['writer_lease', 'transcript_tail']);
       expect(hello['deviceLabel'], 'iPad');
       expect(hello['clientToken'], _token);
       expect(hello['takeover'], isTrue);

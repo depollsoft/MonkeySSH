@@ -682,6 +682,7 @@ class _FakeConnector implements AcpBridgeConnector {
     final client = AcpClient(connection);
     return AcpBridgeSession(
       client: client,
+      readStatus: () => bridgeStatus(hostId, bridgeId),
       transportStates: states.stream,
       transportErrors: errors.stream,
       skippedHistoricalReplay: () => skippedHistoricalReplay,
@@ -2727,6 +2728,48 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(attachedServer.methods, contains('session/resume'));
         expect(attachedServer.methods, isNot(contains('session/load')));
       });
+
+      for (final hasStoredHistory in [false, true]) {
+        test(
+          'cold open with direct bridge replay and durable history=$hasStoredHistory',
+          () async {
+            const id = 'stored-session';
+            final connector = _FakeConnector(
+              serverFactory: (_, _) => _FakeAcpServer(
+                onInitialize: (server) => server.pushUpdate(id, {
+                  'sessionUpdate': 'agent_message_chunk',
+                  'content': {'type': 'text', 'text': 'bridge reply'},
+                }),
+                replayTextOnLoad: hasStoredHistory ? 'stored reply' : null,
+              ),
+            )..availableBridges.add('live-bridge');
+            final manager = buildManagerWith(connector);
+            final result = await manager.reconnectSession(
+              hostId: 1,
+              providerId: AcpBuiltinProviderIds.copilotCli,
+              bridgeId: 'live-bridge',
+              acpSessionId: id,
+              cwd: '/repo',
+            );
+            final key = (result as AcpSessionLaunchStarted).key;
+            expect(
+              connector.servers['live-bridge']!.methods,
+              contains('session/load'),
+            );
+            final messages = manager.state
+                .byKeyValue(key.value)!
+                .timeline
+                .entries
+                .whereType<AcpMessageEntry>();
+            expect(
+              messages.expand(
+                (m) => m.content.whereType<AcpTextContent>().map((c) => c.text),
+              ),
+              [if (hasStoredHistory) 'stored reply' else 'bridge reply'],
+            );
+          },
+        );
+      }
 
       test('compact-baseline reconnect loads durable history', () async {
         final key = await startCopilot();

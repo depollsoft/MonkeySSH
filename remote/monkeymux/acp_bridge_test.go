@@ -982,6 +982,41 @@ func TestAcpReconnectPrimesCurrentChildWorkspaceBeforeOlderUpdates(t *testing.T)
 	}
 }
 
+func TestAcpCompactReplayRetainsOnlyTranscriptAndOutstandingRequests(t *testing.T) {
+	bridge := newTestAcpBridge()
+	publish := func(raw string) {
+		t.Helper()
+		if !bridge.publish("output", json.RawMessage(raw), "", nil) {
+			t.Fatal("publish failed")
+		}
+	}
+	chunk := func(kind, text string) string {
+		return fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":%q,"content":{"type":"text","text":%q}}}}`, kind, text)
+	}
+	publish(chunk("agent_message_chunk", strings.Repeat("x", acpAdaptiveReplayMaxBytes)))
+	first, second := chunk("user_message_chunk", "question"), chunk("agent_message_chunk", "answer")
+	publish(first)
+	publish(chunk("notice", "old notice"))
+	publish(`{"jsonrpc":"2.0","id":42,"result":{}}`)
+	publish(second)
+	permission := `{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{}}`
+	publish(permission)
+	peer, reader := attachTestClient(t, bridge, acpWireMessage{ReplayMode: "adaptive", Capabilities: []string{"transcript_tail"}})
+	hello := readTestAcpFrame(t, reader, peer)
+	if hello.ReplayMode != "pending" {
+		t.Fatalf("replay mode = %q", hello.ReplayMode)
+	}
+	for _, want := range []string{first, second, permission} {
+		got := readTestAcpFrame(t, reader, peer)
+		if got.Type != "pending" || got.Sequence != 0 || string(got.Data) != want {
+			t.Fatalf("unexpected compact replay frame: %s", got.Type)
+		}
+	}
+	if end := readTestAcpFrame(t, reader, peer); end.Type != "replay_end" {
+		t.Fatalf("last frame = %s", end.Type)
+	}
+}
+
 func TestAcpPendingReplayModeRequiresFreshAck(t *testing.T) {
 	t.Parallel()
 	bridge := newTestAcpBridge()

@@ -9,6 +9,7 @@ import 'acp_executable_probe.dart';
 import 'acp_json_rpc_connection.dart';
 import 'monkeymux_acp_bridge_service.dart';
 import 'monkeymux_installer_service.dart';
+import 'monkeymux_service.dart';
 import 'remote_file_service.dart';
 import 'ssh_service.dart';
 
@@ -47,6 +48,7 @@ final class AcpBridgeSession {
   /// Creates a bridge session.
   AcpBridgeSession({
     required this.client,
+    required this.readStatus,
     required this.transportStates,
     required this.transportErrors,
     required Future<void> Function() onClose,
@@ -59,6 +61,9 @@ final class AcpBridgeSession {
        _lastDeliveredSequence = lastDeliveredSequence,
        _promptDelivery = promptDelivery,
        _waitForReplay = waitForReplay;
+
+  /// Requests current bridge metadata over the attached transport.
+  final Future<MonkeyMuxAcpBridgeMetadata> Function() readStatus;
 
   /// Typed ACP client bound to the bridge transport.
   final AcpClient client;
@@ -163,12 +168,15 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
   MonkeyMuxAcpBridgeConnector({
     required MonkeyMuxAcpBridgeService bridgeService,
     required Future<SshSession> Function(int hostId) sessionResolver,
+    MonkeyMuxService? monkeyMux,
     this.defaultRequestTimeout = const Duration(seconds: 60),
     this.capabilityLimits = const AcpClientCapabilityLimits(),
   }) : _bridgeService = bridgeService,
+       _monkeyMux = monkeyMux,
        _sessionResolver = sessionResolver;
 
   final MonkeyMuxAcpBridgeService _bridgeService;
+  final MonkeyMuxService? _monkeyMux;
   final Future<SshSession> Function(int hostId) _sessionResolver;
 
   /// Default per-request timeout applied to the ACP JSON-RPC connection.
@@ -194,7 +202,10 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
             launchArgv.firstOrNull ==
                 acpAntigravityProvider.launchCommand.executable
         ? [
-            await resolveAntigravityAcpExecutable(session),
+            await resolveAntigravityAcpExecutable(
+              session,
+              monkeyMux: _monkeyMux,
+            ),
             ...launchArgv.skip(1),
           ]
         : launchArgv;
@@ -291,6 +302,7 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
     final client = AcpClient(connection);
     return AcpBridgeSession(
       client: client,
+      readStatus: () => transport.readStatus(timeout: defaultRequestTimeout),
       transportStates: transport.states,
       transportErrors: transport.errors,
       skippedHistoricalReplay: transport.didSkipHistoricalReplay,

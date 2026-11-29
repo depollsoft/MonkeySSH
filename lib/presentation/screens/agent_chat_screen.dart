@@ -772,7 +772,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       _initialScrollScheduled = false;
       if (!mounted || _initialScrollSettled || !_scroll.hasClients) return;
       final retained = widget.initialScrollState;
-      if (retained != null && !retained.autoScroll) {
+      if (!_autoScroll ||
+          _userDraggingTranscript ||
+          (retained != null && !retained.autoScroll)) {
         _initialScrollSettled = true;
         _publishScrollState();
         return;

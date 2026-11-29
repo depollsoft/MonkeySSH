@@ -4005,7 +4005,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (_activeMuxBackend == RemoteMuxBackend.monkeyMux) {
       _refreshTerminalAfterMonkeyMuxWindowChange(session);
       if (!reusedTerminal) {
-        unawaited(prewarmAcpRemoteExecutables(session));
+        unawaited(
+          prewarmAcpRemoteExecutables(session, monkeyMux: _monkeyMuxService),
+        );
       }
     } else {
       _scheduleTerminalSizeRefresh();
@@ -8701,6 +8703,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 .firstOrNull;
             if (provider != null) {
               final profile = await selectAcpLaunchProfile(
+                monkeyMux: _monkeyMuxService,
                 context: context,
                 session: session,
                 provider: provider,
@@ -8903,6 +8906,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final launch = await resolveAcpRemoteProviderLaunch(
       context: context,
       session: session,
+      monkeyMux: _monkeyMuxService,
       provider: provider,
       canUseTerminalCli: agentLaunchToolForAcpProviderId(providerId) != null,
       requireAgentManagementAccess: () => requireMonetizationFeatureAccess(
@@ -9170,6 +9174,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         final authCommand =
             error.kind == AcpSessionErrorKind.authenticationRequired
             ? await resolveAcpTerminalAuthCommand(
+                monkeyMux: _monkeyMuxService,
                 providerId: providerId,
                 session: session,
               )

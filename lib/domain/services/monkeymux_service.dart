@@ -7,6 +7,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/agent_launch_preset.dart';
+import '../models/remote_multiplexer.dart';
 import '../models/terminal_backend.dart';
 import '../models/terminal_program_status.dart';
 import '../models/terminal_progress.dart';
@@ -1120,6 +1121,13 @@ class MonkeyMuxService implements RemoteMultiplexerService {
   @override
   bool get clientCommandsUseControlChannel => true;
 
+  /// The named MonkeyMux workspace attached to this connection, if any.
+  static String? workspaceName(SshSession session) {
+    if (session.remoteMuxBackend != RemoteMuxBackend.monkeyMux) return null;
+    final name = session.remoteMuxSessionName?.trim();
+    return name == null || name.isEmpty ? null : name;
+  }
+
   /// Runs a short-lived command through the MonkeyMux control client.
   @override
   Future<TerminalClientCommandResult> runClientCommand(
@@ -1134,10 +1142,13 @@ class MonkeyMuxService implements RemoteMultiplexerService {
         exitCode: 0,
       );
     }
-    final response = await _runControlCommand(session, sessionName, {
-      'type': 'run_command',
-      'command': command,
-    }, priority: priority);
+    final response = await _runControlCommand(
+      session,
+      sessionName,
+      {'type': 'run_command', 'command': command},
+      priority: priority,
+      useWorkspaceChannel: true,
+    );
     return TerminalClientCommandResult(
       output: response.data ?? '',
       exitCode: response.exitCode,
@@ -1163,13 +1174,19 @@ class MonkeyMuxService implements RemoteMultiplexerService {
         exitCode: 0,
       );
     }
-    final response = await _runControlCommand(session, sessionName, {
-      'type': 'start_acp_bridge',
-      'providerId': providerId,
-      'provider': provider,
-      'command': command,
-      'cwd': cwd,
-    }, priority: priority);
+    final response = await _runControlCommand(
+      session,
+      sessionName,
+      {
+        'type': 'start_acp_bridge',
+        'providerId': providerId,
+        'provider': provider,
+        'command': command,
+        'cwd': cwd,
+      },
+      priority: priority,
+      useWorkspaceChannel: true,
+    );
     return TerminalClientCommandResult(
       output: response.data ?? '',
       exitCode: response.exitCode,
@@ -1409,9 +1426,13 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     Map<String, Object?> command, {
     SshExecPriority priority = SshExecPriority.normal,
     bool forceOneShot = false,
+    bool useWorkspaceChannel = false,
   }) async {
     final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
-    final observer = _states[key]?.observer;
+    final observer =
+        useWorkspaceChannel && workspaceName(session) == sessionName
+        ? _resolveObserver(session, sessionName, key)
+        : _states[key]?.observer;
     if (!forceOneShot && observer != null && !observer.isDisposed) {
       return observer.runCommand(command, priority: priority);
     }

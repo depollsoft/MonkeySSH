@@ -3,6 +3,7 @@ import 'dart:convert';
 import '../models/acp_provider.dart';
 import 'diagnostics_log_service.dart';
 import 'monkeymux_acp_bridge_service.dart';
+import 'monkeymux_service.dart';
 import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
 import 'windows_remote_powershell.dart';
@@ -40,7 +41,10 @@ Map<String, String> _builtinAcpExecutableOverrideVariables() => {
 };
 
 /// Finds installed ACP commands and shares concurrent lookups for this connection.
-Future<Map<String, String>> loadAcpRemoteExecutables(SshSession session) async {
+Future<Map<String, String>> loadAcpRemoteExecutables(
+  SshSession session, {
+  MonkeyMuxService? monkeyMux,
+}) async {
   final cache = _acpExecutableProbeCaches[session] ??=
       _AcpExecutableProbeCache();
   final now = DateTime.now();
@@ -78,6 +82,7 @@ Future<Map<String, String>> loadAcpRemoteExecutables(SshSession session) async {
         command,
         acpSupportCheckTimeout,
         priority: SshExecPriority.low,
+        monkeyMux: monkeyMux,
       ).then((result) {
         cache.completed = acpExecutableProbeCompleted(result.stdout);
         return parseMonkeyMuxAcpExecutableProbeOutput(
@@ -124,57 +129,71 @@ void invalidateAcpRemoteExecutables(SshSession session) {
 bool acpRemoteExecutableProbeCompleted(SshSession session) =>
     _acpExecutableProbeCaches[session]?.completed ?? false;
 
-/// Runs [command] in the exec queue, bounded by one [timeout] from opening
-/// the channel to its exit, and returns stdout, all output, and the exit
-/// status.
+/// Runs short probes on the workspace control channel, which combines stdout
+/// and stderr. Standalone connections and long-running installs use SSH.
 Future<({String stdout, String output, int? exitCode})> runAcpSupportCommand(
   SshSession session,
   String command,
   Duration timeout, {
   SshExecPriority priority = SshExecPriority.normal,
-}) => session.runQueuedExec(() async {
-  // Opening is bounded too: a stalled connection must not hold the launch,
-  // and a channel that opens after the deadline is destroyed.
-  final deadline = DateTime.now().add(timeout);
-  final shell = await openSshExec(session.execute(command), timeout);
-  var finished = false;
-  try {
-    final stdout = StringBuffer();
-    final output = StringBuffer();
-    // Time out inside the queued exec so a hung command frees its channel
-    // before the queue slot is released.
-    await Future.wait<void>([
-      shell.stdout.cast<List<int>>().transform(utf8.decoder).forEach((chunk) {
-        stdout.write(chunk);
-        output.write(chunk);
-      }),
-      shell.stderr
-          .cast<List<int>>()
-          .transform(utf8.decoder)
-          .forEach(output.write),
-      shell.done,
-    ]).timeout(deadline.difference(DateTime.now()));
-    finished = true;
+  MonkeyMuxService? monkeyMux,
+}) async {
+  final workspace = MonkeyMuxService.workspaceName(session);
+  if (monkeyMux != null && workspace != null) {
+    final result = await monkeyMux
+        .runClientCommand(session, workspace, command, priority: priority)
+        .timeout(timeout);
     return (
-      stdout: stdout.toString(),
-      output: output.toString(),
-      exitCode: shell.exitCode,
+      stdout: result.output,
+      output: result.output,
+      exitCode: result.exitCode,
     );
-  } finally {
-    if (finished) {
-      shell.close();
-    } else {
-      // close() only sends EOF, which a hung command can ignore.
-      await closeAbandonedSshExec(shell);
-    }
   }
-}, priority: priority);
+  return session.runQueuedExec(() async {
+    // Opening is bounded too: a stalled connection must not hold the launch,
+    // and a channel that opens after the deadline is destroyed.
+    final deadline = DateTime.now().add(timeout);
+    final shell = await openSshExec(session.execute(command), timeout);
+    var finished = false;
+    try {
+      final stdout = StringBuffer();
+      final output = StringBuffer();
+      // Time out inside the queued exec so a hung command frees its channel
+      // before the queue slot is released.
+      await Future.wait<void>([
+        shell.stdout.cast<List<int>>().transform(utf8.decoder).forEach((chunk) {
+          stdout.write(chunk);
+          output.write(chunk);
+        }),
+        shell.stderr
+            .cast<List<int>>()
+            .transform(utf8.decoder)
+            .forEach(output.write),
+        shell.done,
+      ]).timeout(deadline.difference(DateTime.now()));
+      finished = true;
+      return (
+        stdout: stdout.toString(),
+        output: output.toString(),
+        exitCode: shell.exitCode,
+      );
+    } finally {
+      if (finished) {
+        shell.close();
+      } else {
+        // close() only sends EOF, which a hung command can ignore.
+        await closeAbandonedSshExec(shell);
+      }
+    }
+  }, priority: priority);
+}
 
 // Older agy versions can interpret an unknown subcommand as a prompt. Read
 // the top-level help to check for ACP without starting an interactive turn.
 Future<AcpSupportStatus> _agyAcpSupport(
   SshSession session,
   String executable,
+  MonkeyMuxService? monkeyMux,
 ) async {
   final supported = _agySupportedExecutables[session] ??= <String>{};
   if (supported.contains(executable)) return AcpSupportStatus.supported;
@@ -186,6 +205,7 @@ Future<AcpSupportStatus> _agyAcpSupport(
         '--help',
       ], isWindows: session.remoteIsWindows),
       acpSupportCheckTimeout,
+      monkeyMux: monkeyMux,
     );
     if (result.exitCode != 0) return AcpSupportStatus.unknown;
     if (!RegExp(r'^\s*acp[ \t]+', multiLine: true).hasMatch(result.output)) {
@@ -222,10 +242,13 @@ final class AntigravityAcpUnavailable implements Exception {
 }
 
 /// Finds the first installed Antigravity CLI that advertises the ACP subcommand.
-Future<String> resolveAntigravityAcpExecutable(SshSession session) async {
+Future<String> resolveAntigravityAcpExecutable(
+  SshSession session, {
+  MonkeyMuxService? monkeyMux,
+}) async {
   final Map<String, String> found;
   try {
-    found = await loadAcpRemoteExecutables(session);
+    found = await loadAcpRemoteExecutables(session, monkeyMux: monkeyMux);
   } on Object {
     throw const AntigravityAcpUnavailable(probeFailed: true);
   }
@@ -236,7 +259,7 @@ Future<String> resolveAntigravityAcpExecutable(SshSession session) async {
     final executable = found[name];
     if (executable == null) continue;
     installed = true;
-    final support = await _agyAcpSupport(session, executable);
+    final support = await _agyAcpSupport(session, executable, monkeyMux);
     if (support == AcpSupportStatus.supported) {
       return executable;
     }

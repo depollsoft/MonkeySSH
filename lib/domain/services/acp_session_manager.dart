@@ -41,6 +41,7 @@ import 'diagnostics_log_service.dart';
 import 'monetization_service.dart';
 import 'monkeymux_acp_bridge_service.dart';
 import 'monkeymux_installer_service.dart';
+import 'monkeymux_service.dart';
 import 'serial_task_queue.dart';
 import 'ssh_service.dart';
 import 'telemetry_service.dart';
@@ -2392,6 +2393,7 @@ class _BridgeAttachment {
   bool get skippedHistoricalReplay => _session.skippedHistoricalReplay;
   int get lastDeliveredSequence => _session.lastDeliveredSequence;
   Future<void> waitForReplay() => _session.waitForReplay();
+  Future<MonkeyMuxAcpBridgeMetadata> readStatus() => _session.readStatus();
   AcpInputDelivery promptDelivery(String sessionId) =>
       _session.promptDelivery(sessionId);
 
@@ -2577,6 +2579,9 @@ class _SessionController {
   final DiagnosticsLogger _diagnostics;
   bool _autoApprovePermissions;
   bool _freshBridge;
+  // A new controller has no local prompts, even after a complete bridge replay:
+  // providers can omit prompt echoes and return only setup from session/resume.
+  bool _needsInitialHistory = false;
   final Duration _detachedTurnPollInterval;
 
   AcpTimelineBuilder _timelineBuilder = AcpTimelineBuilder();
@@ -2834,6 +2839,7 @@ class _SessionController {
     final reattachingActiveTurn =
         reattachingLiveBridge && liveBridge.inFlightTurnCount > 0;
     final holdHistoryReplay = existingSessionId != null;
+    _needsInitialHistory = holdHistoryReplay;
     _historyRestoreUnavailable = false;
     if (holdHistoryReplay) _historyReplayPublicationHeld = true;
     if (existingSessionId == null) {
@@ -3225,14 +3231,16 @@ class _SessionController {
         }
         return id;
       }
-      // A newly started adapter must load historical state from its durable
-      // store. `session/resume` is for a session already owned by the live ACP
-      // process and can acknowledge without loading CLI history (observed with
-      // Claude and Codex adapters), which looks like a successful fresh chat.
-      if ((_freshBridge || attachment.skippedHistoricalReplay) &&
+      // A newly opened view needs the provider's stored conversation. A live
+      // bridge replays provider output, which can omit user prompts, and a
+      // successful session/resume can return just the current setup.
+      if ((_needsInitialHistory ||
+              _freshBridge ||
+              attachment.skippedHistoricalReplay) &&
           caps.loadSession) {
         final historyLoad = Stopwatch()..start();
         final result = await _loadExistingSession(existingSessionId, workspace);
+        _needsInitialHistory = false;
         if (result != null) {
           _clearHistoryUnavailableWarning();
           _applySetupResult(result);
@@ -3406,25 +3414,27 @@ class _SessionController {
       return null;
     } finally {
       await _drainHistoryReplayNotifications();
-      if (loaded) {
-        loadingTimeline!.retainPendingToolCalls({
-          for (final request in _pendingPermissionRequests)
-            acpScopedToolId(
-              _childScope(request.sessionId),
-              request.permission.toolCall.toolCallId,
-            ),
-        });
-        // Local prompts continue to use the original builder while loading,
-        // so input queued during the replay also keeps its ID and dispatches.
-        // The first prompt accepted while detached can be pending without
-        // the queued display flag. The queue owns delivery state, not the row.
-        loadingTimeline.retainPendingPromptsFrom(
-          _timelineBuilder,
-          pendingMessageIds: {
-            for (final prompt in _promptQueue) prompt.localMessageId,
-          },
-        );
-        _timelineBuilder = loadingTimeline;
+      // Some live providers acknowledge load with only setup/usage. Keep
+      // the conversation the bridge delivered in that case.
+      if (loaded && (!loadingTimeline!.isEmpty || _timelineBuilder.isEmpty)) {
+        _timelineBuilder = loadingTimeline
+          ..retainPendingToolCalls({
+            for (final request in _pendingPermissionRequests)
+              acpScopedToolId(
+                _childScope(request.sessionId),
+                request.permission.toolCall.toolCallId,
+              ),
+          })
+          // Local prompts continue to use the original builder while loading,
+          // so input queued during the replay also keeps its ID and dispatches.
+          // The first prompt accepted while detached can be pending without
+          // the queued display flag. The queue owns delivery state, not the row.
+          ..retainPendingPromptsFrom(
+            _timelineBuilder,
+            pendingMessageIds: {
+              for (final prompt in _promptQueue) prompt.localMessageId,
+            },
+          );
       }
       // Failed loads discard the partial replay and retain the original.
       _loadingTimelineBuilder = null;
@@ -4825,10 +4835,7 @@ class _SessionController {
       return;
     }
     try {
-      final status = await _manager._connector.bridgeStatus(
-        _key.hostId,
-        _key.bridgeId,
-      );
+      final status = await attachment.readStatus();
       if (_disposed || generation != _detachedTurnMonitorGeneration) return;
       if (status.inFlightTurnCount > 0) {
         _scheduleDetachedTurnStatusPoll(generation);
@@ -5339,6 +5346,7 @@ final acpBridgeConnectorProvider = Provider<AcpBridgeConnector>((ref) {
   final sshService = ref.watch(sshServiceProvider);
   return MonkeyMuxAcpBridgeConnector(
     bridgeService: bridgeService,
+    monkeyMux: ref.watch(monkeyMuxServiceProvider),
     sessionResolver: (hostId) async {
       final session = sshService.getSessionsForHost(hostId).firstOrNull;
       if (session == null) {
