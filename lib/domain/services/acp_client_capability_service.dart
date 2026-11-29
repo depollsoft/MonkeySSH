@@ -644,6 +644,7 @@ final class AcpClientCapabilityService {
     meta: const <String, Object?>{
       'subagent-transcript': true,
       'terminal-auth': true,
+      'terminal_output': true,
       kMcpUiExtensionId: <String, Object?>{
         'mimeTypes': <String>[kMcpUiHtmlMimeType],
       },
@@ -1630,8 +1631,9 @@ final class _ManagedAcpTerminal {
     required this.display,
   });
 
-  /// How often streamed output refreshes the chat's terminal display.
-  static const _displayInterval = Duration(milliseconds: 150);
+  /// How often streamed output refreshes the chat's terminal display after the
+  /// immediate leading-edge update.
+  static const _displayInterval = Duration(milliseconds: 50);
 
   final String sessionId;
   final AcpTerminalProcess _process;
@@ -1640,6 +1642,8 @@ final class _ManagedAcpTerminal {
   /// Display snapshot shown in tool calls that embed this terminal.
   final ValueNotifier<AcpTerminalDisplay?> display;
   Timer? _displayTimer;
+  var _displayFlushScheduled = false;
+  var _displayDirty = false;
   final Queue<Uint8List> _outputChunks = Queue<Uint8List>();
   late final StreamSubscription<List<int>> _stdoutSubscription;
   late final StreamSubscription<List<int>> _stderrSubscription;
@@ -1678,24 +1682,38 @@ final class _ManagedAcpTerminal {
     final chunk = Uint8List.fromList(bytes);
     _outputChunks.addLast(chunk);
     _outputLength += chunk.length;
-    _displayTimer ??= Timer(_displayInterval, _publishDisplay);
-    if (_outputLength <= _limit) return;
-
-    _truncated = true;
-    var bytesToDiscard = _outputLength - _limit;
-    while (bytesToDiscard > 0 && _outputChunks.isNotEmpty) {
-      final first = _outputChunks.first;
-      final available = first.length - _headOffset;
-      if (bytesToDiscard < available) {
-        _headOffset += bytesToDiscard;
-        _outputLength -= bytesToDiscard;
-        return;
+    if (_outputLength > _limit) {
+      _truncated = true;
+      var bytesToDiscard = _outputLength - _limit;
+      while (bytesToDiscard > 0 && _outputChunks.isNotEmpty) {
+        final first = _outputChunks.first;
+        final available = first.length - _headOffset;
+        if (bytesToDiscard < available) {
+          _headOffset += bytesToDiscard;
+          _outputLength -= bytesToDiscard;
+          break;
+        }
+        _outputChunks.removeFirst();
+        _outputLength -= available;
+        bytesToDiscard -= available;
+        _headOffset = 0;
       }
-      _outputChunks.removeFirst();
-      _outputLength -= available;
-      bytesToDiscard -= available;
-      _headOffset = 0;
     }
+    _scheduleDisplayPublish();
+  }
+
+  /// Leading-edge microtask + trailing-edge throttle: the first chunk (and any
+  /// synchronous stdout/stderr pair in the same turn) publishes immediately,
+  /// while rapid bursts coalesce into 50 ms frames.
+  void _scheduleDisplayPublish() {
+    _displayDirty = true;
+    if (_displayTimer != null || _displayFlushScheduled) return;
+    _displayFlushScheduled = true;
+    scheduleMicrotask(() {
+      _displayFlushScheduled = false;
+      if (!_displayDirty) return;
+      _publishDisplay(startCooldown: true);
+    });
   }
 
   AcpJsonMap output() => <String, Object?>{
@@ -1706,9 +1724,10 @@ final class _ManagedAcpTerminal {
 
   AcpJsonMap _exitStatusJson() => _exitStatus!.toJson();
 
-  void _publishDisplay() {
+  void _publishDisplay({bool startCooldown = false}) {
     _displayTimer?.cancel();
     _displayTimer = null;
+    _displayDirty = false;
     final current = display.value;
     if (current == null) return;
     final exitStatus = _exitStatus;
@@ -1721,6 +1740,14 @@ final class _ManagedAcpTerminal {
       signal: exitStatus?.signal,
       released: _released,
     );
+    if (startCooldown && exitStatus == null && !_released) {
+      _displayTimer = Timer(_displayInterval, () {
+        _displayTimer = null;
+        if (_displayDirty) {
+          _publishDisplay(startCooldown: true);
+        }
+      });
+    }
   }
 
   /// Decodes the retained output, or only its last [maxBytes] when given.

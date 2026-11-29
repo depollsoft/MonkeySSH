@@ -152,6 +152,27 @@ void registerAcpTranscriptSearchTests() {
       expect(result.capped, isTrue);
     });
 
+    test('searches tool call subject and command presentation output', () {
+      final entries = <AcpTimelineEntry>[
+        AcpToolCallEntry(
+          id: 'tool-stream',
+          toolCall: AcpToolCall(
+            id: 'cmd-1',
+            title: 'Run shell',
+            subject: 'cargo test --workspace',
+            presentation: const AcpCommandToolPresentation(
+              command: 'cargo test --workspace',
+              streamedOutput: 'compiling alpha_crate\n',
+              stderr: 'warning: beta_unused',
+            ),
+          ),
+        ),
+      ];
+      expect(searchAcpTranscript(entries, 'alpha_crate').matches, hasLength(1));
+      expect(searchAcpTranscript(entries, 'beta_unused').matches, hasLength(1));
+      expect(searchAcpTranscript(entries, 'cargo test').matches, isNotEmpty);
+    });
+
     test('finds a phrase split across virtual segments', () {
       final entries = [
         AcpUserPromptEntry(

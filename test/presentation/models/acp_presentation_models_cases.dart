@@ -5,6 +5,7 @@ import 'acp_resumable_sessions_cases.dart';
 import 'acp_slash_command_cases.dart';
 import 'acp_timeline_cases.dart';
 import 'acp_timeline_mapper_cases.dart';
+import 'acp_tool_presentation_mapper_cases.dart';
 import 'acp_transcript_markdown_cases.dart';
 import 'acp_transcript_search_cases.dart';
 import 'acp_unread_cases.dart';
@@ -16,6 +17,7 @@ void registerPresentationModelsAcpPresentationModelsTests() {
   registerAcpSlashCommandTests();
   registerAcpTimelineTests();
   registerAcpTimelineMapperTests();
+  registerAcpToolPresentationMapperTests();
   registerAcpTranscriptMarkdownTests();
   registerAcpTranscriptSearchTests();
   registerAcpUnreadTests();

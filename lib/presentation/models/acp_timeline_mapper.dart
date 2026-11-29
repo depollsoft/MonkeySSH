@@ -21,6 +21,7 @@ import '../../domain/models/acp_updates.dart' as d;
 import '../../domain/models/mcp_ui.dart';
 import '../widgets/syntax_highlight_language.dart';
 import 'acp_timeline.dart';
+import 'acp_tool_presentation_mapper.dart';
 
 /// Maximum characters of formatted tool input/output surfaced by the mapper.
 const int kAcpMapperMaxToolTextChars = 16 * 1024;
@@ -725,16 +726,21 @@ AcpToolCallEntry _mapToolCall(
   ).text;
   var contentOutputIsStructured = false;
   final visibleOutputBlocks = <String>[];
+  final rawVisibleOutputBlocks = <String>[];
   for (final text in outputBlocks) {
     final formatted = formatAcpToolPayload(text);
     contentOutputIsStructured |= formatted.isStructured;
     if (images.isEmpty || !_looksLikeSerializedImagePayload(text)) {
       visibleOutputBlocks.add(formatted.text ?? text);
+      rawVisibleOutputBlocks.add(text);
     }
   }
   if (images.isNotEmpty) {
     for (final text in outputText) {
-      if (!visibleOutputBlocks.contains(text)) visibleOutputBlocks.add(text);
+      if (!visibleOutputBlocks.contains(text)) {
+        visibleOutputBlocks.add(text);
+        rawVisibleOutputBlocks.add(text);
+      }
     }
   }
   // ACP content blocks are the adapter's user-facing result stream. Prefer
@@ -758,11 +764,63 @@ AcpToolCallEntry _mapToolCall(
   final rawOutputIsStructured = visibleOutputBlocks.isEmpty
       ? formattedOutput?.isStructured ?? false
       : contentOutputIsStructured;
-  final textualDiff = diffs.isEmpty && selectedRawOutput != null
-      ? _diffFromToolOutput(selectedRawOutput)
-      : null;
-  if (textualDiff != null) diffs.add(textualDiff);
-  final rawOutput = textualDiff == null ? selectedRawOutput : null;
+
+  final mappedKind = _mapToolKind(entry.toolKind);
+  final mappedStatus = _mapToolStatus(entry.status);
+  final resolvedName = resolveAcpToolName(entry);
+  final resolvedTitle = (entry.title?.isNotEmpty ?? false)
+      ? entry.title!
+      : entry.toolCallId;
+  final mappedLocations = <AcpToolLocation>[
+    for (final location in entry.locations)
+      AcpToolLocation(path: location.path, line: location.line),
+  ];
+  final inputMap = asToolJsonMap(entry.rawInput);
+  final outputDecoded = decodeJsonToolPayload(rawOutputForDisplay);
+  final outputMap = asToolJsonMap(outputDecoded);
+
+  final textualDiffs = diffs.isEmpty && selectedRawOutput != null
+      ? extractAcpDiffsFromText(selectedRawOutput)
+      : const <AcpDiff>[];
+  if (textualDiffs.isNotEmpty) diffs.addAll(textualDiffs);
+  if (diffs.isEmpty) {
+    final synthesized = synthesizeAcpDiffsFromRawInput(
+      rawInput: entry.rawInput,
+      inputMap: inputMap,
+      kind: mappedKind,
+      toolName: resolvedName,
+      locations: mappedLocations,
+      buildUnifiedDiff: _buildUnifiedDiff,
+    );
+    if (synthesized.isNotEmpty) diffs.addAll(synthesized);
+  }
+  final rawOutput = textualDiffs.isEmpty ? selectedRawOutput : null;
+  final terminalIdList = terminalIds.toList();
+  final subject = extractAcpToolSubject(
+    entry,
+    inputMap: inputMap,
+    diffs: diffs,
+    title: resolvedTitle,
+  );
+  final presentation = buildAcpToolPresentation(
+    entry: entry,
+    kind: mappedKind,
+    status: mappedStatus,
+    toolName: resolvedName,
+    inputMap: inputMap,
+    outputDecoded: outputDecoded,
+    outputMap: outputMap,
+    visibleOutputBlocks: rawVisibleOutputBlocks,
+    selectedRawOutput: rawOutput,
+    rawOutputIsStructured: textualDiffs.isEmpty && rawOutputIsStructured,
+    diffs: diffs,
+    locations: mappedLocations,
+    terminalIds: terminalIdList,
+    maxToolTextChars: kAcpMapperMaxToolTextChars,
+  );
+  final isStreaming =
+      mappedStatus == AcpToolStatus.pending ||
+      mappedStatus == AcpToolStatus.running;
 
   return AcpToolCallEntry(
     id: acpPresentationEntryId(entry),
@@ -771,23 +829,24 @@ AcpToolCallEntry _mapToolCall(
     sessionId: d.acpChildSessionId(entry.parentToolCallId),
     toolCall: AcpToolCall(
       id: entry.toolCallId,
-      title: (entry.title?.isNotEmpty ?? false)
-          ? entry.title!
-          : entry.toolCallId,
-      kind: _mapToolKind(entry.toolKind),
-      status: _mapToolStatus(entry.status),
+      title: resolvedTitle,
+      kind: mappedKind,
+      status: mappedStatus,
       rawInput: rawInput,
       rawOutput: rawOutput,
-      rawOutputIsStructured: textualDiff == null && rawOutputIsStructured,
-      name: entry.name,
+      rawOutputIsStructured: textualDiffs.isEmpty && rawOutputIsStructured,
+      name: resolvedName,
+      subject: subject,
+      startedAt: entry.startedAt,
+      updatedAt: entry.updatedAt,
+      completedAt: entry.completedAt,
+      isStreaming: isStreaming,
+      presentation: presentation,
       resources: resources,
       mcpUiAttachments: mcpUiAttachments,
-      terminalIds: terminalIds.toList(),
+      terminalIds: terminalIdList,
       omittedTerminalCount: omittedTerminalIds.length,
-      locations: [
-        for (final location in entry.locations)
-          AcpToolLocation(path: location.path, line: location.line),
-      ],
+      locations: mappedLocations,
       diffs: diffs,
       images: images,
       audio: audio,
@@ -1297,25 +1356,6 @@ final class _YamlLikeToolPayloadWriter {
     }
     return text;
   }
-}
-
-AcpDiff? _diffFromToolOutput(String output) {
-  if (!RegExp(r'^@@\s', multiLine: true).hasMatch(output) ||
-      !RegExp(r'^---\s', multiLine: true).hasMatch(output) ||
-      !RegExp(r'^\+\+\+\s', multiLine: true).hasMatch(output)) {
-    return null;
-  }
-  String? path;
-  final newFile = RegExp(
-    r'^\+\+\+\s+(?:b/)?(.+)$',
-    multiLine: true,
-  ).firstMatch(output)?.group(1)?.trim();
-  if (newFile != null && newFile != '/dev/null') path = newFile;
-  path ??= RegExp(
-    r'^diff --git\s+a/(.+?)\s+b/',
-    multiLine: true,
-  ).firstMatch(output)?.group(1)?.trim();
-  return AcpDiff(path: path ?? 'changes', unifiedDiff: output);
 }
 
 String _buildUnifiedDiff({

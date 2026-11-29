@@ -15,6 +15,10 @@ import 'mcp_ui.dart';
 /// with an ACP `tool_call`.
 const String kAcpSyntheticMcpUiToolCallPrefix = 'mcp-ui-';
 
+/// Maximum UTF-16 code units retained in [AcpToolCallEntry.streamedTerminalOutput]
+/// when accumulating incremental `_meta.terminal_output` chunks.
+const int kAcpToolStreamedOutputMaxChars = 64 * 1024;
+
 /// Bounds applied to a single session's in-memory [AcpTimeline].
 ///
 /// These limits exist purely to cap memory: a long-running or replayed
@@ -291,6 +295,16 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     this.isSubagent = false,
     AcpJsonMap meta = const <String, Object?>{},
     List<McpUiAttachment> mcpUiAttachments = const <McpUiAttachment>[],
+    this.startedAt,
+    this.updatedAt,
+    this.completedAt,
+    this.streamUpdateCount = 0,
+    this.streamedTerminalOutput,
+    this.streamedTerminalOutputTruncated = false,
+    this.streamedTerminalId,
+    this.streamedTerminalCwd,
+    this.streamedTerminalExitCode,
+    this.streamedTerminalSignal,
   }) : content = List<AcpToolContent>.unmodifiable(content),
        locations = List<AcpToolLocation>.unmodifiable(locations),
        meta = meta.isEmpty
@@ -341,6 +355,46 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   /// call.
   final List<McpUiAttachment> mcpUiAttachments;
 
+  /// When this tool call was first observed active live, or `null` for
+  /// replayed history or single-frame already-terminal updates.
+  final DateTime? startedAt;
+
+  /// When this tool call last received a live update, or `null` for replay.
+  final DateTime? updatedAt;
+
+  /// When this tool call transitioned to a terminal state live, or `null`
+  /// while active or for replayed history.
+  final DateTime? completedAt;
+
+  /// Monotonic count of merged updates observed for this tool call.
+  final int streamUpdateCount;
+
+  /// Bounded tail of incremental `_meta.terminal_output` chunks streamed by
+  /// adapters that support the `terminal_output` capability (never logged).
+  final String? streamedTerminalOutput;
+
+  /// Whether earlier characters were dropped from [streamedTerminalOutput].
+  final bool streamedTerminalOutputTruncated;
+
+  /// Agent-reported terminal identifier from `_meta.terminal_info`,
+  /// `_meta.terminal_output`, or `_meta.terminal_exit`.
+  final String? streamedTerminalId;
+
+  /// Working directory reported by `_meta.terminal_info` (never logged).
+  final String? streamedTerminalCwd;
+
+  /// Exit code reported by `_meta.terminal_exit`.
+  final int? streamedTerminalExitCode;
+
+  /// Signal reported by `_meta.terminal_exit`.
+  final String? streamedTerminalSignal;
+
+  /// Whether this entry has live streaming output (either accumulated via
+  /// `_meta.terminal_output` or bound to a client-managed terminal).
+  bool get hasLiveOutput =>
+      (streamedTerminalOutput?.isNotEmpty ?? false) ||
+      content.any((item) => item is AcpToolTerminal);
+
   /// Whether this entry was synthesized from an uncorrelated
   /// `monkeyssh/mcp_ui/tool_event` notification.
   bool get isSyntheticMcpUi =>
@@ -350,8 +404,13 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   ///
   /// Content, locations, input, and output are treated as complete
   /// replacements per the ACP tool-call-update semantics; unspecified fields
-  /// retain their previous value.
-  AcpToolCallEntry merge(AcpToolCallUpdate update, {String? child}) {
+  /// retain their previous value. Incremental `_meta.terminal_output` chunks
+  /// are accumulated into [streamedTerminalOutput] rather than overwritten.
+  AcpToolCallEntry merge(
+    AcpToolCallUpdate update, {
+    String? child,
+    DateTime? timestamp,
+  }) {
     final nextTitle = update.title ?? title;
     final nextName = update.name ?? name;
     final nextStatus = update.status ?? status;
@@ -363,9 +422,48 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
         : List<AcpToolLocation>.unmodifiable(update.locations!);
     final nextRawInput = update.rawInput ?? rawInput;
     final nextRawOutput = update.rawOutput ?? rawOutput;
-    final nextMeta = update.meta.isEmpty
-        ? meta
-        : <String, Object?>{...meta, ...update.meta};
+
+    final terminalDelta = _extractTerminalMetaDelta(update.meta);
+    var nextStreamedOutput = streamedTerminalOutput;
+    var nextStreamedTruncated = streamedTerminalOutputTruncated;
+    if (terminalDelta.outputChunk case final chunk? when chunk.isNotEmpty) {
+      final combined = nextStreamedOutput == null
+          ? chunk
+          : '$nextStreamedOutput$chunk';
+      if (combined.length > kAcpToolStreamedOutputMaxChars) {
+        nextStreamedOutput = _tailSubstring(
+          combined,
+          kAcpToolStreamedOutputMaxChars,
+        );
+        nextStreamedTruncated = true;
+      } else {
+        nextStreamedOutput = combined;
+      }
+    }
+    final nextStreamedTerminalId =
+        terminalDelta.terminalId ?? streamedTerminalId;
+    final nextStreamedCwd = terminalDelta.cwd ?? streamedTerminalCwd;
+    final nextStreamedExitCode =
+        terminalDelta.exitCode ?? streamedTerminalExitCode;
+    final nextStreamedSignal = terminalDelta.signal ?? streamedTerminalSignal;
+
+    final nextMeta = _mergeToolMeta(meta, update.meta);
+
+    final isTerminal = _isTerminalToolStatus(nextStatus);
+    var nextStartedAt = startedAt;
+    var nextUpdatedAt = updatedAt;
+    var nextCompletedAt = completedAt;
+    if (timestamp != null) {
+      nextUpdatedAt = timestamp;
+      if (nextStartedAt == null) {
+        if (!isTerminal) {
+          nextStartedAt = timestamp;
+        }
+      } else if (isTerminal && nextCompletedAt == null) {
+        nextCompletedAt = timestamp;
+      }
+    }
+
     final isCancelled =
         nextStatus == AcpToolStatus.cancelled ||
         nextStatus == AcpToolStatus.failed;
@@ -406,6 +504,16 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       isSubagent: isSubagent || _claudeSubagent(update.meta),
       meta: nextMeta,
       mcpUiAttachments: mergedAttachments,
+      startedAt: nextStartedAt,
+      updatedAt: nextUpdatedAt,
+      completedAt: nextCompletedAt,
+      streamUpdateCount: streamUpdateCount + 1,
+      streamedTerminalOutput: nextStreamedOutput,
+      streamedTerminalOutputTruncated: nextStreamedTruncated,
+      streamedTerminalId: nextStreamedTerminalId,
+      streamedTerminalCwd: nextStreamedCwd,
+      streamedTerminalExitCode: nextStreamedExitCode,
+      streamedTerminalSignal: nextStreamedSignal,
     );
   }
 
@@ -431,6 +539,16 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     isSubagent: isSubagent,
     meta: meta,
     mcpUiAttachments: attachments,
+    startedAt: startedAt,
+    updatedAt: updatedAt,
+    completedAt: completedAt,
+    streamUpdateCount: streamUpdateCount,
+    streamedTerminalOutput: streamedTerminalOutput,
+    streamedTerminalOutputTruncated: streamedTerminalOutputTruncated,
+    streamedTerminalId: streamedTerminalId,
+    streamedTerminalCwd: streamedTerminalCwd,
+    streamedTerminalExitCode: streamedTerminalExitCode,
+    streamedTerminalSignal: streamedTerminalSignal,
   );
 
   @override
@@ -443,10 +561,21 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
           name == other.name &&
           toolKind == other.toolKind &&
           status == other.status &&
-          rawInput == other.rawInput &&
-          rawOutput == other.rawOutput &&
+          const DeepCollectionEquality().equals(rawInput, other.rawInput) &&
+          const DeepCollectionEquality().equals(rawOutput, other.rawOutput) &&
           parentToolCallId == other.parentToolCallId &&
           isSubagent == other.isSubagent &&
+          startedAt == other.startedAt &&
+          updatedAt == other.updatedAt &&
+          completedAt == other.completedAt &&
+          streamUpdateCount == other.streamUpdateCount &&
+          streamedTerminalOutput == other.streamedTerminalOutput &&
+          streamedTerminalOutputTruncated ==
+              other.streamedTerminalOutputTruncated &&
+          streamedTerminalId == other.streamedTerminalId &&
+          streamedTerminalCwd == other.streamedTerminalCwd &&
+          streamedTerminalExitCode == other.streamedTerminalExitCode &&
+          streamedTerminalSignal == other.streamedTerminalSignal &&
           const DeepCollectionEquality().equals(meta, other.meta) &&
           const ListEquality<McpUiAttachment>().equals(
             mcpUiAttachments,
@@ -466,14 +595,26 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     name,
     toolKind,
     status,
-    rawInput,
-    rawOutput,
+    const DeepCollectionEquality().hash(rawInput),
+    const DeepCollectionEquality().hash(rawOutput),
     parentToolCallId,
     isSubagent,
-    const DeepCollectionEquality().hash(meta),
-    const ListEquality<McpUiAttachment>().hash(mcpUiAttachments),
-    const ListEquality<AcpToolContent>().hash(content),
-    const ListEquality<AcpToolLocation>().hash(locations),
+    startedAt,
+    updatedAt,
+    completedAt,
+    streamUpdateCount,
+    streamedTerminalOutput,
+    streamedTerminalOutputTruncated,
+    Object.hash(
+      streamedTerminalId,
+      streamedTerminalCwd,
+      streamedTerminalExitCode,
+      streamedTerminalSignal,
+      const DeepCollectionEquality().hash(meta),
+      const ListEquality<McpUiAttachment>().hash(mcpUiAttachments),
+      const ListEquality<AcpToolContent>().hash(content),
+      const ListEquality<AcpToolLocation>().hash(locations),
+    ),
   );
 }
 
@@ -757,6 +898,10 @@ int _approximateToolCallBytes(AcpToolCallEntry entry) {
       (entry.parentToolCallId?.length ?? 0) +
       _utf8ByteLength(entry.title ?? '') +
       _utf8ByteLength(entry.name ?? '') +
+      _utf8ByteLength(entry.streamedTerminalOutput ?? '') +
+      _utf8ByteLength(entry.streamedTerminalId ?? '') +
+      _utf8ByteLength(entry.streamedTerminalCwd ?? '') +
+      _utf8ByteLength(entry.streamedTerminalSignal ?? '') +
       _approximateJsonBytes(entry.rawInput) +
       _approximateJsonBytes(entry.rawOutput) +
       (entry.meta.isEmpty ? 0 : _approximateJsonBytes(entry.meta));
@@ -822,14 +967,20 @@ class AcpTimelineBuilder {
   AcpTimelineBuilder({
     AcpTimelineLimits limits = const AcpTimelineLimits(),
     Map<String, AcpToolCallEntry> toolCallDefaults = const {},
+    DateTime Function()? clock,
+    bool recordTimestamps = true,
   }) : _limits = limits,
-       _toolCallDefaults = Map.of(toolCallDefaults);
+       _toolCallDefaults = Map.of(toolCallDefaults),
+       _clock = clock ?? DateTime.now,
+       _recordTimestamps = recordTimestamps;
 
   final AcpTimelineLimits _limits;
   final Object _source = Object();
   final List<AcpTimelineEntry> _entries = <AcpTimelineEntry>[];
   final Map<String, int> _toolCallIndex = <String, int>{};
   final Map<String, AcpToolCallEntry> _toolCallDefaults;
+  final DateTime Function() _clock;
+  final bool _recordTimestamps;
   int _nextOrder = 0;
   final _openMessages = <String?, ({int index, int order, bool plain})>{};
   int? _lastChunkOrder;
@@ -928,10 +1079,13 @@ class AcpTimelineBuilder {
   /// A caller accumulating an unpublished replay can set [createSnapshot] to
   /// false and call [snapshot] once at its publication boundary. This avoids
   /// copying the growing bounded entry list for every historical wire chunk.
+  /// Set [recordTimestamps] to false during history replay so historical tool
+  /// calls do not receive synthetic live durations.
   AcpTimeline? apply(
     AcpSessionUpdate update, {
     bool createSnapshot = true,
     String? childSessionId,
+    bool? recordTimestamps,
   }) {
     switch (update) {
       case AcpContentChunkUpdate():
@@ -939,7 +1093,11 @@ class AcpTimelineBuilder {
         _enforceLimits();
         return createSnapshot ? snapshot() : null;
       case AcpToolCallUpdate():
-        _applyToolCall(update, child: childSessionId);
+        _applyToolCall(
+          update,
+          child: childSessionId,
+          timestamp: (recordTimestamps ?? _recordTimestamps) ? _clock() : null,
+        );
         _enforceLimits();
         return createSnapshot ? snapshot() : null;
       case AcpActivityUpdate():
@@ -1146,6 +1304,17 @@ class AcpTimelineBuilder {
       isSubagent: defaults?.isSubagent ?? false,
       meta: defaults?.meta ?? const <String, Object?>{},
       mcpUiAttachments: defaults?.mcpUiAttachments ?? const <McpUiAttachment>[],
+      startedAt: defaults?.startedAt,
+      updatedAt: defaults?.updatedAt,
+      completedAt: defaults?.completedAt,
+      streamUpdateCount: defaults?.streamUpdateCount ?? 0,
+      streamedTerminalOutput: defaults?.streamedTerminalOutput,
+      streamedTerminalOutputTruncated:
+          defaults?.streamedTerminalOutputTruncated ?? false,
+      streamedTerminalId: defaults?.streamedTerminalId,
+      streamedTerminalCwd: defaults?.streamedTerminalCwd,
+      streamedTerminalExitCode: defaults?.streamedTerminalExitCode,
+      streamedTerminalSignal: defaults?.streamedTerminalSignal,
     );
   }
 
@@ -1365,7 +1534,11 @@ class AcpTimelineBuilder {
   int get _maxCoalescedTextChars =>
       math.min(4 * 1024, _limits.maxEntryBytes ~/ 4);
 
-  void _applyToolCall(AcpToolCallUpdate update, {String? child}) {
+  void _applyToolCall(
+    AcpToolCallUpdate update, {
+    String? child,
+    DateTime? timestamp,
+  }) {
     final id = acpScopedToolId(child, update.toolCallId);
     if (update.toolCallId.isEmpty) return;
     if (child == null) _clearPendingUserEcho();
@@ -1373,7 +1546,11 @@ class AcpTimelineBuilder {
     if (existingIndex != null && existingIndex < _entries.length) {
       final existing = _entries[existingIndex];
       if (existing is AcpToolCallEntry) {
-        final merged = existing.merge(update, child: child);
+        final merged = existing.merge(
+          update,
+          child: child,
+          timestamp: timestamp,
+        );
         final absorbed = child == null
             ? _absorbMatchingSyntheticMcpUi(merged)
             : merged;
@@ -1385,7 +1562,10 @@ class AcpTimelineBuilder {
       }
     }
     final order = _nextOrder++;
-    final merged = _newToolCall(id, order).merge(update, child: child);
+    final merged = _newToolCall(
+      id,
+      order,
+    ).merge(update, child: child, timestamp: timestamp);
     final absorbed = child == null
         ? _absorbMatchingSyntheticMcpUi(merged)
         : merged;
@@ -1666,11 +1846,10 @@ class AcpTimelineBuilder {
       return entry;
     }
     _overflowed = true;
-    final rawInput = entry.rawInput == null ? null : const {'_truncated': true};
-    final rawOutput = entry.rawOutput == null
-        ? null
-        : const {'_truncated': true};
-    final boundedMeta = _boundedToolMeta(entry.meta);
+    final boundedMeta = _boundedToolMeta(
+      entry.meta,
+      maxBytes: math.min(4096, budget ~/ 4),
+    );
     final keptAttachments = <McpUiAttachment>[];
     var attachmentBudget = math.min(
       _limits.maxTotalBytes,
@@ -1687,16 +1866,20 @@ class AcpTimelineBuilder {
       0,
       (sum, a) => sum + a.approximateBytes,
     );
-    var remaining = math.max(
-      0,
-      budget -
-          entry.toolCallId.length -
-          (entry.parentToolCallId?.length ?? 0) -
-          _approximateJsonBytes(rawInput) -
-          _approximateJsonBytes(rawOutput) -
-          (boundedMeta.isEmpty ? 0 : _approximateJsonBytes(boundedMeta)) -
-          keptAttachmentsBytes,
-    );
+    final streamedId = entry.streamedTerminalId;
+    final streamedCwd = entry.streamedTerminalCwd;
+    final streamedSignal = entry.streamedTerminalSignal;
+    final fixedBytes =
+        entry.toolCallId.length +
+        (entry.parentToolCallId?.length ?? 0) +
+        _utf8ByteLength(streamedId ?? '') +
+        _utf8ByteLength(streamedCwd ?? '') +
+        _utf8ByteLength(streamedSignal ?? '') +
+        (boundedMeta.isEmpty ? 0 : _approximateJsonBytes(boundedMeta)) +
+        keptAttachmentsBytes +
+        // Reserve baseline null-field cost (4 bytes each for rawInput/rawOutput).
+        8;
+    var remaining = math.max(0, budget - fixedBytes);
     var title = entry.title;
     if (title != null) {
       final titleBudget = math.min(remaining, 256);
@@ -1713,8 +1896,8 @@ class AcpTimelineBuilder {
       }
       remaining -= utf8.encode(name).length;
     }
-    // Terminal references and diffs are what the row renders once the raw
-    // payload is gone, so admit them before bulkier content blocks. Kept
+    // Terminal references and diffs are what the row renders once oversized raw
+    // payloads are trimmed, so admit them before bulkier content blocks. Kept
     // items stay in their original order.
     final byCost = List<int>.generate(entry.content.length, (i) => i)
       ..sort((a, b) {
@@ -1737,6 +1920,47 @@ class AcpTimelineBuilder {
       locations.add(location);
       remaining -= bytes;
     }
+
+    // Distribute the remaining entry budget across streamed terminal output,
+    // rawInput (head-preserving structured truncation), and rawOutput
+    // (tail-preserving structured truncation) so structured keys stay intact.
+    final payloadParts =
+        (entry.streamedTerminalOutput != null ? 1 : 0) +
+        (entry.rawInput != null ? 1 : 0) +
+        (entry.rawOutput != null ? 1 : 0);
+    var remainingParts = payloadParts;
+
+    var streamedOutput = entry.streamedTerminalOutput;
+    var streamedTruncated = entry.streamedTerminalOutputTruncated;
+    if (streamedOutput != null) {
+      final share = remainingParts > 0 ? remaining ~/ remainingParts : 0;
+      remainingParts--;
+      if (_utf8ByteLength(streamedOutput) > share) {
+        streamedOutput = _truncateUtf8String(
+          streamedOutput,
+          share,
+          keepTail: true,
+        );
+        streamedTruncated = true;
+      }
+      remaining = math.max(0, remaining - _utf8ByteLength(streamedOutput));
+    }
+
+    var rawInput = entry.rawInput;
+    if (rawInput != null) {
+      final share = (remainingParts > 0 ? remaining ~/ remainingParts : 0) + 4;
+      remainingParts--;
+      rawInput = _boundStructuredToolPayload(rawInput, share, keepTail: false);
+      final used = math.max(0, _approximateJsonBytes(rawInput) - 4);
+      remaining = math.max(0, remaining - used);
+    }
+
+    var rawOutput = entry.rawOutput;
+    if (rawOutput != null) {
+      final share = remaining + 4;
+      rawOutput = _boundStructuredToolPayload(rawOutput, share, keepTail: true);
+    }
+
     return AcpToolCallEntry(
       toolCallId: entry.toolCallId,
       order: entry.order,
@@ -1755,6 +1979,16 @@ class AcpTimelineBuilder {
       isSubagent: entry.isSubagent,
       meta: boundedMeta,
       mcpUiAttachments: keptAttachments,
+      startedAt: entry.startedAt,
+      updatedAt: entry.updatedAt,
+      completedAt: entry.completedAt,
+      streamUpdateCount: entry.streamUpdateCount,
+      streamedTerminalOutput: streamedOutput,
+      streamedTerminalOutputTruncated: streamedTruncated,
+      streamedTerminalId: streamedId,
+      streamedTerminalCwd: streamedCwd,
+      streamedTerminalExitCode: entry.streamedTerminalExitCode,
+      streamedTerminalSignal: streamedSignal,
     );
   }
 
@@ -1845,12 +2079,292 @@ bool _isMcpUiToolContent(AcpToolContent item) =>
     item.content is AcpResourceContent &&
     isMcpUiEmbeddedResource((item.content as AcpResourceContent).resource);
 
-AcpJsonMap _boundedToolMeta(AcpJsonMap meta) {
-  if (meta.isEmpty) return const <String, Object?>{};
-  if (_approximateJsonBytes(meta) <= 4096) return meta;
+AcpJsonMap _boundedToolMeta(AcpJsonMap meta, {int maxBytes = 4096}) {
+  if (meta.isEmpty || maxBytes <= 2) return const <String, Object?>{};
+  if (_approximateJsonBytes(meta) <= maxBytes) return meta;
+  final preserved = <String, Object?>{};
+  for (final key in const <String>[
+    'claudeCode',
+    'terminal_info',
+    'terminal_exit',
+  ]) {
+    final value = meta[key];
+    if (value == null) continue;
+    final candidate = <String, Object?>{...preserved, key: value};
+    if (_approximateJsonBytes(candidate) <= maxBytes) {
+      preserved[key] = value;
+    }
+  }
   final toolMeta = McpUiToolMeta.tryFromMeta(meta);
-  if (toolMeta == null) return const <String, Object?>{};
-  return AcpJson.immutableObject(<String, Object?>{'ui': toolMeta.toJson()});
+  if (toolMeta != null) {
+    final candidate = <String, Object?>{...preserved, 'ui': toolMeta.toJson()};
+    if (_approximateJsonBytes(candidate) <= maxBytes) {
+      preserved['ui'] = toolMeta.toJson();
+    }
+  }
+  return preserved.isEmpty
+      ? const <String, Object?>{}
+      : AcpJson.immutableObject(preserved);
+}
+
+bool _isTerminalToolStatus(AcpToolStatus? status) =>
+    status == AcpToolStatus.completed ||
+    status == AcpToolStatus.failed ||
+    status == AcpToolStatus.cancelled;
+
+({
+  String? terminalId,
+  String? cwd,
+  String? outputChunk,
+  int? exitCode,
+  String? signal,
+})
+_extractTerminalMetaDelta(AcpJsonMap meta) {
+  if (meta.isEmpty) {
+    return (
+      terminalId: null,
+      cwd: null,
+      outputChunk: null,
+      exitCode: null,
+      signal: null,
+    );
+  }
+  String? terminalId;
+  String? cwd;
+  String? outputChunk;
+  int? exitCode;
+  String? signal;
+
+  final info = AcpJson.objectField(meta, 'terminal_info');
+  if (info != null) {
+    terminalId ??=
+        AcpJson.identifier(info, 'terminal_id') ??
+        AcpJson.identifier(info, 'terminalId');
+    final infoCwd = AcpJson.string(info, 'cwd');
+    if (infoCwd != null && infoCwd.isNotEmpty) cwd = infoCwd;
+  }
+
+  final output =
+      AcpJson.objectField(meta, 'terminal_output') ??
+      AcpJson.objectField(meta, 'terminal_output_delta');
+  if (output != null) {
+    terminalId ??=
+        AcpJson.identifier(output, 'terminal_id') ??
+        AcpJson.identifier(output, 'terminalId');
+    final data = AcpJson.string(output, 'data');
+    if (data != null && data.isNotEmpty) outputChunk = data;
+  }
+
+  final exit = AcpJson.objectField(meta, 'terminal_exit');
+  if (exit != null) {
+    terminalId ??=
+        AcpJson.identifier(exit, 'terminal_id') ??
+        AcpJson.identifier(exit, 'terminalId');
+    exitCode =
+        AcpJson.integer(exit, 'exit_code') ?? AcpJson.integer(exit, 'exitCode');
+    final exitSignal = AcpJson.string(exit, 'signal');
+    if (exitSignal != null && exitSignal.isNotEmpty) signal = exitSignal;
+  }
+
+  return (
+    terminalId: terminalId,
+    cwd: cwd,
+    outputChunk: outputChunk,
+    exitCode: exitCode,
+    signal: signal,
+  );
+}
+
+AcpJsonMap _mergeToolMeta(AcpJsonMap existing, AcpJsonMap incoming) {
+  if (incoming.isEmpty) return existing;
+  final merged = <String, Object?>{...existing};
+  for (final entry in incoming.entries) {
+    // Incremental terminal_output chunks are accumulated in
+    // AcpToolCallEntry.streamedTerminalOutput; omit the raw chunk here so
+    // meta stays small and never overwrites/duplicates streaming data.
+    if (entry.key == 'terminal_output' ||
+        entry.key == 'terminal_output_delta') {
+      continue;
+    }
+    merged[entry.key] = entry.value;
+  }
+  return merged;
+}
+
+/// Returns the last [maxCodeUnits] UTF-16 code units of [value] without
+/// splitting a surrogate pair at the leading boundary.
+String _tailSubstring(String value, int maxCodeUnits) {
+  if (value.length <= maxCodeUnits) return value;
+  var start = value.length - maxCodeUnits;
+  if (start > 0 &&
+      start < value.length &&
+      (value.codeUnitAt(start) & 0xFC00) == 0xDC00) {
+    start++;
+  }
+  return value.substring(start);
+}
+
+/// Returns a prefix or suffix of [value] whose UTF-8 length fits [maxBytes],
+/// never splitting UTF-16 surrogate pairs.
+String _truncateUtf8String(
+  String value,
+  int maxBytes, {
+  required bool keepTail,
+}) {
+  if (maxBytes <= 0 || value.isEmpty) return '';
+  if (_utf8ByteLength(value) <= maxBytes) return value;
+  const marker = '…';
+  final markerBytes = _utf8ByteLength(marker);
+  if (maxBytes <= markerBytes) return '';
+  final bodyBudget = maxBytes - markerBytes;
+  final bytes = utf8.encode(value);
+  if (keepTail) {
+    var start = math.max(0, bytes.length - bodyBudget);
+    while (start < bytes.length && (bytes[start] & 0xC0) == 0x80) {
+      start++;
+    }
+    return '$marker${utf8.decode(bytes.sublist(start), allowMalformed: true)}';
+  }
+  var end = math.min(bytes.length, bodyBudget);
+  while (end > 0 && (bytes[end - 1] & 0xC0) == 0x80) {
+    end--;
+  }
+  if (end > 0 && end < bytes.length && (bytes[end - 1] & 0xC0) == 0xC0) {
+    end--;
+  }
+  return '${utf8.decode(bytes.sublist(0, end), allowMalformed: true)}$marker';
+}
+
+/// Bounds a raw tool input/output payload to fit within [maxBytes] while
+/// preserving structured keys and bounded heads/tails of large fields instead
+/// of discarding the entire object.
+Object? _boundStructuredToolPayload(
+  Object? payload,
+  int maxBytes, {
+  required bool keepTail,
+}) {
+  if (payload == null) return null;
+  if (_approximateJsonBytes(payload) <= maxBytes) return payload;
+  if (maxBytes < 20) return null;
+  if (payload is String) {
+    final truncated = _truncateJsonString(
+      payload,
+      maxBytes,
+      keepTail: keepTail,
+    );
+    return truncated.isEmpty ? const {'_truncated': true} : truncated;
+  }
+  if (payload is Map) {
+    final result = <String, Object?>{};
+    // Reserve space for `{"_truncated":true}` framing overhead.
+    var remaining = maxBytes - 20;
+    // Retain small scalar metadata fields first (command, path, exitCode, etc.)
+    // so key context always survives oversized stdout/content fields.
+    final entries = payload.entries.toList(growable: false);
+    final scalarFirst = <MapEntry<Object?, Object?>>[];
+    final larger = <MapEntry<Object?, Object?>>[];
+    for (final entry in entries) {
+      final value = entry.value;
+      if (value == null ||
+          value is num ||
+          value is bool ||
+          (value is String && value.length <= 256)) {
+        scalarFirst.add(entry);
+      } else {
+        larger.add(entry);
+      }
+    }
+    for (final entry in scalarFirst) {
+      final key = entry.key.toString();
+      final keyBytes = _jsonStringUtf8ByteLength(key) + 2;
+      final valueBytes = _approximateJsonBytes(entry.value);
+      if (keyBytes + valueBytes <= remaining) {
+        result[key] = entry.value;
+        remaining -= keyBytes + valueBytes;
+      }
+    }
+    var remainingLarge = larger.length;
+    for (final entry in larger) {
+      final key = entry.key.toString();
+      final keyBytes = _jsonStringUtf8ByteLength(key) + 2;
+      final share = remainingLarge > 0 ? remaining ~/ remainingLarge : 0;
+      remainingLarge--;
+      final valueBudget = share - keyBytes;
+      if (valueBudget <= 8) continue;
+      final value = entry.value;
+      final Object? boundedValue;
+      if (value is String) {
+        final isOutputField = const {
+          'stdout',
+          'stderr',
+          'output',
+          'text',
+          'content',
+        }.contains(key.toLowerCase());
+        boundedValue = _truncateJsonString(
+          value,
+          valueBudget,
+          keepTail: keepTail && isOutputField,
+        );
+      } else {
+        boundedValue = _boundStructuredToolPayload(
+          value,
+          valueBudget,
+          keepTail: keepTail,
+        );
+      }
+      if (boundedValue == null) continue;
+      final used = keyBytes + _approximateJsonBytes(boundedValue);
+      if (used <= remaining) {
+        result[key] = boundedValue;
+        remaining -= used;
+      }
+    }
+    result['_truncated'] = true;
+    if (_approximateJsonBytes(result) <= maxBytes) {
+      return Map<String, Object?>.unmodifiable(result);
+    }
+    return const {'_truncated': true};
+  }
+  if (payload is List) {
+    final result = <Object?>[];
+    var remaining = maxBytes - 4;
+    final items = keepTail ? payload.reversed : payload;
+    for (final item in items) {
+      if (remaining <= 16) break;
+      final boundedItem = _boundStructuredToolPayload(
+        item,
+        math.min(remaining - 2, maxBytes ~/ 2),
+        keepTail: keepTail,
+      );
+      if (boundedItem == null) continue;
+      final cost = _approximateJsonBytes(boundedItem) + 1;
+      if (cost > remaining) break;
+      result.add(boundedItem);
+      remaining -= cost;
+    }
+    if (result.isEmpty) return const {'_truncated': true};
+    final ordered = keepTail ? result.reversed.toList() : result;
+    return List<Object?>.unmodifiable(ordered);
+  }
+  return const {'_truncated': true};
+}
+
+String _truncateJsonString(
+  String value,
+  int maxJsonBytes, {
+  required bool keepTail,
+}) {
+  if (_jsonStringUtf8ByteLength(value) <= maxJsonBytes) return value;
+  var budget = math.max(0, maxJsonBytes - 2);
+  while (budget > 3) {
+    final candidate = _truncateUtf8String(value, budget, keepTail: keepTail);
+    final actual = _jsonStringUtf8ByteLength(candidate);
+    if (actual <= maxJsonBytes) return candidate;
+    final excess = actual - maxJsonBytes;
+    budget = math.max(0, budget - math.max(excess, 4));
+  }
+  return '';
 }
 
 AcpToolStatus _mcpUiStatusForEvent(McpUiToolEvent event) =>

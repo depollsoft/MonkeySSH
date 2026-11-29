@@ -584,6 +584,392 @@ class AcpDiff extends Equatable {
   List<Object?> get props => [path, unifiedDiff, oldText, newText];
 }
 
+/// Typed, structured presentation payload for an [AcpToolCall].
+@immutable
+sealed class AcpToolPresentation extends Equatable {
+  /// Creates a tool presentation.
+  const AcpToolPresentation();
+}
+
+/// Shell / command execution tool presentation (e.g. Bash, shell, run_command).
+final class AcpCommandToolPresentation extends AcpToolPresentation {
+  /// Creates a command tool presentation.
+  const AcpCommandToolPresentation({
+    this.command,
+    this.cwd,
+    this.description,
+    this.terminalId,
+    this.streamedOutput,
+    this.stdout,
+    this.stderr,
+    this.exitCode,
+    this.signal,
+    this.interrupted = false,
+    this.isLiveOutput = false,
+    this.outputTruncated = false,
+  });
+
+  /// Command line executed by the tool (never logged).
+  final String? command;
+
+  /// Working directory for the command, when reported (never logged).
+  final String? cwd;
+
+  /// Short human-readable intent/description supplied alongside the command.
+  final String? description;
+
+  /// Terminal identifier when backed by a client or agent terminal stream.
+  final String? terminalId;
+
+  /// Incremental output streamed via `_meta.terminal_output` or live updates
+  /// (never logged).
+  final String? streamedOutput;
+
+  /// Standard output reported by the tool (never logged).
+  final String? stdout;
+
+  /// Standard error reported by the tool (never logged).
+  final String? stderr;
+
+  /// Process exit code, when reported.
+  final int? exitCode;
+
+  /// Termination signal name, when reported.
+  final String? signal;
+
+  /// Whether the command was interrupted.
+  final bool interrupted;
+
+  /// Whether output is actively streaming.
+  final bool isLiveOutput;
+
+  /// Whether earlier output was dropped to stay within memory limits.
+  final bool outputTruncated;
+
+  /// Primary output text when rendering a single terminal pane: prefers
+  /// [streamedOutput], then [stdout].
+  String? get primaryOutput => (streamedOutput?.isNotEmpty ?? false)
+      ? streamedOutput
+      : (stdout?.isNotEmpty ?? false)
+      ? stdout
+      : null;
+
+  @override
+  List<Object?> get props => [
+    command,
+    cwd,
+    description,
+    terminalId,
+    streamedOutput,
+    stdout,
+    stderr,
+    exitCode,
+    signal,
+    interrupted,
+    isLiveOutput,
+    outputTruncated,
+  ];
+}
+
+/// File edit / write / patch tool presentation.
+final class AcpEditToolPresentation extends AcpToolPresentation {
+  /// Creates an edit tool presentation.
+  AcpEditToolPresentation({
+    required List<AcpDiff> diffs,
+    this.addedLines = 0,
+    this.removedLines = 0,
+    this.isNewFile = false,
+    this.filePath,
+  }) : diffs = List.unmodifiable(diffs);
+
+  /// Unified diffs associated with this edit.
+  final List<AcpDiff> diffs;
+
+  /// Total added lines across [diffs].
+  final int addedLines;
+
+  /// Total removed lines across [diffs].
+  final int removedLines;
+
+  /// Whether this edit creates a new file.
+  final bool isNewFile;
+
+  /// Primary target file path, when known (never logged).
+  final String? filePath;
+
+  @override
+  List<Object?> get props => [
+    diffs,
+    addedLines,
+    removedLines,
+    isNewFile,
+    filePath,
+  ];
+}
+
+/// File read / view tool presentation.
+final class AcpReadToolPresentation extends AcpToolPresentation {
+  /// Creates a read tool presentation.
+  const AcpReadToolPresentation({
+    this.filePath,
+    this.startLine,
+    this.endLine,
+    this.totalLines,
+    this.language,
+    this.content,
+    this.truncated = false,
+  });
+
+  /// File path being read (never logged).
+  final String? filePath;
+
+  /// First 1-based line shown, when known.
+  final int? startLine;
+
+  /// Last 1-based line shown, when known.
+  final int? endLine;
+
+  /// Total line count, when known.
+  final int? totalLines;
+
+  /// Highlight language identifier derived from [filePath], if any.
+  final String? language;
+
+  /// Bounded file text returned by the read (never logged).
+  final String? content;
+
+  /// Whether [content] was truncated.
+  final bool truncated;
+
+  @override
+  List<Object?> get props => [
+    filePath,
+    startLine,
+    endLine,
+    totalLines,
+    language,
+    content,
+    truncated,
+  ];
+}
+
+/// One search result match row for [AcpSearchToolPresentation].
+@immutable
+final class AcpSearchMatch extends Equatable {
+  /// Creates a search match.
+  const AcpSearchMatch({required this.path, this.line, this.preview});
+
+  /// Matched file path (never logged).
+  final String path;
+
+  /// Optional 1-based line number of the match.
+  final int? line;
+
+  /// Optional matching line preview text (never logged).
+  final String? preview;
+
+  @override
+  List<Object?> get props => [path, line, preview];
+}
+
+/// Code or file search tool presentation (Grep, Glob, ripgrep, find_files).
+final class AcpSearchToolPresentation extends AcpToolPresentation {
+  /// Creates a search tool presentation.
+  AcpSearchToolPresentation({
+    this.pattern,
+    this.scopePath,
+    this.glob,
+    this.mode,
+    List<AcpSearchMatch> matches = const [],
+    this.totalMatchCount,
+    this.truncated = false,
+  }) : matches = List.unmodifiable(matches);
+
+  /// Search pattern or query (never logged).
+  final String? pattern;
+
+  /// Directory or path searched (never logged).
+  final String? scopePath;
+
+  /// Optional file glob/include filter.
+  final String? glob;
+
+  /// Optional search mode (e.g. `files_with_matches`, `content`).
+  final String? mode;
+
+  /// Structured file/line matches.
+  final List<AcpSearchMatch> matches;
+
+  /// Total reported or parsed match count.
+  final int? totalMatchCount;
+
+  /// Whether results were truncated.
+  final bool truncated;
+
+  @override
+  List<Object?> get props => [
+    pattern,
+    scopePath,
+    glob,
+    mode,
+    matches,
+    totalMatchCount,
+    truncated,
+  ];
+}
+
+/// Web fetch or web search tool presentation.
+final class AcpFetchToolPresentation extends AcpToolPresentation {
+  /// Creates a fetch tool presentation.
+  const AcpFetchToolPresentation({
+    this.url,
+    this.host,
+    this.query,
+    this.prompt,
+    this.content,
+    this.isMarkdown = false,
+  });
+
+  /// Target URL, when applicable (never logged).
+  final String? url;
+
+  /// Hostname extracted from [url], when available.
+  final String? host;
+
+  /// Search query, when applicable (never logged).
+  final String? query;
+
+  /// Extraction prompt, when supplied (never logged).
+  final String? prompt;
+
+  /// Bounded fetched content (never logged).
+  final String? content;
+
+  /// Whether [content] looks like Markdown.
+  final bool isMarkdown;
+
+  @override
+  List<Object?> get props => [url, host, query, prompt, content, isMarkdown];
+}
+
+/// One sub-operation within an [AcpBatchToolPresentation].
+@immutable
+final class AcpBatchToolItem extends Equatable {
+  /// Creates a batched sub-operation item.
+  const AcpBatchToolItem({
+    required this.tool,
+    this.status = AcpToolStatus.pending,
+    this.subject,
+    this.detail,
+  });
+
+  /// Sub-operation tool name.
+  final String tool;
+
+  /// Sub-operation status.
+  final AcpToolStatus status;
+
+  /// Compact one-line target/argument summary (never logged).
+  final String? subject;
+
+  /// Compact result/error detail (never logged).
+  final String? detail;
+
+  @override
+  List<Object?> get props => [tool, status, subject, detail];
+}
+
+/// Batched multi-operation tool progress presentation.
+final class AcpBatchToolPresentation extends AcpToolPresentation {
+  /// Creates a batched tool presentation.
+  AcpBatchToolPresentation({
+    required List<AcpBatchToolItem> items,
+    this.summary,
+    this.error,
+  }) : items = List.unmodifiable(items);
+
+  /// Ordered sub-operations in the batch.
+  final List<AcpBatchToolItem> items;
+
+  /// Optional top-level message/summary.
+  final String? summary;
+
+  /// Optional top-level error message.
+  final String? error;
+
+  /// Number of sub-operations currently completed.
+  int get completedCount =>
+      items.where((item) => item.status == AcpToolStatus.completed).length;
+
+  @override
+  List<Object?> get props => [items, summary, error];
+}
+
+/// One structured parameter or result field in [AcpStructuredToolPresentation].
+@immutable
+final class AcpToolField extends Equatable {
+  /// Creates a structured tool field.
+  const AcpToolField({
+    required this.key,
+    required this.value,
+    this.isPath = false,
+    this.isMultiline = false,
+  });
+
+  /// Field key name.
+  final String key;
+
+  /// Formatted field value (never logged).
+  final String value;
+
+  /// Whether [value] represents a file path or URI.
+  final bool isPath;
+
+  /// Whether [value] spans multiple lines.
+  final bool isMultiline;
+
+  @override
+  List<Object?> get props => [key, value, isPath, isMultiline];
+}
+
+/// Generic / MCP / other tool presentation with structured key-value inputs
+/// and typed output.
+final class AcpStructuredToolPresentation extends AcpToolPresentation {
+  /// Creates a structured generic tool presentation.
+  AcpStructuredToolPresentation({
+    List<AcpToolField> inputs = const [],
+    this.outputText,
+    this.outputIsMarkdown = false,
+    this.outputIsJson = false,
+    List<AcpToolField> outputFields = const [],
+  }) : inputs = List.unmodifiable(inputs),
+       outputFields = List.unmodifiable(outputFields);
+
+  /// Structured input parameters.
+  final List<AcpToolField> inputs;
+
+  /// Bounded output text (never logged).
+  final String? outputText;
+
+  /// Whether [outputText] should render as Markdown.
+  final bool outputIsMarkdown;
+
+  /// Whether [outputText] is structured JSON/YAML data.
+  final bool outputIsJson;
+
+  /// Structured key-value output fields when the output is a flat map.
+  final List<AcpToolField> outputFields;
+
+  @override
+  List<Object?> get props => [
+    inputs,
+    outputText,
+    outputIsMarkdown,
+    outputIsJson,
+    outputFields,
+  ];
+}
+
 /// A tool call and its merged state.
 @immutable
 class AcpToolCall extends Equatable {
@@ -599,6 +985,12 @@ class AcpToolCall extends Equatable {
     this.rawOutput,
     this.rawOutputIsStructured = false,
     this.name,
+    this.subject,
+    this.startedAt,
+    this.updatedAt,
+    this.completedAt,
+    this.isStreaming = false,
+    this.presentation,
     List<AcpToolLocation> locations = const [],
     List<AcpDiff> diffs = const [],
     List<AcpImageContent> images = const [],
@@ -639,6 +1031,32 @@ class AcpToolCall extends Equatable {
   /// Machine-readable tool name, such as `Bash`, when the agent sends one.
   final String? name;
 
+  /// Concise single-line subject (command, path, search pattern, URL) extracted
+  /// from structured tool data (never logged).
+  final String? subject;
+
+  /// When this tool call was first observed active live, or `null` for
+  /// replayed history without live timing.
+  final DateTime? startedAt;
+
+  /// When this tool call last received a live update, or `null` for replay.
+  final DateTime? updatedAt;
+
+  /// When this tool call reached a terminal status live, or `null` while active
+  /// or for replayed history.
+  final DateTime? completedAt;
+
+  /// Whether this tool call is actively executing or receiving live updates.
+  final bool isStreaming;
+
+  /// Typed, structured presentation payload for rich rendering.
+  final AcpToolPresentation? presentation;
+
+  /// Elapsed duration when both [startedAt] and [completedAt] are known.
+  Duration? get duration => startedAt != null && completedAt != null
+      ? completedAt!.difference(startedAt!)
+      : null;
+
   /// File locations touched by the tool call.
   final List<AcpToolLocation> locations;
 
@@ -676,6 +1094,12 @@ class AcpToolCall extends Equatable {
     rawOutput,
     rawOutputIsStructured,
     name,
+    subject,
+    startedAt,
+    updatedAt,
+    completedAt,
+    isStreaming,
+    presentation,
     locations,
     diffs,
     images,

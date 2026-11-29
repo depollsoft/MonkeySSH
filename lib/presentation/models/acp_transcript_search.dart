@@ -488,18 +488,28 @@ String _promptText(List<AcpPromptPart> parts) => [
     },
 ].join();
 
-String _toolText(AcpToolCall call) => _joinNonEmpty([
-  call.title,
-  call.name,
-  call.rawInput,
-  call.rawOutput,
-  for (final location in call.locations) location.path,
-  for (final diff in call.diffs) ...[diff.path, diff.unifiedDiff],
-  for (final resource in call.resources) ...[
-    resource.displayName,
-    resource.text,
-  ],
-]);
+String _toolText(AcpToolCall call) {
+  final presentation = call.presentation;
+  return _joinNonEmpty([
+    call.title,
+    call.name,
+    call.subject,
+    call.rawInput,
+    call.rawOutput,
+    if (presentation is AcpCommandToolPresentation) ...[
+      presentation.command,
+      presentation.streamedOutput,
+      presentation.stdout,
+      presentation.stderr,
+    ],
+    for (final location in call.locations) location.path,
+    for (final diff in call.diffs) ...[diff.path, diff.unifiedDiff],
+    for (final resource in call.resources) ...[
+      resource.displayName,
+      resource.text,
+    ],
+  ]);
+}
 
 /// Masks inline payloads, including the rest of a base64 payload wrapped
 /// onto following lines, with spaces of the same length, so offsets into the

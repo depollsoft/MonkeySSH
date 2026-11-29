@@ -1,0 +1,443 @@
+// ignore_for_file: public_member_api_docs
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart';
+import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/presentation/models/acp_timeline.dart' as p;
+import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
+
+AcpSessionState _stateForTool(AcpToolCallEntry entry) {
+  final now = DateTime.utc(2026, 3, 1, 12);
+  return AcpSessionState(
+    key: AcpSessionKey.of(
+      hostId: 1,
+      providerId: 'claude',
+      bridgeId: 'bridge',
+      acpSessionId: 'session',
+    ),
+    providerLabel: 'Claude',
+    cwd: '/workspace',
+    status: AcpConnectionStatus.ready,
+    createdAt: now,
+    lastActivityAt: now,
+    timeline: AcpTimeline(entries: [entry]),
+  );
+}
+
+p.AcpToolCall _mapOne(AcpToolCallEntry entry) =>
+    (mapAcpSessionTimeline(_stateForTool(entry)).single as p.AcpToolCallEntry)
+        .toolCall;
+
+void registerAcpToolPresentationMapperTests() {
+  group('acp_tool_presentation_mapper', () {
+    test('maps live command execution with _meta.terminal_output and preserves rawOutput exitCode/stderr alongside content text', () {
+      final started = DateTime.utc(2026, 3, 1, 12);
+      final updated = DateTime.utc(2026, 3, 1, 12, 0, 4);
+      final builder = AcpTimelineBuilder(clock: () => started)
+        ..apply(
+          const AcpToolCallUpdate(
+            toolCallId: 'cmd-1',
+            isInitial: true,
+            title: 'Run tests',
+            toolKind: AcpToolKind.execute,
+            status: AcpToolStatus.inProgress,
+            rawInput: {
+              'command': 'flutter test test/widget_test.dart',
+              'description': 'Run widget tests',
+            },
+            meta: {
+              'claudeCode': {'toolName': 'Bash'},
+              'terminal_info': {
+                'terminal_id': 'term-9',
+                'cwd': '/workspace/monkeyssh',
+              },
+            },
+          ),
+        )
+        ..apply(
+          const AcpToolCallUpdate(
+            toolCallId: 'cmd-1',
+            status: AcpToolStatus.inProgress,
+            meta: {
+              'terminal_output': {
+                'terminal_id': 'term-9',
+                'data': '00:01 +5: All tests passed!\n',
+              },
+            },
+          ),
+        );
+
+      final runningEntry =
+          builder.snapshot().entries.single as AcpToolCallEntry;
+      final runningCall = _mapOne(runningEntry);
+      expect(runningCall.name, 'Bash');
+      expect(runningCall.subject, 'flutter test test/widget_test.dart');
+      expect(runningCall.isStreaming, isTrue);
+      expect(runningCall.startedAt, started);
+      expect(runningCall.completedAt, isNull);
+      expect(runningCall.presentation, isA<p.AcpCommandToolPresentation>());
+      final livePres =
+          runningCall.presentation! as p.AcpCommandToolPresentation;
+      expect(livePres.command, 'flutter test test/widget_test.dart');
+      expect(livePres.cwd, '/workspace/monkeyssh');
+      expect(livePres.description, 'Run widget tests');
+      expect(livePres.terminalId, 'term-9');
+      expect(livePres.streamedOutput, '00:01 +5: All tests passed!\n');
+      expect(livePres.isLiveOutput, isTrue);
+
+      // Now complete with both content text AND structured rawOutput metadata.
+      final completedEntry = runningEntry.merge(
+        const AcpToolCallUpdate(
+          toolCallId: 'cmd-1',
+          status: AcpToolStatus.failed,
+          content: [
+            AcpToolContentBlock(content: AcpTextContent('1 test failed')),
+          ],
+          rawOutput: {
+            'exitCode': 2,
+            'stderr': 'AssertionError: expected true',
+            'interrupted': false,
+          },
+        ),
+        timestamp: updated,
+      );
+      final doneCall = _mapOne(completedEntry);
+      expect(doneCall.isStreaming, isFalse);
+      expect(doneCall.duration, const Duration(seconds: 4));
+      final donePres = doneCall.presentation! as p.AcpCommandToolPresentation;
+      expect(donePres.stdout, '1 test failed');
+      expect(donePres.stderr, 'AssertionError: expected true');
+      expect(donePres.exitCode, 2);
+      expect(donePres.interrupted, isFalse);
+      expect(donePres.isLiveOutput, isFalse);
+    });
+
+    test('synthesizes AcpEditToolPresentation from old_string/new_string without discarding rawOutput', () {
+      final call = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'edit-1',
+          order: 0,
+          title: 'Edit file',
+          name: 'Edit',
+          toolKind: AcpToolKind.edit,
+          status: AcpToolStatus.completed,
+          rawInput: const {
+            'file_path': 'lib/main.dart',
+            'old_string': 'const title = "Old";',
+            'new_string': 'const title = "New";\nconst version = 2;',
+          },
+          rawOutput: const {'ok': true},
+        ),
+      );
+
+      expect(call.subject, 'lib/main.dart');
+      expect(call.rawOutput, isNotNull);
+      expect(call.diffs, hasLength(1));
+      expect(call.diffs.single.path, 'lib/main.dart');
+      expect(call.presentation, isA<p.AcpEditToolPresentation>());
+      final edit = call.presentation! as p.AcpEditToolPresentation;
+      expect(edit.diffs, hasLength(1));
+      expect(edit.addedLines, 2);
+      expect(edit.removedLines, 1);
+      expect(edit.isNewFile, isFalse);
+    });
+
+    test(
+      'synthesizes multi-edit diffs from edits[] and Write new-file diff',
+      () {
+        final multiEdit = _mapOne(
+          AcpToolCallEntry(
+            toolCallId: 'edit-multi',
+            order: 0,
+            name: 'MultiEdit',
+            toolKind: AcpToolKind.edit,
+            status: AcpToolStatus.completed,
+            rawInput: const {
+              'file_path': 'lib/app.dart',
+              'edits': [
+                {'old_str': 'a = 1', 'new_str': 'a = 2'},
+                {'oldText': 'b = 1', 'newText': 'b = 3'},
+              ],
+            },
+          ),
+        );
+        expect(multiEdit.diffs, hasLength(2));
+        final multiPres = multiEdit.presentation! as p.AcpEditToolPresentation;
+        expect(multiPres.addedLines, 2);
+        expect(multiPres.removedLines, 2);
+
+        final writeCall = _mapOne(
+          AcpToolCallEntry(
+            toolCallId: 'write-1',
+            order: 0,
+            name: 'Write',
+            toolKind: AcpToolKind.edit,
+            status: AcpToolStatus.completed,
+            rawInput: const {
+              'file_path': 'lib/new_file.dart',
+              'content': 'void main() {}\n',
+            },
+          ),
+        );
+        expect(writeCall.diffs, hasLength(1));
+        final writePres = writeCall.presentation! as p.AcpEditToolPresentation;
+        expect(writePres.isNewFile, isTrue);
+        expect(writePres.addedLines, greaterThanOrEqualTo(1));
+        expect(writePres.removedLines, 0);
+      },
+    );
+
+    test(
+      'parses multi-file diff --git output and Codex apply_patch format',
+      () {
+        final gitDiffCall = _mapOne(
+          AcpToolCallEntry(
+            toolCallId: 'git-diff',
+            order: 0,
+            toolKind: AcpToolKind.edit,
+            status: AcpToolStatus.completed,
+            content: const [
+              AcpToolContentBlock(
+                content: AcpTextContent(
+                  'diff --git a/lib/a.dart b/lib/a.dart\n'
+                  '--- a/lib/a.dart\n'
+                  '+++ b/lib/a.dart\n'
+                  '@@ -1 +1 @@\n'
+                  '-one\n'
+                  '+two\n'
+                  'diff --git a/lib/b.dart b/lib/b.dart\n'
+                  '--- a/lib/b.dart\n'
+                  '+++ b/lib/b.dart\n'
+                  '@@ -1 +1 @@\n'
+                  '-three\n'
+                  '+four',
+                ),
+              ),
+            ],
+          ),
+        );
+        expect(gitDiffCall.diffs.map((d) => d.path), [
+          'lib/a.dart',
+          'lib/b.dart',
+        ]);
+        expect(gitDiffCall.rawOutput, isNull);
+        final gitPres = gitDiffCall.presentation! as p.AcpEditToolPresentation;
+        expect(gitPres.addedLines, 2);
+        expect(gitPres.removedLines, 2);
+
+        final codexCall = _mapOne(
+          AcpToolCallEntry(
+            toolCallId: 'codex-patch',
+            order: 0,
+            name: 'apply_patch',
+            toolKind: AcpToolKind.edit,
+            status: AcpToolStatus.completed,
+            rawInput: const {
+              'patch':
+                  '*** Begin Patch\n'
+                  '*** Update File: lib/foo.dart\n'
+                  '@@\n'
+                  '-oldLine();\n'
+                  '+newLine();\n'
+                  '*** Add File: lib/bar.dart\n'
+                  '+void bar() {}\n'
+                  '*** End Patch',
+            },
+          ),
+        );
+        expect(codexCall.diffs.map((d) => d.path), [
+          'lib/foo.dart',
+          'lib/bar.dart',
+        ]);
+        final codexPres = codexCall.presentation! as p.AcpEditToolPresentation;
+        expect(codexPres.addedLines, 2);
+        expect(codexPres.removedLines, 1);
+      },
+    );
+
+    test('maps AcpReadToolPresentation with language detection and numbered line range', () {
+      final call = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'read-1',
+          order: 0,
+          name: 'Read',
+          toolKind: AcpToolKind.read,
+          status: AcpToolStatus.completed,
+          rawInput: const {
+            'file_path': 'lib/domain/service.dart',
+            'offset': 10,
+            'limit': 3,
+          },
+          content: const [
+            AcpToolContentBlock(
+              content: AcpTextContent(
+                '    10→void run() {\n'
+                '    11→  print("hi");\n'
+                '    12→}\n',
+              ),
+            ),
+          ],
+        ),
+      );
+      expect(call.subject, 'lib/domain/service.dart');
+      expect(call.presentation, isA<p.AcpReadToolPresentation>());
+      final read = call.presentation! as p.AcpReadToolPresentation;
+      expect(read.filePath, 'lib/domain/service.dart');
+      expect(read.language, 'dart');
+      expect(read.startLine, 10);
+      expect(read.endLine, 12);
+      expect(read.content, contains('void run()'));
+      expect(read.content, isNot(contains('10→')));
+    });
+
+    test(
+      'maps AcpSearchToolPresentation from grep lines and structured matches',
+      () {
+        final grepCall = _mapOne(
+          AcpToolCallEntry(
+            toolCallId: 'grep-1',
+            order: 0,
+            name: 'Grep',
+            toolKind: AcpToolKind.search,
+            status: AcpToolStatus.completed,
+            rawInput: const {
+              'pattern': 'terminal_output',
+              'path': 'lib/domain',
+              'glob': '*.dart',
+            },
+            content: const [
+              AcpToolContentBlock(
+                content: AcpTextContent(
+                  'lib/domain/services/acp_client.dart:74:  "terminal_output": true,\n'
+                  'lib/domain/models/acp_timeline.dart:610:  extractTerminalOutput(meta)\n',
+                ),
+              ),
+            ],
+          ),
+        );
+        expect(grepCall.presentation, isA<p.AcpSearchToolPresentation>());
+        final search = grepCall.presentation! as p.AcpSearchToolPresentation;
+        expect(search.pattern, 'terminal_output');
+        expect(search.scopePath, 'lib/domain');
+        expect(search.glob, '*.dart');
+        expect(search.matches, hasLength(2));
+        expect(
+          search.matches.first.path,
+          'lib/domain/services/acp_client.dart',
+        );
+        expect(search.matches.first.line, 74);
+        expect(search.matches.first.preview, contains('terminal_output'));
+        expect(search.totalMatchCount, 2);
+        expect(search.truncated, isFalse);
+      },
+    );
+
+    test(
+      'maps AcpFetchToolPresentation with URL, host, and markdown detection',
+      () {
+        final fetchCall = _mapOne(
+          AcpToolCallEntry(
+            toolCallId: 'fetch-1',
+            order: 0,
+            name: 'WebFetch',
+            toolKind: AcpToolKind.fetch,
+            status: AcpToolStatus.completed,
+            rawInput: const {
+              'url': 'https://docs.flutter.dev/testing/overview',
+              'prompt': 'Summarize widget testing',
+            },
+            content: const [
+              AcpToolContentBlock(
+                content: AcpTextContent(
+                  '# Testing Flutter apps\n\n- Unit tests\n- Widget tests\n',
+                ),
+              ),
+            ],
+          ),
+        );
+        expect(fetchCall.subject, 'https://docs.flutter.dev/testing/overview');
+        expect(fetchCall.presentation, isA<p.AcpFetchToolPresentation>());
+        final fetch = fetchCall.presentation! as p.AcpFetchToolPresentation;
+        expect(fetch.url, 'https://docs.flutter.dev/testing/overview');
+        expect(fetch.host, 'docs.flutter.dev');
+        expect(fetch.prompt, 'Summarize widget testing');
+        expect(fetch.isMarkdown, isTrue);
+        expect(fetch.content, contains('# Testing Flutter apps'));
+      },
+    );
+
+    test(
+      'maps AcpBatchToolPresentation from Fabric progress calls payload',
+      () {
+        final batchCall = _mapOne(
+          AcpToolCallEntry(
+            toolCallId: 'batch-1',
+            order: 0,
+            title: 'Batch operations',
+            status: AcpToolStatus.completed,
+            rawOutput: const {
+              'summary': 'Checked 2 files',
+              'calls': [
+                {
+                  'tool': 'read_file',
+                  'status': 'completed',
+                  'args': {'path': 'lib/a.dart'},
+                },
+                {
+                  'tool': 'grep',
+                  'status': 'failed',
+                  'args': {'pattern': 'TODO'},
+                  'error': 'timed out',
+                },
+              ],
+            },
+          ),
+        );
+        expect(batchCall.presentation, isA<p.AcpBatchToolPresentation>());
+        final batch = batchCall.presentation! as p.AcpBatchToolPresentation;
+        expect(batch.summary, 'Checked 2 files');
+        expect(batch.items, hasLength(2));
+        expect(batch.items.first.tool, 'read_file');
+        expect(batch.items.first.status, p.AcpToolStatus.completed);
+        expect(batch.items.first.subject, 'lib/a.dart');
+        expect(batch.items.last.tool, 'grep');
+        expect(batch.items.last.status, p.AcpToolStatus.failed);
+        expect(batch.items.last.detail, 'timed out');
+      },
+    );
+
+    test('maps AcpStructuredToolPresentation for generic MCP tools with path/multiline flags and structured output', () {
+      final mcpCall = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'mcp-1',
+          order: 0,
+          title: 'Inspect repo',
+          name: 'mcp__github__get_issue',
+          toolKind: AcpToolKind.other,
+          status: AcpToolStatus.completed,
+          rawInput: const {
+            'repo': 'depoll/MonkeySSH',
+            'file_path': 'lib/main.dart',
+            'notes': 'line 1\nline 2',
+          },
+          rawOutput: const {'state': 'open', 'comments': 4},
+        ),
+      );
+      expect(mcpCall.presentation, isA<p.AcpStructuredToolPresentation>());
+      final structured =
+          mcpCall.presentation! as p.AcpStructuredToolPresentation;
+      final byKey = {for (final field in structured.inputs) field.key: field};
+      expect(byKey['repo']?.value, 'depoll/MonkeySSH');
+      expect(byKey['file_path']?.isPath, isTrue);
+      expect(byKey['notes']?.isMultiline, isTrue);
+      expect(structured.outputIsJson, isTrue);
+      expect(
+        structured.outputFields.map((f) => f.key),
+        containsAll(['state', 'comments']),
+      );
+    });
+  });
+}
