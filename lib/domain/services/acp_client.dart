@@ -59,10 +59,13 @@ final class AcpClient {
   // attachment would never be dropped.
   late final StreamController<AcpJsonRpcServerRequest> _serverRequests;
   final Queue<_RouterEvent> _pendingRouterEvents = Queue<_RouterEvent>();
+  static const _maxQueuedRouterEvents = 200;
+  static const _maxQueuedRouterBytes = 16 * 1024 * 1024;
+  var _queuedRouterBytes = 0;
   bool _routingHeldForSetup = false;
 
   /// A new bridge has no session owner until session/new returns. Hold its
-  /// ordered request and cancellation queue until initial child roots are set.
+  /// workspace and permission requests until initial child roots are set.
   void holdRoutingForSessionSetup() => _routingHeldForSetup = true;
 
   /// Releases requests buffered during setup in their original order.
@@ -575,18 +578,49 @@ final class AcpClient {
       _emitRouterEvent(_ServerRequestReceived(request));
 
   void _emitRouterEvent(_RouterEvent event) {
-    if (_routingHeldForSetup ||
-        !_serverRequests.hasListener ||
-        _pendingServerRequestFlushScheduled ||
-        _pendingRouterEvents.isNotEmpty) {
-      _pendingRouterEvents.addLast(event);
-      if (!_routingHeldForSetup && _serverRequests.hasListener) {
-        _schedulePendingServerRequestFlush();
+    if (_closed) return;
+    if (event case _RequestCancelled(:final requestId)) {
+      _pendingRouterEvents.removeWhere((queued) {
+        if (queued is! _ServerRequestReceived ||
+            queued.request.id != requestId) {
+          return false;
+        }
+        _queuedRouterBytes -= queued.retainedBytes;
+        return true;
+      });
+    }
+    if (_serverRequests.hasListener &&
+        !_pendingServerRequestFlushScheduled &&
+        !_mustWaitForRoots(event)) {
+      _deliverRouterEvent(event);
+      return;
+    }
+    if (_pendingRouterEvents.length >= _maxQueuedRouterEvents ||
+        _queuedRouterBytes + event.retainedBytes > _maxQueuedRouterBytes) {
+      if (event case _ServerRequestReceived(:final request)) {
+        request
+            .respondError(-32000, 'Too many buffered capability requests')
+            .ignore();
+      } else {
+        // Losing a cancellation or completion could revive a stale decision.
+        unawaited(close());
       }
       return;
     }
-    _deliverRouterEvent(event);
+    _pendingRouterEvents.addLast(event);
+    _queuedRouterBytes += event.retainedBytes;
   }
+
+  bool _mustWaitForRoots(_RouterEvent event) =>
+      _routingHeldForSetup &&
+      event is _ServerRequestReceived &&
+      switch (event.request.method) {
+        'fs/read_text_file' ||
+        'fs/write_text_file' ||
+        'terminal/create' ||
+        'session/request_permission' => true,
+        _ => false,
+      };
 
   void _deliverRouterEvent(_RouterEvent event) {
     switch (event) {
@@ -609,9 +643,16 @@ final class AcpClient {
 
   void _flushPendingServerRequests() {
     _pendingServerRequestFlushScheduled = false;
-    if (_closed || _routingHeldForSetup || !_serverRequests.hasListener) return;
-    while (_pendingRouterEvents.isNotEmpty) {
-      _deliverRouterEvent(_pendingRouterEvents.removeFirst());
+    if (_closed || !_serverRequests.hasListener) return;
+    final count = _pendingRouterEvents.length;
+    for (var i = 0; i < count && _pendingRouterEvents.isNotEmpty; i++) {
+      final event = _pendingRouterEvents.removeFirst();
+      if (_mustWaitForRoots(event)) {
+        _pendingRouterEvents.addLast(event);
+      } else {
+        _queuedRouterBytes -= event.retainedBytes;
+        _deliverRouterEvent(event);
+      }
     }
   }
 
@@ -632,6 +673,13 @@ AcpJsonMap _requireObject(Object? value) {
 /// the capability router.
 sealed class _RouterEvent {
   const _RouterEvent();
+
+  int get retainedBytes => switch (this) {
+    _ServerRequestReceived(:final request) => request.byteLength,
+    _RequestCancelled(:final requestId) =>
+      requestId is String ? 4 * requestId.length : 8,
+    _ElicitationCompleted(:final elicitationId) => 4 * elicitationId.length,
+  };
 }
 
 final class _ServerRequestReceived extends _RouterEvent {
