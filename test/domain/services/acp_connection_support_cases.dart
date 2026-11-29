@@ -8,6 +8,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/services/agent_management_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
@@ -110,7 +112,8 @@ void registerAcpConnectionSupportTests() {
                   help
                       ? ''
                       : '${installed ? '$executable\u001f$prefix/$executable\n' : ''}'
-                            'npx\u001f$prefix/npx\nagy-acp\u001f$prefix/agy-acp\n',
+                            'npx\u001f$prefix/npx\nagy-acp\u001f$prefix/agy-acp\n'
+                            '$acpExecutableProbeCompleteMarker\n',
                 ),
               );
               // agy prints its subcommand list to stderr.
@@ -145,6 +148,7 @@ void registerAcpConnectionSupportTests() {
               session: session,
               provider: acpAntigravityProvider,
               canUseTerminalCli: true,
+              requireAgentManagementAccess: () async => true,
             );
             if (native) {
               final failed = launchChat();
@@ -153,6 +157,7 @@ void registerAcpConnectionSupportTests() {
                 find.textContaining('Could not check Antigravity CLI'),
                 findsOneWidget,
               );
+              expect(find.text('Install and start'), findsNothing);
               await tester.tap(find.text('Cancel'));
               await tester.pumpAndSettle();
               expect(await failed, isNull);
@@ -164,7 +169,18 @@ void registerAcpConnectionSupportTests() {
                 find.textContaining('Install or update Antigravity CLI'),
                 findsOneWidget,
               );
-              expect(find.text('Run adapter'), findsNothing);
+              // The CLI's official installer is offered, as in Agent
+              // Management.
+              expect(find.text('Install or update Antigravity?'), findsOne);
+              expect(
+                find.text(
+                  windows
+                      ? 'https://antigravity.google/cli/install.ps1'
+                      : 'https://antigravity.google/cli',
+                ),
+                findsOne,
+              );
+              expect(find.text('Install and start'), findsOne);
               await tester.tap(find.text('Cancel'));
               await tester.pumpAndSettle();
               expect(await launch, isNull);
@@ -238,11 +254,13 @@ void registerAcpConnectionSupportTests() {
       });
     }
     for (final windows in [false, true]) {
-      for (final installedAdapter in [false, true]) {
+      for (final adapterWasInstalled in [false, true]) {
         for (final installedMuse in [false, true]) {
           testWidgets(
-            'Muse launch requires CLI: windows=$windows adapter=$installedAdapter muse=$installedMuse',
+            'Muse launch requires CLI: windows=$windows adapter=$adapterWasInstalled muse=$installedMuse',
             (tester) async {
+              var installedAdapter = adapterWasInstalled;
+              final installs = <String>[];
               final client = MockSshClient();
               when(() => client.remoteVersion).thenReturn(
                 windows
@@ -251,10 +269,18 @@ void registerAcpConnectionSupportTests() {
               );
               final prefix = windows ? 'C:/tools' : '/opt/tools';
               when(() => client.execute(any(), pty: any(named: 'pty')))
-                  .thenAnswer((_) async {
+                  .thenAnswer((invocation) async {
+                    final command = decodeEncodedPowerShell(
+                      invocation.positionalArguments.single as String,
+                    );
                     final channel = MockSSHSession();
+                    if (command.contains('npm install -g')) {
+                      installs.add(command);
+                      installedAdapter = true;
+                    }
                     final output = [
-                      'npx\u001f$prefix/npx',
+                      'npm\u001f$prefix/npm',
+                      acpExecutableProbeCompleteMarker,
                       if (installedAdapter)
                         'muse-code-acp\u001f$prefix/muse-code-acp',
                       if (installedMuse) 'muse\u001f$prefix/muse',
@@ -294,6 +320,7 @@ void registerAcpConnectionSupportTests() {
                             session: session,
                             provider: acpMuseCodeProvider,
                             canUseTerminalCli: true,
+                            requireAgentManagementAccess: () async => true,
                           );
                           completed = true;
                         },
@@ -308,35 +335,340 @@ void registerAcpConnectionSupportTests() {
               if (!installedMuse) {
                 expect(find.text('Muse Code unavailable'), findsOneWidget);
                 expect(find.textContaining('Install muse'), findsOneWidget);
-                expect(find.text('Run adapter'), findsNothing);
+                expect(find.text('Install and start'), findsNothing);
                 expect(find.text('Use terminal CLI'), findsNothing);
                 await tester.tap(find.text('OK'));
                 await tester.pumpAndSettle();
                 expect(completed, isTrue);
                 expect(result, isNull);
               } else {
-                if (!installedAdapter) {
-                  expect(find.text('Run adapter'), findsOneWidget);
-                  await tester.tap(find.text('Run adapter'));
+                if (!adapterWasInstalled) {
+                  expect(
+                    find.text('Install the Muse Code adapter?'),
+                    findsOneWidget,
+                  );
+                  expect(
+                    find.text('npm install -g @bex-co/muse-code-acp@latest'),
+                    findsOneWidget,
+                  );
+                  await tester.tap(find.text('Install and start'));
                   await tester.pumpAndSettle();
                 }
+                // The install is the command Agent Management runs.
+                expect(installs, [
+                  if (!adapterWasInstalled)
+                    decodeEncodedPowerShell(
+                      buildAgentInstallCommand(
+                        agentAcpRuntimeDefinitions.singleWhere(
+                          (definition) => definition.id == 'acp:muse',
+                        ),
+                        windows: windows,
+                        update: false,
+                      )!,
+                    ),
+                ]);
                 expect(completed, isTrue);
                 expect(result!.terminal, isFalse);
-                expect(
-                  result!.override!.argv,
-                  installedAdapter
-                      ? ['$prefix/muse-code-acp']
-                      : [
-                          '$prefix/npx',
-                          '--yes',
-                          '@bex-co/muse-code-acp@0.11.0',
-                        ],
-                );
+                expect(result!.override!.argv, ['$prefix/muse-code-acp']);
               }
             },
           );
         }
       }
+    }
+
+    for (final windows in [false, true]) {
+      for (final (provider, runtimeId, executable, title, summary) in [
+        (
+          acpClaudeAgentProvider,
+          'acp:claude',
+          'claude-agent-acp',
+          'Install the Claude Agent adapter?',
+          'npm install -g @agentclientprotocol/claude-agent-acp@latest',
+        ),
+        (
+          acpCursorAgentProvider,
+          'cli:cursor',
+          'cursor-agent',
+          'Install Cursor Agent?',
+          windows
+              ? 'https://cursor.com/install?win32=true'
+              : 'https://cursor.com/install',
+        ),
+      ]) {
+        testWidgets('a missing provider installs what Agent Management '
+            'installs: windows=$windows runtime=$runtimeId', (tester) async {
+          final expected = buildAgentInstallCommand(
+            agentRuntimeDefinitions.singleWhere(
+              (definition) => definition.id == runtimeId,
+            ),
+            windows: windows,
+            update: false,
+          )!;
+          final client = MockSshClient();
+          when(() => client.remoteVersion).thenReturn(
+            windows ? 'SSH-2.0-OpenSSH_for_Windows_9.5' : 'SSH-2.0-OpenSSH_9.6',
+          );
+          final prefix = windows ? 'C:/tools' : '/opt/tools';
+          var installs = 0;
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((invocation) async {
+                final command = invocation.positionalArguments.single as String;
+                var stdout =
+                    'npm\u001f$prefix/npm\n$acpExecutableProbeCompleteMarker\n';
+                if (command == expected) {
+                  installs++;
+                  stdout = '';
+                } else if (installs > 0) {
+                  stdout += '$executable\u001f$prefix/$executable\n';
+                }
+                final channel = MockSSHSession();
+                when(() => channel.stdout).thenAnswer(
+                  (_) => Stream<Uint8List>.value(
+                    Uint8List.fromList(utf8.encode(stdout)),
+                  ),
+                );
+                when(() => channel.stderr)
+                    .thenAnswer((_) => const Stream<Uint8List>.empty());
+                when(() => channel.done).thenAnswer((_) async {});
+                when(() => channel.exitCode).thenReturn(0);
+                when(channel.close).thenReturn(null);
+                return channel;
+              });
+          final session = SshSession(
+            connectionId: 98,
+            hostId: 3,
+            client: client,
+            config: const SshConnectionConfig(
+              hostname: 'example.test',
+              port: 22,
+              username: 'dev',
+            ),
+          );
+          final results = <({AcpLaunchCommand? override, bool terminal})?>[];
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Builder(
+                builder: (context) => Scaffold(
+                  body: TextButton(
+                    onPressed: () async => results.add(
+                      await resolveAcpRemoteProviderLaunch(
+                        context: context,
+                        session: session,
+                        provider: provider,
+                        canUseTerminalCli: true,
+                        requireAgentManagementAccess: () async => true,
+                      ),
+                    ),
+                    child: const Text('Launch'),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.tap(find.text('Launch'));
+          await tester.pumpAndSettle();
+          expect(find.text(title), findsOne);
+          expect(find.text(summary), findsOne);
+          await tester.tap(find.text('Install and start'));
+          await tester.pumpAndSettle();
+          expect(installs, 1);
+          expect(results.single!.terminal, isFalse);
+          expect(results.single!.override!.argv, [
+            '$prefix/$executable',
+            ...provider.launchCommand.arguments,
+          ]);
+        });
+      }
+    }
+
+    testWidgets('a probe that did not finish offers no install', (
+      tester,
+    ) async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async {
+            // The shell died before the probe printed anything.
+            final channel = MockSSHSession();
+            when(() => channel.stdout)
+                .thenAnswer((_) => const Stream<Uint8List>.empty());
+            when(() => channel.stderr)
+                .thenAnswer((_) => const Stream<Uint8List>.empty());
+            when(() => channel.done).thenAnswer((_) async {});
+            when(() => channel.exitCode).thenReturn(0);
+            when(channel.close).thenReturn(null);
+            return channel;
+          });
+      final session = SshSession(
+        connectionId: 99,
+        hostId: 3,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'example.test',
+          port: 22,
+          username: 'dev',
+        ),
+      );
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: SizedBox())),
+      );
+      final launch = resolveAcpRemoteProviderLaunch(
+        context: tester.element(find.byType(Scaffold)),
+        session: session,
+        provider: acpCursorAgentProvider,
+        canUseTerminalCli: true,
+        requireAgentManagementAccess: () async => true,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Cursor Agent unavailable'), findsOne);
+      expect(
+        find.textContaining('Could not check this host for Cursor Agent'),
+        findsOne,
+      );
+      expect(find.text('Install and start'), findsNothing);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(await launch, isNull);
+    });
+
+    for (final (npm, choice, onPath, installExit, pro) in [
+      (true, 'Install and start', false, 0, true),
+      (true, 'Install and start', true, 1, true),
+      (true, 'Install and start', true, 0, false),
+      (true, 'Use terminal CLI', true, 0, true),
+      (true, 'Cancel', true, 0, true),
+      (false, 'Use terminal CLI', true, 0, true),
+    ]) {
+      testWidgets('Codex adapter dialog: npm=$npm choice=$choice '
+          'onPath=$onPath installExit=$installExit pro=$pro', (tester) async {
+        var accessChecks = 0;
+        final client = MockSshClient();
+        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+        var installs = 0;
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+          invocation,
+        ) async {
+          final command = invocation.positionalArguments.single as String;
+          // The install runs npm, so npx alone does not offer it and npm
+          // alone does.
+          var stdout =
+              '${npm ? 'npm\u001f/opt/tools/npm' : 'npx\u001f/opt/tools/npx'}\n'
+              '$acpExecutableProbeCompleteMarker\n';
+          var stderr = '';
+          var exitCode = 0;
+          if (command.contains('npm install -g')) {
+            installs++;
+            exitCode = installExit;
+            stdout = '';
+            if (exitCode != 0) stderr = 'npm error code EACCES\n';
+          } else if (installs > 0 && onPath) {
+            stdout += 'codex-acp\u001f/opt/tools/codex-acp\n';
+          }
+          final channel = MockSSHSession();
+          when(() => channel.stdout).thenAnswer(
+            (_) => Stream<Uint8List>.value(
+              Uint8List.fromList(utf8.encode(stdout)),
+            ),
+          );
+          when(() => channel.stderr).thenAnswer(
+            (_) => Stream<Uint8List>.value(
+              Uint8List.fromList(utf8.encode(stderr)),
+            ),
+          );
+          when(() => channel.done).thenAnswer((_) async {});
+          when(() => channel.exitCode).thenReturn(exitCode);
+          when(channel.close).thenReturn(null);
+          return channel;
+        });
+        final session = SshSession(
+          connectionId: 97,
+          hostId: 3,
+          client: client,
+          config: const SshConnectionConfig(
+            hostname: 'example.test',
+            port: 22,
+            username: 'dev',
+          ),
+        );
+        final results = <({AcpLaunchCommand? override, bool terminal})?>[];
+        // A narrow phone: the three actions must still fit.
+        tester.view
+          ..physicalSize = const Size(320, 640)
+          ..devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: TextButton(
+                  onPressed: () async => results.add(
+                    await resolveAcpRemoteProviderLaunch(
+                      context: context,
+                      session: session,
+                      provider: acpCodexProvider,
+                      canUseTerminalCli: true,
+                      requireAgentManagementAccess: () async {
+                        accessChecks++;
+                        return pro;
+                      },
+                    ),
+                  ),
+                  child: const Text('Launch'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Launch'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(
+          find.text(
+            npm ? 'Install the Codex adapter?' : 'Codex adapter not installed',
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.text('Install and start'),
+          npm ? findsOneWidget : findsNothing,
+        );
+        await tester.tap(find.text(choice));
+        await tester.pumpAndSettle();
+        // Only an install asks for Agent Management access.
+        expect(accessChecks, choice == 'Install and start' ? 1 : 0);
+        if (!pro) {
+          // Without Pro nothing is installed and the dialog is back, with
+          // the terminal CLI still on offer.
+          expect(installs, 0);
+          expect(results, isEmpty);
+          expect(find.text('Install the Codex adapter?'), findsOne);
+          await tester.tap(find.text('Use terminal CLI'));
+          await tester.pumpAndSettle();
+          expect(installs, 0);
+          expect(results.single, (override: null, terminal: true));
+          return;
+        }
+        if (choice != 'Install and start') {
+          expect(installs, 0);
+          expect(
+            results.single,
+            choice == 'Cancel' ? isNull : (override: null, terminal: true),
+          );
+          return;
+        }
+        expect(installs, 1);
+        expect(find.text('Could not install Codex adapter'), findsOneWidget);
+        expect(
+          installExit == 0
+              ? find.textContaining('codex-acp is not on this host’s PATH')
+              : find.text('npm error code EACCES'),
+          findsOneWidget,
+        );
+        await tester.tap(find.text('Close'));
+        await tester.pumpAndSettle();
+        expect(results.single, isNull);
+      });
     }
 
     for (final windows in [false, true]) {
@@ -418,6 +750,7 @@ void registerAcpConnectionSupportTests() {
                         session: session,
                         provider: acpHermesProvider,
                         canUseTerminalCli: true,
+                        requireAgentManagementAccess: () async => true,
                       ),
                     ),
                     child: const Text('Launch'),
@@ -527,6 +860,7 @@ void registerAcpConnectionSupportTests() {
                     session: session,
                     provider: acpHermesProvider,
                     canUseTerminalCli: true,
+                    requireAgentManagementAccess: () async => true,
                   ),
                 ),
                 child: const Text('Launch'),
@@ -613,6 +947,7 @@ void registerAcpConnectionSupportTests() {
                     session: session,
                     provider: acpHermesProvider,
                     canUseTerminalCli: true,
+                    requireAgentManagementAccess: () async => true,
                   ),
                 ),
                 child: const Text('Launch'),
