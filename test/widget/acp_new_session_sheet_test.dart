@@ -565,7 +565,10 @@ void main() {
     );
     expect(cwd.controller?.text, '/home/dev/current-worktree');
 
-    await tester.tap(find.widgetWithText(FilledButton, 'Start session'));
+    final startButton = find.widgetWithText(FilledButton, 'Start session');
+    await tester.ensureVisible(startButton);
+    await tester.pumpAndSettle();
+    await tester.tap(startButton);
     await tester.pumpAndSettle();
 
     expect(manager.starts, [
