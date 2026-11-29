@@ -1856,6 +1856,47 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(await resuming, isA<AcpSessionLaunchStarted>());
       });
 
+      test('a switch to ask made while the session loads applies to '
+          'it', () async {
+        final gate = Completer<void>();
+        final custom = resumeConnector(loadResponseGate: gate.future);
+        final target = buildManagerWith(custom);
+        final started = await target.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/repo',
+          autoApprovePermissions: true,
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+        final server = custom.servers[key.bridgeId]!;
+
+        final resuming = target.resumeSessionInPlace(
+          key,
+          acpSessionId: 'stored-1',
+        );
+        await _pump();
+        await target.setAutoApprovePermissions(key, enabled: false);
+        server.requestPermission('stored-1', 'tool-late');
+        await _pump();
+
+        expect(server.permissionResponses, isEmpty);
+        final pending = target.state.byKeyValue(key.value)!.pendingPermissions;
+        expect(pending, hasLength(1));
+
+        final answering = target.respondToPermission(
+          key,
+          pending.single.requestKey,
+          'deny',
+        );
+        gate.complete();
+        await answering;
+        final resumed = (await resuming as AcpSessionLaunchStarted).key;
+        expect(
+          target.state.byKeyValue(resumed.value)!.autoApprovePermissions,
+          isFalse,
+        );
+      });
+
       test(
         'a failed load leaves no trace of its approval on the open chat',
         () async {

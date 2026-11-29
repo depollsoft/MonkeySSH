@@ -1334,6 +1334,10 @@ class AcpSessionManager {
     }
     if (result case AcpSessionLaunchStarted(key: final resumedKey)) {
       final resumed = _controllers[resumedKey.value];
+      // Carry over an ask/auto-approve change made while it loaded.
+      await resumed?.setAutoApprovePermissions(
+        enabled: current._autoApprovePermissions,
+      );
       final hint = title?.trim();
       if (resumed != null &&
           hint != null &&
@@ -4068,6 +4072,14 @@ class _SessionController {
       _key.acpSessionId,
       enabled: enabled,
     );
+    // A stored session loading in this chat's place answers to the same
+    // control, so a change made while it loads applies to it at once.
+    if (_replacementSessionId case final replacement?) {
+      attachment.capabilityService?.setSessionAutoApprovePermissions(
+        replacement,
+        enabled: enabled,
+      );
+    }
     _update((state) => state.copyWith(autoApprovePermissions: enabled));
   }
 
