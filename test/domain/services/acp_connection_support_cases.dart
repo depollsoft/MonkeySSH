@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
@@ -111,7 +112,8 @@ void registerAcpConnectionSupportTests() {
                   help
                       ? ''
                       : '${installed ? '$executable\u001f$prefix/$executable\n' : ''}'
-                            'npx\u001f$prefix/npx\nagy-acp\u001f$prefix/agy-acp\n',
+                            'npx\u001f$prefix/npx\nagy-acp\u001f$prefix/agy-acp\n'
+                            '$acpExecutableProbeCompleteMarker\n',
                 ),
               );
               // agy prints its subcommand list to stderr.
@@ -277,7 +279,8 @@ void registerAcpConnectionSupportTests() {
                       installedAdapter = true;
                     }
                     final output = [
-                      'npx\u001f$prefix/npx',
+                      'npm\u001f$prefix/npm',
+                      acpExecutableProbeCompleteMarker,
                       if (installedAdapter)
                         'muse-code-acp\u001f$prefix/muse-code-acp',
                       if (installedMuse) 'muse\u001f$prefix/muse',
@@ -411,7 +414,8 @@ void registerAcpConnectionSupportTests() {
           when(() => client.execute(any(), pty: any(named: 'pty')))
               .thenAnswer((invocation) async {
                 final command = invocation.positionalArguments.single as String;
-                var stdout = 'npx\u001f$prefix/npx\n';
+                var stdout =
+                    'npm\u001f$prefix/npm\n$acpExecutableProbeCompleteMarker\n';
                 if (command == expected) {
                   installs++;
                   stdout = '';
@@ -478,6 +482,56 @@ void registerAcpConnectionSupportTests() {
       }
     }
 
+    testWidgets('a probe that did not finish offers no install', (
+      tester,
+    ) async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async {
+            // The shell died before the probe printed anything.
+            final channel = MockSSHSession();
+            when(() => channel.stdout)
+                .thenAnswer((_) => const Stream<Uint8List>.empty());
+            when(() => channel.stderr)
+                .thenAnswer((_) => const Stream<Uint8List>.empty());
+            when(() => channel.done).thenAnswer((_) async {});
+            when(() => channel.exitCode).thenReturn(0);
+            when(channel.close).thenReturn(null);
+            return channel;
+          });
+      final session = SshSession(
+        connectionId: 99,
+        hostId: 3,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'example.test',
+          port: 22,
+          username: 'dev',
+        ),
+      );
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: SizedBox())),
+      );
+      final launch = resolveAcpRemoteProviderLaunch(
+        context: tester.element(find.byType(Scaffold)),
+        session: session,
+        provider: acpCursorAgentProvider,
+        canUseTerminalCli: true,
+        requireAgentManagementAccess: () async => true,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Cursor Agent unavailable'), findsOne);
+      expect(
+        find.textContaining('Could not check this host for Cursor Agent'),
+        findsOne,
+      );
+      expect(find.text('Install and start'), findsNothing);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(await launch, isNull);
+    });
+
     for (final (npm, choice, onPath, installExit, pro) in [
       (true, 'Install and start', false, 0, true),
       (true, 'Install and start', true, 1, true),
@@ -492,36 +546,41 @@ void registerAcpConnectionSupportTests() {
         final client = MockSshClient();
         when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
         var installs = 0;
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((invocation) async {
-              final command = invocation.positionalArguments.single as String;
-              var stdout = npm ? 'npx\u001f/opt/tools/npx\n' : '';
-              var stderr = '';
-              var exitCode = 0;
-              if (command.contains('npm install -g')) {
-                installs++;
-                exitCode = installExit;
-                stdout = '';
-                if (exitCode != 0) stderr = 'npm error code EACCES\n';
-              } else if (installs > 0 && onPath) {
-                stdout += 'codex-acp\u001f/opt/tools/codex-acp\n';
-              }
-              final channel = MockSSHSession();
-              when(() => channel.stdout).thenAnswer(
-                (_) => Stream<Uint8List>.value(
-                  Uint8List.fromList(utf8.encode(stdout)),
-                ),
-              );
-              when(() => channel.stderr).thenAnswer(
-                (_) => Stream<Uint8List>.value(
-                  Uint8List.fromList(utf8.encode(stderr)),
-                ),
-              );
-              when(() => channel.done).thenAnswer((_) async {});
-              when(() => channel.exitCode).thenReturn(exitCode);
-              when(channel.close).thenReturn(null);
-              return channel;
-            });
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+          invocation,
+        ) async {
+          final command = invocation.positionalArguments.single as String;
+          // The install runs npm, so npx alone does not offer it and npm
+          // alone does.
+          var stdout =
+              '${npm ? 'npm\u001f/opt/tools/npm' : 'npx\u001f/opt/tools/npx'}\n'
+              '$acpExecutableProbeCompleteMarker\n';
+          var stderr = '';
+          var exitCode = 0;
+          if (command.contains('npm install -g')) {
+            installs++;
+            exitCode = installExit;
+            stdout = '';
+            if (exitCode != 0) stderr = 'npm error code EACCES\n';
+          } else if (installs > 0 && onPath) {
+            stdout += 'codex-acp\u001f/opt/tools/codex-acp\n';
+          }
+          final channel = MockSSHSession();
+          when(() => channel.stdout).thenAnswer(
+            (_) => Stream<Uint8List>.value(
+              Uint8List.fromList(utf8.encode(stdout)),
+            ),
+          );
+          when(() => channel.stderr).thenAnswer(
+            (_) => Stream<Uint8List>.value(
+              Uint8List.fromList(utf8.encode(stderr)),
+            ),
+          );
+          when(() => channel.done).thenAnswer((_) async {});
+          when(() => channel.exitCode).thenReturn(exitCode);
+          when(channel.close).thenReturn(null);
+          return channel;
+        });
         final session = SshSession(
           connectionId: 97,
           hostId: 3,

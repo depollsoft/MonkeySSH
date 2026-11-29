@@ -18,6 +18,7 @@ final _acpExecutableProbeCaches = Expando<_AcpExecutableProbeCache>(
 
 class _AcpExecutableProbeCache {
   Map<String, String>? value;
+  bool completed = false;
   DateTime? loadedAt;
   Future<Map<String, String>>? pending;
 }
@@ -29,6 +30,8 @@ Set<String> _allBuiltinAcpExecutableNames() => <String>{
     if (provider.adapterFallbackCommand case final fallback?)
       fallback.executable,
   ],
+  // What installing a missing adapter runs.
+  'npm',
 };
 
 Map<String, String> _builtinAcpExecutableOverrideVariables() => {
@@ -75,16 +78,17 @@ Future<Map<String, String>> loadAcpRemoteExecutables(SshSession session) async {
         command,
         acpSupportCheckTimeout,
         priority: SshExecPriority.low,
-      ).then(
-        (result) => parseMonkeyMuxAcpExecutableProbeOutput(
+      ).then((result) {
+        cache.completed = acpExecutableProbeCompleted(result.stdout);
+        return parseMonkeyMuxAcpExecutableProbeOutput(
           result.stdout,
           requested,
           dependencyNames: {
             for (final provider in acpBuiltinProviders)
               ...provider.executableProbe.requiredExecutableNames,
           },
-        ),
-      );
+        );
+      });
   cache.pending = future;
   try {
     final value = await future;
@@ -108,11 +112,17 @@ Future<Map<String, String>> loadAcpRemoteExecutables(SshSession session) async {
 
 /// Forgets the cached lookup for [session], so the next one sees a command
 /// installed since.
+///
+/// The whole entry is dropped, not emptied: a lookup still running started
+/// before the install, and must neither be joined nor fill the new entry.
 void invalidateAcpRemoteExecutables(SshSession session) {
-  _acpExecutableProbeCaches[session]
-    ?..value = null
-    ..loadedAt = null;
+  _acpExecutableProbeCaches[session] = null;
 }
+
+/// Whether the last lookup for [session] ran to completion. When it did not,
+/// a command it lacks may still be installed.
+bool acpRemoteExecutableProbeCompleted(SshSession session) =>
+    _acpExecutableProbeCaches[session]?.completed ?? false;
 
 /// Runs [command] in the exec queue, bounded by one [timeout] from opening
 /// the channel to its exit, and returns stdout, all output, and the exit
@@ -220,15 +230,22 @@ Future<String> resolveAntigravityAcpExecutable(SshSession session) async {
     throw const AntigravityAcpUnavailable(probeFailed: true);
   }
   var probeFailed = false;
+  var installed = false;
   for (final name
       in acpAntigravityProvider.executableProbe.candidateExecutableNames) {
     final executable = found[name];
     if (executable == null) continue;
+    installed = true;
     final support = await _agyAcpSupport(session, executable);
     if (support == AcpSupportStatus.supported) {
       return executable;
     }
     if (support == AcpSupportStatus.unknown) probeFailed = true;
   }
-  throw AntigravityAcpUnavailable(probeFailed: probeFailed);
+  // Finding no CLI means nothing when the lookup itself did not finish.
+  throw AntigravityAcpUnavailable(
+    probeFailed:
+        probeFailed ||
+        (!installed && !acpRemoteExecutableProbeCompleted(session)),
+  );
 }

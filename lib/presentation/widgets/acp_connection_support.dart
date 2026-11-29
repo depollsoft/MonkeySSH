@@ -208,6 +208,12 @@ resolveAcpRemoteProviderLaunch({
     candidates = provider.executableProbe.candidateExecutableNames
         .map((name) => found[name])
         .nonNulls;
+    if (candidates.isEmpty && !acpRemoteExecutableProbeCompleted(session)) {
+      probeFailed = true;
+      unavailableReason =
+          'Could not check this host for ${provider.label}. Try again to '
+          'start native chat.';
+    }
   }
   for (final executable in candidates) {
     final status = await _checkAcpSupport(session, provider, executable);
@@ -269,10 +275,9 @@ resolveAcpRemoteProviderLaunch({
   final installSummary = runtime == null
       ? null
       : _acpInstallSummary(runtime, windows: session.remoteIsWindows);
-  // npx ships with npm, and the launch probe already looks for it.
   final missingNpm =
       (installSummary?.startsWith('npm ') ?? false) &&
-      !found.containsKey('npx');
+      !found.containsKey('npm');
   final installCommand = runtime == null || missingNpm
       ? null
       : buildAgentInstallCommand(
@@ -359,8 +364,10 @@ resolveAcpRemoteProviderLaunch({
               }
               final installed = await loadAcpRemoteExecutables(session);
               final names = provider.executableProbe.candidateExecutableNames;
-              return names.any(installed.containsKey)
-                  ? null
+              if (names.any(installed.containsKey)) return null;
+              return !acpRemoteExecutableProbeCompleted(session)
+                  ? 'The install finished, but this host could not be '
+                        'checked for ${names.first}. Start the chat again.'
                   : 'The install finished, but ${names.first} is not on this '
                         'host’s PATH. Add its install directory to your '
                         'shell profile, then start the chat again.';

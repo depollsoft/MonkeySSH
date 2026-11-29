@@ -640,7 +640,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         context: context,
         session: sshSession,
         provider: builtinProvider,
-        canUseTerminalCli: builtinProvider.terminalAuthCommand != null,
+        // Opening the terminal needs no sign-in command; without Pro it is
+        // the only way on from a missing adapter.
+        canUseTerminalCli: true,
         requireAgentManagementAccess: () => requireMonetizationFeatureAccess(
           context: context,
           ref: ref,
