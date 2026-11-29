@@ -852,6 +852,18 @@ bool resolveTerminalSystemKeyboardVisible({
   return terminalInputConnectionVisible || nativeComposerInputOwner;
 }
 
+/// Whether the keyboard button shows as open, so that a tap closes.
+///
+/// In a native conversation the button opens and closes the composer, so it
+/// follows the composer's focus alone. A keyboard up for transcript search
+/// does not belong to the composer, and a focused composer stays open after
+/// Android's Back has closed the keyboard, or with a hardware keyboard.
+bool resolveTerminalKeyboardButtonOpen({
+  required bool nativeAgent,
+  required bool systemKeyboardVisible,
+  required bool nativeComposerFocused,
+}) => nativeAgent ? nativeComposerFocused : systemKeyboardVisible;
+
 /// Whether actions that read or mutate terminal viewport state belong in the
 /// overflow menu for the current content mode.
 bool resolveShowTerminalViewportMenuActions({

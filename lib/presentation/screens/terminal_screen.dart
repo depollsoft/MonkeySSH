@@ -11733,12 +11733,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           : () => unawaited(_openConnectionFileBrowser()),
       tooltip: 'Browse files',
     );
-    // In a native conversation the button opens or closes the composer: a
-    // focused composer counts as open even after Android's Back has closed
-    // the keyboard over it, or with a hardware keyboard that never shows one.
-    final keyboardOpen = showsNativeAgent
-        ? systemKeyboardVisible || _nativeComposerFocusController.hasFocus
-        : systemKeyboardVisible;
+    final keyboardOpen = resolveTerminalKeyboardButtonOpen(
+      nativeAgent: showsNativeAgent,
+      systemKeyboardVisible: systemKeyboardVisible,
+      nativeComposerFocused: _nativeComposerFocusController.hasFocus,
+    );
     final keyboardButton = IconButton(
       icon: Icon(
         keyboardOpen ? Icons.keyboard_hide : Icons.keyboard_alt_outlined,

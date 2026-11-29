@@ -178,8 +178,16 @@ class AcpComposer extends StatefulWidget {
   State<AcpComposer> createState() => _AcpComposerState();
 }
 
-/// Height of the folded composer: one 44 px action row and its 4 px margins.
+/// Height of the folded composer at the default text size: one 44 px
+/// action row and its 4 px margins. Larger text makes it taller.
 const _collapsedComposerHeight = 52.0;
+
+/// Smallest margin above and below the folded line once large text has
+/// outgrown the row.
+const _collapsedFieldMinPadding = 4.0;
+
+const _composerFontSize = 15.5;
+const _composerLineHeight = 1.45;
 
 /// Height of the toolbar row under the expanded field.
 const _composerToolbarHeight = 48.0;
@@ -193,13 +201,18 @@ const _expandedFieldPadding = EdgeInsets.fromLTRB(14, 14, 14, 10);
 
 const _unrollInterval = Interval(0.5, 1);
 
-/// One line centred on the folded row's buttons.
-const _collapsedFieldPadding = EdgeInsets.fromLTRB(14, 15, 14, 14);
-
 class _AcpComposerState extends State<AcpComposer>
     with SingleTickerProviderStateMixin {
   late final TextEditingController _text;
   late final FocusNode _focusNode;
+
+  /// Has focus while the field or any control in the composer does, so a
+  /// hardware keyboard can tab from the field to a pill without folding it.
+  final _composerFocus = FocusNode(
+    canRequestFocus: false,
+    skipTraversal: true,
+    debugLabel: 'AcpComposer',
+  );
   final _fieldScroll = ScrollController();
   late final AnimationController _expansion;
   late final CurvedAnimation _expansionCurve;
@@ -227,11 +240,13 @@ class _AcpComposerState extends State<AcpComposer>
   /// dialog over it closes. A popup route takes focus while it is open, and
   /// folding the composer under it would only open it again on the way back.
   bool get _focusEngaged {
-    if (_focusNode.hasFocus) return true;
-    final scope = _focusNode.enclosingScope;
+    if (_composerFocus.hasFocus) return true;
+    final scope = _composerFocus.enclosingScope;
+    final remembered = scope?.focusedChild;
     return scope != null &&
         !scope.hasFocus &&
-        identical(scope.focusedChild, _focusNode);
+        remembered != null &&
+        remembered.ancestors.contains(_composerFocus);
   }
 
   bool get _wantsExpanded => !_collapsible || _focusEngaged;
@@ -298,6 +313,7 @@ class _AcpComposerState extends State<AcpComposer>
     _fieldScroll.dispose();
     _text.dispose();
     _focusNode.dispose();
+    _composerFocus.dispose();
     super.dispose();
   }
 
@@ -679,8 +695,8 @@ class _AcpComposerState extends State<AcpComposer>
   }) {
     final scheme = theme.colorScheme;
     final textStyle = theme.textTheme.bodyMedium?.copyWith(
-      fontSize: 15.5,
-      height: 1.45,
+      fontSize: _composerFontSize,
+      height: _composerLineHeight,
     );
     return TextField(
       key: const ValueKey('acp-composer-field'),
@@ -769,314 +785,334 @@ class _AcpComposerState extends State<AcpComposer>
             (queueing ? _composerControlTapDimension + 2 : 0);
         final attachmentCount = _controller.attachments.length;
         final borderWidth = lerpDouble(1, _focusedBorderWidth, emphasis)!;
+        // The folded row grows past its 52 px once large text needs it, so
+        // the line is never cut off.
+        final lineHeight =
+            MediaQuery.textScalerOf(context).scale(_composerFontSize) *
+            _composerLineHeight;
+        final foldedPadding = math.max(
+          _collapsedFieldMinPadding,
+          (_collapsedComposerHeight - lineHeight) / 2,
+        );
+        final foldedHeight = lineHeight + 2 * foldedPadding;
         // A capsule while folded, so the round buttons sit concentric with
         // its ends.
         final radius = lerpDouble(
-          _collapsedComposerHeight / 2 + _focusedBorderWidth,
+          foldedHeight / 2 + _focusedBorderWidth,
           FluttyTheme.radiusLg,
           expansion,
         )!;
-        return SafeArea(
-          top: false,
-          bottom: widget.useBottomSafeArea,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(
-              FluttyTheme.spacingSm,
-              6,
-              FluttyTheme.spacingSm,
-              FluttyTheme.spacingSm,
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (_controller.isSlashActive)
-                  KeyedSubtree(
-                    key: const ValueKey('acp-slash-picker'),
-                    child: Padding(
-                      padding: const EdgeInsets.only(bottom: 6),
-                      child: AcpSlashCommandPicker(
-                        commands: _controller.slashCommands,
-                        highlightedIndex: _highlightedSlash,
-                        onHighlightChanged: (index) =>
-                            setState(() => _highlightedSlash = index),
-                        onSelected: _selectSlash,
-                      ),
-                    ),
-                  ),
-                if (_controller.turnRecovery case final recovery?)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 6),
-                    child: AcpTurnRecoveryBanner(
-                      recovery: recovery,
-                      onEdit: () {
-                        _controller.editLastPrompt();
-                        _focusNode.requestFocus();
-                      },
-                      onDismiss: _controller.dismissTurnRecovery,
-                    ),
-                  ),
-                if (_controller.error != null)
-                  KeyedSubtree(
-                    key: const ValueKey('acp-error-banner'),
-                    child: Padding(
-                      padding: const EdgeInsets.only(bottom: 6),
-                      child: _ErrorBanner(
-                        error: _controller.error!,
-                        onDismiss: _controller.clearError,
-                        onRetry: _controller.canRetryFailedPrompt
-                            ? () => unawaited(_controller.retryFailedPrompt())
-                            : null,
-                        onUpload:
-                            _controller.error!.isUploadRecoverable &&
-                                _controller.attachments.isNotEmpty
-                            ? _confirmRemoteUpload
-                            : null,
-                      ),
-                    ),
-                  ),
-                if (_controller.restoredDraftNotice case final notice?)
-                  KeyedSubtree(
-                    key: const ValueKey('acp-restored-draft-banner'),
-                    child: Padding(
-                      padding: const EdgeInsets.only(bottom: 6),
-                      child: AcpRestoredDraftBanner(
-                        notice: notice,
-                        onDismiss: _controller.dismissRestoredDraftNotice,
-                      ),
-                    ),
-                  ),
-                DecoratedBox(
-                  key: const ValueKey('acp-composer-surface'),
-                  decoration: BoxDecoration(
-                    color: scheme.surfaceContainerHigh,
-                    borderRadius: BorderRadius.circular(radius),
-                    border: Border.all(
-                      color: Color.lerp(
-                        scheme.outlineVariant,
-                        scheme.primary,
-                        emphasis,
-                      )!,
-                      width: borderWidth,
-                    ),
-                  ),
-                  // The add and send buttons hold one place, bottom-anchored,
-                  // in both states: folded, the field shares their row;
-                  // opening lifts it above them while the toolbar row opens
-                  // beneath it.
-                  child: Padding(
-                    // The focused border's width in both states, so focus
-                    // does not move the content by the half pixel it adds.
-                    padding: const EdgeInsets.all(_focusedBorderWidth),
-                    child: Stack(
-                      children: [
-                        Padding(
-                          padding: EdgeInsets.only(
-                            bottom: _composerToolbarHeight * expansion,
-                          ),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              if (_controller.attachments.isNotEmpty)
-                                ExcludeSemantics(
-                                  excluding: !_expanded,
-                                  child: _ComposerReveal(
-                                    fraction: unroll,
-                                    collapsedHeight: 0,
-                                    child: KeyedSubtree(
-                                      key: const ValueKey('acp-attachments'),
-                                      child: Padding(
-                                        padding: const EdgeInsets.fromLTRB(
-                                          8,
-                                          8,
-                                          8,
-                                          0,
-                                        ),
-                                        child: AcpAttachmentStrip(
-                                          attachments: _controller.attachments,
-                                          enabled: _controller.isEditable,
-                                          onRemove:
-                                              _controller.removeAttachment,
-                                          onRetry: _controller.retryAttachment,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              KeyedSubtree(
-                                key: const ValueKey('acp-input-row'),
-                                child: Padding(
-                                  // Folded, the line sits between the buttons.
-                                  padding: EdgeInsetsDirectional.only(
-                                    start:
-                                        (6 +
-                                            _composerControlTapDimension -
-                                            10) *
-                                        folded,
-                                    end: (6 + trailingWidth - 10) * folded,
-                                  ),
-                                  child: _ComposerReveal(
-                                    fraction: unroll,
-                                    collapsedHeight: _collapsedComposerHeight,
-                                    // Folded, only the first line: a multiline
-                                    // field puts its second line in what is
-                                    // the single line's bottom padding.
-                                    collapsedClipInset:
-                                        _collapsedFieldPadding.bottom,
-                                    child: ConstrainedBox(
-                                      constraints: BoxConstraints(
-                                        minHeight: lerpDouble(
-                                          _collapsedComposerHeight,
-                                          56,
-                                          expansion,
-                                        )!,
-                                        maxHeight: 168,
-                                      ),
-                                      child: _buildField(
-                                        theme,
-                                        // Multiline from the moment it starts
-                                        // to open until it has finished folding.
-                                        singleLine:
-                                            !_expanded &&
-                                            _expansion.isDismissed,
-                                        contentPadding: EdgeInsets.lerp(
-                                          _collapsedFieldPadding,
-                                          _expandedFieldPadding,
-                                          expansion,
-                                        )!,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
+        return Focus(
+          focusNode: _composerFocus,
+          includeSemantics: false,
+          child: SafeArea(
+            top: false,
+            bottom: widget.useBottomSafeArea,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(
+                FluttyTheme.spacingSm,
+                6,
+                FluttyTheme.spacingSm,
+                FluttyTheme.spacingSm,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (_controller.isSlashActive)
+                    KeyedSubtree(
+                      key: const ValueKey('acp-slash-picker'),
+                      child: Padding(
+                        padding: const EdgeInsets.only(bottom: 6),
+                        child: AcpSlashCommandPicker(
+                          commands: _controller.slashCommands,
+                          highlightedIndex: _highlightedSlash,
+                          onHighlightChanged: (index) =>
+                              setState(() => _highlightedSlash = index),
+                          onSelected: _selectSlash,
                         ),
-                        // Folded, a draft longer than the row fades out
-                        // before send instead of stopping mid-letter. Always
-                        // built, so the toolbar after it keeps its element.
-                        PositionedDirectional(
-                          end: 6 + trailingWidth + 4,
-                          bottom: 0,
-                          width: 24,
-                          height: _collapsedComposerHeight,
-                          child: IgnorePointer(
-                            child: Opacity(
-                              opacity: folded,
-                              child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                  gradient: LinearGradient(
-                                    begin: AlignmentDirectional.centerStart,
-                                    end: AlignmentDirectional.centerEnd,
-                                    colors: [
-                                      scheme.surfaceContainerHigh.withAlpha(0),
-                                      scheme.surfaceContainerHigh,
-                                    ],
-                                  ),
-                                ),
-                              ),
+                      ),
+                    ),
+                  if (_controller.turnRecovery case final recovery?)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: AcpTurnRecoveryBanner(
+                        recovery: recovery,
+                        onEdit: () {
+                          _controller.editLastPrompt();
+                          _focusNode.requestFocus();
+                        },
+                        onDismiss: _controller.dismissTurnRecovery,
+                      ),
+                    ),
+                  if (_controller.error != null)
+                    KeyedSubtree(
+                      key: const ValueKey('acp-error-banner'),
+                      child: Padding(
+                        padding: const EdgeInsets.only(bottom: 6),
+                        child: _ErrorBanner(
+                          error: _controller.error!,
+                          onDismiss: _controller.clearError,
+                          onRetry: _controller.canRetryFailedPrompt
+                              ? () => unawaited(_controller.retryFailedPrompt())
+                              : null,
+                          onUpload:
+                              _controller.error!.isUploadRecoverable &&
+                                  _controller.attachments.isNotEmpty
+                              ? _confirmRemoteUpload
+                              : null,
+                        ),
+                      ),
+                    ),
+                  if (_controller.restoredDraftNotice case final notice?)
+                    KeyedSubtree(
+                      key: const ValueKey('acp-restored-draft-banner'),
+                      child: Padding(
+                        padding: const EdgeInsets.only(bottom: 6),
+                        child: AcpRestoredDraftBanner(
+                          notice: notice,
+                          onDismiss: _controller.dismissRestoredDraftNotice,
+                        ),
+                      ),
+                    ),
+                  DecoratedBox(
+                    key: const ValueKey('acp-composer-surface'),
+                    decoration: BoxDecoration(
+                      color: scheme.surfaceContainerHigh,
+                      borderRadius: BorderRadius.circular(radius),
+                      border: Border.all(
+                        color: Color.lerp(
+                          scheme.outlineVariant,
+                          scheme.primary,
+                          emphasis,
+                        )!,
+                        width: borderWidth,
+                      ),
+                    ),
+                    // The add and send buttons hold one place, bottom-anchored,
+                    // in both states: folded, the field shares their row;
+                    // opening lifts it above them while the toolbar row opens
+                    // beneath it.
+                    child: Padding(
+                      // The focused border's width in both states, so focus
+                      // does not move the content by the half pixel it adds.
+                      padding: const EdgeInsets.all(_focusedBorderWidth),
+                      child: Stack(
+                        children: [
+                          Padding(
+                            padding: EdgeInsets.only(
+                              bottom: _composerToolbarHeight * expansion,
                             ),
-                          ),
-                        ),
-                        // The row fills in as it opens, so lines of a long
-                        // draft still rising out of it fade under it rather
-                        // than show through the controls. A layer of its
-                        // own: a decoration takes every tap inside its shape.
-                        PositionedDirectional(
-                          start: 0,
-                          end: 0,
-                          bottom: 0,
-                          height: _composerToolbarHeight,
-                          child: IgnorePointer(
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                color: scheme.surfaceContainerHigh.withValues(
-                                  alpha: expansion,
-                                ),
-                                borderRadius: BorderRadius.vertical(
-                                  bottom: Radius.circular(
-                                    math.max(0, radius - _focusedBorderWidth),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        PositionedDirectional(
-                          start: 0,
-                          end: 0,
-                          bottom: 0,
-                          child: Padding(
-                            key: const ValueKey('acp-composer-toolbar'),
-                            padding: const EdgeInsets.fromLTRB(6, 0, 6, 4),
-                            child: Row(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
-                                _AddButton(
-                                  actions: widget.attachmentActions,
-                                  enabled:
-                                      _controller.isEditable &&
-                                      widget.attachmentActions.hasAnyFor(
-                                        audioSupported: _controller
-                                            .promptCapabilities
-                                            .audio,
-                                      ),
-                                  attachmentsEnabled:
-                                      _controller.canAddAttachment,
-                                  audioSupported:
-                                      _controller.promptCapabilities.audio,
-                                  onSelected: _handleAddAction,
-                                  // Folded, the strip is hidden; the count
-                                  // keeps what will be sent in view.
-                                  attachmentCount: attachmentCount,
-                                  // Gone before the rising line reaches it.
-                                  countOpacity: attachmentCount > 0
-                                      ? (1 - expansion / 0.4).clamp(0, 1)
-                                      : 0,
-                                ),
-                                if (widget.controls != null) ...[
-                                  const SizedBox(width: 2),
-                                  Expanded(
-                                    // Kept mounted while folded, so a menu
-                                    // opened from a control still delivers
-                                    // its choice.
-                                    child: ExcludeFocus(
-                                      excluding: !_expanded,
-                                      child: ExcludeSemantics(
-                                        excluding: !_expanded,
-                                        child: IgnorePointer(
-                                          ignoring: !_expanded,
-                                          child: Opacity(
-                                            opacity: expansion,
-                                            child: widget.controls,
+                                if (_controller.attachments.isNotEmpty)
+                                  ExcludeSemantics(
+                                    excluding: !_expanded,
+                                    child: _ComposerReveal(
+                                      fraction: unroll,
+                                      collapsedHeight: 0,
+                                      child: KeyedSubtree(
+                                        key: const ValueKey('acp-attachments'),
+                                        child: Padding(
+                                          padding: const EdgeInsets.fromLTRB(
+                                            8,
+                                            8,
+                                            8,
+                                            0,
+                                          ),
+                                          child: AcpAttachmentStrip(
+                                            attachments:
+                                                _controller.attachments,
+                                            enabled: _controller.isEditable,
+                                            onRemove:
+                                                _controller.removeAttachment,
+                                            onRetry:
+                                                _controller.retryAttachment,
                                           ),
                                         ),
                                       ),
                                     ),
                                   ),
-                                  const SizedBox(width: 2),
-                                ] else
-                                  const Spacer(),
-                                if (queueing) ...[
-                                  _StopTurnButton(onPressed: _stopActiveTurn),
-                                  const SizedBox(width: 2),
-                                ],
-                                _PrimaryActionButton(
-                                  activity: _controller.activity,
-                                  canSend: _controller.canSend,
-                                  canCancel: _controller.canCancel,
-                                  onSend: _handlePrimaryAction,
-                                  onStop: _stopActiveTurn,
+                                KeyedSubtree(
+                                  key: const ValueKey('acp-input-row'),
+                                  child: Padding(
+                                    // Folded, the line sits between the buttons.
+                                    padding: EdgeInsetsDirectional.only(
+                                      start:
+                                          (6 +
+                                              _composerControlTapDimension -
+                                              10) *
+                                          folded,
+                                      end: (6 + trailingWidth - 10) * folded,
+                                    ),
+                                    child: _ComposerReveal(
+                                      fraction: unroll,
+                                      collapsedHeight: foldedHeight,
+                                      // Folded, only the first line: a multiline
+                                      // field puts its second line in what is
+                                      // the single line's bottom padding.
+                                      collapsedClipInset: foldedPadding,
+                                      child: ConstrainedBox(
+                                        constraints: BoxConstraints(
+                                          minHeight: lerpDouble(
+                                            foldedHeight,
+                                            56,
+                                            expansion,
+                                          )!,
+                                          maxHeight: 168,
+                                        ),
+                                        child: _buildField(
+                                          theme,
+                                          // Multiline from the moment it starts
+                                          // to open until it has finished folding.
+                                          singleLine:
+                                              !_expanded &&
+                                              _expansion.isDismissed,
+                                          contentPadding: EdgeInsets.lerp(
+                                            EdgeInsets.symmetric(
+                                              horizontal: 14,
+                                              vertical: foldedPadding,
+                                            ),
+                                            _expandedFieldPadding,
+                                            expansion,
+                                          )!,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
                                 ),
                               ],
                             ),
                           ),
-                        ),
-                      ],
+                          // Folded, a draft longer than the row fades out
+                          // before send instead of stopping mid-letter. Always
+                          // built, so the toolbar after it keeps its element.
+                          PositionedDirectional(
+                            end: 6 + trailingWidth + 4,
+                            bottom: 0,
+                            width: 24,
+                            height: foldedHeight,
+                            child: IgnorePointer(
+                              child: Opacity(
+                                opacity: folded,
+                                child: DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    gradient: LinearGradient(
+                                      begin: AlignmentDirectional.centerStart,
+                                      end: AlignmentDirectional.centerEnd,
+                                      colors: [
+                                        scheme.surfaceContainerHigh.withAlpha(
+                                          0,
+                                        ),
+                                        scheme.surfaceContainerHigh,
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          // The row fills in as it opens, so lines of a long
+                          // draft still rising out of it fade under it rather
+                          // than show through the controls. A layer of its
+                          // own: a decoration takes every tap inside its shape.
+                          PositionedDirectional(
+                            start: 0,
+                            end: 0,
+                            bottom: 0,
+                            height: _composerToolbarHeight,
+                            child: IgnorePointer(
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: scheme.surfaceContainerHigh.withValues(
+                                    alpha: expansion,
+                                  ),
+                                  borderRadius: BorderRadius.vertical(
+                                    bottom: Radius.circular(
+                                      math.max(0, radius - _focusedBorderWidth),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          PositionedDirectional(
+                            start: 0,
+                            end: 0,
+                            bottom: 0,
+                            child: Padding(
+                              key: const ValueKey('acp-composer-toolbar'),
+                              padding: const EdgeInsets.fromLTRB(6, 0, 6, 4),
+                              child: Row(
+                                children: [
+                                  _AddButton(
+                                    actions: widget.attachmentActions,
+                                    enabled:
+                                        _controller.isEditable &&
+                                        widget.attachmentActions.hasAnyFor(
+                                          audioSupported: _controller
+                                              .promptCapabilities
+                                              .audio,
+                                        ),
+                                    attachmentsEnabled:
+                                        _controller.canAddAttachment,
+                                    audioSupported:
+                                        _controller.promptCapabilities.audio,
+                                    onSelected: _handleAddAction,
+                                    // Folded, the strip is hidden; the count
+                                    // keeps what will be sent in view.
+                                    attachmentCount: attachmentCount,
+                                    // Gone before the rising line reaches it.
+                                    countOpacity: attachmentCount > 0
+                                        ? (1 - expansion / 0.4).clamp(0, 1)
+                                        : 0,
+                                  ),
+                                  if (widget.controls != null) ...[
+                                    const SizedBox(width: 2),
+                                    Expanded(
+                                      // Kept mounted while folded, so a menu
+                                      // opened from a control still delivers
+                                      // its choice.
+                                      child: ExcludeFocus(
+                                        excluding: !_expanded,
+                                        child: ExcludeSemantics(
+                                          excluding: !_expanded,
+                                          child: IgnorePointer(
+                                            ignoring: !_expanded,
+                                            child: Opacity(
+                                              opacity: expansion,
+                                              child: widget.controls,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 2),
+                                  ] else
+                                    const Spacer(),
+                                  if (queueing) ...[
+                                    _StopTurnButton(onPressed: _stopActiveTurn),
+                                    const SizedBox(width: 2),
+                                  ],
+                                  _PrimaryActionButton(
+                                    activity: _controller.activity,
+                                    canSend: _controller.canSend,
+                                    canCancel: _controller.canCancel,
+                                    onSend: _handlePrimaryAction,
+                                    onStop: _stopActiveTurn,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         );
@@ -1163,14 +1199,14 @@ class _AddButton extends StatelessWidget {
     child: ExcludeSemantics(
       child: Container(
         key: const ValueKey('acp-attachment-count'),
-        constraints: const BoxConstraints(minWidth: 18),
-        height: 18,
-        padding: const EdgeInsets.symmetric(horizontal: 4),
+        // Grows with large text rather than cutting the count off.
+        constraints: const BoxConstraints(minWidth: 18, minHeight: 18),
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
         alignment: Alignment.center,
         decoration: BoxDecoration(
           // Inverted neutral: send keeps the one accent in the row.
           color: scheme.onSurface,
-          borderRadius: BorderRadius.circular(9),
+          borderRadius: BorderRadius.circular(999),
           border: Border.all(color: scheme.surfaceContainerHigh, width: 1.5),
         ),
         child: Text(

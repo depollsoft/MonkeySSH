@@ -41,8 +41,18 @@ class AcpAttachmentStrip extends StatelessWidget {
     if (attachments.isEmpty) {
       return const SizedBox.shrink();
     }
+    // A horizontal list needs a fixed height; it grows by what large text
+    // adds to a tile's two lines, which otherwise overflow it.
+    final textTheme = Theme.of(context).textTheme;
+    final textScaler = MediaQuery.textScalerOf(context);
+    double tileText(TextScaler scaler) =>
+        [textTheme.bodySmall, textTheme.labelSmall].fold(0, (sum, style) {
+          final fontSize = style?.fontSize ?? 12;
+          return sum + scaler.scale(fontSize) * (style?.height ?? 1.2);
+        });
+    final growth = tileText(textScaler) - tileText(TextScaler.noScaling);
     return SizedBox(
-      height: 76,
+      height: 76 + (growth > 0 ? growth : 0),
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(vertical: FluttyTheme.spacingXs),

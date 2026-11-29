@@ -1184,6 +1184,71 @@ void registerWidgetAcpComposerTests() {
         },
       );
 
+      testWidgets('focus moving from the field to a control keeps it open', (
+        tester,
+      ) async {
+        final controller = _makeController(_RecordingManager());
+        addTearDown(controller.dispose);
+        final pillFocus = FocusNode(debugLabel: 'pill');
+        addTearDown(pillFocus.dispose);
+        await _pump(
+          tester,
+          controller,
+          controls: Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: TextButton(
+              focusNode: pillFocus,
+              onPressed: () {},
+              child: const Text('Model'),
+            ),
+          ),
+        );
+        await tester.tap(find.byType(TextField));
+        await tester.pumpAndSettle();
+        final openHeight = tester.getSize(surface).height;
+
+        // A hardware keyboard's Tab moves focus to a pill.
+        pillFocus.requestFocus();
+        await tester.pumpAndSettle();
+        expect(pillFocus.hasFocus, isTrue);
+        expect(tester.getSize(surface).height, openHeight);
+      });
+
+      testWidgets('large text grows the folded row instead of cutting it', (
+        tester,
+      ) async {
+        final controller = _makeController(_RecordingManager())
+          ..setText('draft');
+        addTearDown(controller.dispose);
+        tester.platformDispatcher.textScaleFactorTestValue = 2;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        await _pump(tester, controller);
+
+        // 15.5 pt at 2x with a 1.45 line is 44.95 px, plus 4 px each side
+        // and the 1.5 px border inset.
+        expect(tester.getSize(surface).height, closeTo(44.95 + 8 + 3, 0.01));
+        final line = tester.getRect(find.byType(EditableText));
+        final box = tester.getRect(surface);
+        expect(line.height, closeTo(44.95, 0.5));
+        expect(line.top, greaterThanOrEqualTo(box.top));
+        expect(line.bottom, lessThanOrEqualTo(box.bottom));
+
+        controller.addAttachment(
+          AcpAttachmentCandidate.memory(
+            name: 'notes.txt',
+            bytes: Uint8List.fromList(const [1]),
+            mimeType: 'text/plain',
+          ),
+        );
+        await tester.pump();
+        final badge = find.byKey(const ValueKey('acp-attachment-count'));
+        final count = find.descendant(of: badge, matching: find.text('1'));
+        expect(
+          tester.getRect(badge).height,
+          greaterThan(tester.getRect(count).height),
+        );
+      });
+
       testWidgets('Reduce Motion opens and folds it without animating', (
         tester,
       ) async {
