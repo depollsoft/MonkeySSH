@@ -1,5 +1,6 @@
+import 'package:material_ui/material_ui.dart';
+
 import '../../app/theme.dart';
-import '../../framework_material.dart';
 import 'cursor_block.dart';
 
 /// A secondary action shown beneath the primary call-to-action of a

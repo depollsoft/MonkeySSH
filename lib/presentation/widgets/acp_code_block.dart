@@ -1,8 +1,8 @@
 import 'package:flutter/services.dart';
 import 'package:highlight/highlight.dart' show highlight;
+import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
-import '../../framework_material.dart';
 import 'acp_chat_typography.dart';
 import 'acp_path_text.dart';
 import 'highlight_nodes.dart';

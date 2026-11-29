@@ -99,6 +99,8 @@ dependencies:
   firebase_app_installations: ^0.5.0
   mime: ^2.1.0
   qr: ^4.0.0
+  material_ui: ^1.11.1
+  cupertino_ui: ^1.1.7
 
 dependency_overrides:
   # A process on a host with SSH agent forwarding could stall the app and
@@ -113,6 +115,12 @@ dependency_overrides:
   # that configuration; see third_party/webview_flutter_wkwebview/UPSTREAM.md.
   webview_flutter_wkwebview:
     path: third_party/webview_flutter_wkwebview
+  # flutter_markdown_plus 1.0.12 still builds on the Flutter SDK's deprecated
+  # Material library, whose Theme and SelectableText are different classes
+  # from material_ui's, so it ignored the app theme. Same code with its
+  # imports moved; see third_party/flutter_markdown_plus/UPSTREAM.md.
+  flutter_markdown_plus:
+    path: third_party/flutter_markdown_plus
 
 dev_dependencies:
   flutter_test:

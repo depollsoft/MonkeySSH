@@ -6,14 +6,15 @@ import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/screens/snippet_edit_screen.dart';
 import 'package:monkeyssh/presentation/screens/snippets_screen.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/tooltip_finder.dart';
 
 void _callReorderItemCallback(
   ReorderCallback? callback,
@@ -117,12 +118,12 @@ void registerWidgetSnippetsScreenTests() {
           );
           await tester.pumpAndSettle();
 
-          expect(find.byTooltip('Snippet actions'), findsOneWidget);
+          expect(findTooltip('Snippet actions'), findsOneWidget);
           expect(find.byIcon(Icons.copy), findsNothing);
           expect(find.byIcon(Icons.edit_outlined), findsNothing);
           expect(find.byIcon(Icons.delete_outline), findsNothing);
 
-          await tester.tap(find.byTooltip('Snippet actions'));
+          await tester.tap(findTooltip('Snippet actions'));
           await tester.pumpAndSettle();
 
           expect(find.text('Copy command'), findsOneWidget);
@@ -739,7 +740,7 @@ void registerWidgetSnippetsScreenTests() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.byTooltip('Reorder'), findsNWidgets(2));
+        expect(findTooltip('Reorder'), findsNWidgets(2));
 
         final list = tester.widget<ReorderableListView>(
           find.byType(ReorderableListView),

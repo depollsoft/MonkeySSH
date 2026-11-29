@@ -3,6 +3,7 @@
 // Use --dart-define=AGENT_PREVIEW_PRO=false to preview the locked state.
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/agent_runtime_info.dart';
@@ -12,7 +13,6 @@ import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/screens/agent_management_screen.dart';
 
 const _pro = bool.fromEnvironment('AGENT_PREVIEW_PRO', defaultValue: true);

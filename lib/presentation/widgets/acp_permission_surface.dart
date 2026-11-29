@@ -1,9 +1,9 @@
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_session_state.dart' as session;
 import '../../domain/models/acp_updates.dart';
-import '../../framework_material.dart';
 import 'acp_chat_typography.dart';
 
 /// A user-decision surface abstracting both the session-manager permission

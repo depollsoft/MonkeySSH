@@ -2,7 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:monkeyssh/framework_material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_scrollback_export.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:xterm/xterm.dart';

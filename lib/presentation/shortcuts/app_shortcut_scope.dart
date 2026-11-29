@@ -3,7 +3,8 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
-import '../../framework_material.dart';
+import 'package:material_ui/material_ui.dart';
+
 import '../widgets/keyboard_shortcuts_sheet.dart';
 import 'app_shortcuts.dart';
 

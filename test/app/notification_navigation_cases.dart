@@ -1,8 +1,8 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/notification_navigation.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 
 void registerNotificationNavigationTests() {
   group('notification_navigation', () {

@@ -5,11 +5,13 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:monkeyssh/framework_material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/widgets/keyboard_toolbar.dart';
 import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_menu_style.dart';
 import 'package:xterm/xterm.dart';
+
+import '../helpers/tooltip_finder.dart';
 
 const _terminalShiftEnterNewlineInput = '\n';
 
@@ -27,7 +29,7 @@ String _terminalKeyOutput(
 
 /// The menu indicator in the corner of a key that opens a menu.
 Finder _menuIndicator(String tooltip) => find.descendant(
-  of: find.byTooltip(tooltip),
+  of: findTooltip(tooltip),
   matching: find.byIcon(Icons.more_horiz_rounded),
 );
 
@@ -103,11 +105,11 @@ void registerKeyboardToolbarTests() {
 
         final topRowCenters = <String, Offset>{
           for (final label in topRowOrder)
-            label: tester.getCenter(find.byTooltip(label)),
+            label: tester.getCenter(findTooltip(label)),
         };
         final bottomRowCenters = <String, Offset>{
           for (final label in bottomRowOrder)
-            label: tester.getCenter(find.byTooltip(label)),
+            label: tester.getCenter(findTooltip(label)),
         };
         final actualTopRowOrder = topRowOrder.toList()
           ..sort(
@@ -151,7 +153,7 @@ void registerKeyboardToolbarTests() {
         ];
         final positions = <String, double>{
           for (final label in expectedOrder)
-            label: tester.getCenter(find.byTooltip(label)).dx,
+            label: tester.getCenter(findTooltip(label)).dx,
         };
         final actualOrder = expectedOrder.toList()
           ..sort((a, b) => positions[a]!.compareTo(positions[b]!));
@@ -171,9 +173,9 @@ void registerKeyboardToolbarTests() {
           ),
         );
 
-        final escapeCenter = tester.getCenter(find.byTooltip('Escape'));
-        final upCenter = tester.getCenter(find.byTooltip('Up'));
-        final endCenter = tester.getCenter(find.byTooltip('End'));
+        final escapeCenter = tester.getCenter(findTooltip('Escape'));
+        final upCenter = tester.getCenter(findTooltip('Up'));
+        final endCenter = tester.getCenter(findTooltip('End'));
 
         expect((escapeCenter.dy - upCenter.dy).abs(), lessThan(0.1));
         expect((escapeCenter.dy - endCenter.dy).abs(), lessThan(0.1));
@@ -222,7 +224,7 @@ void registerKeyboardToolbarTests() {
         }
 
         final besideNotch = await pumpToolbar(null);
-        final notchEscapeLeft = tester.getTopLeft(find.byTooltip('Escape')).dx;
+        final notchEscapeLeft = tester.getTopLeft(findTooltip('Escape')).dx;
         expect(besideNotch.left, 0);
 
         final besideBar = await pumpToolbar(
@@ -234,7 +236,7 @@ void registerKeyboardToolbarTests() {
         expect(besideBar.left, 84);
         expect(besideBar.right, 678);
         // The keys keep their place rather than clearing the bar twice.
-        expect(tester.getTopLeft(find.byTooltip('Escape')).dx, notchEscapeLeft);
+        expect(tester.getTopLeft(findTooltip('Escape')).dx, notchEscapeLeft);
       });
 
       testWidgets('keeps the landscape Enter key fully on screen', (
@@ -252,7 +254,7 @@ void registerKeyboardToolbarTests() {
           ),
         );
 
-        final enterRight = tester.getTopRight(find.byTooltip('Enter')).dx;
+        final enterRight = tester.getTopRight(findTooltip('Enter')).dx;
 
         expect(enterRight, lessThanOrEqualTo(844.001));
       });
@@ -274,7 +276,7 @@ void registerKeyboardToolbarTests() {
             ),
           );
 
-          await tester.tap(find.byTooltip('Ctrl'));
+          await tester.tap(findTooltip('Ctrl'));
           await tester.pump();
 
           expect(controller.isCtrlActive, isTrue);
@@ -384,7 +386,7 @@ void registerKeyboardToolbarTests() {
           ),
         );
 
-        await tester.tap(find.byTooltip('Ctrl'));
+        await tester.tap(findTooltip('Ctrl'));
         await tester.pump();
 
         expect(callCount, 1);
@@ -439,7 +441,7 @@ void registerKeyboardToolbarTests() {
           ),
         );
 
-        await tester.tap(find.byTooltip('Paste'));
+        await tester.tap(findTooltip('Paste'));
         await tester.pump();
 
         expect(pasteCount, 1);
@@ -482,7 +484,7 @@ void registerKeyboardToolbarTests() {
           ),
         );
 
-        final pasteCenter = tester.getCenter(find.byTooltip('Paste'));
+        final pasteCenter = tester.getCenter(findTooltip('Paste'));
         final gesture = await tester.startGesture(pasteCenter);
         await tester.pump(kLongPressTimeout + const Duration(milliseconds: 1));
         await tester.pump();
@@ -525,7 +527,7 @@ void registerKeyboardToolbarTests() {
           ),
         );
 
-        final pasteCenter = tester.getCenter(find.byTooltip('Paste'));
+        final pasteCenter = tester.getCenter(findTooltip('Paste'));
         final gesture = await tester.startGesture(pasteCenter);
         await tester.pump(kLongPressTimeout + const Duration(milliseconds: 1));
         await tester.pump();
@@ -585,7 +587,7 @@ void registerKeyboardToolbarTests() {
           ),
         );
 
-        final pasteCenter = tester.getCenter(find.byTooltip('Paste'));
+        final pasteCenter = tester.getCenter(findTooltip('Paste'));
         final gesture = await tester.startGesture(pasteCenter);
         await tester.pump(kLongPressTimeout + const Duration(milliseconds: 1));
         await tester.pump();
@@ -641,7 +643,7 @@ void registerKeyboardToolbarTests() {
           ),
         );
 
-        final pasteCenter = tester.getCenter(find.byTooltip('Paste'));
+        final pasteCenter = tester.getCenter(findTooltip('Paste'));
         final gesture = await tester.startGesture(pasteCenter);
         await tester.pump(kLongPressTimeout + const Duration(milliseconds: 1));
         await tester.pump();
@@ -680,7 +682,7 @@ void registerKeyboardToolbarTests() {
 
       Future<TestGesture> longPressCtrl(WidgetTester tester) async {
         final gesture = await tester.startGesture(
-          tester.getCenter(find.byTooltip('Ctrl')),
+          tester.getCenter(findTooltip('Ctrl')),
         );
         await tester.pump(kLongPressTimeout + const Duration(milliseconds: 1));
         await tester.pump();
@@ -719,7 +721,7 @@ void registerKeyboardToolbarTests() {
           ),
         );
 
-        final ctrlRect = tester.getRect(find.byTooltip('Ctrl'));
+        final ctrlRect = tester.getRect(findTooltip('Ctrl'));
         final gesture = await longPressCtrl(tester);
 
         final interrupt = find.text('\u2303C');
@@ -764,7 +766,7 @@ void registerKeyboardToolbarTests() {
         // Slide over Ctrl+C, then away before releasing.
         await gesture.moveTo(tester.getCenter(find.text('\u2303C')));
         await tester.pump();
-        await gesture.moveTo(tester.getCenter(find.byTooltip('Ctrl')));
+        await gesture.moveTo(tester.getCenter(findTooltip('Ctrl')));
         await tester.pump();
         await gesture.up();
         await tester.pump();
@@ -801,7 +803,7 @@ void registerKeyboardToolbarTests() {
           ),
         );
 
-        final ctrlRect = tester.getRect(find.byTooltip('Ctrl'));
+        final ctrlRect = tester.getRect(findTooltip('Ctrl'));
         final gesture = await longPressCtrl(tester);
 
         final interruptRect = tester.getRect(
@@ -867,7 +869,7 @@ void registerKeyboardToolbarTests() {
             ),
           );
 
-          final ctrlCenter = tester.getCenter(find.byTooltip('Ctrl'));
+          final ctrlCenter = tester.getCenter(findTooltip('Ctrl'));
           final gesture = await tester.startGesture(ctrlCenter);
           await gesture.moveBy(const Offset(0, -30));
           await tester.pump();
@@ -920,7 +922,7 @@ void registerKeyboardToolbarTests() {
         final gesture = await longPressCtrl(tester);
 
         expect(tester.takeException(), isNull);
-        final ctrlTop = tester.getRect(find.byTooltip('Ctrl')).top;
+        final ctrlTop = tester.getRect(findTooltip('Ctrl')).top;
         for (final shortcut in KeyboardToolbarCtrlShortcut.values) {
           expect(
             tester.getRect(find.text(shortcut.symbol)).bottom,
@@ -992,7 +994,7 @@ void registerKeyboardToolbarTests() {
         );
 
         final gesture = await tester.createGesture(pointer: 7);
-        await gesture.down(tester.getCenter(find.byTooltip('Ctrl')));
+        await gesture.down(tester.getCenter(findTooltip('Ctrl')));
         await gesture.moveBy(const Offset(0, -30));
         await tester.pump();
         final interrupt = tester.getCenter(find.text('⌃C'));
@@ -1020,12 +1022,12 @@ void registerKeyboardToolbarTests() {
           ),
         );
 
-        await tester.tap(find.byTooltip('Ctrl'));
+        await tester.tap(findTooltip('Ctrl'));
         await tester.pump();
         expect(controller.ctrlState, isFalse);
 
         final gesture = await tester.startGesture(
-          tester.getCenter(find.byTooltip('Ctrl')),
+          tester.getCenter(findTooltip('Ctrl')),
         );
         await gesture.moveBy(const Offset(0, -30));
         await tester.pump();
@@ -1036,7 +1038,7 @@ void registerKeyboardToolbarTests() {
         expect(controller.isCtrlActive, isFalse);
 
         // Within the 300 ms double-tap window of the first tap.
-        await tester.tap(find.byTooltip('Ctrl'));
+        await tester.tap(findTooltip('Ctrl'));
         await tester.pump();
 
         expect(controller.ctrlState, isFalse);
@@ -1127,7 +1129,7 @@ void registerKeyboardToolbarTests() {
         );
 
         final gesture = await tester.startGesture(
-          tester.getCenter(find.byTooltip('Ctrl')),
+          tester.getCenter(findTooltip('Ctrl')),
         );
         await gesture.moveBy(const Offset(0, -30));
         await tester.pump();
@@ -1155,7 +1157,7 @@ void registerKeyboardToolbarTests() {
         );
 
         // One move event lands straight on the lowest row.
-        final ctrlRect = tester.getRect(find.byTooltip('Ctrl'));
+        final ctrlRect = tester.getRect(findTooltip('Ctrl'));
         final gesture = await tester.startGesture(ctrlRect.center);
         await gesture.moveTo(
           Offset(
@@ -1181,7 +1183,7 @@ void registerKeyboardToolbarTests() {
         );
 
         final gesture = await tester.startGesture(
-          tester.getCenter(find.byTooltip('Ctrl')),
+          tester.getCenter(findTooltip('Ctrl')),
         );
         await gesture.moveBy(const Offset(0, -30));
         await tester.pump();
@@ -1219,7 +1221,7 @@ void registerKeyboardToolbarTests() {
         );
 
         final gesture = await tester.startGesture(
-          tester.getCenter(find.byTooltip('Ctrl')),
+          tester.getCenter(findTooltip('Ctrl')),
         );
         await gesture.moveBy(const Offset(0, 30));
         await tester.pump();
@@ -1242,7 +1244,7 @@ void registerKeyboardToolbarTests() {
         );
 
         final gesture = await tester.startGesture(
-          tester.getCenter(find.byTooltip('Ctrl')),
+          tester.getCenter(findTooltip('Ctrl')),
         );
         await gesture.moveBy(const Offset(0, -30));
         await tester.pump();
@@ -1273,7 +1275,7 @@ void registerKeyboardToolbarTests() {
         );
 
         final gesture = await tester.startGesture(
-          tester.getCenter(find.byTooltip('Paste')),
+          tester.getCenter(findTooltip('Paste')),
         );
         await gesture.moveBy(const Offset(0, -30));
         await tester.pump();
@@ -1324,7 +1326,7 @@ void registerKeyboardToolbarTests() {
           ),
         );
 
-        final node = tester.getSemantics(find.byTooltip('Ctrl'));
+        final node = tester.getSemantics(findTooltip('Ctrl'));
         final data = node.getSemanticsData();
         const interruptAction = CustomSemanticsAction(label: 'Send Ctrl+C');
         final interruptId = CustomSemanticsAction.getIdentifier(
@@ -1423,7 +1425,7 @@ void registerKeyboardToolbarTests() {
         String tooltip,
       ) async {
         final gesture = await tester.startGesture(
-          tester.getCenter(find.byTooltip(tooltip)),
+          tester.getCenter(findTooltip(tooltip)),
         );
         await gesture.moveBy(const Offset(0, -30));
         await tester.pump();
@@ -1433,7 +1435,7 @@ void registerKeyboardToolbarTests() {
       /// The center of the menu cell directly above a key, where a straight
       /// swipe up lands.
       Offset aboveKey(WidgetTester tester, String tooltip) {
-        final rect = tester.getRect(find.byTooltip(tooltip));
+        final rect = tester.getRect(findTooltip(tooltip));
         return Offset(
           rect.center.dx,
           rect.top -
@@ -1473,7 +1475,7 @@ void registerKeyboardToolbarTests() {
           bottomAnchoredToolbar(KeyboardToolbar(terminal: terminal)),
         );
 
-        final escapeRect = tester.getRect(find.byTooltip('Escape'));
+        final escapeRect = tester.getRect(findTooltip('Escape'));
         final gesture = await swipeUpFrom(tester, 'Escape');
 
         // F1-F4 sit in the row nearest Esc with F1 above it, then F5-F8 and
@@ -1524,7 +1526,7 @@ void registerKeyboardToolbarTests() {
               ),
             );
 
-            final escapeTop = tester.getRect(find.byTooltip('Escape')).top;
+            final escapeTop = tester.getRect(findTooltip('Escape')).top;
             final gesture = await swipeUpFrom(tester, 'Escape');
 
             final rects = [
@@ -1562,7 +1564,7 @@ void registerKeyboardToolbarTests() {
           ('Tab', '⇧Tab'),
         ]) {
           final gesture = await tester.startGesture(
-            tester.getCenter(find.byTooltip(tooltip)),
+            tester.getCenter(findTooltip(tooltip)),
           );
           await tester.pump(
             kLongPressTimeout + const Duration(milliseconds: 1),
@@ -1586,7 +1588,7 @@ void registerKeyboardToolbarTests() {
           bottomAnchoredToolbar(KeyboardToolbar(terminal: terminal)),
         );
 
-        await tester.tap(find.byTooltip('Escape'));
+        await tester.tap(findTooltip('Escape'));
         // Escape refocuses the terminal after a short delay.
         await tester.pump(const Duration(milliseconds: 150));
 
@@ -1602,7 +1604,7 @@ void registerKeyboardToolbarTests() {
         );
 
         final gesture = await tester.startGesture(
-          tester.getCenter(find.byTooltip('Tab')),
+          tester.getCenter(findTooltip('Tab')),
         );
         await gesture.moveTo(aboveKey(tester, 'Tab'));
         await tester.pump();
@@ -1624,7 +1626,7 @@ void registerKeyboardToolbarTests() {
 
         for (final tooltip in const ['Tilde', 'Slash', 'Pipe']) {
           final gesture = await tester.startGesture(
-            tester.getCenter(find.byTooltip(tooltip)),
+            tester.getCenter(findTooltip(tooltip)),
           );
           await gesture.moveTo(aboveKey(tester, tooltip));
           await tester.pump();
@@ -1659,7 +1661,7 @@ void registerKeyboardToolbarTests() {
           ),
         );
 
-        final tildeRect = tester.getRect(find.byTooltip('Tilde'));
+        final tildeRect = tester.getRect(findTooltip('Tilde'));
         final gesture = await swipeUpFrom(tester, 'Tilde');
 
         // The dash is the row nearest the key and the rest stack upward
@@ -1770,7 +1772,7 @@ void registerKeyboardToolbarTests() {
       ) async {
         await pumpPhoneToolbar(tester, const Size(390, 844));
 
-        final tilde = tester.getCenter(find.byTooltip('Tilde'));
+        final tilde = tester.getCenter(findTooltip('Tilde'));
         final gesture = await swipeUpFrom(tester, 'Tilde');
         final finger = Offset(tilde.dx, menuRow(tester, '=').center.dy);
         await gesture.moveTo(finger);
@@ -1814,7 +1816,7 @@ void registerKeyboardToolbarTests() {
         expect(tester.getRect(loupe()).center.dy, moreOrLessEquals(target));
 
         // Sliding off the menu retracts it.
-        await gesture.moveTo(tester.getCenter(find.byTooltip('Slash')));
+        await gesture.moveTo(tester.getCenter(findTooltip('Slash')));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 200));
         expect(loupe(), findsNothing);
@@ -1908,11 +1910,11 @@ void registerKeyboardToolbarTests() {
           ),
         );
 
-        await tester.tap(find.byTooltip('Ctrl'));
+        await tester.tap(findTooltip('Ctrl'));
         await tester.pump();
 
         final gesture = await tester.startGesture(
-          tester.getCenter(find.byTooltip('Slash')),
+          tester.getCenter(findTooltip('Slash')),
         );
         await gesture.moveTo(aboveKey(tester, 'Slash'));
         await tester.pump();
@@ -1975,7 +1977,7 @@ void registerKeyboardToolbarTests() {
 
         // Without a menu, holding Esc still sends it once.
         final hold = await tester.startGesture(
-          tester.getCenter(find.byTooltip('Escape')),
+          tester.getCenter(findTooltip('Escape')),
         );
         await tester.pump(kLongPressTimeout + const Duration(milliseconds: 1));
         expect(find.text('F1'), findsNothing);
@@ -1984,7 +1986,7 @@ void registerKeyboardToolbarTests() {
         expect(specialKeys, [TerminalKey.escape]);
 
         final swipe = await tester.startGesture(
-          tester.getCenter(find.byTooltip('Tilde')),
+          tester.getCenter(findTooltip('Tilde')),
         );
         await swipe.moveTo(aboveKey(tester, 'Tilde'));
         await tester.pump();
@@ -2012,7 +2014,7 @@ void registerKeyboardToolbarTests() {
           ('Escape', 'Send F5'),
           ('Tab', 'Send Shift+Tab'),
         ]) {
-          final node = tester.getSemantics(find.byTooltip(tooltip));
+          final node = tester.getSemantics(findTooltip(tooltip));
           final id = CustomSemanticsAction.getIdentifier(
             CustomSemanticsAction(label: action),
           );
@@ -2098,7 +2100,7 @@ void registerKeyboardToolbarTests() {
         );
 
         final gesture = await tester.createGesture(pointer: 7);
-        await gesture.down(tester.getCenter(find.byTooltip('Paste')));
+        await gesture.down(tester.getCenter(findTooltip('Paste')));
         await gesture.moveBy(const Offset(0, -30));
         await tester.pump();
         final media = tester.getCenter(find.text('Paste Media'));
@@ -2145,7 +2147,7 @@ void registerKeyboardToolbarTests() {
             ),
           );
 
-          final pasteRect = tester.getRect(find.byTooltip('Paste'));
+          final pasteRect = tester.getRect(findTooltip('Paste'));
           Future<TestGesture> holdPaste() async {
             final gesture = await tester.startGesture(pasteRect.center);
             await tester.pump(
@@ -2317,7 +2319,7 @@ void registerKeyboardToolbarTests() {
         );
 
         // Enter button uses an icon, find by tooltip
-        final enterButton = find.byTooltip('Enter');
+        final enterButton = findTooltip('Enter');
         expect(enterButton, findsOneWidget);
 
         await tester.tap(enterButton);
@@ -2340,7 +2342,7 @@ void registerKeyboardToolbarTests() {
         );
 
         await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
-        await tester.tap(find.byTooltip('Tab'));
+        await tester.tap(findTooltip('Tab'));
         await tester.pump();
         await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
 
@@ -2494,7 +2496,7 @@ void registerKeyboardToolbarTests() {
         );
 
         final bodyBottom = tester.getRect(find.byType(Scaffold)).bottom;
-        final lastRowBottom = tester.getRect(find.byTooltip('Enter')).bottom;
+        final lastRowBottom = tester.getRect(findTooltip('Enter')).bottom;
 
         expect(bodyBottom - lastRowBottom, 34);
       });
@@ -2572,7 +2574,7 @@ void registerKeyboardToolbarTests() {
           );
 
           final gesture = await tester.startGesture(
-            tester.getCenter(find.byTooltip(key)),
+            tester.getCenter(findTooltip(key)),
           );
           await tester.pump(
             kLongPressTimeout + const Duration(milliseconds: 1),

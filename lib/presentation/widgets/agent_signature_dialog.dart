@@ -1,8 +1,9 @@
 import 'dart:async';
 
+import 'package:material_ui/material_ui.dart';
+
 import '../../app/theme.dart';
 import '../../domain/services/ssh_agent_forwarding.dart';
-import '../../framework_material.dart';
 
 /// Shows the per-signature confirmation for SSH agent forwarding.
 ///

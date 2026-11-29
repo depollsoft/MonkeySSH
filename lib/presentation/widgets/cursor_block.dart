@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import '../../framework_material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// The MonkeySSH brand mark: a terminal cursor block (`▮`) that can blink.
 ///

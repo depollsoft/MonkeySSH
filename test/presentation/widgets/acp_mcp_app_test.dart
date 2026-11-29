@@ -2,13 +2,13 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/mcp_ui.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart' as ui;
 import 'package:monkeyssh/presentation/widgets/acp_mcp_app_actions.dart';
@@ -18,6 +18,7 @@ import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_resource_text_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 
+import '../../helpers/tooltip_finder.dart';
 import '../../support/fake_acp_session_manager.dart';
 
 class _FakeWebViewHarness {
@@ -336,7 +337,7 @@ void main() {
         expect(find.text('FAKE_MCP_WEBVIEW'), findsOneWidget);
 
         // Inspect source from sheet AppBar.
-        await tester.tap(find.byTooltip('Inspect source'));
+        await tester.tap(findTooltip('Inspect source'));
         await tester.pumpAndSettle();
         expect(find.byType(AcpResourceTextSheet), findsOneWidget);
       },
@@ -1309,7 +1310,7 @@ void main() {
         await tester.tap(find.text('Open'));
         await tester.pumpAndSettle();
         expect(harness.lastConfig?.payload.html, contains('Version 2'));
-        await tester.tap(find.byTooltip('Inspect source'));
+        await tester.tap(findTooltip('Inspect source'));
         await tester.pumpAndSettle();
         expect(inspectedSource, contains('Version 2'));
       },

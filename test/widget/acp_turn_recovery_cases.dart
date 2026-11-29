@@ -2,15 +2,16 @@
 
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/controllers/acp_turn_recovery.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_turn_recovery_banner.dart';
 
+import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 
 Widget _app(
@@ -237,7 +238,7 @@ void registerAcpTurnRecoveryTests() {
       expect(tester.getSize(edit).height, greaterThanOrEqualTo(44));
       await tester.tap(edit);
       expect(edited, isTrue);
-      await tester.tap(find.byTooltip('Dismiss'));
+      await tester.tap(findTooltip('Dismiss'));
       expect(dismissed, isTrue);
     });
 

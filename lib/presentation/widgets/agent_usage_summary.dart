@@ -1,8 +1,8 @@
 import 'package:flutter/widget_previews.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/agent_usage.dart';
-import '../../framework_material.dart';
 
 /// Compact account quotas under an installed runtime's version information.
 class AgentUsageSummary extends StatelessWidget {
