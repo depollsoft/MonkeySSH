@@ -45,6 +45,7 @@ import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/monkeymux_acp_bridge_service.dart';
 import '../../domain/services/monkeymux_installer_service.dart';
+import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../providers/entity_list_providers.dart';
 import 'acp_auth_method_sheet.dart';
@@ -639,6 +640,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       final launch = await resolveAcpRemoteProviderLaunch(
         context: context,
         session: sshSession,
+        monkeyMux: ref.read(monkeyMuxServiceProvider),
         provider: builtinProvider,
         canUseTerminalCli: builtinProvider.terminalAuthCommand != null,
         startInYoloMode: launchPreferences.startInYoloMode,

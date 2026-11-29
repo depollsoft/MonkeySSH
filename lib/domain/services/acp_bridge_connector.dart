@@ -9,6 +9,7 @@ import 'acp_executable_probe.dart';
 import 'acp_json_rpc_connection.dart';
 import 'monkeymux_acp_bridge_service.dart';
 import 'monkeymux_installer_service.dart';
+import 'monkeymux_service.dart';
 import 'remote_file_service.dart';
 import 'ssh_service.dart';
 
@@ -167,12 +168,15 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
   MonkeyMuxAcpBridgeConnector({
     required MonkeyMuxAcpBridgeService bridgeService,
     required Future<SshSession> Function(int hostId) sessionResolver,
+    MonkeyMuxService? monkeyMux,
     this.defaultRequestTimeout = const Duration(seconds: 60),
     this.capabilityLimits = const AcpClientCapabilityLimits(),
   }) : _bridgeService = bridgeService,
+       _monkeyMux = monkeyMux,
        _sessionResolver = sessionResolver;
 
   final MonkeyMuxAcpBridgeService _bridgeService;
+  final MonkeyMuxService? _monkeyMux;
   final Future<SshSession> Function(int hostId) _sessionResolver;
 
   /// Default per-request timeout applied to the ACP JSON-RPC connection.
@@ -198,7 +202,10 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
             launchArgv.firstOrNull ==
                 acpAntigravityProvider.launchCommand.executable
         ? [
-            await resolveAntigravityAcpExecutable(session),
+            await resolveAntigravityAcpExecutable(
+              session,
+              monkeyMux: _monkeyMux,
+            ),
             ...launchArgv.skip(1),
           ]
         : launchArgv;

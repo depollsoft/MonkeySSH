@@ -16,6 +16,7 @@ import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
+import 'package:monkeyssh/domain/services/acp_executable_probe.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
@@ -858,6 +859,101 @@ void main() {
         ),
       );
       verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+    },
+  );
+
+  test(
+    'a cold native window shares one workspace channel for launch and metadata',
+    () async {
+      final client = MockSshClient();
+      final session = _sshSession(client, connectionId: 1705)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'work';
+      final installer = _FakeInstaller(
+        const MonkeyMuxInstallation(
+          executablePath: '/bin/monkeymux',
+          platform: 'darwin-arm64',
+          version: 'test',
+        ),
+      );
+      final mux = MonkeyMuxService(installer: installer);
+      final bridge = MonkeyMuxAcpBridgeService(
+        installer: installer,
+        monkeyMuxService: mux,
+      );
+      final opening = Completer<SSHSession>();
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) => opening.future);
+      // Two callers arrive before the workspace watcher has connected.
+      final executables = loadAcpRemoteExecutables(session, monkeyMux: mux);
+      final bridges = bridge.list(session);
+      late final _TestChannel control;
+      control = _TestChannel(
+        onWrite: (line) {
+          final request = jsonDecode(line) as Map<String, Object?>;
+          final command = request['command'] as String?;
+          final String data;
+          if (request['type'] == 'start_acp_bridge') {
+            data = _frame({
+              'version': 1,
+              'type': 'started',
+              'bridgeId': _bridgeId,
+            });
+          } else {
+            expect(request['type'], 'run_command');
+            if (command!.contains('command -v')) {
+              data = 'opencode\u001f/bin/opencode\n';
+            } else if (command.contains('list')) {
+              data = _frame({
+                'version': 1,
+                'type': 'list',
+                'bridges': [_metadata()],
+              });
+            } else if (command.contains('status')) {
+              data = _frame({
+                'version': 1,
+                'type': 'status',
+                'bridge': _metadata(),
+              });
+            } else {
+              expect(command, contains('stop'));
+              data = _frame({
+                'version': 1,
+                'type': 'stopping',
+                'bridgeId': _bridgeId,
+              });
+            }
+          }
+          control.addText(
+            _frame({
+              'id': request['id'],
+              'type': 'command_output',
+              'status': 'ok',
+              'data': data,
+              'exitCode': 0,
+            }),
+          );
+        },
+      );
+      opening.complete(control.session);
+      addTearDown(() => mux.clearCache(session.connectionId));
+      expect((await executables)['opencode'], '/bin/opencode');
+      expect((await bridges).single.id, _bridgeId);
+      final started = await bridge.start(
+        session: session,
+        providerId: 'builtin:opencode',
+        providerLabel: 'OpenCode',
+        launchArgv: ['/bin/opencode', 'acp'],
+        cwd: '~',
+      );
+      expect(started.bridgeId, _bridgeId);
+      expect((await bridge.status(session, _bridgeId)).id, _bridgeId);
+      await bridge.stop(session, _bridgeId);
+      final commands = verify(
+        () => client.execute(captureAny(), pty: any(named: 'pty')),
+      ).captured;
+      expect(commands, [contains('control')]);
+      await control.remoteClose();
     },
   );
 

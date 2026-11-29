@@ -16,7 +16,6 @@ import '../models/acp_provider.dart';
 import '../models/acp_writer_lease.dart';
 import '../models/command_names.dart';
 import '../models/monkeymux_acp_bridge.dart';
-import '../models/remote_multiplexer.dart';
 import 'acp_device_label.dart';
 import 'acp_transport.dart';
 import 'diagnostics_log_service.dart';
@@ -727,13 +726,9 @@ final class MonkeyMuxAcpBridgeService {
       '--cwd',
       cwd,
     ];
-    final sessionName = session.remoteMuxBackend == RemoteMuxBackend.monkeyMux
-        ? session.remoteMuxSessionName?.trim()
-        : null;
+    final sessionName = MonkeyMuxService.workspaceName(session);
     final monkeyMuxService = _monkeyMuxService;
-    if (monkeyMuxService == null ||
-        sessionName == null ||
-        sessionName.isEmpty) {
+    if (monkeyMuxService == null || sessionName == null) {
       return _runHelper(session, installation, arguments);
     }
 
@@ -910,27 +905,31 @@ final class MonkeyMuxAcpBridgeService {
     MonkeyMuxInstallation installation,
     List<String> arguments, {
     SshExecPriority priority = SshExecPriority.normal,
-  }) => session.runQueuedExec(priority: priority, () async {
-    SSHSession? channel;
-    StreamSubscription<Uint8List>? stderrSubscription;
+  }) async {
+    final command = _buildHelperCommand(installation, arguments);
+    final workspace = MonkeyMuxService.workspaceName(session);
+    final mux = _monkeyMuxService;
     try {
-      channel = await openSshExec(
-        session.execute(_buildHelperCommand(installation, arguments)),
-        _helperTimeout,
-      );
-      stderrSubscription = channel.stderr.listen(
-        (_) {},
-        onError: _ignoreStreamError,
-      );
-      final bytes = <int>[];
-      await for (final chunk in channel.stdout.timeout(_helperTimeout)) {
-        bytes.addAll(chunk);
-        if (bytes.length > _metadataMaxBytes) {
+      final List<int> bytes;
+      if (workspace != null && mux != null) {
+        final result = await mux.runClientCommand(
+          session,
+          workspace,
+          command,
+          priority: priority,
+        );
+        if (result.exitCode != 0) {
           throw const MonkeyMuxAcpBridgeException(
-            MonkeyMuxAcpBridgeErrorKind.invalidMetadata,
-            'The helper response exceeded the metadata limit.',
+            MonkeyMuxAcpBridgeErrorKind.helperProcess,
+            'The helper command failed.',
           );
         }
+        bytes = utf8.encode(result.output);
+      } else {
+        bytes = await session.runQueuedExec(
+          () => _readHelperOutput(session, command),
+          priority: priority,
+        );
       }
       if (bytes.isEmpty) {
         throw const MonkeyMuxAcpBridgeException(
@@ -946,11 +945,32 @@ final class MonkeyMuxAcpBridgeService {
         MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
         'The helper command failed (${error.runtimeType}).',
       );
-    } finally {
-      await stderrSubscription?.cancel();
-      channel?.close();
     }
-  });
+  }
+
+  Future<List<int>> _readHelperOutput(
+    SshSession session,
+    String command,
+  ) async {
+    final channel = await openSshExec(session.execute(command), _helperTimeout);
+    final stderr = channel.stderr.listen((_) {}, onError: _ignoreStreamError);
+    try {
+      final bytes = <int>[];
+      await for (final chunk in channel.stdout.timeout(_helperTimeout)) {
+        bytes.addAll(chunk);
+        if (bytes.length > _metadataMaxBytes) {
+          throw const MonkeyMuxAcpBridgeException(
+            MonkeyMuxAcpBridgeErrorKind.invalidMetadata,
+            'The helper response exceeded the metadata limit.',
+          );
+        }
+      }
+      return bytes;
+    } finally {
+      await stderr.cancel();
+      channel.close();
+    }
+  }
 }
 
 /// Reconnecting MonkeyMux bridge transport with byte and decoded ACP input.

@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:collection/collection.dart';
-import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -20,6 +19,7 @@ import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/monkeymux_acp_bridge_service.dart';
 import '../../domain/services/monkeymux_installer_service.dart';
+import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/ssh_service.dart';
 import 'acp_concurrency_choice.dart';
 import 'connection_attempt_dialog.dart';
@@ -75,6 +75,7 @@ AcpLaunchCommand? acpTerminalAuthCommandFor(String providerId) =>
 Future<AcpLaunchCommand?> resolveAcpTerminalAuthCommand({
   required String providerId,
   SshSession? session,
+  MonkeyMuxService? monkeyMux,
 }) async {
   final provider = acpBuiltinProviders.firstWhereOrNull(
     (candidate) => candidate.id == providerId,
@@ -88,7 +89,7 @@ Future<AcpLaunchCommand?> resolveAcpTerminalAuthCommand({
     return command;
   }
   try {
-    final found = await loadAcpRemoteExecutables(session);
+    final found = await loadAcpRemoteExecutables(session, monkeyMux: monkeyMux);
     for (final candidate in candidates) {
       if (found.containsKey(candidate)) {
         return AcpLaunchCommand(
@@ -119,6 +120,7 @@ Future<AcpLaunchCommand?> copyAcpTerminalAuthCommand(
   final command = await resolveAcpTerminalAuthCommand(
     providerId: providerId,
     session: session,
+    monkeyMux: ref.read(monkeyMuxServiceProvider),
   );
   if (command == null || !context.mounted) {
     return command;
@@ -137,9 +139,12 @@ Future<AcpLaunchCommand?> copyAcpTerminalAuthCommand(
 ///
 /// This is best-effort and never blocks shell startup. The launch path awaits
 /// the same deduplicated probe if the user acts before it completes.
-Future<void> prewarmAcpRemoteExecutables(SshSession session) async {
+Future<void> prewarmAcpRemoteExecutables(
+  SshSession session, {
+  MonkeyMuxService? monkeyMux,
+}) async {
   try {
-    await loadAcpRemoteExecutables(session);
+    await loadAcpRemoteExecutables(session, monkeyMux: monkeyMux);
   } on Object {
     // Launch performs the normal checked probe and surfaces any real failure.
   }
@@ -157,6 +162,7 @@ resolveAcpRemoteProviderLaunch({
   required SshSession session,
   required AcpBuiltinProvider provider,
   required bool canUseTerminalCli,
+  MonkeyMuxService? monkeyMux,
   bool startInYoloMode = false,
   ValueChanged<AcpLaunchProfile>? onProfileSelected,
 }) async {
@@ -166,12 +172,14 @@ resolveAcpRemoteProviderLaunch({
   if (provider.id == AcpBuiltinProviderIds.antigravity) {
     found = const {};
     try {
-      candidates = [await resolveAntigravityAcpExecutable(session)];
+      candidates = [
+        await resolveAntigravityAcpExecutable(session, monkeyMux: monkeyMux),
+      ];
     } on AntigravityAcpUnavailable catch (error) {
       unavailableReason = error.message;
     }
   } else {
-    found = await loadAcpRemoteExecutables(session);
+    found = await loadAcpRemoteExecutables(session, monkeyMux: monkeyMux);
     if (!context.mounted) return null;
     final missing = provider.executableProbe.requiredExecutableNames
         .where((name) => !found.containsKey(name))
@@ -199,7 +207,12 @@ resolveAcpRemoteProviderLaunch({
         .nonNulls;
   }
   for (final executable in candidates) {
-    final status = await _checkAcpSupport(session, provider, executable);
+    final status = await _checkAcpSupport(
+      session,
+      provider,
+      executable,
+      monkeyMux,
+    );
     if (status == AcpSupportStatus.missing) {
       if (!context.mounted ||
           !await _confirmAcpSupportInstall(context, provider) ||
@@ -214,6 +227,7 @@ resolveAcpRemoteProviderLaunch({
       arguments: provider.launchCommand.arguments,
     );
     final profiled = await resolveAcpLaunchProfile(
+      monkeyMux: monkeyMux,
       context: context,
       session: session,
       provider: provider,
@@ -294,6 +308,7 @@ Future<AcpSupportStatus> _checkAcpSupport(
   SshSession session,
   AcpBuiltinProvider provider,
   String executable,
+  MonkeyMuxService? monkeyMux,
 ) async {
   final check = provider.supportCheck;
   if (check == null) return AcpSupportStatus.supported;
@@ -309,6 +324,7 @@ Future<AcpSupportStatus> _checkAcpSupport(
         isWindows: session.remoteIsWindows,
       ),
       acpSupportCheckTimeout,
+      monkeyMux: monkeyMux,
     );
     final status = parseAcpSupportCheckOutput(result.stdout);
     if (status == AcpSupportStatus.supported) supported.add(executable);
@@ -528,6 +544,7 @@ Future<AcpLaunchProfile?> selectAcpLaunchProfile({
   required BuildContext context,
   required SshSession session,
   required AcpBuiltinProvider provider,
+  MonkeyMuxService? monkeyMux,
 }) async {
   final support = provider.launchProfileSupport;
   if (support == null) {
@@ -540,19 +557,13 @@ Future<AcpLaunchProfile?> selectAcpLaunchProfile({
       support: support,
       isWindows: session.remoteIsWindows,
     );
-    final output = await session.runQueuedExec(() async {
-      SSHSession? shell;
-      try {
-        shell = await session.execute(discoveryCommand);
-        shell.stderr.drain<void>().ignore();
-        final stdout = await utf8.decodeStream(shell.stdout);
-        await shell.done;
-        return stdout;
-      } finally {
-        shell?.close();
-      }
-    });
-    profiles = parseAcpLaunchProfiles(output, support);
+    final result = await runAcpSupportCommand(
+      session,
+      discoveryCommand,
+      acpSupportCheckTimeout,
+      monkeyMux: monkeyMux,
+    );
+    profiles = parseAcpLaunchProfiles(result.stdout, support);
   } on Object {
     profiles = parseAcpLaunchProfiles('', support);
   }
@@ -579,11 +590,13 @@ Future<AcpLaunchCommand?> resolveAcpLaunchProfile({
   required SshSession session,
   required AcpBuiltinProvider provider,
   required AcpLaunchCommand resolvedCommand,
+  MonkeyMuxService? monkeyMux,
   ValueChanged<AcpLaunchProfile>? onProfileSelected,
 }) async {
   final support = provider.launchProfileSupport;
   if (support == null) return resolvedCommand;
   final selected = await selectAcpLaunchProfile(
+    monkeyMux: monkeyMux,
     context: context,
     session: session,
     provider: provider,

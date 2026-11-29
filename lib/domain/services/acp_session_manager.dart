@@ -41,6 +41,7 @@ import 'diagnostics_log_service.dart';
 import 'monetization_service.dart';
 import 'monkeymux_acp_bridge_service.dart';
 import 'monkeymux_installer_service.dart';
+import 'monkeymux_service.dart';
 import 'serial_task_queue.dart';
 import 'ssh_service.dart';
 import 'telemetry_service.dart';
@@ -5345,6 +5346,7 @@ final acpBridgeConnectorProvider = Provider<AcpBridgeConnector>((ref) {
   final sshService = ref.watch(sshServiceProvider);
   return MonkeyMuxAcpBridgeConnector(
     bridgeService: bridgeService,
+    monkeyMux: ref.watch(monkeyMuxServiceProvider),
     sessionResolver: (hostId) async {
       final session = sshService.getSessionsForHost(hostId).firstOrNull;
       if (session == null) {
