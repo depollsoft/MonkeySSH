@@ -29,6 +29,7 @@ import 'acp_bridge_connector.dart';
 import 'acp_client.dart';
 import 'acp_client_capability_service.dart';
 import 'acp_concurrency_policy.dart';
+import 'acp_executable_probe.dart';
 import 'acp_json_rpc_connection.dart';
 import 'acp_mcp_server_service.dart';
 import 'acp_provider_service.dart';
@@ -1241,7 +1242,10 @@ class AcpSessionManager {
     final sessionId =
         existingSessionId != null &&
             launch.providerId == AcpBuiltinProviderIds.antigravity
-        ? await _antigravityResumeId(hostId, existingSessionId)
+        ? await _antigravityResumeId(hostId, existingSessionId).timeout(
+            const AcpClientCapabilityLimits().fileTimeout,
+            onTimeout: () => existingSessionId,
+          )
         : existingSessionId;
     MonkeyMuxAcpBridgeStartResult startResult;
     try {
@@ -1946,6 +1950,15 @@ class AcpSessionManager {
       });
 
   AcpSessionError _mapBridgeError(Object error) {
+    if (error is AntigravityAcpUnavailable) {
+      return AcpSessionError(
+        kind: error.probeFailed
+            ? AcpSessionErrorKind.transport
+            : AcpSessionErrorKind.unsupportedCapability,
+        message: error.message,
+        retryable: error.probeFailed,
+      );
+    }
     if (error is MonkeyMuxInstallConfirmationRequiredException) {
       return const AcpSessionError(
         kind: AcpSessionErrorKind.bridgeUnavailable,

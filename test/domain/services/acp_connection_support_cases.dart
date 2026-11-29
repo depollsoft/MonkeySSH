@@ -83,6 +83,7 @@ void registerAcpConnectionSupportTests() {
           'Antigravity requires built-in ACP: windows=$windows installed=$installed native=$native',
           (tester) async {
             var failNextProbe = native;
+            final executable = windows ? 'antigravity-cli' : 'agy';
             final client = MockSshClient();
             when(() => client.remoteVersion).thenReturn(
               windows
@@ -108,7 +109,7 @@ void registerAcpConnectionSupportTests() {
                 (_) => output(
                   help
                       ? ''
-                      : '${installed ? 'agy\u001f$prefix/agy\n' : ''}'
+                      : '${installed ? '$executable\u001f$prefix/$executable\n' : ''}'
                             'npx\u001f$prefix/npx\nagy-acp\u001f$prefix/agy-acp\n',
                 ),
               );
@@ -170,7 +171,7 @@ void registerAcpConnectionSupportTests() {
               return;
             }
             final command = (await launch)!.override!;
-            expect(command.argv, ['$prefix/agy', 'acp']);
+            expect(command.argv, ['$prefix/$executable', 'acp']);
             expect(
               isApprovedAcpBuiltinLaunchOverride(
                 acpAntigravityProvider,
