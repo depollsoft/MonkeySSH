@@ -13489,6 +13489,50 @@ void registerTerminalScreenTests({required int partIndex}) {
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
         testWidgets(
+          'the keyboard button focuses the native composer or closes it',
+          (tester) async {
+            await pumpMonkeyMuxWithOrphanSession(tester);
+            await pressChord(tester, [
+              LogicalKeyboardKey.metaLeft,
+            ], LogicalKeyboardKey.digit2);
+            for (var i = 0; i < 6; i++) {
+              await tester.pump();
+            }
+            final composerField = find.descendant(
+              of: find.byType(AcpComposer),
+              matching: find.byType(TextField),
+            );
+            bool composerFocused() =>
+                tester.widget<TextField>(composerField).focusNode!.hasFocus;
+            Future<void> tapKeyboardButton(String tooltip) async {
+              await tester.tap(findTooltip(tooltip));
+              await tester.pump();
+              await tester.pump();
+            }
+
+            // A focused composer is open even with no keyboard inset, as
+            // with a hardware keyboard: the button closes it.
+            expect(composerFocused(), isTrue);
+            await tester.pump();
+            await tapKeyboardButton('Hide system keyboard');
+            expect(composerFocused(), isFalse);
+
+            await tapKeyboardButton('Show system keyboard');
+            expect(composerFocused(), isTrue);
+            expect(tester.testTextInput.isVisible, isTrue);
+
+            // Android's Back closes the keyboard and leaves the composer
+            // focused; the button still closes it rather than doing nothing.
+            await SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
+            await tester.pump();
+            await tapKeyboardButton('Hide system keyboard');
+            expect(composerFocused(), isFalse);
+            await tester.pump(const Duration(seconds: 3));
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+        );
+
+        testWidgets(
           '⌘W closes the native session a switcher row opened during a switch',
           (tester) async {
             await pumpMonkeyMuxWithOrphanSession(tester);

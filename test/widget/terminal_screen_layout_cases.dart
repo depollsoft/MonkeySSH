@@ -86,6 +86,30 @@ void registerTerminalScreenLayoutTests() {
         });
       }
 
+      for (final (native, keyboard, composer, expected) in [
+        (false, true, false, true),
+        (false, false, true, false),
+        // The native button follows the composer: a keyboard up for search
+        // is not the composer's, so a tap focuses the composer.
+        (true, true, false, false),
+        (true, true, true, true),
+        // Back closed the keyboard over a focused composer: still open.
+        (true, false, true, true),
+        (true, false, false, false),
+      ]) {
+        test('keyboard button: native=$native, keyboard=$keyboard, '
+            'composer focused=$composer', () {
+          expect(
+            resolveTerminalKeyboardButtonOpen(
+              nativeAgent: native,
+              systemKeyboardVisible: keyboard,
+              nativeComposerFocused: composer,
+            ),
+            expected,
+          );
+        });
+      }
+
       test('moves tmux controls to a sidebar only when width allows it', () {
         const breakpoint =
             tmuxSidebarExpandedWidth + tmuxSidebarMinTerminalWidth;

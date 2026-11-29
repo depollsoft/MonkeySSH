@@ -127,5 +127,41 @@ void registerAcpAttachmentStripTests() {
       await tester.pump();
       expect(retried, ['a']);
     });
+
+    testWidgets('grows with large text and keeps each tile to two lines', (
+      tester,
+    ) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await _pump(
+        tester,
+        attachments: [
+          _attachment(
+            id: 'a',
+            candidate: AcpAttachmentCandidate.memory(
+              name: 'x.bin',
+              bytes: Uint8List.fromList(<int>[1]),
+            ),
+            status: AcpComposerAttachmentStatus.failed,
+          ),
+          _attachment(
+            id: 'b',
+            candidate: AcpAttachmentCandidate.memory(
+              name: 'notes.txt',
+              bytes: Uint8List.fromList(<int>[1, 2]),
+            ),
+          ),
+        ],
+      );
+
+      // A tile overflowing the strip would have thrown during layout.
+      expect(tester.takeException(), isNull);
+      final failed = find.text('Failed — tap retry');
+      final size = find.text('2 B');
+      expect(
+        tester.getSize(failed).height,
+        closeTo(tester.getSize(size).height, 0.5),
+      );
+    });
   });
 }

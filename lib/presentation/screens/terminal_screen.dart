@@ -1933,7 +1933,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // way Ctrl+Enter does on a hardware keyboard.
     _nativeComposerFocusController
       ..isSendModifierArmed = (() => _toolbarController.isCtrlActive)
-      ..consumeSendModifier = _toolbarController.consumeOneShot;
+      ..consumeSendModifier = _toolbarController.consumeOneShot
+      // The keyboard button follows the composer's focus, which a hardware
+      // keyboard or Android's Back can change without moving the inset.
+      ..onFocusChanged = _handleTerminalKeyboardVisibilityChanged;
     _tmuxService = ref.read(tmuxServiceProvider);
     _monkeyMuxService = ref.read(monkeyMuxServiceProvider);
     _muxSessionEndHolds = ref.read(muxSessionEndHoldsProvider);
@@ -11735,18 +11738,19 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           : () => unawaited(_openConnectionFileBrowser()),
       tooltip: 'Browse files',
     );
+    final keyboardOpen = resolveTerminalKeyboardButtonOpen(
+      nativeAgent: showsNativeAgent,
+      systemKeyboardVisible: systemKeyboardVisible,
+      nativeComposerFocused: _nativeComposerFocusController.hasFocus,
+    );
     final keyboardButton = IconButton(
       icon: Icon(
-        systemKeyboardVisible
-            ? Icons.keyboard_hide
-            : Icons.keyboard_alt_outlined,
+        keyboardOpen ? Icons.keyboard_hide : Icons.keyboard_alt_outlined,
       ),
       onPressed: () => showsNativeAgent
-          ? _toggleNativeComposerKeyboard(systemKeyboardVisible)
-          : _toggleSystemKeyboard(systemKeyboardVisible),
-      tooltip: systemKeyboardVisible
-          ? 'Hide system keyboard'
-          : 'Show system keyboard',
+          ? _toggleNativeComposerKeyboard(keyboardOpen)
+          : _toggleSystemKeyboard(keyboardOpen),
+      tooltip: keyboardOpen ? 'Hide system keyboard' : 'Show system keyboard',
     );
     final extraKeysButton = IconButton(
       icon: _ExtraKeysToggleKeycap(
@@ -11878,10 +11882,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _terminalRailOverflowMenuItem(
           context: context,
           button: keyboardButton,
-          icon: systemKeyboardVisible
+          icon: keyboardOpen
               ? Icons.keyboard_hide
               : Icons.keyboard_alt_outlined,
-          label: systemKeyboardVisible ? 'Hide Keyboard' : 'Show Keyboard',
+          label: keyboardOpen ? 'Hide Keyboard' : 'Show Keyboard',
         ),
     ];
     if (railOverflowMenuItems.isNotEmpty) {
@@ -12478,17 +12482,19 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
-  void _toggleNativeComposerKeyboard(bool isVisible) {
+  /// Closes the native composer, keyboard and focus together, or focuses it
+  /// with the keyboard up.
+  void _toggleNativeComposerKeyboard(bool isOpen) {
     unawaited(
       ref
           .read(telemetryServiceProvider)
-          .logSystemKeyboardToggled(visible: !isVisible),
+          .logSystemKeyboardToggled(visible: !isOpen),
     );
-    if (isVisible) {
+    if (isOpen) {
       _nativeComposerFocusController.dismissKeyboard();
       unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide'));
     } else {
-      _nativeComposerFocusController.requestFocus();
+      _nativeComposerFocusController.showKeyboard();
     }
   }
 
@@ -12506,7 +12512,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     setState(() => _showKeyboardToolbar = nextValue);
     if (shouldRestoreSystemKeyboard) {
       if (_activeNativeAcpSessionKey != null) {
-        _nativeComposerFocusController.requestFocus();
+        _nativeComposerFocusController.showKeyboard();
       } else {
         _restoreTerminalFocus(forceShowSystemKeyboard: true);
       }

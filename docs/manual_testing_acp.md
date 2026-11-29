@@ -85,6 +85,12 @@ Test on the smallest supported phone size:
    without dismissing the keyboard. Then run `/wait` and tap Cancel. No
    critical control should require a two-handed reach or be hidden behind the
    keyboard/safe area.
+8. Tap the toolbar's keyboard button: the keyboard closes and the composer
+   folds to one row of **+**, the draft's first line, and send, with an
+   attachment count on **+** if anything is attached. Tap it again: the
+   composer opens upward with the keyboard, and **+** and send stay where they
+   were. On Android, close the keyboard with Back, then tap the button: it
+   folds the composer instead of doing nothing.
 
 Check VoiceOver/TalkBack labels, Dynamic Type/font scaling, landscape, and
 light/dark mode while completing the same flow.
