@@ -258,7 +258,9 @@ final class _ExportWriter {
         toolCalls++;
         _toolItems.add(_toolItem(toolCall, isSubagent: isSubagent));
         return;
-      case AcpSubagentTranscriptEntry(:final entries):
+      case AcpSubagentTranscriptEntry(:final owner, :final entries):
+        if (owner != null) _writeAgentEntry(owner, topLevel: topLevel);
+        if (entries.isEmpty) return;
         _flushTools();
         final nested = _ExportWriter(includeReasoning: includeReasoning);
         for (final child in entries) {

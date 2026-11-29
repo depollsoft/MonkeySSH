@@ -142,6 +142,9 @@ String? buildAcpConversationPreview(
       final entry = source[index];
       if (entry is AcpSubagentTranscriptEntry) {
         collectNewestFirst(entry.entries, prefix: 'Subagent · ');
+        if (entry.owner case final owner?) {
+          collectNewestFirst([owner], prefix: prefix);
+        }
         continue;
       }
       final line = switch (entry) {
@@ -350,57 +353,34 @@ List<AcpTimelineEntry> _nestSubagentEntries(List<AcpTimelineEntry> source) {
     }
   }
 
-  List<AcpTimelineEntry> takeChildren(String parent, int depth) {
-    if (depth > 8) {
-      return const [];
-    }
-    final children = childrenByParent.remove(parent);
-    if (children == null || children.isEmpty) {
-      return const [];
-    }
-    final nested = <AcpTimelineEntry>[];
-    for (final child in children) {
-      nested.add(child);
-      if (_groupId(child) case final group?) {
-        final descendants = takeChildren(group, depth + 1);
-        if (descendants.isNotEmpty) {
-          nested.add(
-            AcpSubagentTranscriptEntry(
-              id: 'subagent-$group',
-              launchToolCallId: group,
-              entries: descendants,
-            ),
-          );
-        }
-      }
-    }
-    return nested;
+  AcpTimelineEntry groupEntry(AcpTimelineEntry entry, int depth) {
+    final group = _groupId(entry);
+    if (group == null) return entry;
+    final children = depth > 8 ? null : childrenByParent.remove(group);
+    final announced =
+        entry is AcpStatusEntry ||
+        (entry is AcpToolCallEntry && entry.isSubagent);
+    if (!announced && (children == null || children.isEmpty)) return entry;
+    return AcpSubagentTranscriptEntry(
+      id: 'subagent-$group',
+      launchToolCallId: group,
+      owner: entry,
+      entries: [
+        for (final child in children ?? const <AcpTimelineEntry>[])
+          groupEntry(child, depth + 1),
+      ],
+    );
   }
 
-  final result = <AcpTimelineEntry>[];
-  for (final entry in topLevel) {
-    result.add(entry);
-    if (_groupId(entry) case final group?) {
-      final children = takeChildren(group, 0);
-      if (children.isNotEmpty) {
-        result.add(
-          AcpSubagentTranscriptEntry(
-            id: 'subagent-$group',
-            launchToolCallId: group,
-            entries: children,
-          ),
-        );
-      }
-    }
-  }
+  final result = [for (final entry in topLevel) groupEntry(entry, 0)];
   for (final parent in childrenByParent.keys.toList(growable: false)) {
-    final orphaned = takeChildren(parent, 0);
-    if (orphaned.isNotEmpty) {
+    final orphaned = childrenByParent.remove(parent);
+    if (orphaned != null && orphaned.isNotEmpty) {
       result.add(
         AcpSubagentTranscriptEntry(
           id: 'subagent-orphan-$parent',
           launchToolCallId: parent,
-          entries: orphaned,
+          entries: [for (final child in orphaned) groupEntry(child, 0)],
         ),
       );
     }

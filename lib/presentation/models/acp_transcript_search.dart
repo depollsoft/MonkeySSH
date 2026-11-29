@@ -239,7 +239,7 @@ final class AcpTranscriptSearchIndex {
   /// is rebuilt on every mapping while the entries nested in it are not, so
   /// its text is gathered from theirs.
   List<_EntryText> _textsOf(AcpTimelineEntry entry) {
-    if (entry case AcpSubagentTranscriptEntry(entries: final nested)) {
+    if (entry case AcpSubagentTranscriptEntry(allEntries: final nested)) {
       return [for (final child in nested) ..._textsOf(child)];
     }
     return _texts[entry] ??= _buildTexts(entry);

@@ -448,7 +448,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     if (!entriesChanged) return;
     final initialProjection = _threadEntries == null;
     if (entriesChanged) {
-      final firstLoadedEntryId = _threadChildren.firstOrNull?.entry.id;
+      final firstLoadedEntryId = _threadEntries
+          ?.elementAtOrNull(_loadedStartEntryIndex)
+          ?.id;
       _threadEntries = widget.entries;
       if (widget.followTail) {
         final tail = projectAcpThreadWindow(
@@ -521,7 +523,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   bool _openAncestorsOf(AcpTimelineEntry entry, String target) {
     if (entry.id == target) return true;
     if (entry is AcpSubagentTranscriptEntry &&
-        entry.entries.any((child) => _openAncestorsOf(child, target))) {
+        entry.allEntries.any((child) => _openAncestorsOf(child, target))) {
       _collapsedTranscripts.remove(entry.id);
       return true;
     }
@@ -1059,7 +1061,14 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     return focus?.entryId == entry.id ? focus!.serial : null;
   }
 
-  Widget _buildEntry(BuildContext context, AcpTimelineEntry entry) {
+  Widget _buildEntry(
+    BuildContext context,
+    AcpTimelineEntry entry, {
+    AcpSubagentTranscriptEntry? subagent,
+  }) {
+    final expanded = subagent == null
+        ? null
+        : !_collapsedTranscripts.contains(subagent.id);
     switch (entry) {
       case AcpUserPromptEntry():
         return AcpUserPromptView(
@@ -1096,7 +1105,16 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           onOpen: widget.onOpenResource,
           onCopy: widget.onCopyResource,
           child: AcpToolCallView(
+            key: subagent == null
+                ? null
+                : ValueKey(
+                    'acp-subagent-transcript-${subagent.launchToolCallId}',
+                  ),
             toolCall: entry.toolCall,
+            subagentExpanded: expanded,
+            onToggleSubagent: subagent == null
+                ? null
+                : () => _toggleTranscript(subagent.id),
             revealToken: _searchRevealToken(entry),
             onOpenLocation: widget.onOpenLocation,
             onTapLink: widget.onTapLink,
@@ -1110,12 +1128,21 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             child: tool,
           );
         }
-        return entry.isSubagent ? _SubagentLaunchSurface(child: tool) : tool;
+        return tool;
       case AcpSubagentTranscriptEntry():
-        // Its descendants are separate thread children; see [_SubagentRails].
-        return _SubagentTranscriptHeader(
+        return _SubagentHeader(
+          key: ValueKey('acp-subagent-transcript-${entry.launchToolCallId}'),
+          name: 'Subagent',
           expanded: !_collapsedTranscripts.contains(entry.id),
           onTap: () => _toggleTranscript(entry.id),
+        );
+      case AcpStatusEntry() when subagent != null:
+        return _SubagentHeader(
+          key: ValueKey('acp-subagent-transcript-${subagent.launchToolCallId}'),
+          name: entry.message,
+          detail: entry.detail,
+          expanded: expanded!,
+          onTap: () => _toggleTranscript(subagent.id),
         );
       case AcpUsageEntry():
         return AcpUsageView(usage: entry.usage);
@@ -1200,7 +1227,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         onCopyCode: widget.onCopyCode,
       );
     } else {
-      content = _buildEntry(context, entry);
+      content = _buildEntry(context, entry, subagent: threadChild.subagent);
     }
     // Always wrapped so moving the highlight never remounts a child's state.
     content = _SearchMatchHighlight(
@@ -1217,32 +1244,20 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         child: _withUnreadDivider(absoluteIndex, content),
       );
     }
-    final header = entry is AcpSubagentTranscriptEntry;
     final previous = absoluteIndex > 0
         ? _threadChildren[absoluteIndex - 1]
         : null;
     // A descendant directly below its transcript header sits closer to it.
     if (gap > 0 &&
-        !header &&
-        !(previous?.entry is AcpSubagentTranscriptEntry &&
-            previous?.depth == threadChild.depth)) {
+        !(previous?.subagent != null &&
+            previous!.depth + 1 == threadChild.depth)) {
       gap = FluttyTheme.spacingMd;
     }
     return KeyedSubtree(
       key: ValueKey(threadChild.keyValue),
       child: _withUnreadDivider(
         absoluteIndex,
-        _SubagentRails(
-          depth: threadChild.depth,
-          // A header starts its own rail below the gap; other rows keep the gap
-          // inside their innermost rail so the rail stays continuous.
-          gapDepth: header ? threadChild.depth - 1 : threadChild.depth,
-          gap: gap,
-          headerKey: entry is AcpSubagentTranscriptEntry
-              ? ValueKey('acp-subagent-transcript-${entry.launchToolCallId}')
-              : null,
-          child: content,
-        ),
+        _SubagentRails(depth: threadChild.depth, gap: gap, child: content),
       ),
     );
   }
@@ -1722,58 +1737,16 @@ class _UnreadDivider extends StatelessWidget {
   }
 }
 
-class _SubagentLaunchSurface extends StatelessWidget {
-  const _SubagentLaunchSurface({required this.child});
-
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      Padding(
-        padding: const EdgeInsets.only(bottom: FluttyTheme.spacingXs),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.smart_toy_outlined,
-              size: 14,
-              color: Theme.of(context).colorScheme.primary,
-            ),
-            const SizedBox(width: FluttyTheme.spacingXs),
-            Text(
-              'Subagent',
-              style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                color: Theme.of(context).colorScheme.primary,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-          ],
-        ),
-      ),
-      child,
-    ],
-  );
-}
-
-/// Indents a flattened subagent transcript row inside one left rail per
-/// nesting level. [gap] is applied inside the rail at [gapDepth] (outside all
-/// rails at 0), and [headerKey] marks the innermost rail a header starts.
+/// Indents a descendant row inside one rail per enclosing subagent.
 class _SubagentRails extends StatelessWidget {
   const _SubagentRails({
     required this.depth,
-    required this.gapDepth,
     required this.gap,
     required this.child,
-    this.headerKey,
   });
 
   final int depth;
-  final int gapDepth;
   final double gap;
-  final Key? headerKey;
   final Widget child;
 
   @override
@@ -1789,28 +1762,29 @@ class _SubagentRails extends StatelessWidget {
     var nested = child;
     for (var level = depth; level >= 1; level--) {
       nested = Container(
-        key: level == depth ? headerKey : null,
         margin: const EdgeInsets.only(left: FluttyTheme.spacingSm),
         padding: EdgeInsets.only(
           left: FluttyTheme.spacingMd,
-          top: level == gapDepth ? gap : 0,
+          top: level == depth ? gap : 0,
         ),
         decoration: rail,
         child: nested,
       );
     }
-    return Padding(
-      padding: EdgeInsets.only(top: gapDepth == 0 ? gap : 0),
-      child: nested,
-    );
+    return nested;
   }
 }
 
-class _SubagentTranscriptHeader extends StatelessWidget {
-  const _SubagentTranscriptHeader({
+class _SubagentHeader extends StatelessWidget {
+  const _SubagentHeader({
+    required this.name,
     required this.expanded,
     required this.onTap,
+    this.detail,
+    super.key,
   });
+  final String name;
+  final String? detail;
   final bool expanded;
   final VoidCallback onTap;
 
@@ -1833,12 +1807,25 @@ class _SubagentTranscriptHeader extends StatelessWidget {
               Icon(Icons.smart_toy_outlined, size: 14, color: scheme.primary),
               const SizedBox(width: FluttyTheme.spacingXs),
               Expanded(
-                child: Text(
-                  'Subagent transcript',
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: scheme.onSurfaceVariant,
-                    fontWeight: FontWeight.w700,
-                  ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      name == 'Subagent' ? name : '$name (subagent)',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurface,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    if (expanded && detail != null && detail!.isNotEmpty)
+                      Text(
+                        detail!,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                  ],
                 ),
               ),
               Icon(

@@ -234,8 +234,8 @@ void registerAcpTimelineMapperTests() {
 
         final entries = mapAcpSessionTimeline(_state(timeline: timeline));
 
-        final launch = entries.first as p.AcpToolCallEntry;
-        final nested = entries[1] as p.AcpSubagentTranscriptEntry;
+        final nested = entries.single as p.AcpSubagentTranscriptEntry;
+        final launch = nested.owner! as p.AcpToolCallEntry;
         expect(launch.isSubagent, isTrue);
         expect(nested.launchToolCallId, 'agent-launch');
         expect(nested.entries, hasLength(2));

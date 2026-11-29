@@ -145,16 +145,26 @@ final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
     required super.id,
     required this.launchToolCallId,
     required List<AcpTimelineEntry> entries,
+    this.owner,
   }) : entries = List.unmodifiable(entries);
 
   /// Tool call that launched the subagent.
   final String launchToolCallId;
 
+  /// The announcement or tool call that names and opens this group.
+  final AcpTimelineEntry? owner;
+
+  /// All original entries, including the owner, in reading order.
+  Iterable<AcpTimelineEntry> get allEntries sync* {
+    if (owner case final entry?) yield entry;
+    yield* entries;
+  }
+
   /// Ordered nested assistant/thought/tool updates.
   final List<AcpTimelineEntry> entries;
 
   @override
-  List<Object?> get props => [id, launchToolCallId, entries];
+  List<Object?> get props => [id, launchToolCallId, owner, entries];
 }
 
 /// A plan / task list emitted by the assistant.

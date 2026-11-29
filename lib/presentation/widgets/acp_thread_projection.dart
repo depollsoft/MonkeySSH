@@ -103,6 +103,7 @@ final class AcpThreadChild {
     required this.entry,
     required this.entryIndex,
     this.depth = 0,
+    this.subagent,
     this.markdown,
     this.markdownPartIndex,
     this.markdownPartCount,
@@ -118,9 +119,11 @@ final class AcpThreadChild {
   /// Index of the top-level entry this child belongs to.
   final int entryIndex;
 
-  /// Subagent transcript nesting: 0 at top level, and one more for a
-  /// transcript's header and descendants than for the transcript entry.
+  /// Number of enclosing subagents. Only descendants gain an indent.
   final int depth;
+
+  /// The group controlled by this header row.
+  final AcpSubagentTranscriptEntry? subagent;
   final String? markdown;
   final int? markdownPartIndex;
   final int? markdownPartCount;
@@ -176,7 +179,12 @@ void _addEntryChildren(
 ) {
   if (entry case AcpSubagentTranscriptEntry(entries: final descendants)) {
     children.add(
-      AcpThreadChild(entry: entry, entryIndex: entryIndex, depth: depth + 1),
+      AcpThreadChild(
+        entry: entry.owner ?? entry,
+        entryIndex: entryIndex,
+        depth: depth,
+        subagent: entry,
+      ),
     );
     if (collapsedTranscripts.contains(entry.id)) return;
     for (final descendant in descendants) {

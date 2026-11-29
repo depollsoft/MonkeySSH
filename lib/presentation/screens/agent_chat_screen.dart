@@ -1369,7 +1369,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       if (lines.length > 6) lines.removeLast();
     }
 
-    for (final entry in entries.reversed) {
+    for (final item in entries.reversed) {
+      final entry = item is ui.AcpSubagentTranscriptEntry ? item.owner : item;
+      if (entry == null) continue;
       switch (entry) {
         case ui.AcpUserPromptEntry(:final parts):
           final content = parts

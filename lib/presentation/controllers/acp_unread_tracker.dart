@@ -118,7 +118,7 @@ AcpSeenSnapshot? acpSeenSnapshot(
 }
 
 void _collectIds(AcpTimelineEntry entry, Set<String> ids) {
-  if (entry case AcpSubagentTranscriptEntry(:final entries)) {
+  if (entry case AcpSubagentTranscriptEntry(allEntries: final entries)) {
     for (final child in entries) {
       _collectIds(child, ids);
     }
@@ -135,8 +135,11 @@ bool _collectIdsUpTo(
   Set<String> ids,
   String lastRowId,
 ) {
-  if (entry case AcpSubagentTranscriptEntry(:final entries)) {
-    if (entry.id == lastRowId) return true;
+  if (entry case AcpSubagentTranscriptEntry(allEntries: final entries)) {
+    if (entry.id == lastRowId) {
+      if (entry.owner case final owner?) ids.add(owner.id);
+      return true;
+    }
     for (final child in entries) {
       if (_collectIdsUpTo(child, ids, lastRowId)) return true;
     }

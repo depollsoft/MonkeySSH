@@ -91,15 +91,21 @@ void registerPresentationWidgetsAcpThreadProjectionTests() {
       final many = projectAcpThreadWindow([transcript(300)]);
       expect(many.children, hasLength(301));
       expect(many.children.first.keyValue, 'subagent-launch');
-      expect(many.children.map((child) => child.depth).toSet(), {1});
+      expect(many.children.first.depth, 0);
+      expect(many.children.skip(1).map((child) => child.depth).toSet(), {1});
       expect(many.children.map((child) => child.entryIndex).toSet(), {0});
       // Hundreds of descendants share the top-level initial-render budget.
       expect(many.initialVisibleChildren, 48);
 
       final large = projectAcpThreadWindow([transcript(3, largeTail: true)]);
       final inner = large.children.where((child) => child.depth == 2).toList();
-      expect(inner.first.keyValue, 'subagent-inner');
-      final segments = inner.skip(1).toList();
+      expect(
+        large.children
+            .singleWhere((child) => child.keyValue == 'subagent-inner')
+            .depth,
+        1,
+      );
+      final segments = inner;
       expect(segments.length, greaterThan(1));
       expect(segments.map((child) => child.markdown).join(), markdown);
       expect(segments.last.isEntryContinuation, isTrue);

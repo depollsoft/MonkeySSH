@@ -618,7 +618,7 @@ final class _DigestCounter {
           _repliedThisTurn = true;
         }
         return (isNew, false);
-      case AcpSubagentTranscriptEntry(:final entries):
+      case AcpSubagentTranscriptEntry(allEntries: final entries):
         var anyNew = false;
         var anyFinished = false;
         for (final child in entries) {

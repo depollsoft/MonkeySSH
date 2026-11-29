@@ -1270,14 +1270,18 @@ void main() {
       wrap(
         AcpMessageThread(
           entries: [
-            AcpToolCallEntry(
-              id: 'agent-launch',
-              isSubagent: true,
-              toolCall: AcpToolCall(id: 'agent-launch', title: 'Agent'),
-            ),
             AcpSubagentTranscriptEntry(
               id: 'subagent-agent-launch',
               launchToolCallId: 'agent-launch',
+              owner: AcpToolCallEntry(
+                id: 'tool-agent-launch',
+                isSubagent: true,
+                toolCall: AcpToolCall(
+                  id: 'agent-launch',
+                  title: 'Agent',
+                  rawOutput: 'Launch details',
+                ),
+              ),
               entries: const [
                 AcpAssistantMessageEntry(
                   id: 'nested-message',
@@ -1292,17 +1296,16 @@ void main() {
     );
     await tester.pump();
 
-    expect(find.text('Subagent'), findsOneWidget);
-    expect(find.text('Subagent transcript'), findsOneWidget);
+    final header = find.text('Agent (subagent)');
+    expect(header, findsOneWidget);
+    expect(find.text('Subagent transcript'), findsNothing);
     expect(find.text('Nested response'), findsOneWidget);
-    final rail = tester.widget<Container>(
-      find.byKey(const ValueKey('acp-subagent-transcript-agent-launch')),
-    );
-    expect(rail.margin, const EdgeInsets.only(left: FluttyTheme.spacingSm));
-    expect(rail.padding, const EdgeInsets.only(left: FluttyTheme.spacingMd));
-    final decoration = rail.decoration! as BoxDecoration;
-    final border = decoration.border! as Border;
-    expect(border.left.width, 2);
+    expect(find.text('result:\n  Launch details'), findsWidgets);
+    await tester.tap(header);
+    await tester.pumpAndSettle();
+    expect(header, findsOneWidget);
+    expect(find.text('Nested response'), findsNothing);
+    expect(find.text('result:\n  Launch details'), findsNothing);
   });
 
   testWidgets(
@@ -1314,6 +1317,12 @@ void main() {
       ) => AcpSubagentTranscriptEntry(
         id: id,
         launchToolCallId: id,
+        owner: AcpStatusEntry(
+          id: 'owner-$id',
+          message: id,
+          detail: '$id status',
+          groupId: id,
+        ),
         entries: entries,
       );
       Future<void> show(String text, {AcpThreadSearchFocus? focus}) async {
@@ -1345,16 +1354,13 @@ void main() {
       }
 
       Future<void> toggle(String id) async {
-        final header = find.descendant(
-          of: find.byKey(ValueKey('acp-subagent-transcript-$id')),
-          matching: find.text('Subagent transcript'),
-        );
-        await tester.tap(header);
+        await tester.tap(find.text('$id (subagent)'));
         await tester.pumpAndSettle();
       }
 
       await show('First report');
       await toggle('child');
+      expect(find.text('child status'), findsNothing);
       expect(find.text('First report'), findsNothing);
       expect(find.text('Sibling note'), findsOneWidget);
       await toggle('parent');
