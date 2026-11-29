@@ -9,6 +9,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
+import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/services/acp_custom_provider_host_service.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
@@ -113,6 +115,78 @@ String _decodeEncodedPowerShell(String command) {
 void registerDomainServicesAcpCustomProviderHostServiceTests() {
   group('acp_custom_provider_host_service', () {
     group('environment probe', () {
+      for (final workspace in [false, true]) {
+        test(
+          'reads missing variables on the selected connection (workspace: $workspace)',
+          () async {
+            final client = MockSshClient();
+            when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
+            final session = SshSession(
+              connectionId: 52,
+              hostId: 7,
+              client: client,
+              config: const SshConnectionConfig(
+                hostname: 'test',
+                port: 22,
+                username: 'test',
+              ),
+            );
+            final mux = MockMonkeyMuxService();
+            const output =
+                'monkeyssh-env-unset:MISSING\nmonkeyssh-env-unset:UNREQUESTED\n';
+            if (workspace) {
+              session
+                ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+                ..remoteMuxSessionName = 'work';
+              when(() => mux.runClientCommand(session, 'work', any()))
+                  .thenAnswer(
+                    (_) async => const TerminalClientCommandResult(
+                      output: output,
+                      exitCode: 0,
+                    ),
+                  );
+            } else {
+              final exec = MockSessionWithChannel();
+              when(() => exec.stdout).thenAnswer(
+                (_) => Stream.value(Uint8List.fromList(utf8.encode(output))),
+              );
+              when(() => exec.stderr).thenAnswer((_) => const Stream.empty());
+              when(() => exec.done).thenAnswer((_) async {});
+              when(() => exec.exitCode).thenReturn(0);
+              when(() => client.execute(any(), pty: any(named: 'pty')))
+                  .thenAnswer((_) async => exec);
+            }
+            final definition = AcpCustomProviderDefinition.create(
+              id: 'test',
+              label: 'Test',
+              launchCommand: AcpLaunchCommand(executable: 'test'),
+              environmentVariableNames: const ['PRESENT', 'MISSING'],
+            );
+            final service = AcpCustomProviderHostService(monkeyMux: mux);
+            expect(
+              await service.findUnsetEnvironmentVariables(session, definition),
+              ['MISSING'],
+            );
+            if (workspace) {
+              verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+              when(() => mux.runClientCommand(session, 'work', any()))
+                  .thenThrow(TimeoutException('busy'));
+              expect(
+                await service.findUnsetEnvironmentVariables(
+                  session,
+                  definition,
+                ),
+                isNull,
+              );
+              verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+            } else {
+              verify(() => client.execute(any(), pty: any(named: 'pty')))
+                  .called(1);
+            }
+          },
+        );
+      }
+
       test('rejects names that are not plain identifiers', () {
         expect(
           () => buildAcpEnvironmentProbeCommand(const [
