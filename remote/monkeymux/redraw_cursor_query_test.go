@@ -623,6 +623,12 @@ func TestConPtyCursorQueryIsAnsweredFromScreenModel(t *testing.T) {
 			forwarded: "\x1b[c" + cursorPositionQuery,
 		},
 		{
+			// A read between them without a query keeps the ordering.
+			name:      "split twice behind another query in the same output",
+			chunks:    []string{"\x1b[5;10H\x1b[c\x1b[5;1", "0H\x1b[", "6n"},
+			forwarded: "\x1b[c\x1b[5;10H" + cursorPositionQuery,
+		},
+		{
 			name:   "split inside the cursor move before it",
 			chunks: []string{"\x1b[5;1", "0H" + cursorPositionQuery},
 			report: "\x1b[5;10R",

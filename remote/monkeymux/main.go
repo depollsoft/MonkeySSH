@@ -7416,7 +7416,8 @@ func (s *muxServer) deliverWindowOutput(window *muxWindow, chunk []byte) {
 	if len(data) > 0 {
 		s.handleWindowOutputContinuing(window, data, behindQuery)
 		s.mu.Lock()
-		behindQuery = window.leftQueryToTerminal
+		// A query before an earlier held sequence still orders this one.
+		behindQuery = behindQuery || window.leftQueryToTerminal
 		s.mu.Unlock()
 	}
 	if hold > 0 {
