@@ -10,6 +10,7 @@ import 'diagnostics_log_service.dart';
 
 const _maxExecJobsPerConnection = 2;
 const _maxLowPriorityExecJobsPerConnection = 1;
+const _nativeChannelCapacityTimeout = Duration(seconds: 10);
 
 final _execQueues = <int, _SshExecQueue>{};
 
@@ -39,23 +40,12 @@ Future<T> runQueuedSshExec<T>(
 _SshExecQueue _queueFor(int id) =>
     _execQueues.putIfAbsent(id, () => _SshExecQueue(id));
 
-/// Opens a long-lived native chat channel between short commands. While a
-/// chat holds a server session slot, run short commands one at a time.
+/// Opens a native chat between short commands. Its slot stays occupied until
+/// the SSH peer closes the channel, including across local detach requests.
 Future<SSHSession> openNativeChatSshChannel(
   int connectionId,
   Future<SSHSession> Function() open,
-) async {
-  final queue = _queueFor(connectionId);
-  queue.nativeChatChannels++;
-  try {
-    final channel = await queue.run(open, priority: SshExecPriority.normal);
-    channel.done.whenComplete(queue.releaseNativeChatChannel).ignore();
-    return channel;
-  } catch (_) {
-    queue.releaseNativeChatChannel();
-    rethrow;
-  }
-}
+) => _queueFor(connectionId).openNativeChat(open);
 
 /// How long an abandoned channel may finish after EOF before it is destroyed.
 const abandonedSshExecCloseGrace = Duration(seconds: 2);
@@ -199,18 +189,39 @@ class _SshExecQueue {
   int _activeCount = 0;
   int _activeLowPriorityCount = 0;
   int _nextJobId = 0;
-  int nativeChatChannels = 0;
+  int _openingNativeChats = 0;
+  int _heldNativeChats = 0;
 
-  int get _limit => nativeChatChannels > 0 ? 1 : _maxExecJobsPerConnection;
+  int get _limit {
+    final free = _maxExecJobsPerConnection - _heldNativeChats;
+    // Open an attachment between commands, even before we know how many
+    // sessions the peer will accept on this connection.
+    return _openingNativeChats > 0 && free > 1 ? 1 : free;
+  }
 
-  void releaseNativeChatChannel() {
-    nativeChatChannels--;
-    _drain();
-    _evictIfIdle();
+  Future<SSHSession> openNativeChat(Future<SSHSession> Function() open) async {
+    _openingNativeChats++;
+    try {
+      return await run(() async {
+        final channel = await open();
+        _heldNativeChats++;
+        channel.done.whenComplete(() {
+          _heldNativeChats--;
+          _drain();
+          _evictIfIdle();
+        }).ignore();
+        return channel;
+      }, priority: SshExecPriority.normal);
+    } finally {
+      _openingNativeChats--;
+      _drain();
+      _evictIfIdle();
+    }
   }
 
   void _evictIfIdle() {
-    if (nativeChatChannels == 0 &&
+    if (_heldNativeChats == 0 &&
+        _openingNativeChats == 0 &&
         _activeCount == 0 &&
         pendingCount == 0 &&
         identical(_execQueues[connectionId], this)) {
@@ -256,6 +267,27 @@ class _SshExecQueue {
   }
 
   void _drain() {
+    if (_heldNativeChats == _maxExecJobsPerConnection) {
+      // Every slot could stay occupied for hours. Give detach/reconnect a
+      // chance to release one, then fail waiting work before it reaches SSH.
+      for (final jobs in [_normalJobs, _lowJobs]) {
+        for (final job in jobs) {
+          job.capacityTimer ??= Timer(_nativeChannelCapacityTimeout, () {
+            job.capacityTimer = null;
+            if (_heldNativeChats == _maxExecJobsPerConnection &&
+                jobs.remove(job)) {
+              job.completer.completeError(
+                TimeoutException(
+                  'All SSH command slots are occupied by native chats.',
+                  _nativeChannelCapacityTimeout,
+                ),
+              );
+            }
+          });
+        }
+      }
+      return;
+    }
     while (_activeCount < _limit) {
       final job = _takeNextJob();
       if (job == null) return;
@@ -281,6 +313,7 @@ class _SshExecQueue {
       job.zone.run(() => _startInZone(job));
 
   void _startInZone(_QueuedSshExecJob<dynamic> job) {
+    job.capacityTimer?.cancel();
     _activeCount += 1;
     if (job.priority == SshExecPriority.low) {
       _activeLowPriorityCount += 1;
@@ -346,6 +379,8 @@ class _QueuedSshExecJob<T> {
 
   /// Zone the job was submitted from.
   final Zone zone = Zone.current;
+
+  Timer? capacityTimer;
 
   Future<T> get future => completer.future;
 }

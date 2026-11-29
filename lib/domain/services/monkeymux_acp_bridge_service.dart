@@ -2577,7 +2577,14 @@ _PreparedWireFrame _prepareWireFrame(Uint8List bytes) {
     final immutable = AcpJson.immutableObject(AcpJson.object(data)!);
     // The wire frame bounds the ACP payload it wraps, so its length is a
     // safe upper bound without re-encoding the payload.
-    output = AcpDecodedFrame(message: immutable, byteLength: bytes.length);
+    output = AcpDecodedFrame(
+      message: immutable,
+      byteLength: bytes.length,
+      isReplay:
+          message['type'] == 'pending' &&
+          immutable['method'] == 'session/update' &&
+          !immutable.containsKey('id'),
+    );
     // Do not retain both the mutable decode and its immutable copy.
     message['data'] = immutable;
   }

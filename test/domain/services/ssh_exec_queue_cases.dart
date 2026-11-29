@@ -124,6 +124,55 @@ void registerDomainServicesSshExecQueueTests() {
         },
       );
 
+      testWidgets('held native channels count until the peer closes them', (
+        tester,
+      ) async {
+        final ends = List.generate(3, (_) => Completer<void>());
+        var opens = 0;
+        Future<SSHSession> open() async {
+          final end = ends[opens++];
+          final channel = MockSSHSession();
+          when(() => channel.done).thenAnswer((_) => end.future);
+          return channel;
+        }
+
+        final first = openNativeChatSshChannel(1, open);
+        final second = openNativeChatSshChannel(1, open);
+        await tester.pump();
+        await Future.wait([first, second]);
+        var probes = 0;
+        final probe = runQueuedSshExec(1, () async => ++probes);
+        final third = openNativeChatSshChannel(1, open);
+        await tester.pump();
+        expect(opens, 2);
+        expect(probes, 0);
+        expect(pendingQueuedSshExecCountForTesting(1), 2);
+
+        ends.first.complete();
+        await tester.pump();
+        expect(await probe, 1);
+        await third;
+        expect(opens, 3);
+        final expired = expectLater(
+          openNativeChatSshChannel(1, open),
+          throwsA(isA<TimeoutException>()),
+        );
+        final staleProbe = expectLater(
+          runQueuedSshExec(1, () async => ++probes),
+          throwsA(isA<TimeoutException>()),
+        );
+        await tester.pump(const Duration(seconds: 11));
+        await Future.wait([expired, staleProbe]);
+        expect(pendingQueuedSshExecCountForTesting(1), 0);
+
+        ends[1].completeError(StateError('connection lost'));
+        ends[2].complete();
+        await tester.pump();
+        expect(opens, 3);
+        expect(probes, 1);
+        expect(await runQueuedSshExec(1, () async => 'ready'), 'ready');
+      });
+
       test('limits normal exec jobs per connection', () async {
         final startedJobs = <int>[];
         final completers = List.generate(5, (_) => Completer<int>());

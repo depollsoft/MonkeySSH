@@ -2225,6 +2225,25 @@ touch "$HOME/installed"
                 'bridgeId': _bridgeId,
                 'data': {
                   'jsonrpc': '2.0',
+                  'method': 'session/update',
+                  'params': {
+                    'sessionId': 's',
+                    'update': {
+                      'sessionUpdate': 'tool_call',
+                      'toolCallId': 'past',
+                      'status': 'in_progress',
+                    },
+                  },
+                },
+              }),
+            )
+            ..addText(
+              _frame({
+                'version': 1,
+                'type': 'pending',
+                'bridgeId': _bridgeId,
+                'data': {
+                  'jsonrpc': '2.0',
                   'id': 'permission-1',
                   'method': 'session/request_permission',
                 },
@@ -2259,17 +2278,15 @@ touch "$HOME/installed"
       );
       addTearDown(transport.close);
 
-      final incoming = await transport.incoming
-          .take(2)
-          .map(
-            (bytes) => jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>,
-          )
-          .toList();
-
-      expect(incoming.map((message) => message['method']), [
-        'session/request_permission',
-        'live',
-      ]);
+      final incoming = await transport.incomingFrames.take(3).toList();
+      expect(
+        incoming.map((frame) => (frame.message['method'], frame.isReplay)),
+        [
+          ('session/update', true),
+          ('session/request_permission', false),
+          ('live', false),
+        ],
+      );
       expect(transport.lastDeliveredSequence, 40001);
       await _waitUntil(
         () => channel.writes
