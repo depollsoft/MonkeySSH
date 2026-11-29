@@ -57,6 +57,7 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
   var _inlineHeight = kMcpUiInlineDefaultHeight;
   var _fetchingSource = false;
   McpUiResourcePayload? _loadedPayload;
+  ValueNotifier<McpUiAttachment>? _fullscreenAttachmentNotifier;
 
   @override
   void initState() {
@@ -67,6 +68,16 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
   @override
   void didUpdateWidget(covariant AcpMcpAppCard oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.attachment != widget.attachment) {
+      final notifier = _fullscreenAttachmentNotifier;
+      if (notifier != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && identical(_fullscreenAttachmentNotifier, notifier)) {
+            notifier.value = widget.attachment;
+          }
+        });
+      }
+    }
     if (oldWidget.attachment.id != widget.attachment.id ||
         oldWidget.attachment.resourceUri != widget.attachment.resourceUri) {
       _inlineExpanded = false;
@@ -78,6 +89,12 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
             _loadedPayload == null)) {
       _loadedPayload = widget.attachment.inlineResource;
     }
+  }
+
+  @override
+  void dispose() {
+    _fullscreenAttachmentNotifier = null;
+    super.dispose();
   }
 
   AcpMcpAppActionsData? get _actions =>
@@ -116,12 +133,27 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
     if (_inlineExpanded) {
       setState(() => _inlineExpanded = false);
     }
-    await AcpMcpAppSheet.show(
-      context,
-      attachment: widget.attachment,
-      actions: _actions,
-      initialPayload: _loadedPayload,
-    );
+    final notifier = ValueNotifier<McpUiAttachment>(widget.attachment);
+    _fullscreenAttachmentNotifier = notifier;
+    try {
+      await AcpMcpAppSheet.show(
+        context,
+        attachment: widget.attachment,
+        attachmentListenable: notifier,
+        onSheetDisposed: () {
+          if (identical(_fullscreenAttachmentNotifier, notifier)) {
+            _fullscreenAttachmentNotifier = null;
+          }
+          notifier.dispose();
+        },
+        actions: _actions,
+        initialPayload: _loadedPayload,
+      );
+    } finally {
+      if (identical(_fullscreenAttachmentNotifier, notifier)) {
+        _fullscreenAttachmentNotifier = null;
+      }
+    }
   }
 
   Future<void> _openExternalUrl(Uri uri) async {

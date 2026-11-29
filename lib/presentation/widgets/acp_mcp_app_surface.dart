@@ -847,6 +847,8 @@ class AcpMcpAppSheet extends StatefulWidget {
   /// Creates a fullscreen MCP App sheet.
   const AcpMcpAppSheet({
     required this.attachment,
+    this.attachmentListenable,
+    this.onSheetDisposed,
     this.actions,
     this.initialPayload,
     super.key,
@@ -857,6 +859,8 @@ class AcpMcpAppSheet extends StatefulWidget {
   static Future<void> show(
     BuildContext context, {
     required McpUiAttachment attachment,
+    ValueListenable<McpUiAttachment>? attachmentListenable,
+    VoidCallback? onSheetDisposed,
     AcpMcpAppActionsData? actions,
     McpUiResourcePayload? initialPayload,
   }) {
@@ -867,6 +871,8 @@ class AcpMcpAppSheet extends StatefulWidget {
         builder: (routeContext) {
           final sheet = AcpMcpAppSheet(
             attachment: attachment,
+            attachmentListenable: attachmentListenable,
+            onSheetDisposed: onSheetDisposed,
             actions: resolvedActions,
             initialPayload: initialPayload,
           );
@@ -880,6 +886,14 @@ class AcpMcpAppSheet extends StatefulWidget {
   /// Attachment descriptor rendered by this sheet.
   final McpUiAttachment attachment;
 
+  /// Optional live attachment stream so an open fullscreen sheet receives
+  /// subsequent tool-result, cancellation, and inline-resource updates.
+  final ValueListenable<McpUiAttachment>? attachmentListenable;
+
+  /// Optional callback invoked when the sheet state disposes after detaching
+  /// from [attachmentListenable].
+  final VoidCallback? onSheetDisposed;
+
   /// Optional explicit action callbacks; falls back to [AcpMcpAppActions.maybeOf].
   final AcpMcpAppActionsData? actions;
 
@@ -891,29 +905,58 @@ class AcpMcpAppSheet extends StatefulWidget {
 }
 
 class _AcpMcpAppSheetState extends State<AcpMcpAppSheet> {
+  late McpUiAttachment _attachment;
   McpUiResourcePayload? _loadedPayload;
 
   @override
   void initState() {
     super.initState();
-    _loadedPayload = widget.initialPayload ?? widget.attachment.inlineResource;
+    _attachment = widget.attachmentListenable?.value ?? widget.attachment;
+    _loadedPayload = widget.initialPayload ?? _attachment.inlineResource;
+    widget.attachmentListenable?.addListener(_handleAttachmentChanged);
+  }
+
+  void _handleAttachmentChanged() {
+    final next = widget.attachmentListenable?.value;
+    if (next == null || next == _attachment || !mounted) return;
+    final previous = _attachment;
+    setState(() {
+      _attachment = next;
+      if (previous.id != next.id || previous.resourceUri != next.resourceUri) {
+        _loadedPayload = next.inlineResource;
+      } else if (next.inlineResource != null &&
+          next.inlineResource != previous.inlineResource) {
+        _loadedPayload = next.inlineResource;
+      }
+    });
   }
 
   @override
   void didUpdateWidget(covariant AcpMcpAppSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.attachment.id != widget.attachment.id ||
-        oldWidget.attachment.resourceUri != widget.attachment.resourceUri) {
-      _loadedPayload =
-          widget.initialPayload ?? widget.attachment.inlineResource;
-    } else if (widget.attachment.inlineResource != null &&
-        widget.attachment.inlineResource !=
-            oldWidget.attachment.inlineResource) {
-      _loadedPayload = widget.attachment.inlineResource;
+    if (oldWidget.attachmentListenable != widget.attachmentListenable) {
+      oldWidget.attachmentListenable?.removeListener(_handleAttachmentChanged);
+      widget.attachmentListenable?.addListener(_handleAttachmentChanged);
+    }
+    final next = widget.attachmentListenable?.value ?? widget.attachment;
+    final previous = _attachment;
+    _attachment = next;
+    if (previous.id != next.id || previous.resourceUri != next.resourceUri) {
+      _loadedPayload = widget.initialPayload ?? next.inlineResource;
+    } else if (next.inlineResource != null &&
+        next.inlineResource != previous.inlineResource) {
+      _loadedPayload = next.inlineResource;
     } else if (widget.initialPayload != null &&
         widget.initialPayload != oldWidget.initialPayload) {
       _loadedPayload = widget.initialPayload;
     }
+  }
+
+  @override
+  void dispose() {
+    widget.attachmentListenable?.removeListener(_handleAttachmentChanged);
+    widget.onSheetDisposed?.call();
+    super.dispose();
   }
 
   String? get _inspectableSource {
@@ -931,7 +974,7 @@ class _AcpMcpAppSheetState extends State<AcpMcpAppSheet> {
     unawaited(
       showMcpUiResourceSourceSheet(
         context,
-        attachment: widget.attachment,
+        attachment: _attachment,
         sourceText: source,
         mimeType: _loadedPayload?.mimeType,
         customInspector: actions?.inspectResourceText,
@@ -942,7 +985,7 @@ class _AcpMcpAppSheetState extends State<AcpMcpAppSheet> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final provenance = mcpUiAttachmentProvenance(widget.attachment);
+    final provenance = mcpUiAttachmentProvenance(_attachment);
     final canInspect = _inspectableSource != null;
 
     return Scaffold(
@@ -953,7 +996,7 @@ class _AcpMcpAppSheetState extends State<AcpMcpAppSheet> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                widget.attachment.title,
+                _attachment.title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: FluttyTheme.displayMono(fontSize: 15),
@@ -982,7 +1025,7 @@ class _AcpMcpAppSheetState extends State<AcpMcpAppSheet> {
         top: false,
         bottom: false,
         child: AcpMcpAppSurface(
-          attachment: widget.attachment,
+          attachment: _attachment,
           displayMode: McpUiDisplayMode.fullscreen,
           actions: widget.actions,
           initialPayload: _loadedPayload,

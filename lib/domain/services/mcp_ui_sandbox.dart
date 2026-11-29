@@ -17,15 +17,21 @@ final RegExp _dnsLabelPattern = RegExp(
   r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$',
 );
 final RegExp _ipv4LiteralPattern = RegExp(r'^\d{1,3}(?:\.\d{1,3}){3}$');
-final RegExp _leadingBomAndSpacePattern = RegExp(r'^\uFEFF?\s*');
-final RegExp _leadingSpacePattern = RegExp(r'\s*');
+// HTML5 ASCII whitespace (WHATWG §13.2.5): TAB, LF, FF, CR, SPACE only.
+// Do not use `\s` as a separator because Dart's `\s` matches non-ASCII
+// whitespace (such as U+00A0 NBSP or U+000B VT), which HTML5 tokenizers treat
+// as ordinary tag-name/attribute characters rather than attribute separators.
+const String _htmlAsciiSpace = r'[ \t\n\f\r]';
+final RegExp _leadingBomAndSpacePattern = RegExp('^\\uFEFF?$_htmlAsciiSpace*');
+final RegExp _leadingSpacePattern = RegExp('$_htmlAsciiSpace*');
 // Valid HTML5 start-tag attribute list: each attribute must be separated by
-// whitespace, with double-quoted, single-quoted, or strictly unquoted values
-// (forbidding quotes, `=`, `<`, `>`, and backticks inside unquoted values) so
-// malformed attributes like `<head x=a"><script ...>` fail closed and never
-// push CSP injection past executable markup.
+// ASCII whitespace, with double-quoted, single-quoted, or strictly unquoted
+// values (forbidding any whitespace, quotes, `=`, `<`, `>`, and backticks
+// inside unquoted values) so malformed attributes like
+// `<head x=a"><script ...>` or `<head\u00A0x="><script ...>` fail closed and
+// never push CSP injection past executable markup.
 const String _htmlTagAttributePattern =
-    r'''(?:\s+[^\s"'<>/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*/?>''';
+    r'''(?:[ \t\n\f\r]+[^\s"'<>/=]+(?:[ \t\n\f\r]*=[ \t\n\f\r]*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*[ \t\n\f\r]*/?>''';
 final RegExp _headOpenTagPattern = RegExp(
   '<head$_htmlTagAttributePattern',
   caseSensitive: false,
@@ -35,7 +41,7 @@ final RegExp _htmlOpenTagPattern = RegExp(
   caseSensitive: false,
 );
 final RegExp _doctypePattern = RegExp(
-  r'''<!doctype(?:\s+(?:"[^>"]*"|'[^>']*'|[^\s>"']+))*\s*>''',
+  r'''<!doctype(?:[ \t\n\f\r]+(?:"[^>"]*"|'[^>']*'|[^\s>"']+))*[ \t\n\f\r]*>''',
   caseSensitive: false,
 );
 

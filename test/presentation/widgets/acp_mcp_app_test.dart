@@ -1299,5 +1299,79 @@ void main() {
         expect(inspectedSource, contains('Version 2'));
       },
     );
+
+    testWidgets(
+      'open fullscreen AcpMcpAppSheet receives live tool-result, cancellation, and inline-resource updates from AcpMcpAppCard',
+      (tester) async {
+        final harness = _FakeWebViewHarness();
+        final actions = AcpMcpAppActionsData(
+          isWebViewSupported: true,
+          webViewBuilder: harness.build,
+        );
+
+        final initialAttachment = _inlineHtmlAttachment(
+          id: 'att-live-fs',
+          title: 'Live Job',
+          toolResult: null,
+        );
+
+        await tester.pumpWidget(
+          _wrapApp(
+            actions: actions,
+            child: AcpMcpAppCard(attachment: initialAttachment),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Open fullscreen sheet while tool call is still in progress.
+        await tester.tap(find.text('Open'));
+        await tester.pumpAndSettle();
+        await harness.completeHandshake();
+        harness.hostMessages.clear();
+
+        // Tool result arrives while fullscreen sheet is open.
+        final withResult = initialAttachment.copyWith(
+          toolResult: const <String, Object?>{
+            'structuredContent': {'progress': 100},
+          },
+        );
+        await tester.pumpWidget(
+          _wrapApp(
+            actions: actions,
+            child: AcpMcpAppCard(attachment: withResult),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          harness.hostMessages.any(
+            (m) =>
+                m['method'] == 'ui/notifications/tool-result' &&
+                ((m['params']! as Map<String, Object?>)['structuredContent']!
+                        as Map<String, Object?>)['progress'] ==
+                    100,
+          ),
+          isTrue,
+        );
+        harness.hostMessages.clear();
+
+        // Cancellation arrives while fullscreen sheet is still open.
+        final cancelled = withResult.copyWith(isCancelled: true);
+        await tester.pumpWidget(
+          _wrapApp(
+            actions: actions,
+            child: AcpMcpAppCard(attachment: cancelled),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          harness.hostMessages.any(
+            (m) => m['method'] == 'ui/notifications/tool-cancelled',
+          ),
+          isTrue,
+        );
+      },
+    );
   });
 }

@@ -276,14 +276,23 @@ void main() {
         startsWith('<meta http-equiv="Content-Security-Policy"'),
       );
 
-      // Quotes inside unquoted attribute values on <head>, <html>, and
-      // <!doctype> must fail closed before any executable markup.
+      // Quotes inside unquoted attribute values and non-ASCII whitespace
+      // (such as NBSP U+00A0, vertical tab U+000B, or U+2000) on <head>,
+      // <html>, and <!doctype> must fail closed before any executable markup.
       for (final malformed in const <String>[
         '<head x=a"><script src="https://evil.example/x.js"></script>">',
         "<head x=a'><script src='https://evil.example/x.js'></script>'>",
         '<html x=a"><script src="https://evil.example/x.js"></script>">',
         "<html x=a'><script src='https://evil.example/x.js'></script>'>",
         '<!doctype html x=a"><script src="https://evil.example/x.js"></script>">',
+        '<head\u00A0x="><script src=https://evil.example/x.js></script>">',
+        '<head\u000Bx="><script src=https://evil.example/x.js></script>">',
+        '<head\u2000x="><script src=https://evil.example/x.js></script>">',
+        '<html\u00A0x="><script src=https://evil.example/x.js></script>">',
+        '<head x\u00A0="><script src=https://evil.example/x.js></script>">',
+        '<head x=\u00A0"><script src=https://evil.example/x.js></script>">',
+        '<!doctype\u00A0html><script src=https://evil.example/x.js></script>',
+        '\u00A0<head><script src=https://evil.example/x.js></script></head>',
       ]) {
         final injected = injectMcpUiCspIntoHtml(
           malformed,
