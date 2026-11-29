@@ -8,6 +8,7 @@ import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/mcp_ui.dart';
+import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart' as ui;
 import 'package:monkeyssh/presentation/widgets/acp_mcp_app_actions.dart';
@@ -103,6 +104,7 @@ class _FakeWebViewWidgetState extends State<_FakeWebViewWidget> {
 
   @override
   void dispose() {
+    widget.config.onUnregisterDeliverer?.call(widget.onDeliver);
     widget.onUnmounted();
     super.dispose();
   }
@@ -843,6 +845,133 @@ void main() {
           (modelContexts.single.blocks.single as AcpTextContent).text,
           'Selected host: prod-1',
         );
+      },
+    );
+
+    testWidgets(
+      'preserves AcpRemoteException JSON-RPC error codes on tools/call and resources/read',
+      (tester) async {
+        final harness = _FakeWebViewHarness();
+        final attachment = _inlineHtmlAttachment(id: 'att-rpc-errors');
+
+        final actions = AcpMcpAppActionsData(
+          isWebViewSupported: true,
+          webViewBuilder: harness.build,
+          callTool: ({required serverId, required name, arguments}) async {
+            throw const AcpRemoteException(
+              code: -32602,
+              message: 'Tool is not visible to MCP app views',
+            );
+          },
+          readResourceRaw: ({required serverId, required uri}) async {
+            throw const AcpRemoteException(
+              code: -32602,
+              message: 'Unknown MCP resource URI',
+            );
+          },
+        );
+
+        await tester.pumpWidget(
+          _wrapApp(
+            actions: actions,
+            child: AcpMcpAppSurface(attachment: attachment),
+          ),
+        );
+        await tester.pump();
+        await harness.completeHandshake();
+        await tester.pump();
+
+        // tools/call preserves -32602 from AcpRemoteException.
+        harness.hostMessages.clear();
+        final toolFuture = harness.sendFromGuest(const <String, Object?>{
+          'jsonrpc': '2.0',
+          'id': 20,
+          'method': 'tools/call',
+          'params': <String, Object?>{
+            'name': 'model_only_tool',
+            'arguments': <String, Object?>{},
+          },
+        });
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Run tool'));
+        await toolFuture;
+        await tester.pumpAndSettle();
+
+        final toolError =
+            harness.hostMessages.single['error']! as Map<String, Object?>;
+        expect(toolError['code'], -32602);
+        expect(toolError['message'], 'Tool is not visible to MCP app views');
+
+        // resources/read preserves -32602 from AcpRemoteException.
+        harness.hostMessages.clear();
+        await harness.sendFromGuest(const <String, Object?>{
+          'jsonrpc': '2.0',
+          'id': 21,
+          'method': 'resources/read',
+          'params': <String, Object?>{'uri': 'ui://telemetry/missing'},
+        });
+        await tester.pump();
+
+        final readError =
+            harness.hostMessages.single['error']! as Map<String, Object?>;
+        expect(readError['code'], -32602);
+        expect(readError['message'], 'Unknown MCP resource URI');
+      },
+    );
+
+    testWidgets(
+      'delivers ui/resource-teardown before resetting when attachment identity changes',
+      (tester) async {
+        final harness = _FakeWebViewHarness();
+        var current = _inlineHtmlAttachment(
+          id: 'att-first',
+          title: 'First App',
+        );
+        final actions = AcpMcpAppActionsData(
+          isWebViewSupported: true,
+          webViewBuilder: harness.build,
+        );
+
+        late StateSetter rebuildHost;
+        await tester.pumpWidget(
+          StatefulBuilder(
+            builder: (context, setState) {
+              rebuildHost = setState;
+              return _wrapApp(
+                actions: actions,
+                child: AcpMcpAppSurface(attachment: current),
+              );
+            },
+          ),
+        );
+        await tester.pump();
+        await harness.completeHandshake();
+        await tester.pump();
+
+        harness.hostMessages.clear();
+        rebuildHost(() {
+          current = _inlineHtmlAttachment(
+            id: 'att-second',
+            title: 'Second App',
+          );
+        });
+        await tester.pumpAndSettle();
+
+        // Outgoing bridge delivered ui/resource-teardown before _deliverer cleared.
+        expect(
+          harness.hostMessages.any(
+            (msg) => msg['method'] == 'ui/resource-teardown',
+          ),
+          isTrue,
+        );
+        expect(harness.mountCount, 2);
+        expect(harness.unmountCount, 1);
+
+        // Replacement attachment has a live deliverer and completes handshake.
+        harness.hostMessages.clear();
+        await harness.completeHandshake(id: 2);
+        await tester.pump();
+        expect(harness.hostMessages.any((msg) => msg['id'] == 2), isTrue);
       },
     );
   });

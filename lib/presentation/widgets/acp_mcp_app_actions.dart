@@ -37,6 +37,7 @@ class AcpMcpAppWebViewConfig {
     required this.isDarkTheme,
     required this.onGuestMessage,
     required this.onRegisterDeliverer,
+    this.onUnregisterDeliverer,
   });
 
   /// Attachment descriptor rendered by this surface.
@@ -57,6 +58,11 @@ class AcpMcpAppWebViewConfig {
   /// Registers the sink that sends host JSON-RPC envelopes into the WebView.
   final void Function(AcpMcpAppHostMessageDeliverer? deliverer)
   onRegisterDeliverer;
+
+  /// Identity-safe unregistration called when a WebView instance disposes so
+  /// an outgoing WebView never clears a newly mounted replacement deliverer.
+  final void Function(AcpMcpAppHostMessageDeliverer deliverer)?
+  onUnregisterDeliverer;
 }
 
 /// Injectable builder that renders the sandboxed WebView for an MCP App.

@@ -9,6 +9,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 import '../../app/theme.dart';
 import '../../domain/models/acp_content.dart';
 import '../../domain/models/mcp_ui.dart';
+import '../../domain/services/acp_json_rpc_connection.dart';
 import '../../domain/services/mcp_ui_host_bridge.dart';
 import '../../domain/services/mcp_ui_sandbox.dart';
 import 'acp_chat_typography.dart';
@@ -257,14 +258,14 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
   void _resetForNewAttachment() {
     final oldBridge = _bridge;
     _bridge = null;
-    _hostShellHtml = null;
-    _hostShellDarkTheme = null;
-    _deliverer = null;
-    _pendingOutbound.clear();
     if (oldBridge != null) {
       unawaited(oldBridge.teardown());
       oldBridge.dispose();
     }
+    _hostShellHtml = null;
+    _hostShellDarkTheme = null;
+    _deliverer = null;
+    _pendingOutbound.clear();
     _payload = widget.initialPayload ?? widget.attachment.inlineResource;
     _loadError = null;
     _loading = false;
@@ -274,6 +275,20 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
     } else {
       unawaited(_loadRemoteResource());
     }
+  }
+
+  @override
+  void deactivate() {
+    // Tear down while the child WebView is still mounted so
+    // `ui/resource-teardown` reaches the view before child dispose unregisters
+    // the deliverer.
+    final bridge = _bridge;
+    _bridge = null;
+    if (bridge != null) {
+      unawaited(bridge.teardown());
+      bridge.dispose();
+    }
+    super.deactivate();
   }
 
   @override
@@ -426,6 +441,12 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
     }
   }
 
+  void _unregisterDeliverer(AcpMcpAppHostMessageDeliverer deliverer) {
+    if (identical(_deliverer, deliverer)) {
+      _deliverer = null;
+    }
+  }
+
   void _sendMessageToView(Map<String, Object?> message) {
     final js = buildMcpUiHostDeliverJavaScript(message);
     final deliverer = _deliverer;
@@ -510,7 +531,15 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
         message: 'Tool call declined by user',
       );
     }
-    return callTool(serverId: serverId, name: name, arguments: arguments);
+    try {
+      return await callTool(
+        serverId: serverId,
+        name: name,
+        arguments: arguments,
+      );
+    } on AcpJsonRpcException catch (error) {
+      throw _mapRpcException(error, fallbackMessage: 'Tool call failed');
+    }
   }
 
   Future<Map<String, Object?>> _handleReadResource(String uri) async {
@@ -528,7 +557,24 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
         message: 'Only ui:// resource URIs are allowed',
       );
     }
-    return readResourceRaw(serverId: serverId, uri: uri.trim());
+    try {
+      return await readResourceRaw(serverId: serverId, uri: uri.trim());
+    } on AcpJsonRpcException catch (error) {
+      throw _mapRpcException(error, fallbackMessage: 'Resource read failed');
+    }
+  }
+
+  McpUiBridgeRpcException _mapRpcException(
+    AcpJsonRpcException error, {
+    required String fallbackMessage,
+  }) {
+    final safeMessage = error.message.trim().isNotEmpty
+        ? error.message.trim()
+        : fallbackMessage;
+    if (error is AcpRemoteException) {
+      return McpUiBridgeRpcException(code: error.code, message: safeMessage);
+    }
+    return McpUiBridgeRpcException(code: -32603, message: safeMessage);
   }
 
   Future<McpUiDisplayMode> _handleRequestDisplayMode(
@@ -666,6 +712,7 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
           isDarkTheme: _hostShellDarkTheme ?? isDarkTheme,
           onGuestMessage: _handleGuestMessage,
           onRegisterDeliverer: _registerDeliverer,
+          onUnregisterDeliverer: _unregisterDeliverer,
         );
 
         final customBuilder = _actions?.webViewBuilder;
@@ -707,10 +754,15 @@ class _DefaultMcpAppWebViewState extends State<_DefaultMcpAppWebView> {
       ..setNavigationDelegate(
         NavigationDelegate(
           onNavigationRequest: (NavigationRequest request) {
-            if (!request.isMainFrame) {
-              return NavigationDecision.navigate;
+            if (request.isMainFrame) {
+              return isAllowedMcpUiTopLevelNavigation(request.url)
+                  ? NavigationDecision.navigate
+                  : NavigationDecision.prevent;
             }
-            return isAllowedMcpUiTopLevelNavigation(request.url)
+            return isAllowedMcpUiSubframeNavigation(
+                  request.url,
+                  widget.config.payload.meta.csp,
+                )
                 ? NavigationDecision.navigate
                 : NavigationDecision.prevent;
           },
@@ -734,11 +786,18 @@ class _DefaultMcpAppWebViewState extends State<_DefaultMcpAppWebView> {
   }
 
   void _deliverToWebView(Map<String, Object?> _, String javaScript) {
+    if (!mounted) return;
     try {
       unawaited(_controller.runJavaScript(javaScript));
     } on Object {
       // Best-effort delivery when WebView is tearing down.
     }
+  }
+
+  @override
+  void dispose() {
+    widget.config.onUnregisterDeliverer?.call(_deliverToWebView);
+    super.dispose();
   }
 
   @override
