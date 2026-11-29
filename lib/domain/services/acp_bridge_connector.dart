@@ -47,6 +47,7 @@ final class AcpBridgeSession {
   /// Creates a bridge session.
   AcpBridgeSession({
     required this.client,
+    required this.readStatus,
     required this.transportStates,
     required this.transportErrors,
     required Future<void> Function() onClose,
@@ -59,6 +60,9 @@ final class AcpBridgeSession {
        _lastDeliveredSequence = lastDeliveredSequence,
        _promptDelivery = promptDelivery,
        _waitForReplay = waitForReplay;
+
+  /// Requests current bridge metadata over the attached transport.
+  final Future<MonkeyMuxAcpBridgeMetadata> Function() readStatus;
 
   /// Typed ACP client bound to the bridge transport.
   final AcpClient client;
@@ -291,6 +295,7 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
     final client = AcpClient(connection);
     return AcpBridgeSession(
       client: client,
+      readStatus: () => transport.readStatus(timeout: defaultRequestTimeout),
       transportStates: transport.states,
       transportErrors: transport.errors,
       skippedHistoricalReplay: transport.didSkipHistoricalReplay,

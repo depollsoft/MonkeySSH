@@ -1062,8 +1062,8 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
   var _connected = false;
   var _closed = false;
   var _terminalFailure = false;
-  Completer<void>? _replayWaiter;
-  var _replayStatusRequested = false;
+  Completer<MonkeyMuxAcpBridgeMetadata>? _statusWaiter;
+  var _statusRequested = false;
   var _replayComplete = false;
   int? _handshakeHighWaterSequence;
   var _pendingHandshakeRequestCount = 0;
@@ -1098,22 +1098,43 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
   /// Waits for a status response queued after the attachment's buffered replay.
   /// This also works when overflow omitted the advertised final sequence.
   Future<void> waitForReplay({Duration timeout = const Duration(seconds: 60)}) {
+    if (_replayComplete && !_closed && !_terminalFailure) return Future.value();
+    return readStatus(timeout: timeout).then<void>((_) {});
+  }
+
+  /// Reads current turn state on this attachment's existing SSH channel.
+  Future<MonkeyMuxAcpBridgeMetadata> readStatus({
+    Duration timeout = const Duration(seconds: 60),
+  }) {
     if (_closed || _terminalFailure) {
-      return Future<void>.error(
+      return Future.error(
         const AcpTransportClosedException(
           'The ACP bridge transport is closed.',
         ),
       );
     }
-    if (_replayComplete) return Future<void>.value();
-    final waiter = _replayWaiter ??= Completer<void>();
-    _requestReplayStatus();
-    return waiter.future.timeout(timeout);
+    final waiter = _statusWaiter ??= Completer<MonkeyMuxAcpBridgeMetadata>();
+    _requestStatus();
+    return waiter.future.timeout(
+      timeout,
+      onTimeout: () {
+        final error = TimeoutException(
+          'Timed out reading ACP bridge status',
+          timeout,
+        );
+        if (identical(_statusWaiter, waiter) && _statusRequested) {
+          // Status frames carry no request id. Reconnect before retrying so
+          // a late idle response cannot complete a newer turn's poll.
+          _handleChannelLoss(_generation, error);
+        }
+        throw error;
+      },
+    );
   }
 
-  void _requestReplayStatus() {
-    if (!_connected || _replayWaiter == null || _replayStatusRequested) return;
-    _replayStatusRequested = true;
+  void _requestStatus() {
+    if (!_connected || _statusWaiter == null || _statusRequested) return;
+    _statusRequested = true;
     try {
       _sendWire({
         'version': monkeyMuxAcpBridgeProtocolVersion,
@@ -1124,9 +1145,9 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     }
   }
 
-  void _failReplayWait(Object error) {
-    final waiter = _replayWaiter;
-    _replayWaiter = null;
+  void _failStatusWait(Object error) {
+    final waiter = _statusWaiter;
+    _statusWaiter = null;
     waiter?.completeError(error);
   }
 
@@ -1189,12 +1210,18 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
         priority: SshExecPriority.normal,
       );
       if (_closed || _terminalFailure || generation != _generation) return;
-      channel = await openSshExec(
-        session.execute(
-          _buildHelperCommand(installation, ['acp', 'connect', _bridgeId]),
-        ),
-        _handshakeTimeout,
-      );
+      final ssh = session;
+      channel = await openNativeChatSshChannel(ssh.connectionId, () {
+        if (_closed || _terminalFailure || generation != _generation) {
+          throw const AcpTransportClosedException('The ACP attachment closed.');
+        }
+        return openSshExec(
+          ssh.execute(
+            _buildHelperCommand(installation, ['acp', 'connect', _bridgeId]),
+          ),
+          _handshakeTimeout,
+        );
+      });
       if (_closed || _terminalFailure || generation != _generation) {
         channel.close();
         return;
@@ -1229,7 +1256,10 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
         'lastAck': _lastDeliveredSequence,
         if (_pendingOnlyHandshakeRequested) 'replayMode': 'adaptive',
         // Bridges without the writer lease ignore these fields.
-        'capabilities': const [monkeyMuxAcpWriterLeaseCapability],
+        'capabilities': [
+          monkeyMuxAcpWriterLeaseCapability,
+          if (_pendingOnlyHandshakeRequested) 'transcript_tail',
+        ],
         'deviceLabel': _deviceLabel,
         'clientToken': _clientToken,
         if (_takeOverRequested) 'takeover': true,
@@ -1476,11 +1506,11 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
                 : MonkeyMuxAcpTransportStatus.connecting,
             providerState: metadata.state,
           );
-          if (_replayStatusRequested) {
+          if (_statusRequested) {
             _replayComplete = true;
-            _replayStatusRequested = false;
-            _replayWaiter?.complete();
-            _replayWaiter = null;
+            _statusRequested = false;
+            _statusWaiter?.complete(metadata);
+            _statusWaiter = null;
           }
         case 'error':
           _handleBridgeError(message);
@@ -1645,7 +1675,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     );
     if (directReplay) _finishDirectReplayIfComplete();
     if (!pendingOnly && !directReplay) _flushPendingInput();
-    _requestReplayStatus();
+    _requestStatus();
   }
 
   void _finishDirectReplayIfComplete() {
@@ -2008,7 +2038,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     _terminalFailure = true;
     _connected = false;
     _stopHeartbeat();
-    _failReplayWait(
+    _failStatusWait(
       const AcpTransportClosedException('The input lease was lost.'),
     );
     _promptDeliveries = _settlePromptDeliveries(acceptedInputs);
@@ -2302,7 +2332,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     if (generation != _generation || _closed || _terminalFailure) return;
     _connected = false;
     _replayComplete = false;
-    _replayStatusRequested = false;
+    _statusRequested = false;
     _stopHeartbeat();
     _discardWireInput();
     _handshakeHighWaterSequence = null;
@@ -2372,7 +2402,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     if (_closed || _terminalFailure) return;
     _terminalFailure = true;
     _connected = false;
-    _failReplayWait(error);
+    _failStatusWait(error);
     _errors.add(error);
     if (emitFailedState) {
       _emitState(MonkeyMuxAcpTransportStatus.failed);
@@ -2395,7 +2425,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     if (_closed) return;
     _closed = true;
     _connected = false;
-    _failReplayWait(
+    _failStatusWait(
       const AcpTransportClosedException('The ACP bridge transport is closed.'),
     );
     _emitState(MonkeyMuxAcpTransportStatus.closed);

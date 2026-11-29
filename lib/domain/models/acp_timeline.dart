@@ -842,6 +842,9 @@ class AcpTimelineBuilder {
   bool _suppressingUserEcho = false;
   String? _suppressedUserEchoMessageId;
 
+  /// Whether any transcript entries have been collected.
+  bool get isEmpty => _entries.isEmpty;
+
   /// Appends a locally submitted user prompt so it is visible immediately even
   /// when the ACP provider does not echo user messages.
   ///

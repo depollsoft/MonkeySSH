@@ -142,6 +142,7 @@ final class _FakeInstaller extends MonkeyMuxInstallerService {
 
 final class _TestChannel {
   _TestChannel({this.onWrite}) {
+    when(() => session.done).thenAnswer((_) => _done.future);
     when(() => session.stdout).thenAnswer((_) => stdout.stream);
     when(() => session.stderr).thenAnswer((_) => stderr.stream);
     when(() => session.write(any())).thenAnswer((invocation) {
@@ -151,9 +152,11 @@ final class _TestChannel {
     });
     when(session.close).thenAnswer((_) {
       localCloseCount += 1;
+      if (!_done.isCompleted) _done.complete();
     });
   }
 
+  final _done = Completer<void>();
   final session = MockSessionWithChannel();
   final stdout = StreamController<Uint8List>();
   final stderr = StreamController<Uint8List>();
@@ -179,6 +182,7 @@ final class _TestChannel {
   /// subscription was cancelled from stdout's onDone can strand a widget
   /// test's next pump outside the fake-async microtask flush.
   Future<void> remoteClose() {
+    if (!_done.isCompleted) _done.complete();
     unawaited(stdout.close());
     unawaited(stderr.close());
     return Future<void>.value();
@@ -1717,11 +1721,22 @@ touch "$HOME/installed"
         await replay;
         expect(finished, isTrue);
         await transport.waitForReplay();
+        final status = transport.readStatus();
+        final concurrentPoll = transport.readStatus();
+        channel.addText(
+          _frame({
+            'version': 1,
+            'type': 'status',
+            'bridge': {..._metadata(nextSequence: 26), 'inFlightTurnCount': 1},
+          }),
+        );
+        expect((await status).inFlightTurnCount, 1);
+        expect((await concurrentPoll).nextSequence, 26);
         expect(
           channel.writes
               .map(_decodeFrame)
               .where((frame) => frame['type'] == 'status'),
-          hasLength(1),
+          hasLength(2),
         );
       },
     );

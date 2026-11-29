@@ -11,7 +11,6 @@ import '../models/acp_timeline.dart';
 import 'acp_audio_player.dart';
 import 'acp_inline_image.dart';
 import 'acp_markdown.dart';
-import 'acp_markdown_data_images.dart';
 import 'acp_markdown_paths.dart';
 import 'acp_mcp_app_actions.dart';
 import 'acp_mcp_app_card.dart';
@@ -635,7 +634,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _stickyUpdateScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _stickyUpdateScheduled = false;
-      if (mounted) _updateStickyPrompt();
+      if (!mounted) return;
+      _updateStickyPrompt();
+      if (_controller.hasClients) {
+        _fillUnderfilledTranscript(_controller.position);
+      }
     });
   }
 
@@ -823,21 +826,19 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     );
   }
 
-  void _ensureEarlierTranscriptIsScrollable(ScrollMetrics metrics) {
-    final tailMarkdown = _threadChildren.lastOrNull?.markdown;
-    if (tailMarkdown == null ||
-        !containsAcpMarkdownDataImage(tailMarkdown) ||
+  void _fillUnderfilledTranscript(ScrollPosition position) {
+    if (widget.shrinkWrap ||
         !_hasEarlierTranscript ||
         _earlierTranscriptLoadScheduled ||
-        metrics.maxScrollExtent > metrics.minScrollExtent + 1) {
+        !position.hasContentDimensions ||
+        position.maxScrollExtent > position.minScrollExtent + 1) {
       return;
     }
-    // A final virtual segment can be only one image and shorter than the
-    // viewport. With no scroll extent, an upward drag cannot reach the lazy
-    // paging trigger, leaving the transcript apparently stuck on that image.
-    // Materialize one earlier page while preserving the tail anchor so the
-    // user immediately has real content to scroll into.
-    _scheduleEarlierTranscriptPage(force: true, pageChildren: 1);
+    // A short final segment or collapsed tool can leave no room to drag.
+    // Lay out one more row per frame until the restored thread can scroll.
+    setState(() => _revealEarlierTranscriptPage(pageChildren: 1));
+    _scheduleStickyUpdate();
+    _scheduleTailAnchor(reset: true);
   }
 
   void _revealEarlierMessagesFromButton() {
@@ -1671,7 +1672,6 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             onNotification: _handleThreadScroll,
             child: NotificationListener<ScrollMetricsNotification>(
               onNotification: (notification) {
-                _ensureEarlierTranscriptIsScrollable(notification.metrics);
                 _scheduleStickyUpdate();
                 return false;
               },

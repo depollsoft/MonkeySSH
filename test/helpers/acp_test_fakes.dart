@@ -429,6 +429,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
     final client = AcpClient(AcpJsonRpcConnection(transport: transport));
     return AcpBridgeSession(
       client: client,
+      readStatus: () => bridgeStatus(hostId, bridgeId),
       transportStates: states.stream,
       transportErrors: errors.stream,
       promptDelivery: promptDelivery,

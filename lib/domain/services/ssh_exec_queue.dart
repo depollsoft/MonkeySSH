@@ -32,11 +32,29 @@ Future<T> runQueuedSshExec<T>(
   Future<T> Function() operation, {
   SshExecPriority priority = SshExecPriority.normal,
 }) {
-  final queue = _execQueues.putIfAbsent(
-    connectionId,
-    () => _SshExecQueue(connectionId),
-  );
+  final queue = _queueFor(connectionId);
   return queue.run(operation, priority: priority);
+}
+
+_SshExecQueue _queueFor(int id) =>
+    _execQueues.putIfAbsent(id, () => _SshExecQueue(id));
+
+/// Opens a long-lived native chat channel between short commands. While a
+/// chat holds a server session slot, run short commands one at a time.
+Future<SSHSession> openNativeChatSshChannel(
+  int connectionId,
+  Future<SSHSession> Function() open,
+) async {
+  final queue = _queueFor(connectionId);
+  queue.nativeChatChannels++;
+  try {
+    final channel = await queue.run(open, priority: SshExecPriority.normal);
+    channel.done.whenComplete(queue.releaseNativeChatChannel).ignore();
+    return channel;
+  } catch (_) {
+    queue.releaseNativeChatChannel();
+    rethrow;
+  }
 }
 
 /// How long an abandoned channel may finish after EOF before it is destroyed.
@@ -181,6 +199,24 @@ class _SshExecQueue {
   int _activeCount = 0;
   int _activeLowPriorityCount = 0;
   int _nextJobId = 0;
+  int nativeChatChannels = 0;
+
+  int get _limit => nativeChatChannels > 0 ? 1 : _maxExecJobsPerConnection;
+
+  void releaseNativeChatChannel() {
+    nativeChatChannels--;
+    _drain();
+    _evictIfIdle();
+  }
+
+  void _evictIfIdle() {
+    if (nativeChatChannels == 0 &&
+        _activeCount == 0 &&
+        pendingCount == 0 &&
+        identical(_execQueues[connectionId], this)) {
+      _execQueues.remove(connectionId);
+    }
+  }
 
   int get activeCount => _activeCount;
 
@@ -202,7 +238,7 @@ class _SshExecQueue {
       case SshExecPriority.low:
         _lowJobs.add(job);
     }
-    if (_activeCount >= _maxExecJobsPerConnection || pendingCount > 1) {
+    if (_activeCount >= _limit || pendingCount > 1) {
       DiagnosticsLogService.instance.debug(
         'ssh.exec_queue',
         'queued',
@@ -220,7 +256,7 @@ class _SshExecQueue {
   }
 
   void _drain() {
-    while (_activeCount < _maxExecJobsPerConnection) {
+    while (_activeCount < _limit) {
       final job = _takeNextJob();
       if (job == null) return;
       _start(job);
@@ -288,13 +324,7 @@ class _SshExecQueue {
               },
             );
             _drain();
-            // Only evict this queue; a replacement registered for the same
-            // connection must keep its own pending jobs.
-            if (_activeCount == 0 &&
-                pendingCount == 0 &&
-                identical(_execQueues[connectionId], this)) {
-              _execQueues.remove(connectionId);
-            }
+            _evictIfIdle();
           }),
     );
   }
