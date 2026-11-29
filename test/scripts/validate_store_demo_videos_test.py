@@ -74,7 +74,9 @@ class VideoValidationTest(unittest.TestCase):
                     videos._validate_dynamics('ffmpeg', Path('/video.mov'), target=videos.TARGETS[target],
                                               info=videos.VideoInfo(886, 1920, 20, True))
                 run.assert_called_once()
-                graph = run.call_args.args[0][6]
+                cmd = run.call_args.args[0]
+                self.assertEqual(cmd[cmd.index('-hwaccel') + 1], 'none')
+                graph = cmd[cmd.index('-filter_complex') + 1]
                 for threshold in ('blackdetect@full=d=0.4:pic_th=0.98', 'freezedetect@full=n=0.003:d=2.0',
                                   'freezedetect@live=n=0.003:d=1.0', "select='gt(scene,0.10)'"):
                     self.assertIn(threshold, graph)
@@ -93,8 +95,38 @@ class VideoValidationTest(unittest.TestCase):
                     videos._validate_sampled_ocr_content('ffmpeg', {Path('/video.mov'): info})
                 captures = [c.args[0] for c in run.call_args_list if c.args[0][0] == 'ffmpeg']
                 self.assertEqual(len(captures), 1)
+                self.assertEqual(captures[0][captures[0].index('-hwaccel') + 1], 'none')
                 self.assertEqual(captures[0][captures[0].index('-vf') + 1], 'fps=2')
                 self.assertEqual(captures[0][captures[0].index('-frames:v') + 1], '40')
+
+    def test_ocr_unique_frames_deduplicates_identical_frames_and_chunks_in_parallel(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            frames = []
+            for idx in range(16):
+                frame = root / f'frame-{idx}.png'
+                # 4 duplicate pairs + 8 distinct payloads -> 12 unique frames.
+                payload = f'img-{idx // 2}'.encode() if idx < 8 else f'unique-{idx}'.encode()
+                frame.write_bytes(payload)
+                frames.append(frame)
+
+            seen_chunks = []
+
+            def fake_ocr(chunk):
+                seen_chunks.append(list(chunk))
+                return {path: f'text:{path.read_bytes().decode()}' for path in chunk}
+
+            with patch.object(videos, '_ocr_texts', side_effect=fake_ocr), \
+                 patch.object(videos.os, 'cpu_count', return_value=4):
+                result = videos._ocr_unique_frames(frames)
+
+            self.assertEqual(len(result), 16)
+            self.assertEqual(sum(len(chunk) for chunk in seen_chunks), 12)
+            self.assertEqual(len(seen_chunks), 4)
+            self.assertEqual(result[frames[0]], result[frames[1]])
+            self.assertEqual(result[frames[15]], 'text:unique-15')
 
 
     def test_each_video_requires_the_full_agent_family(self):

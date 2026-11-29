@@ -401,7 +401,7 @@ jobs:
       needs.validate-build-inputs.result == 'success' &&
       (needs.monkeymux-assets.result == 'success' || needs.monkeymux-assets.result == 'skipped') &&
       inputs.build-android
-    runs-on: ${{ inputs.android-runner }}
+    runs-on: ${{ inputs.android-reuse-aab-artifact-name != '' && 'ubuntu-latest' || inputs.android-runner }}
     timeout-minutes: 30
     concurrency:
       group: ${{ inputs.deploy-android-to != 'none' && inputs.deploy-android-to != 'firebase' && format('play-store-{0}', inputs.flavor) || format('android-{0}-{1}-{2}', github.run_id, inputs.deploy-android-to, inputs.monkeymux-assets-artifact-name) }}
@@ -889,19 +889,36 @@ jobs:
       - name: Restore workflow tooling
         run: tar -xf "$RUNNER_TEMP/workflow-tooling.tar"
 
-      - name: Download MonkeyMux assets
-        if: inputs.ios-reuse-ipa-artifact-name == ''
-        uses: actions/download-artifact@v8.0.2
+      # Overlap MonkeyMux download, SwiftPM cache, and Apple build cache restores
+      # with flutter-setup on disjoint paths. Each composite action gates its own
+      # work via inputs so no background/wait step carries an `if:`.
+      - name: Fetch MonkeyMux assets
+        id: monkeymux-download
+        background: true
+        uses: $/.github/actions/fetch-monkeymux-assets
         with:
-          name: ${{ inputs.monkeymux-assets-artifact-name }}
-          path: assets/monkeymux/
+          source: ${{ inputs.ios-reuse-ipa-artifact-name == '' && 'artifact' || 'none' }}
+          artifact-name: ${{ inputs.monkeymux-assets-artifact-name }}
 
       - name: Restore SwiftPM cache
         id: spm-cache
+        background: true
         uses: $/.github/actions/apple-cache-restore
         with:
           phase: swiftpm
           restore-swiftpm: ${{ inputs.ios-reuse-ipa-artifact-name == '' }}
+
+      - name: Restore Apple build caches
+        id: apple-cache
+        background: true
+        uses: $/.github/actions/apple-cache-restore
+        with:
+          phase: build
+          platform: ios
+          configuration: ${{ inputs.flavor }}
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          dependency-fingerprint: ${{ hashFiles('pubspec.lock', 'ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-build: ${{ inputs.ios-reuse-ipa-artifact-name == '' && inputs.deploy-ios-to == 'none' }}
 
       - uses: $/.github/actions/flutter-setup
         if: inputs.ios-reuse-ipa-artifact-name == ''
@@ -909,7 +926,11 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           sqlite-targets: ios-arm64
 
+      - name: Wait for caches and MonkeyMux assets
+        wait: [monkeymux-download, spm-cache, apple-cache]
+
       - uses: ruby/setup-ruby@v1.329.0
+        if: inputs.deploy-ios-to != 'none'
         with:
           ruby-version: '3.3'
           bundler-cache: true
@@ -923,17 +944,6 @@ jobs:
           config: ${{ secrets[format('FIREBASE_IOS_{0}_GOOGLE_SERVICE_INFO_PLIST', inputs.flavor == 'private' && 'PRIVATE' || 'PRODUCTION')] }}
           required: ${{ inputs.deploy-ios-to != 'none' }}
 
-      - name: Restore Apple build caches
-        id: apple-cache
-        if: inputs.ios-reuse-ipa-artifact-name == '' && inputs.deploy-ios-to == 'none'
-        uses: $/.github/actions/apple-cache-restore
-        with:
-          phase: build
-          platform: ios
-          configuration: ${{ inputs.flavor }}
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          dependency-fingerprint: ${{ hashFiles('pubspec.lock', 'ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
-
       - name: Build or configure iOS
         id: ios-build
         if: inputs.ios-reuse-ipa-artifact-name == ''
@@ -945,11 +955,14 @@ jobs:
           if [ "$DEPLOY_IOS_TO" = "none" ]; then
             EXTRA_FLAGS+=(--no-tree-shake-icons --verbose)
             # Flutter forwards FLUTTER_XCODE_* as xcodebuild settings, including
-            # dependency targets. Keep this out of signed/archive-only jobs.
+            # dependency targets. Keep this out of signed/archive-only jobs:
+            # Package unsigned IPA discards .dSYM bundles, while signed/deploy
+            # builds archive via Fastlane with dwarf-with-dsym.
             export FLUTTER_XCODE_COMPILATION_CACHE_ENABLE_CACHING=YES
             export FLUTTER_XCODE_COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
             export FLUTTER_XCODE_COMPILATION_CACHE_CAS_PATH="$HOME/Library/Caches/monkeyssh-xcode"
             export FLUTTER_XCODE_COMPILATION_CACHE_LIMIT_SIZE=2560
+            export FLUTTER_XCODE_DEBUG_INFORMATION_FORMAT=dwarf
           else
             # Fastlane archives deploy builds below. Generate its Xcode
             # configuration without compiling the application a second time.
@@ -969,7 +982,7 @@ jobs:
             2>&1 | tee "$RUNNER_TEMP/ios-build.log"
 
       - name: Save Apple build caches
-        if: steps.apple-cache.outcome == 'success'
+        if: inputs.ios-reuse-ipa-artifact-name == '' && inputs.deploy-ios-to == 'none' && steps.apple-cache.outcome == 'success'
         uses: $/.github/actions/apple-cache-save
         with:
           phase: build
@@ -982,11 +995,12 @@ jobs:
           workspace-hit: ${{ steps.apple-cache.outputs.workspace-hit }}
 
       - name: Upload iOS build diagnostics
-        if: always() && steps.apple-cache.outcome == 'success' && steps.ios-build.outcome != 'skipped'
+        if: failure() && steps.ios-build.outcome != 'skipped'
         uses: actions/upload-artifact@v7.0.2
         with:
           name: ios-build-log-${{ inputs.flavor }}-${{ inputs.monkeymux-assets-artifact-name }}
           path: ${{ runner.temp }}/ios-build.log
+          if-no-files-found: ignore
           retention-days: 3
 
       - name: Package unsigned IPA

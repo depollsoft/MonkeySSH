@@ -19,6 +19,9 @@ inputs:
   restore-swiftpm:
     description: Restore downloads before invalidating manifests
     default: 'true'
+  restore-build:
+    description: Restore resolved Swift packages and compilation cache
+    default: 'true'
 outputs:
   swiftpm-hit:
     description: Whether the SwiftPM download key matched exactly
@@ -55,7 +58,7 @@ runs:
 
     - name: Identify Apple build caches
       id: toolchain
-      if: inputs.phase == 'build'
+      if: inputs.phase == 'build' && inputs.restore-build == 'true'
       shell: bash
       run: |
         xcodebuild -version
@@ -65,7 +68,7 @@ runs:
 
     - name: Restore resolved Swift packages
       id: workspace
-      if: inputs.phase == 'build'
+      if: inputs.phase == 'build' && inputs.restore-build == 'true'
       uses: actions/cache/restore@v6.1.0
       with:
         path: |
@@ -77,7 +80,7 @@ runs:
 
     - name: Restore Apple compilation cache
       id: compilation
-      if: inputs.phase == 'build'
+      if: inputs.phase == 'build' && inputs.restore-build == 'true'
       uses: actions/cache/restore@v6.1.0
       with:
         path: ~/Library/Caches/monkeyssh-xcode

@@ -101,7 +101,7 @@ def required_cache_prefixes(root: Path, flutter_version: str) -> dict[str, list[
             f'spm-workspace-v1-macOS-ARM64-{flutter_version}-ios-{ios_fp}-',
         ],
         'warm_macos': [
-            f'macos-compile-v1-macOS-ARM64-{flutter_version}-release-{macos_fp}-',
+            f'macos-compile-v1-macOS-ARM64-{flutter_version}-release-arm64-{macos_fp}-',
             f'spm-workspace-v1-macOS-ARM64-{flutter_version}-macos-{macos_fp}-',
         ],
         'warm_linux_flutter': [

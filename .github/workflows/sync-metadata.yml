@@ -232,7 +232,7 @@ jobs:
     needs: [changes, restore-store-assets, preflight-ios]
     if: ${{ !inputs.use-validated-store-assets && needs.changes.outputs.ios_app_previews == 'true' && needs.preflight-ios.outputs.apps != '[]' }}
     runs-on: macos-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -433,7 +433,7 @@ jobs:
   metadata-result:
     name: Check Metadata Results
     if: always() && !cancelled()
-    needs: [changes, preflight-ios, sync-ios, sync-android]
+    needs: [changes, preflight-ios, restore-store-assets, validate_ios_screenshots, validate_android_screenshots, validate_ios_app_previews, sync-ios, sync-android]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -450,6 +450,6 @@ jobs:
               | tee -a "$GITHUB_STEP_SUMMARY"
           fi
           if [[ "$RESULTS" == *failure* ]] || [[ "$RESULTS" == *cancelled* ]]; then
-            echo '::error::One or more metadata uploads failed. Check the upload results above.'
+            echo '::error::One or more metadata validation or sync jobs failed or were cancelled. Check the job results above.'
             exit 1
           fi

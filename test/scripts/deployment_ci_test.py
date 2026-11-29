@@ -249,7 +249,12 @@ class DeploymentContractsTest(unittest.TestCase):
             self.assertEqual(jobs[f'build-{platform}']['needs'], ['compute-version', 'monkeymux-assets'])
             self.assertEqual(jobs[f'build-{platform}']['with']['monkeymux-assets-artifact-name'], shared_artifact)
             self.assertTrue(jobs[f'build-{platform}']['with']['monkeymux-assets-reuse-existing'])
-        # Android source deploy builds use ubicloud-standard-8.
+        # Android source deploy builds use ubicloud-standard-8, while reuse-only
+        # Android distribute jobs run on free ubuntu-latest.
+        self.assertEqual(
+            self.workflows['build-deploy.yml']['jobs']['build-android']['runs-on'],
+            "${{ inputs.android-reuse-aab-artifact-name != '' && 'ubuntu-latest' || inputs.android-runner }}",
+        )
         self.assertEqual(jobs['build-android']['with']['android-runner'], 'ubicloud-standard-8')
         self.assertEqual(
             self.workflows['release.yml']['jobs']['deploy']['with']['android-runner'],
@@ -296,7 +301,10 @@ class DeploymentContractsTest(unittest.TestCase):
             workflow = self.workflows[name]
             triggers = workflow.get('on', workflow.get('true'))
             self.assertIn('pull_request', triggers)
+            self.assertIn('ready_for_review', triggers['pull_request']['types'])
             self.assertNotIn('workflow_run', triggers)
+            for job_name, job in workflow['jobs'].items():
+                self.assertIn('!github.event.pull_request.draft', job['if'], (name, job_name))
             job = workflow['jobs']['compute-version']
             self.assertIn('head.repo.full_name == github.repository', job['if'])
             version_step = next(s for s in job['steps'] if s.get('id') == 'version')
@@ -306,7 +314,23 @@ class DeploymentContractsTest(unittest.TestCase):
             self.assertEqual([step['with']['ref'] for step in checkouts],
                              ['${{ github.sha }}', '${{ github.event.pull_request.head.sha }}'])
             self.assertEqual(checkouts[1]['with']['path'], 'source')
+            uploads = [
+                step.get('with', {}).get('name')
+                for j in workflow['jobs'].values()
+                for step in j.get('steps', [])
+                if step.get('uses', '').startswith('actions/upload-artifact@')
+            ]
+            self.assertNotIn('preview-version-metadata', uploads)
         self.assertIn('github.event.pull_request.updated_at', self.workflows['preview-ios.yml']['run-name'])
+        # Downstream workflow_run distributors ignore draft PRs cleanly.
+        self.assertIn(
+            'pull.draft',
+            self.workflows['firebase-distribution.yml']['jobs']['resolve-preview']['steps'][0]['with']['script'],
+        )
+        self.assertIn(
+            'pullRequest.draft',
+            self.workflows['preview-internal-app-sharing.yml']['jobs']['upload-android']['steps'][0]['with']['script'],
+        )
 
     def test_distribution_uses_workflow_identity_instead_of_custom_run_title(self):
         jobs = self.workflows['firebase-distribution.yml']['jobs']
@@ -337,7 +361,17 @@ class DeploymentContractsTest(unittest.TestCase):
             self.assertIn('!cancelled()', job['if'])
         self.assertEqual(jobs['sync-ios']['strategy']['matrix']['app'],
                          '${{ fromJSON(needs.preflight-ios.outputs.apps) }}')
-        self.assertIn('preflight-ios', jobs['metadata-result']['needs'])
+        for required_need in [
+            'preflight-ios',
+            'restore-store-assets',
+            'validate_ios_screenshots',
+            'validate_android_screenshots',
+            'validate_ios_app_previews',
+            'sync-ios',
+            'sync-android',
+        ]:
+            self.assertIn(required_need, jobs['metadata-result']['needs'])
+        self.assertGreaterEqual(jobs['validate_ios_app_previews']['timeout-minutes'], 10)
 
     def test_metadata_matrix_preserves_flavor_identity_media_and_deployment_status(self):
         jobs = self.workflows['sync-metadata.yml']['jobs']

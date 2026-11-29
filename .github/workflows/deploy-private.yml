@@ -42,6 +42,7 @@ on:
       - '.github/actions/apple-cache-save/**'
       - '.github/actions/compute-version/**'
       - '.github/actions/deployment-status/**'
+      - '.github/actions/fetch-monkeymux-assets/**'
       - '.github/actions/firebase-config/**'
       - '.github/actions/flutter-setup/**'
 

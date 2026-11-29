@@ -57,12 +57,21 @@ IOS_TEST_INPUTS = {
 # merge-queue build (not `windows_native`), so a PR keeps the cheap path.
 # ci_changes_test derives the required set from ci.yml so the two cannot drift.
 WINDOWS_GATING_INPUTS = {
+    'dart_test.yaml',
+    'lib/domain/models/acp_provider.dart',
     'lib/domain/models/agent_runtime_info.dart',
     'lib/domain/services/agent_management_service.dart',
     'lib/domain/services/agent_usage_windows_command.dart',
+    'lib/domain/services/monkeymux_acp_bridge_service.dart',
     'test/domain/services/agent_management_service_test.dart',
     'test/domain/services/agent_probe_parallel_test.dart',
     'test/domain/services/agent_usage_windows_command_test.dart',
+    'test/domain/services/domain_services_bundle_1_test.dart',
+    'test/domain/services/domain_services_bundle_4_test.dart',
+    'test/domain/services/domain_services_bundle_6_test.dart',
+    'test/domain/services/muse_code_cases.dart',
+    'test/domain/services/official_agent_installers_cases.dart',
+    'test/domain/services/windows_remote_powershell_cases.dart',
     'test/helpers/powershell_test_helpers.dart',
     'test/scripts/agent_usage_windows_test.cjs',
 }
@@ -106,6 +115,7 @@ MOBILE_PATHS = [
     '.github/actions/apple-cache-save/**',
     '.github/actions/compute-version/**',
     '.github/actions/deployment-status/**',
+    '.github/actions/fetch-monkeymux-assets/**',
     '.github/actions/firebase-config/**',
     '.github/actions/flutter-setup/**',
 ]

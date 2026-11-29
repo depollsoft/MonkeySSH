@@ -202,6 +202,8 @@ jobs:
        (github.event_name == 'push' && ((needs.changes.outputs.deps == 'true' && (needs.changes.outputs.ios == 'true' || needs.changes.outputs.macos == 'true' || needs.changes.outputs.windows == 'true')) || needs.cache-probe.outputs.warm_ios == 'true' || needs.cache-probe.outputs.warm_macos == 'true' || needs.cache-probe.outputs.warm_windows_ccache == 'true')))
     runs-on: ubicloud-standard-4
     timeout-minutes: 10
+    outputs:
+      cache_valid: ${{ steps.monkeymux-ready.outputs.ready }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -503,13 +505,21 @@ jobs:
           source: ${{ needs.monkeymux-assets.result == 'skipped' && 'cache' || 'artifact' }}
           fingerprint: ${{ needs.changes.outputs.monkeymux_fingerprint }}
 
+      - name: Install zsh for shell tests
+        id: install-zsh
+        background: true
+        run: |
+          apt_options=(-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3)
+          sudo apt-get "${apt_options[@]}" update -qq
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends zsh
+
       - uses: $/.github/actions/flutter-setup
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           sqlite-targets: linux-x64
 
-      - name: Wait for MonkeyMux assets
-        wait: monkeymux-download
+      - name: Wait for MonkeyMux assets and zsh
+        wait: [monkeymux-download, install-zsh]
 
       - name: Run tests
         # package:test defaults to numberOfProcessors ~/ 2; use all 4 vCPUs.
@@ -662,7 +672,7 @@ jobs:
         background: true
         uses: $/.github/actions/fetch-monkeymux-assets
         with:
-          source: ${{ needs.monkeymux-assets.result == 'skipped' && 'cache' || 'artifact' }}
+          source: ${{ matrix.name == 'linux' && needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true' && 'cache' || 'artifact' }}
           fingerprint: ${{ needs.changes.outputs.monkeymux_fingerprint }}
 
       - uses: actions/setup-go@v7.0.0
@@ -790,7 +800,7 @@ jobs:
         background: true
         uses: $/.github/actions/fetch-monkeymux-assets
         with:
-          source: ${{ needs.monkeymux-assets.result == 'skipped' && 'cache' || 'artifact' }}
+          source: ${{ (needs.monkeymux-assets.result == 'skipped' || (needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true')) && 'cache' || 'artifact' }}
           fingerprint: ${{ needs.changes.outputs.monkeymux_fingerprint }}
 
       - name: Resolve Android SDK path
@@ -810,6 +820,14 @@ jobs:
         with:
           path: ${{ steps.android-sdk.outputs.path }}/cmake/3.22.1
           key: android-cmake-${{ runner.os }}-3.22.1
+
+      - name: Restore Android NDK cache
+        id: android-ndk-cache
+        background: true
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ steps.android-sdk.outputs.path }}/.ci-ndk-cache
+          key: android-ndk-v1-${{ runner.os }}-${{ env.FLUTTER_VERSION }}
 
       - uses: actions/setup-java@v6.1.0
         with:
@@ -834,8 +852,8 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           sqlite-targets: android-arm64
 
-      - name: Wait for Gradle setup, CMake cache and MonkeyMux assets
-        wait: [gradle-setup, monkeymux-download, android-cmake-cache]
+      - name: Wait for Gradle setup, SDK tool caches and MonkeyMux assets
+        wait: [gradle-setup, monkeymux-download, android-cmake-cache, android-ndk-cache]
 
       - name: Configure CI Gradle properties
         run: |
@@ -871,9 +889,10 @@ jobs:
 
       # Gradle installs the NDK and CMake on first use with no download
       # timeout, so a stalled transfer from Google hangs the build until the
-      # job limit. Reuse cached CMake 3.22.1 and pre-installed NDK when present,
-      # installing only missing components bounded and retried.
+      # job limit. Reuse cached CMake 3.22.1 and NDK (or pre-installed NDK)
+      # when present, installing only missing components bounded and retried.
       - name: Install Android NDK and CMake
+        id: android-sdk-tools
         run: |
           flutter_root="${FLUTTER_ROOT:-$(cd "$(dirname "$(command -v flutter)")/.." && pwd)}"
           ndk="$(sed -n 's/.*val ndkVersion: String = "\([0-9.]*\)".*/\1/p' \
@@ -882,8 +901,16 @@ jobs:
             echo "::warning::Could not read Flutter's NDK version; Gradle will install the NDK itself."
             exit 0
           fi
+          if [ ! -d "$ANDROID_HOME/ndk/$ndk" ] && [ -d "$ANDROID_HOME/.ci-ndk-cache/$ndk" ]; then
+            mkdir -p "$ANDROID_HOME/ndk"
+            mv "$ANDROID_HOME/.ci-ndk-cache/$ndk" "$ANDROID_HOME/ndk/$ndk"
+          fi
           missing=()
-          [ -d "$ANDROID_HOME/ndk/$ndk" ] || missing+=("ndk;$ndk")
+          need_ndk=false
+          if [ ! -d "$ANDROID_HOME/ndk/$ndk" ]; then
+            missing+=("ndk;$ndk")
+            need_ndk=true
+          fi
           [ -x "$ANDROID_HOME/cmake/3.22.1/bin/cmake" ] || missing+=("cmake;3.22.1")
           if [ "${#missing[@]}" -gt 0 ]; then
             sdkmanager="${ANDROID_HOME:?}/cmdline-tools/latest/bin/sdkmanager"
@@ -899,6 +926,12 @@ jobs:
               exit 1
             fi
           fi
+          if [ "$need_ndk" = true ] && [ -d "$ANDROID_HOME/ndk/$ndk" ]; then
+            rm -rf "$ANDROID_HOME/.ci-ndk-cache"
+            mkdir -p "$ANDROID_HOME/.ci-ndk-cache"
+            cp -al "$ANDROID_HOME/ndk/$ndk" "$ANDROID_HOME/.ci-ndk-cache/$ndk"
+            echo "ndk-installed=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Save Android CMake cache
         if: github.event_name != 'merge_group' && steps.android-cmake-cache.outputs.cache-hit != 'true'
@@ -906,6 +939,13 @@ jobs:
         with:
           path: ${{ steps.android-sdk.outputs.path }}/cmake/3.22.1
           key: ${{ steps.android-cmake-cache.outputs.cache-primary-key }}
+
+      - name: Save Android NDK cache
+        if: github.event_name != 'merge_group' && steps.android-ndk-cache.outputs.cache-hit != 'true' && steps.android-sdk-tools.outputs.ndk-installed == 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ steps.android-sdk.outputs.path }}/.ci-ndk-cache
+          key: ${{ steps.android-ndk-cache.outputs.cache-primary-key }}
 
       - name: Build release APK
         run: |
@@ -1038,7 +1078,7 @@ jobs:
           workspace-hit: ${{ steps.apple-cache.outputs.workspace-hit }}
 
       - name: Upload Apple build diagnostics
-        if: always() && steps.apple-build.outcome != 'skipped'
+        if: failure() && steps.apple-build.outcome != 'skipped'
         uses: actions/upload-artifact@v7.0.2
         with:
           name: ci-ios-build-log
@@ -1100,14 +1140,14 @@ jobs:
         with:
           phase: build
           platform: macos
-          configuration: release
+          configuration: release-arm64
           flutter-version: ${{ env.FLUTTER_VERSION }}
           dependency-fingerprint: ${{ hashFiles('pubspec.lock', 'macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
 
       - uses: $/.github/actions/flutter-setup
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
-          sqlite-targets: macos-x64 macos-arm64
+          sqlite-targets: macos-arm64
 
       - name: Wait for caches and MonkeyMux assets
         wait: [monkeymux-download, spm-cache, apple-cache]
@@ -1116,6 +1156,8 @@ jobs:
         id: apple-build
         shell: bash
         run: |
+          export FLUTTER_XCODE_ARCHS=arm64
+          export FLUTTER_XCODE_ONLY_ACTIVE_ARCH=YES
           export FLUTTER_XCODE_COMPILATION_CACHE_ENABLE_CACHING=YES
           export FLUTTER_XCODE_COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
           export FLUTTER_XCODE_COMPILATION_CACHE_CAS_PATH="$HOME/Library/Caches/monkeyssh-xcode"
@@ -1138,7 +1180,7 @@ jobs:
           workspace-hit: ${{ steps.apple-cache.outputs.workspace-hit }}
 
       - name: Upload Apple build diagnostics
-        if: always() && steps.apple-build.outcome != 'skipped'
+        if: failure() && steps.apple-build.outcome != 'skipped'
         uses: actions/upload-artifact@v7.0.2
         with:
           name: ci-macos-build-log
@@ -1344,19 +1386,21 @@ jobs:
           PYTHON_BIN="$(command -v python || command -v python3)"
           "$PYTHON_BIN" scripts/fetch_windows_firebase_sdk.py --dest "$RUNNER_TEMP/firebase-cpp-sdk"
 
-      # Batch whole-file and name-filtered Windows-only tests into two
-      # invocations to avoid redundant Dart VM and test harness cold starts.
+      # Run all Windows-only and PowerShell Dart tests in a single invocation
+      # filtered by the `windows-ci` tag, scoped to the tagged entrypoints so
+      # unrelated UI suites are not compiled on Windows CI.
       - name: Test Windows-only Dart behavior
         if: github.event_name != 'push'
-        run: flutter test --no-pub -j 4 test/domain/services/agent_usage_windows_command_test.dart test/domain/services/agent_probe_parallel_test.dart test/domain/services/monkeymux_windows_cleanup_test.dart
-
-      - name: Test Windows agent and MonkeyMux shell wrapping
-        if: github.event_name != 'push'
         run: >-
-          flutter test --no-pub -j 2
+          flutter test --no-pub -j 4 -t windows-ci
           test/domain/services/agent_management_service_test.dart
+          test/domain/services/agent_probe_parallel_test.dart
+          test/domain/services/agent_usage_windows_command_test.dart
+          test/domain/services/domain_services_bundle_1_test.dart
+          test/domain/services/domain_services_bundle_4_test.dart
+          test/domain/services/domain_services_bundle_6_test.dart
           test/domain/services/monkeymux_installer_service_test.dart
-          --name "full Windows probe executes through cmd and PowerShell|Windows launcher command runs through cmd and prunes unused builds"
+          test/domain/services/monkeymux_windows_cleanup_test.dart
 
       - name: Build Windows
         shell: pwsh
@@ -1411,7 +1455,7 @@ jobs:
         background: true
         uses: $/.github/actions/fetch-monkeymux-assets
         with:
-          source: ${{ needs.monkeymux-assets.result == 'skipped' && 'cache' || 'artifact' }}
+          source: ${{ (needs.monkeymux-assets.result == 'skipped' || (needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true')) && 'cache' || 'artifact' }}
           fingerprint: ${{ needs.changes.outputs.monkeymux_fingerprint }}
 
       # Not awalsh128/cache-apt-pkgs-action: it pins actions/cache by the
