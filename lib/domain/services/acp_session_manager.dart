@@ -1197,22 +1197,34 @@ class AcpSessionManager {
 
   // agy-acp kept its own session IDs in this host-side file. The CLI's
   // built-in ACP server loads the conversation ID from the binding instead.
-  Future<AcpJsonMap?> _legacyAntigravityBinding(int hostId, String id) async {
+  Future<String?> _antigravityResumeId(int hostId, String id) async {
     try {
       final binding = await _connector.resolveCapabilityBinding(hostId);
-      if (binding == null) return null;
+      if (binding == null) return id;
       final bytes = await binding.fileSystem.read(
         '.agy-acp-state/sessions.json',
         maxBytes: 4 * 1024 * 1024,
       );
       final Object? store = jsonDecode(utf8.decode(bytes));
       if (store case {'sessions': final Map<String, Object?> sessions}) {
-        return AcpJson.object(sessions[id]);
+        final entry = AcpJson.object(sessions[id]);
+        if (entry != null) {
+          // The old adapter assigned an ID before the first prompt. With no
+          // conversation yet, reopen that empty chat as a new native session.
+          if (entry.containsKey('conversationId') &&
+              entry['conversationId'] == null) {
+            return null;
+          }
+          final conversationId = AcpJson.identifier(entry, 'conversationId');
+          if (conversationId != null && conversationId.isNotEmpty) {
+            return conversationId;
+          }
+        }
       }
     } on Object {
       // A host using native ACP may have no adapter state file.
     }
-    return null;
+    return id;
   }
 
   Future<AcpSessionLaunchResult> _startBridgeAndSession({
@@ -1226,31 +1238,11 @@ class AcpSessionManager {
     AcpAuthenticationChooser? chooseAuthentication,
   }) async {
     final startedAt = _clock();
-    var bridgeLaunch = launch;
-    var sessionId = existingSessionId;
-    if (sessionId != null &&
-        launch.providerId == AcpBuiltinProviderIds.antigravity &&
-        launch.argv.last == 'acp') {
-      final binding = await _legacyAntigravityBinding(hostId, sessionId);
-      if (binding != null) {
-        final conversationId = AcpJson.identifier(binding, 'conversationId');
-        // A reconnect without a host probe may be on an older CLI. Restart
-        // the adapter that owns this ID. A probed native launch can migrate
-        // a conversation once the adapter has recorded its first turn.
-        if (launch.argv.first ==
-                acpAntigravityProvider.launchCommand.executable ||
-            conversationId == null ||
-            conversationId.isEmpty) {
-          bridgeLaunch = _ResolvedLaunch(
-            providerId: launch.providerId,
-            label: launch.label,
-            argv: acpAntigravityProvider.adapterFallbackCommand!.argv,
-          );
-        } else {
-          sessionId = conversationId;
-        }
-      }
-    }
+    final sessionId =
+        existingSessionId != null &&
+            launch.providerId == AcpBuiltinProviderIds.antigravity
+        ? await _antigravityResumeId(hostId, existingSessionId)
+        : existingSessionId;
     MonkeyMuxAcpBridgeStartResult startResult;
     try {
       if (_disposed) throw const AcpConnectionClosedException();
@@ -1258,7 +1250,7 @@ class AcpSessionManager {
         hostId: hostId,
         providerId: launch.providerId,
         providerLabel: launch.label,
-        launchArgv: bridgeLaunch.argv,
+        launchArgv: launch.argv,
         cwd: cwd,
         confirmInstall: confirmInstall,
       );
@@ -1283,7 +1275,7 @@ class AcpSessionManager {
     }
     return _attachAndOpen(
       hostId: hostId,
-      launch: bridgeLaunch,
+      launch: launch,
       bridgeId: startResult.bridgeId,
       cwd: cwd,
       existingSessionId: sessionId,

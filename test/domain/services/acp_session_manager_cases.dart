@@ -2561,48 +2561,38 @@ void registerDomainServicesAcpSessionManagerTests() {
         },
       );
 
-      for (final (command, expectedId) in [
-        (
-          AcpLaunchCommand(executable: '/bin/agy', arguments: const ['acp']),
-          'conversation-id',
-        ),
-        (acpAntigravityProvider.adapterFallbackCommand, 'adapter-id'),
-        (null, 'adapter-id'),
+      for (final (savedId, expectedId) in [
+        ('adapter-id', 'conversation-id'),
+        ('native-id', 'native-id'),
+        ('empty-adapter-id', 'session-1'),
       ]) {
-        test(
-          'Antigravity resumes the ID used by its server: command=${command?.executable}',
-          () async {
-            final fs = _FakeCapabilityFileSystem();
-            fs.files['.agy-acp-state/sessions.json'] = Uint8List.fromList(
-              utf8.encode(
-                '{"sessions":{"adapter-id":{"conversationId":"conversation-id"}}}',
-              ),
-            );
-            final remote = _FakeConnector(
-              capabilityBinding: AcpHostCapabilityBinding(
-                fileSystem: fs,
-                terminalExecutor: _FakeCapabilityTerminalExecutor(),
-              ),
-            );
-            final restored = buildManagerWith(remote);
-            final result = await restored.reconnectSession(
-              hostId: 1,
-              providerId: AcpBuiltinProviderIds.antigravity,
-              bridgeId: 'expired-bridge',
-              acpSessionId: 'adapter-id',
-              cwd: '/repo',
-              launchCommandOverride: command,
-            );
-            expect(
-              (result as AcpSessionLaunchStarted).key.acpSessionId,
-              expectedId,
-            );
-            expect(
-              remote.lastLaunchArgv,
-              (command ?? acpAntigravityProvider.adapterFallbackCommand!).argv,
-            );
-          },
-        );
+        test('Antigravity reopens $savedId with the built-in server', () async {
+          final fs = _FakeCapabilityFileSystem();
+          fs.files['.agy-acp-state/sessions.json'] = Uint8List.fromList(
+            utf8.encode(
+              '{"sessions":{"adapter-id":{"conversationId":"conversation-id"},"empty-adapter-id":{"conversationId":null}}}',
+            ),
+          );
+          final remote = _FakeConnector(
+            capabilityBinding: AcpHostCapabilityBinding(
+              fileSystem: fs,
+              terminalExecutor: _FakeCapabilityTerminalExecutor(),
+            ),
+          );
+          final restored = buildManagerWith(remote);
+          final result = await restored.reconnectSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.antigravity,
+            bridgeId: 'expired-bridge',
+            acpSessionId: savedId,
+            cwd: '/repo',
+          );
+          expect(
+            (result as AcpSessionLaunchStarted).key.acpSessionId,
+            expectedId,
+          );
+          expect(remote.lastLaunchArgv, ['agy', 'acp']);
+        });
       }
 
       test('resume after helper upgrade recreates an expired bridge and keeps the ACP session id', () async {

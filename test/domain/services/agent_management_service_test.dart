@@ -1480,22 +1480,20 @@ void main() {
   test('registers every supported CLI and built-in ACP adapter', () {
     expect(agentCliRuntimeDefinitions, hasLength(11));
     expect(agentAcpRuntimeDefinitions, hasLength(11));
-    expect(agentStandaloneAcpRuntimeDefinitions, hasLength(5));
-    expect(agentRuntimeDefinitions, hasLength(16));
+    expect(agentStandaloneAcpRuntimeDefinitions, hasLength(4));
+    expect(agentRuntimeDefinitions, hasLength(15));
     expect(
       agentStandaloneAcpRuntimeDefinitions.map((definition) => definition.id),
-      <String>[
-        'acp:claude',
-        'acp:codex',
-        'acp:antigravity',
-        'acp:pi',
-        'acp:muse',
-      ],
+      <String>['acp:claude', 'acp:codex', 'acp:pi', 'acp:muse'],
     );
-    final antigravityAcp = agentStandaloneAcpRuntimeDefinitions.firstWhere(
+    final antigravityAcp = agentAcpRuntimeDefinitions.firstWhere(
       (definition) => definition.id == 'acp:antigravity',
     );
-    expect(antigravityAcp.executableNames, contains('npx'));
+    expect(antigravityAcp.sharesCliInstallation, isTrue);
+    expect(
+      antigravityAcp.executableNames,
+      AgentLaunchTool.antigravity.candidateCommandNames,
+    );
     expect(
       agentCliRuntimeDefinitions.map((definition) => definition.label),
       containsAll(<String>[
@@ -2926,39 +2924,6 @@ exit "$result"
       expect(runtime.status, AgentRuntimeStatus.needsRepair);
       expect(runtime.executablePath, '/usr/local/bin/opencode');
       expect(runtime.message, contains('Required setup scripts'));
-    });
-
-    test('detects Antigravity ACP through its npx launcher', () async {
-      final client = MockSshClient();
-      final discovery = _MockDiscovery();
-      final session = _remoteSession(client);
-      final definition = agentStandaloneAcpRuntimeDefinitions.firstWhere(
-        (runtime) => runtime.id == 'acp:antigravity',
-      );
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
-      var executeCount = 0;
-      when(() => client.execute(any(), pty: any(named: 'pty')))
-          .thenAnswer((_) async {
-            executeCount += 1;
-            if (executeCount == 1) {
-              return _execOutput(
-                '__monkeyssh_agent_runtime__=acp:antigravity\n'
-                '__monkeyssh_agent_path__=/usr/local/bin/npx\n'
-                '__monkeyssh_agent_runtime_end__\n',
-              );
-            }
-            return _execOutput(
-              '__monkeyssh_agent_runtime__=acp:antigravity\n'
-              '__monkeyssh_agent_runtime_end__\n',
-            );
-          });
-
-      final runtime = await _unlockedManagementService(discovery)
-          .inspect(session, definition);
-
-      expect(runtime.status, AgentRuntimeStatus.installed);
-      expect(runtime.executablePath, '/usr/local/bin/npx');
-      expect(runtime.detectionSource, 'npx on demand');
     });
 
     test(

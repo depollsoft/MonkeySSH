@@ -31,7 +31,7 @@ abstract final class AcpBuiltinProviderIds {
   /// Cursor Agent's native ACP server.
   static const cursorAgent = '${acpBuiltinProviderIdPrefix}cursor-agent-acp';
 
-  /// Antigravity ACP adapter.
+  /// Antigravity CLI's built-in ACP server.
   static const antigravity = '${acpBuiltinProviderIdPrefix}antigravity-acp';
 
   /// Pi's standalone ACP adapter.
@@ -448,10 +448,6 @@ bool isApprovedAcpBuiltinLaunchOverride(
   if (command == provider.adapterFallbackCommand) return true;
   final executableName = _resolvedAcpExecutableName(command.executable);
   if (executableName == null) return false;
-  if (provider.id == AcpBuiltinProviderIds.antigravity &&
-      acpAntigravityLegacyExecutables.contains(executableName)) {
-    return command.arguments.isEmpty;
-  }
 
   final baseArguments = provider.launchCommand.arguments;
   var launchArgumentsApproved =
@@ -615,9 +611,6 @@ final acpCursorAgentProvider = AcpBuiltinProvider(
   ),
 );
 
-/// Standalone adapters used on hosts whose Antigravity CLI predates ACP.
-const acpAntigravityLegacyExecutables = ['agy-acp', 'antigravity-acp'];
-
 /// Built-in Antigravity ACP provider.
 final acpAntigravityProvider = AcpBuiltinProvider(
   id: AcpBuiltinProviderIds.antigravity,
@@ -631,10 +624,6 @@ final acpAntigravityProvider = AcpBuiltinProvider(
     candidateExecutableNames: AgentLaunchTool.antigravity.candidateCommandNames,
   ),
   terminalAuthCommand: AcpLaunchCommand(executable: 'agy'),
-  adapterFallbackCommand: AcpLaunchCommand(
-    executable: 'npx',
-    arguments: const ['--yes', '--prefer-offline', 'agy-acp@0.5.2'],
-  ),
 );
 
 /// Built-in Hermes ACP provider.

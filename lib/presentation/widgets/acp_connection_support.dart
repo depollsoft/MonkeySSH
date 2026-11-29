@@ -71,7 +71,6 @@ class _AcpExecutableProbeCache {
 }
 
 Set<String> _allBuiltinAcpExecutableNames() => <String>{
-  ...acpAntigravityLegacyExecutables,
   for (final provider in acpBuiltinProviders) ...[
     ...provider.executableProbe.candidateExecutableNames,
     ...provider.executableProbe.requiredExecutableNames,
@@ -325,16 +324,6 @@ resolveAcpRemoteProviderLaunch({
     }
   }
 
-  if (provider.id == AcpBuiltinProviderIds.antigravity) {
-    for (final name in acpAntigravityLegacyExecutables) {
-      if (found[name] case final executable?) {
-        return (
-          override: AcpLaunchCommand(executable: executable),
-          terminal: false,
-        );
-      }
-    }
-  }
   final fallback = provider.adapterFallbackCommand;
   final fallbackExecutable = fallback == null
       ? null
@@ -346,9 +335,10 @@ resolveAcpRemoteProviderLaunch({
           arguments: fallback.arguments,
         );
   if (!context.mounted) return null;
-  final unavailableReason = provider.id == AcpBuiltinProviderIds.antigravity
+  final nativeUnavailableReason =
+      provider.id == AcpBuiltinProviderIds.antigravity
       ? 'Install or update Antigravity CLI on this host to use its built-in ACP server.'
-      : 'The ACP adapter is not installed.';
+      : 'The native provider executable is not available in this host’s interactive shell.';
   final choice = await showDialog<String>(
     context: context,
     builder: (context) => AlertDialog(
@@ -359,10 +349,10 @@ resolveAcpRemoteProviderLaunch({
       ),
       content: Text(
         fallbackOverride != null
-            ? '$unavailableReason MonkeySSH can run the pinned adapter with npx:\n\n${fallback!.argv.join(' ')}'
+            ? 'The ACP adapter is not installed. MonkeySSH can run the pinned adapter with npx:\n\n${fallback!.argv.join(' ')}'
             : fallback == null
-            ? 'The native provider executable is not available in this host’s interactive shell.'
-            : '$unavailableReason The npx fallback is unavailable on this host.',
+            ? nativeUnavailableReason
+            : 'The ACP adapter is not installed and npx is unavailable on this host.',
       ),
       actions: [
         TextButton(
