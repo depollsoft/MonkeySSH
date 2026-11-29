@@ -237,7 +237,7 @@ jobs:
             echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/setup-go@v7.0.0
+      - uses: actions/setup-go@v7.1.0
         if: steps.monkeymux-ready.outputs.ready != 'true'
         with:
           go-version-file: remote/monkeymux/go.mod
@@ -417,9 +417,9 @@ jobs:
         background: true
         run: |
           curl --fail --silent --show-error --location --retry 3 \
-            https://github.com/github/gh-actions-lock/releases/download/v0.2.0/linux-amd64 \
+            https://github.com/github/gh-actions-lock/releases/download/v0.5.1/linux-amd64 \
             -o "$RUNNER_TEMP/gh-actions-lock"
-          echo "79ec84c191667fd935a277e6fd3662cf5d3669cccc9e99998731d8f306f373b6  $RUNNER_TEMP/gh-actions-lock" | sha256sum --check
+          echo "94009f287cfcc046ff371824824c203a8a44c981ca2dac344052744897c29c3a  $RUNNER_TEMP/gh-actions-lock" | sha256sum --check
           chmod +x "$RUNNER_TEMP/gh-actions-lock"
 
       - name: Detect Python version
@@ -434,7 +434,7 @@ jobs:
           path: .venv
           key: tooling-pillow-v1-${{ runner.os }}-py${{ steps.python-version.outputs.version }}
 
-      - uses: ruby/setup-ruby@v1.329.0
+      - uses: ruby/setup-ruby@v1.345.0
         with:
           ruby-version: '3.3'
 
@@ -675,7 +675,7 @@ jobs:
           source: ${{ matrix.name == 'linux' && needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true' && 'cache' || 'artifact' }}
           fingerprint: ${{ needs.changes.outputs.monkeymux_fingerprint }}
 
-      - uses: actions/setup-go@v7.0.0
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: remote/monkeymux/go.mod
           cache-dependency-path: remote/monkeymux/go.sum
@@ -829,7 +829,7 @@ jobs:
           path: ${{ steps.android-sdk.outputs.path }}/.ci-ndk-cache
           key: android-ndk-v1-${{ runner.os }}-${{ env.FLUTTER_VERSION }}
 
-      - uses: actions/setup-java@v6.1.0
+      - uses: actions/setup-java@v6.3.0
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -839,7 +839,7 @@ jobs:
       # else touches ~/.gradle while the cache is being unpacked.
       # Skip saving on merge_group: caches written from gh-readonly-queue refs
       # are throwaway and burn ~25s + quota without ever being read back.
-      - uses: gradle/actions/setup-gradle@v6.4.0
+      - uses: gradle/actions/setup-gradle@v6.4.1
         id: gradle-setup
         background: true
         with:
@@ -1260,7 +1260,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@v7.0.0
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: remote/monkeymux/go.mod
           cache-dependency-path: remote/monkeymux/go.sum

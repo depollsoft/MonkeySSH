@@ -1,12 +1,11 @@
 # Upstream source
 
-This package is vendored from `webview_flutter_wkwebview` **3.26.1** on pub.dev
+This package is vendored from `webview_flutter_wkwebview` **3.27.2** on pub.dev
 (flutter/packages, BSD licensed; see `LICENSE`). Only `lib/`, the darwin
 sources, the podspec, `pubspec.yaml`, `LICENSE`, `AUTHORS`, `README.md` and
 `CHANGELOG.md` are kept; the upstream tests, example app and pigeon sources
 live in the upstream repository. `analysis_options.yaml` is ours and only sets
-the formatter's page width; with it, `dart format` changes nothing but one
-blank line in `lib/src/webkit_ssl_auth_error.dart`.
+the formatter's page width; with it, `dart format` changes nothing.
 
 ## Patch
 

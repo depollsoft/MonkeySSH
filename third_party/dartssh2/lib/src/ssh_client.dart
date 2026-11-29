@@ -20,6 +20,7 @@ import 'package:dartssh2/src/utils/auth_methods.dart';
 import 'package:dartssh2/src/utils/pending_requests.dart';
 import 'package:dartssh2/src/utils/terminal_state.dart';
 import 'package:dartssh2/src/message/msg_channel.dart';
+import 'package:dartssh2/src/message/msg_disconnect.dart';
 import 'package:dartssh2/src/message/msg_request.dart';
 import 'package:dartssh2/src/message/msg_service.dart';
 import 'package:dartssh2/src/message/msg_userauth.dart';
@@ -201,7 +202,9 @@ class SSHClient {
 
   /// Set this field to enable setting new passwords when the server requests
   /// changing password when using the 'password' authentication method. Return
-  /// null to skip to the next available authentication method.
+  /// null to skip to the next available authentication method. Leaving it
+  /// unset does the same: the password method is given up and authentication
+  /// continues with the next available one.
   final SSHChangePasswordRequestHandler? onChangePasswordRequest;
 
   /// Set this field to enable the 'keyboard-interactive' authentication method.
@@ -391,6 +394,14 @@ class SSHClient {
   final _preferredAuthMethods = <SSHAuthMethod>[];
 
   final _exhaustedAuthMethods = <SSHAuthMethod>{};
+
+  /// Advances every time authentication moves on, so a credential callback or
+  /// signer that completes after its attempt was superseded can tell, and
+  /// neither sends a stale request nor closes the connection.
+  var _authGeneration = 0;
+
+  bool _isAuthCurrent(int generation) =>
+      !isClosed && !_authenticated.isCompleted && generation == _authGeneration;
 
   final _identitiesLeft = Queue<SSHIdentity>();
 
@@ -902,6 +913,33 @@ class SSHClient {
     await _transport.close();
   }
 
+  /// Sends `SSH_MSG_DISCONNECT` (BY_APPLICATION) and then closes, so the peer
+  /// sees a protocol-level disconnect instead of inferring the teardown from
+  /// TCP alone.
+  ///
+  /// Prefer this over [close] when the connection is ending by deliberate
+  /// client choice (user closes the tab, app shuts down) rather than by
+  /// failure: RFC 4253 §11.1 asks for this message, and OpenSSH logs the
+  /// teardown as info (`BY_APPLICATION`) instead of an error-level connection
+  /// loss. [close] remains appropriate for error paths, where tearing the
+  /// socket down without a farewell is fine.
+  ///
+  /// Fire-and-forget safe: a transport that already died falls through to
+  /// [close].
+  Future<void> disconnect() async {
+    try {
+      if (!_transport.isClosed) {
+        _sendMessage(
+          SSH_Message_Disconnect.fromReason(SSHDisconnectReason.byApplication),
+        );
+        await _transport.flush();
+      }
+    } on Exception {
+      // The transport may already be tearing down; the close below is enough.
+    }
+    await close();
+  }
+
   /// Force flush any buffered outgoing data to the socket.
   Future<void> flush() async {
     await _transport.flush();
@@ -1019,8 +1057,13 @@ class SSHClient {
   }
 
   void _catch(FutureOr<dynamic> Function() fn) {
+    final generation = _authGeneration;
     Future.sync(fn).catchError((e, st) {
-      _transport.closeWithError(SSHInternalError(e), st);
+      // An attempt that was superseded, or a connection that has since
+      // authenticated or closed, must not be torn down by a late failure.
+      if (_isAuthCurrent(generation)) {
+        _transport.closeWithError(SSHInternalError(e), st);
+      }
     });
   }
 
@@ -1103,6 +1146,7 @@ class SSHClient {
   }
 
   void _handleUserauthSuccess() {
+    if (isClosed || _authenticated.isCompleted) return;
     printTrace?.call('<- $socket: SSH_Message_Userauth_Success');
     printDebug?.call('SSHClient._handleUserauthSuccess');
     _authTimeoutTimer?.cancel();
@@ -1131,6 +1175,8 @@ class SSHClient {
   }
 
   void _handleUserauthFailure(Uint8List payload) {
+    if (isClosed || _authenticated.isCompleted) return;
+    _authGeneration++;
     final message = SSH_Message_Userauth_Failure.decode(payload);
     printTrace?.call('<- $socket: $message');
     printDebug?.call('SSHClient._handleUserauthFailure');
@@ -1160,6 +1206,8 @@ class SSHClient {
   }
 
   void _handleUserauthIntermidiate(Uint8List payload) {
+    if (isClosed || _authenticated.isCompleted) return;
+    _authGeneration++;
     printDebug?.call('SSHClient._handleUserauthIntermidiate');
 
     switch (_currentAuthMethod) {
@@ -1175,6 +1223,7 @@ class SSHClient {
   }
 
   Future<void> _handleUserauthPKOk(Uint8List payload) async {
+    final generation = _authGeneration;
     printDebug?.call('SSHClient._handleUserauthPKOk');
     final message = SSH_Message_Userauth_PK_Ok.decode(payload);
     printTrace?.call('<- $socket: $message');
@@ -1193,7 +1242,7 @@ class SSHClient {
 
     final signature = await identity.sign(challenge);
 
-    if (isClosed || _currentAuthMethod != SSHAuthMethod.publicKey) {
+    if (!_isAuthCurrent(generation)) {
       return;
     }
 
@@ -1208,11 +1257,15 @@ class SSHClient {
   }
 
   Future<void> _handleUserauthPasswordChangeRequest(Uint8List payload) async {
+    final generation = _authGeneration;
     printDebug?.call('SSHClient._handleUserauthPasswordChangeRequest');
     final message = SSH_Message_Userauth_Passwd_ChangeReq.decode(payload);
     printTrace?.call('<- $socket: $message');
 
-    final response = await onChangePasswordRequest!(message.prompt);
+    // A server may ask for a new password whether or not the application can
+    // provide one, so a missing handler declines the change like a null reply.
+    final response = await onChangePasswordRequest?.call(message.prompt);
+    if (!_isAuthCurrent(generation)) return;
     if (response == null) {
       _exhaustedAuthMethods.add(SSHAuthMethod.password);
       return _tryNextAuthMethod();
@@ -1226,6 +1279,7 @@ class SSHClient {
   }
 
   Future<void> _handleUserauthInfoRequest(Uint8List payload) async {
+    final generation = _authGeneration;
     printDebug?.call('SSHClient._handleUserauthInfoRequest');
     final message = SSH_Message_Userauth_InfoRequest.decode(payload);
     printTrace?.call('<- $socket: $message');
@@ -1233,6 +1287,8 @@ class SSHClient {
     final responses = await onUserInfoRequest!(
       SSHUserInfoRequest(message.name, message.instruction, message.prompts),
     );
+
+    if (!_isAuthCurrent(generation)) return;
 
     if (responses == null) {
       _exhaustedAuthMethods.add(SSHAuthMethod.keyboardInteractive);
@@ -1579,6 +1635,7 @@ class SSHClient {
   }
 
   void _tryNextAuthMethod() {
+    if (isClosed || _authenticated.isCompleted) return;
     printDebug?.call('SSHClient._tryNextAuthenticationMethod');
 
     if (_authMethodsLeft.isEmpty) {
@@ -1591,15 +1648,21 @@ class SSHClient {
     _currentAuthMethod = _authMethodsLeft.removeFirst();
     printDebug?.call('_currentAuthMethod = $_currentAuthMethod');
 
+    // This can run from inside a callback, whose _catch ignores failures once
+    // its attempt is superseded. So the generation advances only here, with
+    // nothing left that could throw before the next method starts, and every
+    // method, the synchronous ones included, goes through a _catch of its own
+    // that reports its failures under the new generation.
+    _authGeneration++;
     switch (_currentAuthMethod!) {
       case SSHAuthMethod.none:
-        return _authWithNone();
+        return _catch(_authWithNone);
       case SSHAuthMethod.password:
         return _catch(() => _authWithPassword());
       case SSHAuthMethod.publicKey:
         return _catch(() => _authWithNextPublicKey());
       case SSHAuthMethod.keyboardInteractive:
-        return _authWithKeyboardInteractive();
+        return _catch(_authWithKeyboardInteractive);
       case SSHAuthMethod.hostbased:
         return _catch(() => _authWithNextHostbased());
     }
@@ -1611,9 +1674,11 @@ class SSHClient {
   }
 
   Future<void> _authWithPassword() async {
+    final generation = _authGeneration;
     printDebug?.call('SSHClient._authWithPassword');
 
     final password = await onPasswordRequest!();
+    if (!_isAuthCurrent(generation)) return;
     if (password == null) {
       _exhaustedAuthMethods.add(SSHAuthMethod.password);
       _tryNextAuthMethod();
@@ -1626,6 +1691,7 @@ class SSHClient {
   }
 
   Future<void> _authWithNextPublicKey() async {
+    final generation = _authGeneration;
     printDebug?.call('SSHClient._authWithPublicKey');
 
     if (_identitiesLeft.isEmpty) {
@@ -1663,7 +1729,7 @@ class SSHClient {
 
     final signature = await identity.sign(challenge);
 
-    if (isClosed || _currentAuthMethod != SSHAuthMethod.publicKey) {
+    if (!_isAuthCurrent(generation)) {
       return;
     }
 
@@ -1685,6 +1751,7 @@ class SSHClient {
   }
 
   Future<void> _authWithNextHostbased() async {
+    final generation = _authGeneration;
     printDebug?.call('SSHClient._authWithHostbased');
 
     if (_hostbasedIdentitiesLeft.isEmpty) {
@@ -1705,7 +1772,7 @@ class SSHClient {
     );
     final signature = await identity.sign(challenge);
 
-    if (isClosed || _currentAuthMethod != SSHAuthMethod.hostbased) {
+    if (!_isAuthCurrent(generation)) {
       return;
     }
 
@@ -1870,6 +1937,55 @@ class SSHClient {
       'Received channel open $replyType for non-opening channel $id',
     );
   }
+}
+
+/// Internal state of [client], for this package's own tests.
+///
+/// Those tests run without a server, so they cannot complete a key exchange
+/// and need to reach the states that follow one directly. This is not part of
+/// the public API: like [SSHClientTestHooks], it is hidden from
+/// `package:dartssh2/dartssh2.dart`, so [SSHClient] itself gains no member,
+/// and it may change in any release.
+@visibleForTesting
+SSHClientTestHooks clientTestHooks(SSHClient client) =>
+    SSHClientTestHooks._(client);
+
+/// See [clientTestHooks].
+@visibleForTesting
+class SSHClientTestHooks {
+  SSHClientTestHooks._(this._client);
+
+  final SSHClient _client;
+
+  SSHTransport get transport => _client._transport;
+
+  Map<SSHChannelId, SSHChannelController> get channels => _client._channels;
+
+  Iterable<SSHChannelId> get pendingChannelOpens =>
+      _client._pendingChannelOpens.keys;
+
+  SSHChannelIdAllocator get channelIdAllocator => _client._channelIdAllocator;
+
+  void handleTransportReady() => _client._handleTransportReady();
+
+  void handleTransportClosed(SSHError? error) =>
+      _client._handleTransportClosed(error);
+
+  Future<SSHChannelController> openSessionChannel() =>
+      _client._openSessionChannel();
+
+  SSHChannelController acceptChannel({
+    required SSHChannelId localChannelId,
+    required SSHChannelId remoteChannelId,
+    required int remoteInitialWindowSize,
+    required int remoteMaximumPacketSize,
+  }) =>
+      _client._acceptChannel(
+        localChannelId: localChannelId,
+        remoteChannelId: remoteChannelId,
+        remoteInitialWindowSize: remoteInitialWindowSize,
+        remoteMaximumPacketSize: remoteMaximumPacketSize,
+      );
 }
 
 class SSHRemoteForward {

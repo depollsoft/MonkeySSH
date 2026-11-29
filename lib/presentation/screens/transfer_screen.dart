@@ -168,8 +168,6 @@ Future<void> _savePayloadToFileDialog({
     final targetPath = await FilePicker.saveFile(
       dialogTitle: 'Export encrypted $appName transfer file',
       fileName: fileName,
-      type: FileType.custom,
-      allowedExtensions: const [monkeySshTransferFileExtension],
       bytes: bytes,
     );
     if (!context.mounted) {

@@ -150,8 +150,6 @@ Future<Uri?> _saveWithFileDialog({
 }) => FilePicker.saveFile(
   dialogTitle: 'Export scrollback',
   fileName: fileName,
-  type: FileType.custom,
-  allowedExtensions: const ['txt'],
   bytes: bytes,
 );
 

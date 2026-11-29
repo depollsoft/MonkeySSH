@@ -364,7 +364,7 @@ jobs:
 
       - name: Upload Gitleaks SARIF to code scanning
         if: always() && hashFiles('gitleaks.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        uses: github/codeql-action/upload-sarif@v4.39.0
+        uses: github/codeql-action/upload-sarif@v4.39.5
         with:
           sarif_file: gitleaks.sarif
           category: gitleaks
@@ -409,7 +409,7 @@ jobs:
       - name: Run OSV scanner
         id: osv-scan
         continue-on-error: true
-        uses: google/osv-scanner-action/osv-scanner-action@v2.7.0
+        uses: google/osv-scanner-action/osv-scanner-action@v2.7.1
         with:
           scan-args: |-
             --recursive
@@ -419,7 +419,7 @@ jobs:
 
       - name: Upload OSV SARIF to code scanning
         if: always() && hashFiles('results.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v4.39.0
+        uses: github/codeql-action/upload-sarif@v4.39.5
         with:
           sarif_file: results.sarif
           category: osv-scan

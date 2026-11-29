@@ -5797,15 +5797,20 @@ class $$SshKeysTableTableManager
               getPrefetchedDataCallback: (items) async {
                 return [
                   if (hostsRefs)
-                    await $_getPrefetchedData<SshKey, $SshKeysTable, Host>(
+                    await $_getPrefetchedDataByColumns<
+                      SshKey,
+                      $SshKeysTable,
+                      Host,
+                      $HostsTable
+                    >(
                       currentTable: table,
                       referencedTable: $$SshKeysTableReferences._hostsRefsTable(
                         db,
                       ),
                       managerFromTypedResult: (p0) =>
                           $$SshKeysTableReferences(db, table, p0).hostsRefs,
-                      referencedItemsForCurrentItem: (item, referencedItems) =>
-                          referencedItems.where((e) => e.keyId == item.id),
+                      currentColumn: 'id',
+                      referencedColumn: 'key_id',
                       typedResults: items,
                     ),
                 ];
@@ -6225,15 +6230,20 @@ class $$GroupsTableTableManager
               getPrefetchedDataCallback: (items) async {
                 return [
                   if (hostsRefs)
-                    await $_getPrefetchedData<Group, $GroupsTable, Host>(
+                    await $_getPrefetchedDataByColumns<
+                      Group,
+                      $GroupsTable,
+                      Host,
+                      $HostsTable
+                    >(
                       currentTable: table,
                       referencedTable: $$GroupsTableReferences._hostsRefsTable(
                         db,
                       ),
                       managerFromTypedResult: (p0) =>
                           $$GroupsTableReferences(db, table, p0).hostsRefs,
-                      referencedItemsForCurrentItem: (item, referencedItems) =>
-                          referencedItems.where((e) => e.groupId == item.id),
+                      currentColumn: 'id',
+                      referencedColumn: 'group_id',
                       typedResults: items,
                     ),
                 ];
@@ -6623,10 +6633,11 @@ class $$SnippetFoldersTableTableManager
               getPrefetchedDataCallback: (items) async {
                 return [
                   if (snippetsRefs)
-                    await $_getPrefetchedData<
+                    await $_getPrefetchedDataByColumns<
                       SnippetFolder,
                       $SnippetFoldersTable,
-                      Snippet
+                      Snippet,
+                      $SnippetsTable
                     >(
                       currentTable: table,
                       referencedTable: $$SnippetFoldersTableReferences
@@ -6637,8 +6648,8 @@ class $$SnippetFoldersTableTableManager
                             table,
                             p0,
                           ).snippetsRefs,
-                      referencedItemsForCurrentItem: (item, referencedItems) =>
-                          referencedItems.where((e) => e.folderId == item.id),
+                      currentColumn: 'id',
+                      referencedColumn: 'folder_id',
                       typedResults: items,
                     ),
                 ];
@@ -7121,16 +7132,19 @@ class $$SnippetsTableTableManager
               getPrefetchedDataCallback: (items) async {
                 return [
                   if (hostsRefs)
-                    await $_getPrefetchedData<Snippet, $SnippetsTable, Host>(
+                    await $_getPrefetchedDataByColumns<
+                      Snippet,
+                      $SnippetsTable,
+                      Host,
+                      $HostsTable
+                    >(
                       currentTable: table,
                       referencedTable: $$SnippetsTableReferences
                           ._hostsRefsTable(db),
                       managerFromTypedResult: (p0) =>
                           $$SnippetsTableReferences(db, table, p0).hostsRefs,
-                      referencedItemsForCurrentItem: (item, referencedItems) =>
-                          referencedItems.where(
-                            (e) => e.autoConnectSnippetId == item.id,
-                          ),
+                      currentColumn: 'id',
+                      referencedColumn: 'auto_connect_snippet_id',
                       typedResults: items,
                     ),
                 ];
@@ -8393,10 +8407,11 @@ class $$HostsTableTableManager
                   getPrefetchedDataCallback: (items) async {
                     return [
                       if (portForwardsRefs)
-                        await $_getPrefetchedData<
+                        await $_getPrefetchedDataByColumns<
                           Host,
                           $HostsTable,
-                          PortForward
+                          PortForward,
+                          $PortForwardsTable
                         >(
                           currentTable: table,
                           referencedTable: $$HostsTableReferences
@@ -8407,10 +8422,8 @@ class $$HostsTableTableManager
                                 table,
                                 p0,
                               ).portForwardsRefs,
-                          referencedItemsForCurrentItem:
-                              (item, referencedItems) => referencedItems.where(
-                                (e) => e.hostId == item.id,
-                              ),
+                          currentColumn: 'id',
+                          referencedColumn: 'host_id',
                           typedResults: items,
                         ),
                     ];

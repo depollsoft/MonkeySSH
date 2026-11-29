@@ -61,7 +61,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ruby/setup-ruby@v1.329.0
+      - uses: ruby/setup-ruby@v1.345.0
         if: github.event_name == 'release' || (inputs.channel == 'production' && inputs.ios)
         with:
           ruby-version: '3.3'
@@ -223,7 +223,7 @@ jobs:
         run: shasum -a 256 android/*.aab ios/*.ipa > SHA256SUMS.txt
 
       - name: Upload to release
-        uses: softprops/action-gh-release@v3.0.3
+        uses: softprops/action-gh-release@v3.0.4
         with:
           files: |
             artifacts/android/*.aab

@@ -383,7 +383,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     // before a snapshot; until then everything is allowed, as before
     // per-host preferences existed.
     _hostPrefs = const HostNotificationPrefs();
-    if (widget.ref.exists(allHostsProvider)) {
+    if (widget.ref.read(allHostsProvider.exists)) {
       final hostId = widget.session.hostId;
       for (final host
           in widget.ref.read(allHostsProvider).value ?? const <Host>[]) {
