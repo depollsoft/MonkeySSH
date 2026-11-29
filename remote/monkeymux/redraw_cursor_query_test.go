@@ -546,6 +546,8 @@ func TestConPtyCursorQueryIsAnsweredFromScreenModel(t *testing.T) {
 		report    string
 		forwarded string
 		history   string
+		// starting leaves win32-input-mode for ConPTY's output to turn on.
+		starting bool
 	}{
 		{
 			name:   "outside a redraw pause",
@@ -611,12 +613,35 @@ func TestConPtyCursorQueryIsAnsweredFromScreenModel(t *testing.T) {
 			chunks:    []string{"\x1b[5;10H\x1b[c" + cursorPositionQuery},
 			forwarded: "\x1b[c" + cursorPositionQuery,
 		},
+		{
+			// The read boundary must not drop the ordering of one output.
+			name:      "split behind another query in the same output",
+			chunks:    []string{"\x1b[5;10H\x1b[c\x1b[", "6n"},
+			forwarded: "\x1b[c" + cursorPositionQuery,
+		},
+		{
+			name:   "split inside the cursor move before it",
+			chunks: []string{"\x1b[5;1", "0H" + cursorPositionQuery},
+			report: "\x1b[5;10R",
+		},
+		{
+			name:     "in the read that turns win32-input-mode on",
+			chunks:   []string{win32InputModeEnable + "\x1b[5;10H" + cursorPositionQuery},
+			report:   "\x1b[5;10R",
+			starting: true,
+		},
+		{
+			name:      "before win32-input-mode is turned on",
+			chunks:    []string{"\x1b[5;10H" + cursorPositionQuery + win32InputModeEnable},
+			forwarded: cursorPositionQuery,
+			starting:  true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			server, window, pty, attach := newRedrawCursorQueryTestServer(t)
 			window.redrawForwardingPaused = false
-			window.win32InputMode = true
+			window.win32InputMode = !tc.starting
 			if tc.earlier != nil {
 				tc.earlier(window)
 			}
@@ -627,7 +652,7 @@ func TestConPtyCursorQueryIsAnsweredFromScreenModel(t *testing.T) {
 			waitUntil(t, time.Second, time.Millisecond, func() bool {
 				window.outputMu.Lock()
 				defer window.outputMu.Unlock()
-				return len(window.cursorQuerySplit) == 0
+				return len(window.splitSequence) == 0
 			}, func() {
 				t.Fatal("the held query start was never delivered")
 			})

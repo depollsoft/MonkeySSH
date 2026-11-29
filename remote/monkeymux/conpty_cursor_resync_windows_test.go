@@ -73,11 +73,16 @@ func TestConPtyCursorResyncIsAnsweredLocally(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The system ConPTY, which createWindow falls back to, does not resync.
+	if backend := window.pty.(*winPty).backend.name; backend != "bundled" {
+		t.Fatalf("window runs on the %s ConPTY, want the bundled one", backend)
+	}
 	var result string
+	var history string
 	deadline := time.Now().Add(15 * time.Second)
 	for result == "" && time.Now().Before(deadline) {
 		server.mu.Lock()
-		history := string(window.history)
+		history = string(window.history)
 		server.mu.Unlock()
 		if start := strings.Index(history, "RESULT "); start >= 0 {
 			if end := strings.Index(history[start:], "\r\n"); end >= 0 {
@@ -88,6 +93,10 @@ func TestConPtyCursorResyncIsAnsweredLocally(t *testing.T) {
 	}
 	if result == "" {
 		t.Fatal("helper did not report its cursor reads")
+	}
+	// ConPTY asked once per read, and each answer came from MonkeyMux.
+	if queries := strings.Count(history, cursorPositionQuery); queries < 3 {
+		t.Fatalf("ConPTY asked for the cursor %d times, want once per read", queries)
 	}
 	var slowestMs, x, y int
 	if _, err := fmt.Sscanf(result, "RESULT slowestMs=%d x=%d y=%d", &slowestMs, &x, &y); err != nil {
