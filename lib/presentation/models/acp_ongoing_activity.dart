@@ -321,7 +321,9 @@ List<AcpOngoingItem> acpOngoingActivity(
       continue;
     }
     final row = toolRows[entry.key];
-    final title = row?.title ?? tool.title;
+    final title = row == null || row.title == entry.key
+        ? tool.title
+        : row.title;
     final queued = tool.status == 'pending';
     final subagent = row?.subagent ?? false;
     final owner =

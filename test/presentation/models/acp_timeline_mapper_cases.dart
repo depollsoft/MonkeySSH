@@ -145,6 +145,45 @@ void registerAcpTimelineMapperTests() {
       },
     );
 
+    test('a partial update after eviction restores the target and keeps the tool name', () {
+      final builder = AcpTimelineBuilder(
+        limits: const AcpTimelineLimits(maxEntries: 1),
+      );
+      final tool = AcpLiveTool(
+        sessionId: 'worker',
+        status: 'in_progress',
+        title: 'Watch CI',
+      );
+      final id = acpScopedToolId('worker', 'watch');
+      AcpOngoingItem activity() {
+        final state = _state(timeline: builder.snapshot())
+            .copyWith(liveTools: {id: tool});
+        return acpOngoingActivity(
+          state,
+          mapAcpSessionTimeline(state),
+          [],
+        ).single;
+      }
+
+      builder
+        ..apply(
+          const AcpToolCallUpdate(toolCallId: 'watch', title: 'Watch CI'),
+          childSessionId: 'worker',
+        )
+        ..apply(const AcpToolCallUpdate(toolCallId: 'other'));
+      expect(activity().target, isA<AcpActivityDetailsTarget>());
+      builder.apply(
+        const AcpToolCallUpdate(
+          toolCallId: 'watch',
+          status: AcpToolStatus.inProgress,
+        ),
+        childSessionId: 'worker',
+      );
+      final restored = activity();
+      expect(restored.title, 'Watch CI');
+      expect(restored.target, isA<AcpActivityEntryTarget>());
+    });
+
     test(
       'builds previews from only the newest lines in chronological order',
       () {

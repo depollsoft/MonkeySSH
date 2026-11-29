@@ -2990,6 +2990,12 @@ class _SessionController {
     AcpInitializeResult init,
     AcpAuthenticationChooser? chooseAuthentication,
   ) async {
+    // Start a new attachment with fresh liveness. A setup refresh after a
+    // detached turn uses the same attachment and keeps its confirmed work.
+    if (existingSessionId != null &&
+        (_state.childStates.isNotEmpty || _state.liveTools.isNotEmpty)) {
+      _update((s) => s.copyWith(childStates: const {}, liveTools: const {}));
+    }
     try {
       return await _establishSession(existingSessionId, init);
     } on _LaunchException catch (error) {
@@ -3191,10 +3197,6 @@ class _SessionController {
     AcpInitializeResult init,
   ) async {
     final caps = init.agentCapabilities;
-    if (existingSessionId != null &&
-        (_state.childStates.isNotEmpty || _state.liveTools.isNotEmpty)) {
-      _update((s) => s.copyWith(childStates: const {}, liveTools: const {}));
-    }
     final workspace = _workspaceSetup(init);
     try {
       if (existingSessionId == null) {

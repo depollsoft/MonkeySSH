@@ -2965,12 +2965,22 @@ void registerDomainServicesAcpSessionManagerTests() {
           'completed',
         );
         expect(progressed.promptStatus, AcpPromptStatus.streaming);
-
+        attachedServer.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'monitor',
+          'title': 'Watch CI',
+          'status': 'in_progress',
+        });
+        await _pump();
         connector.bridgeStatusInFlightTurnCount = 0;
         await Future<void>.delayed(const Duration(milliseconds: 30));
         expect(attachedServer.methods, contains('session/resume'));
         expect(manager.state.byKeyValue(key.value)!.configOptions, isNotEmpty);
         expect(attachedServer.heldPromptCount, 1);
+        expect(
+          manager.state.byKeyValue(key.value)!.liveTools['monitor']?.title,
+          'Watch CI',
+        );
         attachedServer.completeNextPrompt();
         await followUp;
         expect(
