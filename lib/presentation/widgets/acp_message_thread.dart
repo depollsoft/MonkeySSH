@@ -441,15 +441,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         return;
       }
       widget.onStickyPromptTap?.call();
-      await _scrollEntryIntoView(divider.entryIndex);
       // Leave room for the pinned prompt summary above the divider.
-      if (!mounted || !_controller.hasClients) return;
-      final position = _controller.position;
-      final target = (position.pixels - _unreadDividerTopInset).clamp(
-        position.minScrollExtent,
-        position.maxScrollExtent,
+      await _scrollEntryIntoView(
+        divider.entryIndex,
+        topInset: _unreadDividerTopInset,
       );
-      if ((target - position.pixels).abs() >= 1) _controller.jumpTo(target);
       if (!mounted || !MediaQuery.supportsAnnounceOf(context)) return;
       unawaited(
         SemanticsService.sendAnnouncement(

@@ -2,6 +2,7 @@
 
 import 'dart:typed_data';
 
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
@@ -959,6 +960,78 @@ void main() {
     }
   });
 
+  testWidgets('a resize keeps an unread divider the jump put at the top', (
+    tester,
+  ) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    final height = ValueNotifier<double>(600);
+    addTearDown(height.dispose);
+    final entries = [
+      for (var index = 0; index < 60; index++)
+        AcpStatusEntry(id: 'unread-status-$index', message: 'status $index'),
+    ];
+    Future<void> pumpThread(int dividerIndex, int jumpSerial) =>
+        tester.pumpWidget(
+          wrap(
+            ValueListenableBuilder<double>(
+              valueListenable: height,
+              builder: (_, value, _) => Align(
+                alignment: Alignment.topCenter,
+                child: SizedBox(
+                  height: value,
+                  child: AcpMessageThread(
+                    controller: controller,
+                    entries: entries,
+                    unreadDivider: AcpThreadUnreadDivider(
+                      entryIndex: dividerIndex,
+                      earlierHistoryUnavailable: false,
+                    ),
+                    unreadJumpSerial: jumpSerial,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+    final divider = find.byKey(const ValueKey('acp-unread-divider'));
+    // A divider just short of the end: it reaches the top only together
+    // with the room the jump leaves above it.
+    int? dividerIndex;
+    for (var index = entries.length - 1; index > 0; index--) {
+      await pumpThread(index, 0);
+      await tester.pump();
+      controller.jumpTo(controller.position.maxScrollExtent);
+      await tester.pump();
+      // The jump reveals the divider's whole row in the list.
+      var row = tester.renderObject(divider);
+      while (row.parent is! RenderSliverMultiBoxAdaptor) {
+        row = row.parent!;
+      }
+      final reveal = RenderAbstractViewport.of(row)
+          .getOffsetToReveal(row, 0)
+          .offset;
+      final max = controller.position.maxScrollExtent;
+      if (reveal > max + 1 && reveal - 44 < max - 1) {
+        dividerIndex = index;
+        break;
+      }
+    }
+    expect(dividerIndex, isNotNull);
+
+    await pumpThread(dividerIndex!, 1);
+    await tester.pumpAndSettle();
+    final top = tester.getRect(divider).top;
+    expect(
+      top - tester.getRect(find.byType(CustomScrollView)).top,
+      lessThan(60),
+    );
+
+    height.value = 300;
+    await tester.pump();
+    expect(tester.getRect(divider).top, closeTo(top, 0.01));
+  });
+
   test('viewport-end anchoring anchors a resize once and leaves an animating '
       'or overscrolled position to the parent physics', () {
     const physics = ViewportEndAnchoredScrollPhysics();
@@ -1001,6 +1074,11 @@ void main() {
       700,
     );
     expect(adjust(atEnd(), metrics(pixels: 500), velocity: 900), 500);
+    expect(
+      adjust(metrics(pixels: 0, viewport: 500, max: 500), metrics(pixels: -20)),
+      -20,
+      reason: 'a drag pulled past the start keeps its overscroll',
+    );
     expect(
       adjust(
         metrics(pixels: 540, viewport: 500, max: 500),

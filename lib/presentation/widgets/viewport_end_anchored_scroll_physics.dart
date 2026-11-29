@@ -53,6 +53,12 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
     if (velocity != 0 ||
         lost.abs() <= precisionErrorTolerance ||
         oldPosition.outOfRange ||
+        // A drag has pulled the offset past an edge since the last layout:
+        // the overscroll stays the user's.
+        newPosition.pixels <
+            oldPosition.minScrollExtent - precisionErrorTolerance ||
+        newPosition.pixels >
+            oldPosition.maxScrollExtent + precisionErrorTolerance ||
         oldPosition.axis != newPosition.axis ||
         !(anchorsEnd?.call() ?? true)) {
       return super.adjustPositionForNewDimensions(
@@ -75,8 +81,10 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
   /// The old metrics each resize has been anchored for.
   ///
   /// A scroll position reports the metrics of its last completed layout as
-  /// the old position, the same object for every retry until a layout
-  /// completes, and a new one after it. So a resize is anchored once however
+  /// the old position, the same object for every retry of a layout. A
+  /// completed layout that anchored a resize changes the metrics, since the
+  /// viewport's extent inside the content changed with its height, so the
+  /// position records a new object. A resize is thus anchored once however
   /// often its layout runs, and the next resize is anchored again.
   static final Expando<bool> _anchoredFor = Expando('anchoredFor');
 }
