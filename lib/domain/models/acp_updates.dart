@@ -16,6 +16,14 @@ sealed class AcpSessionUpdate implements AcpExtensible {
     'agent_thought_chunk' => AcpContentChunkUpdate.fromJson(json),
     'tool_call' => AcpToolCallUpdate.fromJson(json, isInitial: true),
     'tool_call_update' => AcpToolCallUpdate.fromJson(json),
+    'notice' => AcpNoticeUpdate.fromJson(json),
+    'compaction_update' ||
+    'compaction_summary_chunk' ||
+    'subagent_update' ||
+    'session_message' ||
+    'session_message_chunk' ||
+    'plan_update' ||
+    'plan_removed' => AcpActivityUpdate(json),
     'plan' => AcpPlanUpdate.fromJson(json),
     'available_commands_update' => AcpAvailableCommandsUpdate.fromJson(json),
     'current_mode_update' => AcpCurrentModeUpdate.fromJson(json),
@@ -28,6 +36,48 @@ sealed class AcpSessionUpdate implements AcpExtensible {
 
   /// Update discriminator.
   String get kind;
+}
+
+/// A live advisory. Each delivery is independent, even when the text matches.
+final class AcpNoticeUpdate extends AcpSessionUpdate {
+  /// Decodes a live session notice.
+  AcpNoticeUpdate.fromJson(AcpJsonMap json)
+    : title = AcpJson.string(json, 'title') ?? '',
+      severity = AcpJson.string(json, 'severity') ?? 'info',
+      description = AcpJson.string(json, 'description'),
+      meta = AcpJson.meta(json),
+      extensions = const {};
+
+  /// Short plain-text summary.
+  final String title;
+
+  /// Agent-reported severity, including future values.
+  final String severity;
+
+  /// Optional supporting plain text.
+  final String? description;
+  @override
+  String get kind => 'notice';
+  @override
+  final AcpJsonMap meta;
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// An ID-addressed plan, compaction, child announcement or directed message.
+/// Retain field presence: explicit null clears a patch, omission preserves it.
+final class AcpActivityUpdate extends AcpSessionUpdate {
+  /// Preserves the update and its field presence for the timeline reducer.
+  AcpActivityUpdate(AcpJsonMap value) : fields = AcpJson.immutableObject(value);
+
+  /// Snapshot or patch as delivered by the agent.
+  final AcpJsonMap fields;
+  @override
+  String get kind => fields['sessionUpdate']! as String;
+  @override
+  AcpJsonMap get meta => AcpJson.meta(fields);
+  @override
+  AcpJsonMap get extensions => const {};
 }
 
 /// A content chunk streamed for a user, agent, or thought message.
@@ -779,8 +829,7 @@ final class AcpSessionInfoUpdate extends AcpSessionUpdate {
   final AcpJsonMap extensions;
 }
 
-/// Context-window update. Any reported `cost` is retained in [extensions],
-/// since nothing renders it.
+/// Context-window update, with optional cumulative cost in [extensions].
 final class AcpUsageUpdate extends AcpSessionUpdate {
   /// Creates a usage update.
   const AcpUsageUpdate({

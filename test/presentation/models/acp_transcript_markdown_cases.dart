@@ -341,6 +341,29 @@ void registerAcpTranscriptMarkdownTests() {
       expect(header, contains('starts at the oldest message still loaded'));
     });
 
+    test('exports child input and counts its attachments', () {
+      final exported = _export([
+        AcpSubagentTranscriptEntry(
+          id: 'child',
+          launchToolCallId: 'child',
+          entries: [
+            AcpUserPromptEntry(
+              id: 'prompt',
+              parts: [
+                const AcpTextPart('Check the status'),
+                AcpImagePart(
+                  AcpImageContent(label: 'diagram', uri: 'file:///diagram.png'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ]);
+      expect(exported.markdown, contains('**Subagent input**'));
+      expect(exported.markdown, contains('Check the status'));
+      expect(exported.prompts, 1);
+      expect(exported.omittedAttachments, 1);
+    });
     test('quotes nested subagent transcripts', () {
       final markdown = _export([
         AcpToolCallEntry(

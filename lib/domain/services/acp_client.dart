@@ -59,6 +59,44 @@ final class AcpClient {
   // attachment would never be dropped.
   late final StreamController<AcpJsonRpcServerRequest> _serverRequests;
   final Queue<_RouterEvent> _pendingRouterEvents = Queue<_RouterEvent>();
+  static const _maxQueuedRouterEvents = 200;
+  static const _maxQueuedRouterBytes = 16 * 1024 * 1024;
+  var _queuedRouterBytes = 0;
+  bool _routingHeldForSetup = false;
+  var _receivedRequestCount = 0;
+
+  /// Arrival order of the most recent provider request on this connection.
+  int get receivedRequestCount => _receivedRequestCount;
+
+  /// Withdraws queued requests that preceded a child's cancellation. Requests
+  /// from later turns can already be buffered when setup establishes ownership.
+  void cancelBufferedSessionRequests(String sessionId, {required int through}) {
+    final cancelled = <AcpJsonRpcServerRequest>[];
+    _pendingRouterEvents.removeWhere((event) {
+      if (event is! _ServerRequestReceived || event.sequence > through) {
+        return false;
+      }
+      final params = event.request.params;
+      if (params is! Map || params['sessionId'] != sessionId) return false;
+      _queuedRouterBytes -= event.retainedBytes;
+      cancelled.add(event.request);
+      return true;
+    });
+    for (final request in cancelled) {
+      if (!request.isAnswered) request.respondCancelled().ignore();
+    }
+  }
+
+  /// A new bridge has no session owner until session/new returns. Hold its
+  /// workspace and permission requests until initial child roots are set.
+  void holdRoutingForSessionSetup() => _routingHeldForSetup = true;
+
+  /// Releases requests buffered during setup in their original order.
+  void finishSessionRoutingSetup() {
+    _routingHeldForSetup = false;
+    _schedulePendingServerRequestFlush();
+  }
+
   var _pendingServerRequestFlushScheduled = false;
   late final StreamSubscription<AcpJsonRpcNotification>
   _notificationSubscription;
@@ -173,9 +211,24 @@ final class AcpClient {
     );
   }
 
+  AcpJsonMap? _appendInstructions(String? instructions) {
+    if (instructions == null || instructions.trim().isEmpty) return null;
+    _requireCapability(
+      'systemPrompt',
+      _initialization?.agentCapabilities.session.systemPrompt ?? true,
+    );
+    return {
+      'mode': 'append',
+      'content': [
+        {'type': 'text', 'text': instructions},
+      ],
+    };
+  }
+
   /// Creates a new ACP session.
   Future<AcpSessionSetupResult> newSession({
     required String cwd,
+    String? instructions,
     List<String> additionalDirectories = const <String>[],
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
     AcpJsonMap meta = const <String, Object?>{},
@@ -183,6 +236,7 @@ final class AcpClient {
   }) => _sessionSetupRequest('session/new', <String, Object?>{
     'cwd': cwd,
     'mcpServers': mcpServers,
+    'systemPrompt': ?_appendInstructions(instructions),
     if (additionalDirectories.isNotEmpty)
       'additionalDirectories': additionalDirectories,
     if (meta.isNotEmpty) '_meta': meta,
@@ -215,6 +269,7 @@ final class AcpClient {
   Future<AcpSessionSetupResult> loadSession({
     required String sessionId,
     required String cwd,
+    String? instructions,
     List<String> additionalDirectories = const <String>[],
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
     AcpJsonMap meta = const <String, Object?>{},
@@ -230,6 +285,7 @@ final class AcpClient {
         'sessionId': sessionId,
         'cwd': cwd,
         'mcpServers': mcpServers,
+        'systemPrompt': ?_appendInstructions(instructions),
         if (additionalDirectories.isNotEmpty)
           'additionalDirectories': additionalDirectories,
         if (meta.isNotEmpty) '_meta': meta,
@@ -243,6 +299,7 @@ final class AcpClient {
   Future<AcpSessionSetupResult> resumeSession({
     required String sessionId,
     required String cwd,
+    String? instructions,
     List<String> additionalDirectories = const <String>[],
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
     AcpJsonMap meta = const <String, Object?>{},
@@ -258,6 +315,7 @@ final class AcpClient {
         'sessionId': sessionId,
         'cwd': cwd,
         'mcpServers': mcpServers,
+        'systemPrompt': ?_appendInstructions(instructions),
         if (additionalDirectories.isNotEmpty)
           'additionalDirectories': additionalDirectories,
         if (meta.isNotEmpty) '_meta': meta,
@@ -539,21 +597,54 @@ final class AcpClient {
     _updates.add(AcpSessionNotification.fromJson(params));
   }
 
-  void _emitServerRequest(AcpJsonRpcServerRequest request) =>
-      _emitRouterEvent(_ServerRequestReceived(request));
+  void _emitServerRequest(AcpJsonRpcServerRequest request) => _emitRouterEvent(
+    _ServerRequestReceived(request, ++_receivedRequestCount),
+  );
 
   void _emitRouterEvent(_RouterEvent event) {
-    if (!_serverRequests.hasListener ||
-        _pendingServerRequestFlushScheduled ||
-        _pendingRouterEvents.isNotEmpty) {
-      _pendingRouterEvents.addLast(event);
-      if (_serverRequests.hasListener) {
-        _schedulePendingServerRequestFlush();
+    if (_closed) return;
+    if (event case _RequestCancelled(:final requestId)) {
+      _pendingRouterEvents.removeWhere((queued) {
+        if (queued is! _ServerRequestReceived ||
+            queued.request.id != requestId) {
+          return false;
+        }
+        _queuedRouterBytes -= queued.retainedBytes;
+        return true;
+      });
+    }
+    if (_serverRequests.hasListener &&
+        !_pendingServerRequestFlushScheduled &&
+        !_mustWaitForRoots(event)) {
+      _deliverRouterEvent(event);
+      return;
+    }
+    if (_pendingRouterEvents.length >= _maxQueuedRouterEvents ||
+        _queuedRouterBytes + event.retainedBytes > _maxQueuedRouterBytes) {
+      if (event case _ServerRequestReceived(:final request)) {
+        request
+            .respondError(-32000, 'Too many buffered capability requests')
+            .ignore();
+      } else {
+        // Losing a cancellation or completion could revive a stale decision.
+        unawaited(close());
       }
       return;
     }
-    _deliverRouterEvent(event);
+    _pendingRouterEvents.addLast(event);
+    _queuedRouterBytes += event.retainedBytes;
   }
+
+  bool _mustWaitForRoots(_RouterEvent event) =>
+      _routingHeldForSetup &&
+      event is _ServerRequestReceived &&
+      switch (event.request.method) {
+        'fs/read_text_file' ||
+        'fs/write_text_file' ||
+        'terminal/create' ||
+        'session/request_permission' => true,
+        _ => false,
+      };
 
   void _deliverRouterEvent(_RouterEvent event) {
     switch (event) {
@@ -577,8 +668,15 @@ final class AcpClient {
   void _flushPendingServerRequests() {
     _pendingServerRequestFlushScheduled = false;
     if (_closed || !_serverRequests.hasListener) return;
-    while (_pendingRouterEvents.isNotEmpty) {
-      _deliverRouterEvent(_pendingRouterEvents.removeFirst());
+    final count = _pendingRouterEvents.length;
+    for (var i = 0; i < count && _pendingRouterEvents.isNotEmpty; i++) {
+      final event = _pendingRouterEvents.removeFirst();
+      if (_mustWaitForRoots(event)) {
+        _pendingRouterEvents.addLast(event);
+      } else {
+        _queuedRouterBytes -= event.retainedBytes;
+        _deliverRouterEvent(event);
+      }
     }
   }
 
@@ -599,10 +697,19 @@ AcpJsonMap _requireObject(Object? value) {
 /// the capability router.
 sealed class _RouterEvent {
   const _RouterEvent();
+
+  int get retainedBytes => switch (this) {
+    _ServerRequestReceived(:final request) => request.byteLength,
+    _RequestCancelled(:final requestId) =>
+      requestId is String ? 4 * requestId.length : 8,
+    _ElicitationCompleted(:final elicitationId) => 4 * elicitationId.length,
+  };
 }
 
 final class _ServerRequestReceived extends _RouterEvent {
-  const _ServerRequestReceived(this.request);
+  const _ServerRequestReceived(this.request, this.sequence);
+
+  final int sequence;
 
   final AcpJsonRpcServerRequest request;
 }

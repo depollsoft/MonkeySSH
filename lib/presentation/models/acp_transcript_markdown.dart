@@ -258,7 +258,9 @@ final class _ExportWriter {
         toolCalls++;
         _toolItems.add(_toolItem(toolCall, isSubagent: isSubagent));
         return;
-      case AcpSubagentTranscriptEntry(:final entries):
+      case AcpSubagentTranscriptEntry(:final owner, :final entries):
+        if (owner != null) _writeAgentEntry(owner, topLevel: topLevel);
+        if (entries.isEmpty) return;
         _flushTools();
         final nested = _ExportWriter(includeReasoning: includeReasoning);
         for (final child in entries) {
@@ -269,6 +271,7 @@ final class _ExportWriter {
           nested._writeAgentEntry(child, topLevel: false);
         }
         nested._flushTools();
+        prompts += nested.prompts;
         replies += nested.replies;
         toolCalls += nested.toolCalls;
         omittedAttachments += nested.omittedAttachments;
@@ -283,7 +286,10 @@ final class _ExportWriter {
         );
         return;
       case AcpUserPromptEntry():
-        // Nested transcripts carry no user prompts.
+        _flushTools();
+        _block('**Subagent input**');
+        prompts++;
+        _writePrompt(entry);
         return;
       case AcpUsageEntry():
         return;
@@ -320,12 +326,21 @@ final class _ExportWriter {
           ),
         );
       case AcpPlanEntry(:final plan):
+        if (plan.markdown case final markdown?) {
+          _block('**Plan**\n\n${_sanitizeMarkdown(markdown)}');
+          break;
+        }
         final items = [for (final item in plan.items) _planItem(item)];
         _block(
           '**Plan** · ${plan.completedCount} of ${plan.totalCount} done'
           '${items.isEmpty ? '' : '\n\n${items.join('\n')}'}',
         );
-      case AcpStatusEntry(:final message, :final severity, :final detail):
+      case AcpStatusEntry(
+        :final message,
+        :final severity,
+        :final detail,
+        :final body,
+      ):
         final label = switch (severity) {
           AcpStatusSeverity.error => '**Error:** ',
           AcpStatusSeverity.warning => '**Note:** ',
@@ -336,6 +351,7 @@ final class _ExportWriter {
           '${_oneLine(message)}${extra.isEmpty ? '' : ' $extra'}',
         );
         _block('_$label${line}_');
+        if (body != null) _block(_sanitizeMarkdown(body.markdown));
       case AcpToolCallEntry():
       case AcpSubagentTranscriptEntry():
       case AcpUserPromptEntry():

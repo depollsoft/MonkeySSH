@@ -62,6 +62,7 @@ final class AcpUserPromptEntry extends AcpTimelineEntry {
   /// [parts] is defensively wrapped in an unmodifiable list.
   AcpUserPromptEntry({
     required super.id,
+    super.parentToolCallId,
     required List<AcpPromptPart> parts,
     this.queued = false,
   }) : parts = List.unmodifiable(parts);
@@ -144,23 +145,37 @@ final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
     required super.id,
     required this.launchToolCallId,
     required List<AcpTimelineEntry> entries,
+    this.owner,
   }) : entries = List.unmodifiable(entries);
 
   /// Tool call that launched the subagent.
   final String launchToolCallId;
 
+  /// The announcement or tool call that names and opens this group.
+  final AcpTimelineEntry? owner;
+
+  /// All original entries, including the owner, in reading order.
+  Iterable<AcpTimelineEntry> get allEntries sync* {
+    if (owner case final entry?) yield entry;
+    yield* entries;
+  }
+
   /// Ordered nested assistant/thought/tool updates.
   final List<AcpTimelineEntry> entries;
 
   @override
-  List<Object?> get props => [id, launchToolCallId, entries];
+  List<Object?> get props => [id, launchToolCallId, owner, entries];
 }
 
 /// A plan / task list emitted by the assistant.
 
 final class AcpPlanEntry extends AcpTimelineEntry {
   /// Creates a plan entry.
-  const AcpPlanEntry({required super.id, required this.plan});
+  const AcpPlanEntry({
+    required super.id,
+    required this.plan,
+    super.parentToolCallId,
+  });
 
   /// The plan to render.
   final AcpPlan plan;
@@ -177,16 +192,26 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     required this.toolCall,
     super.parentToolCallId,
     this.isSubagent = false,
+    this.sessionId,
   });
 
   /// The merged state of the tool call.
   final AcpToolCall toolCall;
 
+  /// Owning standard child session for terminal content.
+  final String? sessionId;
+
   /// Whether this tool launches a nested subagent transcript.
   final bool isSubagent;
 
   @override
-  List<Object?> get props => [id, parentToolCallId, toolCall, isSubagent];
+  List<Object?> get props => [
+    id,
+    parentToolCallId,
+    toolCall,
+    isSubagent,
+    sessionId,
+  ];
 }
 
 /// A usage / context-window update.
@@ -207,9 +232,18 @@ final class AcpStatusEntry extends AcpTimelineEntry {
   const AcpStatusEntry({
     required super.id,
     required this.message,
+    super.parentToolCallId,
+    this.groupId,
+    this.body,
     this.severity = AcpStatusSeverity.info,
     this.detail,
   });
+
+  /// Group receiving child-session output.
+  final String? groupId;
+
+  /// Expandable user-visible content for this activity.
+  final AcpAssistantMessageEntry? body;
 
   /// A short, human-readable status message.
   final String message;
@@ -221,7 +255,15 @@ final class AcpStatusEntry extends AcpTimelineEntry {
   final String? detail;
 
   @override
-  List<Object?> get props => [id, message, severity, detail];
+  List<Object?> get props => [
+    id,
+    parentToolCallId,
+    message,
+    severity,
+    detail,
+    groupId,
+    body,
+  ];
 }
 
 /// A single, ordered part of a user prompt.
@@ -702,8 +744,14 @@ class AcpPlan extends Equatable {
   /// Creates a plan from ordered [items].
   ///
   /// [items] is defensively wrapped in an unmodifiable list.
-  AcpPlan({List<AcpPlanItem> items = const []})
+  AcpPlan({List<AcpPlanItem> items = const [], this.markdown, this.path})
     : items = List.unmodifiable(items);
+
+  /// Markdown document supplied in place of checklist items.
+  final String? markdown;
+
+  /// Optional remote file containing the plan.
+  final String? path;
 
   /// The ordered plan items.
   final List<AcpPlanItem> items;
@@ -719,20 +767,31 @@ class AcpPlan extends Equatable {
   double get progress => totalCount == 0 ? 0 : completedCount / totalCount;
 
   @override
-  List<Object?> get props => [items];
+  List<Object?> get props => [items, markdown, path];
 }
 
 /// Token usage / context-window metrics for a session.
 @immutable
 class AcpUsage extends Equatable {
   /// Creates usage metrics.
-  const AcpUsage({this.contextWindow, this.contextUsedTokens});
+  const AcpUsage({
+    this.contextWindow,
+    this.contextUsedTokens,
+    this.costAmount,
+    this.currency,
+  });
 
   /// The model context window size in tokens, if reported.
   final int? contextWindow;
 
   /// Tokens currently occupying the context window, if reported.
   final int? contextUsedTokens;
+
+  /// Cumulative cost in the currency reported by the agent.
+  final num? costAmount;
+
+  /// Currency code or non-monetary cost unit reported by the agent.
+  final String? currency;
 
   /// Fraction of the context window in use (`0.0`–`1.0`), when derivable.
   double? get contextFraction {
@@ -745,8 +804,14 @@ class AcpUsage extends Equatable {
   }
 
   /// Whether any metric is available to render.
-  bool get hasData => contextWindow != null || contextUsedTokens != null;
+  bool get hasData =>
+      contextWindow != null || contextUsedTokens != null || costAmount != null;
 
   @override
-  List<Object?> get props => [contextWindow, contextUsedTokens];
+  List<Object?> get props => [
+    contextWindow,
+    contextUsedTokens,
+    costAmount,
+    currency,
+  ];
 }

@@ -48,6 +48,98 @@ void registerDomainModelsAcpTimelineTests() {
       );
     });
 
+    test(
+      'compaction chunks, replacement and clearing keep the original position',
+      () {
+        final builder = AcpTimelineBuilder();
+        void apply(String kind, Map<String, Object?> patch) => builder.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': kind,
+            'compactionId': 'c',
+            ...patch,
+          }),
+        );
+        apply('compaction_update', {'status': 'in_progress'});
+        builder.apply(_chunk('user_message_chunk', 'Next request'));
+        apply('compaction_summary_chunk', {
+          'content': {'type': 'text', 'text': 'Draft'},
+        });
+        AcpActivityRecord record() =>
+            builder.snapshot().entries.first as AcpActivityRecord;
+        expect((record().body.content.single as AcpTextContent).text, 'Draft');
+        apply('compaction_update', {
+          'status': 'completed',
+          'summary': [
+            {'type': 'text', 'text': 'Final summary'},
+          ],
+        });
+        expect(record().fields['status'], 'completed');
+        expect(
+          (record().body.content.single as AcpTextContent).text,
+          'Final summary',
+        );
+        apply('compaction_update', {'summary': null});
+        expect(record().body.content, isEmpty);
+        expect(builder.snapshot().entries, hasLength(2));
+      },
+    );
+
+    test(
+      'legacy child checklists replace in place without touching the root plan',
+      () {
+        final builder = AcpTimelineBuilder();
+        void apply(String status, [String? session]) => builder.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'plan',
+            'entries': [
+              {'content': 'Review', 'status': status, 'priority': 'high'},
+            ],
+          }),
+          childSessionId: session,
+        );
+        apply('pending');
+        apply('pending', 'worker');
+        apply('completed', 'worker');
+        final entry = builder.snapshot().entries.single as AcpActivityRecord;
+        expect(entry.scope, 'worker');
+        expect(entry.fields['entries'], [
+          {'content': 'Review', 'status': 'completed', 'priority': 'high'},
+        ]);
+      },
+    );
+
+    test('identified plans replace and remove within their own session', () {
+      final builder = AcpTimelineBuilder();
+      void plan(String id, String text, {String? child}) => builder.apply(
+        AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'plan_update',
+          'plan': {'planId': id, 'type': 'markdown', 'content': text},
+        }),
+        childSessionId: child,
+      );
+      plan('a', 'First');
+      plan('b', 'Second');
+      plan('a', 'Child', child: 'scout');
+      plan('a', 'Updated');
+      final before = builder
+          .snapshot()
+          .entries
+          .whereType<AcpActivityRecord>()
+          .toList();
+      expect(
+        before.map((p) => (p.body.content.single as AcpTextContent).text),
+        ['Updated', 'Second', 'Child'],
+      );
+      builder.apply(
+        AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'plan_removed',
+          'planId': 'a',
+        }),
+      );
+      final after = builder.snapshot().entries.whereType<AcpActivityRecord>();
+      expect(after.map((p) => (p.scope, p.id)), [(null, 'b'), ('scout', 'a')]);
+    });
+
     group('AcpTimelineBuilder content grouping', () {
       test('groups chunks with the same message id into one entry', () {
         final timeline = _run(AcpTimelineBuilder(), [
@@ -436,6 +528,41 @@ void registerDomainModelsAcpTimelineTests() {
     });
 
     group('AcpTimelineBuilder session-scoped updates', () {
+      test('interleaved unnamed replies keep one message per session across eviction', () {
+        final builder = AcpTimelineBuilder(
+          limits: const AcpTimelineLimits(maxEntries: 3),
+        );
+        void send(String text, [String? child]) {
+          builder.apply(
+            _chunk('agent_message_chunk', text),
+            childSessionId: child,
+          );
+        }
+
+        send('evicted', 'old');
+        send('ro');
+        send('ch', 'child');
+        send('other', 'sibling');
+        send('ot');
+        send('ild', 'child');
+        final entries = builder.snapshot().entries.whereType<AcpMessageEntry>();
+        expect(entries.map((e) => (e.content.single as AcpTextContent).text), [
+          'root',
+          'child',
+          'other',
+        ]);
+        builder.apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'child',
+            'state': {'state': 'idle'},
+          }),
+        );
+        send('next turn', 'child');
+        final next = builder.snapshot().entries.last as AcpMessageEntry;
+        expect((next.content.single as AcpTextContent).text, 'next turn');
+      });
+
       test('does not affect the timeline', () {
         final builder = AcpTimelineBuilder();
         expect(builder.apply(const AcpPlanUpdate()), isNull);

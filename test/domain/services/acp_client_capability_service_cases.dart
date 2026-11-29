@@ -237,7 +237,11 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
               },
             },
             'terminal': false,
+            'plan': {},
+            'subagents': {},
             'session': {
+              'notices': {},
+              'compaction': {},
               'configOptions': {'boolean': {}},
             },
             'auth': {'terminal': true},
@@ -684,6 +688,63 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
         expect(transport.responseFor('read-1')['result'], {'content': 'two\n'});
       });
 
+      test(
+        'rechecks a cached child policy after awaiting the root policy',
+        () async {
+          const path = '/workspace/a.txt';
+          files.files[path] = Uint8List.fromList([65]);
+          service
+            ..setSessionAllowedRoots('root', ['/workspace'])
+            ..setSessionAllowedRoots('child', [
+              '/workspace',
+            ], rootSessionId: 'root');
+          void read(String id) => transport.sendRequest(
+            id,
+            'fs/read_text_file',
+            {'sessionId': 'child', 'path': path},
+          );
+          read('warm');
+          await _settle();
+          expect(files.readPaths, [path]);
+          final gate = Completer<void>();
+          files.pathGates['/new'] = gate.future;
+          service.setSessionAllowedRoots('root', ['/workspace', '/new']);
+          read('pending');
+          await _settle();
+          expect(files.canonicalizedPaths, contains('/new'));
+          service.setSessionAllowedRoots('child', [
+            '/workspace/work',
+          ], rootSessionId: 'root');
+          gate.complete();
+          await _settle();
+          expect(transport.responseFor('pending')['error'], isNotNull);
+          expect(files.readPaths, [path]);
+        },
+      );
+
+      test('child cancellation invalidates a write still validating and permits a later turn', () async {
+        service.setSessionAllowedRoots('child', [
+          '/workspace',
+        ], rootSessionId: 'root');
+        final gate = Completer<void>();
+        files.canonicalizeGate = gate.future;
+        void submit(String id) => transport.sendRequest(
+          id,
+          'fs/write_text_file',
+          {'sessionId': 'child', 'path': '/workspace/a', 'content': 'ok'},
+        );
+        submit('before');
+        await _settle();
+        await service.cancelSessionRequests('child');
+        gate.complete();
+        await _settle();
+        expect(transport.responseFor('before')['error'], isNotNull);
+        expect(registry.requests, isEmpty);
+        submit('after');
+        await _settle();
+        expect(registry.requests.single.sessionId, 'child');
+      });
+
       test('each session sharing the bridge keeps its own roots', () async {
         for (final path in [
           '/workspace/a.txt',
@@ -805,6 +866,31 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
               -32000,
             );
           }
+        },
+      );
+
+      test(
+        'a queued write uses the workspace in effect when approved',
+        () async {
+          service
+            ..setSessionAllowedRoots('root', ['/workspace'])
+            ..setSessionAllowedRoots('child', [
+              '/workspace',
+            ], rootSessionId: 'root');
+          transport.sendRequest('pending', 'fs/write_text_file', {
+            'sessionId': 'child',
+            'path': '/workspace/a.txt',
+            'content': 'ok',
+          });
+          await _settle();
+          service.setSessionAllowedRoots('child', [
+            '/workspace/work',
+          ], rootSessionId: 'root');
+          await expectLater(
+            service.approveWrite('s:pending'),
+            throwsA(isA<AcpClientCapabilityException>()),
+          );
+          expect(files.writePaths, isEmpty);
         },
       );
 
@@ -1970,6 +2056,7 @@ final class _FakeFileSystem implements AcpRemoteFileSystem {
   final canonicalPaths = <String, String>{};
   final canonicalWritePaths = <String, String>{};
   final canonicalizedPaths = <String>[];
+  final pathGates = <String, Future<void>>{};
   final readPaths = <String>[];
   Exception? writeFailure;
   Future<void>? canonicalizeGate;
@@ -1980,6 +2067,7 @@ final class _FakeFileSystem implements AcpRemoteFileSystem {
   @override
   Future<String> canonicalizeExistingPath(String path) async {
     canonicalizedPaths.add(path);
+    if (pathGates[path] case final gate?) await gate;
     if (canonicalizeGate case final gate?) await gate;
     return canonicalPaths[path] ?? path;
   }

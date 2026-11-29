@@ -814,9 +814,86 @@ func TestAcpAdaptiveAttachEchoesDirectForSafeShortReplay(t *testing.T) {
 	}
 }
 
+func TestAcpChildAssociationRetainsOnlyRoutingFields(t *testing.T) {
+	b := newTestAcpBridge()
+	raw := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent","update":{"sessionUpdate":"subagent_update","sessionId":"child","title":"private","state":{"state":"running"}}}}`)
+	b.publish("output", raw, "", nil)
+	b.publish("output", raw, "", nil)
+	if len(b.childAssociations) != 1 {
+		t.Fatalf("got %d child associations", len(b.childAssociations))
+	}
+	encoded, err := json.Marshal(b.childAssociations[0])
+	if err != nil || string(encoded) != `{"sessionId":"parent","update":{"sessionUpdate":"subagent_update","sessionId":"child"}}` {
+		t.Fatalf("unexpected routing snapshot %s, %v", encoded, err)
+	}
+}
+
+func TestAcpSiblingForkRetainsChildrenWhenOriginalRootIsFull(t *testing.T) {
+	b := newTestAcpBridge()
+	announce := func(parent, child string) bool {
+		raw := fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":%q,"update":{"sessionUpdate":"subagent_update","sessionId":%q,"cwd":"/work"}}}`, parent, child)
+		if !b.publish("output", json.RawMessage(raw), "", nil) {
+			t.Fatal("failed to publish child")
+		}
+		return b.replay[len(b.replay)-1].message.childAnnouncement
+	}
+
+	// The first child arrives while the root's identity is still provisional.
+	announce("root", "first")
+	b.trackClientRequest(parseAcpEnvelope(json.RawMessage(`{"id":1,"method":"session/fork","params":{"sessionId":"root"}}`)))
+	b.publish("output", json.RawMessage(`{"id":1,"result":{"sessionId":"fork"}}`), "", nil)
+	for i := 1; i < acpMaxChildrenPerRoot; i++ {
+		if !announce("first", fmt.Sprintf("descendant-%d", i)) {
+			t.Fatal("root filled before its limit")
+		}
+	}
+	if announce("root", "extra") || announce("fork", "first") {
+		t.Fatal("unretained announcement marked as primed")
+	}
+	if !announce("fork", "sibling-child") || !announce("sibling-child", "nested") {
+		t.Fatal("sibling fork lost its child snapshots")
+	}
+	last := b.childAssociations[len(b.childAssociations)-1]
+	if last.Parent != "sibling-child" || last.root != "fork" || string(last.Update.Cwd) != `"/work"` {
+		t.Fatalf("incorrect nested workspace: %+v", last)
+	}
+
+	for i := range acpMaxChildrenPerRoot {
+		if !announce(fmt.Sprintf("unknown-%d", i), fmt.Sprintf("other-%d", i)) {
+			t.Fatal("provisional allowance did not reset after confirming root")
+		}
+	}
+	if announce("another-unknown", "overflow") || !announce("fork", "next") {
+		t.Fatal("provisional allowance must be bounded independently of confirmed forks")
+	}
+}
+
+func TestAcpChildWorkspaceReplayPreservesLatestLiveRoots(t *testing.T) {
+	bridge := newTestAcpBridge()
+	announce := func(parent, child, cwd string) {
+		raw := fmt.Sprintf(`{"jsonrpc":"2.0","id":null,"method":"session/update","params":{"sessionId":%q,"update":{"sessionUpdate":"subagent_update","sessionId":%q,"cwd":%q}}}`, parent, child, cwd)
+		if !bridge.publish("output", json.RawMessage(raw), "", nil) {
+			t.Fatal("notification rejected")
+		}
+	}
+	announce("root", "child", "/repo/work")
+	announce("child", "nested", "/repo/work/nested")
+	bridge.trackClientRequest(parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"root"}}`)))
+	announce("child", "nested", "/repo")
+	if !bridge.replay[len(bridge.replay)-1].message.HistoricalChild || string(bridge.childAssociations[1].Update.Cwd) != `"/repo/work/nested"` {
+		t.Fatal("history replaced the nested child's workspace")
+	}
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{}}`), "", nil)
+	announce("child", "nested", "/repo/next")
+	if bridge.pendingReplayEvents != 0 || bridge.replay[len(bridge.replay)-1].message.HistoricalChild || string(bridge.childAssociations[1].Update.Cwd) != `"/repo/next"` {
+		t.Fatal("live null-ID update was retained as a request or lost its workspace")
+	}
+}
+
 func TestAcpFreshAttachSkipsHistoricalReplayButKeepsPending(t *testing.T) {
 	t.Parallel()
 	bridge := newTestAcpBridge()
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent","update":{"sessionUpdate":"subagent_update","sessionId":"child","cwd":"/repo/work","title":"Old title"}}}`), "", nil)
 	bridge.publish(
 		"output",
 		json.RawMessage(`{"jsonrpc":"2.0","method":"historical"}`),
@@ -825,7 +902,7 @@ func TestAcpFreshAttachSkipsHistoricalReplayButKeepsPending(t *testing.T) {
 	)
 	bridge.publish(
 		"output",
-		json.RawMessage(`{"jsonrpc":"2.0","id":"permission-1","method":"session/request_permission"}`),
+		json.RawMessage(`{"jsonrpc":"2.0","id":"permission-1","method":"session/request_permission","params":{"sessionId":"child"}}`),
 		"",
 		nil,
 	)
@@ -863,12 +940,17 @@ func TestAcpFreshAttachSkipsHistoricalReplayButKeepsPending(t *testing.T) {
 
 	reader := bufio.NewReader(peer)
 	hello := readTestAcpFrame(t, reader, peer)
+	association := readTestAcpFrame(t, reader, peer)
 	pending := readTestAcpFrame(t, reader, peer)
 	replayEnd := readTestAcpFrame(t, reader, peer)
 	live := readTestAcpFrame(t, reader, peer)
 	if hello.Type != "hello" || hello.ReplayMode != "pending" ||
-		hello.Bridge == nil || hello.Bridge.NextSequence != 2 {
+		hello.Bridge == nil || hello.Bridge.NextSequence != 3 {
 		t.Fatalf("fresh attach hello = %#v", hello)
+	}
+	if association.Type != "output" || association.Sequence != 0 ||
+		!bytes.Contains(association.Data, []byte(`"cwd":"/repo/work"`)) || bytes.Contains(association.Data, []byte("Old title")) {
+		t.Fatalf("fresh attach child routing = %#v", association)
 	}
 	if pending.Type != "pending" || pending.Sequence != 0 ||
 		!bytes.Contains(pending.Data, []byte("session/request_permission")) {
@@ -877,9 +959,26 @@ func TestAcpFreshAttachSkipsHistoricalReplayButKeepsPending(t *testing.T) {
 	if replayEnd.Type != "replay_end" || replayEnd.ReplayMode != "pending" {
 		t.Fatalf("fresh attach replay end = %#v", replayEnd)
 	}
-	if live.Type != "output" || live.Sequence != 3 ||
+	if live.Type != "output" || live.Sequence != 4 ||
 		!bytes.Contains(live.Data, []byte("live")) {
 		t.Fatalf("fresh attach live frame = %#v", live)
+	}
+}
+
+func TestAcpReconnectPrimesCurrentChildWorkspaceBeforeOlderUpdates(t *testing.T) {
+	bridge := newTestAcpBridge()
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"first"}`), "", nil)
+	for _, path := range []string{"/repo", "/repo/work"} {
+		raw := fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child","cwd":%q}}}`, path)
+		bridge.publish("output", json.RawMessage(raw), "", nil)
+	}
+	peer, reader := attachTestClient(t, bridge, acpWireMessage{LastAck: 1})
+	hello := readTestAcpFrame(t, reader, peer)
+	current := readTestAcpFrame(t, reader, peer)
+	old := readTestAcpFrame(t, reader, peer)
+	if hello.Type != "hello" || current.Sequence != 0 || !bytes.Contains(current.Data, []byte(`"cwd":"/repo/work"`)) ||
+		old.Sequence != 2 || !old.HistoricalChild {
+		t.Fatalf("unexpected reconnect order: %v %v %v", hello.Type, current.Sequence, old.Sequence)
 	}
 }
 

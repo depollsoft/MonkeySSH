@@ -216,6 +216,43 @@ void registerAcpClientTests() {
       await client.close();
     });
 
+    test('setup defers workspace requests while elicitation and cancellation remain live', () async {
+      final transport = _ServerTransport();
+      final client = AcpClient(AcpJsonRpcConnection(transport: transport))
+        ..holdRoutingForSessionSetup();
+      addTearDown(client.close);
+      final seen = <Object>[];
+      final subscription = client.serverRequests.listen((request) {
+        seen.add(request.id);
+        unawaited(request.respond());
+      });
+      addTearDown(subscription.cancel);
+      void send(int id, String method) => transport.send({
+        'jsonrpc': '2.0',
+        'id': id,
+        'method': method,
+        'params': {'sessionId': 'child'},
+      });
+      for (var i = 0; i < 201; i++) {
+        send(i, 'terminal/create');
+      }
+      await Future<void>.delayed(Duration.zero);
+      expect(transport.requests.single['id'], 200);
+      expect(transport.requests.single['error'], isNotNull);
+      transport.send({
+        'jsonrpc': '2.0',
+        'method': r'$/cancel_request',
+        'params': {'requestId': 0},
+      });
+      send(201, 'fs/read_text_file');
+      send(202, 'elicitation/create');
+      await Future<void>.delayed(Duration.zero);
+      expect(seen, [202]);
+      client.finishSessionRoutingSetup();
+      await Future<void>.delayed(Duration.zero);
+      expect(seen, [202, for (var i = 1; i < 200; i++) i, 201]);
+    });
+
     test(
       'buffers a provider request until the capability router attaches',
       () async {

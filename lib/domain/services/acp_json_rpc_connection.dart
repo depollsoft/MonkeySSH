@@ -150,6 +150,7 @@ final class AcpJsonRpcNotification {
 /// A received JSON-RPC request that must be answered by the client.
 final class AcpJsonRpcServerRequest {
   AcpJsonRpcServerRequest._({
+    required this.byteLength,
     required this.id,
     required this.method,
     required this.params,
@@ -161,6 +162,9 @@ final class AcpJsonRpcServerRequest {
   }) : _respond = respond,
        _respondError = respondError,
        _onAnswered = onAnswered;
+
+  /// Encoded frame size for bounded request buffering.
+  final int byteLength;
 
   /// Request identifier.
   final AcpRequestId id;
@@ -239,8 +243,10 @@ final class _PendingResponse {
     required this.timer,
     this.cancellation,
     this.onWriteStarted,
+    this.loadingSessionId,
   });
 
+  final String? loadingSessionId;
   final AcpRequestId id;
   final Completer<Object?> completer;
   final Timer? timer;
@@ -303,6 +309,11 @@ final class AcpJsonRpcConnection {
   final AcpTransport _transport;
   final AcpRequestIdFactory _requestIdFactory;
   final _frameBytes = BytesBuilder(copy: false);
+
+  /// True up to the load response frame, including within one transport read.
+  bool isLoadingSession(String id) =>
+      _pending.values.any((request) => request.loadingSessionId == id);
+
   final _pending = <AcpRequestId, _PendingResponse>{};
   // Unanswered peer requests by their exact JSON-RPC id. Dart map keys keep
   // numeric `1` and string `"1"` distinct, matching JSON-RPC identity.
@@ -386,6 +397,9 @@ final class AcpJsonRpcConnection {
     pending = _PendingResponse(
       id: requestId,
       completer: completer,
+      loadingSessionId: method == 'session/load'
+          ? AcpJson.identifier(AcpJson.object(params) ?? const {}, 'sessionId')
+          : null,
       timer: timer,
       cancellation: cancellation,
       onWriteStarted: onWriteStarted,
@@ -483,13 +497,13 @@ final class AcpJsonRpcConnection {
       _protocolFailure(const AcpProtocolException('Invalid ACP JSON frame'));
       return;
     }
-    _handleMessage(AcpJson.object(decoded));
+    _handleMessage(AcpJson.object(decoded), bytes.length);
   }
 
   void _handleDecodedFrame(AcpDecodedFrame frame) {
     if (_closed) return;
     if (!_validateIncomingFrameSize(frame.byteLength)) return;
-    _handleMessage(frame.message, immutable: true);
+    _handleMessage(frame.message, frame.byteLength, immutable: true);
   }
 
   bool _validateIncomingFrameSize(int byteLength) {
@@ -502,7 +516,11 @@ final class AcpJsonRpcConnection {
     return false;
   }
 
-  void _handleMessage(AcpJsonMap? message, {bool immutable = false}) {
+  void _handleMessage(
+    AcpJsonMap? message,
+    int byteLength, {
+    bool immutable = false,
+  }) {
     if (message == null || message['jsonrpc'] != '2.0') {
       _protocolFailure(
         const AcpProtocolException('Invalid JSON-RPC 2.0 message'),
@@ -534,6 +552,7 @@ final class AcpJsonRpcConnection {
         return;
       }
       final request = AcpJsonRpcServerRequest._(
+        byteLength: byteLength,
         id: id,
         method: method,
         params: message['params'],

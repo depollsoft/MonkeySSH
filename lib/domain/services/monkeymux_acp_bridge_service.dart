@@ -1748,7 +1748,52 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     if (!_sequenceIsAcceptable(sequence)) return;
     _commitSequence(sequence);
     _forgetAnsweredPrompt(data);
-    _deliverOutput(output!);
+    final replayedNotice =
+        sequence <= (_handshakeHighWaterSequence ?? 0) &&
+        (switch (data) {
+          {
+            'method': 'session/update',
+            'params': {'update': {'sessionUpdate': 'notice'}},
+          } =>
+            true,
+          _ => false,
+        });
+    if (!replayedNotice) {
+      final historicalChild = message['historicalChild'] == true;
+      final replayed = sequence <= (_handshakeHighWaterSequence ?? 0);
+      if (data
+          case {
+            'method': 'session/update',
+            'params': final Map<String, Object?> params,
+          }
+          when (historicalChild || replayed) &&
+              params['update'] is Map<String, Object?> &&
+              (params['update']! as Map<String, Object?>)['sessionUpdate'] ==
+                  'subagent_update') {
+        final update = Map.of(params['update']! as Map<String, Object?>)
+          ..remove('state');
+        if (historicalChild) {
+          update
+            ..remove('cwd')
+            ..remove('additionalDirectories');
+        }
+        final frame = output!;
+        _deliverOutput(
+          AcpDecodedFrame(
+            message: Map.unmodifiable({
+              ...frame.message,
+              'params': Map.unmodifiable({
+                ...params,
+                'update': Map.unmodifiable(update),
+              }),
+            }),
+            byteLength: frame.byteLength,
+          ),
+        );
+      } else {
+        _deliverOutput(output!);
+      }
+    }
     _pendingAckSequence = sequence;
     // Flush immediately on JSON-RPC responses (turn/load completions) so
     // request-response boundaries acknowledge promptly, while coalescing
