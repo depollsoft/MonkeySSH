@@ -1,9 +1,11 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/mcp_ui.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/services/mcp_ui_host_bridge.dart';
 import '../../domain/services/port_forward_browser_service.dart';
 import '../models/acp_timeline.dart';
@@ -42,7 +44,8 @@ class AcpMcpAppCard extends StatefulWidget {
   /// Attachment descriptor rendered by this card.
   final McpUiAttachment attachment;
 
-  /// Optional status of the owning tool call, when attached to a tool call.
+  /// Optional status of the owning tool call, when not already shown by an
+  /// enclosing [AcpToolCallView].
   final AcpToolStatus? toolStatus;
 
   /// Optional explicit action overrides; falls back to [AcpMcpAppActions.maybeOf].
@@ -55,6 +58,7 @@ class AcpMcpAppCard extends StatefulWidget {
 class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
   var _inlineExpanded = false;
   var _inlineHeight = kMcpUiInlineDefaultHeight;
+  var _inlineHeightClamped = false;
   var _fetchingSource = false;
   McpUiResourcePayload? _loadedPayload;
   ValueNotifier<McpUiAttachment>? _fullscreenAttachmentNotifier;
@@ -82,6 +86,7 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
         oldWidget.attachment.resourceUri != widget.attachment.resourceUri) {
       _inlineExpanded = false;
       _inlineHeight = kMcpUiInlineDefaultHeight;
+      _inlineHeightClamped = false;
       _loadedPayload = widget.attachment.inlineResource;
     } else if (widget.attachment.inlineResource != null &&
         (widget.attachment.inlineResource !=
@@ -124,14 +129,33 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
       kMcpUiInlineMinHeight,
       kMcpUiInlineMaxHeight,
     );
-    if ((clamped - _inlineHeight).abs() >= 1) {
-      setState(() => _inlineHeight = clamped);
+    final isClamped = reportedHeight > kMcpUiInlineMaxHeight + 1;
+    if ((clamped - _inlineHeight).abs() >= 1 ||
+        isClamped != _inlineHeightClamped) {
+      setState(() {
+        _inlineHeight = clamped;
+        _inlineHeightClamped = isClamped;
+      });
     }
   }
 
+  void _toggleInline() {
+    unawaited(HapticFeedback.selectionClick());
+    setState(() {
+      _inlineExpanded = !_inlineExpanded;
+      if (!_inlineExpanded) {
+        _inlineHeightClamped = false;
+      }
+    });
+  }
+
   Future<void> _openFullscreen() async {
+    unawaited(HapticFeedback.selectionClick());
     if (_inlineExpanded) {
-      setState(() => _inlineExpanded = false);
+      setState(() {
+        _inlineExpanded = false;
+        _inlineHeightClamped = false;
+      });
     }
     final notifier = ValueNotifier<McpUiAttachment>(widget.attachment);
     _fullscreenAttachmentNotifier = notifier;
@@ -219,6 +243,48 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
     return null;
   }
 
+  IconData _statusIcon() {
+    if (widget.attachment.isCancelled) {
+      return Icons.cancel_outlined;
+    }
+    return switch (widget.toolStatus) {
+      AcpToolStatus.pending => Icons.schedule,
+      AcpToolStatus.running => Icons.sync,
+      AcpToolStatus.completed => Icons.check_circle_outline,
+      AcpToolStatus.failed => Icons.error_outline,
+      AcpToolStatus.cancelled => Icons.cancel_outlined,
+      null => Icons.info_outline,
+    };
+  }
+
+  bool get _isErrorStatus =>
+      widget.attachment.isCancelled ||
+      widget.toolStatus == AcpToolStatus.failed ||
+      widget.toolStatus == AcpToolStatus.cancelled;
+
+  ButtonStyle _compactPrimaryStyle(ColorScheme scheme) =>
+      FilledButton.styleFrom(
+        backgroundColor: scheme.primary,
+        foregroundColor: scheme.onPrimary,
+        elevation: 0,
+        minimumSize: const Size(0, 44),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        tapTargetSize: MaterialTapTargetSize.padded,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        textStyle: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+      );
+
+  ButtonStyle _compactSecondaryStyle(ColorScheme scheme) =>
+      OutlinedButton.styleFrom(
+        foregroundColor: scheme.onSurface,
+        minimumSize: const Size(0, 44),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        tapTargetSize: MaterialTapTargetSize.padded,
+        side: BorderSide(color: scheme.outline),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        textStyle: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500),
+      );
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -228,6 +294,17 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
     final badgeLabel = attachment.isLegacyUiResource ? 'MCP UI' : 'MCP App';
     final statusLabel = _statusLabel();
     final webViewSupported = _webViewSupported;
+    final showInlineSurface =
+        webViewSupported && _inlineExpanded && !_isExternalUrlOnly;
+    final reduceMotion =
+        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final cardBg = scheme.surfaceContainerHighest;
+    final legibleAccent = legibleColor(scheme.primary, background: cardBg);
+    final iconAccent = legibleColor(
+      scheme.primary,
+      background: scheme.surface,
+      minimumContrast: 3,
+    );
 
     return Semantics(
       container: true,
@@ -235,239 +312,524 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
       child: DecoratedBox(
         key: ValueKey('acp-mcp-app-card-${attachment.id}'),
         decoration: BoxDecoration(
-          color: scheme.surfaceContainerHighest,
+          color: cardBg,
           borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
           border: Border.all(color: scheme.outlineVariant),
         ),
-        child: Padding(
-          padding: const EdgeInsets.all(FluttyTheme.spacingSm),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Container(
-                    width: 30,
-                    height: 30,
-                    decoration: BoxDecoration(
-                      color: scheme.primary.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-                    ),
-                    child: Icon(
-                      Icons.widgets_outlined,
-                      size: 16,
-                      color: scheme.primary,
-                    ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd - 1),
+          child: AnimatedSize(
+            duration: reduceMotion
+                ? Duration.zero
+                : const Duration(milliseconds: 180),
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topCenter,
+            child: showInlineSurface
+                ? _buildExpandedInline(
+                    context,
+                    scheme: scheme,
+                    attachment: attachment,
+                    provenance: provenance,
+                    legibleAccent: legibleAccent,
+                  )
+                : _buildCollapsedCard(
+                    context,
+                    theme: theme,
+                    scheme: scheme,
+                    attachment: attachment,
+                    provenance: provenance,
+                    badgeLabel: badgeLabel,
+                    statusLabel: statusLabel,
+                    webViewSupported: webViewSupported,
+                    legibleAccent: legibleAccent,
+                    iconAccent: iconAccent,
                   ),
-                  const SizedBox(width: FluttyTheme.spacingSm),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Row(
-                          children: [
-                            _BadgeChip(
-                              label: badgeLabel,
-                              background: scheme.primary.withValues(
-                                alpha: 0.14,
-                              ),
-                              foreground: scheme.primary,
-                            ),
-                            if (statusLabel != null) ...[
-                              const SizedBox(width: 6),
-                              _BadgeChip(
-                                label: statusLabel,
-                                background: attachment.isCancelled
-                                    ? scheme.error.withValues(alpha: 0.14)
-                                    : scheme.surfaceContainerHigh,
-                                foreground: attachment.isCancelled
-                                    ? scheme.error
-                                    : scheme.onSurfaceVariant,
-                              ),
-                            ],
-                          ],
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          attachment.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            fontWeight: FontWeight.w600,
-                            color: scheme.onSurface,
-                          ),
-                        ),
-                        Text(
-                          provenance,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: AcpChatTypography.monoStyleOf(context)
-                              .copyWith(
-                                fontSize: 11,
-                                color: scheme.onSurfaceVariant,
-                              ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-              if (!webViewSupported && !_isExternalUrlOnly) ...[
-                const SizedBox(height: FluttyTheme.spacingSm),
-                Text(
-                  'Interactive MCP Apps require an embedded WebView, which '
-                  'is unavailable on this platform.',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-              const SizedBox(height: FluttyTheme.spacingSm),
-              Wrap(
-                spacing: FluttyTheme.spacingSm,
-                runSpacing: FluttyTheme.spacingXs,
-                children: [
-                  if (_isExternalUrlOnly) ...[
-                    FilledButton.tonalIcon(
-                      onPressed: () =>
-                          unawaited(_openExternalUrl(_externalUrl!)),
-                      icon: const Icon(Icons.open_in_new_rounded, size: 16),
-                      label: const Text('Open link'),
-                    ),
-                    if (_canInspectSource)
-                      OutlinedButton.icon(
-                        onPressed: _fetchingSource
-                            ? null
-                            : () => unawaited(_inspectSource()),
-                        icon: const Icon(Icons.code_rounded, size: 16),
-                        label: const Text('Inspect source'),
-                      ),
-                  ] else if (webViewSupported) ...[
-                    FilledButton.tonalIcon(
-                      onPressed: () => unawaited(_openFullscreen()),
-                      icon: const Icon(Icons.open_in_full_rounded, size: 16),
-                      label: const Text('Open'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: () =>
-                          setState(() => _inlineExpanded = !_inlineExpanded),
-                      icon: Icon(
-                        _inlineExpanded
-                            ? Icons.visibility_off_outlined
-                            : Icons.visibility_outlined,
-                        size: 16,
-                      ),
-                      label: Text(_inlineExpanded ? 'Hide' : 'Show inline'),
-                    ),
-                  ] else ...[
-                    if (_externalUrl case final url?)
-                      FilledButton.tonalIcon(
-                        onPressed: () => unawaited(_openExternalUrl(url)),
-                        icon: const Icon(Icons.open_in_new_rounded, size: 16),
-                        label: const Text('Open link'),
-                      ),
-                    if (_canInspectSource)
-                      OutlinedButton.icon(
-                        onPressed: _fetchingSource
-                            ? null
-                            : () => unawaited(_inspectSource()),
-                        icon: _fetchingSource
-                            ? const SizedBox(
-                                width: 14,
-                                height: 14,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              )
-                            : const Icon(Icons.code_rounded, size: 16),
-                        label: const Text('Inspect source'),
-                      ),
-                  ],
-                ],
-              ),
-              if (webViewSupported && _inlineExpanded && !_isExternalUrlOnly)
-                Padding(
-                  padding: const EdgeInsets.only(top: FluttyTheme.spacingSm),
-                  child: Container(
-                    key: ValueKey('acp-mcp-app-inline-${attachment.id}'),
-                    height: _inlineHeight,
-                    clipBehavior: Clip.antiAlias,
-                    decoration: BoxDecoration(
-                      color: scheme.surface,
-                      borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-                      border: _prefersBorder
-                          ? Border.all(color: scheme.outline)
-                          : null,
-                    ),
-                    child: AcpMcpAppSurface(
-                      attachment: attachment,
-                      actions: _actions,
-                      initialPayload: _loadedPayload,
-                      onPayloadLoaded: (payload) {
-                        if (!mounted || _loadedPayload == payload) return;
-                        setState(() => _loadedPayload = payload);
-                      },
-                      onSizeChanged: _handleSizeChanged,
-                      onRequestDisplayMode: (requested) async {
-                        if (requested == McpUiDisplayMode.fullscreen &&
-                            mounted) {
-                          unawaited(_openFullscreen());
-                          return McpUiDisplayMode.fullscreen;
-                        }
-                        return McpUiDisplayMode.inline;
-                      },
-                      onRequestTeardown: () {
-                        if (mounted && _inlineExpanded) {
-                          setState(() => _inlineExpanded = false);
-                        }
-                      },
-                    ),
-                  ),
-                ),
-            ],
           ),
         ),
       ),
     );
   }
+
+  Widget _buildCollapsedCard(
+    BuildContext context, {
+    required ThemeData theme,
+    required ColorScheme scheme,
+    required McpUiAttachment attachment,
+    required String provenance,
+    required String badgeLabel,
+    required String? statusLabel,
+    required bool webViewSupported,
+    required Color legibleAccent,
+    required Color iconAccent,
+  }) {
+    final mono = AcpChatTypography.monoStyleOf(context);
+    final leadingIcon = _isExternalUrlOnly
+        ? Icons.link_rounded
+        : Icons.widgets_outlined;
+
+    return Padding(
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 32,
+                height: 32,
+                decoration: BoxDecoration(
+                  color: scheme.surface,
+                  borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+                  border: Border.all(color: scheme.outlineVariant),
+                ),
+                child: Icon(leadingIcon, size: 16, color: iconAccent),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            attachment.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: FluttyTheme.displayMono(
+                              fontSize: 14,
+                              color: scheme.onSurface,
+                              letterSpacing: -0.2,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        _MetaTag(
+                          label: badgeLabel,
+                          color: legibleAccent,
+                          background: Color.alphaBlend(
+                            scheme.primary.withValues(alpha: 0.12),
+                            scheme.surfaceContainerHighest,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            provenance,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: mono.copyWith(
+                              fontSize: 11.5,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                        if (statusLabel != null) ...[
+                          const SizedBox(width: 8),
+                          _InlineStatus(
+                            icon: _statusIcon(),
+                            label: statusLabel,
+                            color: _isErrorStatus
+                                ? scheme.error
+                                : scheme.onSurfaceVariant,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (!webViewSupported && !_isExternalUrlOnly) ...[
+            const SizedBox(height: 10),
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: scheme.surface,
+                borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+                border: Border.all(color: scheme.outlineVariant),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(top: 1),
+                      child: Icon(
+                        Icons.info_outline_rounded,
+                        size: 15,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Interactive MCP Apps require an embedded WebView, '
+                        'which is unavailable on this platform.',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                          height: 1.35,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: FluttyTheme.spacingSm,
+            runSpacing: FluttyTheme.spacingXs,
+            children: [
+              if (_isExternalUrlOnly) ...[
+                FilledButton.icon(
+                  style: _compactPrimaryStyle(scheme),
+                  onPressed: () => unawaited(_openExternalUrl(_externalUrl!)),
+                  icon: const Icon(Icons.open_in_new_rounded, size: 15),
+                  label: const Text('Open link'),
+                ),
+                if (_canInspectSource)
+                  OutlinedButton.icon(
+                    style: _compactSecondaryStyle(scheme),
+                    onPressed: _fetchingSource
+                        ? null
+                        : () => unawaited(_inspectSource()),
+                    icon: const Icon(Icons.code_rounded, size: 15),
+                    label: const Text('Inspect source'),
+                  ),
+              ] else if (webViewSupported) ...[
+                FilledButton.icon(
+                  style: _compactPrimaryStyle(scheme),
+                  onPressed: () => unawaited(_openFullscreen()),
+                  icon: const Icon(Icons.open_in_full_rounded, size: 15),
+                  label: const Text('Open'),
+                ),
+                OutlinedButton.icon(
+                  style: _compactSecondaryStyle(scheme),
+                  onPressed: _toggleInline,
+                  icon: const Icon(Icons.expand_more_rounded, size: 17),
+                  label: const Text('Show inline'),
+                ),
+              ] else ...[
+                if (_externalUrl case final url?)
+                  FilledButton.icon(
+                    style: _compactPrimaryStyle(scheme),
+                    onPressed: () => unawaited(_openExternalUrl(url)),
+                    icon: const Icon(Icons.open_in_new_rounded, size: 15),
+                    label: const Text('Open link'),
+                  ),
+                if (_canInspectSource)
+                  OutlinedButton.icon(
+                    style: _compactSecondaryStyle(scheme),
+                    onPressed: _fetchingSource
+                        ? null
+                        : () => unawaited(_inspectSource()),
+                    icon: _fetchingSource
+                        ? SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: legibleAccent,
+                            ),
+                          )
+                        : const Icon(Icons.code_rounded, size: 15),
+                    label: const Text('Inspect source'),
+                  ),
+              ],
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildExpandedInline(
+    BuildContext context, {
+    required ColorScheme scheme,
+    required McpUiAttachment attachment,
+    required String provenance,
+    required Color legibleAccent,
+  }) {
+    final mono = AcpChatTypography.monoStyleOf(context);
+    final openTint = Color.alphaBlend(
+      scheme.primary.withValues(alpha: 0.14),
+      scheme.surfaceContainerHighest,
+    );
+    final openFg = legibleColor(scheme.primary, background: openTint);
+
+    final surfaceFrame = Container(
+      key: ValueKey('acp-mcp-app-inline-${attachment.id}'),
+      height: _inlineHeight,
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        color: scheme.surface,
+        borderRadius: _prefersBorder
+            ? BorderRadius.circular(FluttyTheme.radiusSm)
+            : null,
+        border: _prefersBorder ? Border.all(color: scheme.outline) : null,
+      ),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          AcpMcpAppSurface(
+            attachment: attachment,
+            actions: _actions,
+            initialPayload: _loadedPayload,
+            onPayloadLoaded: (payload) {
+              if (!mounted || _loadedPayload == payload) return;
+              setState(() => _loadedPayload = payload);
+            },
+            onSizeChanged: _handleSizeChanged,
+            onRequestDisplayMode: (requested) async {
+              if (requested == McpUiDisplayMode.fullscreen && mounted) {
+                unawaited(_openFullscreen());
+                return McpUiDisplayMode.fullscreen;
+              }
+              return McpUiDisplayMode.inline;
+            },
+            onRequestTeardown: () {
+              if (mounted && _inlineExpanded) {
+                setState(() {
+                  _inlineExpanded = false;
+                  _inlineHeightClamped = false;
+                });
+              }
+            },
+          ),
+          if (_inlineHeightClamped)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: 28,
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [
+                        scheme.surface.withValues(alpha: 0),
+                        scheme.surface.withValues(alpha: 0.92),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 4, 6, 4),
+          child: Row(
+            children: [
+              Icon(Icons.widgets_outlined, size: 15, color: legibleAccent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      attachment.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: FluttyTheme.displayMono(
+                        fontSize: 13,
+                        color: scheme.onSurface,
+                        letterSpacing: -0.2,
+                      ),
+                    ),
+                    Text(
+                      provenance,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: mono.copyWith(
+                        fontSize: 10.5,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              TextButton.icon(
+                style: TextButton.styleFrom(
+                  foregroundColor: scheme.onSurfaceVariant,
+                  minimumSize: const Size(44, 36),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 6,
+                  ),
+                  tapTargetSize: MaterialTapTargetSize.padded,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+                  ),
+                  textStyle: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                onPressed: _toggleInline,
+                icon: const Icon(Icons.expand_less_rounded, size: 17),
+                label: const Text('Hide'),
+              ),
+              const SizedBox(width: 2),
+              TextButton.icon(
+                style: TextButton.styleFrom(
+                  backgroundColor: openTint,
+                  foregroundColor: openFg,
+                  minimumSize: const Size(44, 36),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  tapTargetSize: MaterialTapTargetSize.padded,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+                  ),
+                  textStyle: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                onPressed: () => unawaited(_openFullscreen()),
+                icon: const Icon(Icons.open_in_full_rounded, size: 14),
+                label: const Text('Open'),
+              ),
+            ],
+          ),
+        ),
+        Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
+        if (_prefersBorder)
+          Padding(padding: const EdgeInsets.all(6), child: surfaceFrame)
+        else
+          surfaceFrame,
+        if (_inlineHeightClamped) ...[
+          Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
+          Material(
+            color: scheme.surface,
+            child: InkWell(
+              key: ValueKey('acp-mcp-app-expand-cue-${attachment.id}'),
+              onTap: () => unawaited(_openFullscreen()),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 40),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        Icons.open_in_full_rounded,
+                        size: 13,
+                        color: legibleColor(
+                          scheme.primary,
+                          background: scheme.surface,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        'Expand full view',
+                        style: mono.copyWith(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: legibleColor(
+                            scheme.primary,
+                            background: scheme.surface,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
 }
 
-class _BadgeChip extends StatelessWidget {
-  const _BadgeChip({
+class _MetaTag extends StatelessWidget {
+  const _MetaTag({
     required this.label,
+    required this.color,
     required this.background,
-    required this.foreground,
   });
 
   final String label;
+  final Color color;
   final Color background;
-  final Color foreground;
 
   @override
   Widget build(BuildContext context) => DecoratedBox(
     decoration: BoxDecoration(
       color: background,
-      borderRadius: BorderRadius.circular(4),
+      borderRadius: BorderRadius.circular(5),
     ),
     child: Padding(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       child: Text(
         label,
-        style: AcpChatTypography.monoStyleOf(context).copyWith(
-          fontSize: 10,
-          fontWeight: FontWeight.w600,
-          color: foreground,
-        ),
+        style: AcpChatTypography.monoStyleOf(
+          context,
+        ).copyWith(fontSize: 10.5, fontWeight: FontWeight.w600, color: color),
       ),
     ),
   );
 }
 
-/// Compact dismissible indicator bar shown above the chat composer whenever one
-/// or more MCP Apps have attached model context via `ui/update-model-context`.
+class _InlineStatus extends StatelessWidget {
+  const _InlineStatus({
+    required this.icon,
+    required this.label,
+    required this.color,
+  });
+
+  final IconData icon;
+  final String label;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Icon(icon, size: 12, color: color),
+      const SizedBox(width: 3),
+      Text(
+        label,
+        style: AcpChatTypography.monoStyleOf(
+          context,
+        ).copyWith(fontSize: 10.5, fontWeight: FontWeight.w600, color: color),
+      ),
+    ],
+  );
+}
+
+/// Compact dismissible dock strip shown above the chat composer whenever one or
+/// more MCP Apps have attached model context via `ui/update-model-context`.
 class AcpMcpUiModelContextBar extends StatelessWidget {
   /// Creates an MCP App model-context indicator bar.
   const AcpMcpUiModelContextBar({
@@ -485,19 +847,36 @@ class AcpMcpUiModelContextBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (contexts.isEmpty) return const SizedBox.shrink();
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
     final titles = <String>[
       for (final entry in contexts)
         if (entry.title != null && entry.title!.trim().isNotEmpty)
           entry.title!.trim(),
     ];
+    final titlesSummary = titles.join(' · ');
     final tooltipText = titles.isEmpty
         ? 'Attached context from ${contexts.length} MCP app(s)'
         : titles.join(', ');
 
+    final fillColor = Color.alphaBlend(
+      scheme.primary.withValues(alpha: isDark ? 0.11 : 0.06),
+      scheme.surfaceContainerHigh,
+    );
+    final borderColor = Color.alphaBlend(
+      scheme.primary.withValues(alpha: isDark ? 0.34 : 0.24),
+      scheme.outlineVariant,
+    );
+    final accentColor = legibleColor(scheme.primary, background: fillColor);
+    final mono = AcpChatTypography.monoStyleOf(context);
+
     return Semantics(
       container: true,
-      label: 'MCP app context attached (${contexts.length})',
+      liveRegion: true,
+      label: titles.isEmpty
+          ? 'MCP app context attached (${contexts.length})'
+          : 'MCP app context attached (${contexts.length}): $titlesSummary',
       child: Padding(
         padding: const EdgeInsets.fromLTRB(
           FluttyTheme.spacingSm,
@@ -505,56 +884,73 @@ class AcpMcpUiModelContextBar extends StatelessWidget {
           FluttyTheme.spacingSm,
           0,
         ),
-        child: Align(
-          alignment: Alignment.centerLeft,
-          child: Tooltip(
-            message: tooltipText,
-            child: DecoratedBox(
-              key: const ValueKey('acp-mcp-ui-model-context-bar'),
-              decoration: BoxDecoration(
-                color: scheme.primary.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-                border: Border.all(
-                  color: scheme.primary.withValues(alpha: 0.35),
-                ),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.only(left: FluttyTheme.spacingSm),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
+        child: Tooltip(
+          message: tooltipText,
+          child: DecoratedBox(
+            key: const ValueKey('acp-mcp-ui-model-context-bar'),
+            decoration: BoxDecoration(
+              color: fillColor,
+              borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+              border: Border.all(color: borderColor),
+            ),
+            child: Padding(
+              padding: const EdgeInsetsDirectional.only(start: 12),
+              child: Row(
+                children: [
+                  ExcludeSemantics(
+                    child: Icon(
                       Icons.widgets_outlined,
-                      size: 14,
-                      color: scheme.primary,
+                      size: 16,
+                      color: accentColor,
                     ),
-                    const SizedBox(width: 6),
-                    Flexible(
-                      child: Text(
-                        'MCP app context attached (${contexts.length})',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: AcpChatTypography.monoStyleOf(context).copyWith(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                          color: scheme.primary,
-                        ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'MCP app context attached (${contexts.length})',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: mono.copyWith(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: scheme.onSurface,
+                            ),
+                          ),
+                          if (titlesSummary.isNotEmpty)
+                            Text(
+                              titlesSummary,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: mono.copyWith(
+                                fontSize: 11,
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ),
+                        ],
                       ),
                     ),
-                    IconButton(
-                      key: const ValueKey('acp-mcp-ui-model-context-clear'),
-                      tooltip: 'Clear MCP app context',
-                      onPressed: onClear,
-                      constraints: const BoxConstraints.tightFor(
-                        width: 32,
-                        height: 32,
-                      ),
-                      padding: EdgeInsets.zero,
-                      iconSize: 16,
-                      icon: Icon(Icons.close_rounded, color: scheme.primary),
+                  ),
+                  IconButton(
+                    key: const ValueKey('acp-mcp-ui-model-context-clear'),
+                    tooltip: 'Clear MCP app context',
+                    onPressed: onClear,
+                    constraints: const BoxConstraints(
+                      minWidth: 44,
+                      minHeight: 44,
                     ),
-                  ],
-                ),
+                    iconSize: 18,
+                    icon: Icon(
+                      Icons.close_rounded,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
               ),
             ),
           ),

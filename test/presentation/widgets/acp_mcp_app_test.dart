@@ -306,6 +306,12 @@ void main() {
               .height,
           kMcpUiInlineMaxHeight,
         );
+        // Clamped inline height surfaces a subtle expand-to-fullscreen cue.
+        expect(find.text('Expand full view'), findsOneWidget);
+        expect(
+          find.byKey(ValueKey('acp-mcp-app-expand-cue-${attachment.id}')),
+          findsOneWidget,
+        );
 
         // Complete handshake so hide sends ui/resource-teardown.
         await harness.completeHandshake();
@@ -1098,6 +1104,12 @@ void main() {
         );
 
         expect(find.text('MCP app context attached (2)'), findsOneWidget);
+        expect(find.text('Metrics Viewer · Logs'), findsOneWidget);
+        final clearSize = tester.getSize(
+          find.byKey(const ValueKey('acp-mcp-ui-model-context-clear')),
+        );
+        expect(clearSize.width, greaterThanOrEqualTo(44));
+        expect(clearSize.height, greaterThanOrEqualTo(44));
         await tester.tap(
           find.byKey(const ValueKey('acp-mcp-ui-model-context-clear')),
         );
@@ -1194,6 +1206,9 @@ void main() {
         expect(find.text('Tool Dashboard'), findsOneWidget);
         expect(find.text('Inline Assistant Widget'), findsOneWidget);
         expect(find.text('Here is the interactive view:'), findsOneWidget);
+        // Tool status appears once in the tool header, not duplicated inside
+        // the nested MCP App card.
+        expect(find.text('Completed'), findsOneWidget);
         // Collapsed by default in SliverList -> zero WebViews mounted.
         expect(harness.mountCount, 0);
       },

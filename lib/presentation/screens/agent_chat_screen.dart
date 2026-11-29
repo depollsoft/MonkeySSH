@@ -1595,17 +1595,31 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                                   .read(acpSessionManagerProvider)
                                   .refreshHeldSession(_key),
                             ),
-                          if (session.mcpUiModelContexts.isNotEmpty &&
-                              composerVisible)
-                            Padding(
-                              padding: EdgeInsets.symmetric(horizontal: gutter),
-                              child: AcpMcpUiModelContextBar(
-                                contexts: session.mcpUiModelContexts,
-                                onClear: () => ref
-                                    .read(acpSessionManagerProvider)
-                                    .clearMcpUiModelContext(_key),
-                              ),
-                            ),
+                          AnimatedSize(
+                            duration:
+                                MediaQuery.maybeOf(context)
+                                        ?.disableAnimations ??
+                                    false
+                                ? Duration.zero
+                                : const Duration(milliseconds: 160),
+                            curve: Curves.easeOutCubic,
+                            alignment: Alignment.bottomCenter,
+                            child:
+                                session.mcpUiModelContexts.isNotEmpty &&
+                                    composerVisible
+                                ? Padding(
+                                    padding: EdgeInsets.symmetric(
+                                      horizontal: gutter,
+                                    ),
+                                    child: AcpMcpUiModelContextBar(
+                                      contexts: session.mcpUiModelContexts,
+                                      onClear: () => ref
+                                          .read(acpSessionManagerProvider)
+                                          .clearMcpUiModelContext(_key),
+                                    ),
+                                  )
+                                : const SizedBox.shrink(),
+                          ),
                           Visibility(
                             key: const ValueKey('acp-chat-composer-slot'),
                             visible: composerVisible,

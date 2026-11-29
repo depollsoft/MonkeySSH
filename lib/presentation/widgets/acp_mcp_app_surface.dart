@@ -9,6 +9,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 import '../../app/theme.dart';
 import '../../domain/models/acp_content.dart';
 import '../../domain/models/mcp_ui.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/services/acp_json_rpc_connection.dart';
 import '../../domain/services/mcp_ui_host_bridge.dart';
 import '../../domain/services/mcp_ui_sandbox.dart';
@@ -57,26 +58,50 @@ McpUiHostContext buildMcpUiHostContext(
     }
   }
 
-  final sansFamily =
-      textTheme.bodyMedium?.fontFamily ?? 'Inter, system-ui, sans-serif';
-  final monoFamily =
-      FluttyTheme.monoStyle.fontFamily ??
-      'JetBrains Mono, ui-monospace, monospace';
+  final sansToken = textTheme.bodyMedium?.fontFamily?.trim();
+  final sansFamily = sansToken != null && sansToken.isNotEmpty
+      ? '"$sansToken", -apple-system, BlinkMacSystemFont, "Segoe UI", '
+            'system-ui, sans-serif'
+      : 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, '
+            'sans-serif';
+  final monoToken = FluttyTheme.monoStyle.fontFamily?.trim();
+  final monoFamily = monoToken != null && monoToken.isNotEmpty
+      ? '"$monoToken", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+      : '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, '
+            'monospace';
+
+  final bgPrimary = displayMode == McpUiDisplayMode.fullscreen
+      ? theme.scaffoldBackgroundColor
+      : scheme.surface;
+  final bgSecondary = displayMode == McpUiDisplayMode.fullscreen
+      ? scheme.surface
+      : scheme.surfaceContainerHighest;
+  final bgTertiary = scheme.surfaceContainerHighest;
+  final textInfo = legibleColor(scheme.primary, background: bgPrimary);
+  final textWarning = legibleColor(scheme.tertiary, background: bgPrimary);
+  final isDark = theme.brightness == Brightness.dark;
+  final warningBg = Color.alphaBlend(
+    scheme.tertiary.withValues(alpha: isDark ? 0.16 : 0.12),
+    bgPrimary,
+  );
 
   final styleVariables = <String, String>{
-    '--color-background-primary': _cssColor(scheme.surface),
-    '--color-background-secondary': _cssColor(scheme.surfaceContainerHighest),
-    '--color-background-tertiary': _cssColor(scheme.surfaceContainerHigh),
+    '--color-background-primary': _cssColor(bgPrimary),
+    '--color-background-secondary': _cssColor(bgSecondary),
+    '--color-background-tertiary': _cssColor(bgTertiary),
     '--color-background-inverse': _cssColor(scheme.inverseSurface),
     '--color-background-info': _cssColor(scheme.primaryContainer),
+    '--color-background-warning': _cssColor(warningBg),
     '--color-background-danger': _cssColor(scheme.errorContainer),
+    '--color-accent-primary': _cssColor(scheme.primary),
     '--color-text-primary': _cssColor(scheme.onSurface),
     '--color-text-secondary': _cssColor(scheme.onSurfaceVariant),
     '--color-text-tertiary': _cssColor(
       scheme.onSurfaceVariant.withValues(alpha: 0.72),
     ),
     '--color-text-inverse': _cssColor(scheme.onInverseSurface),
-    '--color-text-info': _cssColor(scheme.primary),
+    '--color-text-info': _cssColor(textInfo),
+    '--color-text-warning': _cssColor(textWarning),
     '--color-text-danger': _cssColor(scheme.error),
     '--color-border-primary': _cssColor(scheme.outline),
     '--color-border-secondary': _cssColor(scheme.outlineVariant),
@@ -627,59 +652,207 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mono = AcpChatTypography.monoStyleOf(context);
+    final surfaceBg = widget.displayMode == McpUiDisplayMode.fullscreen
+        ? theme.scaffoldBackgroundColor
+        : scheme.surface;
+    final legibleAccent = legibleColor(scheme.primary, background: surfaceBg);
+
     if (_loading) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(FluttyTheme.spacingMd),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              SizedBox(
-                width: 20,
-                height: 20,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  color: scheme.primary,
+      final provenance = mcpUiAttachmentProvenance(widget.attachment);
+      return ColoredBox(
+        color: surfaceBg,
+        child: Center(
+          child: Semantics(
+            container: true,
+            liveRegion: true,
+            label: 'Loading ${widget.attachment.title}',
+            child: Padding(
+              padding: const EdgeInsets.all(FluttyTheme.spacingMd),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 300),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+                    border: Border.all(color: scheme.outlineVariant),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 14,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: legibleColor(
+                              scheme.primary,
+                              background: scheme.surfaceContainerHighest,
+                              minimumContrast: 3,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Flexible(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Loading ${widget.attachment.title}…',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: mono.copyWith(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: scheme.onSurface,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                provenance,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: mono.copyWith(
+                                  fontSize: 11,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
               ),
-              const SizedBox(height: FluttyTheme.spacingSm),
-              Text(
-                'Loading MCP App…',
-                style: Theme.of(context).textTheme.bodySmall
-                    ?.copyWith(color: scheme.onSurfaceVariant),
-              ),
-            ],
+            ),
           ),
         ),
       );
     }
 
     if (_loadError case final error?) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(FluttyTheme.spacingMd),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.error_outline, size: 22, color: scheme.error),
-              const SizedBox(height: FluttyTheme.spacingXs),
-              Text(
-                error,
-                textAlign: TextAlign.center,
-                style: Theme.of(context).textTheme.bodySmall
-                    ?.copyWith(color: scheme.onSurfaceVariant),
+      final errorPlateBg = Color.alphaBlend(
+        scheme.error.withValues(alpha: 0.12),
+        surfaceBg,
+      );
+      final canRetry =
+          widget.attachment.canFetchRemoteResource &&
+          _actions?.readResource != null;
+      final inspectableSource =
+          _payload?.html ?? _payload?.externalUrl?.toString();
+      return ColoredBox(
+        color: surfaceBg,
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(FluttyTheme.spacingMd),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 320),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      color: errorPlateBg,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: scheme.error.withValues(alpha: 0.32),
+                      ),
+                    ),
+                    child: Icon(
+                      Icons.error_outline_rounded,
+                      size: 18,
+                      color: scheme.error,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    'Couldn’t load MCP App',
+                    textAlign: TextAlign.center,
+                    style: FluttyTheme.displayMono(
+                      fontSize: 14,
+                      color: scheme.onSurface,
+                      letterSpacing: -0.2,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    error,
+                    textAlign: TextAlign.center,
+                    maxLines: 4,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                      height: 1.4,
+                    ),
+                  ),
+                  if (canRetry || inspectableSource != null) ...[
+                    const SizedBox(height: 12),
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      spacing: FluttyTheme.spacingSm,
+                      runSpacing: FluttyTheme.spacingXs,
+                      children: [
+                        if (canRetry)
+                          OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: scheme.onSurface,
+                              minimumSize: const Size(0, 44),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 10,
+                              ),
+                              side: BorderSide(color: scheme.outline),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              textStyle: const TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                            onPressed: () => unawaited(_loadRemoteResource()),
+                            icon: const Icon(Icons.refresh_rounded, size: 15),
+                            label: const Text('Retry'),
+                          ),
+                        if (inspectableSource != null)
+                          TextButton.icon(
+                            style: TextButton.styleFrom(
+                              foregroundColor: scheme.onSurfaceVariant,
+                              minimumSize: const Size(0, 44),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 10,
+                              ),
+                            ),
+                            onPressed: () => unawaited(
+                              showMcpUiResourceSourceSheet(
+                                context,
+                                attachment: widget.attachment,
+                                sourceText: inspectableSource,
+                                mimeType: _payload?.mimeType,
+                                customInspector: _actions?.inspectResourceText,
+                              ),
+                            ),
+                            icon: const Icon(Icons.code_rounded, size: 15),
+                            label: const Text('Inspect source'),
+                          ),
+                      ],
+                    ),
+                  ],
+                ],
               ),
-              if (widget.attachment.canFetchRemoteResource &&
-                  _actions?.readResource != null) ...[
-                const SizedBox(height: FluttyTheme.spacingSm),
-                OutlinedButton.icon(
-                  onPressed: () => unawaited(_loadRemoteResource()),
-                  icon: const Icon(Icons.refresh_rounded, size: 16),
-                  label: const Text('Retry'),
-                ),
-              ],
-            ],
+            ),
           ),
         ),
       );
@@ -687,42 +860,77 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
 
     final payload = _payload;
     if (payload == null) {
-      return const SizedBox.shrink();
+      return ColoredBox(color: surfaceBg);
     }
 
     if (payload.kind == McpUiResourceKind.externalUrl &&
         payload.externalUrl != null) {
       final externalUrl = payload.externalUrl!;
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(FluttyTheme.spacingMd),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.open_in_new_rounded, size: 22, color: scheme.primary),
-              const SizedBox(height: FluttyTheme.spacingXs),
-              Text(
-                externalUrl.toString(),
-                textAlign: TextAlign.center,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: AcpChatTypography.monoStyleOf(context)
-                    .copyWith(fontSize: 12, color: scheme.onSurface),
-              ),
-              const SizedBox(height: FluttyTheme.spacingSm),
-              FilledButton.tonalIcon(
-                onPressed: () => unawaited(
-                  openMcpUiExternalUrlWithConfirmation(
-                    context,
-                    attachment: widget.attachment,
-                    rawUrl: externalUrl.toString(),
-                    onOpenLink: _actions?.openLink,
+      return ColoredBox(
+        color: surfaceBg,
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(FluttyTheme.spacingMd),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 320),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      color: scheme.surfaceContainerHighest,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: scheme.outlineVariant),
+                    ),
+                    child: Icon(
+                      Icons.open_in_new_rounded,
+                      size: 18,
+                      color: legibleAccent,
+                    ),
                   ),
-                ),
-                icon: const Icon(Icons.open_in_new_rounded, size: 16),
-                label: const Text('Open link'),
+                  const SizedBox(height: 10),
+                  Text(
+                    externalUrl.toString(),
+                    textAlign: TextAlign.center,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: mono.copyWith(fontSize: 12, color: scheme.onSurface),
+                  ),
+                  const SizedBox(height: 12),
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: scheme.primary,
+                      foregroundColor: scheme.onPrimary,
+                      elevation: 0,
+                      minimumSize: const Size(0, 44),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 10,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      textStyle: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    onPressed: () => unawaited(
+                      openMcpUiExternalUrlWithConfirmation(
+                        context,
+                        attachment: widget.attachment,
+                        rawUrl: externalUrl.toString(),
+                        onOpenLink: _actions?.openLink,
+                      ),
+                    ),
+                    icon: const Icon(Icons.open_in_new_rounded, size: 15),
+                    label: const Text('Open link'),
+                  ),
+                ],
               ),
-            ],
+            ),
           ),
         ),
       );
@@ -756,6 +964,7 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
         return _DefaultMcpAppWebView(
           key: ValueKey('mcp-webview-${widget.attachment.id}-${payload.uri}'),
           config: config,
+          backgroundColor: surfaceBg,
         );
       },
     );
@@ -763,9 +972,14 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
 }
 
 class _DefaultMcpAppWebView extends StatefulWidget {
-  const _DefaultMcpAppWebView({required this.config, super.key});
+  const _DefaultMcpAppWebView({
+    required this.config,
+    required this.backgroundColor,
+    super.key,
+  });
 
   final AcpMcpAppWebViewConfig config;
+  final Color backgroundColor;
 
   @override
   State<_DefaultMcpAppWebView> createState() => _DefaultMcpAppWebViewState();
@@ -835,7 +1049,10 @@ class _DefaultMcpAppWebViewState extends State<_DefaultMcpAppWebView> {
   }
 
   @override
-  Widget build(BuildContext context) => WebViewWidget(controller: _controller);
+  Widget build(BuildContext context) => ColoredBox(
+    color: widget.backgroundColor,
+    child: WebViewWidget(controller: _controller),
+  );
 }
 
 /// Fullscreen sheet hosting an interactive [AcpMcpAppSurface].
@@ -991,6 +1208,7 @@ class _AcpMcpAppSheetState extends State<AcpMcpAppSheet> {
     return Scaffold(
       appBar: VerticalBarAppBar(
         AppBar(
+          titleSpacing: 4,
           title: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -999,7 +1217,11 @@ class _AcpMcpAppSheetState extends State<AcpMcpAppSheet> {
                 _attachment.title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: FluttyTheme.displayMono(fontSize: 15),
+                style: FluttyTheme.displayMono(
+                  fontSize: 15,
+                  color: scheme.onSurface,
+                  letterSpacing: -0.2,
+                ),
               ),
               Text(
                 provenance,
@@ -1021,31 +1243,39 @@ class _AcpMcpAppSheetState extends State<AcpMcpAppSheet> {
           ],
         ),
       ),
-      body: SafeArea(
-        top: false,
-        bottom: false,
-        child: AcpMcpAppSurface(
-          attachment: _attachment,
-          displayMode: McpUiDisplayMode.fullscreen,
-          actions: widget.actions,
-          initialPayload: _loadedPayload,
-          onPayloadLoaded: (payload) {
-            if (!mounted || _loadedPayload == payload) return;
-            setState(() => _loadedPayload = payload);
-          },
-          onRequestDisplayMode: (requested) {
-            if (requested == McpUiDisplayMode.inline && mounted) {
-              unawaited(Navigator.of(context).maybePop());
-              return McpUiDisplayMode.inline;
-            }
-            return McpUiDisplayMode.fullscreen;
-          },
-          onRequestTeardown: () {
-            if (mounted) {
-              unawaited(Navigator.of(context).maybePop());
-            }
-          },
-        ),
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
+          Expanded(
+            child: SafeArea(
+              top: false,
+              bottom: false,
+              child: AcpMcpAppSurface(
+                attachment: _attachment,
+                displayMode: McpUiDisplayMode.fullscreen,
+                actions: widget.actions,
+                initialPayload: _loadedPayload,
+                onPayloadLoaded: (payload) {
+                  if (!mounted || _loadedPayload == payload) return;
+                  setState(() => _loadedPayload = payload);
+                },
+                onRequestDisplayMode: (requested) {
+                  if (requested == McpUiDisplayMode.inline && mounted) {
+                    unawaited(Navigator.of(context).maybePop());
+                    return McpUiDisplayMode.inline;
+                  }
+                  return McpUiDisplayMode.fullscreen;
+                },
+                onRequestTeardown: () {
+                  if (mounted) {
+                    unawaited(Navigator.of(context).maybePop());
+                  }
+                },
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

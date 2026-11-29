@@ -7,6 +7,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../app/theme.dart';
 import '../../domain/models/acp_content.dart';
 import '../../domain/models/mcp_ui.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/services/mcp_ui_sandbox.dart';
 import '../../domain/services/port_forward_browser_service.dart';
 import '../models/acp_timeline.dart' as ui;
@@ -232,53 +233,34 @@ Future<bool> confirmMcpUiOpenLink(
   required McpUiAttachment attachment,
   required Uri uri,
 }) async {
-  final scheme = Theme.of(context).colorScheme;
   final provenance = mcpUiAttachmentProvenance(attachment);
+  final isHttps = uri.scheme.toLowerCase() == 'https';
+  final hostLabel = uri.hasPort ? '${uri.host}:${uri.port}' : uri.host;
   final confirmed = await showDialog<bool>(
     context: context,
-    builder: (dialogContext) => AlertDialog(
-      title: const Text('Open external link?'),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 420),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              '${attachment.title} ($provenance) wants to open this link in '
-              'your browser:',
-              style: Theme.of(dialogContext).textTheme.bodyMedium,
-            ),
-            const SizedBox(height: FluttyTheme.spacingSm),
-            DecoratedBox(
-              decoration: BoxDecoration(
-                color: scheme.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-                border: Border.all(color: scheme.outlineVariant),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.all(FluttyTheme.spacingSm),
-                child: SelectableText(
-                  uri.toString(),
-                  style: AcpChatTypography.monoStyleOf(dialogContext)
-                      .copyWith(fontSize: 12, color: scheme.onSurface),
-                ),
-              ),
-            ),
-          ],
+    builder: (dialogContext) {
+      final scheme = Theme.of(dialogContext).colorScheme;
+      return _McpUiConfirmDialog(
+        icon: Icons.open_in_new_rounded,
+        title: 'Open external link?',
+        description:
+            '${attachment.title} ($provenance) wants to open this page in '
+            'your browser.',
+        targetRow: _ConfirmTargetPill(
+          icon: isHttps ? Icons.lock_outline_rounded : Icons.lock_open_rounded,
+          iconColor: isHttps ? scheme.onSurfaceVariant : scheme.tertiary,
+          iconSemanticLabel: isHttps ? 'Encrypted HTTPS' : 'Unencrypted HTTP',
+          primaryLabel: hostLabel.isNotEmpty ? hostLabel : uri.toString(),
+          secondaryLabel: isHttps ? 'https' : 'http · not encrypted',
+          secondaryColor: isHttps ? scheme.onSurfaceVariant : scheme.tertiary,
         ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(dialogContext).pop(false),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.of(dialogContext).pop(true),
-          child: const Text('Open link'),
-        ),
-      ],
-    ),
+        payloadLabel: 'url',
+        payloadText: uri.toString(),
+        confirmLabel: 'Open link',
+        maxWidth: 420,
+        maxPayloadHeight: 160,
+      );
+    },
   );
   return confirmed ?? false;
 }
@@ -323,54 +305,25 @@ Future<bool> confirmMcpUiSendMessage(
 }) async {
   final preview = _formatContentBlocksForConfirmation(content);
   if (preview == null) return false;
-  final scheme = Theme.of(context).colorScheme;
   final provenance = mcpUiAttachmentProvenance(attachment);
   final confirmed = await showDialog<bool>(
     context: context,
-    builder: (dialogContext) => AlertDialog(
-      title: const Text('Send message to agent?'),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 420, maxHeight: 320),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              '${attachment.title} ($provenance) wants to send this message '
-              'to the conversation:',
-              style: Theme.of(dialogContext).textTheme.bodyMedium,
-            ),
-            const SizedBox(height: FluttyTheme.spacingSm),
-            Flexible(
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: scheme.surfaceContainerHighest,
-                  borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-                  border: Border.all(color: scheme.outlineVariant),
-                ),
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.all(FluttyTheme.spacingSm),
-                  child: SelectableText(
-                    preview,
-                    style: AcpChatTypography.monoStyleOf(dialogContext)
-                        .copyWith(fontSize: 12, color: scheme.onSurface),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
+    builder: (dialogContext) => _McpUiConfirmDialog(
+      icon: Icons.send_rounded,
+      title: 'Send message to agent?',
+      description:
+          '${attachment.title} wants to submit this prompt to the active '
+          'conversation.',
+      targetRow: _ConfirmTargetPill(
+        icon: Icons.widgets_outlined,
+        primaryLabel: attachment.title,
+        secondaryLabel: provenance,
       ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(dialogContext).pop(false),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.of(dialogContext).pop(true),
-          child: const Text('Send message'),
-        ),
-      ],
+      payloadLabel: 'message',
+      payloadText: preview,
+      confirmLabel: 'Send message',
+      maxWidth: 420,
+      maxPayloadHeight: 220,
     ),
   );
   return confirmed ?? false;
@@ -391,45 +344,144 @@ Future<bool> confirmMcpUiCallTool(
 }) async {
   final formattedArgs = _formatToolArgumentsForConfirmation(arguments);
   if (formattedArgs == null) return false;
-  final scheme = Theme.of(context).colorScheme;
   final serverLabel = attachment.serverName?.trim().isNotEmpty == true
       ? attachment.serverName!.trim()
       : (attachment.serverId ?? 'MCP server');
   final confirmed = await showDialog<bool>(
     context: context,
-    builder: (dialogContext) => AlertDialog(
-      title: const Text('Run MCP tool?'),
+    builder: (dialogContext) => _McpUiConfirmDialog(
+      icon: Icons.terminal_rounded,
+      title: 'Run MCP tool?',
+      description: '${attachment.title} wants to invoke this server tool.',
+      targetRow: _ConfirmTargetPill(
+        icon: Icons.dns_outlined,
+        prefixLabel: serverLabel,
+        primaryLabel: toolName,
+      ),
+      payloadLabel: 'arguments',
+      payloadText: formattedArgs,
+      confirmLabel: 'Run tool',
+      maxWidth: 440,
+      maxPayloadHeight: 240,
+    ),
+  );
+  return confirmed ?? false;
+}
+
+class _McpUiConfirmDialog extends StatelessWidget {
+  const _McpUiConfirmDialog({
+    required this.icon,
+    required this.title,
+    required this.description,
+    required this.targetRow,
+    required this.payloadLabel,
+    required this.payloadText,
+    required this.confirmLabel,
+    required this.maxWidth,
+    required this.maxPayloadHeight,
+  });
+
+  final IconData icon;
+  final String title;
+  final String description;
+  final Widget targetRow;
+  final String payloadLabel;
+  final String payloadText;
+  final String confirmLabel;
+  final double maxWidth;
+  final double maxPayloadHeight;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mono = AcpChatTypography.monoStyleOf(context);
+    final iconBg = scheme.surfaceContainerHighest;
+    final iconColor = legibleColor(
+      scheme.primary,
+      background: iconBg,
+      minimumContrast: 3,
+    );
+
+    return AlertDialog(
+      backgroundColor: scheme.surface,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusLg),
+        side: BorderSide(color: scheme.outlineVariant),
+      ),
+      titlePadding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
+      contentPadding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+      actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+      title: Row(
+        children: [
+          Container(
+            width: 32,
+            height: 32,
+            decoration: BoxDecoration(
+              color: iconBg,
+              borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+              border: Border.all(color: scheme.outlineVariant),
+            ),
+            child: Icon(icon, size: 17, color: iconColor),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              title,
+              style: FluttyTheme.displayMono(
+                fontSize: 17,
+                color: scheme.onSurface,
+                letterSpacing: -0.3,
+              ),
+            ),
+          ),
+        ],
+      ),
       content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 440, maxHeight: 340),
+        constraints: BoxConstraints(maxWidth: maxWidth),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Text(
-              '${attachment.title} wants to run tool "$toolName" on '
-              '$serverLabel.',
-              style: Theme.of(dialogContext).textTheme.bodyMedium,
+              description,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: scheme.onSurfaceVariant,
+                height: 1.4,
+              ),
             ),
-            const SizedBox(height: FluttyTheme.spacingSm),
+            const SizedBox(height: 12),
+            targetRow,
+            const SizedBox(height: 12),
             Text(
-              'Arguments',
-              style: Theme.of(dialogContext).textTheme.labelSmall
-                  ?.copyWith(color: scheme.onSurfaceVariant),
+              payloadLabel,
+              style: mono.copyWith(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: scheme.onSurfaceVariant,
+              ),
             ),
-            const SizedBox(height: FluttyTheme.spacingXs),
-            Flexible(
+            const SizedBox(height: 6),
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: maxPayloadHeight),
               child: DecoratedBox(
                 decoration: BoxDecoration(
-                  color: scheme.surfaceContainerHighest,
+                  color: theme.scaffoldBackgroundColor,
                   borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
                   border: Border.all(color: scheme.outlineVariant),
                 ),
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.all(FluttyTheme.spacingSm),
-                  child: SelectableText(
-                    formattedArgs,
-                    style: AcpChatTypography.monoStyleOf(dialogContext)
-                        .copyWith(fontSize: 12, color: scheme.onSurface),
+                child: Scrollbar(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.all(12),
+                    child: SelectableText(
+                      payloadText,
+                      style: mono.copyWith(
+                        fontSize: 12,
+                        height: 1.45,
+                        color: scheme.onSurface,
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -439,17 +491,146 @@ Future<bool> confirmMcpUiCallTool(
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.of(dialogContext).pop(false),
+          style: TextButton.styleFrom(
+            foregroundColor: scheme.onSurfaceVariant,
+            minimumSize: const Size(0, 44),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          ),
+          onPressed: () => Navigator.of(context).pop(false),
           child: const Text('Cancel'),
         ),
         FilledButton(
-          onPressed: () => Navigator.of(dialogContext).pop(true),
-          child: const Text('Run tool'),
+          style: FilledButton.styleFrom(
+            backgroundColor: scheme.primary,
+            foregroundColor: scheme.onPrimary,
+            elevation: 0,
+            minimumSize: const Size(0, 44),
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+            ),
+            textStyle: const TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          onPressed: () => Navigator.of(context).pop(true),
+          child: Text(confirmLabel),
         ),
       ],
-    ),
-  );
-  return confirmed ?? false;
+    );
+  }
+}
+
+class _ConfirmTargetPill extends StatelessWidget {
+  const _ConfirmTargetPill({
+    required this.icon,
+    required this.primaryLabel,
+    this.prefixLabel,
+    this.secondaryLabel,
+    this.iconColor,
+    this.iconSemanticLabel,
+    this.secondaryColor,
+  });
+
+  final IconData icon;
+  final String primaryLabel;
+  final String? prefixLabel;
+  final String? secondaryLabel;
+  final Color? iconColor;
+  final String? iconSemanticLabel;
+  final Color? secondaryColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final mono = AcpChatTypography.monoStyleOf(context);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+        border: Border.all(color: scheme.outlineVariant),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        child: Row(
+          children: [
+            Icon(
+              icon,
+              size: 15,
+              color: iconColor ?? scheme.onSurfaceVariant,
+              semanticLabel: iconSemanticLabel,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (prefixLabel case final prefix?)
+                    Wrap(
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 4,
+                      runSpacing: 2,
+                      children: [
+                        Text(
+                          prefix,
+                          style: mono.copyWith(
+                            fontSize: 12,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                        Text(
+                          '/',
+                          style: mono.copyWith(
+                            fontSize: 12,
+                            color: scheme.onSurfaceVariant.withValues(
+                              alpha: 0.65,
+                            ),
+                          ),
+                        ),
+                        Text(
+                          primaryLabel,
+                          style: mono.copyWith(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: scheme.onSurface,
+                          ),
+                        ),
+                      ],
+                    )
+                  else
+                    Text(
+                      primaryLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: mono.copyWith(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: scheme.onSurface,
+                      ),
+                    ),
+                  if (secondaryLabel case final secondary?
+                      when secondary.isNotEmpty) ...[
+                    const SizedBox(height: 1),
+                    Text(
+                      secondary,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: mono.copyWith(
+                        fontSize: 11,
+                        color: secondaryColor ?? scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 /// Presents raw MCP UI resource text inside [AcpResourceTextSheet].
