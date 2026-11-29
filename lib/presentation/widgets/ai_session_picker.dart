@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import '../../app/theme.dart';
 import '../../domain/models/tmux_state.dart';
@@ -6,6 +7,9 @@ import '../../domain/services/agent_session_discovery_service.dart';
 import '../../framework_material.dart';
 import 'acp_session_presentation.dart';
 import 'agent_tool_icon.dart';
+import 'brand_empty_state.dart';
+import 'cursor_block.dart';
+import 'terminal_overlay_focus.dart';
 
 /// Derived UI state for a discovered-session provider row.
 class AiSessionProviderEntry {
@@ -436,7 +440,14 @@ class _AiSessionProviderListState extends State<AiSessionProviderList> {
   );
 }
 
-/// Shows a dialog for picking one of a provider's recent sessions.
+/// Shows a sheet for picking one of a provider's recent sessions.
+///
+/// The sheet keeps its height while rows stream in, so nothing moves under a
+/// thumb that is already reaching for a row. [title] replaces the default
+/// "Resume Claude Code session" style header. The row for [currentSessionId] is marked as
+/// the session already open and cannot be picked. [longPressHint] is a short
+/// line telling the user what holding a row does; it only shows together with
+/// [onSessionLongPress].
 Future<ToolSessionInfo?> showAiSessionPickerDialog({
   required BuildContext context,
   required String toolName,
@@ -444,40 +455,157 @@ Future<ToolSessionInfo?> showAiSessionPickerDialog({
   int initialMaxSessions = 12,
   int sessionFetchStep = 12,
   ValueChanged<ToolSessionInfo>? onSessionLongPress,
-}) => showDialog<ToolSessionInfo>(
+  String? longPressHint,
+  String? currentSessionId,
+  String? title,
+}) => showModalBottomSheet<ToolSessionInfo>(
   context: context,
-  builder: (context) => AiSessionPickerDialog(
+  isScrollControlled: true,
+  showDragHandle: true,
+  useSafeArea: true,
+  requestFocus: terminalOverlayRouteRequestFocus(context),
+  builder: (context) => AiSessionPickerSheet(
     toolName: toolName,
     loadSessions: loadSessions,
     initialMaxSessions: initialMaxSessions,
     sessionFetchStep: sessionFetchStep,
     onSessionLongPress: onSessionLongPress,
+    longPressHint: longPressHint,
+    currentSessionId: currentSessionId,
+    title: title,
   ),
 );
+
+const _monthAbbreviations = <String>[
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+/// When [session] was last used: relative within a week, a date after that.
+String _aiSessionWhenLabel(ToolSessionInfo session, {DateTime? now}) {
+  final lastActive = session.lastActive;
+  if (lastActive == null) return '';
+  final reference = now ?? DateTime.now();
+  if (reference.difference(lastActive).inDays < 7) {
+    return session.timeAgoLabel;
+  }
+  final local = lastActive.toLocal();
+  final month = _monthAbbreviations[local.month - 1];
+  return local.year == reference.year
+      ? '$month ${local.day}'
+      : '$month ${local.day}, ${local.year}';
+}
+
+/// The session's title on one line, or null when the agent recorded none.
+String? _aiSessionTitle(ToolSessionInfo session) {
+  final collapsed = session.summary?.replaceAll(RegExp(r'\s+'), ' ').trim();
+  return collapsed == null || collapsed.isEmpty ? null : collapsed;
+}
+
+String _aiSessionShortId(ToolSessionInfo session) =>
+    session.sessionId.length <= 8
+    ? session.sessionId
+    : session.sessionId.substring(0, 8);
 
 /// Builds a compact, identifiable subtitle for one recent session.
 ///
 /// Titles commonly come from the first prompt and can repeat across
 /// worktrees/subtrees, so the final cwd segment precedes recency whenever the
-/// provider reports a working directory; otherwise the time/tool fallback.
+/// provider reports a working directory. A session without a title also shows
+/// the start of its id, the only other thing that tells it apart. With nothing
+/// else to show, the subtitle falls back to the tool name.
 String aiSessionSubtitle(ToolSessionInfo session) {
-  final updated = session.lastUpdatedLabel;
-  if (session.workingDirectory?.trim().isNotEmpty ?? false) {
-    final directory = acpCwdSummary(session.workingDirectory);
-    return updated.isEmpty ? directory : '$directory · $updated';
+  final parts = <String>[
+    if (session.workingDirectory?.trim().isNotEmpty ?? false)
+      acpCwdSummary(session.workingDirectory),
+    _aiSessionWhenLabel(session),
+  ].where((part) => part.isNotEmpty).toList();
+  if (_aiSessionTitle(session) == null && session.sessionId.isNotEmpty) {
+    if (parts.isEmpty) return _aiSessionShortId(session);
+    parts.add(_aiSessionShortId(session));
   }
-  return updated.isNotEmpty ? updated : session.toolName;
+  return parts.isEmpty ? session.toolName : parts.join(' · ');
 }
 
-/// Dialog for picking one of a provider's recent sessions.
-class AiSessionPickerDialog extends StatefulWidget {
-  /// Creates a new [AiSessionPickerDialog].
-  const AiSessionPickerDialog({
+String _aiSessionRowKey(ToolSessionInfo session) =>
+    '${session.toolName}\u0000${session.sessionId}';
+
+/// Folds a newer discovery result into the rows already on screen.
+///
+/// Rows keep the position they were first shown at: a later emission that only
+/// fills in titles or reorders by a refreshed timestamp must not move a row
+/// the user is about to tap. Sessions the sheet has not shown yet are placed
+/// below every shown row that precedes them in [incoming]. Rows missing from
+/// [incoming] stay unless [prune] is set, because a partial emission can list
+/// fewer sessions than the one before it.
+///
+/// `shifted` reports whether a row already on screen moved, meaning one was
+/// inserted above it or removed.
+@visibleForTesting
+({List<ToolSessionInfo> rows, bool shifted}) mergeAiSessionRows(
+  List<ToolSessionInfo> shown,
+  List<ToolSessionInfo> incoming, {
+  required bool prune,
+}) {
+  final incomingByKey = <String, ToolSessionInfo>{
+    for (final session in incoming) _aiSessionRowKey(session): session,
+  };
+  var shifted = false;
+  final rows = <ToolSessionInfo>[];
+  for (final session in shown) {
+    final fresh = incomingByKey[_aiSessionRowKey(session)];
+    if (fresh != null) {
+      rows.add(fresh);
+    } else if (prune) {
+      shifted = true;
+    } else {
+      rows.add(session);
+    }
+  }
+  final placed = {for (final session in rows) _aiSessionRowKey(session)};
+  var anchor = -1;
+  for (final session in incoming) {
+    final key = _aiSessionRowKey(session);
+    if (placed.contains(key)) {
+      // The lowest row seen so far: the screen order can differ from
+      // [incoming], and a new row must not land between two shown ones that
+      // both precede it.
+      anchor = math.max(
+        anchor,
+        rows.indexWhere((row) => _aiSessionRowKey(row) == key),
+      );
+      continue;
+    }
+    anchor += 1;
+    if (anchor < rows.length) shifted = true;
+    rows.insert(anchor, session);
+    placed.add(key);
+  }
+  return (rows: rows, shifted: shifted && shown.isNotEmpty);
+}
+
+/// Sheet content for picking one of a provider's recent sessions.
+class AiSessionPickerSheet extends StatefulWidget {
+  /// Creates a new [AiSessionPickerSheet].
+  const AiSessionPickerSheet({
     required this.toolName,
     required this.loadSessions,
     this.initialMaxSessions = 12,
     this.sessionFetchStep = 12,
     this.onSessionLongPress,
+    this.longPressHint,
+    this.currentSessionId,
+    this.title,
     super.key,
   });
 
@@ -496,22 +624,47 @@ class AiSessionPickerDialog extends StatefulWidget {
   /// Called when a session is held for a one-off launch-mode choice.
   final ValueChanged<ToolSessionInfo>? onSessionLongPress;
 
+  /// One quiet line saying what holding a row does.
+  final String? longPressHint;
+
+  /// The session already open where the picker was summoned, if any.
+  final String? currentSessionId;
+
+  /// Header text. Defaults to "Resume" plus the tool name and "session".
+  final String? title;
+
   @override
-  State<AiSessionPickerDialog> createState() => _AiSessionPickerDialogState();
+  State<AiSessionPickerSheet> createState() => _AiSessionPickerSheetState();
 }
 
-class _AiSessionPickerDialogState extends State<AiSessionPickerDialog> {
+class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
   static const _loadMoreScrollThreshold = 240.0;
 
+  /// Below this many rows a filter is more chrome than help.
+  static const _filterThreshold = 8;
+
+  /// How long taps are ignored after rows moved under the finger.
+  static const _shiftTapGuard = Duration(milliseconds: 350);
+
+  static const _placeholderRowCount = 6;
+
   final ScrollController _scrollController = ScrollController();
+  final TextEditingController _filterController = TextEditingController();
+  final _titleLines = _TitleLineCache();
+  final _headerKey = GlobalKey();
   StreamSubscription<DiscoveredSessionsResult>? _subscription;
-  List<ToolSessionInfo>? _sessions;
+  Timer? _shiftGuardTimer;
+  List<ToolSessionInfo> _rows = const <ToolSessionInfo>[];
+  List<ToolSessionInfo>? _latest;
   String? _error;
+  var _incomplete = false;
+  String _query = '';
   late int _maxSessions;
   int _loadGeneration = 0;
   bool _isLoading = false;
-  bool _hasFailure = false;
   bool _canLoadMore = false;
+  bool _showFilter = false;
+  bool _rowsAwaitLayout = false;
 
   @override
   void initState() {
@@ -523,7 +676,9 @@ class _AiSessionPickerDialogState extends State<AiSessionPickerDialog> {
 
   @override
   void dispose() {
+    _shiftGuardTimer?.cancel();
     _scrollController.dispose();
+    _filterController.dispose();
     unawaited(_subscription?.cancel());
     super.dispose();
   }
@@ -537,8 +692,9 @@ class _AiSessionPickerDialogState extends State<AiSessionPickerDialog> {
     setState(() {
       _isLoading = true;
       _error = null;
-      _hasFailure = false;
+      _incomplete = false;
       _canLoadMore = false;
+      _latest = null;
     });
 
     _subscription = widget
@@ -547,17 +703,16 @@ class _AiSessionPickerDialogState extends State<AiSessionPickerDialog> {
           (result) {
             if (!mounted || loadGeneration != _loadGeneration) return;
             setState(() {
-              _sessions = result.sessions;
-              _hasFailure = result.hasFailures;
+              _latest = result.sessions;
               _error = result.failureMessage;
+              _incomplete = result.isIncomplete;
+              _applyRows(result.sessions, prune: false);
             });
           },
           onError: (Object _) {
             if (!mounted || loadGeneration != _loadGeneration) return;
             setState(() {
-              _sessions ??= const <ToolSessionInfo>[];
-              _hasFailure = true;
-              _error = 'Could not load recent AI sessions.';
+              _error = 'Couldn’t load sessions. Check the connection.';
               _isLoading = false;
               _canLoadMore = false;
             });
@@ -565,192 +720,710 @@ class _AiSessionPickerDialogState extends State<AiSessionPickerDialog> {
           },
           onDone: () {
             if (!mounted || loadGeneration != _loadGeneration) return;
-            final sessions = _sessions ?? const <ToolSessionInfo>[];
+            final latest = _latest;
             setState(() {
+              // A failed refresh keeps what was already listed.
+              if (latest != null && _error == null) {
+                _applyRows(latest, prune: true);
+              }
               _isLoading = false;
-              _canLoadMore = !_hasFailure && sessions.length >= _maxSessions;
+              _canLoadMore =
+                  _error == null && (latest?.length ?? 0) >= _maxSessions;
             });
             _subscription = null;
+            // Until the new rows are laid out the scroll extent still
+            // describes the shorter list, and a drag in that gap would read
+            // as reaching the end again.
+            _rowsAwaitLayout = true;
+            WidgetsBinding.instance.addPostFrameCallback(
+              (_) => _rowsAwaitLayout = false,
+            );
           },
           cancelOnError: true,
         );
   }
 
+  void _applyRows(List<ToolSessionInfo> incoming, {required bool prune}) {
+    final merged = mergeAiSessionRows(_rows, incoming, prune: prune);
+    _rows = merged.rows;
+    if (_rows.length >= _filterThreshold) _showFilter = true;
+    if (merged.shifted) {
+      _shiftGuardTimer?.cancel();
+      _shiftGuardTimer = Timer(_shiftTapGuard, () => _shiftGuardTimer = null);
+    }
+  }
+
   void _loadMore() {
     if (_isLoading) return;
-    setState(() => _maxSessions += widget.sessionFetchStep);
+    // Marked as loading here, not when the load starts a microtask later: two
+    // scroll updates in one frame would otherwise each ask for more.
+    setState(() {
+      _maxSessions += widget.sessionFetchStep;
+      _isLoading = true;
+      _canLoadMore = false;
+    });
     unawaited(_loadSessions());
   }
 
   void _maybeLoadMoreForScrollPosition() {
-    if (_isLoading || !_canLoadMore || !_scrollController.hasClients) return;
+    if (_isLoading || _rowsAwaitLayout || !_canLoadMore) return;
+    if (!_scrollController.hasClients) return;
     if (_scrollController.position.extentAfter <= _loadMoreScrollThreshold) {
       _loadMore();
     }
   }
 
+  void _setQuery(String value) {
+    if (value == _query) return;
+    setState(() => _query = value);
+    // Start the matches right under the filter, not wherever the longer list
+    // had been scrolled to.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollController.hasClients) return;
+      final headerHeight = _headerKey.currentContext?.size?.height ?? 0;
+      final position = _scrollController.position;
+      if (position.pixels > headerHeight) {
+        position.jumpTo(math.min(headerHeight, position.maxScrollExtent));
+      }
+    });
+  }
+
+  void _clearFilter() {
+    _filterController.clear();
+    _setQuery('');
+  }
+
+  bool _isCurrent(ToolSessionInfo session) =>
+      widget.currentSessionId != null &&
+      session.sessionId == widget.currentSessionId;
+
+  void _pick(ToolSessionInfo session) {
+    if (_shiftGuardTimer != null) return;
+    Navigator.of(context).pop(session);
+  }
+
+  void _hold(ToolSessionInfo session) {
+    if (_shiftGuardTimer != null) return;
+    widget.onSessionLongPress!(session);
+    Navigator.of(context).pop();
+  }
+
+  List<ToolSessionInfo> _filteredRows() {
+    final tokens = _query
+        .toLowerCase()
+        .split(RegExp(r'\s+'))
+        .where((token) => token.isNotEmpty)
+        .toList(growable: false);
+    if (tokens.isEmpty) return _rows;
+    return [
+      for (final session in _rows)
+        if (_matches(session, tokens)) session,
+    ];
+  }
+
+  static bool _matches(ToolSessionInfo session, List<String> tokens) {
+    final haystack =
+        '${session.summary ?? ''}\n${session.workingDirectory ?? ''}\n'
+                '${session.sessionId}'
+            .toLowerCase();
+    return tokens.every(haystack.contains);
+  }
+
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final sessions = _sessions ?? const <ToolSessionInfo>[];
-    final hasSessions = sessions.isNotEmpty;
-    final maxDialogHeight = MediaQuery.sizeOf(context).height * 0.6;
-
-    return AlertDialog(
-      title: Text(
-        widget.toolName,
-        style: FluttyTheme.displayMono(
-          fontSize: 18,
-          color: theme.colorScheme.onSurface,
-        ),
+    final mediaQuery = MediaQuery.of(context);
+    final keyboardInset = mediaQuery.viewInsets.bottom;
+    return AnimatedPadding(
+      duration: const Duration(milliseconds: 150),
+      curve: Curves.easeOutCubic,
+      padding: EdgeInsets.only(bottom: keyboardInset),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          // A fixed height: a sheet that grew with each emission would move
+          // every row while the list is still filling in.
+          final preferred = math.max(mediaQuery.size.height * 0.68, 360);
+          final available = constraints.hasBoundedHeight
+              ? constraints.maxHeight
+              : preferred.toDouble();
+          return SizedBox(
+            height: math.min(preferred.toDouble(), available),
+            child: _buildContent(context, mediaQuery),
+          );
+        },
       ),
-      contentPadding: const EdgeInsets.fromLTRB(0, 12, 0, 0),
-      content: hasSessions
-          ? SizedBox(
-              width: double.maxFinite,
-              height: maxDialogHeight,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (_error != null)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                      child: Text(
-                        _error!,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.error,
+    );
+  }
+
+  Widget _buildContent(BuildContext context, MediaQueryData mediaQuery) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    // Shown while loading too, so it is already in place when rows arrive.
+    final hint =
+        widget.onSessionLongPress == null || (_rows.isEmpty && !_isLoading)
+        ? null
+        : widget.longPressHint;
+    final rows = _filteredRows();
+    final refreshFailed = _error != null && _rows.isNotEmpty;
+    // The host stopped answering part-way: the rows are real, but a session
+    // the user is looking for may not be among them.
+    final listCutShort =
+        !refreshFailed && !_isLoading && _incomplete && _rows.isNotEmpty;
+    final showsNotice = refreshFailed || listCutShort;
+    final safeBottom = mediaQuery.padding.bottom;
+    final sheetColor =
+        theme.bottomSheetTheme.backgroundColor ??
+        colorScheme.surfaceContainerLow;
+
+    // Everything above the rows scrolls with them, so large text or an open
+    // keyboard costs rows instead of overflowing; only the filter stays put.
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Expanded(
+          child: Scrollbar(
+            controller: _scrollController,
+            child: CustomScrollView(
+              controller: _scrollController,
+              slivers: [
+                SliverToBoxAdapter(
+                  child: Column(
+                    key: _headerKey,
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(
+                          FluttyTheme.spacingMd,
+                          0,
+                          FluttyTheme.spacingMd,
+                          FluttyTheme.spacingSm,
                         ),
+                        child: _buildHeader(theme),
                       ),
-                    ),
-                  Expanded(
-                    child: Scrollbar(
-                      child: ListView.separated(
-                        controller: _scrollController,
-                        itemCount: sessions.length,
-                        separatorBuilder: (_, _) => const Divider(height: 1),
-                        itemBuilder: (context, index) => _AiSessionPickerTile(
-                          session: sessions[index],
-                          onTap: () =>
-                              Navigator.of(context).pop(sessions[index]),
-                          onLongPress: widget.onSessionLongPress == null
-                              ? null
-                              : () {
-                                  widget.onSessionLongPress!(sessions[index]);
-                                  Navigator.of(context).pop();
-                                },
+                      if (hint != null)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(
+                            FluttyTheme.spacingMd,
+                            0,
+                            FluttyTheme.spacingMd,
+                            FluttyTheme.spacingSm,
+                          ),
+                          child: Text(
+                            hint,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: colorScheme.onSurfaceVariant,
+                            ),
+                          ),
                         ),
+                    ],
+                  ),
+                ),
+                if (_showFilter || _query.isNotEmpty)
+                  PinnedHeaderSliver(
+                    child: ColoredBox(
+                      color: sheetColor,
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(
+                          FluttyTheme.spacingMd,
+                          FluttyTheme.spacingXs,
+                          FluttyTheme.spacingMd,
+                          FluttyTheme.spacingSm,
+                        ),
+                        child: _buildFilterField(theme),
                       ),
                     ),
                   ),
-                  if (_isLoading)
-                    const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 12),
-                      child: SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator.adaptive(
-                          strokeWidth: 2,
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            )
-          : ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 420),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 24,
-                  vertical: 12,
-                ),
-                child: _buildEmptyContent(theme),
-              ),
+                _buildBody(theme, rows, showsNotice ? 0 : safeBottom),
+              ],
             ),
-      actions: [
-        if (!_isLoading && !hasSessions)
-          TextButton(
-            onPressed: () => unawaited(_loadSessions()),
-            child: const Text('Retry'),
           ),
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
         ),
+        if (showsNotice)
+          _buildRefreshNotice(
+            theme,
+            safeBottom,
+            refreshFailed
+                ? 'Couldn’t refresh. This list may be out of date.'
+                : 'The host answered slowly. Some sessions may be missing.',
+          ),
       ],
     );
   }
 
-  Widget _buildEmptyContent(ThemeData theme) {
+  Widget _buildBody(
+    ThemeData theme,
+    List<ToolSessionInfo> rows,
+    double bottomInset,
+  ) {
+    if (rows.isNotEmpty) return _buildRows(rows, bottomInset);
+    if (_rows.isNotEmpty) {
+      return _buildFilling(
+        bottomInset,
+        BrandEmptyState(
+          title: 'no matches',
+          message: 'No session here matches “${_query.trim()}”.',
+          primaryLabel: 'Clear filter',
+          primaryIcon: Icons.filter_list_off,
+          onPrimary: _clearFilter,
+        ),
+      );
+    }
     if (_isLoading) {
-      return const Center(
-        child: SizedBox(
-          width: 20,
-          height: 20,
-          child: CircularProgressIndicator.adaptive(strokeWidth: 2),
+      // Outlines of rows, so the sheet never opens blank.
+      return SliverToBoxAdapter(
+        child: Semantics(
+          label: 'Loading sessions',
+          child: ExcludeSemantics(
+            child: Column(
+              key: const ValueKey<String>('ai-session-picker-placeholders'),
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (var index = 0; index < _placeholderRowCount; index++)
+                  _AiSessionPlaceholderRow(index: index),
+              ],
+            ),
+          ),
         ),
       );
     }
-
-    if (_error != null) {
-      return Text(
-        _error!,
-        style: theme.textTheme.bodyMedium?.copyWith(
-          color: theme.colorScheme.error,
+    final colorScheme = theme.colorScheme;
+    if (_error case final error?) {
+      return _buildFilling(
+        bottomInset,
+        Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.error_outline, color: colorScheme.error, size: 28),
+            const SizedBox(height: FluttyTheme.spacingMd),
+            Text(
+              error,
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: colorScheme.onSurface,
+              ),
+            ),
+            const SizedBox(height: FluttyTheme.spacingMd),
+            OutlinedButton(
+              onPressed: () => unawaited(_loadSessions()),
+              child: const Text('Retry'),
+            ),
+          ],
         ),
       );
     }
+    return _buildFilling(
+      bottomInset,
+      BrandEmptyState(
+        title: 'no sessions yet',
+        message: '${widget.toolName} has nothing to pick up here.',
+        secondaryActions: [
+          BrandEmptyAction(
+            icon: Icons.refresh,
+            label: 'Refresh',
+            onTap: () => unawaited(_loadSessions()),
+          ),
+        ],
+      ),
+    );
+  }
 
-    return Text(
-      'No recent sessions found.',
-      style: theme.textTheme.bodyMedium?.copyWith(
-        color: theme.colorScheme.onSurfaceVariant,
+  /// Centers [child] in the space the rows would take.
+  Widget _buildFilling(double bottomInset, Widget child) => SliverFillRemaining(
+    hasScrollBody: false,
+    child: Padding(
+      padding: EdgeInsets.fromLTRB(
+        FluttyTheme.spacingLg,
+        FluttyTheme.spacingMd,
+        FluttyTheme.spacingLg,
+        FluttyTheme.spacingMd + bottomInset,
+      ),
+      child: Center(child: child),
+    ),
+  );
+
+  Widget _buildRows(List<ToolSessionInfo> rows, double bottomInset) {
+    final loadingMore = _isLoading && _maxSessions > widget.initialMaxSessions;
+    final hasFooter = loadingMore || _canLoadMore;
+    final indexByKey = <String, int>{
+      for (var index = 0; index < rows.length; index++)
+        _aiSessionRowKey(rows[index]): index,
+    };
+    final hold = widget.onSessionLongPress == null ? null : _hold;
+    return SliverPadding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      sliver: SliverList.builder(
+        itemCount: rows.length + (hasFooter ? 1 : 0),
+        findChildIndexCallback: (key) =>
+            key is ValueKey<String> ? indexByKey[key.value] : null,
+        itemBuilder: (context, index) {
+          if (index >= rows.length) {
+            return loadingMore
+                ? const ExcludeSemantics(
+                    child: _AiSessionPlaceholderRow(index: 0),
+                  )
+                : Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: FluttyTheme.spacingXs,
+                      ),
+                      child: TextButton(
+                        onPressed: _loadMore,
+                        child: const Text('Show older sessions'),
+                      ),
+                    ),
+                  );
+          }
+          final session = rows[index];
+          final isCurrent = _isCurrent(session);
+          return _AiSessionRow(
+            key: ValueKey<String>(_aiSessionRowKey(session)),
+            session: session,
+            isCurrent: isCurrent,
+            titleLines: _titleLines,
+            longPressHint: widget.longPressHint,
+            onTap: isCurrent ? null : () => _pick(session),
+            onLongPress: isCurrent || hold == null ? null : () => hold(session),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildHeader(ThemeData theme) {
+    final colorScheme = theme.colorScheme;
+    return Row(
+      children: [
+        AgentToolIcon(
+          toolName: widget.toolName,
+          color: colorScheme.onSurfaceVariant,
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Semantics(
+            header: true,
+            child: Text(
+              widget.title ?? 'Resume ${widget.toolName} session',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: FluttyTheme.displayMono(
+                fontSize: 18,
+                color: colorScheme.onSurface,
+              ),
+            ),
+          ),
+        ),
+        if (_isLoading) ...[
+          const SizedBox(width: FluttyTheme.spacingSm),
+          Semantics(
+            key: const ValueKey<String>('ai-session-picker-loading'),
+            liveRegion: true,
+            label: 'Loading sessions',
+            child: const CursorBlock(size: 16),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildFilterField(ThemeData theme) {
+    final colorScheme = theme.colorScheme;
+    return TextField(
+      key: const ValueKey<String>('ai-session-picker-filter'),
+      controller: _filterController,
+      onChanged: _setQuery,
+      textInputAction: TextInputAction.search,
+      autocorrect: false,
+      enableSuggestions: false,
+      style: theme.textTheme.bodyMedium?.copyWith(color: colorScheme.onSurface),
+      decoration: InputDecoration(
+        isDense: true,
+        hintText: 'Filter sessions',
+        hintStyle: theme.textTheme.bodyMedium?.copyWith(
+          color: colorScheme.onSurfaceVariant,
+        ),
+        contentPadding: const EdgeInsets.symmetric(vertical: 12),
+        prefixIcon: Icon(
+          Icons.search,
+          size: 20,
+          color: colorScheme.onSurfaceVariant,
+        ),
+        prefixIconConstraints: const BoxConstraints(
+          minWidth: 44,
+          minHeight: 44,
+        ),
+        // Always laid out, so the field keeps its height when it appears.
+        suffixIcon: Visibility(
+          visible: _query.isNotEmpty,
+          maintainSize: true,
+          maintainAnimation: true,
+          maintainState: true,
+          child: IconButton(
+            tooltip: 'Clear filter',
+            icon: const Icon(Icons.close, size: 18),
+            color: colorScheme.onSurfaceVariant,
+            style: IconButton.styleFrom(
+              minimumSize: const Size.square(44),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            onPressed: _clearFilter,
+          ),
+        ),
+        suffixIconConstraints: const BoxConstraints(
+          minWidth: 44,
+          minHeight: 44,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildRefreshNotice(
+    ThemeData theme,
+    double bottomInset,
+    String message,
+  ) {
+    final colorScheme = theme.colorScheme;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        border: Border(
+          top: BorderSide(color: colorScheme.outline.withValues(alpha: 0.4)),
+        ),
+      ),
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          FluttyTheme.spacingMd,
+          FluttyTheme.spacingXs,
+          FluttyTheme.spacingXs,
+          FluttyTheme.spacingXs + bottomInset,
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.error_outline, color: colorScheme.error, size: 18),
+            const SizedBox(width: FluttyTheme.spacingSm),
+            Expanded(
+              child: Semantics(
+                liveRegion: true,
+                child: Text(
+                  message,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colorScheme.onSurface,
+                  ),
+                ),
+              ),
+            ),
+            TextButton(
+              onPressed: _isLoading ? null : () => unawaited(_loadSessions()),
+              child: const Text('Retry'),
+            ),
+          ],
+        ),
       ),
     );
   }
 }
 
-class _AiSessionPickerTile extends StatelessWidget {
-  const _AiSessionPickerTile({
+/// Remembers how many lines each row's title first took.
+///
+/// A row whose title is replaced by a later emission keeps the height it was
+/// first laid out at; otherwise every row below it would move. A row is
+/// measured again when its width or the text scale changes.
+class _TitleLineCache {
+  final Map<String, (Object, int)> _lines = <String, (Object, int)>{};
+
+  int resolve(String rowKey, Object layout, int Function() measure) {
+    final cached = _lines[rowKey];
+    if (cached != null && cached.$1 == layout) return cached.$2;
+    final lines = measure();
+    _lines[rowKey] = (layout, lines);
+    return lines;
+  }
+}
+
+class _AiSessionRow extends StatelessWidget {
+  const _AiSessionRow({
     required this.session,
+    required this.isCurrent,
+    required this.titleLines,
     required this.onTap,
-    this.onLongPress,
+    required this.onLongPress,
+    this.longPressHint,
+    super.key,
   });
 
+  static const _maxTitleLines = 2;
+
   final ToolSessionInfo session;
-  final VoidCallback onTap;
+  final bool isCurrent;
+  final _TitleLineCache titleLines;
+  final VoidCallback? onTap;
   final VoidCallback? onLongPress;
+  final String? longPressHint;
+
+  String _semanticLabel(String title) {
+    final directory = session.workingDirectory?.trim() ?? '';
+    final folder = directory
+        .split('/')
+        .where((segment) => segment.isNotEmpty)
+        .lastOrNull;
+    final when = _aiSessionWhenLabel(session);
+    return [
+      title,
+      if (folder != null) 'in $folder',
+      if (when.isNotEmpty) when,
+      if (isCurrent) 'current session',
+    ].join(', ');
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final sessionTitle = _aiSessionTitle(session);
+    final title = sessionTitle ?? 'Untitled session';
+    final muted = colorScheme.onSurfaceVariant;
+    final titleStyle = (theme.textTheme.bodyMedium ?? const TextStyle())
+        .copyWith(
+          fontSize: 15,
+          height: 1.3,
+          fontWeight: FontWeight.w500,
+          color: sessionTitle == null || isCurrent
+              ? muted
+              : colorScheme.onSurface,
+        );
+    final metaStyle = FluttyTheme.monoStyle.copyWith(
+      fontSize: 12,
+      height: 1.3,
+      color: muted,
+    );
+    final textScaler = MediaQuery.textScalerOf(context);
+    // Large text leaves no room for a label beside the title.
+    final trailingMarker = textScaler.scale(12) <= 16;
 
-    return ListTile(
-      dense: true,
-      visualDensity: VisualDensity.compact,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
-      horizontalTitleGap: 12,
-      minLeadingWidth: 20,
-      leading: AgentToolIcon(
-        toolName: session.toolName,
-        color: theme.colorScheme.primary,
-      ),
-      title: Text(
-        session.summary ?? session.sessionId,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: FluttyTheme.monoStyle.copyWith(
-          fontSize: 13,
-          color: theme.colorScheme.onSurface,
-        ),
-      ),
-      subtitle: Text(
-        aiSessionSubtitle(session),
-        style: theme.textTheme.bodySmall?.copyWith(
-          color: theme.colorScheme.onSurfaceVariant,
-        ),
-      ),
+    return Semantics(
+      container: true,
+      button: true,
+      enabled: onTap != null,
+      selected: isCurrent,
+      label: _semanticLabel(title),
       onTap: onTap,
       onLongPress: onLongPress,
+      onLongPressHint: onLongPress == null ? null : longPressHint,
+      child: ExcludeSemantics(
+        child: InkWell(
+          onTap: onTap,
+          onLongPress: onLongPress,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 56),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: FluttyTheme.spacingMd,
+                vertical: 10,
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        LayoutBuilder(
+                          builder: (context, constraints) {
+                            final painter = TextPainter(
+                              text: TextSpan(text: title, style: titleStyle),
+                              textDirection: Directionality.of(context),
+                              textScaler: textScaler,
+                              maxLines: _maxTitleLines,
+                            )..layout(maxWidth: constraints.maxWidth);
+                            final lineHeight = painter.preferredLineHeight;
+                            final lines = titleLines.resolve(
+                              _aiSessionRowKey(session),
+                              (constraints.maxWidth, textScaler),
+                              () => painter.computeLineMetrics().length.clamp(
+                                1,
+                                _maxTitleLines,
+                              ),
+                            );
+                            painter.dispose();
+                            return SizedBox(
+                              height: lineHeight * lines,
+                              child: Align(
+                                alignment: AlignmentDirectional.topStart,
+                                child: Text(
+                                  title,
+                                  maxLines: lines,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: titleStyle,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          isCurrent && !trailingMarker
+                              ? 'current · ${aiSessionSubtitle(session)}'
+                              : aiSessionSubtitle(session),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: metaStyle,
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (isCurrent && trailingMarker) ...[
+                    const SizedBox(width: FluttyTheme.spacingMd),
+                    Text('current', style: metaStyle),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// A still outline of a row, shown before any session is known.
+class _AiSessionPlaceholderRow extends StatelessWidget {
+  const _AiSessionPlaceholderRow({required this.index});
+
+  static const _titleWidths = <double>[0.72, 0.5, 0.84, 0.6, 0.78, 0.44];
+
+  final int index;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = Theme.of(context).colorScheme.onSurface
+        .withValues(alpha: 0.08);
+    Widget bar(double widthFactor, double height) => FractionallySizedBox(
+      widthFactor: widthFactor,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: color,
+          borderRadius: BorderRadius.circular(4),
+        ),
+        child: SizedBox(height: height),
+      ),
+    );
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 56),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: FluttyTheme.spacingMd,
+          vertical: 13,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            bar(_titleWidths[index % _titleWidths.length], 13),
+            const SizedBox(height: 8),
+            bar(0.3, 9),
+          ],
+        ),
+      ),
     );
   }
 }
