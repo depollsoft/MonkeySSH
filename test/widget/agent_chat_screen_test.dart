@@ -643,7 +643,9 @@ void main() {
         isNot(AcpChatTypography.monoStyleOf(selectorContext).fontFamily),
       );
       expect(modelLabel.style?.fontSize, 12);
-      expect(modelLabel.style?.height, 1.15);
+      // Inter's own line is about 1.21 em; a shorter one clips descenders once
+      // the label is ellipsized.
+      expect(modelLabel.style?.height, greaterThanOrEqualTo(1.3));
       expect(modelLabel.style?.fontWeight, FontWeight.w600);
       expect(MediaQuery.of(selectorContext).textScaler.scale(14), 14);
 
