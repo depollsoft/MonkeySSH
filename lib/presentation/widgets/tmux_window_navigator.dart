@@ -1297,66 +1297,70 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
 
             // Scrollable popup content
             Flexible(
-              child: ListView(
-                shrinkWrap: true,
-                children: [
-                  if (_isLoadingWindows)
-                    const Padding(
-                      padding: EdgeInsets.all(24),
-                      child: Center(
-                        child: CircularProgressIndicator.adaptive(),
+              child: Material(
+                type: MaterialType.transparency,
+                clipBehavior: Clip.hardEdge,
+                child: ListView(
+                  shrinkWrap: true,
+                  children: [
+                    if (_isLoadingWindows)
+                      const Padding(
+                        padding: EdgeInsets.all(24),
+                        child: Center(
+                          child: CircularProgressIndicator.adaptive(),
+                        ),
+                      )
+                    else if (_error != null)
+                      Padding(
+                        padding: const EdgeInsets.all(FluttyTheme.spacingMd),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Could not load $_muxLabel windows.',
+                              style: TextStyle(color: theme.colorScheme.error),
+                            ),
+                            const SizedBox(height: FluttyTheme.spacingSm),
+                            OutlinedButton.icon(
+                              onPressed: () => unawaited(_windowLoader.load()),
+                              icon: const Icon(Icons.refresh, size: 18),
+                              label: const Text('Retry'),
+                            ),
+                          ],
+                        ),
+                      )
+                    else if (_windows != null && _windows!.isNotEmpty)
+                      ..._windows!.map(_buildWindowTile),
+                    if (widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
+                        (_windows?.isNotEmpty ?? false))
+                      _buildMonkeyMuxShortcutHint(theme),
+                    if (widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux)
+                      _buildNativeAcpSessionSection(theme),
+                    const Divider(height: 1),
+                    // New Window button
+                    ListTile(
+                      visualDensity: _tmuxNavigatorDenseVisualDensity,
+                      minTileHeight: 42,
+                      contentPadding: _tmuxNavigatorTilePadding,
+                      horizontalTitleGap: 12,
+                      minLeadingWidth: 20,
+                      leading: Icon(
+                        Icons.add_circle_outline,
+                        color: theme.colorScheme.primary,
+                        size: 18,
                       ),
-                    )
-                  else if (_error != null)
-                    Padding(
-                      padding: const EdgeInsets.all(FluttyTheme.spacingMd),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Could not load $_muxLabel windows.',
-                            style: TextStyle(color: theme.colorScheme.error),
-                          ),
-                          const SizedBox(height: FluttyTheme.spacingSm),
-                          OutlinedButton.icon(
-                            onPressed: () => unawaited(_windowLoader.load()),
-                            icon: const Icon(Icons.refresh, size: 18),
-                            label: const Text('Retry'),
-                          ),
-                        ],
-                      ),
-                    )
-                  else if (_windows != null && _windows!.isNotEmpty)
-                    ..._windows!.map(_buildWindowTile),
-                  if (widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
-                      (_windows?.isNotEmpty ?? false))
-                    _buildMonkeyMuxShortcutHint(theme),
-                  if (widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux)
-                    _buildNativeAcpSessionSection(theme),
-                  const Divider(height: 1),
-                  // New Window button
-                  ListTile(
-                    visualDensity: _tmuxNavigatorDenseVisualDensity,
-                    minTileHeight: 42,
-                    contentPadding: _tmuxNavigatorTilePadding,
-                    horizontalTitleGap: 12,
-                    minLeadingWidth: 20,
-                    leading: Icon(
-                      Icons.add_circle_outline,
-                      color: theme.colorScheme.primary,
-                      size: 18,
+                      title: const Text('New window'),
+                      dense: true,
+                      onTap: () => unawaited(_showNewWindowPicker()),
                     ),
-                    title: const Text('New window'),
-                    dense: true,
-                    onTap: () => unawaited(_showNewWindowPicker()),
-                  ),
-                  const Divider(height: 1),
-                  if (widget.isProUser)
-                    _buildRecentSessionsSection(theme)
-                  else
-                    _buildRecentSessionsUpgrade(theme),
-                  const SizedBox(height: 8),
-                ],
+                    const Divider(height: 1),
+                    if (widget.isProUser)
+                      _buildRecentSessionsSection(theme)
+                    else
+                      _buildRecentSessionsUpgrade(theme),
+                    const SizedBox(height: 8),
+                  ],
+                ),
               ),
             ),
           ],

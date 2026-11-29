@@ -907,6 +907,78 @@ void registerTmuxWindowNavigatorTests() {
             .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
       });
 
+      testWidgets('scrolling a selected window keeps its ink below the handle', (
+        tester,
+      ) async {
+        final windows = List.generate(
+          20,
+          (i) => TmuxWindow(index: i, name: 'Window $i', isActive: i == 0),
+        );
+        when(() => tmuxService.listWindows(session, 'main'))
+            .thenAnswer((_) async => windows);
+        when(() => tmuxService.prefetchInstalledAgentTools(session))
+            .thenAnswer((_) async {});
+        const barKey = ValueKey('bar-paint');
+        final database = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(database.close);
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              databaseProvider.overrideWithValue(database),
+              tmuxServiceProvider.overrideWithValue(tmuxService),
+              localNotificationServiceProvider.overrideWithValue(
+                _RecordingNotifications(),
+              ),
+              hostNotificationPrefsProvider.overrideWith(
+                (ref, hostId) => Stream.value(const HostNotificationPrefs()),
+              ),
+              agentLaunchPresetServiceProvider.overrideWithValue(presetService),
+            ],
+            child: MaterialApp(
+              home: Scaffold(
+                body: RepaintBoundary(
+                  key: barKey,
+                  child: Consumer(
+                    builder: (context, ref, _) =>
+                        buildTmuxExpandableBarTestHost(
+                          ref: ref,
+                          session: session,
+                          remoteMultiplexerService: tmuxService,
+                        ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final bar = find.byKey(barKey);
+        final viewport = find.byKey(const ValueKey('tmux-window-list'));
+        final top = tester.getTopLeft(viewport) - tester.getTopLeft(bar);
+        final x = tester.getSize(viewport).width ~/ 2;
+        // Sample clear space on either side of the fixed handle/list boundary.
+        Future<(int, int)> backgroundPixels() async {
+          final image = await captureImage(tester.element(bar));
+          try {
+            final bytes = (await image.toByteData())!;
+            int pixel(int y) => bytes.getUint32((image.width * y + x) * 4);
+            return (pixel(top.dy.round() - 4), pixel(top.dy.round() + 4));
+          } finally {
+            image.dispose();
+          }
+        }
+
+        final before = await tester.runAsync(backgroundPixels);
+        expect(before!.$1, isNot(before.$2));
+        final row = find.byKey(const ValueKey('monkeymux-window-0'));
+        Scrollable.of(tester.element(row)).position
+            .jumpTo(tester.getSize(row).height / 2);
+        await tester.pumpAndSettle();
+        expect(tester.getRect(row).top, lessThan(tester.getRect(viewport).top));
+        expect(await tester.runAsync(backgroundPixels), before);
+      });
+
       for (final delayedMethod in ['requestPermissions', 'show']) {
         for (final retirement in [
           'activation',

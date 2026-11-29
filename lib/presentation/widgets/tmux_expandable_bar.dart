@@ -1616,7 +1616,11 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                       : const Duration(milliseconds: 300),
                   curve: Curves.easeOutCubic,
                   height: contentHeight,
-                  child: ClipRect(
+                  // ListTile paints its selection on the nearest Material.
+                  // Keep that ink inside the animated list bounds.
+                  child: Material(
+                    type: MaterialType.transparency,
+                    clipBehavior: Clip.hardEdge,
                     child: Offstage(
                       offstage: contentHeight <= 0,
                       child: _withKeyboardNavigation(_buildWindowList(theme)),
@@ -1661,9 +1665,13 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
               Expanded(
                 // An IndexedStack also lays out hidden rows at the rail's
                 // collapsed width, which is too narrow for expanded ListTiles.
-                child: _showsExpandedSidebarContent
-                    ? _withKeyboardNavigation(_buildWindowList(theme))
-                    : _buildCollapsedSidebarWindowRail(theme),
+                child: Material(
+                  type: MaterialType.transparency,
+                  clipBehavior: Clip.hardEdge,
+                  child: _showsExpandedSidebarContent
+                      ? _withKeyboardNavigation(_buildWindowList(theme))
+                      : _buildCollapsedSidebarWindowRail(theme),
+                ),
               ),
             ],
           ),
