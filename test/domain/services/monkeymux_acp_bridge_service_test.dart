@@ -548,8 +548,8 @@ void main() {
     },
   );
 
-  test('ACP providers get a TERM_PROGRAM so agy skips its DA2 probe', () {
-    const argv = ['npx', '--yes', '--prefer-offline', 'agy-acp@0.5.2'];
+  test('ACP providers inherit or default TERM_PROGRAM', () {
+    const argv = ['agy', 'acp'];
     // A value from the user's profile wins; the default is set only when
     // TERM_PROGRAM is missing, and it lands before the exec.
     const preamble =
@@ -567,7 +567,7 @@ void main() {
       expect(posix, contains(preamble));
       expect(
         posix.indexOf(preamble),
-        lessThan(posix.indexOf("exec 'npx' '--yes'")),
+        lessThan(posix.indexOf("exec 'agy' 'acp'")),
       );
     }
     final windows = decodeEncodedPowerShell(

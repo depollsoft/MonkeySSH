@@ -515,6 +515,7 @@ class _FakeConnector implements AcpBridgeConnector {
   final AcpHostCapabilityBinding? capabilityBinding;
 
   final List<String> startedBridges = <String>[];
+  List<String>? lastLaunchArgv;
   final List<String> stoppedBridges = <String>[];
   final Set<String> availableBridges = <String>{};
   final Map<String, _FakeAcpServer> servers = <String, _FakeAcpServer>{};
@@ -550,6 +551,7 @@ class _FakeConnector implements AcpBridgeConnector {
   }) async {
     if (startError case final error?) throw error;
     final bridgeId = 'bridge-${++_bridgeCounter}';
+    lastLaunchArgv = launchArgv;
     startedBridges.add(bridgeId);
     availableBridges.add(bridgeId);
     if (startGate != null) await startGate;
@@ -2558,6 +2560,40 @@ void registerDomainServicesAcpSessionManagerTests() {
           );
         },
       );
+
+      for (final (savedId, expectedId) in [
+        ('adapter-id', 'conversation-id'),
+        ('native-id', 'native-id'),
+        ('empty-adapter-id', 'session-1'),
+      ]) {
+        test('Antigravity reopens $savedId with the built-in server', () async {
+          final fs = _FakeCapabilityFileSystem();
+          fs.files['.agy-acp-state/sessions.json'] = Uint8List.fromList(
+            utf8.encode(
+              '{"sessions":{"adapter-id":{"conversationId":"conversation-id"},"empty-adapter-id":{"conversationId":null}}}',
+            ),
+          );
+          final remote = _FakeConnector(
+            capabilityBinding: AcpHostCapabilityBinding(
+              fileSystem: fs,
+              terminalExecutor: _FakeCapabilityTerminalExecutor(),
+            ),
+          );
+          final restored = buildManagerWith(remote);
+          final result = await restored.reconnectSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.antigravity,
+            bridgeId: 'expired-bridge',
+            acpSessionId: savedId,
+            cwd: '/repo',
+          );
+          expect(
+            (result as AcpSessionLaunchStarted).key.acpSessionId,
+            expectedId,
+          );
+          expect(remote.lastLaunchArgv, ['agy', 'acp']);
+        });
+      }
 
       test('resume after helper upgrade recreates an expired bridge and keeps the ACP session id', () async {
         final key = await startCopilot();

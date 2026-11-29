@@ -1,9 +1,11 @@
 import 'dart:async';
 
+import '../models/acp_provider.dart';
 import '../models/acp_writer_lease.dart';
 import '../models/monkeymux_acp_bridge.dart';
 import 'acp_client.dart';
 import 'acp_client_capability_service.dart';
+import 'acp_executable_probe.dart';
 import 'acp_json_rpc_connection.dart';
 import 'monkeymux_acp_bridge_service.dart';
 import 'monkeymux_installer_service.dart';
@@ -185,11 +187,22 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
     MonkeyMuxInstallConfirmation? confirmInstall,
   }) async {
     final session = await _sessionResolver(hostId);
+    // Restoring an expired bridge can supply the default command without
+    // going through the new-window executable picker.
+    final command =
+        providerId == AcpBuiltinProviderIds.antigravity &&
+            launchArgv.firstOrNull ==
+                acpAntigravityProvider.launchCommand.executable
+        ? [
+            await resolveAntigravityAcpExecutable(session),
+            ...launchArgv.skip(1),
+          ]
+        : launchArgv;
     return _bridgeService.start(
       session: session,
       providerId: providerId,
       providerLabel: providerLabel,
-      launchArgv: launchArgv,
+      launchArgv: command,
       cwd: cwd,
       confirmInstall: confirmInstall,
     );

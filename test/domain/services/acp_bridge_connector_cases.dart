@@ -1,15 +1,20 @@
 // ignore_for_file: public_member_api_docs
 
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
+import 'package:monkeyssh/domain/services/acp_executable_probe.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
+import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/mocks.dart';
 
@@ -25,6 +30,64 @@ MonkeyMuxAcpBridgeService _unusedBridgeService() => MonkeyMuxAcpBridgeService(
 /// Registers tests from acp_bridge_connector_test.dart.
 void registerDomainServicesAcpBridgeConnectorTests() {
   group('acp_bridge_connector', () {
+    test(
+      'restoring Antigravity rejects an alias without built-in ACP',
+      () async {
+        final client = MockSshClient();
+        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+        final session = SshSession(
+          connectionId: 42,
+          hostId: 42,
+          client: client,
+          config: const SshConnectionConfig(
+            hostname: 'example.test',
+            port: 22,
+            username: 'dev',
+          ),
+        );
+        final commands = <String>[];
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((call) async {
+              final command = call.positionalArguments.single as String;
+              commands.add(command);
+              final output = command.contains('--help')
+                  ? '  login    Sign in'
+                  : 'antigravity-cli\u001f/opt/bin/antigravity-cli\n';
+              final channel = MockSSHSession();
+              when(() => channel.stdout).thenAnswer(
+                (_) => Stream.value(Uint8List.fromList(utf8.encode(output))),
+              );
+              when(() => channel.stderr)
+                  .thenAnswer((_) => const Stream.empty());
+              when(() => channel.done).thenAnswer((_) async {});
+              when(() => channel.exitCode).thenReturn(0);
+              return channel;
+            });
+        final connector = MonkeyMuxAcpBridgeConnector(
+          bridgeService: _unusedBridgeService(),
+          sessionResolver: (_) async => session,
+        );
+        await expectLater(
+          connector.startBridge(
+            hostId: 42,
+            providerId: AcpBuiltinProviderIds.antigravity,
+            providerLabel: 'Antigravity',
+            launchArgv: ['agy', 'acp'],
+            cwd: '/repo',
+          ),
+          throwsA(
+            isA<AntigravityAcpUnavailable>().having(
+              (e) => e.probeFailed,
+              'probeFailed',
+              false,
+            ),
+          ),
+        );
+        expect(commands, hasLength(2));
+        expect(commands.last, contains('/opt/bin/antigravity-cli'));
+        expect(commands.last, contains('--help'));
+      },
+    );
     testWidgets(
       'capability binding applies the configured terminal open limit',
       (tester) async {

@@ -31,7 +31,7 @@ abstract final class AcpBuiltinProviderIds {
   /// Cursor Agent's native ACP server.
   static const cursorAgent = '${acpBuiltinProviderIdPrefix}cursor-agent-acp';
 
-  /// Antigravity ACP adapter.
+  /// Antigravity CLI's built-in ACP server.
   static const antigravity = '${acpBuiltinProviderIdPrefix}antigravity-acp';
 
   /// Pi's standalone ACP adapter.
@@ -617,18 +617,13 @@ final acpAntigravityProvider = AcpBuiltinProvider(
   tool: AgentLaunchTool.antigravity,
   telemetryCategory: 'antigravity',
   label: 'Antigravity',
-  launchCommand: AcpLaunchCommand(
-    executable: 'npx',
-    arguments: const ['--yes', '--prefer-offline', 'agy-acp@0.5.2'],
-  ),
+  // The CLI's own prompt stays open while swarm workers run. The legacy
+  // adapter infers completion by polling the coordinator's conversation.
+  launchCommand: AcpLaunchCommand(executable: 'agy', arguments: const ['acp']),
   executableProbe: AcpExecutableProbe(
-    candidateExecutableNames: const ['agy-acp', 'antigravity-acp', 'npx'],
+    candidateExecutableNames: AgentLaunchTool.antigravity.candidateCommandNames,
   ),
   terminalAuthCommand: AcpLaunchCommand(executable: 'agy'),
-  adapterFallbackCommand: AcpLaunchCommand(
-    executable: 'npx',
-    arguments: const ['--yes', '--prefer-offline', 'agy-acp@0.5.2'],
-  ),
 );
 
 /// Built-in Hermes ACP provider.

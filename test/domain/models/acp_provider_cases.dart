@@ -130,14 +130,10 @@ void registerDomainModelsAcpProviderTests() {
         ]);
         expect(
           acpAntigravityProvider.executableProbe.candidateExecutableNames,
-          containsAll(['antigravity-acp', 'agy-acp', 'npx']),
+          AgentLaunchTool.antigravity.candidateCommandNames,
         );
-        expect(acpAntigravityProvider.launchCommand.argv, [
-          'npx',
-          '--yes',
-          '--prefer-offline',
-          'agy-acp@0.5.2',
-        ]);
+        expect(acpAntigravityProvider.launchCommand.argv, ['agy', 'acp']);
+        expect(acpAntigravityProvider.adapterFallbackCommand, isNull);
         expect(
           acpPiProvider.executableProbe.candidateExecutableNames,
           contains('pi-acp'),
