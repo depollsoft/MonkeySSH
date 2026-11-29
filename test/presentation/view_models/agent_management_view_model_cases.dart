@@ -46,7 +46,13 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
           onDiscovered: any(named: 'onDiscovered'),
         ),
       ).thenAnswer((_) async => runtimes);
-      when(() => service.readUsage(session, any())).thenAnswer((_) async => {});
+      when(
+        () => service.readUsage(
+          session,
+          any(),
+          forceRefresh: any(named: 'forceRefresh'),
+        ),
+      ).thenAnswer((_) async => {});
       model = AgentManagementViewModel(
         session: () {
           expect(
@@ -76,6 +82,39 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       if (model.mounted) model.dispose();
     });
 
+    test('only a requested refresh forces a usage read', () async {
+      model.initialize();
+      await pumpEventQueue();
+      verify(() => service.readUsage(session, any())).called(1);
+      await model.refresh();
+      await pumpEventQueue();
+      verify(() => service.readUsage(session, any(), forceRefresh: true))
+          .called(1);
+    });
+
+    test('a refresh that fails outright keeps the rows on screen', () async {
+      await model.refresh();
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer(
+        (_) async => [
+          for (final runtime in runtimes)
+            AgentRuntimeInfo(
+              definition: runtime.definition,
+              status: AgentRuntimeStatus.failed,
+              message: 'The host took too long to answer.',
+            ),
+        ],
+      );
+      await model.refresh();
+      expect(model.runtimes, runtimes);
+      expect(model.refreshError, 'The host took too long to answer.');
+      expect(model.refreshing, isFalse);
+    });
+
     test(
       'usage starts on discovery before version metadata completes',
       () async {
@@ -91,7 +130,13 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
               as void Function(List<AgentRuntimeInfo>))(runtimes);
           return metadata.future;
         });
-        when(() => service.readUsage(session, any())).thenAnswer((_) async {
+        when(
+          () => service.readUsage(
+            session,
+            any(),
+            forceRefresh: any(named: 'forceRefresh'),
+          ),
+        ).thenAnswer((_) async {
           usageStarted.complete();
           return {
             runtimes.first.definition.id: const AgentUsage(
@@ -110,7 +155,13 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
           AgentUsageStatus.available,
         );
         expect(model.refreshing, isFalse);
-        verify(() => service.readUsage(session, any())).called(1);
+        verify(
+          () => service.readUsage(
+            session,
+            any(),
+            forceRefresh: any(named: 'forceRefresh'),
+          ),
+        ).called(1);
       },
     );
 
@@ -292,7 +343,13 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       metadata.complete(runtimes);
       await refresh;
       expect(changes, 0);
-      verifyNever(() => service.readUsage(session, any()));
+      verifyNever(
+        () => service.readUsage(
+          session,
+          any(),
+          forceRefresh: any(named: 'forceRefresh'),
+        ),
+      );
     });
 
     test(

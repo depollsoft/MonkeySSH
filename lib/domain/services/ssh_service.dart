@@ -2200,15 +2200,18 @@ class SshService {
         final elapsed = Stopwatch()..start();
         for (var attempt = 1; ; attempt++) {
           final remaining = reconnectAfterDropWindow - elapsed.elapsed;
+          final lastAttempt = remaining < config.connectionTimeout;
           try {
             return await openEndpointSocket(
-              timeout: remaining < config.connectionTimeout
-                  ? remaining
-                  : config.connectionTimeout,
+              timeout: lastAttempt ? remaining : config.connectionTimeout,
             );
           } on Object catch (error) {
             if (error is! Exception && error is! SSHError) rethrow;
+            // An attempt cut short by the window used the rest of it. Its
+            // timer can fire a moment before the stopwatch agrees, which
+            // would otherwise start further attempts with no time left.
             if (error is SshConnectionCancelledException ||
+                (lastAttempt && error is TimeoutException) ||
                 (jumpClient?.isClosed ?? false) ||
                 reconnectAfterDropWindow - elapsed.elapsed <=
                     reconnectAfterDropRetryDelay) {

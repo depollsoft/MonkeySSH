@@ -110,8 +110,9 @@ class _PreviewManagement extends Fake implements AgentManagementService {
   @override
   Future<Map<String, AgentUsage>> readUsage(
     SshSession session,
-    List<AgentRuntimeInfo> runtimes,
-  ) async => {
+    List<AgentRuntimeInfo> runtimes, {
+    bool forceRefresh = false,
+  }) async => {
     for (final runtime in runtimes)
       runtime.definition.id: _sampleUsage(runtime.definition.id),
   };

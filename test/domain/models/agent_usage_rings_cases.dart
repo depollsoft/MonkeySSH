@@ -225,7 +225,7 @@ void registerDomainModelsAgentUsageRingsTests() {
           pi(
             snapshot(
               usage.windows,
-              checkedAt: now.subtract(const Duration(minutes: 6)),
+              checkedAt: now.subtract(const Duration(minutes: 11)),
             ),
             'anthropic',
           ),
@@ -233,7 +233,7 @@ void registerDomainModelsAgentUsageRingsTests() {
         );
         expect(
           agentUsageRefreshInterval(AgentLaunchTool.pi),
-          const Duration(minutes: 5),
+          const Duration(minutes: 10),
         );
       });
     });
@@ -472,7 +472,7 @@ void registerDomainModelsAgentUsageRingsTests() {
           project(
             snapshot(
               windows,
-              checkedAt: now.subtract(const Duration(minutes: 6)),
+              checkedAt: now.subtract(const Duration(minutes: 11)),
             ),
           ),
           isNull,

@@ -471,8 +471,8 @@ void registerWidgetAgentUsageRingsTests() {
         );
         expect(reader.calls, 1);
         expect(find.byType(SplitUsageRing), findsOneWidget);
-        reader.now = reader.now.add(const Duration(minutes: 5));
-        await tester.pump(const Duration(minutes: 5));
+        reader.now = reader.now.add(const Duration(minutes: 10));
+        await tester.pump(const Duration(minutes: 10));
         await tester.pumpAndSettle();
         expect(reader.calls, 2);
         for (final state in [
@@ -597,8 +597,8 @@ void registerWidgetAgentUsageRingsTests() {
         await pumpIcon(tester, reader, Billing(true), Preference(true));
         reader
           ..pending = Completer<AgentUsage?>()
-          ..now = reader.now.add(const Duration(minutes: 5, seconds: 1));
-        await tester.pump(const Duration(minutes: 5, seconds: 1));
+          ..now = reader.now.add(const Duration(minutes: 10, seconds: 1));
+        await tester.pump(const Duration(minutes: 10, seconds: 1));
         await tester.pumpAndSettle();
         expect(reader.calls, 2);
         expect(find.byType(SplitUsageRing), findsOneWidget);
@@ -622,8 +622,8 @@ void registerWidgetAgentUsageRingsTests() {
         await pumpIcon(tester, reader, Billing(true), Preference(true));
         reader
           ..pending = Completer<AgentUsage?>()
-          ..now = reader.now.add(const Duration(minutes: 5, seconds: 1));
-        await tester.pump(const Duration(minutes: 5, seconds: 1));
+          ..now = reader.now.add(const Duration(minutes: 10, seconds: 1));
+        await tester.pump(const Duration(minutes: 10, seconds: 1));
         await tester.pumpAndSettle();
         expect(find.byType(SplitUsageRing), findsOneWidget);
         expect(reader.calls, 2);
@@ -656,8 +656,8 @@ void registerWidgetAgentUsageRingsTests() {
     ) async {
       final reader = Reader();
       await pumpIcon(tester, reader, Billing(true), Preference(true));
-      reader.now = reader.now.add(const Duration(minutes: 5));
-      await tester.pump(const Duration(minutes: 5));
+      reader.now = reader.now.add(const Duration(minutes: 10));
+      await tester.pump(const Duration(minutes: 10));
       await tester.pumpAndSettle();
       expect(reader.calls, 2);
       reader.now = reader.now.add(const Duration(minutes: 1));
@@ -668,16 +668,16 @@ void registerWidgetAgentUsageRingsTests() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
-    testWidgets('Claude normal polling waits five minutes rather than two', (
+    testWidgets('Claude normal polling waits ten minutes rather than five', (
       tester,
     ) async {
       final reader = Reader();
       await pumpIcon(tester, reader, Billing(true), Preference(true));
-      reader.now = reader.now.add(const Duration(minutes: 2));
-      await tester.pump(const Duration(minutes: 2));
+      reader.now = reader.now.add(const Duration(minutes: 5));
+      await tester.pump(const Duration(minutes: 5));
       expect(reader.calls, 1);
-      reader.now = reader.now.add(const Duration(minutes: 3));
-      await tester.pump(const Duration(minutes: 3));
+      reader.now = reader.now.add(const Duration(minutes: 5));
+      await tester.pump(const Duration(minutes: 5));
       await tester.pumpAndSettle();
       expect(reader.calls, 2);
       await tester.pumpWidget(const SizedBox.shrink());
