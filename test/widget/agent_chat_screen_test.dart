@@ -25,6 +25,7 @@ import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/git_working_tree.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
+import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_concurrency_policy.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
@@ -38,6 +39,7 @@ import 'package:monkeyssh/presentation/widgets/acp_elicitation_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
+import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
 import 'package:monkeyssh/presentation/widgets/scroll_edge_fade.dart';
 import 'package:monkeyssh/presentation/widgets/system_bottom_inset.dart';
@@ -2242,5 +2244,137 @@ void main() {
       expect(find.text('Sign out of Copilot CLI'), findsNothing);
       expect(find.text('Stop session'), findsOneWidget);
     });
+  });
+
+  group('empty conversation zero state', () {
+    testWidgets(
+      'shows ready when you are for a fresh Antigravity session with an '
+      'initial usage update and transitions to the thread on first turn',
+      (tester) async {
+        final key = fakeAcpKey(providerId: 'builtin:antigravity');
+        final initial = fakeAcpSession(
+          key: key,
+          providerLabel: 'Antigravity',
+        ).copyWith(usage: const AcpUsageUpdate(used: 0, size: 1048576));
+        final manager = FakeAcpSessionManager(sessions: [initial]);
+        await tester.pumpWidget(_wrap(manager, routeKey: key));
+        await tester.pumpAndSettle();
+
+        expect(find.text('ready when you are'), findsOneWidget);
+        expect(find.text('Antigravity · …/project'), findsOneWidget);
+        expect(find.byType(AcpMessageThread), findsNothing);
+        expect(find.byType(AcpUsageView), findsNothing);
+
+        // Typing a draft into the composer keeps the zero state visible until
+        // a turn actually enters the timeline.
+        await tester.enterText(find.byType(TextField), 'Draft prompt');
+        await tester.pumpAndSettle();
+        expect(find.text('ready when you are'), findsOneWidget);
+        expect(find.byType(AcpUsageView), findsNothing);
+
+        // Once a turn arrives, the transcript and usage bar both appear.
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              initial.copyWith(
+                timeline: AcpTimeline(
+                  entries: [
+                    AcpMessageEntry(
+                      order: 0,
+                      role: AcpMessageRole.user,
+                      content: const [AcpTextContent('Draft prompt')],
+                    ),
+                    AcpMessageEntry(
+                      order: 1,
+                      role: AcpMessageRole.agent,
+                      content: const [AcpTextContent('Hello from Antigravity')],
+                    ),
+                  ],
+                ),
+                usage: const AcpUsageUpdate(used: 1200, size: 1048576),
+              ),
+            ],
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('ready when you are'), findsNothing);
+        expect(find.byType(AcpMessageThread), findsOneWidget);
+        expect(find.byType(AcpUsageView), findsOneWidget);
+        expect(find.text('1.2k / 1049k context'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'shows ready when you are for a fresh session with no usage update',
+      (tester) async {
+        final manager = FakeAcpSessionManager(sessions: [fakeAcpSession()]);
+        await tester.pumpWidget(_wrap(manager));
+        await tester.pumpAndSettle();
+
+        expect(find.text('ready when you are'), findsOneWidget);
+        expect(find.byType(AcpMessageThread), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'renders the thread when an empty session has usage and an error status',
+      (tester) async {
+        final key = fakeAcpKey(providerId: 'builtin:antigravity');
+        final session = fakeAcpSession(
+          key: key,
+          providerLabel: 'Antigravity',
+          error: const AcpSessionError(
+            kind: AcpSessionErrorKind.protocol,
+            message: 'Session failed to start.',
+          ),
+        ).copyWith(usage: const AcpUsageUpdate(used: 0, size: 1048576));
+        final manager = FakeAcpSessionManager(sessions: [session]);
+        await tester.pumpWidget(_wrap(manager, routeKey: key));
+        await tester.pumpAndSettle();
+
+        expect(find.text('ready when you are'), findsNothing);
+        expect(find.byType(AcpMessageThread), findsOneWidget);
+        expect(find.text('Session failed to start.'), findsOneWidget);
+        expect(find.byType(AcpUsageView), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'renders the take-over status when an empty session has usage and a '
+      'remote writer',
+      (tester) async {
+        final key = fakeAcpKey(providerId: 'builtin:antigravity');
+        final session =
+            fakeAcpSession(
+              key: key,
+              providerLabel: 'Antigravity',
+              status: AcpConnectionStatus.detached,
+            ).copyWith(
+              attached: false,
+              usage: const AcpUsageUpdate(used: 0, size: 1048576),
+              transportState: MonkeyMuxAcpTransportState(
+                status: MonkeyMuxAcpTransportStatus.heldElsewhere,
+                bridgeId: key.bridgeId,
+                lastDeliveredSequence: 0,
+                writer: MonkeyMuxAcpRemoteWriter(
+                  label: 'iPad',
+                  lastActiveAt: DateTime(2026),
+                  leaseLost: false,
+                ),
+              ),
+            );
+        final manager = FakeAcpSessionManager(sessions: [session]);
+        await tester.pumpWidget(_wrap(manager, routeKey: key));
+        await tester.pumpAndSettle();
+
+        expect(find.text('ready when you are'), findsNothing);
+        expect(find.byType(AcpMessageThread), findsOneWidget);
+        expect(
+          find.text('Earlier messages load when you take over.'),
+          findsOneWidget,
+        );
+      },
+    );
   });
 }

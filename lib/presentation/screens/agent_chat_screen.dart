@@ -1863,7 +1863,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     required double gutter,
   }) => Stack(
     children: [
-      if (entries.isEmpty)
+      // Providers such as Antigravity emit an initial usage_update before any
+      // turn begins; usage alone is not conversation history.
+      if (entries.every((entry) => entry is ui.AcpUsageEntry))
         _AcpEmptyConversation(
           providerLabel: session.providerLabel,
           cwd: acpCwdSummary(session.cwd),
