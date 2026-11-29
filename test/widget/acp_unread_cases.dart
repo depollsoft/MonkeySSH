@@ -807,6 +807,64 @@ void registerAcpUnreadWidgetTests() {
       expect(lastRowId, isNot('nested-39'));
     });
 
+    testWidgets(
+      'the thread reports the last visible child tool inside an expanded group',
+      (tester) async {
+        final entries = <AcpTimelineEntry>[
+          for (var i = 0; i < 18; i++)
+            AcpToolCallEntry(
+              id: 't-$i',
+              toolCall: AcpToolCall(
+                id: 't-$i',
+                title: 'Read file $i',
+                status: AcpToolStatus.completed,
+                rawInput: 'path: lib/file_$i.dart',
+              ),
+            ),
+        ];
+        final controller = ScrollController();
+        addTearDown(controller.dispose);
+        int? lastVisible;
+        String? lastRowId;
+        await tester.pumpWidget(
+          _app(
+            SizedBox(
+              height: 300,
+              child: AcpMessageThread(
+                entries: entries,
+                controller: controller,
+                onLastVisibleEntryChanged: (index, rowId) {
+                  lastVisible = index;
+                  lastRowId = rowId;
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        // Collapsed group fits on screen, so its summary covers the whole run.
+        expect(lastVisible, 17);
+        expect(lastRowId, 't-17');
+
+        await tester.tap(find.byKey(const ValueKey('acp-tool-group-header')));
+        await tester.pumpAndSettle();
+        controller.jumpTo(0);
+        await tester.pumpAndSettle();
+        // Expanded group extends past the 300px viewport: report the last
+        // visible child row, not the off-screen final tool of the group.
+        expect(lastVisible, isNotNull);
+        expect(lastVisible, lessThan(17));
+        expect(lastRowId, 't-$lastVisible');
+
+        final topLastVisible = lastVisible!;
+        controller.jumpTo(controller.position.maxScrollExtent);
+        await tester.pumpAndSettle();
+        expect(lastVisible, greaterThan(topLastVisible));
+        expect(lastVisible, 17);
+        expect(lastRowId, 't-17');
+      },
+    );
+
     group('presence', () {
       var now = DateTime(2026, 10, 9, 12);
       setUp(() {

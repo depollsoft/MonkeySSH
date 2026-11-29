@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:material_ui/material_ui.dart';
@@ -10,6 +12,8 @@ import 'acp_terminal_output.dart';
 import 'acp_tool_call.dart';
 import 'acp_tool_call_summary.dart';
 import 'cursor_block.dart';
+
+const int _kToolGroupPageSize = 20;
 
 /// Renders a consecutive run of ACP tool calls inside a single collapsible
 /// hairline container.
@@ -55,18 +59,42 @@ class AcpToolCallGroupView extends StatefulWidget {
 class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
   late bool _expanded = widget.initiallyExpanded || widget.revealToken != null;
   late AcpToolGroupSummary _summary = acpSummarizeToolCallGroup(widget.entries);
+  int _visibleLimit = _kToolGroupPageSize;
 
   void _toggleExpanded() => setState(() => _expanded = !_expanded);
+
+  void _ensureRevealTargetVisible() {
+    final revealEntryId = widget.revealEntryId;
+    if (widget.revealToken == null || revealEntryId == null) return;
+    final index = widget.entries.indexWhere(
+      (entry) => entry.id == revealEntryId,
+    );
+    if (index >= _visibleLimit) {
+      _visibleLimit =
+          ((index ~/ _kToolGroupPageSize) + 1) * _kToolGroupPageSize;
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _ensureRevealTargetVisible();
+  }
 
   @override
   void didUpdateWidget(covariant AcpToolCallGroupView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.revealToken != null &&
-        widget.revealToken != oldWidget.revealToken) {
+        (widget.revealToken != oldWidget.revealToken ||
+            widget.revealEntryId != oldWidget.revealEntryId)) {
       _expanded = true;
+      _ensureRevealTargetVisible();
     }
     if (!listEquals(oldWidget.entries, widget.entries)) {
       _summary = acpSummarizeToolCallGroup(widget.entries);
+      if (widget.revealToken != null) {
+        _ensureRevealTargetVisible();
+      }
     }
   }
 
@@ -130,6 +158,9 @@ class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
               entry.toolCall.status == AcpToolStatus.running &&
               entry.toolCall.terminalIds.isNotEmpty,
         );
+
+    final visibleCount = math.min(widget.entries.length, _visibleLimit);
+    final remainingCount = widget.entries.length - visibleCount;
 
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -350,22 +381,61 @@ class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      for (final entry in widget.entries) ...[
+                      for (var index = 0; index < visibleCount; index++) ...[
                         Divider(
                           height: 1,
                           thickness: 1,
                           color: scheme.outlineVariant,
                         ),
                         AcpToolCallView(
-                          key: ValueKey('group-tool-${entry.id}'),
-                          toolCall: entry.toolCall,
+                          key: ValueKey(
+                            'group-tool-${widget.entries[index].id}',
+                          ),
+                          toolCall: widget.entries[index].toolCall,
                           grouped: true,
                           autoExpandWhenActive: false,
-                          revealToken: widget.revealEntryId == entry.id
+                          revealToken:
+                              widget.revealEntryId == widget.entries[index].id
                               ? widget.revealToken
                               : null,
                           onOpenLocation: widget.onOpenLocation,
                           onTapLink: widget.onTapLink,
+                        ),
+                      ],
+                      if (remainingCount > 0) ...[
+                        Divider(
+                          height: 1,
+                          thickness: 1,
+                          color: scheme.outlineVariant,
+                        ),
+                        InkWell(
+                          key: const ValueKey('acp-tool-group-show-more'),
+                          onTap: () => setState(
+                            () => _visibleLimit += _kToolGroupPageSize,
+                          ),
+                          borderRadius: const BorderRadius.vertical(
+                            bottom: Radius.circular(FluttyTheme.radiusSm),
+                          ),
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(minHeight: 44),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 8,
+                              ),
+                              child: Center(
+                                child: Text(
+                                  'Show ${math.min(_kToolGroupPageSize, remainingCount)} more '
+                                  '($remainingCount remaining)',
+                                  style: monoStyle.copyWith(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w500,
+                                    color: primaryText,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
                         ),
                       ],
                     ],

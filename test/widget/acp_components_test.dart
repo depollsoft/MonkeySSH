@@ -180,7 +180,9 @@ void main() {
         );
         expect(find.textContaining('name: monkeyssh'), findsNothing);
 
-        final expandableNode = find.semantics.byLabel('Read file, Completed');
+        final expandableNode = find.semantics.byLabel(
+          'Read file, pubspec.yaml, Completed',
+        );
         tester.semantics.tap(expandableNode);
         await tester.pump();
         expect(find.textContaining('name: monkeyssh'), findsOneWidget);
@@ -195,6 +197,30 @@ void main() {
         expect(
           tester.getSemantics(find.byType(AcpToolCallView)),
           isSemantics(isButton: true, isExpanded: false, hasTapAction: true),
+        );
+
+        await tester.pumpWidget(
+          wrap(
+            AcpToolCallView(
+              toolCall: AcpToolCall(
+                id: 'diff-semantics',
+                title: 'Edit file',
+                kind: AcpToolKind.edit,
+                status: AcpToolStatus.completed,
+                diffs: const [
+                  AcpDiff(
+                    path: 'lib/a.dart',
+                    unifiedDiff: '@@ -1 +1,2 @@\n-old\n+new1\n+new2',
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(
+          tester.getSemantics(find.byType(AcpToolCallView)).label,
+          'Edit file, lib/a.dart, +2 -1, Completed',
         );
 
         await tester.pumpWidget(

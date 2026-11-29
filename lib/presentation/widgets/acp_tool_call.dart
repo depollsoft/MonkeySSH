@@ -536,12 +536,19 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
             child: body,
           );
 
+    final semanticLabel = <String>[
+      call.title,
+      ?_headerPreview,
+      ?diffTally,
+      status.label,
+    ].join(', ');
+
     return Semantics(
       container: true,
       button: _hasDetails,
       expanded: _hasDetails ? _expanded : null,
       onTap: _hasDetails ? _toggleExpanded : null,
-      label: '${call.title}, ${status.label}',
+      label: semanticLabel,
       child: surface,
     );
   }

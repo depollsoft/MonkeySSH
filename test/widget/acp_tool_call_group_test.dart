@@ -441,7 +441,9 @@ void main() {
           isSemantics(isButton: true, isExpanded: true, hasTapAction: true),
         );
 
-        final childNode = find.semantics.byLabel('Read first, Completed');
+        final childNode = find.semantics.byLabel(
+          'Read first, lib/a.dart, Completed',
+        );
         expect(
           tester.getSemantics(find.byKey(const ValueKey('group-tool-g1'))),
           isSemantics(isButton: true, isExpanded: false, hasTapAction: true),
@@ -458,6 +460,62 @@ void main() {
         await tester.pump();
         expect(find.byType(AcpToolCallView), findsNothing);
         semantics.dispose();
+      },
+    );
+
+    testWidgets(
+      'batches long expanded runs and expands batch for revealEntryId',
+      (tester) async {
+        final entries = [
+          for (var i = 0; i < 45; i++)
+            _entry(
+              'b$i',
+              title: 'Read $i',
+              rawInput: 'path: lib/file_$i.dart',
+              rawOutput: i == 42 ? 'needle in 42' : 'output $i',
+            ),
+        ];
+
+        await tester.pumpWidget(_wrap(AcpToolCallGroupView(entries: entries)));
+        await tester.pump();
+
+        await tester.tap(find.byKey(const ValueKey('acp-tool-group-header')));
+        await tester.pump();
+        expect(find.byType(AcpToolCallView), findsNWidgets(20));
+        final showMore = find.byKey(const ValueKey('acp-tool-group-show-more'));
+        expect(showMore, findsOneWidget);
+        expect(find.text('Show 20 more (25 remaining)'), findsOneWidget);
+
+        await tester.ensureVisible(showMore);
+        await tester.pump();
+        await tester.tap(showMore);
+        await tester.pump();
+        expect(find.byType(AcpToolCallView), findsNWidgets(40));
+        expect(find.text('Show 5 more (5 remaining)'), findsOneWidget);
+
+        await tester.ensureVisible(showMore);
+        await tester.pump();
+        await tester.tap(showMore);
+        await tester.pump();
+        expect(find.byType(AcpToolCallView), findsNWidgets(45));
+        expect(showMore, findsNothing);
+
+        // Fresh mount with revealToken/revealEntryId beyond the first batch
+        // expands to include the revealed tool.
+        await tester.pumpWidget(
+          _wrap(
+            AcpToolCallGroupView(
+              key: const ValueKey('fresh-batched-group'),
+              entries: entries,
+              revealEntryId: 'b42',
+              revealToken: 1,
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(find.byType(AcpToolCallView), findsNWidgets(45));
+        expect(find.byKey(const ValueKey('group-tool-b42')), findsOneWidget);
+        expect(find.textContaining('needle in 42'), findsOneWidget);
       },
     );
   });

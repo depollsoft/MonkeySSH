@@ -630,7 +630,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           index - _leadingWindowChildCount + _renderStartChildIndex;
       if (absolute >= 0 && absolute < _threadChildren.length) {
         final row = _threadChildren[absolute];
-        lastVisible = (row.lastEntryIndex, row.lastEntry.id);
+        lastVisible = _lastVisibleEntryForRow(
+          row,
+          rowBox: child,
+          rowTop: top,
+          viewportBottom: viewportBottom,
+        );
       }
     }
     if (lastVisible == null || lastVisible == _reportedLastVisibleRow) {
@@ -917,7 +922,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     return null;
   }
 
-  RenderBox? _findGroupedToolRenderBox(String groupKeyValue, String entryId) {
+  Element? _findGroupElement(String groupKeyValue) {
     final sliverElement = _sliverListKey.currentContext;
     if (sliverElement == null) return null;
     final groupKey = ValueKey<String>(groupKeyValue);
@@ -936,7 +941,62 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
 
     sliverElement.visitChildElements((child) => findGroupElement(child, 0));
-    final root = groupElement;
+    return groupElement;
+  }
+
+  (int, String) _lastVisibleEntryForRow(
+    AcpThreadChild row, {
+    required RenderBox rowBox,
+    required double rowTop,
+    required double viewportBottom,
+  }) {
+    final groupEntries = row.toolGroupEntries;
+    final groupIndices = row.toolGroupEntryIndices;
+    if (groupEntries == null ||
+        groupIndices == null ||
+        !rowBox.attached ||
+        rowTop + rowBox.size.height <= viewportBottom) {
+      return (row.lastEntryIndex, row.lastEntry.id);
+    }
+    final root = _findGroupElement(row.keyValue);
+    if (root == null) {
+      return (row.lastEntryIndex, row.lastEntry.id);
+    }
+    final mountedTools = <String, RenderBox>{};
+    void collectTools(Element element) {
+      final key = element.widget.key;
+      if (key is ValueKey<String> && key.value.startsWith('group-tool-')) {
+        final renderObject = element.renderObject;
+        if (renderObject is RenderBox && renderObject.attached) {
+          mountedTools[key.value.substring('group-tool-'.length)] =
+              renderObject;
+        }
+      }
+      if (element.widget is AcpToolCallView) return;
+      element.visitChildren(collectTools);
+    }
+
+    root.visitChildren(collectTools);
+    if (mountedTools.isEmpty) {
+      return (row.lastEntryIndex, row.lastEntry.id);
+    }
+    (int, String)? visible;
+    for (var i = 0; i < groupEntries.length; i++) {
+      final childBox = mountedTools[groupEntries[i].id];
+      if (childBox == null) break;
+      final childTop =
+          rowTop + childBox.localToGlobal(Offset.zero, ancestor: rowBox).dy;
+      if (childTop < viewportBottom) {
+        visible = (groupIndices[i], groupEntries[i].id);
+      } else {
+        break;
+      }
+    }
+    return visible ?? (groupIndices.first, groupEntries.first.id);
+  }
+
+  RenderBox? _findGroupedToolRenderBox(String groupKeyValue, String entryId) {
+    final root = _findGroupElement(groupKeyValue);
     if (root == null) return null;
 
     final targetKey = ValueKey<String>('group-tool-$entryId');
