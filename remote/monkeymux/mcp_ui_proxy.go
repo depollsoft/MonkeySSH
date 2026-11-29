@@ -2432,6 +2432,7 @@ func runMcpStdioProxy(
 
 	// #nosec G204 -- command/args come from the authenticated bridge configuration.
 	cmd := exec.Command(cfg.Command, cfg.Args...) // nosemgrep
+	setCommandProcessGroup(cmd)
 	cmd.Env = mergeProcessEnv(os.Environ(), cfg.Env)
 	childStdin, err := cmd.StdinPipe()
 	if err != nil {
