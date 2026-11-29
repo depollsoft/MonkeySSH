@@ -723,8 +723,9 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
             if (!mounted || loadGeneration != _loadGeneration) return;
             final latest = _latest;
             setState(() {
-              // A failed refresh keeps what was already listed.
-              if (latest != null && _error == null) {
+              // A failed refresh keeps what was already listed, and so does
+              // one the host cut short: neither shows a session is gone.
+              if (latest != null && _error == null && !_incomplete) {
                 _applyRows(latest, prune: true);
               }
               _isLoading = false;
@@ -746,9 +747,15 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
 
   void _applyRows(List<ToolSessionInfo> incoming, {required bool prune}) {
     final merged = mergeAiSessionRows(_rows, incoming, prune: prune);
+    final hadRows = _rows.isNotEmpty;
     _rows = merged.rows;
-    if (_rows.length >= _filterThreshold) _showFilter = true;
-    if (merged.shifted) {
+    // The filter appearing above rows already on screen pushes them down.
+    var filterAppeared = false;
+    if (!_showFilter && _rows.length >= _filterThreshold) {
+      _showFilter = true;
+      filterAppeared = hadRows;
+    }
+    if (merged.shifted || filterAppeared) {
       _shiftGuardTimer?.cancel();
       _shiftGuardTimer = Timer(_shiftTapGuard, () => _shiftGuardTimer = null);
     }
@@ -946,6 +953,7 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
             refreshFailed
                 ? 'Couldn’t refresh. This list may be out of date.'
                 : 'The host answered slowly. Some sessions may be missing.',
+            failed: refreshFailed,
           ),
       ],
     );
@@ -963,9 +971,13 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
         BrandEmptyState(
           title: 'no matches',
           message: 'No session here matches “${_query.trim()}”.',
-          primaryLabel: 'Clear filter',
-          primaryIcon: Icons.filter_list_off,
-          onPrimary: _clearFilter,
+          secondaryActions: [
+            BrandEmptyAction(
+              icon: Icons.filter_list_off,
+              label: 'Clear filter',
+              onTap: _clearFilter,
+            ),
+          ],
         ),
       );
     }
@@ -1182,8 +1194,9 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
   Widget _buildRefreshNotice(
     ThemeData theme,
     double bottomInset,
-    String message,
-  ) {
+    String message, {
+    required bool failed,
+  }) {
     final colorScheme = theme.colorScheme;
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -1200,7 +1213,11 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
         ),
         child: Row(
           children: [
-            Icon(Icons.error_outline, color: colorScheme.error, size: 18),
+            Icon(
+              failed ? Icons.error_outline : Icons.hourglass_bottom,
+              color: failed ? colorScheme.error : colorScheme.onSurfaceVariant,
+              size: 18,
+            ),
             const SizedBox(width: FluttyTheme.spacingSm),
             Expanded(
               child: Semantics(
@@ -1270,6 +1287,8 @@ class _AiSessionRow extends StatelessWidget {
     final when = _aiSessionWhenLabel(session);
     return [
       title,
+      // The short id is all that tells two untitled sessions apart.
+      if (_aiSessionTitle(session) == null) _aiSessionShortId(session),
       if (folder != null) 'in $folder',
       if (when.isNotEmpty) when,
       if (isCurrent) 'current session',

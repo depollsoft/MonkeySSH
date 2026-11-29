@@ -672,6 +672,39 @@ void registerWidgetAiSessionPickerTests() {
         expect(picked(), beta);
       });
 
+      testWidgets('ignores a tap right after the filter appears above the '
+          'rows', (tester) async {
+        final controller = StreamController<DiscoveredSessionsResult>();
+        closeAtTearDown(controller);
+        final sessions = numbered(8);
+
+        final picked = await openPicker(
+          tester,
+          loadSessions: (_) => controller.stream,
+        );
+        controller.add(result(sessions.take(7).toList()));
+        await pumpStream(tester);
+        expect(find.byType(TextField), findsNothing);
+
+        // The eighth row is appended, so no row changes order, but the
+        // filter it brings in pushes every row down.
+        controller.add(result(sessions));
+        await pumpStream(tester);
+        expect(find.byType(TextField), findsOneWidget);
+
+        await tester.tap(find.text('Session 1'));
+        await tester.pump();
+
+        expect(picked(), isNull);
+        expect(find.byType(BottomSheet), findsOneWidget);
+
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.tap(find.text('Session 1'));
+        await tester.pumpAndSettle();
+
+        expect(picked(), sessions[1]);
+      });
+
       testWidgets('filters a long list by title, directory and id', (
         tester,
       ) async {
@@ -834,6 +867,44 @@ void registerWidgetAiSessionPickerTests() {
         expect(find.text(notice), findsNothing);
       });
 
+      testWidgets('a list the host cut short keeps rows it did not reach', (
+        tester,
+      ) async {
+        final controller = StreamController<DiscoveredSessionsResult>();
+        closeAtTearDown(controller);
+
+        await openPicker(tester, loadSessions: (_) => controller.stream);
+        // The cached list, then a refresh that stalled after the first row.
+        controller.add(
+          result([
+            codex('a', summary: 'Alpha'),
+            codex('b', summary: 'Beta'),
+            codex('c', summary: 'Gamma'),
+          ]),
+        );
+        await pumpStream(tester);
+        controller.add(
+          DiscoveredSessionsResult(
+            sessions: [codex('a', summary: 'Alpha')],
+            attemptedTools: const <String>{'Codex'},
+            incompleteTools: const <String>{'Codex'},
+          ),
+        );
+        await pumpStream(tester);
+        await controller.close();
+        await tester.pumpAndSettle();
+
+        expect(find.text('Alpha'), findsOneWidget);
+        expect(find.text('Beta'), findsOneWidget);
+        expect(find.text('Gamma'), findsOneWidget);
+        expect(
+          find.text('The host answered slowly. Some sessions may be missing.'),
+          findsOneWidget,
+        );
+        // A slow host is not shown as an error.
+        expect(find.byIcon(Icons.error_outline), findsNothing);
+      });
+
       testWidgets('a failed result after rows were shown keeps them', (
         tester,
       ) async {
@@ -957,7 +1028,9 @@ void registerWidgetAiSessionPickerTests() {
           findsOneWidget,
         );
         expect(
-          find.bySemanticsLabel('Untitled session, in infra, current session'),
+          find.bySemanticsLabel(
+            'Untitled session, 3f9a1c2e, in infra, current session',
+          ),
           findsOneWidget,
         );
         expect(find.text('…/infra · 3f9a1c2e'), findsOneWidget);
