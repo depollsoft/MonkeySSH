@@ -1,6 +1,6 @@
-import 'package:flutter/material.dart';
 import 'package:flutter/widget_previews.dart';
 
+import '../framework_material.dart';
 import 'theme.dart';
 
 /// Adds horizontal dismissal to the default swipe-down snack bars.

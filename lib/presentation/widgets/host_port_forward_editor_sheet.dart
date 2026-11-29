@@ -1,5 +1,4 @@
 import 'package:drift/drift.dart' as drift;
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/database/database.dart';
@@ -8,6 +7,7 @@ import '../../domain/models/port_forward_type.dart';
 import '../../domain/services/port_forward_browser_service.dart';
 import '../../domain/services/port_forward_runtime_service.dart';
 import '../../domain/services/ssh_service.dart';
+import '../../framework_material.dart';
 import 'port_forward_fields.dart';
 import 'unsaved_changes_guard.dart';
 

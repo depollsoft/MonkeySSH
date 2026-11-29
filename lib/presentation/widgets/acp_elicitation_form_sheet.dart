@@ -1,10 +1,10 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_elicitation.dart';
+import '../../framework_material.dart';
 import 'acp_elicitation_sheet_parts.dart';
 
 /// How the user resolved a form-mode elicitation sheet. A dismissed sheet

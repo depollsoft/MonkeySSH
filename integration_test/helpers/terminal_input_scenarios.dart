@@ -1,8 +1,8 @@
 // ignore_for_file: public_member_api_docs
 
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show TextInputClient;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_text_input_handler.dart';
 
 import '../../test/helpers/terminal_input_harness.dart';

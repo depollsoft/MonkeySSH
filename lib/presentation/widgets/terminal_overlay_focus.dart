@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import '../../framework_material.dart';
 
 import '../shortcuts/app_shortcuts.dart';
 

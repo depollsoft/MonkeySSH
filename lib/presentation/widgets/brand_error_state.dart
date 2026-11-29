@@ -1,6 +1,5 @@
-import 'package:flutter/material.dart';
-
 import '../../app/theme.dart';
+import '../../framework_material.dart';
 
 /// The MonkeySSH branded error state: a calm, serious placeholder for a
 /// recoverable load failure, with a mono title, one plain line of context, and

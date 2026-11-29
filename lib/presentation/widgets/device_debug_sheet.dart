@@ -1,10 +1,10 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../app/theme.dart';
 import '../../domain/services/device_debug_service.dart';
+import '../../framework_material.dart';
 
 /// Opens the Android Wireless ADB setup and status sheet.
 Future<void> showDeviceDebugSheet({

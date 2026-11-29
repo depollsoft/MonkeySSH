@@ -1,7 +1,8 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+
+import '../../framework_material.dart';
 
 /// Blocks route pops while a page has unsaved changes.
 class UnsavedChangesGuard extends StatefulWidget {

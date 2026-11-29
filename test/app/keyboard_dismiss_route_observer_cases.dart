@@ -1,8 +1,8 @@
 // ignore_for_file: public_member_api_docs
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/app/keyboard_dismiss_route_observer.dart';
+import 'package:monkeyssh/framework_material.dart';
 
 void registerKeyboardDismissRouteObserverTests() {
   group('keyboard_dismiss_route_observer', () {

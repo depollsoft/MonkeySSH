@@ -2,9 +2,8 @@
 /// tab and the native session switcher so every surface says the same thing.
 library;
 
-import 'package:flutter/material.dart';
-
 import '../../domain/models/connection_attention.dart';
+import '../../framework_material.dart';
 import 'acp_session_presentation.dart';
 import 'mux_window_status_badge.dart';
 

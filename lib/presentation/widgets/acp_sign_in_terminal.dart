@@ -9,7 +9,6 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:dartssh2/dartssh2.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:xterm/xterm.dart' hide TerminalThemes;
@@ -19,6 +18,7 @@ import '../../domain/models/acp_authentication.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/ssh_service.dart';
+import '../../framework_material.dart';
 import 'cursor_block.dart';
 import 'keyboard_toolbar.dart';
 import 'monkey_terminal_view.dart';

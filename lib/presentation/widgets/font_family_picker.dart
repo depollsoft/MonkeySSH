@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import '../../framework_material.dart';
 
 import 'terminal_text_style.dart';
 

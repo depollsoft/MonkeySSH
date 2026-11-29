@@ -1,8 +1,8 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/controllers/terminal_visibility_controller.dart';
 import 'package:xterm/xterm.dart';
 

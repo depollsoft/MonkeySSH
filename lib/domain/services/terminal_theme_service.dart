@@ -1,9 +1,9 @@
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/database/database.dart';
+import '../../framework_material.dart';
 import '../models/terminal_theme.dart';
 import '../models/terminal_themes.dart';
 import 'settings_json_list.dart';

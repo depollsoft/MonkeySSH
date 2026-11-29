@@ -1,7 +1,6 @@
-import 'package:flutter/cupertino.dart';
-import 'package:flutter/material.dart';
-
 import '../domain/models/terminal_theme.dart';
+import '../framework_cupertino.dart';
+import '../framework_material.dart';
 
 /// Theme configuration for the Flutty app.
 /// Inspired by Termius with a modern hacker aesthetic.

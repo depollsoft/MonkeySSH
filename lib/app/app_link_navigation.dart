@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -16,6 +15,7 @@ import '../domain/services/diagnostics_log_service.dart';
 import '../domain/services/host_cli_launch_preferences_service.dart';
 import '../domain/services/monetization_service.dart';
 import '../domain/services/ssh_service.dart';
+import '../framework_material.dart';
 import '../presentation/widgets/app_link_preset_sheet.dart';
 import '../presentation/widgets/connection_attempt_dialog.dart';
 import 'app_link_handler.dart';

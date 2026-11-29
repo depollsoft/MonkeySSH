@@ -1,12 +1,12 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/app_metadata.dart';
 import '../../app/theme.dart';
 import '../../domain/services/auth_service.dart';
+import '../../framework_material.dart';
 import '../widgets/cursor_block.dart';
 import '../widgets/display_fold.dart';
 

@@ -1,13 +1,12 @@
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show TextInputClient;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:monkeyssh/domain/models/auto_connect_command.dart';
+import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_text_input_handler.dart';
 
 import '../test/helpers/terminal_input_harness.dart';
 import '../test/helpers/terminal_input_helpers.dart';
-
 import 'helpers/terminal_input_scenarios.dart';
 
 const _deleteDetectionMarker = '\u200B\u200B';

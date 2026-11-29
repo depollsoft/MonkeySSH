@@ -1,9 +1,8 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
-
 import '../../app/theme.dart';
 import '../../domain/services/ssh_agent_forwarding.dart';
+import '../../framework_material.dart';
 
 /// The terminal title, with a badge after it while the connection forwards
 /// the SSH agent.

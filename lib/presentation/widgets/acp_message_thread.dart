@@ -1,11 +1,11 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 
 import '../../app/theme.dart';
+import '../../framework_material.dart';
 import '../models/acp_timeline.dart';
 import 'acp_audio_player.dart';
 import 'acp_inline_image.dart';

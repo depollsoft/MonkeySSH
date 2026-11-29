@@ -1,8 +1,8 @@
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_terminal_display.dart';
+import '../../framework_material.dart';
 import 'acp_chat_typography.dart';
 import 'cursor_block.dart';
 

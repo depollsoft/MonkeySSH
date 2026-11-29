@@ -1,11 +1,11 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:xterm/xterm.dart' show TerminalKey;
 
 import '../../app/theme.dart';
+import '../../framework_material.dart';
 import 'terminal_menu_style.dart';
 import 'terminal_scrollback_search.dart';
 

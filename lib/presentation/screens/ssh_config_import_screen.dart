@@ -3,7 +3,6 @@ import 'dart:convert';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -12,6 +11,7 @@ import '../../data/database/database.dart';
 import '../../domain/services/ssh_config_import_planner.dart';
 import '../../domain/services/ssh_config_import_service.dart';
 import '../../domain/services/ssh_config_parser.dart';
+import '../../framework_material.dart';
 import '../providers/entity_list_providers.dart';
 import '../widgets/system_vertical_bar.dart';
 

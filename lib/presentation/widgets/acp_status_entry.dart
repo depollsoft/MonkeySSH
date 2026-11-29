@@ -1,6 +1,5 @@
-import 'package:flutter/material.dart';
-
 import '../../app/theme.dart';
+import '../../framework_material.dart';
 import '../models/acp_timeline.dart';
 
 /// Renders a status, stop-reason, or error entry as a compact, icon-tagged

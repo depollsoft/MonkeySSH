@@ -8,7 +8,6 @@ library;
 import 'dart:async';
 
 import 'package:collection/collection.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/theme.dart';
@@ -16,6 +15,7 @@ import '../../domain/models/acp_protocol.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/services/acp_custom_provider_host_service.dart';
 import '../../domain/services/ssh_service.dart';
+import '../../framework_material.dart';
 import 'acp_session_presentation.dart';
 
 /// Checks that the environment variables [definition] needs are set on the

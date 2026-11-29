@@ -4,13 +4,13 @@
 
 list(APPEND FLUTTER_PLUGIN_LIST
   file_selector_windows
-  firebase_app_check
   firebase_core
+  firebase_app_check
   flutter_secure_storage_windows
   local_auth_windows
   pasteboard
-  share_plus
   url_launcher_windows
+  share_plus
 )
 
 list(APPEND FLUTTER_FFI_PLUGIN_LIST

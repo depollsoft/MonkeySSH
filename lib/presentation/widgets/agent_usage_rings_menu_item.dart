@@ -1,9 +1,9 @@
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/models/monetization.dart';
 import '../../domain/services/monetization_service.dart';
 import '../../domain/services/settings_service.dart';
+import '../../framework_material.dart';
 import 'premium_access.dart';
 import 'premium_badge.dart';
 import 'terminal_menu_style.dart';

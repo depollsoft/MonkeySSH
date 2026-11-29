@@ -1,6 +1,5 @@
-import 'package:flutter/material.dart';
-
 import '../../app/theme.dart';
+import '../../framework_material.dart';
 
 /// Offers MonkeyMux on the first connection to a host created as a plain
 /// shell. Returns whether the user chose it.

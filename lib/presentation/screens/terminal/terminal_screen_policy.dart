@@ -4,7 +4,6 @@ import 'dart:math';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker_android/image_picker_android.dart';
 import 'package:image_picker_platform_interface/image_picker_platform_interface.dart';
@@ -21,6 +20,7 @@ import '../../../domain/services/local_notification_service.dart';
 import '../../../domain/services/remote_file_service.dart';
 import '../../../domain/services/shell_completion_service.dart';
 import '../../../domain/services/ssh_service.dart';
+import '../../../framework_material.dart';
 import '../../models/app_platform_file.dart';
 import '../../widgets/display_fold.dart';
 import '../../widgets/monkey_terminal_view.dart';

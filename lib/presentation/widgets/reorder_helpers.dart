@@ -1,6 +1,6 @@
 import 'dart:collection';
 
-import 'package:flutter/material.dart';
+import '../../framework_material.dart';
 
 /// Reorders visible items within the full ordered list while preserving hidden ones.
 ///

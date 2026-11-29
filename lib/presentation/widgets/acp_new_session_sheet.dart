@@ -17,7 +17,6 @@ library;
 import 'dart:async';
 
 import 'package:collection/collection.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -46,6 +45,7 @@ import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/monkeymux_acp_bridge_service.dart';
 import '../../domain/services/monkeymux_installer_service.dart';
 import '../../domain/services/ssh_service.dart';
+import '../../framework_material.dart';
 import '../providers/entity_list_providers.dart';
 import 'acp_auth_method_sheet.dart';
 import 'acp_connection_support.dart';

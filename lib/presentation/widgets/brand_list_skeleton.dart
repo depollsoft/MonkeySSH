@@ -1,6 +1,5 @@
-import 'package:flutter/material.dart';
-
 import '../../app/theme.dart';
+import '../../framework_material.dart';
 
 /// A loading placeholder that mimics the shape of a list of rows (a leading
 /// block plus two text bars), so a loading surface teaches its eventual layout

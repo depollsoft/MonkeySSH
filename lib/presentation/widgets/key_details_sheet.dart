@@ -1,11 +1,11 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
+import '../../framework_material.dart';
 import 'adaptive_button_row.dart';
 import 'brand_empty_state.dart';
 import 'public_key_share_sheet.dart';

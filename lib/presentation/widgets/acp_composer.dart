@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:xterm/xterm.dart';
 
@@ -8,6 +7,7 @@ import '../../app/theme.dart';
 import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_updates.dart';
 import '../../domain/services/diagnostics_log_service.dart';
+import '../../framework_material.dart';
 import '../controllers/acp_composer_controller.dart';
 import 'acp_attachment_strip.dart';
 import 'acp_restored_draft_banner.dart';

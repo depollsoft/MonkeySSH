@@ -1316,7 +1316,7 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
     def test_ci_cache_probe_matches_cache_prefixes_and_fails_open(self):
         import ci_cache_probe as cache_probe
 
-        prefixes = cache_probe.required_cache_prefixes(ROOT, '3.47.4')
+        prefixes = cache_probe.required_cache_prefixes(ROOT, '3.50.1')
         self.assertEqual(
             set(prefixes.keys()),
             {
@@ -1325,16 +1325,16 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
             },
         )
         for key in prefixes['warm_ios']:
-            self.assertIn('-3.47.4-', key)
+            self.assertIn('-3.50.1-', key)
             self.assertTrue(key.endswith('-'))
         for key in prefixes['warm_macos']:
-            self.assertIn('-3.47.4-', key)
+            self.assertIn('-3.50.1-', key)
             self.assertTrue(key.endswith('-'))
         self.assertEqual(
             prefixes['warm_linux_flutter'],
-            ['flutter-linux-stable-3.47.4-x64-', 'flutter-pub-linux-stable-3.47.4-x64-'],
+            ['flutter-linux-stable-3.50.1-x64-', 'flutter-pub-linux-stable-3.50.1-x64-'],
         )
-        self.assertTrue(prefixes['warm_windows_pub'][0].startswith('windows-pub-v1-3.47.4-'))
+        self.assertTrue(prefixes['warm_windows_pub'][0].startswith('windows-pub-v1-3.50.1-'))
         self.assertTrue(prefixes['warm_windows_go'][0].startswith('setup-go-Windows-x64-go-'))
         self.assertTrue(prefixes['warm_windows_ccache'][0].startswith('windows-ccache-v1-'))
         self.assertTrue(prefixes['warm_windows_ccache'][1].startswith('windows-firebase-sdk-v1-'))
@@ -1363,8 +1363,8 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
 
         # Simulate iOS warm, Linux Flutter SDK+pub warm (matching suffix),
         # macOS compile missing, Windows caches missing.
-        pub_suffix = cache_probe.required_cache_suffixes(ROOT, '3.47.4')[
-            'flutter-pub-linux-stable-3.47.4-x64-'
+        pub_suffix = cache_probe.required_cache_suffixes(ROOT, '3.50.1')[
+            'flutter-pub-linux-stable-3.50.1-x64-'
         ]
 
         class _FakeResp:
@@ -1382,20 +1382,20 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
 
         def fake_urlopen(request, timeout=15):
             url = request.full_url
-            if 'ios-compile-v1-' in url or 'spm-workspace-v1-macOS-ARM64-3.47.4-ios-' in url:
+            if 'ios-compile-v1-' in url or 'spm-workspace-v1-macOS-ARM64-3.50.1-ios-' in url:
                 return _FakeResp(1)
-            if 'spm-workspace-v1-macOS-ARM64-3.47.4-macos-' in url:
+            if 'spm-workspace-v1-macOS-ARM64-3.50.1-macos-' in url:
                 return _FakeResp(1)
-            if 'flutter-linux-stable-3.47.4-x64-' in url:
+            if 'flutter-linux-stable-3.50.1-x64-' in url:
                 return _FakeResp(1)
-            if 'flutter-pub-linux-stable-3.47.4-x64-' in url:
+            if 'flutter-pub-linux-stable-3.50.1-x64-' in url:
                 return _FakeResp(
                     1,
-                    keys=[f'flutter-pub-linux-stable-3.47.4-x64-deadbeef{pub_suffix}'],
+                    keys=[f'flutter-pub-linux-stable-3.50.1-x64-deadbeef{pub_suffix}'],
                 )
             return _FakeResp(0)
 
-        result = cache_probe.probe(ROOT, '3.47.4', 'owner/repo', 'tok', urlopen=fake_urlopen)
+        result = cache_probe.probe(ROOT, '3.50.1', 'owner/repo', 'tok', urlopen=fake_urlopen)
         self.assertEqual(
             result,
             {
@@ -1415,7 +1415,7 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
             proc = subprocess.run(
                 [sys.executable, str(ROOT / 'scripts/ci_cache_probe.py')],
                 cwd=ROOT, capture_output=True, text=True, check=True,
-                env={**os.environ, 'FLUTTER_VERSION': '3.47.4', 'GITHUB_REPOSITORY': 'o/r',
+                env={**os.environ, 'FLUTTER_VERSION': '3.50.1', 'GITHUB_REPOSITORY': 'o/r',
                      'GH_TOKEN': '', 'GITHUB_OUTPUT': str(out)},
             )
             self.assertIn('::warning::', proc.stdout)

@@ -1,6 +1,5 @@
-import 'package:flutter/material.dart';
-
 import '../../app/theme.dart';
+import '../../framework_material.dart';
 import 'cursor_block.dart';
 
 /// A title in the mono display voice, trailed by the blinking [CursorBlock]

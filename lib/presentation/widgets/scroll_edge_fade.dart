@@ -1,6 +1,6 @@
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import '../../framework_material.dart';
 
 /// Fades the ends of [child], a horizontal scroll view, where more of it lies
 /// beyond, so a row wider than its box shows that it scrolls.

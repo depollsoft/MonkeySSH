@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import '../../framework_material.dart';
 
 /// Small badge used to label MonkeySSH Pro features.
 class PremiumBadge extends StatelessWidget {

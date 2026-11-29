@@ -9,7 +9,6 @@ library;
 
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -17,6 +16,7 @@ import '../../app/theme.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/ssh_service.dart';
+import '../../framework_material.dart';
 import '../providers/connection_attention_provider.dart';
 import 'acp_session_presentation.dart';
 import 'agent_tool_icon.dart';

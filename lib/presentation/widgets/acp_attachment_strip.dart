@@ -1,7 +1,6 @@
-import 'package:flutter/material.dart';
-
 import '../../app/theme.dart';
 import '../../domain/models/acp_attachment.dart';
+import '../../framework_material.dart';
 import '../controllers/acp_composer_controller.dart';
 import 'acp_resource_chip.dart';
 

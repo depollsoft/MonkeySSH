@@ -1,5 +1,5 @@
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_paste_upload_strip.dart';
 
 /// Registers tests from terminal_paste_upload_strip_test.dart.
