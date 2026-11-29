@@ -250,17 +250,19 @@ type acpBridge struct {
 	replayBytes          int
 	pendingReplayEvents  int
 	pendingReplayBytes   int
-	clients              map[string]*acpBridgeClient
-	writerClientID       string
-	writerLastInput      time.Time
-	acceptedByClient     map[string]acpAcceptedInputs
-	acceptedOrder        []string
-	lastWriterLabel      string
-	lastWriterToken      string
-	leaseEverHeld        bool
-	now                  func() time.Time
-	leaseLinger          time.Duration
-	pendingRequests      map[string]struct{}
+	// pendingReplayMaxBytes overrides acpPendingReplayMaxBytes when positive (used by tests).
+	pendingReplayMaxBytes int
+	clients               map[string]*acpBridgeClient
+	writerClientID        string
+	writerLastInput       time.Time
+	acceptedByClient      map[string]acpAcceptedInputs
+	acceptedOrder         []string
+	lastWriterLabel       string
+	lastWriterToken       string
+	leaseEverHeld         bool
+	now                   func() time.Time
+	leaseLinger           time.Duration
+	pendingRequests       map[string]struct{}
 	// claimedRequests holds provider requests whose answer is being written
 	// to the provider, and whether the provider cancelled one meanwhile.
 	claimedRequests      map[string]bool
@@ -285,6 +287,13 @@ type acpBridge struct {
 	push                 acpBridgePushSignals
 	stopOnce             sync.Once
 	done                 chan struct{}
+}
+
+func (b *acpBridge) maxPendingReplayBytes() int {
+	if b.pendingReplayMaxBytes > 0 {
+		return b.pendingReplayMaxBytes
+	}
+	return acpPendingReplayMaxBytes
 }
 
 func acpCommand(args []string) {
@@ -1417,7 +1426,7 @@ func (b *acpBridge) publish(
 	b.mu.Lock()
 	if pendingID != "" &&
 		(b.pendingReplayEvents >= acpPendingReplayMaxEvents ||
-			b.pendingReplayBytes+messageBytes > acpPendingReplayMaxBytes) {
+			b.pendingReplayBytes+messageBytes > b.maxPendingReplayBytes()) {
 		b.mu.Unlock()
 		return false
 	}

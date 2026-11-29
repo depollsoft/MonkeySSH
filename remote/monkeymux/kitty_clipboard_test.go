@@ -533,11 +533,12 @@ func TestKittyPasteEventsModeIsTrackedAndReplayed(t *testing.T) {
 func TestKittyClipboardLargeWriteSurvivesArbitraryReadSplits(t *testing.T) {
 	t.Parallel()
 	random := rand.New(rand.NewSource(5522))
-	data := make([]byte, 1<<20)
+	data := make([]byte, kittyClipboardLargeWriteBytes)
 	random.Read(data)
 	mime := base64.StdEncoding.EncodeToString([]byte("image/png"))
+	openPacket := "\x1b]5522;type=write:id=big\x1b\\"
 	var stream strings.Builder
-	stream.WriteString("\x1b]5522;type=write:id=big\x1b\\")
+	stream.WriteString(openPacket)
 	for offset := 0; offset < len(data); offset += 4096 {
 		end := min(offset+4096, len(data))
 		stream.WriteString("\x1b]5522;type=wdata:mime=" + mime + ";")
@@ -548,10 +549,35 @@ func TestKittyClipboardLargeWriteSurvivesArbitraryReadSplits(t *testing.T) {
 	input := stream.String()
 	want := strings.Replace(input, "id=big", "id="+kittyClipboardTagWindow1+".1", 1)
 
+	// Round 0 exercises multi-packet reads (up to 32 KiB), round 1 splits
+	// frequently across the 4 KiB OSC holdback (up to 8 KiB), and round 2
+	// forces explicit boundary splits inside the opening id, across
+	// oscBufferLimitBytes, and between ESC and '\' of a packet terminator.
+	firstWdataEnd := strings.Index(input[len(openPacket):], "\x1b\\") + len(openPacket) + 2
+	boundaryCuts := []int{
+		strings.Index(openPacket, "big") + 1,
+		len(openPacket) - 1,
+		len(openPacket) + oscBufferLimitBytes + 1,
+		firstWdataEnd - 1,
+		len(input) - 3,
+	}
 	for round := 0; round < 3; round++ {
 		server, first, _, attach := newKittyClipboardTestServer(t)
-		for offset := 0; offset < len(input); {
-			end := min(offset+1+random.Intn(32*1024), len(input))
+		offset := 0
+		if round == 2 {
+			for _, cut := range boundaryCuts {
+				if cut > offset && cut < len(input) {
+					server.handleWindowOutput("@1", []byte(input[offset:cut]))
+					offset = cut
+				}
+			}
+		}
+		maxChunk := 32 * 1024
+		if round == 1 {
+			maxChunk = 8 * 1024
+		}
+		for offset < len(input) {
+			end := min(offset+1+random.Intn(maxChunk), len(input))
 			server.handleWindowOutput("@1", []byte(input[offset:end]))
 			offset = end
 		}
