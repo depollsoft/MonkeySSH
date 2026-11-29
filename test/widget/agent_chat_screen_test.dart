@@ -2048,6 +2048,7 @@ void main() {
         AcpSessionManagerState(sessions: [session.copyWith(usage: usage)]),
       );
       await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
       final label = find.descendant(
         of: find.byType(AcpUsageView),
         matching: find.text(lastDetail),
