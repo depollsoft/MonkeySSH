@@ -85,45 +85,52 @@ void registerDomainServicesWindowsRemotePowershellTests() {
       );
     });
 
-    test('Windows PATH refresh discovers new user entries without duplicates', () async {
-      // Exercise the exact refresh fragment without loading real user profiles or
-      // changing the registry. The literal represents a freshly read User PATH.
-      final refresh = powerShellProfilePathPreamble
-          .split(r'$__flProfilePaths')
-          .first
-          .replaceFirst(
-            "[Environment]::GetEnvironmentVariable('Path','User')",
-            r"'C:\existing;%LOCALAPPDATA%\agy\bin;;C:\new tools'",
-          );
-      final script =
-          r"$env:Path='C:\existing';$env:LOCALAPPDATA='C:\Local';" +
-          refresh +
-          refresh +
-          r'[Console]::WriteLine($env:Path);';
-      final command = buildWindowsPowerShellCommand(script);
-      final result = await Process.run('powershell.exe', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        command,
-      ]).timeout(const Duration(seconds: 20));
-      expect(result.exitCode, 0, reason: '${result.stderr}');
-      expect(
-        (result.stdout as String).trim(),
-        r'C:\existing;C:\Local\agy\bin;C:\new tools',
-      );
-    }, skip: !Platform.isWindows);
+    test(
+      'Windows PATH refresh discovers new user entries without duplicates',
+      () async {
+        // Exercise the exact refresh fragment without loading real user profiles or
+        // changing the registry. The literal represents a freshly read User PATH.
+        final refresh = powerShellProfilePathPreamble
+            .split(r'$__flProfilePaths')
+            .first
+            .replaceFirst(
+              "[Environment]::GetEnvironmentVariable('Path','User')",
+              r"'C:\existing;%LOCALAPPDATA%\agy\bin;;C:\new tools'",
+            );
+        final script =
+            r"$env:Path='C:\existing';$env:LOCALAPPDATA='C:\Local';" +
+            refresh +
+            refresh +
+            r'[Console]::WriteLine($env:Path);';
+        final command = buildWindowsPowerShellCommand(script);
+        final result = await Process.run('powershell.exe', [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          command,
+        ]).timeout(const Duration(seconds: 20));
+        expect(result.exitCode, 0, reason: '${result.stderr}');
+        expect(
+          (result.stdout as String).trim(),
+          r'C:\existing;C:\Local\agy\bin;C:\new tools;C:\Local\Programs\muse',
+        );
+      },
+      skip: !Platform.isWindows,
+      tags: ['windows-ci'],
+    );
 
     for (final large in [false, true]) {
-      test('Windows output is plain text and retains errors, large=$large', () async {
-        final root = await Directory.systemTemp.createTemp(
-          'powershell-output-',
-        );
-        addTearDown(() => root.delete(recursive: true));
-        // No user profiles or real installers: exercise small and large scripts
-        // with the same progress, success, PowerShell error and native error streams.
-        final script =
-            r'''
+      test(
+        'Windows output is plain text and retains errors, large=$large',
+        () async {
+          final root = await Directory.systemTemp.createTemp(
+            'powershell-output-',
+          );
+          addTearDown(() => root.delete(recursive: true));
+          // No user profiles or real installers: exercise small and large scripts
+          // with the same progress, success, PowerShell error and native error streams.
+          final script =
+              r'''
 $ProgressPreference = 'SilentlyContinue';
 Write-Progress -Activity 'Preparing modules for first use' -Status 'fixture';
 Write-Output 'installer stdout';
@@ -131,29 +138,32 @@ Write-Error 'installer PowerShell error' -ErrorAction Continue;
 [Console]::Error.WriteLine('installer native stderr');
 exit 7;
 ''' +
-            (large ? '# padding\n' * 1500 : '');
-        final command = buildCompactWindowsPowerShellCommand(
-          script,
-          plainTextOutput: true,
-        );
-        expect(command, contains('-OutputFormat Text'));
-        expect(command, contains('GZipStream'));
-        final batch = File('${root.path}/probe.cmd');
-        await batch.writeAsString('@echo off\r\n$command\r\n');
-        final result = await Process.run('cmd.exe', [
-          '/d',
-          '/c',
-          batch.path,
-        ]).timeout(const Duration(seconds: 20));
-        expect(result.exitCode, 7);
-        expect(result.stdout, contains('installer stdout'));
-        expect(result.stderr, contains('installer PowerShell error'));
-        expect(result.stderr, contains('installer native stderr'));
-        final output = '${result.stdout}\n${result.stderr}';
-        expect(output, isNot(contains('#< CLIXML')));
-        expect(output, isNot(contains('<Objs')));
-        expect(output, isNot(contains('<PR ')));
-      }, skip: !Platform.isWindows);
+              (large ? '# padding\n' * 1500 : '');
+          final command = buildCompactWindowsPowerShellCommand(
+            script,
+            plainTextOutput: true,
+          );
+          expect(command, contains('-OutputFormat Text'));
+          expect(command, contains('GZipStream'));
+          final batch = File('${root.path}/probe.cmd');
+          await batch.writeAsString('@echo off\r\n$command\r\n');
+          final result = await Process.run('cmd.exe', [
+            '/d',
+            '/c',
+            batch.path,
+          ]).timeout(const Duration(seconds: 20));
+          expect(result.exitCode, 7);
+          expect(result.stdout, contains('installer stdout'));
+          expect(result.stderr, contains('installer PowerShell error'));
+          expect(result.stderr, contains('installer native stderr'));
+          final output = '${result.stdout}\n${result.stderr}';
+          expect(output, isNot(contains('#< CLIXML')));
+          expect(output, isNot(contains('<Objs')));
+          expect(output, isNot(contains('<PR ')));
+        },
+        skip: !Platform.isWindows,
+        tags: ['windows-ci'],
+      );
     }
 
     group('powerShellSingleQuote', () {
@@ -433,7 +443,7 @@ exit 7;
         expect(capped.map((field) => field.length), [ceiling, ceiling]);
         expect(capped.first, startsWith('a\nb\nc\nxxx'));
         expect(capped.last, endsWith('xxx\nd\ne\n'));
-      });
+      }, tags: ['windows-ci']);
     });
 
     group('buildWindowsShellCompletionScript', () {

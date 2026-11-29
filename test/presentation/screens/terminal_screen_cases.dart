@@ -104,6 +104,18 @@ import '../../support/fake_agent_worktree.dart';
 import '../../support/fake_git_working_tree_service.dart';
 
 const _deleteDetectionMarker = '\u200B\u200B';
+const _fastSettleStep = Duration(milliseconds: 200);
+final Map<TargetPlatform, ThemeData> _defaultLightThemes = {};
+final Map<TargetPlatform, ThemeData> _defaultDarkThemes = {};
+
+ThemeData _defaultLightTheme() =>
+    _defaultLightThemes.putIfAbsent(defaultTargetPlatform, ThemeData.light);
+
+ThemeData _defaultDarkTheme() =>
+    _defaultDarkThemes.putIfAbsent(defaultTargetPlatform, ThemeData.dark);
+
+Future<int> _settle(WidgetTester tester) =>
+    tester.pumpAndSettle(_fastSettleStep);
 String _trueColorLoginShellCommand(
   SshConnectionConfig config, {
   int hostId = 1,
@@ -1450,7 +1462,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             ),
           ),
         );
-        await tester.pumpAndSettle();
+        await _settle(tester);
         return tester
             .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
             .renderTerminal;
@@ -1716,7 +1728,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         await tester.longPressAt(
           cellCenter(renderTerminal, CellOffset(5, selectedRow)),
         );
-        await tester.pumpAndSettle();
+        await _settle(tester);
         expect(controller.selection, isNotNull);
 
         final handleFinder = find.byWidgetPredicate(
@@ -1734,7 +1746,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           cellCenter(renderTerminal, CellOffset(0, targetRow)) -
               startHandlePosition,
         );
-        await tester.pumpAndSettle();
+        await _settle(tester);
 
         final selectedText = renderTerminal.getSelectedContent()!.plainText;
         expect(selectedText, contains(rowLabel(targetRow)));
@@ -1878,7 +1890,7 @@ void registerTerminalScreenTests({required int partIndex}) {
       child:
           child ??
           MaterialApp(
-            theme: theme,
+            theme: theme ?? _defaultLightTheme(),
             builder: (context, child) => _withAppScopes(
               child!,
               appShortcuts: appShortcuts,
@@ -1992,8 +2004,8 @@ void registerTerminalScreenTests({required int partIndex}) {
               ),
           ],
           child: MaterialApp(
-            theme: theme ?? ThemeData.light(),
-            darkTheme: theme ?? ThemeData.dark(),
+            theme: theme ?? _defaultLightTheme(),
+            darkTheme: theme ?? _defaultDarkTheme(),
             themeMode: themeMode,
             builder: (context, child) => _withAppScopes(
               child!,
@@ -2119,7 +2131,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 activeSessions: activeSessions,
                 sharedClipboard: true,
               );
-              await tester.pumpAndSettle();
+              await _settle(tester);
               if (phase == 'poll') {
                 await tester.pump(const Duration(seconds: 1));
                 await tester.pump();
@@ -2227,7 +2239,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 sharedClipboard: sharingEnabled,
                 sharedClipboardLocalRead: true,
               );
-              await tester.pumpAndSettle();
+              await _settle(tester);
               expect(session.clipboardSharingEnabled, sharingEnabled);
               expect(session.localClipboardReadEnabled, sharingEnabled);
               final shouldReadLocally =
@@ -2244,7 +2256,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 await tester.pump();
               }
               await tester.pump(const Duration(seconds: 2));
-              await tester.pumpAndSettle();
+              await _settle(tester);
               expect(localReads, shouldReadLocally ? greaterThan(0) : 0);
               expect(
                 remoteReads,
@@ -2254,7 +2266,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               if (sharingEnabled) {
                 remoteText = 'updated by remote';
                 await tester.pump(const Duration(seconds: 1));
-                await tester.pumpAndSettle();
+                await _settle(tester);
                 expect(clipboardWrites, contains(remoteText));
               }
               await tester.pumpWidget(const SizedBox.shrink());
@@ -2321,7 +2333,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               },
             ),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
           Iterable<_TrackedPeriodicTimer> activeSyncTimers() => timers.where(
             (timer) =>
                 timer.isActive &&
@@ -2336,7 +2348,7 @@ void registerTerminalScreenTests({required int partIndex}) {
 
           remoteSupported = false;
           await tester.pump(const Duration(seconds: 1));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(
             activeSyncTimers(),
             isEmpty,
@@ -2353,7 +2365,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         'an unrelated rebuild keeps the terminal text style instance',
         (tester) async {
           await pumpScreen(tester);
-          await tester.pumpAndSettle();
+          await _settle(tester);
           final terminalView = find.byType(MonkeyTerminalView);
           final before = tester
               .widget<MonkeyTerminalView>(terminalView)
@@ -2439,12 +2451,12 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
         });
         await pumpScreen(tester);
-        await tester.pumpAndSettle();
+        await _settle(tester);
         expect(localReads, 0);
         shellWrites.clear();
         await tester.ensureVisible(find.byTooltip('Paste'));
         await tester.tap(find.byTooltip('Paste'));
-        await tester.pumpAndSettle();
+        await _settle(tester);
         expect(localReads, 1);
         expect(
           utf8.decode(shellWrites.expand((chunk) => chunk).toList()),
@@ -2486,13 +2498,13 @@ void registerTerminalScreenTests({required int partIndex}) {
               ..setMockMethodCallHandler(pasteboard, null);
           });
           await pumpScreen(tester);
-          await tester.pumpAndSettle();
+          await _settle(tester);
           session.terminal!.write('\x1b[?2004;5522h');
           shellWrites.clear();
 
           await tester.ensureVisible(find.byTooltip('Paste'));
           await tester.tap(find.byTooltip('Paste'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           // The program gets the clipboard's types, not the text, and the image
           // is not uploaded.
@@ -2513,7 +2525,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             'type=read:pw=$password:name=${b64('Paste event')}',
             b64('image/png'),
           ]);
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(
             utf8.decode(shellWrites.expand((chunk) => chunk).toList()),
             contains(';${base64Encode(png)}\x1b\\'),
@@ -2553,7 +2565,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               sharedClipboard: true,
               sharedClipboardLocalRead: true,
             );
-            await tester.pumpAndSettle();
+            await _settle(tester);
             final platform = _BlockingKittyClipboardPlatform();
             session
               ..kittyClipboard.platform = platform
@@ -2577,7 +2589,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             await tester.pump();
             session.terminal!.write('\x1b[?5522l');
             platform.release();
-            await tester.pumpAndSettle();
+            await _settle(tester);
 
             final written = utf8.decode(
               shellWrites.expand((chunk) => chunk).toList(),
@@ -2598,7 +2610,7 @@ void registerTerminalScreenTests({required int partIndex}) {
 
     Future<void> openTerminalOverflowMenu(WidgetTester tester) async {
       await tester.tap(find.byIcon(Icons.more_vert));
-      await tester.pumpAndSettle();
+      await tester.pump();
     }
 
     String? terminalMenuLabel(Widget? child) =>
@@ -2626,7 +2638,7 @@ void registerTerminalScreenTests({required int partIndex}) {
     ) async {
       await openTerminalOverflowMenu(tester);
       await tester.tap(terminalSubmenuButton(label));
-      await tester.pumpAndSettle();
+      await tester.pump();
     }
 
     if (partIndex == 0) {
@@ -2642,13 +2654,13 @@ void registerTerminalScreenTests({required int partIndex}) {
               ),
             );
             await pumpScreen(tester);
-            await tester.pumpAndSettle();
+            await _settle(tester);
             shellWrites.clear();
             await openTerminalOverflowMenu(tester);
             await tester.tap(terminalMenuItemButton('Snippets'));
-            await tester.pumpAndSettle();
+            await _settle(tester);
             await tester.tap(find.text('Literal variables'));
-            await tester.pumpAndSettle();
+            await _settle(tester);
             expect(find.byType(TextFormField), findsNWidgets(2));
             await tester.enterText(find.byType(TextFormField).at(0), '{{b}}');
             await tester.enterText(find.byType(TextFormField).at(1), 'world');
@@ -2661,11 +2673,11 @@ void registerTerminalScreenTests({required int partIndex}) {
             await tester.pump();
             await tester.pump(const Duration(milliseconds: 50));
             expect(tester.takeException(), isNull);
-            await tester.pumpAndSettle();
+            await _settle(tester);
             expect(find.byType(TextFormField), findsNothing);
             if (!cancel && find.text('Insert command').evaluate().isNotEmpty) {
               await tester.tap(find.text('Insert command'));
-              await tester.pumpAndSettle();
+              await _settle(tester);
             }
             final output = utf8.decode(
               shellWrites.expand((chunk) => chunk).toList(),
@@ -2697,7 +2709,7 @@ void registerTerminalScreenTests({required int partIndex}) {
       }
       await openTerminalOverflowMenu(tester);
       await tester.tap(terminalMenuItemButton('Snippets'));
-      await tester.pumpAndSettle();
+      await _settle(tester);
       await tester.tap(find.text(name));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
@@ -2741,7 +2753,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               ),
             );
             await pumpScreen(tester);
-            await tester.pumpAndSettle();
+            await _settle(tester);
             if (kitty) {
               // The kitty disambiguate flag. Claude Code pushes `CSI > 5 u`,
               // whose Ctrl+letter form is a separate encoder issue.
@@ -2752,7 +2764,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             await runSnippetFromSheet(tester, 'Mode toggle');
             // The Enter pacer holds Return apart from the text before it.
             await tester.pump(const Duration(milliseconds: 300));
-            await tester.pumpAndSettle();
+            await _settle(tester);
 
             expect(
               shellOutput(),
@@ -2776,7 +2788,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               ),
             );
             await pumpScreen(tester);
-            await tester.pumpAndSettle();
+            await _settle(tester);
             if (atPrompt) {
               // Shell integration reports a prompt.
               session.debugHandlePrivateOsc('133', const ['A']);
@@ -2786,7 +2798,7 @@ void registerTerminalScreenTests({required int partIndex}) {
 
             await runSnippetFromSheet(tester, 'Status', expectReview: atPrompt);
             await tester.pump(const Duration(milliseconds: 300));
-            await tester.pumpAndSettle();
+            await _settle(tester);
 
             expect(shellOutput(), 'git status\r');
             await tester.pumpWidget(const SizedBox.shrink());
@@ -2803,14 +2815,14 @@ void registerTerminalScreenTests({required int partIndex}) {
             SnippetsCompanion.insert(name: 'Enter', command: '{key:enter}'),
           );
           await pumpScreen(tester);
-          await tester.pumpAndSettle();
+          await _settle(tester);
           session.debugHandlePrivateOsc('133', const ['A']);
           await tester.pump();
           shellWrites.clear();
 
           await runSnippetFromSheet(tester, 'Enter');
           await tester.pump(const Duration(milliseconds: 300));
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(shellOutput(), '\r');
           await tester.pumpWidget(const SizedBox.shrink());
@@ -2831,12 +2843,12 @@ void registerTerminalScreenTests({required int partIndex}) {
               db,
             ).insert(SnippetsCompanion.insert(name: 'Keys', command: command));
             await pumpScreen(tester);
-            await tester.pumpAndSettle();
+            await _settle(tester);
             shellWrites.clear();
 
             await runSnippetFromSheet(tester, 'Keys', expectReview: reviewed);
             await tester.pump(const Duration(milliseconds: 300));
-            await tester.pumpAndSettle();
+            await _settle(tester);
 
             expect(shellOutput(), endsWith('\r'));
             await tester.pumpWidget(const SizedBox.shrink());
@@ -2856,14 +2868,14 @@ void registerTerminalScreenTests({required int partIndex}) {
             ),
           );
           await pumpScreen(tester);
-          await tester.pumpAndSettle();
+          await _settle(tester);
           shellWrites.clear();
           final writes = timeShellWrites(tester);
 
           // `:wq` is typed after a submitted line, so it asks first.
           await runSnippetFromSheet(tester, 'Quit vim', expectReview: true);
           await tester.pump(const Duration(seconds: 2));
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(writes.map((write) => write.data), [
             'ls',
@@ -2895,7 +2907,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           ),
         );
         await pumpScreen(tester);
-        await tester.pumpAndSettle();
+        await _settle(tester);
         shellWrites.clear();
 
         await runSnippetFromSheet(tester, 'Slow keys');
@@ -2924,12 +2936,12 @@ void registerTerminalScreenTests({required int partIndex}) {
             SnippetsCompanion.insert(name: 'Old', command: 'ls{key:enter}'),
           );
           await pumpScreen(tester);
-          await tester.pumpAndSettle();
+          await _settle(tester);
           shellWrites.clear();
 
           await runSnippetFromSheet(tester, 'Old', keyTokensReady: false);
           await tester.pump(const Duration(milliseconds: 300));
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(shellOutput(), 'ls{key:enter}');
           await tester.pumpWidget(const SizedBox.shrink());
@@ -2949,7 +2961,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
         final activeSessions = _TestActiveSessionsNotifier(session);
         await pumpScreen(tester, activeSessions: activeSessions);
-        await tester.pumpAndSettle();
+        await _settle(tester);
         shellWrites.clear();
 
         await runSnippetFromSheet(tester, 'Slow keys');
@@ -2976,7 +2988,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           SnippetsCompanion.insert(name: 'Typo', command: 'ls{key:entr}'),
         );
         await pumpScreen(tester);
-        await tester.pumpAndSettle();
+        await _settle(tester);
         shellWrites.clear();
 
         await runSnippetFromSheet(tester, 'Typo');
@@ -3124,7 +3136,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         // How Copilot CLI renders links: plain text with an SGR underline and
         // no OSC 8 hyperlink. A tap must still launch the visible URL.
         final term = session.terminal!..write('See \x1b[4m$url\x1b[24m ok\r\n');
-        await tester.pumpAndSettle();
+        await _settle(tester);
 
         final buffer = term.buffer;
         var urlRow = -1;
@@ -3148,7 +3160,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 render.cellSize.center(Offset.zero),
           ),
         );
-        await tester.pumpAndSettle();
+        await _settle(tester);
 
         expect(launchedUrls, [url]);
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
@@ -3176,24 +3188,24 @@ void registerTerminalScreenTests({required int partIndex}) {
                 ),
               ),
             );
-            await tester.pumpAndSettle();
+            await _settle(tester);
             await openTerminalOverflowMenu(tester);
             await tester.tap(terminalMenuItemButton('Change Theme'));
-            await tester.pumpAndSettle();
+            await _settle(tester);
             tester
                 .widget<TerminalThemePicker>(find.byType(TerminalThemePicker))
                 .onThemeSelected(monkey_themes.TerminalThemes.defaultDarkTheme);
-            await tester.pumpAndSettle();
+            await _settle(tester);
             expect(find.text('Save to Host'), findsOneWidget);
 
             if (disposeBeforeSave) {
               visible.value = false;
-              await tester.pumpAndSettle();
+              await _settle(tester);
               expect(find.byType(TerminalScreen), findsNothing);
             }
             expect(find.text('Save to Host'), findsOneWidget);
             await tester.tap(find.text('Save to Host'));
-            await tester.pumpAndSettle();
+            await _settle(tester);
             expect(tester.takeException(), isNull);
             if (disposeBeforeSave) {
               verifyNever(() => hostRepository.updateFields(any(), any()));
@@ -3253,7 +3265,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           ..write('\x1b[2J')
           ..write('\x1b[14;1H\u2502https://github.com/depollsoft/Mon\u2502')
           ..write('\x1b[15;1H\u2502keySSH/pull/592 ok\u2502');
-        await tester.pumpAndSettle();
+        await _settle(tester);
 
         final view = tester.widget<MonkeyTerminalView>(
           find.byType(MonkeyTerminalView),
@@ -3310,7 +3322,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               '\x1b[K',
             ].join(),
           );
-        await tester.pumpAndSettle();
+        await _settle(tester);
 
         final render = tester
             .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
@@ -3323,14 +3335,14 @@ void registerTerminalScreenTests({required int partIndex}) {
         // mouse tracking is genuinely active.
         shellWrites.clear();
         await tester.tapAt(cellCenter(const CellOffset(40, 5)));
-        await tester.pumpAndSettle();
+        await _settle(tester);
         final emptyForward = shellWrites.map(String.fromCharCodes).join();
         expect(emptyForward, contains('\x1b[<'));
 
         // Tapping the hyperlink label opens locally and forwards nothing.
         shellWrites.clear();
         await tester.tapAt(cellCenter(const CellOffset(3, 3)));
-        await tester.pumpAndSettle();
+        await _settle(tester);
 
         expect(launchedUrls, [url]);
         final linkForward = shellWrites.map(String.fromCharCodes).join();
@@ -3366,7 +3378,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           '\x1b[?1049h\x1b[?1003h\x1b[?1006h'
           '\x1b[4;2H\x1b]8;id=md-link;$url\x07Issue #1\x1b]8;;\x07\x1b[K',
         );
-        await tester.pumpAndSettle();
+        await _settle(tester);
 
         final render = tester
             .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
@@ -3388,7 +3400,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           final gesture = await tester.startGesture(link);
           await tester.pump(hold);
           await gesture.up();
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(launchedUrls, [url], reason: 'held for $hold');
           await tester.pump(const Duration(milliseconds: 400));
         }
@@ -3676,12 +3688,12 @@ void registerTerminalScreenTests({required int partIndex}) {
 
           await openTerminalOverflowMenu(tester);
           await tester.tap(terminalMenuItemButton('Previous Command (3)'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           final firstOffset = scrollController.offset;
 
           await openTerminalOverflowMenu(tester);
           await tester.tap(terminalMenuItemButton('Previous Command (3)'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           final secondOffset = scrollController.offset;
 
           expect(firstOffset, scrollController.position.maxScrollExtent);
@@ -3694,7 +3706,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         (tester) async {
           session.terminal!.write('needle near the top\r\n');
           await pumpScreen(tester);
-          await tester.pumpAndSettle();
+          await _settle(tester);
           final terminalFocus =
               tester
                     .widget<MonkeyTerminalView>(find.byType(MonkeyTerminalView))
@@ -3706,7 +3718,7 @@ void registerTerminalScreenTests({required int partIndex}) {
 
           await openTerminalOverflowMenu(tester);
           await tester.tap(terminalMenuItemButton('Find'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           final field = find.byKey(
             const ValueKey<String>('terminal-search-field'),
@@ -3726,11 +3738,11 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.pump();
           await openTerminalOverflowMenu(tester);
           await tester.tap(terminalMenuItemButton('Find'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(tester.widget<TextField>(field).focusNode!.hasFocus, isTrue);
 
           await tester.tap(find.byTooltip('Close find'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
@@ -3758,7 +3770,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             terminal.write(row == 5 ? 'cat a/needle\r\n' : 'output $row\r\n');
           }
           await pumpScreen(tester);
-          await tester.pumpAndSettle();
+          await _settle(tester);
           final scrollController = tester
               .widget<MonkeyTerminalView>(find.byType(MonkeyTerminalView))
               .scrollController!;
@@ -3772,7 +3784,7 @@ void registerTerminalScreenTests({required int partIndex}) {
 
           await openTerminalOverflowMenu(tester);
           await tester.tap(terminalMenuItemButton('Find'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           final field = find.byKey(
             const ValueKey<String>('terminal-search-field'),
           );
@@ -3787,13 +3799,11 @@ void registerTerminalScreenTests({required int partIndex}) {
 
           // Paste goes into the field, without the line break.
           await tapKey('Paste');
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(textField().controller!.text, 'a/needle');
           await tester.pump(const Duration(milliseconds: 200));
-          for (var turn = 0; turn < 10; turn++) {
-            await tester.pump(Duration.zero);
-          }
-          await tester.pumpAndSettle();
+          await tester.pump(const Duration(milliseconds: 1));
+          await _settle(tester);
           expect(find.text('1/1'), findsOneWidget);
           final revealed = scrollController.offset;
           expect(revealed, lessThan(scrollController.position.maxScrollExtent));
@@ -3803,7 +3813,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           for (final key in ['Enter', 'Up', 'Down', 'Left', 'Right']) {
             await tapKey(key);
           }
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(scrollController.offset, revealed);
           expect(textField().focusNode!.hasFocus, isTrue);
           expect(textField().controller!.text, 'a/needle');
@@ -3819,7 +3829,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.pump();
           await tester.pump();
           await tapKey('Pipe');
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(shellText(), '|');
           expect(textField().controller!.text, 'a/needle');
 
@@ -3829,7 +3839,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.pump();
           shellWrites.clear();
           await tapKey('Escape');
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(
             find.byKey(const ValueKey<String>('terminal-search-bar')),
             findsNothing,
@@ -3860,7 +3870,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         await openTerminalOverflowMenu(tester);
         expect(terminalMenuItemButton('Export Scrollback'), findsOneWidget);
         await tester.tap(terminalMenuItemButton('Find'));
-        await tester.pumpAndSettle();
+        await _settle(tester);
         expect(terminalView().searchHits, isNotNull);
 
         await tester.enterText(
@@ -3869,16 +3879,14 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
         // Past the typing debounce, then let the slices and result run.
         await tester.pump(const Duration(milliseconds: 200));
-        for (var turn = 0; turn < 10; turn++) {
-          await tester.pump(Duration.zero);
-        }
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 1));
+        await _settle(tester);
 
         expect(find.text('1/1'), findsOneWidget);
         expect(scrollController.offset, lessThan(bottom));
 
         await tester.tap(find.byTooltip('Close find'));
-        await tester.pumpAndSettle();
+        await _settle(tester);
         expect(
           find.byKey(const ValueKey<String>('terminal-search-bar')),
           findsNothing,
@@ -3906,16 +3914,14 @@ void registerTerminalScreenTests({required int partIndex}) {
 
         await openTerminalOverflowMenu(tester);
         await tester.tap(terminalMenuItemButton('Find'));
-        await tester.pumpAndSettle();
+        await _settle(tester);
         await tester.enterText(
           find.byKey(const ValueKey<String>('terminal-search-field')),
           'needle',
         );
         await tester.pump(const Duration(milliseconds: 200));
-        for (var turn = 0; turn < 10; turn++) {
-          await tester.pump(Duration.zero);
-        }
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 1));
+        await _settle(tester);
         expect(find.text('1/1'), findsOneWidget);
 
         List<int> rowsWithHits() {
@@ -3932,16 +3938,14 @@ void registerTerminalScreenTests({required int partIndex}) {
         // Narrow the window: the terminal reflows the line over two rows.
         tester.view.physicalSize = const Size(1200, 1800);
         await tester.pump();
-        await tester.pumpAndSettle();
+        await _settle(tester);
         expect(terminal.viewWidth, lessThan(wideColumns));
         expect(terminal.viewWidth, lessThan(56));
 
         // Past the refresh delay, then let the slices and result run.
         await tester.pump(const Duration(milliseconds: 600));
-        for (var turn = 0; turn < 10; turn++) {
-          await tester.pump(Duration.zero);
-        }
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 1));
+        await _settle(tester);
 
         expect(find.text('1/1'), findsOneWidget);
         expect(rowsWithHits(), isNotEmpty);
@@ -4032,7 +4036,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             );
             expect(dotVisible(), isFalse);
             await tester.pump(const Duration(seconds: 10));
-            await tester.pumpAndSettle();
+            await _settle(tester);
             expect(dotVisible(), isTrue);
             final container = ProviderScope.containerOf(
               tester.element(find.byType(TerminalScreen)),
@@ -4042,14 +4046,14 @@ void registerTerminalScreenTests({required int partIndex}) {
                   .read(agentUpdateNotificationsNotifierProvider.notifier)
                   .setEnabled(enabled: false),
             );
-            await tester.pumpAndSettle();
+            await _settle(tester);
             expect(dotVisible(), isFalse);
             unawaited(
               container
                   .read(agentUpdateNotificationsNotifierProvider.notifier)
                   .setEnabled(enabled: true),
             );
-            await tester.pumpAndSettle();
+            await _settle(tester);
             expect(dotVisible(), isTrue);
             expect(find.byType(MaterialBanner), findsNothing);
             expect(find.text('Update now'), findsNothing);
@@ -4063,27 +4067,27 @@ void registerTerminalScreenTests({required int partIndex}) {
               isTrue,
             );
             await tester.tap(terminalMenuItemButton('Agent Management'));
-            await tester.pumpAndSettle();
+            await _settle(tester);
             expect(find.text('2 updates available'), findsOneWidget);
             expect(find.byType(MaterialBanner), findsNothing);
             if (updateAgents) {
               await tester.tap(find.byKey(const ValueKey('agent-update-all')));
-              await tester.pumpAndSettle();
+              await _settle(tester);
               expect(find.text('2 updates available'), findsNothing);
               expect(find.text('Installed v1.1.0'), findsNWidgets(2));
             }
             await tester.pageBack();
-            await tester.pumpAndSettle();
+            await _settle(tester);
             expect(dotVisible(), !updateAgents);
             await tester.pumpWidget(const SizedBox.shrink());
-            await tester.pumpAndSettle();
+            await _settle(tester);
             await pumpScreen(
               tester,
               agentManagementService: management,
               tmuxService: tmuxService,
             );
             await tester.pump(const Duration(seconds: 12));
-            await tester.pumpAndSettle();
+            await _settle(tester);
             expect(dotVisible(), !updateAgents);
             verify(() => management.checkForUpdates(session)).called(1);
             expect(find.byType(MaterialBanner), findsNothing);
@@ -4139,10 +4143,10 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.pump(const Duration(minutes: 5));
           expect(calls, 1);
           first.complete([update]);
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(dotVisible(), isTrue);
           await tester.pump(const Duration(minutes: 5));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(calls, 2);
           expect(dotVisible(), isTrue);
           final context = tester.element(find.byType(TerminalScreen));
@@ -4153,11 +4157,11 @@ void registerTerminalScreenTests({required int partIndex}) {
               ),
             ),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
           await tester.pump(const Duration(minutes: 5));
           expect(calls, 2);
           Navigator.of(tester.element(find.text('Other screen'))).pop();
-          await tester.pumpAndSettle();
+          await _settle(tester);
           tester.binding.handleAppLifecycleStateChanged(
             AppLifecycleState.paused,
           );
@@ -4166,7 +4170,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           tester.binding.handleAppLifecycleStateChanged(
             AppLifecycleState.resumed,
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           final container = ProviderScope.containerOf(
             tester.element(find.byType(TerminalScreen)),
@@ -4176,7 +4180,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 .read(agentUpdateNotificationsNotifierProvider.notifier)
                 .setEnabled(enabled: false),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
           await tester.pump(const Duration(minutes: 5));
           expect(calls, 2);
           unawaited(
@@ -4184,9 +4188,9 @@ void registerTerminalScreenTests({required int partIndex}) {
                 .read(agentUpdateNotificationsNotifierProvider.notifier)
                 .setEnabled(enabled: true),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
           await tester.pump(const Duration(minutes: 5));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(calls, 3);
           expect(dotVisible(), isFalse);
           expect(find.byType(MaterialBanner), findsNothing);
@@ -4215,7 +4219,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             monetizationState: free,
           );
           await tester.pump(const Duration(minutes: 5));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(
             tester
                 .widget<Badge>(
@@ -4234,7 +4238,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
           expect(item.trailingIcon, isNotNull);
           await tester.tap(terminalMenuItemButton('Agent Management'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(find.text('Manage remote coding agents'), findsOneWidget);
           expect(
             find.byKey(const ValueKey('agent-management-refresh')),
@@ -4269,7 +4273,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         expect(terminalSubmenuButton('Paste'), findsOneWidget);
 
         await tester.tap(terminalSubmenuButton('Paste'));
-        await tester.pumpAndSettle();
+        await _settle(tester);
 
         expect(terminalMenuItemButton('Snippets'), findsOneWidget);
         expect(terminalSubmenuButton('Paste'), findsOneWidget);
@@ -4287,13 +4291,13 @@ void registerTerminalScreenTests({required int partIndex}) {
         expect(terminalMenuItemButton('Port Forwards'), findsOneWidget);
 
         await tester.tap(terminalMenuItemButton('Port Forwards'));
-        await tester.pumpAndSettle();
+        await _settle(tester);
 
         expect(find.text('no forwards for this host'), findsOneWidget);
         expect(find.text('Add Forward'), findsOneWidget);
 
         await tester.tap(find.byIcon(Icons.close));
-        await tester.pumpAndSettle();
+        await _settle(tester);
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(milliseconds: 1));
       });
@@ -4336,7 +4340,7 @@ void registerTerminalScreenTests({required int partIndex}) {
 
         await openTerminalOverflowMenu(tester);
         await tester.tap(terminalMenuItemButton('Device debugging'));
-        await tester.pumpAndSettle();
+        await _settle(tester);
 
         expect(
           find.text(
@@ -4452,7 +4456,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(browserItem, findsOneWidget);
 
           await tester.tap(find.text('Open Forwarded Browser'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(find.text('Forward browser opened'), findsOneWidget);
           final launch = openedLaunches.last;
@@ -4527,7 +4531,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         await pumpScreen(tester);
         await openTerminalOverflowMenu(tester);
         await tester.tap(terminalMenuItemButton('Native Selection'));
-        await tester.pumpAndSettle();
+        await _settle(tester);
         expect(
           tester
               .widget<MonkeyTerminalView>(find.byType(MonkeyTerminalView))
@@ -4559,9 +4563,9 @@ void registerTerminalScreenTests({required int partIndex}) {
           buttons: kSecondaryMouseButton,
         );
         await contextClick.up();
-        await tester.pumpAndSettle();
+        await _settle(tester);
         await tester.tap(find.text('Copy').last);
-        await tester.pumpAndSettle();
+        await _settle(tester);
         expect(copied, 'alpha');
         expect(
           tester
@@ -4592,7 +4596,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(createSnippetItem(), findsNothing);
 
           await tester.tapAt(const Offset(2, 2));
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           final state = tester.state<MonkeyTerminalViewState>(
             find.byType(MonkeyTerminalView),
@@ -4651,16 +4655,16 @@ void registerTerminalScreenTests({required int partIndex}) {
 
         await tester.tap(browseFilesButton);
         await tester.tap(browseFilesButton);
-        await tester.pumpAndSettle();
+        await _settle(tester);
 
         expect(sftpOpenCount, 1);
         expect(find.text('SFTP opened'), findsOneWidget);
 
         router.pop();
-        await tester.pumpAndSettle();
+        await _settle(tester);
 
         await tester.tap(find.byTooltip('Browse files'));
-        await tester.pumpAndSettle();
+        await _settle(tester);
 
         expect(sftpOpenCount, 2);
       });
@@ -4704,7 +4708,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             '/terminal/${host.id}?connectionId=${session.connectionId}',
           ),
         );
-        await tester.pumpAndSettle();
+        await _settle(tester);
         expect(find.byType(TerminalScreen), findsOneWidget);
         return router;
       }
@@ -4720,7 +4724,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
 
         router.pop();
-        await tester.pumpAndSettle();
+        await _settle(tester);
         expect(find.text('Home'), findsOneWidget);
         expect(reviewPrompt.requestCount, 0);
 
@@ -4744,7 +4748,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
 
         router.pop();
-        await tester.pumpAndSettle();
+        await _settle(tester);
         await tester.pump(const Duration(seconds: 1));
 
         expect(reviewPrompt.checkedConnectedTimes, hasLength(1));
@@ -4770,7 +4774,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         expect(find.text('Reconnect'), findsOneWidget);
 
         router.pop();
-        await tester.pumpAndSettle();
+        await _settle(tester);
         await tester.pump(const Duration(seconds: 1));
 
         expect(find.text('Home'), findsOneWidget);
@@ -4790,7 +4794,7 @@ void registerTerminalScreenTests({required int partIndex}) {
 
         await openTerminalOverflowMenu(tester);
         await tester.tap(find.text('Disconnect'));
-        await tester.pumpAndSettle();
+        await _settle(tester);
         await tester.pump(const Duration(seconds: 1));
 
         expect(find.text('Home'), findsOneWidget);
@@ -4808,9 +4812,9 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
 
         router.pop();
-        await tester.pumpAndSettle();
+        await _settle(tester);
         unawaited(router.push<void>('/hosts'));
-        await tester.pumpAndSettle();
+        await _settle(tester);
         await tester.pump(const Duration(seconds: 1));
 
         expect(find.text('Hosts'), findsOneWidget);
@@ -4828,14 +4832,14 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
 
         router.pop();
-        await tester.pumpAndSettle();
+        await _settle(tester);
         unawaited(
           showDialog<void>(
             context: tester.element(find.text('Home')),
             builder: (context) => const AlertDialog(content: Text('Dialog')),
           ),
         );
-        await tester.pumpAndSettle();
+        await _settle(tester);
         await tester.pump(const Duration(seconds: 1));
 
         expect(find.text('Dialog'), findsOneWidget);
@@ -4853,7 +4857,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
 
         router.pop();
-        await tester.pumpAndSettle();
+        await _settle(tester);
         await tester.pump(const Duration(seconds: 1));
 
         expect(find.text('Hosts'), findsOneWidget);
@@ -5469,14 +5473,14 @@ void registerTerminalScreenTests({required int partIndex}) {
           _MockTmuxService(),
           windowEvents: events.stream,
         );
-        await tester.pumpAndSettle();
+        await _settle(tester);
         shellWrites.clear();
 
         await openTerminalOverflowMenu(tester);
         await tester.tap(terminalMenuItemButton('Snippets'));
-        await tester.pumpAndSettle();
+        await _settle(tester);
         await tester.tap(find.text('Slow keys'));
-        await tester.pumpAndSettle();
+        await _settle(tester);
         expect(utf8.decode(shellWrites.expand((c) => c).toList()), '\x03');
 
         events.add(
@@ -5524,14 +5528,14 @@ void registerTerminalScreenTests({required int partIndex}) {
             extraFlags: any(named: 'extraFlags'),
           ),
         ).thenAnswer((_) => createWindowCompleter.future);
-        await tester.pumpAndSettle();
+        await _settle(tester);
         shellWrites.clear();
 
         await openTerminalOverflowMenu(tester);
         await tester.tap(terminalMenuItemButton('Snippets'));
-        await tester.pumpAndSettle();
+        await _settle(tester);
         await tester.tap(find.text('Slow keys'));
-        await tester.pumpAndSettle();
+        await _settle(tester);
         expect(utf8.decode(shellWrites.expand((c) => c).toList()), '\x03');
 
         // The server can select the new window while the create request is
@@ -5540,7 +5544,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 350));
         await tester.tap(find.text('New window'));
-        await tester.pumpAndSettle();
+        await _settle(tester);
         await tester.tap(find.text('Empty terminal'));
         await tester.pump();
         await tester.pump(const Duration(seconds: 6));
@@ -5582,14 +5586,14 @@ void registerTerminalScreenTests({required int partIndex}) {
             extraFlags: any(named: 'extraFlags'),
           ),
         ).thenAnswer((_) => closeWindowCompleter.future);
-        await tester.pumpAndSettle();
+        await _settle(tester);
         shellWrites.clear();
 
         await openTerminalOverflowMenu(tester);
         await tester.tap(terminalMenuItemButton('Snippets'));
-        await tester.pumpAndSettle();
+        await _settle(tester);
         await tester.tap(find.text('Slow keys'));
-        await tester.pumpAndSettle();
+        await _settle(tester);
         expect(utf8.decode(shellWrites.expand((c) => c).toList()), '\x03');
 
         // Closing the active window selects another on the server while the
@@ -5600,7 +5604,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.pump(const Duration(milliseconds: 350));
         }
         await tester.tap(find.byTooltip('Close window').first);
-        await tester.pumpAndSettle();
+        await _settle(tester);
         await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
         await tester.pump();
         await tester.pump(const Duration(seconds: 6));
@@ -5712,12 +5716,12 @@ void registerTerminalScreenTests({required int partIndex}) {
           } else {
             await pumpScreen(tester, remoteFileService: files);
           }
-          await tester.pumpAndSettle();
+          await _settle(tester);
           session.terminal!.write('\x1b[?2004h');
           shellWrites.clear();
           await tester.ensureVisible(find.byTooltip('Paste'));
           await tester.tap(find.byTooltip('Paste'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(find.text('Upload clipboard files?'), findsOneWidget);
           if (interruption == 'windowBeforeConfirm') {
             // The paste stays with the window it was asked for in, even when
@@ -5731,7 +5735,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             await tester.pump();
           }
           await tester.tap(find.text('Upload and paste'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(uploaded, [
             [1, 2, 3],
           ]);
@@ -5759,9 +5763,9 @@ void registerTerminalScreenTests({required int partIndex}) {
             };
           }
           upload.complete();
-          await tester.pumpAndSettle();
+          await _settle(tester);
           await tester.pump(const Duration(milliseconds: 300));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           final output = utf8.decode(
             shellWrites.expand((chunk) => chunk).toList(),
           );
@@ -5818,7 +5822,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               _MockTmuxService(),
               windowEvents: events.stream,
             );
-            await tester.pumpAndSettle();
+            await _settle(tester);
             shellWrites.clear();
 
             await tester.ensureVisible(find.byTooltip('Paste'));
@@ -5845,7 +5849,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               await tester.pump();
             }
             filesGate.complete();
-            await tester.pumpAndSettle();
+            await _settle(tester);
 
             expect(
               utf8.decode(shellWrites.expand((chunk) => chunk).toList()),
@@ -5872,7 +5876,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         expect(showTerminalInfo, findsOneWidget);
 
         await tester.tap(showTerminalInfo);
-        await tester.pumpAndSettle();
+        await _settle(tester);
 
         expect(find.text('tmux 3.4'), findsOneWidget);
         expect(
@@ -6507,7 +6511,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               find.byKey(const ValueKey('tmux-handle-bar')),
               findsOneWidget,
             );
-            await tester.pumpAndSettle();
+            await _settle(tester);
             final platform = _BlockingKittyClipboardPlatform();
             session
               ..clipboardSharingEnabled = true
@@ -6540,7 +6544,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               await tester.pump();
             }
             filesGate.complete();
-            await tester.pumpAndSettle();
+            await _settle(tester);
 
             final written = utf8.decode(
               shellWrites.expand((chunk) => chunk).toList(),
@@ -6600,7 +6604,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           session.terminal!.write(
             '\x1b]133;A;click_events=1\x07> \x1b]133;B\x07ls -la',
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
           String written() => shellWrites.map(String.fromCharCodes).join();
 
           // A mouse report nothing asked for is still dropped.
@@ -7523,7 +7527,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 350));
           await tester.tap(find.text('New window'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           await tester.tap(find.text('Empty terminal'));
           await tester.pump();
           await tester.pump();
@@ -7574,7 +7578,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           final closeWindowButtons = find.byTooltip('Close window');
           expect(closeWindowButtons, findsNWidgets(3));
           await tester.tap(closeWindowButtons.at(1));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(find.text('Close window?'), findsOneWidget);
           currentWindows = [
             const TmuxWindow(index: 0, name: 'logs', isActive: false, id: '@1'),
@@ -8502,7 +8506,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
           expect(closeWindowButton, findsNWidgets(2));
           await tester.tap(closeWindowButton.last);
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(find.text('Close window?'), findsOneWidget);
           currentWindows = const [
             TmuxWindow(index: 0, name: 'logs', isActive: true, id: '@1'),
@@ -8634,7 +8638,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 widget is IconButton && widget.tooltip == 'Close window',
           );
           await tester.tap(closeWindowButton);
-          await tester.pumpAndSettle();
+          await _settle(tester);
           await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 100));
@@ -9120,26 +9124,26 @@ void registerTerminalScreenTests({required int partIndex}) {
               ),
             ),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           // A feature view, next to Port Forwards rather than in Options.
           await openTerminalOverflowMenu(tester);
           await tester.tap(terminalMenuItemButton('Working tree changes'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(find.text('Working tree changes'), findsOneWidget);
           expect(service.statusDirectories, [workingDirectory]);
 
           await tester.tap(find.text('a.dart'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           shellWrites.clear();
           await tester.tap(askAgent);
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           // A multi-line prompt at a shell goes through the paste review.
           expect(find.text('Review prompt paste'), findsOneWidget);
           expect(shellWrites, isEmpty);
           await tester.tap(find.text('Paste anyway'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(pastedText(), contains('About this hunk in lib/a.dart'));
           expect(pastedText(), contains('-old'));
@@ -9167,7 +9171,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               ),
             ),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
           // psql, a REPL or a nested shell: no shell prompt and no agent, and
           // a line break without bracketed paste runs a line.
           session.terminal!.write('\u001b]133;C\u0007');
@@ -9176,24 +9180,22 @@ void registerTerminalScreenTests({required int partIndex}) {
 
           await openTerminalOverflowMenu(tester);
           await tester.tap(terminalMenuItemButton('Working tree changes'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           await tester.tap(find.text('a.dart'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           shellWrites.clear();
           await tester.tap(askAgent);
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(find.text('Review prompt paste'), findsOneWidget);
           expect(shellWrites, isEmpty);
           await tester.tap(find.text('Cancel'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(pastedText(), isNot(contains('About this hunk')));
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
-    }
 
-    if (partIndex == 2) {
       group('working tree changes in a MonkeyMux window', () {
         const sessionName = 'work';
         const shellActive = <TmuxWindow>[
@@ -9251,8 +9253,8 @@ void registerTerminalScreenTests({required int partIndex}) {
         }
 
         Future<void> settle(WidgetTester tester) async {
-          for (var i = 0; i < 6; i++) {
-            await tester.pump(const Duration(milliseconds: 100));
+          for (var i = 0; i < 3; i++) {
+            await tester.pump(const Duration(milliseconds: 200));
           }
         }
 
@@ -9331,7 +9333,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         expect(tester.widget<CheckboxMenuButton>(menuItem).value, isTrue);
 
         await tester.tap(menuItem);
-        await tester.pumpAndSettle();
+        await _settle(tester);
 
         expect(
           await SettingsService(db)
@@ -10758,7 +10760,9 @@ void registerTerminalScreenTests({required int partIndex}) {
           }),
         );
       }
+    }
 
+    if (partIndex == 2) {
       testWidgets(
         'new windows use the configured host directory without reading the active pane',
         (tester) async {
@@ -10775,7 +10779,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 350));
           await tester.tap(find.text('New window'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           await tester.tap(find.text('Empty terminal'));
           await tester.pump();
 
@@ -10819,7 +10823,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 350));
           await tester.tap(find.text('New window'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           await tester.tap(find.text('Empty terminal'));
           await tester.pump();
 
@@ -11062,7 +11066,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           monkeyMuxService: monkeyMuxService,
           agentManagementService: usageService,
         );
-        await tester.pumpAndSettle();
+        await _settle(tester);
         expect(find.byType(SplitUsageRing), findsOneWidget);
         expect(
           tester
@@ -11072,7 +11076,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           83,
         );
         events.add(TmuxWindowSnapshotEvent(piWindow('anthropic')));
-        await tester.pumpAndSettle();
+        await _settle(tester);
         expect(
           tester
               .widget<SplitUsageRing>(find.byType(SplitUsageRing))
@@ -11082,7 +11086,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
         for (final provider in ['custom-provider', null]) {
           events.add(TmuxWindowSnapshotEvent(piWindow(provider)));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(find.byType(SplitUsageRing), findsNothing);
         }
         // A known provider on a background pane must not supply the active pane.
@@ -11099,7 +11103,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             ),
           ]),
         );
-        await tester.pumpAndSettle();
+        await _settle(tester);
         expect(find.byType(SplitUsageRing), findsNothing);
       });
 
@@ -11226,7 +11230,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               initialNativeAcpSessionKey: key,
               resolveConnection: true,
             );
-            await tester.pumpAndSettle();
+            await _settle(tester);
             if (scenario == 'missing') {
               expect(find.byType(AgentChatScreen), findsNothing);
               expect(
@@ -11244,7 +11248,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 monkeyMuxService: monkeyMuxService,
                 acpSessionManager: acpManager,
               );
-              await tester.pumpAndSettle();
+              await _settle(tester);
               expect(find.byType(AgentChatScreen), findsNothing);
               expect(session.activeNativeAcpSessionKey, isNull);
               return;
@@ -11272,7 +11276,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 ),
               ];
               addTearDown(tester.view.resetDisplayFeatures);
-              await tester.pumpAndSettle();
+              await _settle(tester);
               expect(
                 tester.getRect(find.byType(AgentChatScreen)).left,
                 greaterThanOrEqualTo(foldX),
@@ -11282,7 +11286,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 same(chatState),
               );
               tester.view.resetDisplayFeatures();
-              await tester.pumpAndSettle();
+              await _settle(tester);
               expect(
                 tester.state(find.byType(AgentChatScreen)),
                 same(chatState),
@@ -11296,7 +11300,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             await tester.tap(
               find.byKey(const ValueKey('tmux-sidebar-window-0')),
             );
-            await tester.pumpAndSettle();
+            await _settle(tester);
             expect(find.byType(AgentChatScreen), findsNothing);
             expect(session.activeNativeAcpSessionKey, isNull);
             expect(windows.singleWhere((window) => window.isActive).index, 0);
@@ -11364,7 +11368,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               ],
             ),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(notifications.shownTmuxAlerts, hasLength(1));
           final shown = notifications.shownTmuxAlerts.single;
@@ -11379,7 +11383,7 @@ void registerTerminalScreenTests({required int partIndex}) {
 
           // Re-reporting the same sequence never notifies twice.
           windowEvents.add(TmuxWindowListEvent(windows));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(notifications.shownTmuxAlerts, hasLength(1));
 
           // Viewing the window clears the shown notification.
@@ -11388,7 +11392,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             TmuxWindow(index: 2, id: '@3', name: 'agent', isActive: true),
           ];
           windowEvents.add(TmuxWindowListEvent(windows));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(notifications.shownTmuxAlerts, hasLength(1));
           expect(notifications.clearedNotificationIds, [shown.id]);
 
@@ -11413,7 +11417,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             ),
           ];
           windowEvents.add(TmuxWindowListEvent(windows));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(notifications.shownTmuxAlerts, hasLength(2));
           expect(notifications.shownTmuxAlerts[1].title, 'Wave title');
           expect(notifications.shownTmuxAlerts[1].body, 'Wave body');
@@ -11486,10 +11490,10 @@ void registerTerminalScreenTests({required int partIndex}) {
               child: MaterialApp.router(routerConfig: router),
             ),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           unawaited(router.push<void>('/terminal'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           final container = ProviderScope.containerOf(
             tester.element(find.byType(TerminalScreen)),
           );
@@ -11514,7 +11518,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               TmuxWindow(index: 2, id: '@3', name: 'agent', isActive: false),
             ]),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(session.activeMuxWindowSessionName, isNull);
           expect(session.activeMuxWindowIndex, isNull);
@@ -11525,7 +11529,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             TmuxWindow(index: 2, id: '@3', name: 'agent', isActive: false),
           ];
           windowEvents.add(TmuxWindowListEvent(windows));
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(session.activeMuxWindowSessionName, 'work');
           expect(session.activeMuxWindowIndex, 0);
@@ -11607,7 +11611,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             monkeyMuxService: monkeyMuxService,
             acpSessionManager: acpManager,
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(find.byType(AgentChatScreen), findsOneWidget);
           expect(session.terminal!.visible, isFalse);
           // The chat replaced the terminal before the attach was detected, and
@@ -11617,7 +11621,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           tester
               .widget<AgentChatScreen>(find.byType(AgentChatScreen))
               .onExitEmbedded!();
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(find.byType(AgentChatScreen), findsNothing);
           expect(session.terminal!.visible, isTrue);
           expect(hiddenStates.last, isFalse);
@@ -11679,7 +11683,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           tester.binding.handleAppLifecycleStateChanged(
             AppLifecycleState.resumed,
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(hiddenStates.last, isFalse);
         },
       );
@@ -11759,7 +11763,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           acpSessionManager: acpManager,
           agentManagementService: usageService,
         );
-        await tester.pumpAndSettle();
+        await _settle(tester);
         expect(find.byType(SplitUsageRing), findsOneWidget);
         expect(
           tester
@@ -11783,7 +11787,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             ],
           ),
         );
-        await tester.pumpAndSettle();
+        await _settle(tester);
         expect(
           tester.widget<AgentUsageRingIcon>(icon).modelProvider,
           'openai-codex',
@@ -11802,7 +11806,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             ],
           ),
         );
-        await tester.pumpAndSettle();
+        await _settle(tester);
         expect(tester.widget<AgentUsageRingIcon>(icon).modelProvider, isNull);
         expect(find.byType(SplitUsageRing), findsNothing);
       });
@@ -12035,7 +12039,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               matching: find.byTooltip('Close window'),
             ),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
           if (find.text('Close window?').evaluate().isNotEmpty) {
             await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
             await tester.pump();
@@ -12975,7 +12979,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
 
         await tester.tap(find.byKey(const ValueKey('tmux-sidebar-new-window')));
-        await tester.pumpAndSettle();
+        await _settle(tester);
 
         final emptyWindowFinder = find.text('Empty terminal');
         expect(emptyWindowFinder, findsOneWidget);
@@ -13741,7 +13745,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               ),
             ),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
           terminalFocus(tester).requestFocus();
           await tester.pump();
           shellWrites.clear();
@@ -13750,12 +13754,12 @@ void registerTerminalScreenTests({required int partIndex}) {
             LogicalKeyboardKey.metaLeft,
             LogicalKeyboardKey.shiftLeft,
           ], LogicalKeyboardKey.keyD);
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(find.text('Working tree changes'), findsOneWidget);
           expect(service.statusDirectories, [workingDirectory]);
 
           await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(find.text('Working tree changes'), findsNothing);
           expect(terminalFocus(tester).hasFocus, isTrue);
           expect(shellWrites.map(utf8.decode).join(), isEmpty);
@@ -14725,7 +14729,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(find.byTooltip('Hide extra keys'), findsOneWidget);
 
           await tester.tap(find.byTooltip('Show menu'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(find.text('Browse Files'), findsOneWidget);
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
@@ -14908,9 +14912,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
         await tester.pump(const Duration(seconds: 3));
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
-    }
 
-    if (partIndex == 3) {
       testWidgets('touching the terminal dismisses the expanded tmux bar', (
         tester,
       ) async {
@@ -14973,7 +14975,7 @@ void registerTerminalScreenTests({required int partIndex}) {
 
           await openTerminalOverflowMenu(tester);
           await tester.tap(terminalMenuItemButton('Find'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           final findBar = find.byKey(
             const ValueKey<String>('terminal-search-bar'),
           );
@@ -14981,12 +14983,12 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(dismissRegion, findsOneWidget);
 
           await tester.binding.handlePopRoute();
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(findBar, findsNothing);
           expect(dismissRegion, findsOneWidget);
 
           await tester.binding.handlePopRoute();
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(dismissRegion, findsNothing);
           expect(find.byType(TerminalScreen), findsOneWidget);
         },
@@ -15014,7 +15016,7 @@ void registerTerminalScreenTests({required int partIndex}) {
 
           await openTerminalOverflowSubmenu(tester, 'Options');
           await tester.tap(find.text('Hide tmux Bar'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(dismissRegion, findsNothing);
           expect(tester.widget<PopScope<Object?>>(popScope).canPop, isTrue);
@@ -15329,8 +15331,8 @@ void registerTerminalScreenTests({required int partIndex}) {
                 ],
               ),
             );
-            for (var frame = 0; frame < 20; frame++) {
-              await tester.pump(const Duration(milliseconds: 100));
+            for (var frame = 0; frame < 4; frame++) {
+              await tester.pump(const Duration(milliseconds: 500));
             }
 
             final written = utf8.decode(
@@ -15408,8 +15410,8 @@ void registerTerminalScreenTests({required int partIndex}) {
               ],
             ),
           );
-          for (var frame = 0; frame < 20; frame++) {
-            await tester.pump(const Duration(milliseconds: 100));
+          for (var frame = 0; frame < 4; frame++) {
+            await tester.pump(const Duration(milliseconds: 500));
           }
 
           final written = utf8.decode(
@@ -15474,8 +15476,8 @@ void registerTerminalScreenTests({required int partIndex}) {
               ],
             ),
           );
-          for (var frame = 0; frame < 20; frame++) {
-            await tester.pump(const Duration(milliseconds: 100));
+          for (var frame = 0; frame < 4; frame++) {
+            await tester.pump(const Duration(milliseconds: 500));
           }
 
           final written = utf8.decode(
@@ -15537,8 +15539,8 @@ void registerTerminalScreenTests({required int partIndex}) {
               ],
             ),
           );
-          for (var frame = 0; frame < 20; frame++) {
-            await tester.pump(const Duration(milliseconds: 100));
+          for (var frame = 0; frame < 4; frame++) {
+            await tester.pump(const Duration(milliseconds: 500));
           }
 
           final written = utf8.decode(
@@ -15860,8 +15862,8 @@ void registerTerminalScreenTests({required int partIndex}) {
           }
 
           // Let a failed detection's retries run out before teardown.
-          for (var second = 0; second < 60; second++) {
-            await tester.pump(const Duration(seconds: 1));
+          for (var step = 0; step < 6; step++) {
+            await tester.pump(const Duration(seconds: 10));
           }
           verifyNever(createAgentWindow);
           await tester.pumpWidget(const SizedBox.shrink());
@@ -16037,8 +16039,8 @@ void registerTerminalScreenTests({required int partIndex}) {
             ),
           ),
         );
-        for (var frame = 0; frame < 20; frame++) {
-          await tester.pump(const Duration(milliseconds: 100));
+        for (var frame = 0; frame < 4; frame++) {
+          await tester.pump(const Duration(milliseconds: 500));
         }
 
         final written = utf8.decode(
@@ -16234,8 +16236,8 @@ void registerTerminalScreenTests({required int partIndex}) {
             );
 
             // Let a failed detection's retries run out before teardown.
-            for (var second = 0; second < 60; second++) {
-              await tester.pump(const Duration(seconds: 1));
+            for (var step = 0; step < 6; step++) {
+              await tester.pump(const Duration(seconds: 10));
             }
             verifyNever(createAgentWindow);
             expect(worktrees.created, hasLength(1));
@@ -16245,7 +16247,9 @@ void registerTerminalScreenTests({required int partIndex}) {
           variant: TargetPlatformVariant.only(TargetPlatform.android),
         );
       }
+    }
 
+    if (partIndex == 3) {
       testWidgets(
         'a confirmed tmux worktree preset runs on an imported host without a '
         'second review',
@@ -16306,8 +16310,8 @@ void registerTerminalScreenTests({required int partIndex}) {
               ),
             ),
           );
-          for (var frame = 0; frame < 20; frame++) {
-            await tester.pump(const Duration(milliseconds: 100));
+          for (var frame = 0; frame < 4; frame++) {
+            await tester.pump(const Duration(milliseconds: 500));
           }
 
           final written = utf8.decode(
@@ -16586,8 +16590,8 @@ void registerTerminalScreenTests({required int partIndex}) {
             (command) => command.contains(' attach'),
           );
           expect(retryAttach, isNot(contains('--existing')));
-          for (var second = 0; second < 60; second++) {
-            await tester.pump(const Duration(seconds: 1));
+          for (var step = 0; step < 6; step++) {
+            await tester.pump(const Duration(seconds: 10));
           }
           verifyNever(createAgentWindow);
           await tester.pumpWidget(const SizedBox.shrink());
@@ -17114,14 +17118,14 @@ void registerTerminalScreenTests({required int partIndex}) {
 
           await openTerminalOverflowMenu(tester);
           await tester.tap(terminalMenuItemButton('Port Forwards'));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           await tester.tap(
             find.byKey(const Key('terminal-auto-forward-ports-resume')),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(activeSessions.automaticForwardReleases, [host.id]);
           Navigator.of(tester.element(find.text('Detect open ports'))).pop();
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           await activeSessions.disconnect(session.connectionId);
           await tester.pump();
@@ -18503,7 +18507,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
 
           await tester.drag(menuScrollable, const Offset(0, -320));
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(find.text('Disconnect'), findsOneWidget);
           expect(
@@ -18639,7 +18643,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               tester.testTextInput.log.clear();
 
               await tester.tap(find.byTooltip('Browse files'));
-              await tester.pumpAndSettle();
+              await _settle(tester);
 
               expect(openedPaths, ['']);
               expect(find.text('SFTP opened'), findsOneWidget);
@@ -18653,7 +18657,7 @@ void registerTerminalScreenTests({required int partIndex}) {
 
               tester.testTextInput.log.clear();
               router.pop();
-              await tester.pumpAndSettle();
+              await _settle(tester);
 
               expect(tester.testTextInput.isVisible, isTrue);
               expect(
@@ -18683,7 +18687,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               expect(tester.testTextInput.isVisible, isFalse);
 
               await tester.tap(find.byTooltip('Browse files'));
-              await tester.pumpAndSettle();
+              await _settle(tester);
               expect(openedPaths, ['/active-monkeymux']);
               verifyNever(
                 () => tmuxService.currentPaneContext(
@@ -18701,7 +18705,7 @@ void registerTerminalScreenTests({required int partIndex}) {
 
               shellWrites.clear();
               router.pop();
-              await tester.pumpAndSettle();
+              await _settle(tester);
               await tester.pump(const Duration(milliseconds: 60));
 
               expect(
@@ -18722,7 +18726,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         await pumpScreen(tester);
 
         session.terminal!.write('alpha beta');
-        await tester.pumpAndSettle();
+        await _settle(tester);
 
         expect(find.byType(SelectionArea), findsOneWidget);
         shellWrites.clear();
@@ -18739,7 +18743,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         await tester.tapAt(target);
         await tester.pump(const Duration(milliseconds: 80));
         await tester.tapAt(target);
-        await tester.pumpAndSettle();
+        await _settle(tester);
 
         final writtenShellText = utf8.decode(
           shellWrites.expand((chunk) => chunk).toList(growable: false),
@@ -18755,7 +18759,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await pumpScreen(tester);
 
           session.terminal!.write('alpha');
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           await tester.tap(find.byType(MonkeyTerminalView));
           await tester.pump();
@@ -18772,7 +18776,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
 
           await tester.longPressAt(target);
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(tester.testTextInput.isVisible, isTrue);
           final selection = terminalViewState.renderTerminal
@@ -18791,7 +18795,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             ..setMouseMode(MouseMode.upDownScroll)
             ..setMouseReportMode(MouseReportMode.sgr)
             ..write('alpha beta');
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           shellWrites.clear();
           await tester.tap(find.byType(MonkeyTerminalView));
@@ -18832,7 +18836,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await pumpScreen(tester);
 
           session.terminal!.write('visit $url');
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           final terminalViewState = tester.state<MonkeyTerminalViewState>(
             find.byType(MonkeyTerminalView),
@@ -18854,11 +18858,11 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
           final cancelledTap = await tester.startGesture(tapPosition);
           await cancelledTap.cancel();
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(launchedUrls, isEmpty);
 
           await tester.tapAt(tapPosition);
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(launchedUrls, [url]);
         },
@@ -18913,7 +18917,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           // Fullscreen TUIs such as Claude Code enable SGR mouse tracking and
           // move their own cursor to a clicked cell.
           session.terminal!.write('\x1b[?1000h\x1b[?1006h');
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           tester.testTextInput.updateEditingValue(
             _editingValue('hello', selectionOffset: 5),
@@ -18930,7 +18934,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                   render.cellSize.center(Offset.zero),
             ),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(
             shellWrites.map(String.fromCharCodes).join(),
@@ -18958,7 +18962,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           session.terminal!.write(
             'out\r\n\x1b]133;A;cl=line\x07\$ \x1b]133;B\x07echo hi',
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(tester.testTextInput.isVisible, isFalse);
 
           final render = tester
@@ -19017,7 +19021,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           session.terminal!.write(
             'out\r\n\x1b]133;A;cl=line\x07\$ \x1b]133;B\x07echo hi',
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           final render = tester
               .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
@@ -19035,7 +19039,7 @@ void registerTerminalScreenTests({required int partIndex}) {
 
           // With mouse tracking on, the tap is one click.
           session.terminal!.write('\x1b[?1000h\x1b[?1006h');
-          await tester.pumpAndSettle();
+          await _settle(tester);
           shellWrites.clear();
           await tester.tapAt(cell(4, 1));
           await tester.pump(const Duration(milliseconds: 400));
@@ -19051,7 +19055,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           session.terminal!.write(
             '\x1b]133;A;cl=line\x07\$ \x1b]133;B\x07echo hi',
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           final render = tester
               .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
@@ -19093,7 +19097,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           session.terminal!.write(
             '\x1b]133;A;click_events=1\x07\$ \x1b]133;B\x07alpha beta',
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           final render = tester
               .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
@@ -19103,7 +19107,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 render.cellSize.center(Offset.zero),
           );
           await tester.longPressAt(cell(3));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(render.getSelectedContent()?.plainText, isNotEmpty);
 
           shellWrites.clear();
@@ -19337,7 +19341,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await pumpScreen(tester);
 
           session.terminal!.write('alpha');
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           Offset cellCenter(CellOffset offset) {
             final terminalViewState = tester.state<MonkeyTerminalViewState>(
@@ -19351,7 +19355,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           }
 
           await tester.longPressAt(cellCenter(const CellOffset(2, 0)));
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(find.byType(TextField), findsNothing);
           final terminalView = tester.widget<MonkeyTerminalView>(
@@ -19377,7 +19381,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
 
           session.terminal!.write('\r\ncharlie');
-          await tester.pumpAndSettle();
+          await _settle(tester);
           terminalSelection = terminalView.controller!.selection;
           expect(terminalSelection, isNotNull);
           expect(
@@ -19399,7 +19403,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               globalPosition: cellCenter(const CellOffset(2, 1)),
             ),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           streamTimer.cancel();
 
@@ -19422,7 +19426,7 @@ void registerTerminalScreenTests({required int partIndex}) {
 
           const lineText = 'alpha bravo';
           session.terminal!.write(lineText);
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           Offset cellCenter(CellOffset offset) {
             final terminalViewState = tester.state<MonkeyTerminalViewState>(
@@ -19457,7 +19461,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 granularity: TextGranularity.word,
               ),
             );
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(renderTerminal.getSelectedContent()?.plainText, lineText);
           final terminalView = tester.widget<MonkeyTerminalView>(
@@ -19486,7 +19490,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             (index) => index == 39 ? 'alpha' : 'line $index',
           ).join('\r\n');
           session.terminal!.write(initialLines);
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           ({CellOffset cellOffset, Offset center})? tokenHit(String token) {
             final terminalViewState = tester.state<MonkeyTerminalViewState>(
@@ -19538,7 +19542,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             renderTerminal.getOffset(alphaHit!.cellOffset) +
                 renderTerminal.cellSize.center(Offset.zero),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(find.byType(TextField), findsNothing);
           expect(find.byType(SelectionArea), findsOneWidget);
@@ -19554,7 +19558,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(selectedText, 'alpha');
 
           session.terminal!.write('\r\ncharlie');
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           terminalSelection = terminalView.controller!.selection;
           expect(terminalSelection, isNotNull);
@@ -19582,7 +19586,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               (index) => index == 59 ? 'alpha bravo' : 'line $index',
             ).join('\r\n'),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           final scrollableFinder = find.descendant(
             of: find.byType(MonkeyTerminalView),
@@ -19613,7 +19617,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(scrollableState.position.pixels, initialOffset);
 
           await gesture.up();
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(
             scrollableState.position.pixels,
             scrollableState.position.maxScrollExtent,
@@ -19628,7 +19632,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await pumpScreen(tester);
 
           session.terminal!.write('visit https://alpha.test');
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           ({CellOffset cellOffset, Offset center})? tokenHit(String token) {
             final terminalViewState = tester.state<MonkeyTerminalViewState>(
@@ -19698,7 +19702,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             renderTerminal.getOffset(hit.cellOffset) +
                 renderTerminal.cellSize.center(Offset.zero),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           streamTimer.cancel();
 
@@ -19730,7 +19734,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           '~/Code/flutty [⇢main]',
         ].join('\r\n');
         session.terminal!.write(output);
-        await tester.pumpAndSettle();
+        await _settle(tester);
 
         final terminalView = tester.widget<MonkeyTerminalView>(
           find.byType(MonkeyTerminalView),
@@ -19778,7 +19782,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               ),
             ),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           session.terminal!.write('git add $relativePath');
           await tester.pump();
@@ -19793,7 +19797,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           statCompleter.complete(
             SftpFileAttrs(mode: const SftpFileMode.value(1 << 14)),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(
             tester
@@ -19831,11 +19835,11 @@ void registerTerminalScreenTests({required int partIndex}) {
               ),
             ),
           );
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           session.terminal!.write('cat $missingPath');
           await tester.pump(const Duration(milliseconds: 100));
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           // The missing file is probed first, then its parent directory, which
           // exists and becomes the linkified substring.
@@ -19919,20 +19923,20 @@ void registerTerminalScreenTests({required int partIndex}) {
             await tester.pumpWidget(
               buildScreen(child: MaterialApp.router(routerConfig: router)),
             );
-            await tester.pumpAndSettle();
+            await _settle(tester);
             if (hasWorkingDirectory) {
               shellStdoutController.add(
                 Uint8List.fromList(
                   utf8.encode('\x1b]7;file://build-host$workingDirectory\x07'),
                 ),
               );
-              await tester.pumpAndSettle();
+              await _settle(tester);
             }
 
             session.terminal!
               ..write('\x1b[?1003h\x1b[?1006h')
               ..write('\x1b[4;2H\x1b]8;;$link\x07source\x1b]8;;\x07\x1b[K');
-            await tester.pumpAndSettle();
+            await _settle(tester);
             final view = tester.widget<MonkeyTerminalView>(
               find.byType(MonkeyTerminalView),
             );
@@ -19947,7 +19951,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                     render.cellSize.center(Offset.zero),
               ),
             );
-            await tester.pumpAndSettle();
+            await _settle(tester);
 
             if (remotePath == null) {
               expect(openedPaths, isEmpty);
@@ -20029,7 +20033,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.pump();
 
           session.terminal!.write('open $remotePath');
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           final terminalView = tester.widget<MonkeyTerminalView>(
             find.byType(MonkeyTerminalView),
@@ -20050,11 +20054,11 @@ void registerTerminalScreenTests({required int partIndex}) {
 
           final cancelledTap = await tester.startGesture(tapPosition);
           await cancelledTap.cancel();
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(openedPaths, isEmpty);
 
           await tester.tapAt(tapPosition);
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(openedPaths, [remotePath]);
           verify(() => sftp.stat(remotePath)).called(1);
@@ -20127,12 +20131,12 @@ void registerTerminalScreenTests({required int partIndex}) {
           session.terminal!
             ..write('\x1b[2J\x1b[4;1H\x1b]8;;$url\x07Issue #1\x1b]8;;\x07')
             ..write('\x1b[5;1H$remotePath');
-          await tester.pumpAndSettle();
+          await _settle(tester);
           final view = tester.widget<MonkeyTerminalView>(
             find.byType(MonkeyTerminalView),
           );
           view.resolveLinkTap!(const CellOffset(2, 4));
-          await tester.pumpAndSettle();
+          await _settle(tester);
           expect(
             view.resolveLinkTap!(const CellOffset(2, 4)),
             endsWith(remotePath),
@@ -20149,7 +20153,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
           await tester.pump(const Duration(milliseconds: 150));
           await gesture.up();
-          await tester.pumpAndSettle();
+          await _settle(tester);
 
           expect(launchedUrls, [url]);
           expect(openedPaths, isEmpty);

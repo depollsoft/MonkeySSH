@@ -7,7 +7,7 @@ run-name: "iOS preview #${{ github.event.pull_request.number }} / ${{ github.eve
 on:
   pull_request:
     branches: [main]
-    types: [opened, reopened, synchronize]
+    types: [opened, reopened, synchronize, ready_for_review]
     paths:
       - 'lib/**'
       - 'pubspec.yaml'
@@ -47,6 +47,7 @@ on:
       - '.github/actions/apple-cache-save/**'
       - '.github/actions/compute-version/**'
       - '.github/actions/deployment-status/**'
+      - '.github/actions/fetch-monkeymux-assets/**'
       - '.github/actions/firebase-config/**'
       - '.github/actions/flutter-setup/**'
 
@@ -61,7 +62,7 @@ permissions:
 jobs:
   compute-version:
     name: Compute Version
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -98,7 +99,7 @@ jobs:
   build-ios:
     name: Build iOS Preview
     needs: compute-version
-    if: github.event.pull_request.head.repo.full_name == github.repository && needs.compute-version.result == 'success'
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && needs.compute-version.result == 'success'
     permissions:
       actions: read
       contents: read
@@ -125,7 +126,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs: [compute-version, build-ios]
-    if: always() && github.event.pull_request.head.repo.full_name == github.repository && needs.compute-version.result == 'success'
+    if: always() && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && needs.compute-version.result == 'success'
     permissions:
       issues: write
       actions: read

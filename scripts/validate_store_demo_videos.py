@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
+import os
 import platform
 import re
 import shutil
@@ -15,6 +18,8 @@ from pathlib import Path
 from store_media import ROOT, _ocr_texts, display_path, float_or_none, require_agent_family
 
 SAMPLES_PER_SECOND = 2
+MAX_OCR_WORKERS = 4
+MIN_FRAMES_FOR_PARALLEL_OCR = 8
 BAD_VIDEO_OCR_PATTERNS = {
     'placeholder agent pane': re.compile(r'agent session ready|CLI \(demo\)', re.IGNORECASE),
     'Android system error dialog': re.compile(
@@ -193,7 +198,7 @@ def _validate_dynamics(
 ) -> None:
     result = subprocess.run(
         [
-            ffmpeg, '-hide_banner', '-nostats', '-i', str(path),
+            ffmpeg, '-hide_banner', '-nostats', '-hwaccel', 'none', '-i', str(path),
             '-filter_complex',
             '[0:v:0]split[full][live];'
             '[full]blackdetect@full=d=0.4:pic_th=0.98,'
@@ -259,6 +264,37 @@ def _validate_dynamics(
     )
 
 
+def _ocr_unique_frames(frame_paths: list[Path]) -> dict[Path, str]:
+    """Run Vision OCR on unique frames in parallel and map text back to duplicates."""
+    unique_frames: list[Path] = []
+    representative_by_digest: dict[bytes, Path] = {}
+    representative_for_frame: dict[Path, Path] = {}
+    for frame in frame_paths:
+        if frame.is_file():
+            digest = hashlib.sha256(frame.read_bytes()).digest()
+            rep = representative_by_digest.get(digest)
+            if rep is None:
+                representative_by_digest[digest] = frame
+                unique_frames.append(frame)
+                rep = frame
+            representative_for_frame[frame] = rep
+        else:
+            unique_frames.append(frame)
+            representative_for_frame[frame] = frame
+
+    workers = min(os.cpu_count() or 1, MAX_OCR_WORKERS, len(unique_frames))
+    if workers > 1 and len(unique_frames) >= MIN_FRAMES_FOR_PARALLEL_OCR:
+        chunks = [unique_frames[i::workers] for i in range(workers)]
+        unique_texts: dict[Path, str] = {}
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for chunk_texts in pool.map(_ocr_texts, chunks):
+                unique_texts.update(chunk_texts)
+    else:
+        unique_texts = _ocr_texts(unique_frames)
+
+    return {frame: unique_texts[representative_for_frame[frame]] for frame in frame_paths}
+
+
 def _validate_sampled_ocr_content(ffmpeg: str, infos: dict[Path, VideoInfo]) -> None:
     if platform.system() != 'Darwin' or shutil.which('swift') is None:
         print('Skipping video OCR validation; requires macOS, Swift, and ffmpeg.')
@@ -277,6 +313,8 @@ def _validate_sampled_ocr_content(ffmpeg: str, infos: dict[Path, VideoInfo]) -> 
                     '-y',
                     '-loglevel',
                     'error',
+                    '-hwaccel',
+                    'none',
                     '-i',
                     str(video_path),
                     '-vf',
@@ -295,7 +333,7 @@ def _validate_sampled_ocr_content(ffmpeg: str, infos: dict[Path, VideoInfo]) -> 
             frame_paths.extend(frames)
             frames_by_video[video_path] = frames
 
-        texts = _ocr_texts(frame_paths)
+        texts = _ocr_unique_frames(frame_paths)
         for frame_path, text in texts.items():
             for label, pattern in BAD_VIDEO_OCR_PATTERNS.items():
                 if pattern.search(text):

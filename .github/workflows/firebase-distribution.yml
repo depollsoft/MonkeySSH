@@ -71,6 +71,8 @@ jobs:
               let reason = '';
               if (pull.head.repo?.full_name !== `${owner}/${repo}`) {
                 reason = `Skipping fork PR #${pull.number}.`;
+              } else if (pull.draft) {
+                reason = `Skipping draft PR #${pull.number}.`;
               } else if (pull.head.sha !== sourceSha) {
                 reason = `Skipping stale ${sourceWorkflow} run ${workflowRun.id}; ` +
                   `PR #${pull.number} now points at ${pull.head.sha}.`;

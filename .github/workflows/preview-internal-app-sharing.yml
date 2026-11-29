@@ -49,6 +49,14 @@ jobs:
               return;
             }
 
+            if (pullRequest.draft) {
+              core.notice(
+                `Skipping Internal App Sharing upload for draft PR #${pullRequest.number}.`,
+              );
+              core.setOutput('should-upload', 'false');
+              return;
+            }
+
             if (pullRequest.head.sha !== workflowRun.head_sha) {
               core.notice(
                 `Skipping stale workflow run ${workflowRun.id}; PR #${pullRequest.number} now points at ${pullRequest.head.sha}.`,

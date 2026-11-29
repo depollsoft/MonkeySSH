@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -793,23 +795,29 @@ func graphemeCommandMarkRows(replay string, width, height int) []int {
 // end with the model's cells, scrollback, soft wraps, cursor and mode.
 func requireGraphemeFrameRoundTrip(t *testing.T, s *terminalScreen, stream string) {
 	t.Helper()
+	if err := checkGraphemeFrameRoundTrip(s, stream); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkGraphemeFrameRoundTrip(s *terminalScreen, stream string) error {
 	width, height := s.Size()
-	check := func(how string, replica *terminalScreen) {
-		t.Helper()
+	check := func(how string, replica *terminalScreen) error {
 		if !vtRowsEqual(s.grid().rows, replica.grid().rows) {
-			t.Fatalf("%s of %+q changed the cells\nwant %q\n got %q", how, stream, graphemeRows(s), graphemeRows(replica))
+			return fmt.Errorf("%s of %+q changed the cells\nwant %q\n got %q", how, stream, graphemeRows(s), graphemeRows(replica))
 		}
 		if !slices.Equal(s.grid().wrapped[1:], replica.grid().wrapped[1:]) {
-			t.Fatalf("%s of %+q changed the soft wraps: %v, want %v", how, stream, replica.grid().wrapped, s.grid().wrapped)
+			return fmt.Errorf("%s of %+q changed the soft wraps: %v, want %v", how, stream, replica.grid().wrapped, s.grid().wrapped)
 		}
 		g, r := s.grid(), replica.grid()
 		if g.cursorRow != r.cursorRow || g.cursorCol != r.cursorCol || g.pendingWrap != r.pendingWrap {
-			t.Fatalf("%s of %+q moved the cursor to %d,%d,%v, want %d,%d,%v", how, stream,
+			return fmt.Errorf("%s of %+q moved the cursor to %d,%d,%v, want %d,%d,%v", how, stream,
 				r.cursorRow, r.cursorCol, r.pendingWrap, g.cursorRow, g.cursorCol, g.pendingWrap)
 		}
 		if replica.graphemeCluster != s.graphemeCluster || replica.autowrap != s.autowrap {
-			t.Fatalf("%s of %+q left mode 2027 %v and autowrap %v", how, stream, replica.graphemeCluster, replica.autowrap)
+			return fmt.Errorf("%s of %+q left mode 2027 %v and autowrap %v", how, stream, replica.graphemeCluster, replica.autowrap)
 		}
+		return nil
 	}
 	frame := s.RenderFrame()
 	for _, initial := range []string{"\x1b[?2027h", "\x1b[?2027l"} {
@@ -824,30 +832,36 @@ func requireGraphemeFrameRoundTrip(t *testing.T, s *terminalScreen, stream strin
 		}
 		replica.Write([]byte(preamble))
 		replica.Write(frame)
-		check("frame after "+strings.TrimPrefix(initial, "\x1b"), replica)
+		if err := check("frame after "+strings.TrimPrefix(initial, "\x1b"), replica); err != nil {
+			return err
+		}
 	}
 	replica := newTerminalScreen(width, height)
 	replay := replaySequence(s)
 	if !s.autowrap {
 		// The window's modes, which the real replay restores before the frame.
-		replay = strings.Replace(replay, string(s.RenderFrame()), "\x1b[?7l"+string(s.RenderFrame()), 1)
+		frameText := string(frame)
+		replay = strings.Replace(replay, frameText, "\x1b[?7l"+frameText, 1)
 	}
 	replica.Write([]byte(replay))
-	check("replay", replica)
+	if err := check("replay", replica); err != nil {
+		return err
+	}
 	if s.AlternateScreenActive() {
-		return
+		return nil
 	}
 	if replica.scrollback.len() != s.scrollback.len() {
-		t.Fatalf("replay of %+q has %d scrollback lines, want %d", stream, replica.scrollback.len(), s.scrollback.len())
+		return fmt.Errorf("replay of %+q has %d scrollback lines, want %d", stream, replica.scrollback.len(), s.scrollback.len())
 	}
 	var decoder vtLineDecoder
 	for i := range s.scrollback.len() {
 		want := s.scrollback.at(i).decode(&decoder, width)
 		got := replica.scrollback.at(i).decode(&decoder, width)
 		if !vtRowsEqual([][]vtCell{want}, [][]vtCell{got}) {
-			t.Fatalf("replay of %+q changed scrollback line %d", stream, i)
+			return fmt.Errorf("replay of %+q changed scrollback line %d", stream, i)
 		}
 	}
+	return nil
 }
 
 // TestFramesRepaintClustersWrittenUnderEitherMode covers cells the client
@@ -901,6 +915,57 @@ func TestFramesRepaintOneColumnScreens(t *testing.T) {
 	}
 }
 
+// runShardedVTLoop splits a deterministic single-goroutine VT fuzz loop across
+// a fixed number of parallel shards so multi-core runners finish faster while
+// preserving deterministic per-shard seeds and the top-level test count.
+func runShardedVTLoop(t *testing.T, totalRuns int, baseSeed int64, fn func(rng *rand.Rand) (skipped bool, err error)) int {
+	t.Helper()
+	const shards = 8
+	var (
+		wg           sync.WaitGroup
+		failed       atomic.Bool
+		totalSkipped atomic.Int64
+		mu           sync.Mutex
+		firstErr     error
+	)
+	for shard := range shards {
+		start := shard * totalRuns / shards
+		end := (shard + 1) * totalRuns / shards
+		if start >= end {
+			continue
+		}
+		wg.Add(1)
+		go func(shard, count int) {
+			defer wg.Done()
+			rng := rand.New(rand.NewSource(baseSeed + int64(shard)*1_000_003))
+			localSkipped := 0
+			for range count {
+				if failed.Load() {
+					return
+				}
+				skipped, err := fn(rng)
+				if err != nil {
+					if failed.CompareAndSwap(false, true) {
+						mu.Lock()
+						firstErr = err
+						mu.Unlock()
+					}
+					return
+				}
+				if skipped {
+					localSkipped++
+				}
+			}
+			totalSkipped.Add(int64(localSkipped))
+		}(shard, end-start)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		t.Fatal(firstErr)
+	}
+	return int(totalSkipped.Load())
+}
+
 // TestFramesRepaintRandomClusters paints random output, mixing clustering,
 // cursor moves, resizes and both modes, from frames: the client must end
 // with the model's cells. Cases with a picture no frame paints are skipped
@@ -923,10 +988,8 @@ func TestFramesRepaintRandomClusters(t *testing.T) {
 		"\x1b7", "\x1b8", "\x1b[?1049h", "\x1b[?1049l", "\x1bc", "\x1b[!p",
 		"\x1b[31m", "\x1b[41m", "\x1b[44m", "\x1b[7m", "\x1b[0m",
 	}
-	rng := rand.New(rand.NewSource(2027))
-	skipped := 0
-	const runs = 3000
-	for range runs {
+	const runs = vtRandomClustersRuns
+	skipped := runShardedVTLoop(t, runs, 2027, func(rng *rand.Rand) (bool, error) {
 		width, height := 1+rng.Intn(7), 1+rng.Intn(4)
 		s := newTerminalScreen(width, height)
 		var stream strings.Builder
@@ -946,11 +1009,10 @@ func TestFramesRepaintRandomClusters(t *testing.T) {
 			tainted = tainted || graphemeFrameCannotPaint(s)
 		}
 		if tainted {
-			skipped++
-			continue
+			return true, nil
 		}
-		requireGraphemeFrameRoundTrip(t, s, stream.String())
-	}
+		return false, checkGraphemeFrameRoundTrip(s, stream.String())
+	})
 	if skipped > runs/10 {
 		t.Fatalf("%d of %d cases skipped", skipped, runs)
 	}
@@ -973,8 +1035,7 @@ func TestFramesRepaintPromptMarksAroundRandomClusters(t *testing.T) {
 		"1\ufe0f\u20e3", "\U0001F44D\U0001F3FD", "\u754c", "\U0001F468\u200d\u00a9",
 		"\x1b[?2027l", "\x1b[?2027h", "\x1b[41m", "\x1b[0m",
 	}
-	rng := rand.New(rand.NewSource(133))
-	for range 3000 {
+	runShardedVTLoop(t, vtPromptMarksRandomClustersRuns, 133, func(rng *rand.Rand) (bool, error) {
 		width, height := 3+rng.Intn(5), 2+rng.Intn(3)
 		s := newTerminalScreen(width, height)
 		var stream strings.Builder
@@ -983,8 +1044,8 @@ func TestFramesRepaintPromptMarksAroundRandomClusters(t *testing.T) {
 			stream.WriteString(token)
 			s.Write([]byte(token))
 		}
-		requirePromptFrameRoundTrip(t, s, stream.String())
-	}
+		return false, checkPromptFrameRoundTrip(s, stream.String())
+	})
 }
 
 // TestFramesRepaintPromptMarksAroundRandomEdits paints random prompts, input
@@ -1005,10 +1066,8 @@ func TestFramesRepaintPromptMarksAroundRandomEdits(t *testing.T) {
 		"\x1b[?7l", "\x1b[?7h", "\x1b[4h", "\x1b[4l", "\x1b[?2027l", "\x1b[?2027h", "\x1b[41m", "\x1b[44m", "\x1b[0m",
 		"\x1b(0", "\x1b(B", "\x1b)0", "\x0e", "\x0f",
 	}
-	rng := rand.New(rand.NewSource(1336))
-	skipped := 0
-	const runs = 5000
-	for range runs {
+	const runs = vtPromptMarksRandomEditsRuns
+	skipped := runShardedVTLoop(t, runs, 1336, func(rng *rand.Rand) (bool, error) {
 		width, height := 3+rng.Intn(5), 2+rng.Intn(3)
 		s := newTerminalScreen(width, height)
 		var stream strings.Builder
@@ -1027,11 +1086,10 @@ func TestFramesRepaintPromptMarksAroundRandomEdits(t *testing.T) {
 			tainted = tainted || graphemeFrameCannotPaint(s)
 		}
 		if tainted {
-			skipped++
-			continue
+			return true, nil
 		}
-		requirePromptFrameRoundTrip(t, s, stream.String())
-	}
+		return false, checkPromptFrameRoundTrip(s, stream.String())
+	})
 	if skipped > runs/10 {
 		t.Fatalf("%d of %d cases skipped", skipped, runs)
 	}
@@ -1144,6 +1202,12 @@ func TestBlankingTheOtherHalfKeepsItsBackground(t *testing.T) {
 // save as many rows.
 func requirePromptFrameRoundTrip(t *testing.T, s *terminalScreen, stream string) {
 	t.Helper()
+	if err := checkPromptFrameRoundTrip(s, stream); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkPromptFrameRoundTrip(s *terminalScreen, stream string) error {
 	marks := func(s *terminalScreen) []string {
 		var rows []string
 		for _, line := range dumpSemanticPrompt(s) {
@@ -1155,10 +1219,10 @@ func requirePromptFrameRoundTrip(t *testing.T, s *terminalScreen, stream string)
 	}
 	replica := replayFrame(s)
 	if !vtRowsEqual(s.grid().rows, replica.grid().rows) {
-		t.Fatalf("replay of %+q changed the cells\nwant %q\n got %q", stream, graphemeRows(s), graphemeRows(replica))
+		return fmt.Errorf("replay of %+q changed the cells\nwant %q\n got %q", stream, graphemeRows(s), graphemeRows(replica))
 	}
 	if got, want := marks(replica), marks(s); !slices.Equal(got, want) {
-		t.Fatalf("replay of %+q changed the row marks to %q, want %q", stream, got, want)
+		return fmt.Errorf("replay of %+q changed the row marks to %q, want %q", stream, got, want)
 	}
 	g := s.grid()
 	for r, row := range g.rows {
@@ -1167,30 +1231,30 @@ func requirePromptFrameRoundTrip(t *testing.T, s *terminalScreen, stream string)
 				continue
 			}
 			if got := replica.grid().rows[r][col].sem; got != cell.sem {
-				t.Fatalf("replay of %+q changed the content of %d,%d to %d, want %d", stream, r, col, got, cell.sem)
+				return fmt.Errorf("replay of %+q changed the content of %d,%d to %d, want %d", stream, r, col, got, cell.sem)
 			}
 		}
 	}
 	if !s.altActive {
 		if got, want := replica.scrollback.len(), s.scrollback.len(); got != want {
-			t.Fatalf("replay of %+q has %d scrollback lines, want %d", stream, got, want)
+			return fmt.Errorf("replay of %+q has %d scrollback lines, want %d", stream, got, want)
 		}
 		var decoder vtLineDecoder
 		for i := range s.scrollback.len() {
 			want, got := s.scrollback.at(i).decode(&decoder, s.width), replica.scrollback.at(i).decode(&decoder, s.width)
 			if !vtRowsEqual([][]vtCell{want}, [][]vtCell{got}) || !slices.EqualFunc(want, got, func(w, g vtCell) bool { return w.sem == g.sem }) {
-				t.Fatalf("replay of %+q changed scrollback line %d", stream, i)
+				return fmt.Errorf("replay of %+q changed scrollback line %d", stream, i)
 			}
 		}
 	}
 	r := replica.grid()
 	if r.cursorRow != g.cursorRow || r.cursorCol != g.cursorCol || r.pendingWrap != g.pendingWrap {
-		t.Fatalf("replay of %+q moved the cursor to %d,%d,%v, want %d,%d,%v", stream,
+		return fmt.Errorf("replay of %+q moved the cursor to %d,%d,%v, want %d,%d,%v", stream,
 			r.cursorRow, r.cursorCol, r.pendingWrap, g.cursorRow, g.cursorCol, g.pendingWrap)
 	}
 	if replica.originMode != s.originMode || replica.top != s.top || replica.bottom != s.bottom || replica.insertMode != s.insertMode ||
 		replica.attrs != s.attrs || replica.g0Graphics != s.g0Graphics || replica.g1Graphics != s.g1Graphics || replica.shiftOut != s.shiftOut {
-		t.Fatalf("replay of %+q left origin mode %v, region %d-%d, insert mode %v, rendition %+v, charsets %v %v %v", stream,
+		return fmt.Errorf("replay of %+q left origin mode %v, region %d-%d, insert mode %v, rendition %+v, charsets %v %v %v", stream,
 			replica.originMode, replica.top, replica.bottom, replica.insertMode, replica.attrs, replica.g0Graphics, replica.g1Graphics, replica.shiftOut)
 	}
 	for _, saved := range []struct {
@@ -1203,14 +1267,15 @@ func requirePromptFrameRoundTrip(t *testing.T, s *terminalScreen, stream string)
 		want.valid, got.valid = false, false
 		want.kittyColumnLost, got.kittyColumnLost = false, false
 		if got != want {
-			t.Fatalf("replay of %+q changed the %s screen's saved cursor to %+v, want %+v", stream, saved.screen, got, want)
+			return fmt.Errorf("replay of %+q changed the %s screen's saved cursor to %+v, want %+v", stream, saved.screen, got, want)
 		}
 	}
 	s.Write([]byte("\x1b[2J"))
 	replica.Write([]byte("\x1b[2J"))
 	if got, want := replica.scrollback.len(), s.scrollback.len(); got != want {
-		t.Fatalf("after the replay of %+q a clear saves %d rows, want %d", stream, got, want)
+		return fmt.Errorf("after the replay of %+q a clear saves %d rows, want %d", stream, got, want)
 	}
+	return nil
 }
 
 // TestFramesPaintJoiningGlyphsWithTheirOwnContent covers glyphs a frame

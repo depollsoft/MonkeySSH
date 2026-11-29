@@ -80,23 +80,52 @@ def _collect_local_sources(entry: Path, test_root: Path) -> list[Path]:
     return sources
 
 
-def estimate_weight(entry: Path, test_root: Path) -> int:
-    """Estimate relative runtime weight for a single ``*_test.dart`` file."""
+def _source_weight(source: Path) -> int:
+    """Estimate static structural weight of a single Dart test source file."""
+    try:
+        text = source.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return 0
+    unit_count = len(_TEST_RE.findall(text))
+    widget_count = len(_TEST_WIDGETS_RE.findall(text))
+    process_count = len(_PROCESS_RE.findall(text))
+    return (
+        unit_count * UNIT_TEST_WEIGHT
+        + widget_count * WIDGET_TEST_WEIGHT
+        + process_count * PROCESS_CALL_WEIGHT
+        + len(text) // BYTES_PER_WEIGHT
+    )
+
+
+def estimate_weight(
+    entry: Path,
+    test_root: Path,
+    *,
+    source_importers: dict[Path, int] | None = None,
+    source_weights: dict[Path, int] | None = None,
+) -> int:
+    """Estimate relative runtime weight for a single ``*_test.dart`` file.
+
+    When ``source_importers`` is provided, the weight of any shared non-entry
+    local source (for example a ``*_cases.dart`` file split across multiple
+    ``*_test.dart`` entrypoints) is divided by its importer count so split
+    suites are not overcounted once per entrypoint.
+    """
+    resolved_entry = entry.resolve()
     weight = BASE_FILE_WEIGHT
     for source in _collect_local_sources(entry, test_root):
-        try:
-            text = source.read_text(encoding='utf-8', errors='replace')
-        except OSError:
-            continue
-        unit_count = len(_TEST_RE.findall(text))
-        widget_count = len(_TEST_WIDGETS_RE.findall(text))
-        process_count = len(_PROCESS_RE.findall(text))
-        weight += (
-            unit_count * UNIT_TEST_WEIGHT
-            + widget_count * WIDGET_TEST_WEIGHT
-            + process_count * PROCESS_CALL_WEIGHT
-            + len(text) // BYTES_PER_WEIGHT
-        )
+        if source_weights is not None:
+            raw = source_weights.get(source)
+            if raw is None:
+                raw = _source_weight(source)
+                source_weights[source] = raw
+        else:
+            raw = _source_weight(source)
+        if source != resolved_entry and source_importers is not None:
+            importers = max(source_importers.get(source, 1), 1)
+            weight += raw // importers
+        else:
+            weight += raw
     return max(weight, 1)
 
 
@@ -114,10 +143,24 @@ def partition_shards(
     if total_shards < 1:
         raise ValueError(f'total_shards must be >= 1, got {total_shards}')
 
+    source_importers: dict[Path, int] = {}
+    for path in files:
+        for source in _collect_local_sources(path, test_root):
+            source_importers[source] = source_importers.get(source, 0) + 1
+    source_weights: dict[Path, int] = {}
+
     weighted: list[tuple[int, str]] = []
     for path in files:
         rel = path.relative_to(base_dir).as_posix() if base_dir else path.as_posix()
-        weighted.append((estimate_weight(path, test_root), rel))
+        weighted.append((
+            estimate_weight(
+                path,
+                test_root,
+                source_importers=source_importers,
+                source_weights=source_weights,
+            ),
+            rel,
+        ))
 
     # Deterministic LPT order: heaviest first, alphabetical tie-break.
     weighted.sort(key=lambda item: (-item[0], item[1]))

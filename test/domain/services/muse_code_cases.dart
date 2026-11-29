@@ -370,57 +370,63 @@ void registerDomainServicesMuseCodeTests() {
         }
       },
       skip: powerShell == null ? 'Requires PowerShell' : false,
+      tags: ['windows-ci'],
     );
 
     for (final scenario in ['shim', 'native', 'override', 'invalid version']) {
-      test('Windows Muse chat resolves $scenario executable', () async {
-        final temp = await Directory.systemTemp.createTemp('muse chat ');
-        addTearDown(() => temp.delete(recursive: true));
-        final nativePath = '${temp.path}/muse-bin-1.3.0-R3233.1.exe';
-        await File(nativePath).writeAsString('fixture');
-        await File('${temp.path}/.muse-version').writeAsString(
-          scenario == 'invalid version' ? '../invalid' : '1.3.0-R3233.1\n',
-        );
-        final provider = File('${temp.path}/adapter.ps1');
-        await provider.writeAsString(
-          r'[Console]::Write($env:MUSE_CODE_EXECUTABLE)',
-        );
-        final command = buildMonkeyMuxAcpProviderCommand(
-          [provider.path],
-          isWindows: true,
-          providerId: AcpBuiltinProviderIds.museCode,
-        );
-        final script = decodeEncodedPowerShell(command)
-            .replaceFirst(powerShellProfilePathPreamble, '');
-        final source = scenario == 'native'
-            ? nativePath
-            : '${temp.path}/muse.cmd';
-        final fixture =
-            'function Get-Command { [pscustomobject]@{Source=${powerShellSingleQuote(source)}} };'
-            '${scenario == 'override' ? r"$env:MUSE_CODE_EXECUTABLE='custom.exe';" : r"$env:MUSE_CODE_EXECUTABLE='';"}'
-            '$script';
-        final result = await Process.run(powerShell!, [
-          '-NoProfile',
-          '-NonInteractive',
-          '-EncodedCommand',
-          encodePowerShellCommand(fixture),
-        ]);
-        if (scenario == 'invalid version') {
-          expect(result.exitCode, isNot(0));
-          expect(
-            result.stderr,
-            contains('Muse native executable was not found'),
+      test(
+        'Windows Muse chat resolves $scenario executable',
+        () async {
+          final temp = await Directory.systemTemp.createTemp('muse chat ');
+          addTearDown(() => temp.delete(recursive: true));
+          final nativePath = '${temp.path}/muse-bin-1.3.0-R3233.1.exe';
+          await File(nativePath).writeAsString('fixture');
+          await File('${temp.path}/.muse-version').writeAsString(
+            scenario == 'invalid version' ? '../invalid' : '1.3.0-R3233.1\n',
           );
-        } else {
-          expect(result.exitCode, 0, reason: '${result.stderr}');
-          expect(
-            (result.stdout as String).replaceAll(r'\', '/'),
-            scenario == 'override'
-                ? 'custom.exe'
-                : nativePath.replaceAll(r'\', '/'),
+          final provider = File('${temp.path}/adapter.ps1');
+          await provider.writeAsString(
+            r'[Console]::Write($env:MUSE_CODE_EXECUTABLE)',
           );
-        }
-      }, skip: powerShell == null ? 'Requires PowerShell' : false);
+          final command = buildMonkeyMuxAcpProviderCommand(
+            [provider.path],
+            isWindows: true,
+            providerId: AcpBuiltinProviderIds.museCode,
+          );
+          final script = decodeEncodedPowerShell(command)
+              .replaceFirst(powerShellProfilePathPreamble, '');
+          final source = scenario == 'native'
+              ? nativePath
+              : '${temp.path}/muse.cmd';
+          final fixture =
+              'function Get-Command { [pscustomobject]@{Source=${powerShellSingleQuote(source)}} };'
+              '${scenario == 'override' ? r"$env:MUSE_CODE_EXECUTABLE='custom.exe';" : r"$env:MUSE_CODE_EXECUTABLE='';"}'
+              '$script';
+          final result = await Process.run(powerShell!, [
+            '-NoProfile',
+            '-NonInteractive',
+            '-EncodedCommand',
+            encodePowerShellCommand(fixture),
+          ]);
+          if (scenario == 'invalid version') {
+            expect(result.exitCode, isNot(0));
+            expect(
+              result.stderr,
+              contains('Muse native executable was not found'),
+            );
+          } else {
+            expect(result.exitCode, 0, reason: '${result.stderr}');
+            expect(
+              (result.stdout as String).replaceAll(r'\', '/'),
+              scenario == 'override'
+                  ? 'custom.exe'
+                  : nativePath.replaceAll(r'\', '/'),
+            );
+          }
+        },
+        skip: powerShell == null ? 'Requires PowerShell' : false,
+        tags: ['windows-ci'],
+      );
     }
 
     test(
@@ -428,8 +434,11 @@ void registerDomainServicesMuseCodeTests() {
       () async {
         final temp = await Directory.systemTemp.createTemp('muse sessions ');
         addTearDown(() => temp.delete(recursive: true));
+        // Resolve symlinks and Windows 8.3 short paths (e.g. RUNNER~1) so
+        // PowerShell's expanded FullName matches rootLog.path.
+        final tempPath = await temp.resolveSymbolicLinks();
         final rootLog = File(
-          '${temp.path}/muse/sessions/2026/09/16/$id/session.jsonl',
+          '$tempPath/muse/sessions/2026/09/16/$id/session.jsonl',
         );
         final nested = File(
           '${rootLog.parent.path}/subagent/worker/session.jsonl',
@@ -456,7 +465,7 @@ void registerDomainServicesMuseCodeTests() {
             '-EncodedCommand',
             encodePowerShellCommand(script),
           ],
-          environment: {'XDG_DATA_HOME': temp.path},
+          environment: {'XDG_DATA_HOME': tempPath},
         );
         expect(result.exitCode, 0, reason: '${result.stderr}');
         // Listing lines are `<epoch seconds>\t<path>`.
@@ -470,6 +479,7 @@ void registerDomainServicesMuseCodeTests() {
         );
       },
       skip: powerShell == null ? 'Requires PowerShell' : false,
+      tags: ['windows-ci'],
     );
   });
 }

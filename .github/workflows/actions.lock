@@ -56,7 +56,6 @@ workflows:
     '.github/workflows/preview.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/github-script@v9.0.0'
-        - 'actions/upload-artifact@v7.0.2'
         - 'marocchino/sticky-pull-request-comment@v3.0.5'
     '.github/workflows/publish-store-assets.yml':
         - 'actions/checkout@v7.0.1'

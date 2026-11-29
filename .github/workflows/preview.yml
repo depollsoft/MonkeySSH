@@ -3,7 +3,7 @@ name: PR Preview
 on:
   pull_request:
     branches: [main]
-    types: [opened, reopened, synchronize]
+    types: [opened, reopened, synchronize, ready_for_review]
     paths:
       - 'lib/**'
       - 'pubspec.yaml'
@@ -43,6 +43,7 @@ on:
       - '.github/actions/apple-cache-save/**'
       - '.github/actions/compute-version/**'
       - '.github/actions/deployment-status/**'
+      - '.github/actions/fetch-monkeymux-assets/**'
       - '.github/actions/firebase-config/**'
       - '.github/actions/flutter-setup/**'
 
@@ -58,7 +59,7 @@ permissions:
 jobs:
   compute-version:
     name: Compute Version
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -92,28 +93,6 @@ jobs:
         with:
           source: source
           build-number: pull-request
-
-      - name: Write version metadata
-        run: |
-          mkdir -p preview-metadata
-          cat > preview-metadata/version.json <<'JSON'
-          {
-            "build-name": "${{ steps.version.outputs.build-name }}",
-            "build-number": "${{ steps.version.outputs.build-number }}",
-            "build-codename": "${{ steps.version.outputs.build-codename }}",
-            "pr-number": "${{ github.event.pull_request.number }}",
-            "source-sha": "${{ github.event.pull_request.head.sha }}"
-          }
-          JSON
-
-      - name: Upload version metadata
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          compression-level: 0
-          name: preview-version-metadata
-          path: preview-metadata/version.json
-          retention-days: 1
-          if-no-files-found: error
 
       - name: List PR commits
         id: commits
@@ -156,7 +135,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs: compute-version
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
     permissions:
       issues: write
       pull-requests: write
@@ -197,7 +176,7 @@ jobs:
   build-android:
     name: Build Android Preview
     needs: compute-version
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
     permissions:
       actions: read
       contents: read
@@ -226,7 +205,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs: [compute-version, build-android]
-    if: always() && github.event.pull_request.head.repo.full_name == github.repository
+    if: always() && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && needs.compute-version.result == 'success'
     permissions:
       issues: write
       actions: read

@@ -381,6 +381,11 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertEqual(keyed['swiftpm']['with']['restore-keys'], 'spm-${{ runner.os }}-')
         self.assertEqual(save[-1]['with']['key'], spm_key)
         self.assertEqual(restore[1]['run'], 'rm -rf ~/Library/Caches/org.swift.swiftpm/manifests')
+        for step_id in ['toolchain', 'workspace', 'compilation']:
+            self.assertEqual(
+                keyed[step_id]['if'],
+                "inputs.phase == 'build' && inputs.restore-build == 'true'",
+            )
         for kind in ['compilation', 'workspace']:
             step = next(step for step in save if step.get('with', {}).get('key') == '${{ inputs.' + kind + '-key }}')
             self.assertEqual(step['if'], "steps.sizes.outputs." + kind + " == 'true' && inputs." + kind + "-hit != 'true'")
@@ -405,7 +410,7 @@ class WorkflowContractsTest(unittest.TestCase):
                     self.assertEqual(output.read_text(), expected)
                     self.assertIn(f'Compilation cache: {size} KiB', proc.stdout)
         for workflow, platform, configuration, limit in [('ci.yml', 'ios', 'production', 3145728),
-                ('ci.yml', 'macos', 'release', 5242880), ('build-deploy.yml', 'ios', '${{ inputs.flavor }}', 3145728)]:
+                ('ci.yml', 'macos', 'release-arm64', 5242880), ('build-deploy.yml', 'ios', '${{ inputs.flavor }}', 3145728)]:
             steps = self.workflows[workflow]['jobs']['build-' + platform]['steps']
             caches = [step for step in steps if step.get('with', {}).get('phase') == 'build']
             self.assertEqual(caches[0]['with']['configuration'], configuration)
@@ -421,10 +426,27 @@ class WorkflowContractsTest(unittest.TestCase):
                 self.assertEqual(steps[-1]['if'],
                                  "github.event_name != 'merge_group' && steps.spm-cache.outputs.swiftpm-hit != 'true'")
             else:
-                self.assertEqual(caches[0]['if'], "inputs.ios-reuse-ipa-artifact-name == '' && inputs.deploy-ios-to == 'none'")
-                self.assertEqual(caches[1]['if'], "steps.apple-cache.outcome == 'success'")
+                self.assertTrue(caches[0]['background'])
+                self.assertNotIn('if', caches[0])
+                self.assertEqual(
+                    caches[0]['with']['restore-build'],
+                    "${{ inputs.ios-reuse-ipa-artifact-name == '' && inputs.deploy-ios-to == 'none' }}",
+                )
+                self.assertEqual(
+                    caches[1]['if'],
+                    "inputs.ios-reuse-ipa-artifact-name == '' && inputs.deploy-ios-to == 'none' && steps.apple-cache.outcome == 'success'",
+                )
+                ruby_step = next(s for s in steps if s.get('uses', '').startswith('ruby/setup-ruby@'))
+                self.assertEqual(ruby_step['if'], "inputs.deploy-ios-to != 'none'")
                 self.assertFalse(any(step.get('with', {}).get('phase') == 'swiftpm' and
                                      step.get('uses') == '$/.github/actions/apple-cache-save' for step in steps))
+        # CI Build macOS is single-arch arm64 only.
+        macos_steps = self.workflows['ci.yml']['jobs']['build-macos']['steps']
+        macos_setup = next(s for s in macos_steps if s.get('uses') == '$/.github/actions/flutter-setup')
+        self.assertEqual(macos_setup['with']['sqlite-targets'], 'macos-arm64')
+        macos_build = next(s for s in macos_steps if s.get('id') == 'apple-build')
+        self.assertIn('FLUTTER_XCODE_ARCHS=arm64', macos_build['run'])
+        self.assertIn('FLUTTER_XCODE_ONLY_ACTIVE_ARCH=YES', macos_build['run'])
 
     def test_mobile_triggers_share_all_compile_and_packaging_inputs(self):
         for file, event in [('preview.yml', 'pull_request'), ('deploy-private.yml', 'push'),
@@ -469,17 +491,27 @@ class WorkflowContractsTest(unittest.TestCase):
 
     def test_windows_only_tests_are_gated_by_their_own_inputs(self):
         # build-windows is the only job that runs these tests, so each test file,
-        # its lib/ subject and, for whole-file runs, everything it imports must
+        # its lib/ subject, tagged *_cases.dart files, and whole-file imports must
         # enable that job (and run_check, for the monkeymux-assets it needs).
         steps = self.workflows['ci.yml']['jobs']['build-windows']['steps']
+        flutter_test_steps = [s for s in steps if 'flutter test' in s.get('run', '')]
+        self.assertEqual(len(flutter_test_steps), 1)
+        self.assertIn('-t windows-ci', flutter_test_steps[0]['run'])
+        self.assertEqual(flutter_test_steps[0]['if'], "github.event_name != 'push'")
+
         expected = set()
-        for line in (line for step in steps for line in step.get('run', '').splitlines()):
-            for test in re.findall(r'test/\S+_test\.(?:dart|cjs)', line):
+        flutter_test_entrypoints = set()
+        for step in steps:
+            run_text = step.get('run', '')
+            is_tag_filtered = '-t windows-ci' in run_text
+            for test in re.findall(r'test/\S+_test\.(?:dart|cjs)', run_text):
                 expected.add(test)
+                if is_tag_filtered:
+                    flutter_test_entrypoints.add(test)
                 subject = 'lib/' + test.removeprefix('test/').replace('_test.dart', '.dart')
                 if (ROOT / subject).exists():
                     expected.add(subject)
-                if '--plain-name' in line or '--name' in line:
+                if is_tag_filtered or '--plain-name' in run_text or '--name' in run_text:
                     continue
                 source = (ROOT / test).read_text()
                 for target in re.findall(r"""(?:import|require\()\s*['"]([^'"]+)['"]""", source):
@@ -487,6 +519,44 @@ class WorkflowContractsTest(unittest.TestCase):
                         expected.add('lib/' + target.removeprefix('package:monkeyssh/'))
                     elif target.startswith('.'):
                         expected.add(os.path.normpath(os.path.join(os.path.dirname(test), target)))
+
+        # Every file tagged with `windows-ci` (directly or via a *_cases.dart
+        # bundle) must be covered both by build-windows and by ci_changes.py.
+        tagged_files = sorted(
+            p.relative_to(ROOT).as_posix()
+            for p in (ROOT / 'test').rglob('*.dart')
+            if "'windows-ci'" in p.read_text(encoding='utf-8', errors='replace')
+            or '"windows-ci"' in p.read_text(encoding='utf-8', errors='replace')
+        )
+        if tagged_files:
+            self.assertTrue((ROOT / 'dart_test.yaml').is_file())
+            expected.add('dart_test.yaml')
+            for rel in tagged_files:
+                expected.add(rel)
+                if rel.endswith('_test.dart'):
+                    self.assertIn(rel, flutter_test_entrypoints)
+                    subject = 'lib/' + rel.removeprefix('test/').replace('_test.dart', '.dart')
+                else:
+                    subject = 'lib/' + rel.removeprefix('test/').replace('_cases.dart', '.dart')
+                    importers = [
+                        p.relative_to(ROOT).as_posix()
+                        for p in (ROOT / rel).parent.glob('*_test.dart')
+                        if Path(rel).name in p.read_text(encoding='utf-8', errors='replace')
+                    ]
+                    self.assertTrue(importers, rel)
+                    for importer in importers:
+                        self.assertIn(importer, flutter_test_entrypoints)
+                        expected.add(importer)
+                if (ROOT / subject).exists():
+                    expected.add(subject)
+                source = (ROOT / rel).read_text(encoding='utf-8', errors='replace')
+                if re.search(r"@Tags\s*\([^)]*['\"]windows-ci['\"]", source):
+                    for target in re.findall(r"""import\s+['"]([^'"]+)['"]""", source):
+                        if target.startswith('package:monkeyssh/'):
+                            expected.add('lib/' + target.removeprefix('package:monkeyssh/'))
+                        elif target.startswith('.'):
+                            expected.add(os.path.normpath(os.path.join(os.path.dirname(rel), target)))
+
         self.assertGreaterEqual(len(expected), 14)
         for path in sorted(expected):
             with self.subTest(path=path):
@@ -494,6 +564,10 @@ class WorkflowContractsTest(unittest.TestCase):
                 result = changes.classify([path])
                 self.assertTrue(result['windows'])
                 self.assertTrue(result['run_check'])
+        # dart_test.yaml gates Windows CI even before its sibling branch lands.
+        dart_test_res = changes.classify(['dart_test.yaml'])
+        self.assertTrue(dart_test_res['windows'])
+        self.assertTrue(dart_test_res['run_check'])
 
     def test_security_shallow_comparison_passes_the_resolved_baseline(self):
         jobs = self.workflows['security.yml']['jobs']
@@ -603,13 +677,31 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertIn('"warm-windows-go:$WARM_WINDOWS_GO_RESULT"', jobs['ci']['steps'][0]['run'])
         self.assertIn('warm-linux-flutter', jobs['ci']['needs'])
         self.assertIn('"warm-linux-flutter:$WARM_LINUX_FLUTTER_RESULT"', jobs['ci']['steps'][0]['run'])
-        # CI Apple builds skip dsymutil while deploy builds retain dwarf-with-dsym.
+        # CI Apple builds and unsigned build-deploy iOS builds skip dsymutil,
+        # while signed/archive deploy builds retain dwarf-with-dsym.
         for platform in ['ios', 'macos']:
             build_step = next(s for s in jobs[f'build-{platform}']['steps'] if s.get('id') == 'apple-build')
             self.assertIn('FLUTTER_XCODE_DEBUG_INFORMATION_FORMAT=dwarf', build_step['run'])
+            upload_step = next(
+                s for s in jobs[f'build-{platform}']['steps']
+                if s.get('with', {}).get('name') == f'ci-{platform}-build-log'
+            )
+            self.assertIn('failure()', upload_step['if'])
+            self.assertNotIn('always()', upload_step['if'])
         deploy_ios_steps = self.workflows['build-deploy.yml']['jobs']['build-ios']['steps']
+        deploy_ios_build = next(s for s in deploy_ios_steps if s.get('id') == 'ios-build')
+        unsigned_branch, signed_branch = deploy_ios_build['run'].split('\nelse\n', 1)
+        self.assertIn('FLUTTER_XCODE_DEBUG_INFORMATION_FORMAT=dwarf', unsigned_branch)
+        self.assertNotIn('FLUTTER_XCODE_DEBUG_INFORMATION_FORMAT=dwarf', signed_branch)
         for step in deploy_ios_steps:
-            self.assertNotIn('FLUTTER_XCODE_DEBUG_INFORMATION_FORMAT=dwarf', step.get('run', ''))
+            if step.get('id') != 'ios-build':
+                self.assertNotIn('FLUTTER_XCODE_DEBUG_INFORMATION_FORMAT=dwarf', step.get('run', ''))
+        deploy_log_upload = next(
+            s for s in deploy_ios_steps
+            if s.get('with', {}).get('name', '').startswith('ios-build-log-')
+        )
+        self.assertIn('failure()', deploy_log_upload['if'])
+        self.assertNotIn('always()', deploy_log_upload['if'])
         # Linux Go jobs refresh GOCACHE mtimes immediately after setup-go.
         for workflow_name, job_name in [
             ('ci.yml', 'monkeymux-assets'),
@@ -621,9 +713,14 @@ class WorkflowContractsTest(unittest.TestCase):
             setup_idx = next(i for i, s in enumerate(steps) if s.get('uses', '').startswith('actions/setup-go@'))
             self.assertIn('go env GOCACHE', steps[setup_idx + 1].get('run', ''), (workflow_name, job_name))
             self.assertIn('touch -c', steps[setup_idx + 1].get('run', ''), (workflow_name, job_name))
-        # Consumers of fetch-monkeymux-assets must download the artifact whenever
-        # monkeymux-assets ran (so a rebuild after a corrupt cache is always used).
-        for name in ['check', 'test', 'go-test', 'build-android', 'build-linux']:
+        # monkeymux-assets exports whether the Ubicloud cache verified cleanly so
+        # Ubicloud consumers can restore directly from Ubicloud cache while still
+        # falling back to the freshly rebuilt artifact on cache miss/corruption.
+        self.assertEqual(
+            jobs['monkeymux-assets']['outputs']['cache_valid'],
+            '${{ steps.monkeymux-ready.outputs.ready }}',
+        )
+        for name in ['check', 'test']:
             fetch = next(
                 s for s in jobs[name]['steps']
                 if s.get('uses') == '$/.github/actions/fetch-monkeymux-assets'
@@ -632,6 +729,36 @@ class WorkflowContractsTest(unittest.TestCase):
                 fetch['with']['source'],
                 "${{ needs.monkeymux-assets.result == 'skipped' && 'cache' || 'artifact' }}",
             )
+        for name in ['build-android', 'build-linux']:
+            fetch = next(
+                s for s in jobs[name]['steps']
+                if s.get('uses') == '$/.github/actions/fetch-monkeymux-assets'
+            )
+            self.assertEqual(
+                fetch['with']['source'],
+                "${{ (needs.monkeymux-assets.result == 'skipped' || (needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true')) && 'cache' || 'artifact' }}",
+            )
+        go_fetch = next(
+            s for s in jobs['go-test']['steps']
+            if s.get('uses') == '$/.github/actions/fetch-monkeymux-assets'
+        )
+        self.assertEqual(
+            go_fetch['with']['source'],
+            "${{ matrix.name == 'linux' && needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true' && 'cache' || 'artifact' }}",
+        )
+        # Build Android caches the Android NDK in background alongside CMake.
+        android_steps = jobs['build-android']['steps']
+        ndk_restore = next(s for s in android_steps if s.get('id') == 'android-ndk-cache')
+        self.assertTrue(ndk_restore['background'])
+        self.assertIn('android-ndk-v1-', ndk_restore['with']['key'])
+        ndk_save = next(s for s in android_steps if s.get('name') == 'Save Android NDK cache')
+        self.assertIn("github.event_name != 'merge_group'", ndk_save['if'])
+        self.assertIn("steps.android-sdk-tools.outputs.ndk-installed == 'true'", ndk_save['if'])
+        # Linux test shards install zsh in background so /bin/zsh tests execute.
+        test_steps = jobs['test']['steps']
+        zsh_step = next(s for s in test_steps if s.get('id') == 'install-zsh')
+        self.assertTrue(zsh_step['background'])
+        self.assertIn('zsh', zsh_step['run'])
 
     def test_jobs_downstream_of_skippable_prerequisites_override_implicit_success(self):
         # cache-probe only runs on push to main and monkeymux-assets is skipped
@@ -1138,6 +1265,53 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
             )
             self.assertNotEqual(proc_empty_root.returncode, 0)
             self.assertIn('No *_test.dart files discovered', proc_empty_root.stderr)
+
+    def test_ci_test_shard_divides_shared_cases_weight_by_importer_count(self):
+        import ci_test_shard as sharder
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            test_dir = root / 'test'
+            test_dir.mkdir()
+            cases_body = 'void register() {\n' + '  testWidgets("w", (t) async {});\n' * 40 + '}\n'
+            (test_dir / 'shared_cases.dart').write_text(cases_body)
+            for idx in range(1, 5):
+                (test_dir / f'shared_part{idx}_test.dart').write_text(
+                    "import 'shared_cases.dart';\nvoid main() {}\n"
+                )
+            (test_dir / 'solo_cases.dart').write_text(cases_body)
+            (test_dir / 'solo_test.dart').write_text(
+                "import 'solo_cases.dart';\nvoid main() {}\n"
+            )
+
+            files = sharder.discover_test_files(test_dir)
+            shards = sharder.partition_shards(files, 5, test_dir, base_dir=root)
+            weight_by_file = {items[0]: weight for weight, items in shards}
+            solo_weight = weight_by_file['test/solo_test.dart']
+            part_weights = [weight_by_file[f'test/shared_part{i}_test.dart'] for i in range(1, 5)]
+            # Each of the 4 shared entrypoints gets 1/4 of shared_cases.dart rather
+            # than counting the entire file 4x.
+            self.assertEqual(len(set(part_weights)), 1)
+            self.assertLess(part_weights[0], solo_weight // 2)
+            self.assertLessEqual(sum(part_weights), solo_weight + 3 * sharder.BASE_FILE_WEIGHT)
+
+        # Verify against the real repo's 4-way terminal_screen_cases.dart split.
+        repo_test_root = ROOT / 'test'
+        repo_files = sharder.discover_test_files(repo_test_root)
+        unshared = sharder.estimate_weight(
+            repo_test_root / 'presentation/screens/terminal_screen_test.dart',
+            repo_test_root,
+        )
+        importers = {}
+        for path in repo_files:
+            for src in sharder._collect_local_sources(path, repo_test_root):
+                importers[src] = importers.get(src, 0) + 1
+        shared = sharder.estimate_weight(
+            repo_test_root / 'presentation/screens/terminal_screen_test.dart',
+            repo_test_root,
+            source_importers=importers,
+        )
+        self.assertLess(shared, unshared // 3)
 
     def test_ci_cache_probe_matches_cache_prefixes_and_fails_open(self):
         import ci_cache_probe as cache_probe
