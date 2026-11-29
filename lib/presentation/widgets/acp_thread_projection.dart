@@ -148,11 +148,18 @@ List<AcpThreadChild> buildAcpThreadChildren(
   List<AcpTimelineEntry> entries, {
   required int startEntryIndex,
   int? endEntryIndex,
+  Set<String> collapsedTranscripts = const {},
 }) {
   final children = <AcpThreadChild>[];
   final end = endEntryIndex ?? entries.length;
   for (var entryIndex = startEntryIndex; entryIndex < end; entryIndex++) {
-    _addEntryChildren(children, entries[entryIndex], entryIndex, 0);
+    _addEntryChildren(
+      children,
+      entries[entryIndex],
+      entryIndex,
+      0,
+      collapsedTranscripts,
+    );
   }
   return children;
 }
@@ -165,13 +172,21 @@ void _addEntryChildren(
   AcpTimelineEntry entry,
   int entryIndex,
   int depth,
+  Set<String> collapsedTranscripts,
 ) {
   if (entry case AcpSubagentTranscriptEntry(entries: final descendants)) {
     children.add(
       AcpThreadChild(entry: entry, entryIndex: entryIndex, depth: depth + 1),
     );
+    if (collapsedTranscripts.contains(entry.id)) return;
     for (final descendant in descendants) {
-      _addEntryChildren(children, descendant, entryIndex, depth + 1);
+      _addEntryChildren(
+        children,
+        descendant,
+        entryIndex,
+        depth + 1,
+        collapsedTranscripts,
+      );
     }
     return;
   }
@@ -231,7 +246,10 @@ void _addEntryChildren(
   List<AcpThreadChild> children,
   int initialVisibleChildren,
 })
-projectAcpThreadWindow(List<AcpTimelineEntry> entries) {
+projectAcpThreadWindow(
+  List<AcpTimelineEntry> entries, {
+  Set<String> collapsedTranscripts = const {},
+}) {
   var startEntryIndex = entries.length;
   var initialVisibleChildren = 0;
   var sourceChars = 0;
@@ -245,6 +263,7 @@ projectAcpThreadWindow(List<AcpTimelineEntry> entries) {
       entries,
       startEntryIndex: startEntryIndex,
       endEntryIndex: startEntryIndex + 1,
+      collapsedTranscripts: collapsedTranscripts,
     );
     children.insertAll(0, entryChildren);
     // Budget each rendered entry newest first: the top-level entry itself, or

@@ -1305,6 +1305,84 @@ void main() {
     expect(border.left.width, 2);
   });
 
+  testWidgets(
+    'subagent disclosures keep independent state and reveal nested search matches',
+    (tester) async {
+      AcpSubagentTranscriptEntry transcript(
+        String id,
+        List<AcpTimelineEntry> entries,
+      ) => AcpSubagentTranscriptEntry(
+        id: id,
+        launchToolCallId: id,
+        entries: entries,
+      );
+      Future<void> show(String text, {AcpThreadSearchFocus? focus}) async {
+        await tester.pumpWidget(
+          wrap(
+            AcpMessageThread(
+              searchFocus: focus,
+              entries: [
+                transcript('parent', [
+                  const AcpAssistantMessageEntry(
+                    id: 'note',
+                    markdown: 'Parent note',
+                  ),
+                  transcript('child', [
+                    AcpAssistantMessageEntry(id: 'report', markdown: text),
+                  ]),
+                ]),
+                transcript('sibling', [
+                  const AcpAssistantMessageEntry(
+                    id: 'other',
+                    markdown: 'Sibling note',
+                  ),
+                ]),
+              ],
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> toggle(String id) async {
+        final header = find.descendant(
+          of: find.byKey(ValueKey('acp-subagent-transcript-$id')),
+          matching: find.text('Subagent transcript'),
+        );
+        await tester.tap(header);
+        await tester.pumpAndSettle();
+      }
+
+      await show('First report');
+      await toggle('child');
+      expect(find.text('First report'), findsNothing);
+      expect(find.text('Sibling note'), findsOneWidget);
+      await toggle('parent');
+      expect(find.text('Parent note'), findsNothing);
+      await show('Latest report');
+      await toggle('parent');
+      expect(find.text('Parent note'), findsOneWidget);
+      expect(find.text('Latest report'), findsNothing);
+      await toggle('sibling');
+      await toggle('parent');
+      await show(
+        'Latest report',
+        focus: const AcpThreadSearchFocus(
+          entryIndex: 0,
+          childKey: 'report',
+          entryId: 'report',
+          serial: 1,
+        ),
+      );
+      expect(find.text('Latest report'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('acp-search-match-highlight')),
+        findsOneWidget,
+      );
+      expect(find.text('Sibling note'), findsNothing);
+    },
+  );
+
   testWidgets('mounts only the tail of a long subagent transcript', (
     tester,
   ) async {
