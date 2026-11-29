@@ -125,6 +125,9 @@ String _trueColorLoginShellCommand(
     'MONKEYSSH_SHELL_TOKEN=${buildSshShellLineageToken(config, hostId: hostId)} '
     r"""/bin/sh -lc 'if [ -n "$SHELL" ]; then exec "$SHELL" -l; else exec /bin/sh; fi'""";
 
+// A background SSH probe opens its own non-PTY channel.
+SSHPtyConfig? _interactivePty() => any(named: 'pty', that: isNotNull);
+
 void _stubTrueColorLoginShell(
   SSHClient client,
   SSHSession shell, {
@@ -6040,7 +6043,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         )..terminalFontSize = 10;
         when(() => shellChannel.resizeTerminal(any(), any(), any(), any()))
             .thenAnswer((_) {});
-        when(() => sshClient.execute(any(), pty: any(named: 'pty')))
+        when(() => sshClient.execute(any(), pty: _interactivePty()))
             .thenAnswer((invocation) {
               final command = invocation.positionalArguments.single as String;
               executedCommands.add(command);
@@ -6227,7 +6230,10 @@ void registerTerminalScreenTests({required int partIndex}) {
           when(() => shellChannel.resizeTerminal(any(), any(), any(), any()))
               .thenAnswer((_) {});
           when(
-            () => sshClient.execute(any(), pty: any(named: 'pty')),
+            () => sshClient.execute(
+              any(that: contains('monkeymux.exe attach')),
+              pty: any(named: 'pty'),
+            ),
           ).thenAnswer((invocation) async {
             executedCommands.add(
               invocation.positionalArguments.single as String,
@@ -15212,7 +15218,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 .thenAnswer((_) async {});
             final executedCommands = <String>[];
             when(
-              () => sshClient.execute(any(), pty: any(named: 'pty')),
+              () => sshClient.execute(any(), pty: _interactivePty()),
             ).thenAnswer((invocation) async {
               final command = invocation.positionalArguments.single as String;
               executedCommands.add(command);
@@ -15626,7 +15632,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           when(() => tmuxService.prefetchInstalledAgentTools(session))
               .thenAnswer((_) async {});
           final executedCommands = <String>[];
-          when(() => sshClient.execute(any(), pty: any(named: 'pty')))
+          when(() => sshClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((invocation) async {
                 executedCommands.add(
                   invocation.positionalArguments.single as String,
@@ -15795,7 +15801,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           when(() => tmuxService.prefetchInstalledAgentTools(session))
               .thenAnswer((_) async {});
           final executedCommands = <String>[];
-          when(() => sshClient.execute(any(), pty: any(named: 'pty')))
+          when(() => sshClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((invocation) async {
                 executedCommands.add(
                   invocation.positionalArguments.single as String,
@@ -15932,7 +15938,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           when(() => tmuxService.prefetchInstalledAgentTools(session))
               .thenAnswer((_) async {});
           final executedCommands = <String>[];
-          when(() => sshClient.execute(any(), pty: any(named: 'pty')))
+          when(() => sshClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((invocation) async {
                 executedCommands.add(
                   invocation.positionalArguments.single as String,
@@ -16173,7 +16179,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             when(() => tmuxService.prefetchInstalledAgentTools(session))
                 .thenAnswer((_) async {});
             final executedCommands = <String>[];
-            when(() => sshClient.execute(any(), pty: any(named: 'pty')))
+            when(() => sshClient.execute(any(), pty: _interactivePty()))
                 .thenAnswer((invocation) async {
                   executedCommands.add(
                     invocation.positionalArguments.single as String,
@@ -16511,9 +16517,9 @@ void registerTerminalScreenTests({required int partIndex}) {
             extraFlags: any(named: 'extraFlags'),
           );
           when(createAgentWindow).thenAnswer((_) async {});
-          when(() => sshClient.execute(any(), pty: any(named: 'pty')))
+          when(() => sshClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((_) async => shellChannel);
-          when(() => reconnectClient.execute(any(), pty: any(named: 'pty')))
+          when(() => reconnectClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((invocation) async {
                 reconnectCommands.add(
                   invocation.positionalArguments.single as String,
@@ -16689,14 +16695,14 @@ void registerTerminalScreenTests({required int partIndex}) {
                 .thenAnswer((_) async {});
           }
           final executedCommands = <String>[];
-          when(() => sshClient.execute(any(), pty: any(named: 'pty')))
+          when(() => sshClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((invocation) async {
                 executedCommands.add(
                   invocation.positionalArguments.single as String,
                 );
                 return shellChannel;
               });
-          when(() => reconnectClient.execute(any(), pty: any(named: 'pty')))
+          when(() => reconnectClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((invocation) async {
                 reconnectCommands.add(
                   invocation.positionalArguments.single as String,
@@ -17229,7 +17235,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
         final executedCommands = <String>[];
         when(
-          () => sshClient.execute(any(), pty: any(named: 'pty')),
+          () => sshClient.execute(any(), pty: _interactivePty()),
         ).thenAnswer((invocation) async {
           executedCommands.add(invocation.positionalArguments.single as String);
           return shellChannel;
@@ -17325,7 +17331,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           tmuxSessionName: sessionName,
           remoteMuxBackend: RemoteMuxBackend.monkeyMux,
         );
-        when(() => sshClient.execute(any(), pty: any(named: 'pty')))
+        when(() => sshClient.execute(any(), pty: _interactivePty()))
             .thenAnswer((_) async => shellChannel);
         when(
           () =>
@@ -17443,7 +17449,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               ),
             );
             final executedCommands = <String>[];
-            when(() => sshClient.execute(any(), pty: any(named: 'pty')))
+            when(() => sshClient.execute(any(), pty: _interactivePty()))
                 .thenAnswer((invocation) async {
                   executedCommands.add(
                     invocation.positionalArguments.single as String,
@@ -17703,7 +17709,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             autoConnectRequiresConfirmation: testCase.importedNeedsReview,
           );
           final executedCommands = <String>[];
-          when(() => sshClient.execute(any(), pty: any(named: 'pty')))
+          when(() => sshClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((invocation) async {
                 executedCommands.add(
                   invocation.positionalArguments.single as String,
@@ -17852,7 +17858,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             remoteMuxBackend: RemoteMuxBackend.monkeyMux,
           );
           final executedCommands = <String>[];
-          when(() => sshClient.execute(any(), pty: any(named: 'pty')))
+          when(() => sshClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((invocation) async {
                 executedCommands.add(
                   invocation.positionalArguments.single as String,
@@ -17963,7 +17969,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               version: '0.1.14',
             ),
           );
-          when(() => sshClient.execute(any(), pty: any(named: 'pty')))
+          when(() => sshClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((_) async => shellChannel);
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(
@@ -18040,7 +18046,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             remoteMuxBackend: RemoteMuxBackend.monkeyMux,
           );
           final executedCommands = <String>[];
-          when(() => sshClient.execute(any(), pty: any(named: 'pty')))
+          when(() => sshClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((invocation) async {
                 executedCommands.add(
                   invocation.positionalArguments.single as String,
@@ -18119,7 +18125,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             remoteMuxBackend: RemoteMuxBackend.monkeyMux,
           );
           final executedCommands = <String>[];
-          when(() => sshClient.execute(any(), pty: any(named: 'pty')))
+          when(() => sshClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((invocation) async {
                 executedCommands.add(
                   invocation.positionalArguments.single as String,
