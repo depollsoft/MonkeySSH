@@ -1388,5 +1388,166 @@ void main() {
         );
       },
     );
+
+    testWidgets(
+      'confirmMcpUiCallTool scrolls cleanly in short landscape viewports without overflow',
+      (tester) async {
+        tester.view.physicalSize = const Size(667, 375);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final attachment = _inlineHtmlAttachment(
+          id: 'att-landscape-confirm',
+          title: 'Deploy Manager',
+        );
+        final longArguments = <String, Object?>{
+          for (var i = 0; i < 40; i++)
+            'param_$i': 'value_${i}_with_long_description_for_overflow_check',
+        };
+        late Future<bool> confirmFuture;
+
+        await tester.pumpWidget(
+          MediaQuery(
+            data: const MediaQueryData(
+              size: Size(667, 375),
+              textScaler: TextScaler.linear(1.3),
+            ),
+            child: MaterialApp(
+              theme: FluttyTheme.dark,
+              home: Scaffold(
+                body: Builder(
+                  builder: (context) => ElevatedButton(
+                    onPressed: () {
+                      confirmFuture = confirmMcpUiCallTool(
+                        context,
+                        attachment: attachment,
+                        toolName: 'deploy_release',
+                        arguments: longArguments,
+                      );
+                    },
+                    child: const Text('Trigger confirm'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Trigger confirm'));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('Run MCP tool?'), findsOneWidget);
+        expect(find.text('Run tool'), findsOneWidget);
+
+        await tester.tap(find.text('Run tool'));
+        await tester.pumpAndSettle();
+        expect(await confirmFuture, isTrue);
+      },
+    );
+
+    testWidgets(
+      'AcpMcpAppCard discards stale source fetch when attachment identity changes while pending',
+      (tester) async {
+        final firstReadCompleter = Completer<McpUiResourcePayload>();
+        final secondReadCompleter = Completer<McpUiResourcePayload>();
+        final inspectedUris = <String>[];
+        final inspectedSources = <String>[];
+        final readCalls = <(String, String)>[];
+
+        final actions = AcpMcpAppActionsData(
+          isWebViewSupported: false,
+          readResource: ({required serverId, required uri}) {
+            readCalls.add((serverId, uri));
+            if (serverId == 'srv-a') {
+              return firstReadCompleter.future;
+            }
+            return secondReadCompleter.future;
+          },
+          inspectResourceText: (resource, text) {
+            inspectedUris.add(resource.uri);
+            inspectedSources.add(text);
+          },
+        );
+
+        final firstAttachment = McpUiAttachment(
+          id: 'att-same',
+          resourceUri: 'ui://shared/dashboard',
+          title: 'Old App',
+          serverId: 'srv-a',
+          serverName: 'Server A',
+        );
+        // Same id and resourceUri, different serverId — still a distinct identity.
+        final secondAttachment = McpUiAttachment(
+          id: 'att-same',
+          resourceUri: 'ui://shared/dashboard',
+          title: 'New App',
+          serverId: 'srv-b',
+          serverName: 'Server B',
+        );
+
+        await tester.pumpWidget(
+          _wrapApp(
+            actions: actions,
+            child: AcpMcpAppCard(attachment: firstAttachment),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Start fetching source for the first attachment.
+        await tester.tap(find.text('Inspect source'));
+        await tester.pump();
+        expect(readCalls, [('srv-a', 'ui://shared/dashboard')]);
+
+        // Swap to a different attachment identity before the first read completes.
+        await tester.pumpWidget(
+          _wrapApp(
+            actions: actions,
+            child: AcpMcpAppCard(attachment: secondAttachment),
+          ),
+        );
+        await tester.pump();
+
+        // Complete the stale first read; it must not open or cache under the
+        // second attachment.
+        firstReadCompleter.complete(
+          const McpUiResourcePayload(
+            uri: 'ui://shared/dashboard',
+            mimeType: kMcpUiHtmlMimeType,
+            kind: McpUiResourceKind.html,
+            html: '<html><body>OLD STALE HTML</body></html>',
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(inspectedUris, isEmpty);
+        expect(inspectedSources, isEmpty);
+
+        // Tapping Inspect source on the second attachment must fetch the new
+        // resource rather than reusing the stale first payload.
+        await tester.tap(find.text('Inspect source'));
+        await tester.pump();
+        expect(readCalls, [
+          ('srv-a', 'ui://shared/dashboard'),
+          ('srv-b', 'ui://shared/dashboard'),
+        ]);
+
+        secondReadCompleter.complete(
+          const McpUiResourcePayload(
+            uri: 'ui://shared/dashboard',
+            mimeType: kMcpUiHtmlMimeType,
+            kind: McpUiResourceKind.html,
+            html: '<html><body>FRESH SECOND HTML</body></html>',
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(inspectedUris, ['ui://shared/dashboard']);
+        expect(inspectedSources, [
+          '<html><body>FRESH SECOND HTML</body></html>',
+        ]);
+      },
+    );
   });
 }

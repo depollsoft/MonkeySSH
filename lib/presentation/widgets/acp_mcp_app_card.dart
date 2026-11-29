@@ -60,8 +60,14 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
   var _inlineHeight = kMcpUiInlineDefaultHeight;
   var _inlineHeightClamped = false;
   var _fetchingSource = false;
+  var _sourceFetchGeneration = 0;
   McpUiResourcePayload? _loadedPayload;
   ValueNotifier<McpUiAttachment>? _fullscreenAttachmentNotifier;
+
+  bool _matchesAttachmentIdentity(McpUiAttachment other) =>
+      widget.attachment.id == other.id &&
+      widget.attachment.resourceUri == other.resourceUri &&
+      widget.attachment.serverId == other.serverId;
 
   @override
   void initState() {
@@ -82,11 +88,12 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
         });
       }
     }
-    if (oldWidget.attachment.id != widget.attachment.id ||
-        oldWidget.attachment.resourceUri != widget.attachment.resourceUri) {
+    if (!_matchesAttachmentIdentity(oldWidget.attachment)) {
       _inlineExpanded = false;
       _inlineHeight = kMcpUiInlineDefaultHeight;
       _inlineHeightClamped = false;
+      _fetchingSource = false;
+      _sourceFetchGeneration++;
       _loadedPayload = widget.attachment.inlineResource;
     } else if (widget.attachment.inlineResource != null &&
         (widget.attachment.inlineResource !=
@@ -191,29 +198,39 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
 
   Future<void> _inspectSource() async {
     if (_fetchingSource) return;
+    final requestedAttachment = widget.attachment;
     var payload = _loadedPayload;
     if (payload == null) {
       final readResource = _actions?.readResource;
-      final serverId = widget.attachment.serverId;
+      final serverId = requestedAttachment.serverId;
       if (readResource == null ||
           serverId == null ||
           serverId.isEmpty ||
-          !widget.attachment.canFetchRemoteResource) {
+          !requestedAttachment.canFetchRemoteResource) {
         return;
       }
+      final fetchGeneration = ++_sourceFetchGeneration;
       setState(() => _fetchingSource = true);
       try {
         payload = await readResource(
           serverId: serverId,
-          uri: widget.attachment.resourceUri,
+          uri: requestedAttachment.resourceUri,
         );
-        if (!mounted) return;
+        if (!mounted ||
+            fetchGeneration != _sourceFetchGeneration ||
+            !_matchesAttachmentIdentity(requestedAttachment)) {
+          return;
+        }
         setState(() {
           _loadedPayload = payload;
           _fetchingSource = false;
         });
       } on Object {
-        if (!mounted) return;
+        if (!mounted ||
+            fetchGeneration != _sourceFetchGeneration ||
+            !_matchesAttachmentIdentity(requestedAttachment)) {
+          return;
+        }
         setState(() => _fetchingSource = false);
         ScaffoldMessenger.maybeOf(context)?.showSnackBar(
           const SnackBar(content: Text('Could not load MCP App source.')),
@@ -221,7 +238,7 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
         return;
       }
     }
-    if (!mounted) return;
+    if (!mounted || !_matchesAttachmentIdentity(requestedAttachment)) return;
     final source = payload.html ?? payload.externalUrl?.toString();
     if (source == null) return;
     await showMcpUiResourceSourceSheet(
@@ -588,7 +605,11 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
             actions: _actions,
             initialPayload: _loadedPayload,
             onPayloadLoaded: (payload) {
-              if (!mounted || _loadedPayload == payload) return;
+              if (!mounted ||
+                  !_matchesAttachmentIdentity(attachment) ||
+                  _loadedPayload == payload) {
+                return;
+              }
               setState(() => _loadedPayload = payload);
             },
             onSizeChanged: _handleSizeChanged,

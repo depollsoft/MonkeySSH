@@ -368,7 +368,7 @@ Future<bool> confirmMcpUiCallTool(
   return confirmed ?? false;
 }
 
-class _McpUiConfirmDialog extends StatelessWidget {
+class _McpUiConfirmDialog extends StatefulWidget {
   const _McpUiConfirmDialog({
     required this.icon,
     required this.title,
@@ -392,6 +392,19 @@ class _McpUiConfirmDialog extends StatelessWidget {
   final double maxPayloadHeight;
 
   @override
+  State<_McpUiConfirmDialog> createState() => _McpUiConfirmDialogState();
+}
+
+class _McpUiConfirmDialogState extends State<_McpUiConfirmDialog> {
+  final ScrollController _payloadScrollController = ScrollController();
+
+  @override
+  void dispose() {
+    _payloadScrollController.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
@@ -404,6 +417,7 @@ class _McpUiConfirmDialog extends StatelessWidget {
     );
 
     return AlertDialog(
+      scrollable: true,
       backgroundColor: scheme.surface,
       surfaceTintColor: Colors.transparent,
       shape: RoundedRectangleBorder(
@@ -423,12 +437,12 @@ class _McpUiConfirmDialog extends StatelessWidget {
               borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
               border: Border.all(color: scheme.outlineVariant),
             ),
-            child: Icon(icon, size: 17, color: iconColor),
+            child: Icon(widget.icon, size: 17, color: iconColor),
           ),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
-              title,
+              widget.title,
               style: FluttyTheme.displayMono(
                 fontSize: 17,
                 color: scheme.onSurface,
@@ -439,23 +453,23 @@ class _McpUiConfirmDialog extends StatelessWidget {
         ],
       ),
       content: ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: maxWidth),
+        constraints: BoxConstraints(maxWidth: widget.maxWidth),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Text(
-              description,
+              widget.description,
               style: theme.textTheme.bodyMedium?.copyWith(
                 color: scheme.onSurfaceVariant,
                 height: 1.4,
               ),
             ),
             const SizedBox(height: 12),
-            targetRow,
+            widget.targetRow,
             const SizedBox(height: 12),
             Text(
-              payloadLabel,
+              widget.payloadLabel,
               style: mono.copyWith(
                 fontSize: 11,
                 fontWeight: FontWeight.w600,
@@ -464,7 +478,7 @@ class _McpUiConfirmDialog extends StatelessWidget {
             ),
             const SizedBox(height: 6),
             ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: maxPayloadHeight),
+              constraints: BoxConstraints(maxHeight: widget.maxPayloadHeight),
               child: DecoratedBox(
                 decoration: BoxDecoration(
                   color: theme.scaffoldBackgroundColor,
@@ -472,10 +486,12 @@ class _McpUiConfirmDialog extends StatelessWidget {
                   border: Border.all(color: scheme.outlineVariant),
                 ),
                 child: Scrollbar(
+                  controller: _payloadScrollController,
                   child: SingleChildScrollView(
+                    controller: _payloadScrollController,
                     padding: const EdgeInsets.all(12),
                     child: SelectableText(
-                      payloadText,
+                      widget.payloadText,
                       style: mono.copyWith(
                         fontSize: 12,
                         height: 1.45,
@@ -515,7 +531,7 @@ class _McpUiConfirmDialog extends StatelessWidget {
             ),
           ),
           onPressed: () => Navigator.of(context).pop(true),
-          child: Text(confirmLabel),
+          child: Text(widget.confirmLabel),
         ),
       ],
     );
