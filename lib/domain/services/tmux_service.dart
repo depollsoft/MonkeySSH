@@ -4453,15 +4453,26 @@ flutty_arg_value() {
   option=\$1
   command_text=\$2
   printf '%s\\n' "\$command_text" | awk -v opt="\$option" '
+function unquote(value, first, last, double_quote, single_quote) {
+  first = substr(value, 1, 1)
+  last = substr(value, length(value), 1)
+  double_quote = sprintf("%c", 34)
+  single_quote = sprintf("%c", 39)
+  if ((first == double_quote && last == double_quote) ||
+      (first == single_quote && last == single_quote)) {
+    return substr(value, 2, length(value) - 2)
+  }
+  return value
+}
 {
   for (i = 1; i <= NF; i++) {
     if (\$i == opt && i < NF) {
-      print \$(i + 1)
+      print unquote(\$(i + 1))
       exit
     }
     prefix = opt "="
     if (index(\$i, prefix) == 1) {
-      print substr(\$i, length(prefix) + 1)
+      print unquote(substr(\$i, length(prefix) + 1))
       exit
     }
   }
@@ -4524,6 +4535,50 @@ flutty_clean_session_title() {
     tr "\\037\\r\\n" "   " |
     awk '{ \$1=\$1; print }' |
     cut -c 1-80
+}
+flutty_antigravity_annotation_title() {
+  annotation_file=\$1
+  [ -r "\$annotation_file" ] || return 0
+  awk '
+BEGIN {
+  quote = sprintf("%c", 34)
+  slash = sprintf("%c", 92)
+}
+{
+  value = \$0
+  if (value !~ /^[[:space:]]*title[[:space:]]*:[[:space:]]*"/) next
+  sub(/^[[:space:]]*title[[:space:]]*:[[:space:]]*"/, "", value)
+  decoded = ""
+  escaped = 0
+  for (i = 1; i <= length(value); i++) {
+    ch = substr(value, i, 1)
+    if (escaped) {
+      if (ch == "n" || ch == "r" || ch == "t" || ch == "b" || ch == "f") {
+        decoded = decoded " "
+      } else if (ch == quote) {
+        decoded = decoded quote
+      } else if (ch == slash) {
+        decoded = decoded slash
+      } else if (ch == "/") {
+        decoded = decoded "/"
+      } else {
+        decoded = decoded slash ch
+      }
+      escaped = 0
+    } else if (ch == slash) {
+      escaped = 1
+    } else if (ch == quote) {
+      gsub(/[[:space:]]+/, " ", decoded)
+      sub(/^ /, "", decoded)
+      sub(/ \$/, "", decoded)
+      if (decoded != "") print substr(decoded, 1, 80)
+      exit
+    } else {
+      decoded = decoded ch
+    }
+  }
+  next
+}' "\$annotation_file" 2>/dev/null
 }
 flutty_copilot_workspace_title() {
   workspace=\$1
@@ -4841,23 +4896,94 @@ flutty_codex_recent_session_match() {
     break
   done
 }
+# Antigravity's own title (generated after the first turn, or set by a
+# rename) lives in the conversation's annotation; until it exists, use the
+# first prompt so the label does not follow every later prompt.
 flutty_antigravity_session_title() {
   session_id=\$1
   [ -n "\$session_id" ] || return 0
-  title=
-  if [ -r "\$home/.gemini/antigravity-cli/history.jsonl" ]; then
-    title=\$(grep -F "\$session_id" "\$home/.gemini/antigravity-cli/history.jsonl" 2>/dev/null |
-      grep '"display"' | tail -n 1 | flutty_json_string_field_from_stdin display)
-  fi
   annotation_file="\$home/.gemini/antigravity-cli/annotations/\${session_id}.pbtxt"
-  if [ -z "\$title" ] && [ -r "\$annotation_file" ]; then
-    title=\$(grep -E '^[[:space:]]*title[[:space:]]*:[[:space:]]*' "\$annotation_file" 2>/dev/null |
-      sed -E 's/^[[:space:]]*title[[:space:]]*:[[:space:]]*"([^"]*)".*/\\1/' | head -n 1)
+  title=\$(flutty_antigravity_annotation_title "\$annotation_file")
+  if [ -n "\$title" ]; then
+    printf '%s\\n' "\$title"
+    return 0
   fi
-  if [ -z "\$title" ]; then
-    title="\$session_id"
+  title=\$(flutty_antigravity_first_prompt_title "\$session_id")
+  if [ -n "\$title" ]; then
+    printf '%s\\n' "\$title"
+    return 0
   fi
-  flutty_clean_session_title "\$title"
+  flutty_clean_session_title "\$session_id"
+}
+flutty_antigravity_first_prompt_title() {
+  session_id=\$1
+  case "\$session_id" in ''|*[!A-Za-z0-9._-]*) return 0 ;; esac
+  history_file="\$home/.gemini/antigravity-cli/history.jsonl"
+  [ -r "\$history_file" ] || return 0
+  raw_title=\$(awk -v wanted="\$session_id" '
+BEGIN {
+  quote = sprintf("%c", 34)
+  slash = sprintf("%c", 92)
+}
+function json_string(line, key,    marker, pos, rest, value, escaped, i, ch) {
+  marker = quote key quote
+  pos = index(line, marker)
+  if (!pos) return ""
+  rest = substr(line, pos + length(marker))
+  sub(/^[[:space:]]*:[[:space:]]*"/, "", rest)
+  value = ""
+  escaped = 0
+  for (i = 1; i <= length(rest); i++) {
+    ch = substr(rest, i, 1)
+    if (escaped) {
+      if (ch == "t" || ch == "n" || ch == "r" || ch == "b" || ch == "f") {
+        value = value " "
+      } else if (ch == "u" && i + 4 <= length(rest)) {
+        unicode = tolower(substr(rest, i + 1, 4))
+        if (unicode == "002f") {
+          value = value "/"
+        } else if (unicode == "0009" || unicode == "000a" ||
+                   unicode == "000b" || unicode == "000c" ||
+                   unicode == "000d" || unicode == "0020" ||
+                   unicode == "0085" || unicode == "00a0" ||
+                   unicode == "1680" || unicode == "2000" ||
+                   unicode == "2001" || unicode == "2002" ||
+                   unicode == "2003" || unicode == "2004" ||
+                   unicode == "2005" || unicode == "2006" ||
+                   unicode == "2007" || unicode == "2008" ||
+                   unicode == "2009" || unicode == "200a" ||
+                   unicode == "2028" || unicode == "2029" ||
+                   unicode == "202f" || unicode == "205f" ||
+                   unicode == "3000") {
+          value = value " "
+        } else {
+          value = value "u" unicode
+        }
+        i += 4
+      } else {
+        value = value ch
+      }
+      escaped = 0
+    } else if (ch == slash) {
+      escaped = 1
+    } else if (ch == quote) {
+      return value
+    } else {
+      value = value ch
+    }
+  }
+  return ""
+}
+{
+  if (json_string(\$0, "conversationId") != wanted) next
+  display = json_string(\$0, "display")
+  sub(/^[[:space:]]+/, "", display)
+  sub(/[[:space:]]+\$/, "", display)
+  if (display == "" || substr(display, 1, 1) == "/") next
+  print \$0
+  exit
+}' "\$history_file" 2>/dev/null | flutty_json_string_field_from_stdin display)
+  flutty_clean_session_title "\$raw_title"
 }
 flutty_antigravity_recent_session_match() {
   process_cwd=\$1
@@ -4866,22 +4992,23 @@ flutty_antigravity_recent_session_match() {
   case "\$process_start_epoch" in ''|*[!0-9]*) return 0 ;; esac
   history_file="\$home/.gemini/antigravity-cli/history.jsonl"
   [ -r "\$history_file" ] || return 0
+  # Never guess a conversation from another workspace.
   session_id=\$(tail -n 100 "\$history_file" 2>/dev/null |
-    grep -F "\$process_cwd" |
+    grep -F "\\"workspace\\":\\"\$process_cwd\\"" |
     tail -n 1 |
     flutty_json_string_field_from_stdin conversationId)
-  if [ -z "\$session_id" ]; then
-    session_id=\$(tail -n 1 "\$history_file" 2>/dev/null |
-      flutty_json_string_field_from_stdin conversationId)
-  fi
   if [ -n "\$session_id" ]; then
     title=\$(flutty_antigravity_session_title "\$session_id")
-    flutty_emit_lsof_match "\$session_id" "\$title"
+    flutty_emit_lsof_match "\$session_id" "\$title" normalized
   fi
 }
 flutty_emit_lsof_match() {
   value=\$(printf '%s' "\$1" | tr "\\037\\r\\n" "   ")
-  title=\$(flutty_clean_session_title "\$2")
+  if [ "\${3:-}" = normalized ]; then
+    title=\$2
+  else
+    title=\$(flutty_clean_session_title "\$2")
+  fi
   [ -n "\$value" ] || return 0
   printf '%s%s%s\\n' "\$value" "\$sep" "\$title"
 }
@@ -4909,6 +5036,13 @@ flutty_lsof_session_match() {
           session_id=\$file
         fi
         flutty_emit_lsof_match "\$session_id" "\$(flutty_codex_session_title "\$path" "\$session_id")"
+        break
+        ;;
+      antigravity:*/.gemini/antigravity-cli/presence/*.lock)
+        # agy holds its conversation's presence lock open while it runs.
+        file=\${path##*/}
+        session_id=\${file%.lock}
+        flutty_emit_lsof_match "\$session_id" "\$(flutty_antigravity_session_title "\$session_id")" normalized
         break
         ;;
       copilot:*/.copilot/session-state/*/workspace.yaml)
@@ -5005,7 +5139,7 @@ $_agentSessionMetadataAwkToolMatchers
         if [ -n "\$lsof_match" ]; then
           session_id=\$(printf '%s' "\$lsof_match" | awk -F "\$sep" '{ print \$1; exit }')
           title=\$(printf '%s' "\$lsof_match" | awk -F "\$sep" '{ print \$2; exit }')
-          if [ "\$tool" = codex ]; then confidence=high; fi
+          case "\$tool" in codex|antigravity) confidence=high ;; esac
         fi
       fi
       if [ -z "\$session_id" ]; then
@@ -5030,7 +5164,16 @@ $_agentSessionMetadataAwkToolMatchers
               fi
             fi
             ;;
-          antigravity) recent_match=\$(flutty_antigravity_recent_session_match "\$process_cwd" "\$process_start_epoch" || true) ;;
+          antigravity)
+            # --conversation names the conversation agy opened; only guess
+            # from the workspace history when it is absent.
+            session_id=\$(flutty_arg_value --conversation "\$command_text")
+            if [ -z "\$session_id" ]; then
+              recent_match=\$(flutty_antigravity_recent_session_match "\$process_cwd" "\$process_start_epoch" || true)
+            else
+              recent_match=
+            fi
+            ;;
           *) recent_match= ;;
         esac
         if [ -n "\$recent_match" ]; then

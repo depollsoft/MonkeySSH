@@ -16,6 +16,8 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
   required Future<void> Function(String value) setMode,
   required Future<void> Function({required bool enabled})
   setAutoApprovePermissions,
+  String? copilotFusionTier,
+  Future<void> Function(String tier)? setCopilotFusionTier,
 }) {
   ({List<AcpQuickChoice> visible, List<AcpQuickChoice> hidden})
   partitionPiModelChoices(
@@ -77,6 +79,13 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
   final selectors = <AcpQuickSelectorData>[];
   final displayedOptionIds = <String>{};
 
+  // Copilot CLI offers Copilot Fusion over ACP as a model named "Auto".
+  final copilotFusionOffered =
+      providerId == AcpBuiltinProviderIds.copilotCli &&
+      modelOption != null &&
+      _quickConfigChoices(modelOption)
+          .any((choice) => choice.value == copilotFusionModelId);
+
   void addGeneric(
     String label,
     AcpSelectConfigOption? option, {
@@ -85,7 +94,19 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
     if (option == null) {
       return;
     }
-    final allChoices = _quickConfigChoices(option);
+    final allChoices = [
+      for (final choice in _quickConfigChoices(option))
+        if (copilotFusionOffered &&
+            identical(option, modelOption) &&
+            choice.value == copilotFusionModelId)
+          const AcpQuickChoice(
+            value: copilotFusionModelId,
+            label: 'Copilot Fusion',
+            description: 'Copilot picks the models and workflow for each task.',
+          )
+        else
+          choice,
+    ];
     if (allChoices.isEmpty) {
       return;
     }
@@ -130,6 +151,41 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
         ),
       );
     }
+  }
+
+  // ACP carries no option for the Fusion tier, so it is set with Copilot's
+  // own /model command, and only a tier chosen here is known.
+  if (copilotFusionOffered &&
+      setCopilotFusionTier != null &&
+      modelOption.currentValue == copilotFusionModelId &&
+      session.availableCommands.any((command) => command.name == 'model')) {
+    selectors.add(
+      AcpQuickSelectorData(
+        label: 'Fusion tier',
+        currentValue: copilotFusionTier ?? '',
+        // The command is a prompt, and one sent during a turn waits for it.
+        // A model picked meanwhile would then lose to the older tier choice.
+        enabled: session.promptStatus == AcpPromptStatus.idle,
+        choices: const [
+          AcpQuickChoice(
+            value: 'standard',
+            label: 'Standard',
+            description: 'Versatile models for everyday coding.',
+          ),
+          AcpQuickChoice(
+            value: 'high',
+            label: 'High',
+            description: 'Capable models for harder tasks.',
+          ),
+          AcpQuickChoice(
+            value: 'max',
+            label: 'Max',
+            description: 'The most capable models for the hardest tasks.',
+          ),
+        ],
+        onSelected: setCopilotFusionTier,
+      ),
+    );
   }
 
   addGeneric('Effort', effortOption);
@@ -200,6 +256,12 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
   }
   return selectors;
 }
+
+/// The model id Copilot CLI gives Copilot Fusion.
+const copilotFusionModelId = 'auto';
+
+/// The Copilot CLI command that sets the Copilot Fusion [tier].
+String copilotFusionTierCommand(String tier) => '/model fusion $tier';
 
 bool _quickConfigOptionIsPermissionMode(AcpSessionConfigOption option) {
   final category = (option.category ?? '').toLowerCase();
@@ -303,6 +365,7 @@ class AcpQuickSelectorData {
     required this.choices,
     required this.onSelected,
     this.hiddenChoices = const <AcpQuickChoice>[],
+    this.enabled = true,
   });
 
   final String label;
@@ -310,4 +373,7 @@ class AcpQuickSelectorData {
   final List<AcpQuickChoice> choices;
   final List<AcpQuickChoice> hiddenChoices;
   final Future<void> Function(String value) onSelected;
+
+  /// Whether a choice can be made now.
+  final bool enabled;
 }

@@ -29,6 +29,19 @@ class AcpSessionWorkspaceController extends ChangeNotifier {
   final List<TextEditingController> _directories = <TextEditingController>[];
   TextEditingController? _lastAddedDirectory;
 
+  /// Editable instructions for this workspace.
+  final instructions = TextEditingController();
+  int _instructionsRevision = 0;
+  bool _instructionsEdited = false;
+
+  /// Changes the target workspace without carrying a draft to another folder.
+  void resetInstructions() {
+    _instructionsRevision++;
+    instructions.clear();
+    _instructionsEdited = false;
+    notifyListeners();
+  }
+
   /// Configured servers, in stored order.
   List<AcpMcpServerConfig> get servers => _servers;
 
@@ -109,6 +122,7 @@ class AcpSessionWorkspaceController extends ChangeNotifier {
               if (server.useByDefault) server.id,
           }
         : ids.toSet();
+    resetInstructions();
     _replaceDirectories(workspace.additionalDirectories);
     notifyListeners();
   }
@@ -116,6 +130,7 @@ class AcpSessionWorkspaceController extends ChangeNotifier {
   /// Restores the defaults after a recent session's choices were applied.
   void clearRecent() {
     if (!_fromRecent) return;
+    resetInstructions();
     _fromRecent = false;
     _customized = false;
     _selected = {
@@ -143,6 +158,7 @@ class AcpSessionWorkspaceController extends ChangeNotifier {
   /// The choices to launch with. Before the server list loads, an untouched
   /// selection is left unspecified so the configured defaults apply.
   AcpSessionWorkspaceOptions get options => AcpSessionWorkspaceOptions(
+    instructions: _instructionsEdited ? instructions.text.trim() : null,
     mcpServerIds: _loaded
         ? [
             for (final server in _servers)
@@ -158,6 +174,7 @@ class AcpSessionWorkspaceController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    instructions.dispose();
     for (final controller in _directories) {
       controller.dispose();
     }
@@ -170,12 +187,16 @@ class AcpSessionWorkspaceSection extends StatelessWidget {
   /// Creates the section.
   const AcpSessionWorkspaceSection({
     required this.controller,
+    this.loadInstructions,
     this.enabled = true,
     super.key,
   });
 
   /// Selection state.
   final AcpSessionWorkspaceController controller;
+
+  /// Reads the saved instructions for the currently selected host and folder.
+  final Future<String?> Function()? loadInstructions;
 
   /// Whether the controls accept input.
   final bool enabled;
@@ -281,9 +302,94 @@ class AcpSessionWorkspaceSection extends StatelessWidget {
                 ),
               ),
             ),
+          const SizedBox(height: FluttyTheme.spacingSm),
+          _InstructionsField(
+            key: ObjectKey(controller.instructions),
+            controller: controller,
+            enabled: enabled,
+            load: loadInstructions,
+          ),
         ],
       );
     },
+  );
+}
+
+class _InstructionsField extends StatefulWidget {
+  const _InstructionsField({
+    required this.controller,
+    required this.enabled,
+    required this.load,
+    super.key,
+  });
+  final AcpSessionWorkspaceController controller;
+  final bool enabled;
+  final Future<String?> Function()? load;
+  @override
+  State<_InstructionsField> createState() => _InstructionsFieldState();
+}
+
+class _InstructionsFieldState extends State<_InstructionsField> {
+  bool _loading = false;
+  String? _error;
+  Future<void> _read() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    final controller = widget.controller;
+    final generation = controller._instructionsRevision;
+    try {
+      final saved = await widget.load?.call();
+      if (mounted && generation == controller._instructionsRevision) {
+        controller.instructions.text = saved ?? '';
+        if (saved == null) {
+          setState(() => _error = 'No instructions saved for this folder.');
+        }
+      }
+    } on Object {
+      if (mounted && generation == controller._instructionsRevision) {
+        setState(
+          () => _error =
+              'Could not load instructions. Check the host connection.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => TextField(
+    key: const ValueKey('acp-workspace-instructions'),
+    controller: widget.controller.instructions,
+    onChanged: (_) {
+      widget.controller._instructionsEdited = true;
+      widget.controller._instructionsRevision++;
+      setState(() => _error = null);
+    },
+    enabled: widget.enabled,
+    minLines: 1,
+    maxLines: 5,
+    maxLength: kAcpWorkspaceInstructionsMaxLength,
+    decoration: InputDecoration(
+      labelText: 'Workspace instructions',
+      hintText: 'Use saved instructions for this folder',
+      helperText: _error ?? 'Saved on this device for this host and folder.',
+      helperMaxLines: 2,
+      suffixIcon: IconButton(
+        tooltip: 'Load saved instructions',
+        icon: const Icon(Icons.folder_open_outlined),
+        onPressed:
+            !widget.enabled ||
+                _loading ||
+                widget.controller._instructionsEdited ||
+                widget.load == null
+            ? null
+            : _read,
+      ),
+      counterText: '',
+    ),
   );
 }
 

@@ -174,6 +174,9 @@ var agentRegistry = map[string]agentDescriptor{
 		resumeArgPatterns: []*regexp.Regexp{conversationFlagArgumentPattern},
 		fileBacked:        true,
 		acpProviderIDs:    []string{"antigravity-acp"},
+		nativeTitle: func(state *nativeAgentTitleState, home, sessionID string, _ time.Time) string {
+			return state.antigravity.title(home, sessionID)
+		},
 		wheelProfile: &wheelAccelerationProfile{
 			window: 150 * time.Millisecond,
 			speed: func(count int) int {

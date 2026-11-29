@@ -82,6 +82,7 @@ final class AcpClientCapabilities implements AcpExtensible {
   const AcpClientCapabilities({
     this.fileSystem,
     this.terminal = false,
+    this.sessionActivity = false,
     this.booleanConfigOptions = true,
     this.terminalAuth = false,
     this.elicitationForm = false,
@@ -95,6 +96,9 @@ final class AcpClientCapabilities implements AcpExtensible {
 
   /// Whether terminal methods are supported.
   final bool terminal;
+
+  /// Whether the attached session manager handles v1 activity updates.
+  final bool sessionActivity;
 
   /// Whether boolean session configuration options are supported.
   final bool booleanConfigOptions;
@@ -119,11 +123,16 @@ final class AcpClientCapabilities implements AcpExtensible {
   AcpJsonMap toJson() => <String, Object?>{
     if (fileSystem != null) 'fs': fileSystem!.toJson(),
     'terminal': terminal,
-    if (booleanConfigOptions)
+    if (sessionActivity) 'plan': const <String, Object?>{},
+    if (sessionActivity) 'subagents': const <String, Object?>{},
+    if (booleanConfigOptions || sessionActivity)
       'session': <String, Object?>{
-        'configOptions': <String, Object?>{
-          'boolean': const <String, Object?>{},
-        },
+        if (sessionActivity) 'notices': const <String, Object?>{},
+        if (sessionActivity) 'compaction': const <String, Object?>{},
+        if (booleanConfigOptions)
+          'configOptions': <String, Object?>{
+            'boolean': const <String, Object?>{},
+          },
       },
     if (terminalAuth) 'auth': const <String, Object?>{'terminal': true},
     // Each elicitation mode is advertised only by an explicit object; an empty
@@ -186,6 +195,7 @@ final class AcpSessionCapabilities implements AcpExtensible {
     this.list = false,
     this.delete = false,
     this.additionalDirectories = false,
+    this.systemPrompt = false,
     this.fork = false,
     this.resume = false,
     this.close = false,
@@ -196,6 +206,7 @@ final class AcpSessionCapabilities implements AcpExtensible {
   /// Parses session capabilities using capability-object presence semantics.
   factory AcpSessionCapabilities.fromJson(AcpJsonMap json) =>
       AcpSessionCapabilities(
+        systemPrompt: json['systemPrompt'] is Map,
         list: _supportsCapability(json, 'list'),
         delete: _supportsCapability(json, 'delete'),
         additionalDirectories: _supportsCapability(
@@ -210,6 +221,7 @@ final class AcpSessionCapabilities implements AcpExtensible {
           'list',
           'delete',
           'additionalDirectories',
+          'systemPrompt',
           'fork',
           'resume',
           'close',
@@ -221,6 +233,9 @@ final class AcpSessionCapabilities implements AcpExtensible {
 
   /// Whether `session/delete` is supported.
   final bool delete;
+
+  /// Whether the agent accepts appended system instructions.
+  final bool systemPrompt;
 
   /// Whether additional workspace directories are supported.
   final bool additionalDirectories;

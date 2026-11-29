@@ -260,7 +260,10 @@ class HostRepository {
         _db.portForwards,
       )..where((portForward) => portForward.hostId.equals(id))).go();
       // Unsent native chat drafts for this host's sessions go with it.
-      for (final prefix in SettingKeys.acpComposerDraftHostPrefixes(id)) {
+      for (final prefix in [
+        ...SettingKeys.acpComposerDraftHostPrefixes(id),
+        '${SettingKeys.acpWorkspaceInstructionsPrefix}[$id,',
+      ]) {
         await (_db.delete(
           _db.settings,
         )..where((setting) => settingKeyStartsWith(setting.key, prefix))).go();

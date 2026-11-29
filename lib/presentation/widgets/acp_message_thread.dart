@@ -18,6 +18,7 @@ import 'acp_mcp_app_card.dart';
 import 'acp_plan.dart';
 import 'acp_resource_chip.dart';
 import 'acp_status_entry.dart';
+import 'acp_terminal_output.dart';
 import 'acp_thought.dart';
 import 'acp_thread_projection.dart';
 import 'acp_tool_call.dart';
@@ -27,6 +28,13 @@ import 'acp_user_prompt.dart';
 export 'acp_thread_projection.dart' show acpUserPromptSummary;
 
 const int _earlierTranscriptPageChildren = 8;
+
+/// Navigation callbacks bound to one ACP workspace.
+typedef AcpThreadNavigation = ({
+  MarkdownTapLinkCallback? onTapLink,
+  ValueChanged<AcpResourceRef>? onOpenResource,
+  ValueChanged<AcpToolLocation>? onOpenLocation,
+});
 
 /// Height of the pinned prompt summary that can cover the viewport top.
 const double _stickyPromptHeight = 44;
@@ -184,6 +192,8 @@ class AcpMessageThread extends StatefulWidget {
     this.unreadDivider,
     this.unreadJumpSerial = 0,
     this.onLastVisibleEntryChanged,
+    this.onCollapsedTranscriptsChanged,
+    this.childNavigation,
   });
 
   /// The ordered timeline entries to render.
@@ -238,6 +248,12 @@ class AcpMessageThread extends StatefulWidget {
   /// Called when a code block is copied.
   final ValueChanged<String>? onCopyCode;
 
+  /// Reports which subagent descendants are hidden from the reader.
+  final ValueChanged<Set<String>>? onCollapsedTranscriptsChanged;
+
+  /// Supplies file navigation relative to a nested session's working directory.
+  final AcpThreadNavigation Function(String sessionId)? childNavigation;
+
   /// Called when a tool-call file location is opened.
   final ValueChanged<AcpToolLocation>? onOpenLocation;
 
@@ -271,6 +287,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   ScrollController? _ownedController;
   List<AcpTimelineEntry>? _threadEntries;
   List<AcpThreadChild> _threadChildren = const [];
+  final _collapsedTranscripts = <String>{};
+  final _expandedActivities = <String>{};
   int _loadedStartEntryIndex = 0;
   int _initialVisibleChildCount = 1;
   Map<int, int> _firstChildIndexByEntry = const {};
@@ -342,6 +360,18 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   /// Scrolls to a search match. Search navigation is the user moving through
   /// the transcript, so it suspends live-follow like a drag does.
   void _revealSearchFocus(AcpThreadSearchFocus focus) {
+    final root = widget.entries.elementAtOrNull(focus.entryIndex);
+    if (root != null) {
+      final previousCount = (
+        _collapsedTranscripts.length,
+        _expandedActivities.length,
+      );
+      _openAncestorsOf(root, focus.entryId);
+      if (previousCount !=
+          (_collapsedTranscripts.length, _expandedActivities.length)) {
+        _refreshTranscriptDisclosure();
+      }
+    }
     final generation = ++_searchRevealGeneration;
     _userOwnsScrollPosition = true;
     _earlierTranscriptAnchorGeneration += 1;
@@ -438,10 +468,16 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     if (!entriesChanged) return;
     final initialProjection = _threadEntries == null;
     if (entriesChanged) {
-      final firstLoadedEntryId = _threadChildren.firstOrNull?.entry.id;
+      final firstLoadedEntryId = _threadEntries
+          ?.elementAtOrNull(_loadedStartEntryIndex)
+          ?.id;
       _threadEntries = widget.entries;
       if (widget.followTail) {
-        final tail = projectAcpThreadWindow(widget.entries);
+        final tail = projectAcpThreadWindow(
+          widget.entries,
+          collapsedTranscripts: _collapsedTranscripts,
+          expandedActivities: _expandedActivities,
+        );
         _loadedStartEntryIndex = tail.startEntryIndex;
         _initialVisibleChildCount = tail.initialVisibleChildren;
         _threadChildren = tail.children;
@@ -449,6 +485,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         _loadedStartEntryIndex = 0;
         _threadChildren = buildAcpThreadChildren(
           widget.entries,
+          collapsedTranscripts: _collapsedTranscripts,
+          expandedActivities: _expandedActivities,
           startEntryIndex: 0,
         );
       } else {
@@ -460,6 +498,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             : retainedStart;
         _threadChildren = buildAcpThreadChildren(
           widget.entries,
+          collapsedTranscripts: _collapsedTranscripts,
+          expandedActivities: _expandedActivities,
           startEntryIndex: _loadedStartEntryIndex,
         );
       }
@@ -475,6 +515,51 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       final maxStart = _threadChildren.isEmpty ? 0 : _threadChildren.length - 1;
       _renderStartChildIndex = _renderStartChildIndex.clamp(0, maxStart);
     }
+  }
+
+  void _refreshTranscriptDisclosure() {
+    widget.onCollapsedTranscriptsChanged?.call(
+      Set.unmodifiable(_collapsedTranscripts),
+    );
+    // Keep the current history window, including pages the reader opened.
+    final firstKey = _threadChildren
+        .elementAtOrNull(_renderStartChildIndex)
+        ?.keyValue;
+    _earlierTranscriptAnchorGeneration++;
+    _earlierTranscriptLoadScheduled = false;
+    _threadChildren = buildAcpThreadChildren(
+      widget.entries,
+      startEntryIndex: _loadedStartEntryIndex,
+      collapsedTranscripts: _collapsedTranscripts,
+      expandedActivities: _expandedActivities,
+    );
+    _rebuildThreadChildIndexes();
+    _renderStartChildIndex = _childIndexByKey[firstKey] ?? 0;
+  }
+
+  void _toggleDisclosure(Set<String> toggled, String id) {
+    _userOwnsScrollPosition = true;
+    widget.onStickyPromptTap?.call();
+    setState(() {
+      if (!toggled.remove(id)) toggled.add(id);
+      _refreshTranscriptDisclosure();
+    });
+    _scheduleStickyUpdate();
+  }
+
+  bool _openAncestorsOf(AcpTimelineEntry entry, String target) {
+    if (entry.id == target) {
+      if (entry is AcpStatusEntry && entry.body != null) {
+        _expandedActivities.add(entry.id);
+      }
+      return true;
+    }
+    if (entry is AcpSubagentTranscriptEntry &&
+        entry.allEntries.any((child) => _openAncestorsOf(child, target))) {
+      _collapsedTranscripts.remove(entry.id);
+      return true;
+    }
+    return false;
   }
 
   void _rebuildThreadChildIndexes() {
@@ -687,6 +772,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         0,
         buildAcpThreadChildren(
           widget.entries,
+          collapsedTranscripts: _collapsedTranscripts,
+          expandedActivities: _expandedActivities,
           startEntryIndex: _loadedStartEntryIndex,
           endEntryIndex: _loadedStartEntryIndex + 1,
         ),
@@ -896,6 +983,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       setState(() {
         final prefix = buildAcpThreadChildren(
           widget.entries,
+          collapsedTranscripts: _collapsedTranscripts,
+          expandedActivities: _expandedActivities,
           startEntryIndex: entryIndex,
           endEntryIndex: _loadedStartEntryIndex,
         );
@@ -1006,21 +1095,29 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     return focus?.entryId == entry.id ? focus!.serial : null;
   }
 
-  Widget _buildEntry(BuildContext context, AcpTimelineEntry entry) {
+  Widget _buildEntry(
+    BuildContext context,
+    AcpTimelineEntry entry, {
+    required AcpThreadNavigation navigation,
+    AcpSubagentTranscriptEntry? subagent,
+  }) {
+    final expanded = subagent == null
+        ? null
+        : !_collapsedTranscripts.contains(subagent.id);
     switch (entry) {
       case AcpUserPromptEntry():
         return AcpUserPromptView(
           entry: entry,
           imageResolver: widget.imageResolver,
           onTapImage: widget.onTapImage,
-          onOpenResource: widget.onOpenResource,
+          onOpenResource: navigation.onOpenResource,
           onCopyResource: widget.onCopyResource,
-          onTapPath: acpPathTapHandler(widget.onTapLink),
+          onTapPath: acpPathTapHandler(navigation.onTapLink),
         );
       case AcpAssistantMessageEntry():
         return _AssistantMessage(
           entry: entry,
-          onTapLink: widget.onTapLink,
+          onTapLink: navigation.onTapLink,
           imageResolver: widget.imageResolver,
           onTapImage: widget.onTapImage,
           onCopyCode: widget.onCopyCode,
@@ -1029,30 +1126,80 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         return AcpThoughtView(
           entry: entry,
           revealToken: _searchRevealToken(entry),
-          onTapLink: widget.onTapLink,
+          onTapLink: navigation.onTapLink,
           imageResolver: widget.imageResolver,
         );
       case AcpPlanEntry():
-        return AcpPlanView(plan: entry.plan);
+        return AcpPlanView(
+          plan: entry.plan,
+          onTapLink: navigation.onTapLink,
+          onOpenLocation: navigation.onOpenLocation,
+        );
       case AcpToolCallEntry():
         final tool = AcpResourceActions(
-          onOpen: widget.onOpenResource,
+          onOpen: navigation.onOpenResource,
           onCopy: widget.onCopyResource,
           child: AcpToolCallView(
+            key: subagent == null
+                ? null
+                : ValueKey(
+                    'acp-subagent-transcript-${subagent.launchToolCallId}',
+                  ),
             toolCall: entry.toolCall,
+            subagentExpanded: expanded,
+            onToggleSubagent: subagent == null
+                ? null
+                : () => _toggleDisclosure(_collapsedTranscripts, subagent.id),
             revealToken: _searchRevealToken(entry),
-            onOpenLocation: widget.onOpenLocation,
-            onTapLink: widget.onTapLink,
+            onOpenLocation: navigation.onOpenLocation,
+            onTapLink: navigation.onTapLink,
           ),
         );
-        return entry.isSubagent ? _SubagentLaunchSurface(child: tool) : tool;
+        final sessionResolver = AcpTerminalOutputScope.maybeOf(context)
+            ?.forSession;
+        if (entry.sessionId case final child? when sessionResolver != null) {
+          return AcpTerminalOutputScope(
+            resolver: sessionResolver(child),
+            child: tool,
+          );
+        }
+        return tool;
       case AcpSubagentTranscriptEntry():
-        // Its descendants are separate thread children; see [_SubagentRails].
-        return const _SubagentTranscriptHeader();
+        return _SubagentHeader(
+          key: ValueKey('acp-subagent-transcript-${entry.launchToolCallId}'),
+          name: 'Subagent',
+          expanded: !_collapsedTranscripts.contains(entry.id),
+          onTap: () => _toggleDisclosure(_collapsedTranscripts, entry.id),
+        );
+      case AcpStatusEntry() when subagent != null:
+        return _SubagentHeader(
+          key: ValueKey('acp-subagent-transcript-${subagent.launchToolCallId}'),
+          name: entry.message,
+          detail: entry.detail,
+          expanded: expanded!,
+          onTap: () => _toggleDisclosure(_collapsedTranscripts, subagent.id),
+        );
       case AcpUsageEntry():
         return AcpUsageView(usage: entry.usage);
       case AcpStatusEntry():
-        return AcpStatusEntryView(entry: entry);
+        final body = entry.body;
+        if (body == null) return AcpStatusEntryView(entry: entry);
+        final open = _expandedActivities.contains(entry.id);
+        return Semantics(
+          expanded: open,
+          child: ListTile(
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: FluttyTheme.spacingSm,
+            ),
+            leading: const Icon(Icons.subject_outlined),
+            title: Text(
+              entry.message,
+              style: Theme.of(context).textTheme.labelLarge,
+            ),
+            trailing: Icon(open ? Icons.expand_less : Icons.expand_more),
+            onTap: () => _toggleDisclosure(_expandedActivities, entry.id),
+          ),
+        );
     }
   }
 
@@ -1083,6 +1230,16 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
     final threadChild = _threadChildren[absoluteIndex];
     final entry = threadChild.entry;
+    final childSession = threadChild.sessionId;
+    final navigation =
+        (childSession == null
+            ? null
+            : widget.childNavigation?.call(childSession)) ??
+        (
+          onTapLink: widget.onTapLink,
+          onOpenResource: widget.onOpenResource,
+          onOpenLocation: widget.onOpenLocation,
+        );
     Widget content;
     if (entry is AcpUserPromptEntry && threadChild.userParts != null) {
       content = AcpUserPromptView(
@@ -1092,24 +1249,41 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         segmentCount: threadChild.userPartCount,
         imageResolver: widget.imageResolver,
         onTapImage: widget.onTapImage,
-        onOpenResource: widget.onOpenResource,
+        onOpenResource: navigation.onOpenResource,
         onCopyResource: widget.onCopyResource,
-        onTapPath: acpPathTapHandler(widget.onTapLink),
+        onTapPath: acpPathTapHandler(navigation.onTapLink),
       );
-    } else if (entry is AcpAssistantMessageEntry &&
-        threadChild.markdown != null) {
+    } else if (entry is AcpPlanEntry && threadChild.markdown != null) {
+      content = AcpPlanView(
+        plan: entry.plan,
+        markdownSegment: threadChild.markdown,
+        first: threadChild.markdownPartIndex == 0,
+        last:
+            threadChild.markdownPartIndex == threadChild.markdownPartCount! - 1,
+        onTapLink: navigation.onTapLink,
+        onOpenLocation: navigation.onOpenLocation,
+      );
+    } else if (threadChild.markdown != null &&
+        (entry is AcpAssistantMessageEntry || entry is AcpStatusEntry)) {
       content = _AssistantMessage(
-        entry: entry,
+        entry: entry is AcpAssistantMessageEntry
+            ? entry
+            : (entry as AcpStatusEntry).body!,
         markdown: threadChild.markdown,
         partIndex: threadChild.markdownPartIndex,
         partCount: threadChild.markdownPartCount,
-        onTapLink: widget.onTapLink,
+        onTapLink: navigation.onTapLink,
         imageResolver: widget.imageResolver,
         onTapImage: widget.onTapImage,
         onCopyCode: widget.onCopyCode,
       );
     } else {
-      content = _buildEntry(context, entry);
+      content = _buildEntry(
+        context,
+        entry,
+        navigation: navigation,
+        subagent: threadChild.subagent,
+      );
     }
     // Always wrapped so moving the highlight never remounts a child's state.
     content = _SearchMatchHighlight(
@@ -1126,32 +1300,20 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         child: _withUnreadDivider(absoluteIndex, content),
       );
     }
-    final header = entry is AcpSubagentTranscriptEntry;
     final previous = absoluteIndex > 0
         ? _threadChildren[absoluteIndex - 1]
         : null;
     // A descendant directly below its transcript header sits closer to it.
     if (gap > 0 &&
-        !header &&
-        !(previous?.entry is AcpSubagentTranscriptEntry &&
-            previous?.depth == threadChild.depth)) {
+        !(previous?.subagent != null &&
+            previous!.depth + 1 == threadChild.depth)) {
       gap = FluttyTheme.spacingMd;
     }
     return KeyedSubtree(
       key: ValueKey(threadChild.keyValue),
       child: _withUnreadDivider(
         absoluteIndex,
-        _SubagentRails(
-          depth: threadChild.depth,
-          // A header starts its own rail below the gap; other rows keep the gap
-          // inside their innermost rail so the rail stays continuous.
-          gapDepth: header ? threadChild.depth - 1 : threadChild.depth,
-          gap: gap,
-          headerKey: entry is AcpSubagentTranscriptEntry
-              ? ValueKey('acp-subagent-transcript-${entry.launchToolCallId}')
-              : null,
-          child: content,
-        ),
+        _SubagentRails(depth: threadChild.depth, gap: gap, child: content),
       ),
     );
   }
@@ -1631,58 +1793,16 @@ class _UnreadDivider extends StatelessWidget {
   }
 }
 
-class _SubagentLaunchSurface extends StatelessWidget {
-  const _SubagentLaunchSurface({required this.child});
-
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      Padding(
-        padding: const EdgeInsets.only(bottom: FluttyTheme.spacingXs),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.smart_toy_outlined,
-              size: 14,
-              color: Theme.of(context).colorScheme.primary,
-            ),
-            const SizedBox(width: FluttyTheme.spacingXs),
-            Text(
-              'Subagent',
-              style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                color: Theme.of(context).colorScheme.primary,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-          ],
-        ),
-      ),
-      child,
-    ],
-  );
-}
-
-/// Indents a flattened subagent transcript row inside one left rail per
-/// nesting level. [gap] is applied inside the rail at [gapDepth] (outside all
-/// rails at 0), and [headerKey] marks the innermost rail a header starts.
+/// Indents a descendant row inside one rail per enclosing subagent.
 class _SubagentRails extends StatelessWidget {
   const _SubagentRails({
     required this.depth,
-    required this.gapDepth,
     required this.gap,
     required this.child,
-    this.headerKey,
   });
 
   final int depth;
-  final int gapDepth;
   final double gap;
-  final Key? headerKey;
   final Widget child;
 
   @override
@@ -1698,42 +1818,81 @@ class _SubagentRails extends StatelessWidget {
     var nested = child;
     for (var level = depth; level >= 1; level--) {
       nested = Container(
-        key: level == depth ? headerKey : null,
         margin: const EdgeInsets.only(left: FluttyTheme.spacingSm),
         padding: EdgeInsets.only(
           left: FluttyTheme.spacingMd,
-          top: level == gapDepth ? gap : 0,
+          top: level == depth ? gap : 0,
         ),
         decoration: rail,
         child: nested,
       );
     }
-    return Padding(
-      padding: EdgeInsets.only(top: gapDepth == 0 ? gap : 0),
-      child: nested,
-    );
+    return nested;
   }
 }
 
-class _SubagentTranscriptHeader extends StatelessWidget {
-  const _SubagentTranscriptHeader();
+class _SubagentHeader extends StatelessWidget {
+  const _SubagentHeader({
+    required this.name,
+    required this.expanded,
+    required this.onTap,
+    this.detail,
+    super.key,
+  });
+  final String name;
+  final String? detail;
+  final bool expanded;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     return Semantics(
-      container: true,
-      label: 'Nested subagent transcript',
-      child: Row(
-        children: [
-          Icon(Icons.smart_toy_outlined, size: 14, color: scheme.primary),
-          const SizedBox(width: FluttyTheme.spacingXs),
-          Text(
-            'Subagent transcript',
-            style: Theme.of(context).textTheme.labelSmall
-                ?.copyWith(color: scheme.primary, fontWeight: FontWeight.w700),
+      button: true,
+      expanded: expanded,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(
+            minHeight: kMinInteractiveDimension,
           ),
-        ],
+          child: Row(
+            children: [
+              Icon(Icons.smart_toy_outlined, size: 14, color: scheme.primary),
+              const SizedBox(width: FluttyTheme.spacingXs),
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      name == 'Subagent' ? name : '$name (subagent)',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurface,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    if (expanded && detail != null && detail!.isNotEmpty)
+                      Text(
+                        detail!,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              Icon(
+                expanded ? Icons.expand_less : Icons.expand_more,
+                color: scheme.onSurfaceVariant,
+                size: 20,
+              ),
+              const SizedBox(width: FluttyTheme.spacingSm),
+            ],
+          ),
+        ),
       ),
     );
   }

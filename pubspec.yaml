@@ -55,6 +55,7 @@ dependencies:
   pointycastle: ^4.0.0
 
   # UI
+  intl: ^0.20.3
   flutter_svg: ^2.3.0
   google_fonts: ^9.0.0
   # Markdown rendering for ACP assistant messages. flutter_markdown_plus is the

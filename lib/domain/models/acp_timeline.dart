@@ -351,7 +351,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   /// Content, locations, input, and output are treated as complete
   /// replacements per the ACP tool-call-update semantics; unspecified fields
   /// retain their previous value.
-  AcpToolCallEntry merge(AcpToolCallUpdate update) {
+  AcpToolCallEntry merge(AcpToolCallUpdate update, {String? child}) {
     final nextTitle = update.title ?? title;
     final nextName = update.name ?? name;
     final nextStatus = update.status ?? status;
@@ -400,7 +400,9 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       locations: nextLocations,
       rawInput: nextRawInput,
       rawOutput: nextRawOutput,
-      parentToolCallId: _claudeParentToolUseId(update.meta) ?? parentToolCallId,
+      parentToolCallId: child == null
+          ? (_claudeParentToolUseId(update.meta) ?? parentToolCallId)
+          : acpChildGroup(child),
       isSubagent: isSubagent || _claudeSubagent(update.meta),
       meta: nextMeta,
       mcpUiAttachments: mergedAttachments,
@@ -474,6 +476,56 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     const ListEquality<AcpToolLocation>().hash(locations),
   );
 }
+
+/// A replaceable entry at its first-seen position in the session history.
+@immutable
+final class AcpActivityRecord extends AcpTimelineEntry {
+  /// Creates an immutable snapshot of one activity.
+  const AcpActivityRecord({
+    required this.order,
+    required this.kind,
+    required this.id,
+    required this.scope,
+    required this.fields,
+    required this.body,
+    this.contentRevision = 0,
+  });
+  @override
+  final int order;
+
+  /// Wire family: plan, child, compaction or directed message.
+  final String kind;
+
+  /// Agent-owned identifier scoped to this session and activity family.
+  final String id;
+
+  /// Owning child session, or null for the root conversation.
+  final String? scope;
+
+  /// Retained display fields after applying replacement and clearing rules.
+  final AcpJsonMap fields;
+
+  /// Fingerprint of the latest full activity-body replacement, between chunks.
+  final int contentRevision;
+
+  /// Content assembled from snapshots and streamed chunks.
+  final AcpMessageEntry body;
+}
+
+const _childPrefix = 'child\u0000';
+
+/// Internal grouping key for a standard child session.
+String acpChildGroup(String sessionId) => '$_childPrefix$sessionId';
+
+/// Extracts the owning child session from a standard child transcript group.
+String? acpChildSessionId(String? group) =>
+    group != null && group.startsWith(_childPrefix)
+    ? group.substring(_childPrefix.length)
+    : null;
+
+/// Tool IDs on the wire are only unique within one session.
+String acpScopedToolId(String? child, String id) =>
+    child == null ? id : 'tool\u0000${child.length}:$child$id';
 
 /// Immutable snapshot of a session's normalized in-memory timeline.
 @immutable
@@ -723,6 +775,11 @@ int _approximateToolCallBytes(AcpToolCallEntry entry) {
 
 /// Approximates the retained byte footprint of one timeline entry.
 int approximateTimelineEntryBytes(AcpTimelineEntry entry) => switch (entry) {
+  AcpActivityRecord() =>
+    _approximateMessageBytes(entry.body) +
+        _approximateJsonBytes(entry.fields) +
+        entry.id.length +
+        (entry.scope?.length ?? 0),
   AcpMessageEntry() => _approximateMessageBytes(entry),
   AcpToolCallEntry() => _approximateToolCallBytes(entry),
 };
@@ -774,7 +831,8 @@ class AcpTimelineBuilder {
   final Map<String, int> _toolCallIndex = <String, int>{};
   final Map<String, AcpToolCallEntry> _toolCallDefaults;
   int _nextOrder = 0;
-  int? _openMessageIndex;
+  final _openMessages = <String?, ({int index, int order, bool plain})>{};
+  int? _lastChunkOrder;
   AcpJsonMap? _openTailMeta;
   AcpJsonMap? _openTailExtensions;
   int _totalBytes = 0;
@@ -805,7 +863,7 @@ class AcpTimelineBuilder {
     );
     _totalBytes += approximateTimelineEntryBytes(entry);
     _entries.add(entry);
-    _openMessageIndex = null;
+    _openMessages.remove(null);
     if (!queued) {
       _clearPendingUserEcho();
       _pendingLocalUserMessageId = messageId;
@@ -821,7 +879,7 @@ class AcpTimelineBuilder {
   AcpTimeline markLocalUserPromptDispatched(String messageId) {
     _clearPendingUserEcho();
     _pendingLocalUserMessageId = messageId;
-    _openMessageIndex = null;
+    _openMessages.remove(null);
     final index = _entries.indexWhere(
       (entry) =>
           entry is AcpMessageEntry &&
@@ -870,16 +928,45 @@ class AcpTimelineBuilder {
   /// A caller accumulating an unpublished replay can set [createSnapshot] to
   /// false and call [snapshot] once at its publication boundary. This avoids
   /// copying the growing bounded entry list for every historical wire chunk.
-  AcpTimeline? apply(AcpSessionUpdate update, {bool createSnapshot = true}) {
+  AcpTimeline? apply(
+    AcpSessionUpdate update, {
+    bool createSnapshot = true,
+    String? childSessionId,
+  }) {
     switch (update) {
       case AcpContentChunkUpdate():
-        _applyContentChunk(update);
+        _applyContentChunk(update, childSessionId);
         _enforceLimits();
         return createSnapshot ? snapshot() : null;
       case AcpToolCallUpdate():
-        _applyToolCall(update);
+        _applyToolCall(update, child: childSessionId);
         _enforceLimits();
         return createSnapshot ? snapshot() : null;
+      case AcpActivityUpdate():
+        _applyActivity(update, childSessionId);
+        _enforceLimits();
+        return createSnapshot ? snapshot() : null;
+      case AcpPlanUpdate(:final entries) when childSessionId != null:
+        _applyActivity(
+          AcpActivityUpdate({
+            'sessionUpdate': 'legacy_plan',
+            'plan': {
+              'type': 'items',
+              'entries': [
+                for (final item in entries)
+                  {
+                    'content': item.content,
+                    'priority': item.priority.value,
+                    'status': item.status.value,
+                  },
+              ],
+            },
+          }),
+          childSessionId,
+        );
+        _enforceLimits();
+        return createSnapshot ? snapshot() : null;
+      case AcpNoticeUpdate():
       // Session-scoped updates are normalized on the session state, not here.
       case AcpPlanUpdate():
       case AcpAvailableCommandsUpdate():
@@ -989,7 +1076,7 @@ class AcpTimelineBuilder {
     _toolCallIndex[syntheticId] = _entries.length;
     _totalBytes += approximateTimelineEntryBytes(entry);
     _entries.add(entry);
-    _openMessageIndex = null;
+    _openMessages.remove(null);
     _enforceLimits();
     return createSnapshot ? snapshot() : null;
   }
@@ -1024,7 +1111,7 @@ class AcpTimelineBuilder {
       _entries.add(queued);
       _totalBytes += approximateTimelineEntryBytes(queued);
     }
-    _openMessageIndex = null;
+    _openMessages.remove(null);
     _enforceLimits();
   }
 
@@ -1062,49 +1149,57 @@ class AcpTimelineBuilder {
     );
   }
 
-  void _applyContentChunk(AcpContentChunkUpdate update) {
+  void _applyContentChunk(AcpContentChunkUpdate update, String? child) {
     final role = _roleFor(update.kind);
     if (role == null) return;
     final messageId = update.messageId;
-    final parentToolCallId = _claudeParentToolUseId(update.meta);
+    final parentToolCallId = child == null
+        ? _claudeParentToolUseId(update.meta)
+        : acpChildGroup(child);
     final block = update.content;
-    if (role == AcpMessageRole.user && _shouldSuppressUserEcho(messageId)) {
+    if (child == null &&
+        role == AcpMessageRole.user &&
+        _shouldSuppressUserEcho(messageId)) {
       return;
     }
-    if (role != AcpMessageRole.user) {
+    if (child == null && role != AcpMessageRole.user) {
       _clearPendingUserEcho();
     }
 
     // Append to the currently open message when the role matches and either
     // both message IDs are absent (a single unlabeled streaming message) or
     // the IDs are identical.
-    final openIndex = _openMessageIndex;
-    if (openIndex != null && openIndex < _entries.length) {
-      final open = _entries[openIndex];
+    final tail = _openMessages[child];
+    if (tail != null) {
+      final open = _entries[tail.index];
       if (open is AcpMessageEntry &&
           open.role == role &&
           open.messageId == messageId &&
-          ((messageId != null && parentToolCallId == null) ||
+          ((messageId != null &&
+                  parentToolCallId == null &&
+                  acpChildSessionId(open.parentToolCallId) == null) ||
               open.parentToolCallId == parentToolCallId)) {
         final coalesce =
-            (identical(update.meta, _openTailMeta) ||
-                const DeepCollectionEquality().equals(
-                  update.meta,
-                  _openTailMeta,
-                )) &&
-            (identical(update.extensions, _openTailExtensions) ||
-                const DeepCollectionEquality().equals(
-                  update.extensions,
-                  _openTailExtensions,
-                ));
+            tail.plain && update.meta.isEmpty && update.extensions.isEmpty ||
+            _lastChunkOrder == tail.order &&
+                (identical(update.meta, _openTailMeta) ||
+                    const DeepCollectionEquality().equals(
+                      update.meta,
+                      _openTailMeta,
+                    )) &&
+                (identical(update.extensions, _openTailExtensions) ||
+                    const DeepCollectionEquality().equals(
+                      update.extensions,
+                      _openTailExtensions,
+                    ));
         _replaceEntry(
-          openIndex,
+          tail.index,
           open.appendContent(
             block,
             maxCoalescedTextChars: coalesce ? _maxCoalescedTextChars : 0,
           ),
         );
-        _rememberOpenTail(update);
+        _rememberOpenTail(child, tail.index, update);
         return;
       }
     }
@@ -1117,11 +1212,11 @@ class AcpTimelineBuilder {
         if (entry is AcpMessageEntry &&
             entry.role == role &&
             entry.messageId == messageId &&
-            (parentToolCallId == null ||
-                entry.parentToolCallId == parentToolCallId)) {
+            (entry.parentToolCallId == parentToolCallId ||
+                (parentToolCallId == null &&
+                    acpChildSessionId(entry.parentToolCallId) == null))) {
           _replaceEntry(i, entry.appendContent(block));
-          _openMessageIndex = i;
-          _rememberOpenTail(update);
+          _rememberOpenTail(child, i, update);
           return;
         }
       }
@@ -1138,11 +1233,128 @@ class AcpTimelineBuilder {
     );
     _totalBytes += approximateTimelineEntryBytes(entry);
     _entries.add(entry);
-    _openMessageIndex = _entries.length - 1;
-    _rememberOpenTail(update);
+    _rememberOpenTail(child, _entries.length - 1, update);
   }
 
-  void _rememberOpenTail(AcpContentChunkUpdate update) {
+  void _applyActivity(AcpActivityUpdate update, String? scope) {
+    final wire = update.fields;
+    final plan = AcpJson.objectField(wire, 'plan');
+    final (kind, id) = switch (update.kind) {
+      'legacy_plan' => ('legacyPlan', 'checklist'),
+      'plan_update' => (
+        'plan',
+        plan == null ? null : AcpJson.identifier(plan, 'planId'),
+      ),
+      'plan_removed' => ('plan', AcpJson.identifier(wire, 'planId')),
+      'subagent_update' => ('child', AcpJson.identifier(wire, 'sessionId')),
+      'compaction_update' || 'compaction_summary_chunk' => (
+        'compaction',
+        AcpJson.identifier(wire, 'compactionId'),
+      ),
+      _ => ('message', AcpJson.identifier(wire, 'messageId')),
+    };
+    if (id == null || id.isEmpty) return;
+    if (kind == 'child' &&
+        AcpJson.objectField(wire, 'state')?['state'] == 'idle') {
+      _openMessages.remove(id);
+    }
+    final index = _entries.indexWhere(
+      (entry) =>
+          entry is AcpActivityRecord &&
+          entry.scope == scope &&
+          entry.kind == kind &&
+          entry.id == id,
+    );
+    final previous = index < 0 ? null : _entries[index] as AcpActivityRecord;
+    if (update.kind == 'plan_removed') {
+      if (index >= 0) {
+        _totalBytes -= approximateTimelineEntryBytes(_entries.removeAt(index));
+        _rebuildIndexes();
+      }
+      return;
+    }
+    final order = previous?.order ?? _nextOrder++;
+    var body =
+        previous?.body ??
+        AcpMessageEntry(role: AcpMessageRole.agent, order: order);
+    final fields = <String, Object?>{...?previous?.fields};
+    var revision = previous?.contentRevision ?? 0;
+    if (plan != null) {
+      fields.clear();
+      fields['type'] = plan['type'];
+      if (plan['path'] case final String path) fields['path'] = path;
+      if (plan['type'] == 'items') fields['entries'] = plan['entries'];
+      final markdown = AcpJson.string(plan, 'content');
+      body = AcpMessageEntry(
+        role: body.role,
+        order: order,
+        content: [if (markdown != null) AcpTextContent(markdown)],
+      );
+    } else {
+      for (final key in const [
+        'status',
+        'state',
+        'title',
+        'description',
+        'senderSessionId',
+        'recipientSessionId',
+      ]) {
+        if (wire.containsKey(key)) fields[key] = wire[key];
+      }
+      final field = kind == 'compaction' ? 'summary' : 'content';
+      if (update.kind.endsWith('_chunk')) {
+        final block = AcpJson.objectField(wire, 'content');
+        if (block != null) {
+          body = body.appendContent(
+            AcpContentBlock.fromJson(block),
+            maxCoalescedTextChars: _maxCoalescedTextChars,
+          );
+        }
+      } else if (wire.containsKey(field)) {
+        revision = const DeepCollectionEquality().hash(wire[field]);
+        body = AcpMessageEntry(
+          role: body.role,
+          order: order,
+          content: AcpJson.objectList(wire[field], AcpContentBlock.fromJson),
+        );
+      }
+    }
+    if (_approximateJsonBytes(fields) > _limits.maxEntryBytes) {
+      fields.clear();
+      _overflowed = true;
+    }
+    final record = AcpActivityRecord(
+      order: order,
+      kind: kind,
+      id: id,
+      scope: scope,
+      fields: Map.unmodifiable(fields),
+      body: _boundedMessageEntry(body),
+      contentRevision: revision,
+    );
+    if (previous == null) {
+      _entries.add(record);
+      _totalBytes += approximateTimelineEntryBytes(record);
+      _openMessages.remove(scope);
+    } else {
+      _replaceEntry(index, record);
+    }
+  }
+
+  void _rememberOpenTail(
+    String? child,
+    int index,
+    AcpContentChunkUpdate update,
+  ) {
+    final order = _entries[index].order;
+    _openMessages[child] = (
+      index: index,
+      order: order,
+      plain: update.meta.isEmpty && update.extensions.isEmpty,
+    );
+    // Keep only one full pair of provider-owned metadata maps. Across
+    // interleaved streams an uncertain metadata match starts a new block.
+    _lastChunkOrder = order;
     _openTailMeta = update.meta;
     _openTailExtensions = update.extensions;
   }
@@ -1153,16 +1365,19 @@ class AcpTimelineBuilder {
   int get _maxCoalescedTextChars =>
       math.min(4 * 1024, _limits.maxEntryBytes ~/ 4);
 
-  void _applyToolCall(AcpToolCallUpdate update) {
+  void _applyToolCall(AcpToolCallUpdate update, {String? child}) {
+    final id = acpScopedToolId(child, update.toolCallId);
     if (update.toolCallId.isEmpty) return;
-    _clearPendingUserEcho();
-    final existingIndex = _toolCallIndex[update.toolCallId];
+    if (child == null) _clearPendingUserEcho();
+    final existingIndex = _toolCallIndex[id];
     if (existingIndex != null && existingIndex < _entries.length) {
       final existing = _entries[existingIndex];
       if (existing is AcpToolCallEntry) {
-        final merged = existing.merge(update);
-        final absorbed = _absorbMatchingSyntheticMcpUi(merged);
-        final currentIndex = _toolCallIndex[update.toolCallId] ?? existingIndex;
+        final merged = existing.merge(update, child: child);
+        final absorbed = child == null
+            ? _absorbMatchingSyntheticMcpUi(merged)
+            : merged;
+        final currentIndex = _toolCallIndex[id] ?? existingIndex;
         if (currentIndex < _entries.length) {
           _replaceEntry(currentIndex, absorbed);
         }
@@ -1170,14 +1385,16 @@ class AcpTimelineBuilder {
       }
     }
     final order = _nextOrder++;
-    final merged = _newToolCall(update.toolCallId, order).merge(update);
-    final absorbed = _absorbMatchingSyntheticMcpUi(merged);
+    final merged = _newToolCall(id, order).merge(update, child: child);
+    final absorbed = child == null
+        ? _absorbMatchingSyntheticMcpUi(merged)
+        : merged;
     final entry = _boundedToolCall(absorbed);
-    _toolCallIndex[update.toolCallId] = _entries.length;
+    _toolCallIndex[id] = _entries.length;
     _totalBytes += approximateTimelineEntryBytes(entry);
     _entries.add(entry);
-    // A tool call interrupts any open streaming message.
-    _openMessageIndex = null;
+    // A tool call interrupts streaming in its own session.
+    _openMessages.remove(child);
   }
 
   /// If a synthetic `mcp-ui-<eventId>` entry arrived just before this real
@@ -1267,6 +1484,7 @@ class AcpTimelineBuilder {
     _totalBytes -= approximateTimelineEntryBytes(_entries[index]);
     final bounded = switch (updated) {
       AcpToolCallEntry() => _boundedToolCall(updated),
+      AcpActivityRecord() => updated,
       AcpMessageEntry() => _boundedMessageEntry(updated),
     };
     _totalBytes += approximateTimelineEntryBytes(bounded);
@@ -1564,16 +1782,25 @@ class AcpTimelineBuilder {
   }
 
   void _rebuildIndexes() {
+    final openByOrder = {
+      for (final entry in _openMessages.entries) entry.value.order: entry,
+    };
+    _openMessages.clear();
     _toolCallIndex.clear();
     for (var i = 0; i < _entries.length; i++) {
       final entry = _entries[i];
+      final open = openByOrder[entry.order];
+      if (open != null) {
+        _openMessages[open.key] = (
+          index: i,
+          order: entry.order,
+          plain: open.value.plain,
+        );
+      }
       if (entry is AcpToolCallEntry) {
         _toolCallIndex[entry.toolCallId] = i;
       }
     }
-    _openMessageIndex = _entries.isEmpty || _entries.last is! AcpMessageEntry
-        ? null
-        : _entries.length - 1;
     final pendingId = _pendingLocalUserMessageId;
     if (pendingId != null &&
         !_entries.whereType<AcpMessageEntry>().any(

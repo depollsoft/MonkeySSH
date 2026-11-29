@@ -1,3 +1,6 @@
+import 'dart:math' as math;
+
+import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
@@ -26,6 +29,28 @@ class AcpUsageView extends StatelessWidget {
     return '${text}k';
   }
 
+  String? _formatCost(BuildContext context) {
+    final amount = usage.costAmount;
+    final currency = usage.currency;
+    if (amount == null || currency == null) return null;
+    final locale = Localizations.localeOf(context).toString();
+    if (!RegExp(r'^[A-Z]{3}$').hasMatch(currency)) {
+      final decimal = NumberFormat.decimalPattern(locale)
+        ..maximumFractionDigits = 6;
+      return amount > 0 && amount < 0.000001
+          ? '<${decimal.format(0.000001)} $currency'
+          : '${decimal.format(amount)} $currency';
+    }
+    final formatter = NumberFormat.currency(
+      locale: locale,
+      name: currency,
+      symbol: '$currency ',
+    );
+    final unit = math.pow(10, -formatter.maximumFractionDigits);
+    if (amount > 0 && amount < unit) return '<${formatter.format(unit)}';
+    return formatter.format(amount);
+  }
+
   @override
   Widget build(BuildContext context) {
     if (!usage.hasData) {
@@ -43,47 +68,47 @@ class AcpUsageView extends StatelessWidget {
         : window != null && window > 0
         ? '${_formatTokens(used)} / ${_formatTokens(window)} context'
         : '${_formatTokens(used)} context tokens';
+    final cost = _formatCost(context);
     final fraction = usage.contextFraction;
 
     return Semantics(
       container: true,
       label:
-          'Usage${fraction != null ? ', context '
+          'Usage${cost == null ? '' : ', session cost $cost'}${fraction != null ? ', context '
                     '${(fraction * 100).round()} percent' : ''}',
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
+      child: Wrap(
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: FluttyTheme.spacingMd,
+        runSpacing: FluttyTheme.spacingXs,
         children: [
-          Icon(
-            Icons.data_usage_rounded,
-            size: 13,
-            color: scheme.onSurfaceVariant,
-          ),
-          const SizedBox(width: FluttyTheme.spacingXs),
-          Flexible(
-            child: Text(
-              stats,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: labelStyle,
-            ),
-          ),
-          if (fraction != null) ...[
-            const SizedBox(width: FluttyTheme.spacingSm),
-            SizedBox(
-              width: 48,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(2),
-                child: LinearProgressIndicator(
-                  value: fraction,
-                  minHeight: 4,
-                  backgroundColor: scheme.surfaceContainerHighest,
-                  valueColor: AlwaysStoppedAnimation<Color>(scheme.primary),
-                ),
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: FluttyTheme.spacingXs,
+            children: [
+              Icon(
+                Icons.data_usage_rounded,
+                size: 13,
+                color: scheme.onSurfaceVariant,
               ),
-            ),
-            const SizedBox(width: FluttyTheme.spacingXs),
-            Text('${(fraction * 100).round()}%', style: labelStyle),
-          ],
+              if (stats.isNotEmpty) Text(stats, style: labelStyle),
+              if (fraction != null) ...[
+                SizedBox(
+                  width: 48,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(2),
+                    child: LinearProgressIndicator(
+                      value: fraction,
+                      minHeight: 4,
+                      backgroundColor: scheme.surfaceContainerHighest,
+                      valueColor: AlwaysStoppedAnimation<Color>(scheme.primary),
+                    ),
+                  ),
+                ),
+                Text('${(fraction * 100).round()}%', style: labelStyle),
+              ],
+            ],
+          ),
+          if (cost != null) Text(cost, style: labelStyle),
         ],
       ),
     );

@@ -6149,6 +6149,12 @@ class SshSession {
     // Windows socket APIs expose owning PIDs but not the inherited environment
     // marker needed to associate descendants with this SSH shell. Keep Windows
     // detections host-level rather than guessing shell ancestry.
+    //
+    // Windows OpenSSH does not end a command when its channel closes, and it
+    // holds the session, one of the server's MaxSessions, until the command
+    // exits. This loop writes only when the listeners change, so it would
+    // never notice a closed pipe. It waits on stdin instead: the app never
+    // writes there, so the read completes only when the channel ends.
     const script = r'''
 $ErrorActionPreference='SilentlyContinue'
 $ProgressPreference='SilentlyContinue'
@@ -6159,6 +6165,10 @@ function __flWrite([string]$value){
   $__flStream.Write($bytes,0,$bytes.Length)
   $__flStream.Flush()
 }
+$__flEnded=$null
+try{
+  $__flEnded=[System.Console]::OpenStandardInput().ReadAsync((New-Object byte[] 1),0,1)
+}catch{}
 $previous=$null
 while($true){
   try{
@@ -6184,7 +6194,13 @@ while($true){
     $previous=$snapshot
   }
   if($snapshot -eq '__monkeyssh_port_discovery_unavailable__'){break}
-  Start-Sleep -Milliseconds 500
+  try{
+    if($__flEnded){
+      if($__flEnded.Wait(500)){break}
+    }else{
+      Start-Sleep -Milliseconds 500
+    }
+  }catch{break}
 }
 ''';
     return buildWindowsPowerShellCommand(script);

@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +45,9 @@ type nativeAgentTitleState struct {
 	claude    claudeSessionTitleScan
 	codex     codexSessionTitleScan
 	copilot   copilotWorkspaceTitle
+	// antigravity is keyed on its own session id, so a terminal window can
+	// reuse it for the conversation its agy process is bound to.
+	antigravity antigravityConversationTitle
 }
 
 // title returns the label of the session hosted by a native window's bridge,
@@ -76,6 +81,7 @@ func (lookup *nativeAgentSessionTitle) title(tool, bridgeID string, now time.Tim
 				state.claude = claudeSessionTitleScan{}
 				state.codex = codexSessionTitleScan{}
 				state.copilot = copilotWorkspaceTitle{}
+				state.antigravity = antigravityConversationTitle{}
 			}
 		}
 	}
@@ -468,4 +474,90 @@ func unquoteYAMLScalar(value string) string {
 		}
 	}
 	return value
+}
+
+// antigravityAnnotationTitlePattern finds the title field of an Antigravity
+// annotation, a one-message text proto such as `title:"Fix CI"  plan_execute:true`.
+var antigravityAnnotationTitlePattern = regexp.MustCompile(`(?:^|\s)title\s*:\s*"((?:\\.|[^"\\])*)"`)
+
+// antigravityConversationTitle labels an Antigravity conversation the way
+// agy's conversation picker does: the title agy generates (or the user sets)
+// in annotations/<id>.pbtxt, else the conversation's first prompt. agy writes
+// the annotation after the first turn and rewrites it in place, so the
+// annotation is rechecked on every call while the shared, append-only prompt
+// history is read incrementally.
+type antigravityConversationTitle struct {
+	sessionID   string
+	modTime     time.Time
+	size        int64
+	annotation  string
+	history     jsonlTail
+	firstPrompt string
+}
+
+func (state *antigravityConversationTitle) title(home, sessionID string) string {
+	if !agentIdentityUUIDPattern.MatchString(sessionID) {
+		*state = antigravityConversationTitle{}
+		return ""
+	}
+	if state.sessionID != sessionID {
+		*state = antigravityConversationTitle{sessionID: sessionID}
+	}
+	root := filepath.Join(home, ".gemini", "antigravity-cli")
+	if label := state.annotationTitle(filepath.Join(root, "annotations", sessionID+".pbtxt")); label != "" {
+		return label
+	}
+	state.history.read(filepath.Join(root, "history.jsonl"), func() {
+		state.firstPrompt = ""
+	}, func(line []byte, truncated bool) {
+		if truncated || state.firstPrompt != "" || !bytes.Contains(line, []byte(sessionID)) {
+			return
+		}
+		var entry struct {
+			Display        string `json:"display"`
+			ConversationID string `json:"conversationId"`
+		}
+		if json.Unmarshal(line, &entry) != nil || entry.ConversationID != sessionID {
+			return
+		}
+		// Slash commands such as /model are not what the conversation is about.
+		if display := strings.TrimSpace(entry.Display); display != "" && !strings.HasPrefix(display, "/") {
+			state.firstPrompt = summarizePiSessionTitle(display)
+		}
+	})
+	return state.firstPrompt
+}
+
+func (state *antigravityConversationTitle) annotationTitle(path string) string {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		state.modTime, state.size, state.annotation = time.Time{}, 0, ""
+		return ""
+	}
+	if info.ModTime().Equal(state.modTime) && info.Size() == state.size {
+		return state.annotation
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return state.annotation
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, copilotWorkspaceLimitBytes))
+	if err != nil {
+		return state.annotation
+	}
+	state.modTime, state.size = info.ModTime(), info.Size()
+	state.annotation = summarizePiSessionTitle(antigravityAnnotationTitle(data))
+	return state.annotation
+}
+
+func antigravityAnnotationTitle(data []byte) string {
+	match := antigravityAnnotationTitlePattern.FindSubmatch(data)
+	if match == nil {
+		return ""
+	}
+	if title, err := strconv.Unquote(`"` + string(match[1]) + `"`); err == nil {
+		return title
+	}
+	return string(match[1])
 }

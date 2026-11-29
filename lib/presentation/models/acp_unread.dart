@@ -41,6 +41,8 @@ final class AcpLastSeenMarker {
     required Set<String> pendingRequestIds,
     required Set<String> runningToolIds,
     required Map<int, int> messageSizes,
+    required Map<int, int> activityRevisions,
+    this.activityId,
     this.toolCallId,
     this.role,
     this.messageId,
@@ -48,6 +50,7 @@ final class AcpLastSeenMarker {
     this.textIsWhole = false,
   }) : pendingRequestIds = Set<String>.unmodifiable(pendingRequestIds),
        runningToolIds = Set<String>.unmodifiable(runningToolIds),
+       activityRevisions = Map.unmodifiable(activityRevisions),
        messageSizes = Map<int, int>.unmodifiable(messageSizes);
 
   /// The entry of [timeline] the user had seen up to, or `null` when nothing
@@ -92,18 +95,34 @@ final class AcpLastSeenMarker {
         : running.sublist(running.length - _maxRunningTools);
     // Streamed chunks grow a message in place, at the same order.
     final messageSizes = <int, int>{};
+    final revisions = <int, int>{};
     for (
       var i = index;
       i >= 0 && messageSizes.length < _maxTrackedMessages;
       i--
     ) {
       final entry = entries[i];
-      if (entry is d.AcpMessageEntry && entry.role != d.AcpMessageRole.user) {
-        messageSizes[entry.order] = entry.streamedSize;
+      if (_streamedSize(entry) case final size?) {
+        messageSizes[entry.order] = size;
+        if (entry is d.AcpActivityRecord) {
+          revisions[entry.order] = entry.contentRevision;
+        }
       }
     }
     final newestOrder = entries.last.order;
     return switch (seen) {
+      d.AcpActivityRecord() => AcpLastSeenMarker._(
+        order: seen.order,
+        newestOrder: newestOrder,
+        source: timeline.source,
+        ordinal: ordinal,
+        sessionErrorFingerprint: sessionErrorFingerprint,
+        pendingRequestIds: pendingRequestIds,
+        runningToolIds: tracked.toSet(),
+        messageSizes: messageSizes,
+        activityRevisions: revisions,
+        activityId: _activityKey(seen),
+      ),
       d.AcpToolCallEntry(:final order, :final toolCallId) =>
         AcpLastSeenMarker._(
           order: order,
@@ -114,6 +133,7 @@ final class AcpLastSeenMarker {
           pendingRequestIds: pendingRequestIds,
           runningToolIds: tracked.toSet(),
           messageSizes: messageSizes,
+          activityRevisions: revisions,
           toolCallId: toolCallId,
         ),
       d.AcpMessageEntry(:final order, :final role, :final messageId) =>
@@ -126,6 +146,7 @@ final class AcpLastSeenMarker {
           pendingRequestIds: pendingRequestIds,
           runningToolIds: tracked.toSet(),
           messageSizes: messageSizes,
+          activityRevisions: revisions,
           role: role,
           // A user prompt carries a local identifier until the agent echoes
           // it, so only agent and reasoning identifiers identify a message.
@@ -175,6 +196,12 @@ final class AcpLastSeenMarker {
   /// never the text.
   final Map<int, int> messageSizes;
 
+  /// Bounded content revisions of seen replaceable activities, by order.
+  final Map<int, int> activityRevisions;
+
+  /// Scoped identity of the last seen activity across history replay.
+  final String? activityId;
+
   /// The last seen tool call, when the last entry was one.
   final String? toolCallId;
 
@@ -206,6 +233,13 @@ final class AcpLastSeenMarker {
   /// nearest the remembered position wins, and the earlier on a tie, which
   /// errs towards showing more as unread rather than hiding it.
   int? relocateIn(List<d.AcpTimelineEntry> entries) {
+    if (activityId != null) {
+      return entries
+          .whereType<d.AcpActivityRecord>()
+          .where((entry) => _activityKey(entry) == activityId)
+          .firstOrNull
+          ?.order;
+    }
     final kind = toolCallId != null ? _toolKind : role!.name;
     final byId = <(int, int)>[];
     final byPrefix = <(int, int)>[];
@@ -217,6 +251,8 @@ final class AcpLastSeenMarker {
       ordinals[entryKind] = entryOrdinal + 1;
       if (entryKind != kind) continue;
       switch (entry) {
+        case d.AcpActivityRecord():
+          break;
         case d.AcpToolCallEntry(:final toolCallId):
           if (toolCallId == this.toolCallId) {
             byId.add((entry.order, entryOrdinal));
@@ -290,7 +326,7 @@ bool acpChangedSince(
         (entry is d.AcpToolCallEntry &&
             _isTerminal(entry.status) &&
             marker.runningToolIds.contains(entry.toolCallId)) ||
-        _grewSince(marker.messageSizes[entry.order], entry),
+        _bodyChanged(marker, entry.order, entry),
   );
 }
 
@@ -298,11 +334,27 @@ bool acpChangedSince(
 /// what it had when the user left. The streamed size counts content later
 /// dropped to stay within memory limits, so a reply at the size cap still
 /// grows.
-bool _grewSince(int? seenSize, d.AcpTimelineEntry entry) =>
-    seenSize != null &&
-    entry is d.AcpMessageEntry &&
-    entry.role != d.AcpMessageRole.user &&
-    entry.streamedSize > seenSize;
+bool _bodyChanged(
+  AcpLastSeenMarker marker,
+  int? order,
+  d.AcpTimelineEntry entry,
+) {
+  final size = marker.messageSizes[order];
+  if (size == null) return false;
+  if (entry is d.AcpActivityRecord) {
+    return entry.body.streamedSize != size ||
+        entry.contentRevision != marker.activityRevisions[order];
+  }
+  return (_streamedSize(entry) ?? 0) > size;
+}
+
+int? _streamedSize(d.AcpTimelineEntry entry) => switch (entry) {
+  d.AcpMessageEntry() when entry.role != d.AcpMessageRole.user =>
+    entry.streamedSize,
+  d.AcpActivityRecord(kind: 'compaction' || 'message') =>
+    entry.body.streamedSize,
+  _ => null,
+};
 
 /// What arrived since the user left, counted from structured data only.
 @immutable
@@ -522,10 +574,10 @@ AcpUnreadState? computeAcpUnreadState({
   for (final entry in domainEntries) {
     // A message that kept streaming is unread from its start. In a rebuilt
     // timeline only the relocated last seen entry can be compared.
-    final seenSize = sameSource
-        ? marker.messageSizes[entry.order]
-        : (entry.order == anchor ? marker.messageSizes[marker.order] : null);
-    if (entry.order > anchor || _grewSince(seenSize, entry)) {
+    final seenOrder = sameSource
+        ? entry.order
+        : (entry.order == anchor ? marker.order : null);
+    if (entry.order > anchor || _bodyChanged(marker, seenOrder, entry)) {
       newIds.add(acpPresentationEntryId(entry));
     } else if (entry case d.AcpToolCallEntry(:final toolCallId, :final status)
         when _isTerminal(status) &&
@@ -594,7 +646,7 @@ final class _DigestCounter {
           _repliedThisTurn = true;
         }
         return (isNew, false);
-      case AcpSubagentTranscriptEntry(:final entries):
+      case AcpSubagentTranscriptEntry(allEntries: final entries):
         var anyNew = false;
         var anyFinished = false;
         for (final child in entries) {
@@ -639,7 +691,11 @@ final class _DigestCounter {
 
 const String _toolKind = 'tool';
 
+String _activityKey(d.AcpActivityRecord entry) =>
+    '${entry.kind}:${entry.scope?.length ?? -1}:${entry.scope ?? ''}${entry.id}';
+
 String _kindOf(d.AcpTimelineEntry entry) => switch (entry) {
+  d.AcpActivityRecord() => 'activity',
   d.AcpToolCallEntry() => _toolKind,
   d.AcpMessageEntry(:final role) => role.name,
 };

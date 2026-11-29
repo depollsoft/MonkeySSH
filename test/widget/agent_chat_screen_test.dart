@@ -645,7 +645,9 @@ void main() {
         isNot(AcpChatTypography.monoStyleOf(selectorContext).fontFamily),
       );
       expect(modelLabel.style?.fontSize, 12);
-      expect(modelLabel.style?.height, 1.15);
+      // Inter's own line is about 1.21 em; a shorter one clips descenders once
+      // the label is ellipsized.
+      expect(modelLabel.style?.height, greaterThanOrEqualTo(1.3));
       expect(modelLabel.style?.fontWeight, FontWeight.w600);
       expect(MediaQuery.of(selectorContext).textScaler.scale(14), 14);
 
@@ -747,6 +749,107 @@ void main() {
     },
   );
 
+  testWidgets('Copilot Fusion tier is set with the model command', (
+    tester,
+  ) async {
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(
+          availableCommands: const [
+            AcpAvailableCommand(name: 'model', description: ''),
+          ],
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              currentValue: 'auto',
+              options: [
+                AcpConfigValue(value: 'auto', name: 'Auto'),
+                AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+              ],
+            ),
+          ],
+        ),
+      ],
+    );
+    await tester.pumpWidget(_wrap(manager));
+    await tester.pumpAndSettle();
+
+    // The pill names itself until a tier is chosen: Copilot does not report
+    // the tier in use.
+    final pill = find.byKey(
+      const ValueKey('acp-quick-selector-pill-Fusion tier'),
+    );
+    expect(find.text('Copilot Fusion'), findsOneWidget);
+    expect(
+      find.descendant(of: pill, matching: find.text('Fusion tier')),
+      findsOneWidget,
+    );
+
+    await tester.tap(findTooltip('Change fusion tier'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('High').last);
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: pill, matching: find.text('High')),
+      findsOneWidget,
+    );
+
+    // Copilot refuses a tier that a managed setting locks.
+    manager.promptError = StateError('locked');
+    await tester.tap(findTooltip('Change fusion tier'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Max').last);
+    await tester.pumpAndSettle();
+    expect(find.text('Could not change fusion tier.'), findsOneWidget);
+    expect(
+      find.descendant(of: pill, matching: find.text('High')),
+      findsOneWidget,
+    );
+    // A command Copilot refuses or the user cancels ends without an error.
+    manager
+      ..promptError = null
+      ..promptStopReason = AcpStopReason.refusal;
+    ScaffoldMessenger.of(tester.element(pill)).clearSnackBars();
+    await tester.pumpAndSettle();
+    await tester.tap(findTooltip('Change fusion tier'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Standard').last);
+    await tester.pumpAndSettle();
+    expect(find.text('Could not change fusion tier.'), findsOneWidget);
+    expect(
+      find.descendant(of: pill, matching: find.text('High')),
+      findsOneWidget,
+    );
+    expect(manager.sentPrompts.map((prompt) => prompt.single), [
+      isA<AcpTextContent>().having((c) => c.text, 'text', '/model fusion high'),
+      isA<AcpTextContent>().having((c) => c.text, 'text', '/model fusion max'),
+      isA<AcpTextContent>().having(
+        (c) => c.text,
+        'text',
+        '/model fusion standard',
+      ),
+    ]);
+
+    // During a turn the command would wait behind it, so the pill is off.
+    manager.emit(
+      AcpSessionManagerState(
+        sessions: [
+          manager.state.sessions.single.copyWith(
+            promptStatus: AcpPromptStatus.streaming,
+          ),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    ScaffoldMessenger.of(tester.element(pill)).clearSnackBars();
+    await tester.pumpAndSettle();
+    await tester.tap(findTooltip('Change fusion tier'), warnIfMissed: false);
+    await tester.pumpAndSettle();
+    expect(find.text('Max'), findsNothing);
+  });
+
   testWidgets('permission pill preserves provider-supported modes', (
     tester,
   ) async {
@@ -824,12 +927,16 @@ void main() {
     expect(pillSafeAreas, isNotEmpty);
   });
 
-  testWidgets('opens an inline image in a sized interactive viewer', (
+  testWidgets('opens an inline image at source resolution for zooming', (
     tester,
   ) async {
+    // A 2048 × 128 PNG with alternating black and white pixel columns.
     const png =
-        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC'
-        'AAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+        'iVBORw0KGgoAAAANSUhEUgAACAAAAACAAQAAAAC3g7QiAAAAqklEQVR42u3QMQEA'
+        'AAwCIEvav4oxdgwikD4XAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAg'
+        'QIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAA'
+        'AQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIE'
+        'CBAgQIAAAQIECBAg4N4AiUCCd8XMcIUAAAAASUVORK5CYII=';
     final session = fakeAcpSession(
       timeline: AcpTimeline(
         entries: [
@@ -845,6 +952,9 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byType(Image), findsOneWidget);
+    final preview =
+        tester.widget<Image>(find.byType(Image)).image as ResizeImage;
+    expect(preview.width, kAcpDefaultImageDecodeDimension);
     final inlineImage = tester.widget<AcpInlineImage>(
       find.byType(AcpInlineImage),
     );
@@ -872,7 +982,14 @@ void main() {
     );
     expect(viewerSize.width, greaterThan(0));
     expect(viewerSize.height, greaterThan(0));
-    expect(find.byType(Image), findsNWidgets(2));
+    final zoomImage = tester.widget<Image>(
+      find.descendant(
+        of: find.byType(InteractiveViewer),
+        matching: find.byType(Image),
+      ),
+    );
+    final zoomDecode = zoomImage.image as ResizeImage;
+    expect((zoomDecode.width, zoomDecode.height), (2048, 128));
   });
 
   testWidgets('renders a persistent session rail on wide layouts', (
@@ -1214,70 +1331,95 @@ void main() {
     expect(manager.reconnects.single.bridgeId, oldKey.bridgeId);
   });
 
-  testWidgets('an approval for a session still loading does not take a '
-      'title from this transcript', (tester) async {
-    AcpPendingPermission pending(String requestKey, String sessionId) =>
-        AcpPendingPermission(
-          requestKey: requestKey,
-          sessionId: sessionId,
-          toolCallId: 'tool-1',
-          options: const [
-            AcpPermissionOption(
-              id: 'allow-1',
-              name: 'Allow once',
-              kind: AcpPermissionOptionKind.allowOnce,
-            ),
-          ],
-          requestedAt: DateTime(2026),
+  testWidgets('an approval for a session still loading is named for that '
+      'session and takes no title from this transcript', (tester) async {
+    final key = fakeAcpKey();
+    AcpSessionState open({List<AcpPendingPermission> pending = const []}) =>
+        fakeAcpSession(
+          key: key,
+          capabilities: const AcpAgentCapabilities(loadSession: true),
+          pendingPermissions: pending,
+          timeline: AcpTimeline(
+            entries: [
+              AcpToolCallEntry(
+                toolCallId: 'tool-1',
+                order: 0,
+                title: 'Delete the build folder',
+              ),
+            ],
+          ),
         );
-    AcpSessionState session(AcpPendingPermission permission) => fakeAcpSession(
-      pendingPermissions: [permission],
-      timeline: AcpTimeline(
-        entries: [
-          AcpToolCallEntry(
-            toolCallId: 'tool-1',
-            order: 0,
-            title: 'Delete the build folder',
+    final manager = FakeAcpSessionManager(sessions: [open()])
+      ..storedSessions = const [
+        AcpSessionInfo(
+          sessionId: 'stored-1',
+          cwd: '/home/dev/project',
+          title: 'Earlier work',
+        ),
+      ]
+      ..resumeInPlaceGate = Completer<void>();
+    await tester.pumpWidget(_wrap(manager));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.more_vert));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Resume another session'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Earlier work'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+
+    // The loading session asks for approval with a tool-call id this
+    // transcript also uses.
+    manager.emit(
+      AcpSessionManagerState(
+        sessions: [
+          open(
+            pending: [
+              AcpPendingPermission(
+                requestKey: 'req-load',
+                sessionId: 'stored-1',
+                toolCallId: 'tool-1',
+                options: const [
+                  AcpPermissionOption(
+                    id: 'allow-1',
+                    name: 'Allow once',
+                    kind: AcpPermissionOptionKind.allowOnce,
+                  ),
+                ],
+                requestedAt: DateTime(2026),
+              ),
+            ],
           ),
         ],
       ),
     );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
 
-    // Its own request takes the transcript's title for the same tool call.
-    await tester.pumpWidget(
-      _wrap(
-        FakeAcpSessionManager(
-          sessions: [session(pending('req-own', 'session-1'))],
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
+    final surface = find.byType(AcpPermissionSurface);
+    expect(surface, findsOneWidget);
     expect(
       find.descendant(
-        of: find.byType(AcpPermissionSurface),
-        matching: find.textContaining('Delete the build folder'),
-      ),
-      findsOneWidget,
-    );
-
-    // One borrowed from another session shares only the id.
-    await tester.pumpWidget(const SizedBox());
-    await tester.pumpWidget(
-      _wrap(
-        FakeAcpSessionManager(
-          sessions: [session(pending('req-other', 'stored-1'))],
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(find.byType(AcpPermissionSurface), findsOneWidget);
-    expect(
-      find.descendant(
-        of: find.byType(AcpPermissionSurface),
+        of: surface,
         matching: find.textContaining('Delete the build folder'),
       ),
       findsNothing,
     );
+    expect(
+      find.descendant(of: surface, matching: find.textContaining('Subagent')),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: surface,
+        matching: find.textContaining('Earlier work'),
+      ),
+      findsOneWidget,
+    );
+
+    manager.resumeInPlaceGate!.complete();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
   });
 
   testWidgets('surfaces a pending permission and resolves with the exact '

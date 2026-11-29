@@ -38,6 +38,53 @@ void registerPresentationWidgetsAcpThreadProjectionTests() {
         List.generate(48, (i) => i + 52),
       );
     });
+    test(
+      'long plans and expanded summaries use the transcript segment budget',
+      () {
+        final markdown = List.filled(
+          1200,
+          'A paragraph of response.\n\n',
+        ).join();
+        final summary = AcpStatusEntry(
+          id: 'summary',
+          message: 'Context compacted',
+          body: AcpAssistantMessageEntry(id: 'body', markdown: markdown),
+        );
+        final plan = AcpPlanEntry(
+          id: 'plan',
+          plan: AcpPlan(markdown: markdown),
+        );
+        expect(projectAcpThreadWindow([summary]).children, hasLength(1));
+        for (final entry in [plan, summary]) {
+          final tail = projectAcpThreadWindow(
+            [entry],
+            expandedActivities: {'summary'},
+          );
+          final parts = tail.children.where((child) => child.markdown != null);
+          expect(tail.initialVisibleChildren, 1);
+          expect(parts.length, greaterThan(1));
+          expect(parts.map((p) => p.markdown).join(), markdown);
+          expect(
+            tail.children.map((p) => p.keyValue).toSet(),
+            hasLength(tail.children.length),
+          );
+        }
+      },
+    );
+
+    test('a short expanded activity keeps its header in the tail', () {
+      const summary = AcpStatusEntry(
+        id: 'summary',
+        message: 'Context compacted',
+        body: AcpAssistantMessageEntry(id: 'body', markdown: 'Short'),
+      );
+      final tail = projectAcpThreadWindow(
+        [summary],
+        expandedActivities: {'summary'},
+      );
+      expect(tail.initialVisibleChildren, 2);
+    });
+
     test('oversized assistant tail starts at its last virtual segment', () {
       final markdown = List.filled(1200, 'A paragraph of response.\n\n').join();
       final entry = AcpAssistantMessageEntry(id: 'large', markdown: markdown);
@@ -91,15 +138,21 @@ void registerPresentationWidgetsAcpThreadProjectionTests() {
       final many = projectAcpThreadWindow([transcript(300)]);
       expect(many.children, hasLength(301));
       expect(many.children.first.keyValue, 'subagent-launch');
-      expect(many.children.map((child) => child.depth).toSet(), {1});
+      expect(many.children.first.depth, 0);
+      expect(many.children.skip(1).map((child) => child.depth).toSet(), {1});
       expect(many.children.map((child) => child.entryIndex).toSet(), {0});
       // Hundreds of descendants share the top-level initial-render budget.
       expect(many.initialVisibleChildren, 48);
 
       final large = projectAcpThreadWindow([transcript(3, largeTail: true)]);
       final inner = large.children.where((child) => child.depth == 2).toList();
-      expect(inner.first.keyValue, 'subagent-inner');
-      final segments = inner.skip(1).toList();
+      expect(
+        large.children
+            .singleWhere((child) => child.keyValue == 'subagent-inner')
+            .depth,
+        1,
+      );
+      final segments = inner;
       expect(segments.length, greaterThan(1));
       expect(segments.map((child) => child.markdown).join(), markdown);
       expect(segments.last.isEntryContinuation, isTrue);

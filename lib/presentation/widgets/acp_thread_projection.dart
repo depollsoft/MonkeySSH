@@ -1,5 +1,6 @@
 // ignore_for_file: public_member_api_docs
 
+import '../../domain/models/acp_timeline.dart' show acpChildSessionId;
 import '../models/acp_timeline.dart';
 import 'acp_markdown_virtualization.dart';
 
@@ -89,6 +90,14 @@ bool _isPromptSummaryWhitespace(int rune) =>
       0x3000,
     }.contains(rune);
 
+/// Markdown whose segments are independently laid out by the transcript.
+String? acpThreadMarkdown(AcpTimelineEntry entry) => switch (entry) {
+  AcpAssistantMessageEntry(:final markdown) => markdown,
+  AcpPlanEntry(:final plan) => plan.markdown,
+  AcpStatusEntry(:final body) => body?.markdown,
+  _ => null,
+};
+
 final Expando<List<String>> _assistantMarkdownChunks = Expando<List<String>>(
   'ACP virtual Markdown segments',
 );
@@ -103,6 +112,8 @@ final class AcpThreadChild {
     required this.entry,
     required this.entryIndex,
     this.depth = 0,
+    this.sessionId,
+    this.subagent,
     this.markdown,
     this.markdownPartIndex,
     this.markdownPartCount,
@@ -118,9 +129,14 @@ final class AcpThreadChild {
   /// Index of the top-level entry this child belongs to.
   final int entryIndex;
 
-  /// Subagent transcript nesting: 0 at top level, and one more for a
-  /// transcript's header and descendants than for the transcript entry.
+  /// Number of enclosing subagents. Only descendants gain an indent.
   final int depth;
+
+  /// Child session whose workspace owns this row.
+  final String? sessionId;
+
+  /// The group controlled by this header row.
+  final AcpSubagentTranscriptEntry? subagent;
   final String? markdown;
   final int? markdownPartIndex;
   final int? markdownPartCount;
@@ -133,6 +149,9 @@ final class AcpThreadChild {
 
   String get keyValue {
     final markdownPart = markdownPartIndex;
+    if (entry is AcpStatusEntry && markdownPart != null) {
+      return '${entry.id}-body-part-$markdownPart';
+    }
     if (markdownPart != null && markdownPart > 0) {
       return '${entry.id}-markdown-part-$markdownPart';
     }
@@ -148,11 +167,21 @@ List<AcpThreadChild> buildAcpThreadChildren(
   List<AcpTimelineEntry> entries, {
   required int startEntryIndex,
   int? endEntryIndex,
+  Set<String> collapsedTranscripts = const {},
+  Set<String>? expandedActivities = const {},
 }) {
   final children = <AcpThreadChild>[];
   final end = endEntryIndex ?? entries.length;
   for (var entryIndex = startEntryIndex; entryIndex < end; entryIndex++) {
-    _addEntryChildren(children, entries[entryIndex], entryIndex, 0);
+    _addEntryChildren(
+      children,
+      entries[entryIndex],
+      entryIndex,
+      0,
+      null,
+      collapsedTranscripts,
+      expandedActivities,
+    );
   }
   return children;
 }
@@ -165,13 +194,31 @@ void _addEntryChildren(
   AcpTimelineEntry entry,
   int entryIndex,
   int depth,
+  String? sessionId,
+  Set<String> collapsedTranscripts,
+  Set<String>? expandedActivities,
 ) {
   if (entry case AcpSubagentTranscriptEntry(entries: final descendants)) {
     children.add(
-      AcpThreadChild(entry: entry, entryIndex: entryIndex, depth: depth + 1),
+      AcpThreadChild(
+        entry: entry.owner ?? entry,
+        entryIndex: entryIndex,
+        depth: depth,
+        sessionId: sessionId,
+        subagent: entry,
+      ),
     );
+    if (collapsedTranscripts.contains(entry.id)) return;
     for (final descendant in descendants) {
-      _addEntryChildren(children, descendant, entryIndex, depth + 1);
+      _addEntryChildren(
+        children,
+        descendant,
+        entryIndex,
+        depth + 1,
+        acpChildSessionId(entry.launchToolCallId) ?? sessionId,
+        collapsedTranscripts,
+        expandedActivities,
+      );
     }
     return;
   }
@@ -195,6 +242,7 @@ void _addEntryChildren(
           entry: entry,
           entryIndex: entryIndex,
           depth: depth,
+          sessionId: sessionId,
           userParts: segments[partIndex],
           userPartIndex: partIndex,
           userPartCount: segments.length,
@@ -203,16 +251,34 @@ void _addEntryChildren(
     }
     return;
   }
-  if (entry case AcpAssistantMessageEntry(:final markdown)
-      when markdown.length > kAcpMarkdownVirtualChunkChars) {
+  final activity = entry is AcpStatusEntry && entry.body != null;
+  if (activity) {
+    children.add(
+      AcpThreadChild(
+        entry: entry,
+        entryIndex: entryIndex,
+        depth: depth,
+        sessionId: sessionId,
+      ),
+    );
+    if (expandedActivities != null && !expandedActivities.contains(entry.id)) {
+      return;
+    }
+  }
+  final markdown = acpThreadMarkdown(entry);
+  if (markdown != null &&
+      (activity || markdown.length > kAcpMarkdownVirtualChunkChars)) {
     final chunks = _assistantMarkdownChunks[entry] ??=
-        splitAcpMarkdownForVirtualization(markdown);
+        markdown.length > kAcpMarkdownVirtualChunkChars
+        ? splitAcpMarkdownForVirtualization(markdown)
+        : [markdown];
     for (var partIndex = 0; partIndex < chunks.length; partIndex++) {
       children.add(
         AcpThreadChild(
           entry: entry,
           entryIndex: entryIndex,
           depth: depth,
+          sessionId: sessionId,
           markdown: chunks[partIndex],
           markdownPartIndex: partIndex,
           markdownPartCount: chunks.length,
@@ -222,7 +288,12 @@ void _addEntryChildren(
     return;
   }
   children.add(
-    AcpThreadChild(entry: entry, entryIndex: entryIndex, depth: depth),
+    AcpThreadChild(
+      entry: entry,
+      entryIndex: entryIndex,
+      depth: depth,
+      sessionId: sessionId,
+    ),
   );
 }
 
@@ -231,7 +302,11 @@ void _addEntryChildren(
   List<AcpThreadChild> children,
   int initialVisibleChildren,
 })
-projectAcpThreadWindow(List<AcpTimelineEntry> entries) {
+projectAcpThreadWindow(
+  List<AcpTimelineEntry> entries, {
+  Set<String> collapsedTranscripts = const {},
+  Set<String>? expandedActivities = const {},
+}) {
   var startEntryIndex = entries.length;
   var initialVisibleChildren = 0;
   var sourceChars = 0;
@@ -245,6 +320,8 @@ projectAcpThreadWindow(List<AcpTimelineEntry> entries) {
       entries,
       startEntryIndex: startEntryIndex,
       endEntryIndex: startEntryIndex + 1,
+      collapsedTranscripts: collapsedTranscripts,
+      expandedActivities: expandedActivities,
     );
     children.insertAll(0, entryChildren);
     // Budget each rendered entry newest first: the top-level entry itself, or
@@ -262,11 +339,17 @@ projectAcpThreadWindow(List<AcpTimelineEntry> entries) {
           0,
           (length, part) => length + part.text.length,
         ),
-        AcpAssistantMessageEntry(:final markdown) ||
         AcpThoughtEntry(:final markdown) => markdown.length,
+        AcpPlanEntry(:final plan) => plan.markdown?.length ?? 128,
+        AcpAssistantMessageEntry(:final markdown) => markdown.length,
+        AcpStatusEntry(:final body?)
+            when expandedActivities == null ||
+                expandedActivities.contains(unitEntry.id) =>
+          body.markdown.length,
         _ => 128,
       };
-      if (unitEnd - unitStart > 1 ||
+      final last = entryChildren[unitEnd - 1];
+      if ((last.markdownPartCount ?? last.userPartCount ?? 1) > 1 ||
           unitSourceChars > _maxInitialTailSourceChars) {
         // For oversized content, mount only its final virtual segment plus any
         // already-selected lightweight rows after it. This is the critical
