@@ -231,6 +231,8 @@ import UserNotifications
   // away one whose window or chat the user has opened without tapping it.
   // iOS shows a push itself under its collapse id; `userInfo["p"]` is the
   // encrypted payload, which Dart opens to learn what the push was about.
+  // A removal names the payload too: a newer push with the same collapse id
+  // may have replaced the listed one, and that one may be about another chat.
   private func setupDeliveredPushChannel(with registrar: FlutterPluginRegistrar) {
     let channel = FlutterMethodChannel(
       name: deliveredPushChannelName,
@@ -256,19 +258,37 @@ import UserNotifications
       case "remove":
         guard
           let arguments = call.arguments as? [String: Any],
-          let ids = arguments["ids"] as? [String]
+          let pushes = arguments["pushes"] as? [[String: String]]
         else {
           result(
             FlutterError(
               code: "invalid_args",
-              message: "Missing notification identifiers",
+              message: "Missing notifications",
               details: nil
             )
           )
           return
         }
-        center.removeDeliveredNotifications(withIdentifiers: ids)
-        result(nil)
+        var payloads: [String: String] = [:]
+        for push in pushes {
+          if let id = push["id"], let payload = push["p"] {
+            payloads[id] = payload
+          }
+        }
+        center.getDeliveredNotifications { notifications in
+          let ids = notifications.compactMap { notification -> String? in
+            let request = notification.request
+            guard
+              let expected = payloads[request.identifier],
+              request.content.userInfo["p"] as? String == expected
+            else {
+              return nil
+            }
+            return request.identifier
+          }
+          center.removeDeliveredNotifications(withIdentifiers: ids)
+          DispatchQueue.main.async { result(ids) }
+        }
       default:
         result(FlutterMethodNotImplemented)
       }

@@ -49,12 +49,20 @@ class _ActivityNotifications extends LocalNotificationService {
     return [...delivered];
   }
 
+  /// What a newer notification replaced after it was listed.
+  final replaced = <DeliveredNotification>{};
+
   @override
-  Future<void> removeDeliveredNotifications(
+  Future<List<DeliveredNotification>> removeDeliveredNotifications(
     Iterable<DeliveredNotification> notifications,
   ) async {
-    removed.addAll(notifications);
-    delivered.removeWhere(notifications.contains);
+    final gone = [
+      for (final notification in notifications)
+        if (!replaced.contains(notification)) notification,
+    ];
+    removed.addAll(gone);
+    delivered.removeWhere(gone.contains);
+    return gone;
   }
 }
 
@@ -771,6 +779,24 @@ void registerAppPushNotificationBridgeTests() {
         await tester.pumpAndSettle();
         expect(notifications.removed.last, chat);
         expect(notifications.delivered, [unreadable]);
+      });
+
+      testWidgets('a chat does not show the terminal under it', (tester) async {
+        final (notifications, focus) = await open(tester);
+        focus.report(viewing('@3', chat: 'chat-b'));
+        await tester.pumpAndSettle();
+        expect(notifications.removed, isEmpty);
+      });
+
+      testWidgets('a replaced program notification keeps its expiry', (
+        tester,
+      ) async {
+        final (notifications, focus) = await open(tester);
+        notifications.replaced.add(program);
+        focus.report(viewing('@3'));
+        await tester.pumpAndSettle();
+        expect(notifications.removed, [bell, push]);
+        expect(_viewedTerminalNotifications, isEmpty);
       });
 
       testWidgets('a push that could not be read is tried again', (

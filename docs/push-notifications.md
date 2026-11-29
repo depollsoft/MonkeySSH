@@ -808,6 +808,9 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   `userInfo["p"]`; iOS lists and removes delivered pushes over the
   `xyz.depollsoft.monkeyssh/delivered_push_notifications` channel, because
   it shows a push under its collapse id, which only the host can derive. A
+  removal checks that the notification is still the one listed, so a newer
+  one that took its id stays. While a native chat covers the terminal, only
+  that chat's notifications are removed. A
   push the phone cannot open, a test push, an alert for another window of
   the session, and anything for a tmux window (its page does not report
   which window shows; the window bar clears its bells) stay. The app's own

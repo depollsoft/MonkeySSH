@@ -262,8 +262,9 @@ void registerDomainServicesLocalNotificationServiceTests() {
                       {'id': 'no-payload'},
                     ];
                   }
-                  removed.add((call.arguments as Map)['ids']);
-                  return null;
+                  final asked = (call.arguments as Map)['pushes'] as List;
+                  removed.add(asked);
+                  return [for (final push in asked) (push as Map)['id']];
                 });
           addTearDown(() {
             service.dispose();
@@ -283,17 +284,28 @@ void registerDomainServicesLocalNotificationServiceTests() {
               if (platform == TargetPlatform.iOS) (null, 'sealed-remote'),
             ],
           );
-          await service.removeDeliveredNotifications(delivered);
+          expect(
+            await service.removeDeliveredNotifications(delivered),
+            unorderedEquals(delivered),
+          );
           // Unlike clearWindowNotification, this removes a push too.
           expect(cancelled, [7, 9]);
+          // The payload goes along so a replacement is left alone.
           expect(removed, [
-            if (platform == TargetPlatform.iOS) ['collapse'],
+            if (platform == TargetPlatform.iOS)
+              [
+                {'id': 'collapse', 'p': 'sealed-remote'},
+              ],
           ]);
 
           // A newer notification that took the id meanwhile stays.
           showing = '{"type":"terminal-notification"}';
           cancelled.clear();
-          await service.removeDeliveredNotifications(delivered);
+          expect(
+            (await service.removeDeliveredNotifications(delivered))
+                .map((one) => one.payload),
+            isNot(contains(bell)),
+          );
           expect(cancelled, [7]);
         });
       }

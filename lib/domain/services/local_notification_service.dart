@@ -1105,18 +1105,20 @@ class LocalNotificationService {
     return delivered;
   }
 
-  /// Removes [notifications] from the system's list. Only for what the user
+  /// Removes [notifications] from the system's list and returns the ones it
+  /// removed: one replaced since it was listed stays. Only for what the user
   /// is looking at in the app: unlike [clearWindowNotification] this removes
   /// pushes too.
-  Future<void> removeDeliveredNotifications(
+  Future<List<DeliveredNotification>> removeDeliveredNotifications(
     Iterable<DeliveredNotification> notifications,
   ) async {
-    final remoteIds = <String>[];
+    final remote = <String, DeliveredNotification>{};
+    final removed = <DeliveredNotification>[];
     final removals = <Future<void>>[];
     for (final notification in notifications) {
       final id = notification._id;
       if (notification._remoteId case final String remoteId) {
-        remoteIds.add(remoteId);
+        remote[remoteId] = notification;
       } else if (id != null) {
         removals.add(
           _enqueueNotification(id, () async {
@@ -1126,6 +1128,7 @@ class LocalNotificationService {
               final active = await _plugin.getActiveNotifications();
               if (!active.any(notification._isStill)) return;
               await _plugin.cancel(id: id, tag: notification._tag);
+              removed.add(notification);
             } on MissingPluginException {
               // Widget and unit tests don't register notification plugins.
             } on PlatformException {
@@ -1135,12 +1138,21 @@ class LocalNotificationService {
         );
       }
     }
-    if (remoteIds.isNotEmpty) {
+    if (remote.isNotEmpty) {
       removals.add(() async {
         try {
-          await _deliveredPushChannel.invokeMethod<void>('remove', {
-            'ids': remoteIds,
-          });
+          final ids = await _deliveredPushChannel.invokeListMethod<String>(
+            'remove',
+            {
+              'pushes': [
+                for (final MapEntry(:key, :value) in remote.entries)
+                  {'id': key, 'p': value.pushPayload},
+              ],
+            },
+          );
+          removed.addAll([
+            for (final id in ids ?? const <String>[]) ?remote[id],
+          ]);
         } on MissingPluginException {
           // Widget and unit tests don't register the channel.
         } on PlatformException {
@@ -1149,6 +1161,7 @@ class LocalNotificationService {
       }());
     }
     await Future.wait(removals);
+    return removed;
   }
 
   final _notificationOperations = <int, Future<void>>{};

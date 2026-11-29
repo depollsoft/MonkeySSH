@@ -75,8 +75,8 @@ bool pushFocusShowsTarget(PushPageFocus focus, PushNavigationTarget target) {
   if (target.kind == PushEventKind.test || focus.hostId != target.hostId) {
     return false;
   }
-  if (target.bridgeId != null ||
-      (focus.bridgeId != null && target.kind != PushEventKind.alert)) {
+  // A chat covers its page's terminal, whose window the page still names.
+  if (target.bridgeId != null || focus.bridgeId != null) {
     final chat = pushNativeChat(focus.bridgeId, focus.acpSessionId);
     return chat != null &&
         chat.bridgeId == target.bridgeId &&
@@ -91,6 +91,13 @@ bool pushFocusShowsTarget(PushPageFocus focus, PushNavigationTarget target) {
 /// about, going by its tap [payload]. A tmux window is never matched: the
 /// page does not say which one it shows, and the window bar clears its bells.
 bool pushFocusShowsLocalNotification(PushPageFocus focus, String payload) {
+  if (AcpNotificationPayload.decode(payload) case final chat?) {
+    return chat.hostId == focus.hostId &&
+        chat.bridgeId == focus.bridgeId &&
+        chat.acpSessionId == focus.acpSessionId;
+  }
+  // A chat covers its page's terminal, whose window the page still names.
+  if (focus.bridgeId != null) return false;
   if (TmuxAlertNotificationPayload.decode(payload) case final alert?) {
     return alert.hostId == focus.hostId &&
         alert.windowId != null &&
@@ -109,11 +116,6 @@ bool pushFocusShowsLocalNotification(PushPageFocus focus, String payload) {
     return notice.tmuxWindowId != null &&
         notice.tmuxWindowId == focus.windowId &&
         notice.tmuxSessionName == focus.sessionName;
-  }
-  if (AcpNotificationPayload.decode(payload) case final chat?) {
-    return chat.hostId == focus.hostId &&
-        chat.bridgeId == focus.bridgeId &&
-        chat.acpSessionId == focus.acpSessionId;
   }
   return false;
 }
@@ -402,17 +404,19 @@ class _PushNotificationBridgeState
             notification,
       ];
       if (viewed.isEmpty) return;
-      // A program must not be told its notification still shows.
+      final removed = await notifications.removeDeliveredNotifications(viewed);
+      if (!mounted) return;
+      // A program must not be told its notification still shows. Only for
+      // what was removed: one replaced meanwhile keeps its own expiry.
       final closeTerminalNotification = ref.read(
         terminalNotificationViewedHandlerProvider,
       );
-      for (final notification in viewed) {
+      for (final notification in removed) {
         if (TerminalNotificationPayload.decode(notification.payload)
             case final notice?) {
           closeTerminalNotification(notice);
         }
       }
-      await notifications.removeDeliveredNotifications(viewed);
     } on Object {
       // Best effort: what could not be removed stays until the user clears
       // it.
@@ -428,7 +432,10 @@ class _PushNotificationBridgeState
       if (focus.hostId != target.hostId) return false;
       if (target.bridgeId != null ||
           (focus.bridgeId != null && target.kind != PushEventKind.alert)) {
-        return pushFocusShowsTarget(focus, target);
+        final chat = pushNativeChat(focus.bridgeId, focus.acpSessionId);
+        return chat != null &&
+            chat.bridgeId == target.bridgeId &&
+            chat.sessionRef == target.acpSessionRef;
       }
       if (target.hasWindow &&
           focus.sessionName != null &&
