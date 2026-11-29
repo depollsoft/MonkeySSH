@@ -127,13 +127,22 @@ typedef AcpChatNativePreviewChanged = void Function(
 @immutable
 class AcpChatScrollState {
   /// Creates a retained transcript position.
-  const AcpChatScrollState({required this.offset, required this.autoScroll});
+  const AcpChatScrollState({
+    required this.offset,
+    required this.autoScroll,
+    this.targetAtTop = false,
+  });
 
   /// Logical scroll offset from the top of the transcript.
   final double offset;
 
   /// Whether new output should continue following the bottom.
   final bool autoScroll;
+
+  /// Whether the transcript had placed a target (a search match, a prompt,
+  /// the unread divider, the first message) at its top, so a resize keeps
+  /// the top rather than the newest lines.
+  final bool targetAtTop;
 }
 
 /// Receives retained scroll state together with its originating session.
@@ -253,6 +262,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   late bool _autoScroll;
   late bool _showJumpToLatest;
+  late bool _targetAtTop = widget.initialScrollState?.targetAtTop ?? false;
   var _initialScrollSettled = false;
   var _initialScrollScheduled = false;
   Timer? _initialScrollSettleTimer;
@@ -708,7 +718,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     if (!_scroll.hasClients) return;
     widget.onScrollChanged?.call(
       _key,
-      AcpChatScrollState(offset: _scroll.offset, autoScroll: _autoScroll),
+      AcpChatScrollState(
+        offset: _scroll.offset,
+        autoScroll: _autoScroll,
+        targetAtTop: _targetAtTop,
+      ),
     );
   }
 
@@ -1928,8 +1942,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         )
       else
         NotificationListener<ScrollMetricsNotification>(
-          onNotification: (_) {
+          onNotification: (notification) {
             _scheduleAutoScroll();
+            // A resize moves the offset by correcting it, which notifies no
+            // scroll listener.
+            if (notification.depth == 0) _publishScrollState();
             return false;
           },
           child: NotificationListener<ScrollNotification>(
@@ -1977,6 +1994,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               },
               onCollapsedTranscriptsChanged: (ids) =>
                   _collapsedTranscripts = ids,
+              initialTargetAtTop: _targetAtTop,
+              onTargetAtTopChanged: (value) {
+                _targetAtTop = value;
+                _publishScrollState();
+              },
               onLastVisibleEntryChanged: (index, rowId) {
                 _lastVisibleEntryIndex = index;
                 _lastVisibleRowId = rowId;

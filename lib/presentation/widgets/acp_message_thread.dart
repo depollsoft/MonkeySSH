@@ -25,6 +25,7 @@ import 'acp_tool_call.dart';
 import 'acp_tool_call_group.dart';
 import 'acp_usage.dart';
 import 'acp_user_prompt.dart';
+import 'viewport_end_anchored_scroll_physics.dart';
 
 export 'acp_thread_projection.dart' show acpUserPromptSummary;
 
@@ -195,6 +196,8 @@ class AcpMessageThread extends StatefulWidget {
     this.onLastVisibleEntryChanged,
     this.onCollapsedTranscriptsChanged,
     this.childNavigation,
+    this.initialTargetAtTop = false,
+    this.onTargetAtTopChanged,
   });
 
   /// The ordered timeline entries to render.
@@ -280,6 +283,17 @@ class AcpMessageThread extends StatefulWidget {
   final void Function(int entryIndex, String rowEntryId)?
   onLastVisibleEntryChanged;
 
+  /// Whether a target the thread placed at the top of the viewport (a search
+  /// match, a prompt, the unread divider, the first message) was still there
+  /// when an earlier thread for this conversation unmounted. A resize then
+  /// keeps the top instead of the end.
+  final bool initialTargetAtTop;
+
+  /// Reports when a target is placed at the top of the viewport, or the
+  /// reader scrolls away from it, so an owner can restore it with
+  /// [initialTargetAtTop]. It can be called during a build.
+  final ValueChanged<bool>? onTargetAtTopChanged;
+
   @override
   State<AcpMessageThread> createState() => _AcpMessageThreadState();
 }
@@ -307,6 +321,13 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   bool _stickyUpdateScheduled = false;
   bool _tailAnchorScheduled = false;
   bool _userOwnsScrollPosition = false;
+
+  /// Whether the thread last scrolled a target to the top of the viewport
+  /// (a search match, a prompt, the unread divider, the first message). A
+  /// resize then keeps the top, so the target stays in view, until the
+  /// reader scrolls or follows the live tail again.
+  late bool _targetAtViewportTop =
+      widget.initialTargetAtTop && !widget.followTail;
   int _tailAnchorAttempts = 0;
   int _tailAnchorStableFrames = 0;
   double? _lastTailMaxExtent;
@@ -340,6 +361,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _syncThreadChildren();
     if (!oldWidget.followTail && widget.followTail) {
       _userOwnsScrollPosition = false;
+      _setTargetAtViewportTop(false);
     }
     if (oldWidget.controller != widget.controller) {
       (oldWidget.controller ?? _ownedController)?.removeListener(
@@ -437,15 +459,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         return;
       }
       widget.onStickyPromptTap?.call();
-      await _scrollEntryIntoView(divider.entryIndex);
       // Leave room for the pinned prompt summary above the divider.
-      if (!mounted || !_controller.hasClients) return;
-      final position = _controller.position;
-      final target = (position.pixels - _unreadDividerTopInset).clamp(
-        position.minScrollExtent,
-        position.maxScrollExtent,
+      await _scrollEntryIntoView(
+        divider.entryIndex,
+        topInset: _unreadDividerTopInset,
       );
-      if ((target - position.pixels).abs() >= 1) _controller.jumpTo(target);
       if (!mounted || !MediaQuery.supportsAnnounceOf(context)) return;
       unawaited(
         SemanticsService.sendAnnouncement(
@@ -628,6 +646,14 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _tailAnchorAttempts += 1;
       if (_tailAnchorStableFrames < 2) _scheduleTailAnchor();
     });
+  }
+
+  bool _anchorsViewportEnd() => !_targetAtViewportTop;
+
+  void _setTargetAtViewportTop(bool value) {
+    if (_targetAtViewportTop == value) return;
+    _targetAtViewportTop = value;
+    widget.onTargetAtTopChanged?.call(value);
   }
 
   void _scheduleStickyUpdate() {
@@ -843,6 +869,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   void _revealEarlierMessagesFromButton() {
     if (!_hasEarlierTranscript) return;
     widget.onStickyPromptTap?.call();
+    _setTargetAtViewportTop(true);
     // A button promises navigation, not an invisible anchor-preserving prepend.
     // Cancel any pending automatic page and expose the newly materialized
     // history at the top of the viewport immediately.
@@ -953,6 +980,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _searchRevealGeneration++;
       _searchRevealSeeking = false;
       _userOwnsScrollPosition = true;
+      _setTargetAtViewportTop(false);
       _earlierTranscriptAnchorGeneration += 1;
       _earlierTranscriptLoadScheduled = false;
       _showPromptNavigation();
@@ -974,6 +1002,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     if (!_controller.hasClients) return;
     _showPromptNavigation();
     widget.onStickyPromptTap?.call();
+    _setTargetAtViewportTop(true);
     if (_hasEarlierTranscript) {
       setState(_revealEarlierTranscriptPage);
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1238,6 +1267,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       }
     }
     widget.onStickyPromptTap?.call();
+    _setTargetAtViewportTop(true);
     if (absoluteTarget < _renderStartChildIndex) {
       setState(() => _renderStartChildIndex = absoluteTarget);
       await WidgetsBinding.instance.endOfFrame;
@@ -1278,11 +1308,16 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             return;
           }
           final viewport = RenderAbstractViewport.of(child);
-          final destination =
-              (viewport.getOffsetToReveal(child, 0).offset - topInset).clamp(
-                position.minScrollExtent,
-                position.maxScrollExtent,
-              );
+          final reveal = viewport.getOffsetToReveal(child, 0).offset - topInset;
+          final destination = reveal.clamp(
+            position.minScrollExtent,
+            position.maxScrollExtent,
+          );
+          // A target too near the end to reach the top leaves the view at
+          // the end, where a resize keeps the newest lines.
+          if (reveal > position.maxScrollExtent + 0.5) {
+            _setTargetAtViewportTop(false);
+          }
           if (reduceMotion) {
             _controller.jumpTo(destination);
           } else {
@@ -1682,7 +1717,21 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                 builder: (context, constraints) => CustomScrollView(
                   controller: _controller,
                   shrinkWrap: widget.shrinkWrap,
-                  physics: widget.physics,
+                  // The keyboard or a panel opening below the thread pushes
+                  // its newest lines up instead of covering them. A
+                  // shrink-wrapped thread's viewport grows with its content,
+                  // so it keeps the plain physics.
+                  physics: widget.shrinkWrap
+                      ? widget.physics
+                      : ViewportEndAnchoredScrollPhysics(
+                          parent: widget.physics,
+                          anchorsEnd: _anchorsViewportEnd,
+                          // The keyboard closing pulled the view back to the
+                          // content's end, moving the target down from the
+                          // top: the end is what to keep from then on.
+                          onStartDisplaced: () =>
+                              _setTargetAtViewportTop(false),
+                        ),
                   semanticChildCount: visibleTranscriptChildCount,
                   slivers: [
                     SliverPadding(

@@ -2,6 +2,7 @@
 
 import 'dart:typed_data';
 
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
@@ -19,6 +20,7 @@ import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call_group.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
 import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
+import 'package:monkeyssh/presentation/widgets/viewport_end_anchored_scroll_physics.dart';
 
 import '../helpers/tap_selectable_text.dart';
 
@@ -671,6 +673,507 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a resize keeps the end of the viewport, new content the start', (
+    tester,
+  ) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    final height = ValueNotifier<double>(600);
+    addTearDown(height.dispose);
+    List<AcpTimelineEntry> entries(int count) => [
+      for (var index = 0; index < count; index++)
+        AcpStatusEntry(id: 'resize-status-$index', message: 'status $index'),
+    ];
+    var shown = entries(40);
+    late StateSetter setEntries;
+    await tester.pumpWidget(
+      wrap(
+        StatefulBuilder(
+          builder: (context, setState) {
+            setEntries = setState;
+            return ValueListenableBuilder<double>(
+              valueListenable: height,
+              builder: (_, value, _) => Align(
+                alignment: Alignment.topCenter,
+                child: SizedBox(
+                  height: value,
+                  child: AcpMessageThread(
+                    controller: controller,
+                    entries: shown,
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+    await tester.pump();
+    final position = controller.position;
+    // The first jump lays out the end, which settles the lazy list's
+    // estimated extent.
+    position.jumpTo(position.maxScrollExtent);
+    await tester.pump();
+    position.jumpTo(position.maxScrollExtent - 30);
+    await tester.pump();
+    final fromEnd = position.maxScrollExtent - position.pixels;
+    expect(fromEnd, closeTo(30, 0.01));
+
+    // Taking room from the viewport, as the keyboard does, moves the lines
+    // at its end up with the edge in the same frame.
+    for (final value in [560.0, 450.0, 300.0]) {
+      height.value = value;
+      await tester.pump();
+      expect(position.maxScrollExtent - position.pixels, closeTo(fromEnd, 1));
+    }
+    // Giving it back brings them down again.
+    height.value = 600;
+    await tester.pump();
+    expect(position.maxScrollExtent - position.pixels, closeTo(fromEnd, 1));
+
+    // Output appended below the viewport moves nothing on screen.
+    final pixels = position.pixels;
+    setEntries(() => shown = entries(44));
+    await tester.pump();
+    expect(position.pixels, pixels);
+    expect(position.maxScrollExtent - position.pixels, greaterThan(fromEnd));
+
+    // Content shorter than the viewport stays at the start.
+    setEntries(() => shown = entries(2));
+    await tester.pump();
+    height.value = 200;
+    await tester.pump();
+    expect(position.pixels, position.minScrollExtent);
+  });
+
+  testWidgets('a resize mid-history moves the end once while the lazy '
+      'extent changes', (tester) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    final height = ValueNotifier<double>(600);
+    addTearDown(height.dispose);
+    // Rows of very different heights make the lazy list re-estimate its
+    // extent whenever a different set of them is laid out.
+    final entries = [
+      for (var index = 0; index < 120; index++)
+        AcpStatusEntry(
+          id: 'mixed-$index',
+          message: List.filled(1 + index * 7 % 9, 'status $index').join('\n'),
+        ),
+    ];
+    await tester.pumpWidget(
+      wrap(
+        ValueListenableBuilder<double>(
+          valueListenable: height,
+          builder: (_, value, _) => Align(
+            alignment: Alignment.topCenter,
+            child: SizedBox(
+              height: value,
+              child: AcpMessageThread(controller: controller, entries: entries),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    controller.jumpTo(controller.position.maxScrollExtent / 2);
+    await tester.pump();
+    await tester.pump();
+
+    final viewport = find.byType(CustomScrollView);
+    // A row in the bottom 250 points, which still fit after the resize.
+    final bottom = tester.getRect(viewport).bottom;
+    final row =
+        [
+          for (var index = 0; index < entries.length; index++)
+            find.byKey(ValueKey('mixed-$index')),
+        ].lastWhere((row) {
+          if (row.evaluate().isEmpty) return false;
+          final rect = tester.getRect(row);
+          return rect.top > bottom - 250 && rect.bottom < bottom;
+        });
+    final fromBottom = bottom - tester.getRect(row).bottom;
+
+    height.value = 300;
+    await tester.pump();
+    expect(row, findsOneWidget);
+    expect(
+      tester.getRect(viewport).bottom - tester.getRect(row).bottom,
+      closeTo(fromBottom, 1),
+    );
+  });
+
+  testWidgets('a resize keeps a target the thread placed at the top', (
+    tester,
+  ) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    final height = ValueNotifier<double>(600);
+    addTearDown(height.dispose);
+    final entries = [
+      for (var index = 0; index < 60; index++)
+        AcpStatusEntry(id: 'top-status-$index', message: 'status $index'),
+    ];
+    await tester.pumpWidget(
+      wrap(
+        ValueListenableBuilder<double>(
+          valueListenable: height,
+          builder: (_, value, _) => Align(
+            alignment: Alignment.topCenter,
+            child: SizedBox(
+              height: value,
+              child: AcpMessageThread(
+                controller: controller,
+                entries: entries,
+                searchFocus: const AcpThreadSearchFocus(
+                  entryIndex: 20,
+                  childKey: 'top-status-20',
+                  entryId: 'top-status-20',
+                  serial: 1,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final match = find.byKey(const ValueKey('top-status-20'));
+    final top = tester.getRect(match).top;
+
+    // The composer coming back below a search match, or the keyboard,
+    // leaves the match where search put it.
+    height.value = 300;
+    await tester.pump();
+    expect(tester.getRect(match).top, closeTo(top, 0.01));
+
+    // Once the reader scrolls, a resize keeps the end again.
+    await tester.drag(find.byType(AcpMessageThread), const Offset(0, -40));
+    await tester.pumpAndSettle();
+    final position = controller.position;
+    final fromEnd = position.maxScrollExtent - position.pixels;
+    height.value = 200;
+    await tester.pump();
+    expect(position.maxScrollExtent - position.pixels, closeTo(fromEnd, 1));
+  });
+
+  testWidgets('a resize keeps a search match near the end at the end', (
+    tester,
+  ) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    final height = ValueNotifier<double>(600);
+    addTearDown(height.dispose);
+    await tester.pumpWidget(
+      wrap(
+        ValueListenableBuilder<double>(
+          valueListenable: height,
+          builder: (_, value, _) => Align(
+            alignment: Alignment.topCenter,
+            child: SizedBox(
+              height: value,
+              child: AcpMessageThread(
+                controller: controller,
+                entries: [
+                  for (var index = 0; index < 60; index++)
+                    AcpStatusEntry(
+                      id: 'end-status-$index',
+                      message: 'status $index',
+                    ),
+                ],
+                // Too near the end to reach the top, so the reveal stops at
+                // the end.
+                searchFocus: const AcpThreadSearchFocus(
+                  entryIndex: 58,
+                  childKey: 'end-status-58',
+                  entryId: 'end-status-58',
+                  serial: 1,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final position = controller.position;
+    expect(position.pixels, closeTo(position.maxScrollExtent, 0.5));
+
+    height.value = 300;
+    await tester.pump();
+    expect(position.pixels, closeTo(position.maxScrollExtent, 0.5));
+    expect(find.byKey(const ValueKey('end-status-59')), findsOneWidget);
+  });
+
+  testWidgets('a resize keeps the end after the offset jumped since the last '
+      'layout', (tester) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    final height = ValueNotifier<double>(600);
+    addTearDown(height.dispose);
+    var count = 40;
+    late StateSetter setEntries;
+    await tester.pumpWidget(
+      wrap(
+        StatefulBuilder(
+          builder: (context, setState) {
+            setEntries = setState;
+            return ValueListenableBuilder<double>(
+              valueListenable: height,
+              builder: (_, value, _) => Align(
+                alignment: Alignment.topCenter,
+                child: SizedBox(
+                  height: value,
+                  child: AcpMessageThread(
+                    controller: controller,
+                    entries: [
+                      for (var index = 0; index < count; index++)
+                        AcpStatusEntry(
+                          id: 'jump-status-$index',
+                          message: 'status $index',
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+    await tester.pump();
+    final position = controller.position;
+    position.jumpTo(position.maxScrollExtent);
+    await tester.pump();
+
+    // Output streams in while the keyboard rises, and each frame the chat's
+    // tail follow jumps to the end after layout, so every resize finds the
+    // offset moved since the layout before it.
+    for (final value in [540.0, 480.0, 420.0, 360.0]) {
+      setEntries(() => count += 1);
+      await tester.pump();
+      position.jumpTo(position.maxScrollExtent);
+      height.value = value;
+      await tester.pump();
+      expect(position.pixels, closeTo(position.maxScrollExtent, 0.5));
+    }
+  });
+
+  testWidgets('a target the keyboard closing moved off the top gives the '
+      'end back', (tester) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    // The keyboard is up.
+    final height = ValueNotifier<double>(250);
+    addTearDown(height.dispose);
+    final entries = [
+      for (var index = 0; index < 60; index++)
+        AcpStatusEntry(id: 'close-status-$index', message: 'status $index'),
+    ];
+    Future<void> reveal(int index) async {
+      await tester.pumpWidget(
+        wrap(
+          ValueListenableBuilder<double>(
+            valueListenable: height,
+            builder: (_, value, _) => Align(
+              alignment: Alignment.topCenter,
+              child: SizedBox(
+                height: value,
+                child: AcpMessageThread(
+                  controller: controller,
+                  entries: entries,
+                  searchFocus: AcpThreadSearchFocus(
+                    entryIndex: index,
+                    childKey: 'close-status-$index',
+                    entryId: 'close-status-$index',
+                    serial: index,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    // A match that reaches the top with the keyboard up, but sits too near
+    // the end to stay there once the keyboard closes.
+    int? found;
+    for (var index = entries.length - 1; index > 0; index--) {
+      await reveal(index);
+      final position = controller.position;
+      final max = position.maxScrollExtent;
+      if (position.pixels < max - 1 && position.pixels > max - 349) {
+        found = index;
+        break;
+      }
+    }
+    expect(found, isNotNull);
+    final position = controller.position;
+
+    // Closing the keyboard pulls the view back to the content's end...
+    height.value = 600;
+    await tester.pump();
+    expect(position.pixels, closeTo(position.maxScrollExtent, 0.5));
+    // ...so reopening it keeps the end, rather than the offset that left the
+    // match below the shorter viewport.
+    height.value = 250;
+    await tester.pump();
+    expect(position.pixels, closeTo(position.maxScrollExtent, 0.5));
+  });
+
+  testWidgets('a resize keeps an unread divider the jump put at the top', (
+    tester,
+  ) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    final height = ValueNotifier<double>(600);
+    addTearDown(height.dispose);
+    final entries = [
+      for (var index = 0; index < 60; index++)
+        AcpStatusEntry(id: 'unread-status-$index', message: 'status $index'),
+    ];
+    Future<void> pumpThread(int dividerIndex, int jumpSerial) =>
+        tester.pumpWidget(
+          wrap(
+            ValueListenableBuilder<double>(
+              valueListenable: height,
+              builder: (_, value, _) => Align(
+                alignment: Alignment.topCenter,
+                child: SizedBox(
+                  height: value,
+                  child: AcpMessageThread(
+                    controller: controller,
+                    entries: entries,
+                    unreadDivider: AcpThreadUnreadDivider(
+                      entryIndex: dividerIndex,
+                      earlierHistoryUnavailable: false,
+                    ),
+                    unreadJumpSerial: jumpSerial,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+    final divider = find.byKey(const ValueKey('acp-unread-divider'));
+    // A divider just short of the end: it reaches the top only together
+    // with the room the jump leaves above it.
+    int? dividerIndex;
+    for (var index = entries.length - 1; index > 0; index--) {
+      await pumpThread(index, 0);
+      await tester.pump();
+      controller.jumpTo(controller.position.maxScrollExtent);
+      await tester.pump();
+      // The jump reveals the divider's whole row in the list.
+      var row = tester.renderObject(divider);
+      while (row.parent is! RenderSliverMultiBoxAdaptor) {
+        row = row.parent!;
+      }
+      final reveal = RenderAbstractViewport.of(row)
+          .getOffsetToReveal(row, 0)
+          .offset;
+      final max = controller.position.maxScrollExtent;
+      if (reveal > max + 1 && reveal - 44 < max - 1) {
+        dividerIndex = index;
+        break;
+      }
+    }
+    expect(dividerIndex, isNotNull);
+
+    await pumpThread(dividerIndex!, 1);
+    await tester.pumpAndSettle();
+    final top = tester.getRect(divider).top;
+    expect(
+      top - tester.getRect(find.byType(CustomScrollView)).top,
+      lessThan(60),
+    );
+
+    height.value = 300;
+    await tester.pump();
+    expect(tester.getRect(divider).top, closeTo(top, 0.01));
+  });
+
+  test('viewport-end anchoring anchors a resize once and leaves an animating '
+      'or overscrolled position to the parent physics', () {
+    const physics = ViewportEndAnchoredScrollPhysics();
+    FixedScrollMetrics metrics({
+      required double pixels,
+      double viewport = 300,
+      double max = 700,
+    }) => FixedScrollMetrics(
+      minScrollExtent: 0,
+      maxScrollExtent: max,
+      pixels: pixels,
+      viewportDimension: viewport,
+      axisDirection: AxisDirection.down,
+      devicePixelRatio: 1,
+    );
+    double adjust(
+      FixedScrollMetrics oldPosition,
+      FixedScrollMetrics newPosition, {
+      bool isScrolling = false,
+      double velocity = 0,
+    }) => physics.adjustPositionForNewDimensions(
+      oldPosition: oldPosition,
+      newPosition: newPosition,
+      isScrolling: isScrolling || velocity != 0,
+      velocity: velocity,
+    );
+    FixedScrollMetrics atEnd() => metrics(pixels: 500, viewport: 500, max: 500);
+
+    final settled = atEnd();
+    expect(adjust(settled, metrics(pixels: 500)), 700);
+    // A retry of that layout reports the same old metrics: the offset holds
+    // the lost height already, and only stays within the new extents.
+    expect(adjust(settled, metrics(pixels: 704, max: 710)), 704);
+    expect(adjust(settled, metrics(pixels: 704, max: 690)), 690);
+    // A jump since the last layout moved the offset: anchor from there.
+    expect(
+      adjust(
+        metrics(pixels: 400, viewport: 500, max: 500),
+        metrics(pixels: 500),
+      ),
+      700,
+    );
+    expect(adjust(atEnd(), metrics(pixels: 500), velocity: 900), 500);
+    expect(
+      adjust(
+        metrics(pixels: 0, viewport: 500, max: 500),
+        metrics(pixels: -20),
+        isScrolling: true,
+      ),
+      -20,
+      reason: 'a drag pulled past the start keeps its overscroll',
+    );
+    // At rest, a sliver's correction may have moved the offset past the
+    // last layout's end; the resize is still anchored from there.
+    expect(
+      adjust(
+        metrics(pixels: 400, viewport: 500, max: 500),
+        metrics(pixels: 1150, max: 1600),
+      ),
+      1350,
+    );
+    expect(
+      adjust(
+        metrics(pixels: 540, viewport: 500, max: 500),
+        metrics(pixels: 540),
+      ),
+      540,
+      reason: 'an overscrolled position springs back on its own',
+    );
+    expect(
+      adjust(
+        metrics(pixels: 100, viewport: 500, max: 500),
+        metrics(pixels: 100, viewport: 900, max: 100),
+      ),
+      0,
+      reason: 'a grown viewport clamps to the start',
+    );
   });
 
   testWidgets('preserves loaded history until new followed content arrives', (

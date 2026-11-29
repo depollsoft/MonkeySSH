@@ -1,0 +1,112 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
+
+/// Scroll physics that keep the content at the end of the viewport where it
+/// is when the viewport itself grows or shrinks.
+///
+/// A chat transcript reads from its end. When the keyboard, a panel or a
+/// banner takes room from the viewport, the newest lines move with that edge
+/// instead of disappearing behind it, and they come back down when the room
+/// returns, as in a reversed list. Changes in the content's extent still keep
+/// the start of the viewport, so output appended below it does not move what
+/// the reader sees.
+///
+/// The parent physics decide instead when [anchorsEnd] returns false, while
+/// a drag, fling or animation is moving the position, and when it is out of
+/// range (overscrolled, or springing back).
+class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
+  /// Creates physics that anchor the end of the viewport, on top of [parent].
+  const ViewportEndAnchoredScrollPhysics({
+    super.parent,
+    this.anchorsEnd,
+    this.onStartDisplaced,
+  });
+
+  /// Whether to anchor the end of the viewport now. Null always anchors it.
+  ///
+  /// It is read at each resize, so it can follow state the physics do not
+  /// own, such as a target placed at the top of the viewport.
+  final ValueGetter<bool>? anchorsEnd;
+
+  /// Called when a resize that keeps the start (because [anchorsEnd] returned
+  /// false) cannot: the viewport grew past the content's end, so the offset
+  /// moves back and what was at the top moves down. The view then ends at the
+  /// content's end. It is called during layout.
+  final VoidCallback? onStartDisplaced;
+
+  @override
+  ViewportEndAnchoredScrollPhysics applyTo(ScrollPhysics? ancestor) =>
+      ViewportEndAnchoredScrollPhysics(
+        parent: buildParent(ancestor),
+        anchorsEnd: anchorsEnd,
+        onStartDisplaced: onStartDisplaced,
+      );
+
+  @override
+  double adjustPositionForNewDimensions({
+    required ScrollMetrics oldPosition,
+    required ScrollMetrics newPosition,
+    required bool isScrolling,
+    required double velocity,
+  }) {
+    if (_resolvedFor[oldPosition] ?? false) {
+      // A retry of the layout this resize was resolved in, which a lazy
+      // list's new extent estimate or a sliver's offset correction causes.
+      // The offset already holds the lost height, or the start was
+      // displaced; adjusting again would jump past the lines kept.
+      return clampDouble(
+        newPosition.pixels,
+        newPosition.minScrollExtent,
+        newPosition.maxScrollExtent,
+      );
+    }
+    final lost = oldPosition.viewportDimension - newPosition.viewportDimension;
+    // A drag, fling or animation in progress owns the offset: a drag
+    // reports no velocity, and may have pulled the offset past an edge.
+    if (isScrolling ||
+        velocity != 0 ||
+        lost.abs() <= precisionErrorTolerance ||
+        oldPosition.outOfRange ||
+        oldPosition.axis != newPosition.axis) {
+      return super.adjustPositionForNewDimensions(
+        oldPosition: oldPosition,
+        newPosition: newPosition,
+        isScrolling: isScrolling,
+        velocity: velocity,
+      );
+    }
+    if (!(anchorsEnd?.call() ?? true)) {
+      if (lost < 0 &&
+          newPosition.pixels >
+              newPosition.maxScrollExtent + precisionErrorTolerance) {
+        _resolvedFor[oldPosition] = true;
+        onStartDisplaced?.call();
+      }
+      return super.adjustPositionForNewDimensions(
+        oldPosition: oldPosition,
+        newPosition: newPosition,
+        isScrolling: isScrolling,
+        velocity: velocity,
+      );
+    }
+    _resolvedFor[oldPosition] = true;
+    // Relative to the current offset, which a jump since the last layout or
+    // a sliver's correction earlier in this one may have moved.
+    return clampDouble(
+      newPosition.pixels + lost,
+      newPosition.minScrollExtent,
+      newPosition.maxScrollExtent,
+    );
+  }
+
+  /// The old metrics each resize has been resolved for: anchored at the end,
+  /// or found to displace the start.
+  ///
+  /// A scroll position reports the metrics of its last completed layout as
+  /// the old position, the same object for every retry of a layout. A
+  /// completed layout that resolved a resize changes the metrics, since the
+  /// viewport's extent inside the content changed with its height, so the
+  /// position records a new object. A resize is thus resolved once however
+  /// often its layout runs, and the next resize is resolved again.
+  static final Expando<bool> _resolvedFor = Expando('resolvedFor');
+}

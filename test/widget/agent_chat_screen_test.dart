@@ -2,9 +2,9 @@
 
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -74,6 +74,7 @@ Widget _wrap(
   AcpChatAttachmentActionsBuilder? attachmentActionsBuilder,
   EdgeInsets mediaPadding = EdgeInsets.zero,
   EdgeInsets mediaViewInsets = EdgeInsets.zero,
+  ValueListenable<double>? keyboardInset,
   List<Override> overrides = const [],
 }) {
   final ssh = MockSshService();
@@ -90,6 +91,45 @@ Widget _wrap(
   );
   when(() => launchPreferences.getPreferencesForHost(any()))
       .thenAnswer((_) async => const HostCliLaunchPreferences());
+  Widget chat = AgentChatScreen(
+    hostId: key.hostId,
+    providerId: key.providerId,
+    bridgeId: key.bridgeId,
+    acpSessionId: key.acpSessionId,
+    attachmentActionsBuilder:
+        attachmentActionsBuilder ??
+        (_, _) => const AcpComposerAttachmentActions(),
+    embedded: embedded,
+    connectOnMount: connectOnMount,
+    preferredFontSize: preferredFontSize,
+    preferredFontFamily: preferredFontFamily,
+    onFontSizeCommitted: onFontSizeCommitted,
+    onPreviewChanged: onPreviewChanged,
+    onNativePreviewChanged: onNativePreviewChanged,
+    initialScrollState: initialScrollState,
+    onScrollChanged: onScrollChanged,
+    onSessionChanged: onSessionChanged,
+  );
+  // An embedded chat leaves the keyboard to the terminal screen, whose
+  // Scaffold shrinks the chat above it.
+  if (embedded && keyboardInset != null) chat = Scaffold(body: chat);
+
+  Widget media(EdgeInsets viewInsets) => MediaQuery(
+    data: MediaQueryData(
+      size: size,
+      padding: EdgeInsets.fromLTRB(
+        mediaPadding.left,
+        mediaPadding.top,
+        mediaPadding.right,
+        (mediaPadding.bottom - viewInsets.bottom).clamp(0, double.infinity),
+      ),
+      viewPadding: mediaPadding,
+      viewInsets: viewInsets,
+    ),
+    // The app installs this guard above its navigator.
+    child: PlatformKeyboardInsetMediaQuery(child: chat),
+  );
+
   return ProviderScope(
     overrides: [
       acpSessionManagerProvider.overrideWithValue(manager),
@@ -100,44 +140,12 @@ Widget _wrap(
       ...overrides,
     ],
     child: MaterialApp(
-      home: MediaQuery(
-        data: MediaQueryData(
-          size: size,
-          padding: EdgeInsets.fromLTRB(
-            mediaPadding.left,
-            mediaPadding.top,
-            mediaPadding.right,
-            (mediaPadding.bottom - mediaViewInsets.bottom).clamp(
-              0,
-              double.infinity,
+      home: keyboardInset == null
+          ? media(mediaViewInsets)
+          : ValueListenableBuilder<double>(
+              valueListenable: keyboardInset,
+              builder: (_, inset, _) => media(EdgeInsets.only(bottom: inset)),
             ),
-          ),
-          viewPadding: mediaPadding,
-          viewInsets: mediaViewInsets,
-        ),
-        // The app installs this guard above its navigator.
-        child: PlatformKeyboardInsetMediaQuery(
-          child: AgentChatScreen(
-            hostId: key.hostId,
-            providerId: key.providerId,
-            bridgeId: key.bridgeId,
-            acpSessionId: key.acpSessionId,
-            attachmentActionsBuilder:
-                attachmentActionsBuilder ??
-                (_, _) => const AcpComposerAttachmentActions(),
-            embedded: embedded,
-            connectOnMount: connectOnMount,
-            preferredFontSize: preferredFontSize,
-            preferredFontFamily: preferredFontFamily,
-            onFontSizeCommitted: onFontSizeCommitted,
-            onPreviewChanged: onPreviewChanged,
-            onNativePreviewChanged: onNativePreviewChanged,
-            initialScrollState: initialScrollState,
-            onScrollChanged: onScrollChanged,
-            onSessionChanged: onSessionChanged,
-          ),
-        ),
-      ),
     ),
   );
 }
@@ -2347,6 +2355,95 @@ void main() {
     expect(findTooltip('Jump to latest'), findsOneWidget);
   });
 
+  group('the keyboard pushes the transcript up', () {
+    Future<ScrollPosition> pumpChat(
+      WidgetTester tester,
+      ValueListenable<double> keyboardInset, {
+      required bool embedded,
+    }) async {
+      final manager = FakeAcpSessionManager(
+        sessions: [
+          fakeAcpSession(
+            timeline: AcpTimeline(
+              entries: [
+                for (var index = 0; index < 30; index++)
+                  AcpMessageEntry(
+                    order: index,
+                    role: AcpMessageRole.agent,
+                    messageId: 'message-$index',
+                    content: [AcpTextContent('Response line $index ' * 4)],
+                  ),
+              ],
+            ),
+          ),
+        ],
+      );
+      await tester.pumpWidget(
+        _wrap(manager, embedded: embedded, keyboardInset: keyboardInset),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump();
+      final scrollable = find.descendant(
+        of: find.byType(AcpMessageThread),
+        matching: find.byType(Scrollable),
+      );
+      return tester.state<ScrollableState>(scrollable.first).position;
+    }
+
+    for (final embedded in [false, true]) {
+      final where = embedded ? 'in a native window' : 'on its own screen';
+
+      testWidgets('$where while it follows the newest output', (tester) async {
+        final inset = ValueNotifier<double>(0);
+        addTearDown(inset.dispose);
+        final position = await pumpChat(tester, inset, embedded: embedded);
+        expect(position.pixels, closeTo(position.maxScrollExtent, 1));
+
+        final newest = find
+            .textContaining('Response line 29', findRichText: true)
+            .last;
+        for (var step = 1; step <= 10; step++) {
+          inset.value = step * 30.0;
+          await tester.pump(const Duration(milliseconds: 16));
+          // Each frame of the keyboard's rise already lays the newest line
+          // out above the composer, rather than a frame later.
+          expect(
+            tester.getRect(newest).bottom,
+            lessThanOrEqualTo(tester.getRect(find.byType(AcpComposer)).top),
+          );
+        }
+      });
+
+      testWidgets('$where after the reader left the live tail', (tester) async {
+        final inset = ValueNotifier<double>(0);
+        addTearDown(inset.dispose);
+        final position = await pumpChat(tester, inset, embedded: embedded);
+        await tester.drag(find.byType(AcpMessageThread), const Offset(0, 40));
+        await tester.pumpAndSettle();
+        expect(findTooltip('Jump to latest'), findsOneWidget);
+        final fromEnd = position.maxScrollExtent - position.pixels;
+        expect(fromEnd, greaterThan(10));
+
+        for (var step = 1; step <= 10; step++) {
+          inset.value = step * 30.0;
+          await tester.pump(const Duration(milliseconds: 16));
+          expect(
+            position.maxScrollExtent - position.pixels,
+            closeTo(fromEnd, 0.5),
+          );
+        }
+        // Closing the keyboard brings the same lines back down.
+        inset.value = 0;
+        await tester.pump();
+        expect(
+          position.maxScrollExtent - position.pixels,
+          closeTo(fromEnd, 0.5),
+        );
+      });
+    }
+  });
+
   testWidgets('embedded long conversation mounts only its recent tail', (
     tester,
   ) async {
@@ -2441,6 +2538,69 @@ void main() {
     );
     expect(restoredPosition.pixels, closeTo(clampedOffset, 1));
     expect(findTooltip('Jump to latest'), findsOneWidget);
+  });
+
+  testWidgets('a native window remounted on a top target keeps it through '
+      'the keyboard', (tester) async {
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(
+          timeline: AcpTimeline(
+            entries: [
+              for (var index = 0; index < 40; index++)
+                AcpMessageEntry(
+                  order: index,
+                  role: AcpMessageRole.agent,
+                  messageId: 'top-$index',
+                  content: [AcpTextContent('Top response $index ' * 5)],
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+    final inset = ValueNotifier<double>(0);
+    addTearDown(inset.dispose);
+    AcpChatScrollState? retained;
+    Widget chat() => _wrap(
+      manager,
+      embedded: true,
+      keyboardInset: inset,
+      initialScrollState: retained,
+      onScrollChanged: (_, state) => retained = state,
+    );
+    ScrollPosition position() => tester
+        .state<ScrollableState>(
+          find
+              .descendant(
+                of: find.byType(AcpMessageThread),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        )
+        .position;
+    await tester.pumpWidget(chat());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.drag(find.byType(AcpMessageThread), const Offset(0, 300));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(findTooltip('Scroll to top'));
+    await tester.pumpAndSettle();
+    expect(position().pixels, closeTo(position().minScrollExtent, 1));
+    expect(retained?.targetAtTop, isTrue);
+
+    // Switching native windows unmounts the chat; coming back restores it.
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    await tester.pumpWidget(chat());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    final top = position().pixels;
+    expect(top, closeTo(position().minScrollExtent, 1));
+
+    inset.value = 300;
+    await tester.pump();
+    expect(position().pixels, closeTo(top, 0.5));
   });
 
   testWidgets('remote selection adds a visible composer attachment', (
