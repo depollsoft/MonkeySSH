@@ -3,9 +3,9 @@
 import 'dart:async' show Completer;
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/services/acp_concurrency_policy.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/widgets/acp_concurrency_choice.dart';
 
 import '../support/fake_acp_session_manager.dart';

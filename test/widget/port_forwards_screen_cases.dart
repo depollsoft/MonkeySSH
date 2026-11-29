@@ -5,18 +5,19 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/routes.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/port_forward_repository.dart';
 import 'package:monkeyssh/domain/services/socks_browser_proxy_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/screens/port_forward_browser_screen.dart';
 import 'package:monkeyssh/presentation/screens/port_forwards_screen.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
+import '../helpers/tooltip_finder.dart';
 
 PortForward _buildPortForward({
   required int id,
@@ -112,7 +113,7 @@ void registerWidgetPortForwardsScreenTests() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 100));
 
-        expect(find.byTooltip('Open in app browser'), findsOneWidget);
+        expect(findTooltip('Open in app browser'), findsOneWidget);
       });
 
       testWidgets('opens SOCKS forwards in the routed browser', (tester) async {
@@ -166,7 +167,7 @@ void registerWidgetPortForwardsScreenTests() {
 
         expect(find.text('SOCKS'), findsOneWidget);
         expect(find.textContaining('D 127.0.0.1:8080'), findsOneWidget);
-        await tester.tap(find.byTooltip('Browse through Office'));
+        await tester.tap(findTooltip('Browse through Office'));
         await tester.pumpAndSettle();
         expect(find.text('socks Office via My Server'), findsOneWidget);
       });
@@ -211,7 +212,7 @@ void registerWidgetPortForwardsScreenTests() {
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 100));
 
-          expect(find.byTooltip('Browse through Office'), findsNothing);
+          expect(findTooltip('Browse through Office'), findsNothing);
           expect(find.text(note), findsOneWidget);
         });
       }

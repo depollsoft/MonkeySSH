@@ -1,5 +1,6 @@
+import 'package:material_ui/material_ui.dart';
+
 import '../../domain/models/acp_session_state.dart';
-import '../../framework_material.dart';
 import 'acp_session_presentation.dart';
 import 'attention_presentation.dart';
 import 'mux_window_status_badge.dart';

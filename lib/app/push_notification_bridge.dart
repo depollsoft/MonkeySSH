@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../domain/models/host_notifications.dart';
 import '../domain/services/auth_service.dart';
@@ -12,7 +13,6 @@ import '../domain/services/push/push_messaging_gateway.dart';
 import '../domain/services/push/push_notification_service.dart';
 import '../domain/services/settings_service.dart';
 import '../domain/services/ssh_service.dart';
-import '../framework_material.dart';
 import '../presentation/providers/push_page_focus.dart';
 import 'notification_navigation.dart';
 import 'router.dart';

@@ -1,7 +1,6 @@
 import 'package:flutter/foundation.dart' show listEquals, mapEquals;
+import 'package:material_ui/material_ui.dart';
 import 'package:xterm/xterm.dart';
-
-import '../../framework_material.dart';
 
 /// Builds an xterm/tmux theme-mode report for the current terminal theme.
 ///

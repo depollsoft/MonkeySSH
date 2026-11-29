@@ -1,6 +1,7 @@
+import 'package:material_ui/material_ui.dart';
+
 import '../../app/theme.dart';
 import '../../domain/services/interactive_auth_prompt.dart';
-import '../../framework_material.dart';
 
 /// Shows a blocking dialog that collects responses for an SSH server auth
 /// challenge (a password or keyboard-interactive prompt).

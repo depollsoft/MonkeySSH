@@ -1,11 +1,11 @@
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:qr/qr.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
 import '../../domain/services/authorized_key_install_service.dart';
-import '../../framework_material.dart';
 import 'adaptive_button_row.dart';
 
 /// Renders [data] as a QR code: dark modules on white with a quiet zone, in

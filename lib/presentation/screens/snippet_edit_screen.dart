@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:drift/drift.dart' as drift;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
@@ -10,7 +11,6 @@ import '../../domain/models/snippet_key_tokens.dart';
 import '../../domain/models/snippet_variables.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/telemetry_service.dart';
-import '../../framework_material.dart';
 import '../widgets/snippet_folder_dialog.dart';
 import '../widgets/snippet_key_sender.dart';
 import '../widgets/system_vertical_bar.dart';

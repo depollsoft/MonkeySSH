@@ -1,7 +1,8 @@
 import 'dart:async';
 
+import 'package:material_ui/material_ui.dart';
+
 import '../../app/theme.dart';
-import '../../framework_material.dart';
 
 /// Shows an elicitation bottom sheet that closes when [withdrawn] completes.
 ///

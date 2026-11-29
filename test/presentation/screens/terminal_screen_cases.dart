@@ -15,6 +15,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/routes.dart';
 import 'package:monkeyssh/app/theme.dart';
@@ -71,7 +72,6 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/terminal_notification.dart';
 import 'package:monkeyssh/domain/services/terminal_theme_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/providers/push_page_focus.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
@@ -99,6 +99,7 @@ import 'package:xterm/xterm.dart';
 
 import '../../helpers/fake_wakelock_plus_platform.dart';
 import '../../helpers/terminal_screen_mux_fixture.dart';
+import '../../helpers/tooltip_finder.dart';
 import '../../support/fake_acp_session_manager.dart';
 import '../../support/fake_agent_worktree.dart';
 import '../../support/fake_git_working_tree_service.dart';
@@ -116,6 +117,11 @@ ThemeData _defaultDarkTheme() =>
 
 Future<int> _settle(WidgetTester tester) =>
     tester.pumpAndSettle(_fastSettleStep);
+
+/// Settles a page transition in steps short enough that the wait ends well
+/// inside the 700 ms the rating prompt waits after leaving a terminal.
+Future<int> _settleRoute(WidgetTester tester) =>
+    tester.pumpAndSettle(const Duration(milliseconds: 50));
 String _trueColorLoginShellCommand(
   SshConnectionConfig config, {
   int hostId = 1,
@@ -2457,8 +2463,8 @@ void registerTerminalScreenTests({required int partIndex}) {
         await _settle(tester);
         expect(localReads, 0);
         shellWrites.clear();
-        await tester.ensureVisible(find.byTooltip('Paste'));
-        await tester.tap(find.byTooltip('Paste'));
+        await tester.ensureVisible(findTooltip('Paste'));
+        await tester.tap(findTooltip('Paste'));
         await _settle(tester);
         expect(localReads, 1);
         expect(
@@ -2505,8 +2511,8 @@ void registerTerminalScreenTests({required int partIndex}) {
           session.terminal!.write('\x1b[?2004;5522h');
           shellWrites.clear();
 
-          await tester.ensureVisible(find.byTooltip('Paste'));
-          await tester.tap(find.byTooltip('Paste'));
+          await tester.ensureVisible(findTooltip('Paste'));
+          await tester.tap(findTooltip('Paste'));
           await _settle(tester);
 
           // The program gets the clipboard's types, not the text, and the image
@@ -2586,8 +2592,8 @@ void registerTerminalScreenTests({required int partIndex}) {
             await tester.pump();
             shellWrites.clear();
 
-            await tester.ensureVisible(find.byTooltip('Paste'));
-            await tester.tap(find.byTooltip('Paste'));
+            await tester.ensureVisible(findTooltip('Paste'));
+            await tester.tap(findTooltip('Paste'));
             await tester.pump();
             await tester.pump();
             session.terminal!.write('\x1b[?5522l');
@@ -3744,7 +3750,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await _settle(tester);
           expect(tester.widget<TextField>(field).focusNode!.hasFocus, isTrue);
 
-          await tester.tap(find.byTooltip('Close find'));
+          await tester.tap(findTooltip('Close find'));
           await _settle(tester);
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
@@ -3780,8 +3786,8 @@ void registerTerminalScreenTests({required int partIndex}) {
           String shellText() =>
               utf8.decode(shellWrites.expand((chunk) => chunk).toList());
           Future<void> tapKey(String tooltip) async {
-            await tester.ensureVisible(find.byTooltip(tooltip));
-            await tester.tap(find.byTooltip(tooltip));
+            await tester.ensureVisible(findTooltip(tooltip));
+            await tester.tap(findTooltip(tooltip));
             await tester.pump();
           }
 
@@ -3888,7 +3894,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         expect(find.text('1/1'), findsOneWidget);
         expect(scrollController.offset, lessThan(bottom));
 
-        await tester.tap(find.byTooltip('Close find'));
+        await tester.tap(findTooltip('Close find'));
         await _settle(tester);
         expect(
           find.byKey(const ValueKey<String>('terminal-search-bar')),
@@ -4653,7 +4659,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         await tester.pump();
         await tester.pump();
 
-        final browseFilesButton = find.byTooltip('Browse files');
+        final browseFilesButton = findTooltip('Browse files');
         expect(browseFilesButton, findsOneWidget);
 
         await tester.tap(browseFilesButton);
@@ -4666,7 +4672,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         router.pop();
         await _settle(tester);
 
-        await tester.tap(find.byTooltip('Browse files'));
+        await tester.tap(findTooltip('Browse files'));
         await _settle(tester);
 
         expect(sftpOpenCount, 2);
@@ -4727,7 +4733,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
 
         router.pop();
-        await _settle(tester);
+        await _settleRoute(tester);
         expect(find.text('Home'), findsOneWidget);
         expect(reviewPrompt.requestCount, 0);
 
@@ -4815,9 +4821,9 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
 
         router.pop();
-        await _settle(tester);
+        await _settleRoute(tester);
         unawaited(router.push<void>('/hosts'));
-        await _settle(tester);
+        await _settleRoute(tester);
         await tester.pump(const Duration(seconds: 1));
 
         expect(find.text('Hosts'), findsOneWidget);
@@ -4835,14 +4841,14 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
 
         router.pop();
-        await _settle(tester);
+        await _settleRoute(tester);
         unawaited(
           showDialog<void>(
             context: tester.element(find.text('Home')),
             builder: (context) => const AlertDialog(content: Text('Dialog')),
           ),
         );
-        await _settle(tester);
+        await _settleRoute(tester);
         await tester.pump(const Duration(seconds: 1));
 
         expect(find.text('Dialog'), findsOneWidget);
@@ -4931,9 +4937,9 @@ void registerTerminalScreenTests({required int partIndex}) {
 
         final jumpHostIcon = find.byIcon(Icons.alt_route);
         final connectedIcon = find.byIcon(Icons.check_circle_outline);
-        expect(find.byTooltip('Connected through jump host'), findsOneWidget);
+        expect(findTooltip('Connected through jump host'), findsOneWidget);
         expect(jumpHostIcon, findsOneWidget);
-        expect(find.byTooltip('Connected'), findsOneWidget);
+        expect(findTooltip('Connected'), findsOneWidget);
         expect(connectedIcon, findsOneWidget);
 
         final connectedRect = tester.getRect(connectedIcon);
@@ -5601,12 +5607,12 @@ void registerTerminalScreenTests({required int partIndex}) {
 
         // Closing the active window selects another on the server while the
         // request is in flight, so the sequence must stop before it ends.
-        if (find.byTooltip('Close window').evaluate().isEmpty) {
+        if (findTooltip('Close window').evaluate().isEmpty) {
           await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 350));
         }
-        await tester.tap(find.byTooltip('Close window').first);
+        await tester.tap(findTooltip('Close window').first);
         await _settle(tester);
         await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
         await tester.pump();
@@ -5722,8 +5728,8 @@ void registerTerminalScreenTests({required int partIndex}) {
           await _settle(tester);
           session.terminal!.write('\x1b[?2004h');
           shellWrites.clear();
-          await tester.ensureVisible(find.byTooltip('Paste'));
-          await tester.tap(find.byTooltip('Paste'));
+          await tester.ensureVisible(findTooltip('Paste'));
+          await tester.tap(findTooltip('Paste'));
           await _settle(tester);
           expect(find.text('Upload clipboard files?'), findsOneWidget);
           if (interruption == 'windowBeforeConfirm') {
@@ -5828,8 +5834,8 @@ void registerTerminalScreenTests({required int partIndex}) {
             await _settle(tester);
             shellWrites.clear();
 
-            await tester.ensureVisible(find.byTooltip('Paste'));
-            await tester.tap(find.byTooltip('Paste'));
+            await tester.ensureVisible(findTooltip('Paste'));
+            await tester.tap(findTooltip('Paste'));
             await tester.pump();
             if (windowChange != 'none') {
               events.add(
@@ -5883,7 +5889,7 @@ void registerTerminalScreenTests({required int partIndex}) {
 
         expect(find.text('tmux 3.4'), findsOneWidget);
         expect(
-          find.byTooltip(
+          findTooltip(
             'Detected tmux version for the active remote multiplexer.',
           ),
           findsOneWidget,
@@ -6533,8 +6539,8 @@ void registerTerminalScreenTests({required int partIndex}) {
             await tester.pump();
             shellWrites.clear();
 
-            await tester.ensureVisible(find.byTooltip('Paste'));
-            await tester.tap(find.byTooltip('Paste'));
+            await tester.ensureVisible(findTooltip('Paste'));
+            await tester.tap(findTooltip('Paste'));
             await tester.pump();
             await tester.pump();
             // The program turns paste events off, so the paste falls back to
@@ -7576,12 +7582,12 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
           expect(tester.getSemantics(progressFinder).value, '65');
 
-          if (find.byTooltip('Close window').evaluate().isEmpty) {
+          if (findTooltip('Close window').evaluate().isEmpty) {
             await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
             await tester.pump();
             await tester.pump(const Duration(milliseconds: 350));
           }
-          final closeWindowButtons = find.byTooltip('Close window');
+          final closeWindowButtons = findTooltip('Close window');
           expect(closeWindowButtons, findsNWidgets(3));
           await tester.tap(closeWindowButtons.at(1));
           await _settle(tester);
@@ -9106,7 +9112,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           },
         );
 
-    final askAgent = find.byTooltip('Ask the agent about this hunk');
+    final askAgent = findTooltip('Ask the agent about this hunk');
 
     String pastedText() =>
         utf8.decode(shellWrites.expand((write) => write).toList());
@@ -11938,7 +11944,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 .value,
             0.5,
           );
-          expect(find.byTooltip('Switch to Live native task'), findsOneWidget);
+          expect(findTooltip('Switch to Live native task'), findsOneWidget);
           const collapsedBadgeKey = ValueKey('monkeymux-sidebar-native-2');
           expect(find.byKey(collapsedBadgeKey), findsOneWidget);
           final collapsedBadgeSize = tester.getSize(
@@ -12044,7 +12050,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.tap(
             find.descendant(
               of: find.byKey(const ValueKey('monkeymux-window-2')),
-              matching: find.byTooltip('Close window'),
+              matching: findTooltip('Close window'),
             ),
           );
           await _settle(tester);
@@ -13885,20 +13891,19 @@ void registerTerminalScreenTests({required int partIndex}) {
       // The propped row's keys from left to right, keyboard key last.
       List<Rect> proppedKeyRects(WidgetTester tester, List<String> tooltips) {
         final rects = [
-          for (final tooltip in tooltips)
-            tester.getRect(find.byTooltip(tooltip)),
+          for (final tooltip in tooltips) tester.getRect(findTooltip(tooltip)),
         ];
         for (final (index, rect) in rects.indexed) {
           final reason = tooltips[index];
           expect(
             find.descendant(
               of: find.byType(AppBar),
-              matching: find.byTooltip(reason),
+              matching: findTooltip(reason),
             ),
             findsNothing,
             reason: reason,
           );
-          expect(find.byTooltip(reason).hitTestable(), findsOneWidget);
+          expect(findTooltip(reason).hitTestable(), findsOneWidget);
           expect(rect.center.dy, rects.first.center.dy, reason: reason);
           if (index > 0) {
             expect(
@@ -13916,7 +13921,7 @@ void registerTerminalScreenTests({required int partIndex}) {
       FocusNode keyFocus(WidgetTester tester, String tooltip) => Focus.of(
         tester.element(
           find.descendant(
-            of: find.byTooltip(tooltip),
+            of: findTooltip(tooltip),
             matching: find.byWidgetPredicate(
               (widget) => widget is Icon || widget is BackButtonIcon,
             ),
@@ -13945,7 +13950,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             findsNothing,
           );
           // The navigator shows on its page, so Windows needs no key.
-          expect(find.byTooltip('tmux windows'), findsNothing);
+          expect(findTooltip('tmux windows'), findsNothing);
 
           final platform = Theme.of(tester.element(find.byType(TerminalScreen)))
               .platform;
@@ -14045,14 +14050,14 @@ void registerTerminalScreenTests({required int partIndex}) {
           ),
           findsNothing,
         );
-        final back = tester.getRect(find.byTooltip('Back'));
-        final files = tester.getRect(find.byTooltip('Browse files'));
+        final back = tester.getRect(findTooltip('Back'));
+        final files = tester.getRect(findTooltip('Browse files'));
         // Back starts the row, as it heads the vertical bar.
         expect(back.left, 12);
         expect(back.center.dy, files.center.dy);
         expect(back.top, greaterThanOrEqualTo(495.5));
 
-        await tester.tap(find.byTooltip('Back'));
+        await tester.tap(findTooltip('Back'));
         for (var frame = 0; frame < 4; frame += 1) {
           await tester.pump(const Duration(milliseconds: 300));
         }
@@ -14069,7 +14074,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           fold: const Rect.fromLTRB(0, 455.5, 669, 495.5),
         );
         await pumpTmuxScreen(tester, _MockTmuxService(), appShortcuts: true);
-        final windowsAction = find.byTooltip('tmux windows');
+        final windowsAction = findTooltip('tmux windows');
         expect(windowsAction, findsNothing);
 
         // A window row takes keyboard focus.
@@ -14193,7 +14198,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         await tester.pump();
         await tester.pump();
         await tester.pump();
-        expect(find.byTooltip('tmux windows'), findsOneWidget);
+        expect(findTooltip('tmux windows'), findsOneWidget);
 
         // Turned on its side, with the keyboard still up.
         tester.view
@@ -14468,7 +14473,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
         expect(tester.getRect(title).right, lessThanOrEqualTo(475));
         expect(
-          tester.getRect(find.byTooltip('Browse files')).left,
+          tester.getRect(findTooltip('Browse files')).left,
           greaterThanOrEqualTo(475),
         );
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
@@ -14598,7 +14603,7 @@ void registerTerminalScreenTests({required int partIndex}) {
 
         // Without the extra keys, the keys sit on the keyboard, clear of the
         // crease.
-        await tester.tap(find.byTooltip('Hide extra keys'));
+        await tester.tap(findTooltip('Hide extra keys'));
         await tester.pump();
         expect(find.byType(KeyboardToolbar), findsNothing);
         keys = proppedKeyRects(tester, [
@@ -14614,7 +14619,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
 
         tester.testTextInput.log.clear();
-        await tester.tap(find.byTooltip('Hide system keyboard'));
+        await tester.tap(findTooltip('Hide system keyboard'));
         await tester.pump();
         expect(
           tester.testTextInput.log.map((call) => call.method),
@@ -14685,13 +14690,13 @@ void registerTerminalScreenTests({required int partIndex}) {
             'Hide extra keys',
             'Show system keyboard',
           ]) {
-            final rect = tester.getRect(find.byTooltip(tooltip));
+            final rect = tester.getRect(findTooltip(tooltip));
             expect(rect.center.dx, column.center.dx, reason: tooltip);
             expect(rect.top, greaterThanOrEqualTo(column.top), reason: tooltip);
           }
           // The keyboard key is nearest the thumb.
           expect(
-            tester.getRect(find.byTooltip('Show system keyboard')).bottom,
+            tester.getRect(findTooltip('Show system keyboard')).bottom,
             column.bottom,
           );
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
@@ -14733,10 +14738,10 @@ void registerTerminalScreenTests({required int partIndex}) {
 
           // Three controls fit above the keyboard: the keyboard key, the menu
           // and the extra keys.
-          expect(find.byTooltip('Browse files'), findsNothing);
-          expect(find.byTooltip('Hide extra keys'), findsOneWidget);
+          expect(findTooltip('Browse files'), findsNothing);
+          expect(findTooltip('Hide extra keys'), findsOneWidget);
 
-          await tester.tap(find.byTooltip('Show menu'));
+          await tester.tap(findTooltip('Show menu'));
           await _settle(tester);
           expect(find.text('Browse Files'), findsOneWidget);
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
@@ -14761,7 +14766,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             expect(find.byType(VerticalBarRail), findsNothing);
             for (final tooltip in ['Show menu', 'Browse files']) {
               expect(
-                find.descendant(of: appBar, matching: find.byTooltip(tooltip)),
+                find.descendant(of: appBar, matching: findTooltip(tooltip)),
                 findsOneWidget,
                 reason: tooltip,
               );
@@ -14814,7 +14819,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(find.byType(AppBar), findsNothing);
           final rail = find.byType(VerticalBarRail);
           expect(
-            find.descendant(of: rail, matching: find.byTooltip('Show menu')),
+            find.descendant(of: rail, matching: findTooltip('Show menu')),
             findsOneWidget,
           );
           for (final tooltip in [
@@ -14824,13 +14829,13 @@ void registerTerminalScreenTests({required int partIndex}) {
             'Hide extra keys',
           ]) {
             expect(
-              find.descendant(of: rail, matching: find.byTooltip(tooltip)),
+              find.descendant(of: rail, matching: findTooltip(tooltip)),
               findsNothing,
               reason: tooltip,
             );
           }
 
-          await tester.tap(find.byTooltip('Show menu'));
+          await tester.tap(findTooltip('Show menu'));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 300));
           // The menu opens upward from its key, clear of the keyboard.
@@ -18331,8 +18336,8 @@ void registerTerminalScreenTests({required int partIndex}) {
             isEmpty,
           );
           expect(tester.testTextInput.isVisible, isFalse);
-          expect(find.byTooltip('Show system keyboard'), findsOneWidget);
-          expect(find.byTooltip('Hide system keyboard'), findsNothing);
+          expect(findTooltip('Show system keyboard'), findsOneWidget);
+          expect(findTooltip('Hide system keyboard'), findsNothing);
           expect(tester.getBottomLeft(find.byType(KeyboardToolbar)).dy, 844);
           final inputHandler = tester.widget<TerminalTextInputHandler>(
             find.byType(TerminalTextInputHandler),
@@ -18361,7 +18366,7 @@ void registerTerminalScreenTests({required int partIndex}) {
 
           // Queue the post-frame keyboard request, then background the app before
           // Flutter can run it. It must not replay in the resumed window.
-          await tester.tap(find.byTooltip('Show system keyboard'));
+          await tester.tap(findTooltip('Show system keyboard'));
           tester.binding.handleAppLifecycleStateChanged(
             AppLifecycleState.paused,
           );
@@ -18415,7 +18420,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         Future<void> expectKeyboardReshownAfterToggle(String tooltip) async {
           tester.testTextInput.log.clear();
 
-          await tester.tap(find.byTooltip(tooltip));
+          await tester.tap(findTooltip(tooltip));
           await tester.pump();
           await tester.pump();
 
@@ -18453,12 +18458,12 @@ void registerTerminalScreenTests({required int partIndex}) {
           // The keyboard is not actually shown, so the toggle must offer to show
           // it rather than treating the stale inset as a visible keyboard.
           expect(tester.testTextInput.isVisible, isFalse);
-          expect(find.byTooltip('Show system keyboard'), findsOneWidget);
-          expect(find.byTooltip('Hide system keyboard'), findsNothing);
+          expect(findTooltip('Show system keyboard'), findsOneWidget);
+          expect(findTooltip('Hide system keyboard'), findsNothing);
           expect(tester.getBottomLeft(find.byType(KeyboardToolbar)).dy, 844);
 
           tester.testTextInput.log.clear();
-          await tester.tap(find.byTooltip('Show system keyboard'));
+          await tester.tap(findTooltip('Show system keyboard'));
           await tester.pump();
           await tester.pump();
 
@@ -18474,8 +18479,8 @@ void registerTerminalScreenTests({required int partIndex}) {
           // even though the (stale) bottom inset never changed, so a second tap
           // hides the keyboard instead of re-showing it.
           await tester.pump();
-          expect(find.byTooltip('Hide system keyboard'), findsOneWidget);
-          expect(find.byTooltip('Show system keyboard'), findsNothing);
+          expect(findTooltip('Hide system keyboard'), findsOneWidget);
+          expect(findTooltip('Show system keyboard'), findsNothing);
           expect(tester.getBottomLeft(find.byType(KeyboardToolbar)).dy, 344);
         },
         variant: const TargetPlatformVariant({
@@ -18651,7 +18656,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               expect(tester.testTextInput.isVisible, isTrue);
               tester.testTextInput.log.clear();
 
-              await tester.tap(find.byTooltip('Browse files'));
+              await tester.tap(findTooltip('Browse files'));
               await _settle(tester);
 
               expect(openedPaths, ['']);
@@ -18695,7 +18700,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               await tester.pump();
               expect(tester.testTextInput.isVisible, isFalse);
 
-              await tester.tap(find.byTooltip('Browse files'));
+              await tester.tap(findTooltip('Browse files'));
               await _settle(tester);
               expect(openedPaths, ['/active-monkeymux']);
               verifyNever(
@@ -18904,7 +18909,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
         await tester.pump();
 
-        await tester.tap(find.byTooltip('Left'));
+        await tester.tap(findTooltip('Left'));
         await tester.pump();
 
         final client = tester.state(
@@ -19161,7 +19166,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
         expect(handler.hasActiveToolbarModifier?.call(), isFalse);
 
-        await tester.tap(find.byTooltip('Ctrl'));
+        await tester.tap(findTooltip('Ctrl'));
         await tester.pump();
 
         handler = tester.widget<TerminalTextInputHandler>(
@@ -20183,21 +20188,21 @@ void registerTerminalScreenTests({required int partIndex}) {
 
           await pumpScreen(tester);
 
-          expect(find.byTooltip('Show system keyboard'), findsOneWidget);
-          expect(find.byTooltip('Hide extra keys'), findsOneWidget);
+          expect(findTooltip('Show system keyboard'), findsOneWidget);
+          expect(findTooltip('Hide extra keys'), findsOneWidget);
           expect(find.byType(KeyboardToolbar), findsOneWidget);
           expect(
             find.descendant(
-              of: find.byTooltip('Hide extra keys'),
+              of: findTooltip('Hide extra keys'),
               matching: find.byKey(const ValueKey('extra-keys-toggle-active')),
             ),
             findsOneWidget,
           );
 
-          await tester.tap(find.byTooltip('Hide extra keys'));
+          await tester.tap(findTooltip('Hide extra keys'));
           await tester.pump();
-          expect(find.byTooltip('Show extra keys'), findsOneWidget);
-          expect(find.byTooltip('Show system keyboard'), findsOneWidget);
+          expect(findTooltip('Show extra keys'), findsOneWidget);
+          expect(findTooltip('Show system keyboard'), findsOneWidget);
           expect(find.byType(KeyboardToolbar), findsNothing);
         },
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
@@ -20236,8 +20241,8 @@ void registerTerminalScreenTests({required int partIndex}) {
 
           // Android may keep reporting the old inset after predictive/system Back.
           // Native WindowInsets visibility must still collapse the layout.
-          expect(find.byTooltip('Show system keyboard'), findsOneWidget);
-          expect(find.byTooltip('Hide system keyboard'), findsNothing);
+          expect(findTooltip('Show system keyboard'), findsOneWidget);
+          expect(findTooltip('Hide system keyboard'), findsNothing);
           expect(tester.getBottomLeft(find.byType(KeyboardToolbar)).dy, 844);
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
@@ -20246,26 +20251,26 @@ void registerTerminalScreenTests({required int partIndex}) {
       testWidgets('extra keys toggle uses distinct copy', (tester) async {
         await pumpScreen(tester);
 
-        expect(find.byTooltip('Hide extra keys'), findsOneWidget);
+        expect(findTooltip('Hide extra keys'), findsOneWidget);
         expect(find.byType(KeyboardToolbar), findsOneWidget);
-        expect(find.byTooltip('Show system keyboard'), findsOneWidget);
+        expect(findTooltip('Show system keyboard'), findsOneWidget);
         expect(
           find.descendant(
-            of: find.byTooltip('Hide extra keys'),
+            of: findTooltip('Hide extra keys'),
             matching: find.byKey(const ValueKey('extra-keys-toggle-active')),
           ),
           findsOneWidget,
         );
         expect(
           find.descendant(
-            of: find.byTooltip('Hide extra keys'),
+            of: findTooltip('Hide extra keys'),
             matching: find.text('Fn'),
           ),
           findsOneWidget,
         );
         expect(
           find.descendant(
-            of: find.byTooltip('Hide extra keys'),
+            of: findTooltip('Hide extra keys'),
             matching: find.byKey(const ValueKey('extra-keys-toggle-inactive')),
           ),
           findsNothing,
@@ -20273,27 +20278,27 @@ void registerTerminalScreenTests({required int partIndex}) {
         expect(find.byIcon(Icons.keyboard_alt_outlined), findsOneWidget);
         expect(find.byIcon(Icons.keyboard_outlined), findsNothing);
 
-        await tester.tap(find.byTooltip('Hide extra keys'));
+        await tester.tap(findTooltip('Hide extra keys'));
         await tester.pump();
 
-        expect(find.byTooltip('Show extra keys'), findsOneWidget);
+        expect(findTooltip('Show extra keys'), findsOneWidget);
         expect(
           find.descendant(
-            of: find.byTooltip('Show extra keys'),
+            of: findTooltip('Show extra keys'),
             matching: find.byKey(const ValueKey('extra-keys-toggle-inactive')),
           ),
           findsOneWidget,
         );
         expect(
           find.descendant(
-            of: find.byTooltip('Show extra keys'),
+            of: findTooltip('Show extra keys'),
             matching: find.text('Fn'),
           ),
           findsOneWidget,
         );
         expect(
           find.descendant(
-            of: find.byTooltip('Show extra keys'),
+            of: findTooltip('Show extra keys'),
             matching: find.byKey(const ValueKey('extra-keys-toggle-active')),
           ),
           findsNothing,

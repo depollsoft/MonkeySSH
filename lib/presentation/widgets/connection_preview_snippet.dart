@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:material_ui/material_ui.dart';
 import 'package:xterm/xterm.dart' hide TerminalThemes;
 
 import '../../app/theme.dart';
@@ -9,7 +10,6 @@ import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/services/settings_service.dart';
 import '../../domain/services/ssh_service.dart';
-import '../../framework_material.dart';
 import 'monkey_terminal_view.dart';
 
 /// Called once per styled-preview fitting search for measurement tests.

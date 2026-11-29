@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
@@ -12,7 +13,6 @@ import '../../app/app_metadata.dart';
 import '../../app/theme.dart';
 import '../../domain/services/auth_service.dart';
 import '../../domain/services/secure_transfer_service.dart';
-import '../../framework_material.dart';
 import '../widgets/file_picker_helpers.dart';
 
 /// File extension used for encrypted MonkeySSH transfer packages.

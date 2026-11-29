@@ -3,18 +3,19 @@ import 'dart:convert';
 import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
 import 'package:monkeyssh/presentation/screens/sftp_browser_view.dart';
 import 'package:monkeyssh/presentation/screens/sftp_screen.dart';
 
 import '../../helpers/in_memory_sftp.dart';
 import '../../helpers/test_fixtures.dart';
+import '../../helpers/tooltip_finder.dart';
 
 const _notes = '/home/demo/notes.txt';
 
@@ -77,7 +78,7 @@ Future<InMemorySftpClient> _openNotesInEditor(
   );
   await tester.pumpAndSettle();
   if (browserFilter != null) {
-    await tester.tap(find.byTooltip('Show filter bar'));
+    await tester.tap(findTooltip('Show filter bar'));
     await tester.pump();
     await tester.enterText(
       find.byKey(const ValueKey('sftpFilterField')),

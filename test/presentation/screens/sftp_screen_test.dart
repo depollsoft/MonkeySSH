@@ -7,17 +7,18 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/screens/sftp_browser_view.dart';
 import 'package:monkeyssh/presentation/screens/sftp_screen.dart';
 
 import '../../helpers/mocks.dart';
 import '../../helpers/test_fixtures.dart';
+import '../../helpers/tooltip_finder.dart';
 
 final _onePixelPngBytes = base64Decode(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/luzp0wAAAABJRU5ErkJggg==',
@@ -749,7 +750,7 @@ void main() {
 
       expect(find.text('notes.txt'), findsOneWidget);
       expect(find.text('0 B'), findsOneWidget);
-      expect(find.byTooltip('Upload files'), findsOneWidget);
+      expect(findTooltip('Upload files'), findsOneWidget);
       expect(
         tester
             .widget<IconButton>(
@@ -940,7 +941,7 @@ void main() {
         expect(find.text('home'), findsNothing);
         expect(opens, outcome == 'reconnect' ? 2 : 1);
         verifyNever(() => freshSftp.listdir('/home'));
-        await tester.tap(find.byTooltip('Back'));
+        await tester.tap(findTooltip('Back'));
         await tester.pumpAndSettle();
         expect(find.text('initial.txt'), findsOneWidget);
         await tester.pumpWidget(const SizedBox.shrink());
@@ -1020,7 +1021,7 @@ void main() {
       FilePickerPlatform.instance = picker;
       addTearDown(() => FilePickerPlatform.instance = previous);
       final sftp = await _pumpCrashlyticsBrowser(tester);
-      await tester.tap(find.byTooltip('Upload files'));
+      await tester.tap(findTooltip('Upload files'));
       await tester.pumpAndSettle();
       expect(
         find.text('Could not open the file picker. Try again.'),
@@ -1094,7 +1095,7 @@ void main() {
               ? 'Uploaded 1 of 3 files. Upload failed. Check the connection and try again.'
               : 'Upload failed. Check the connection and try again.';
           await tester.runAsync(() async {
-            await tester.tap(find.byTooltip('Upload files'));
+            await tester.tap(findTooltip('Upload files'));
             await failedClosed.future.timeout(const Duration(seconds: 5));
           });
           await tester.pumpAndSettle();
@@ -1169,7 +1170,7 @@ void main() {
         when(() => sftp.open('/home/demo/notes.txt'))
             .thenAnswer((_) => Future<SftpFile>.error(failure));
         if (action == 'mkdir') {
-          await tester.tap(find.byTooltip('New folder'));
+          await tester.tap(findTooltip('New folder'));
           await tester.pumpAndSettle();
           await tester.enterText(_dialogTextField, 'new-folder');
           await tester.pumpAndSettle();
@@ -1352,7 +1353,7 @@ void main() {
             ),
           );
           await tester.pumpAndSettle();
-          await tester.tap(find.byTooltip('Upload files'));
+          await tester.tap(findTooltip('Upload files'));
           await tester.pump();
           expect(destinations, ['/home/demo/first.txt']);
           await tester.tap(find.text('home'));
@@ -1518,14 +1519,14 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.byTooltip('Upload files'), findsOneWidget);
+      expect(findTooltip('Upload files'), findsOneWidget);
 
       // The listing channel goes stale after a frame, as over a network, and
       // the replacement is still opening.
       final listing = Completer<List<SftpName>>();
       when(() => staleSftp.listdir('/home/demo'))
           .thenAnswer((_) => listing.future);
-      await tester.tap(find.byTooltip('Refresh'));
+      await tester.tap(findTooltip('Refresh'));
       await tester.pump();
       listing.completeError(SSHStateError('Connection closed'));
       await tester.pump();

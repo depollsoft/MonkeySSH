@@ -9,9 +9,9 @@ import 'package:drift/drift.dart'
         StringExpressionOperators,
         Value;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../data/database/database.dart';
-import '../../framework_material.dart';
 import '../models/host_cli_launch_preferences.dart';
 import '../models/terminal_theme.dart';
 import '../models/terminal_themes.dart';

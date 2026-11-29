@@ -13,6 +13,7 @@ library;
 import 'package:collection/collection.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_provider.dart';
@@ -22,7 +23,6 @@ import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/connection_attention.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/local_notification_service.dart';
-import '../../framework_material.dart';
 import '../providers/connection_attention_provider.dart';
 import 'acp_new_session_sheet.dart';
 import 'acp_session_presentation.dart';

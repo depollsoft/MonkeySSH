@@ -1,4 +1,4 @@
-import '../../framework_material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// A connection-status indicator that conveys state by **shape** (a filled dot
 /// when connected, an outlined ring otherwise) and a text tooltip/label — never

@@ -1,7 +1,7 @@
 import 'package:flutter_svg/flutter_svg.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../domain/models/agent_launch_preset.dart';
-import '../../framework_material.dart';
 import 'agent_tool_marks.dart';
 
 /// Resolves the shared identity tint for terminal and native agent windows.
