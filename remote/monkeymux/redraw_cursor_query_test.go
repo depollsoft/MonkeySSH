@@ -1,6 +1,7 @@
 package main
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -548,6 +549,8 @@ func TestConPtyCursorQueryIsAnsweredFromScreenModel(t *testing.T) {
 		history   string
 		// starting leaves win32-input-mode for ConPTY's output to turn on.
 		starting bool
+		// windows marks behavior of Windows, where every window is ConPTY's.
+		windows bool
 	}{
 		{
 			name:   "outside a redraw pause",
@@ -636,9 +639,33 @@ func TestConPtyCursorQueryIsAnsweredFromScreenModel(t *testing.T) {
 			forwarded: cursorPositionQuery,
 			starting:  true,
 		},
+		{
+			name:     "in a read after one that cut off turning win32-input-mode on",
+			chunks:   []string{"\x1b[?9001", "h\x1b[5;10H" + cursorPositionQuery},
+			report:   "\x1b[5;10R",
+			starting: true,
+			windows:  true,
+		},
+		{
+			// An answered query leaves nothing for a later one to wait for.
+			name:   "split after a query answered locally",
+			chunks: []string{"\x1b[5;10H" + cursorPositionQuery + "\x1b[5;2", "0H" + cursorPositionQuery},
+			report: "\x1b[5;10R\x1b[5;20R",
+		},
+		{
+			name: "after a read that ends inside a control string",
+			chunks: []string{
+				"\x1b[5;10H\x1b]7501;state=idle:app=codex\x1b",
+				"\\" + cursorPositionQuery,
+			},
+			report: "\x1b[5;10R",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			if tc.windows && runtime.GOOS != "windows" {
+				t.Skip("only Windows windows are ConPTY's before win32-input-mode is on")
+			}
 			server, window, pty, attach := newRedrawCursorQueryTestServer(t)
 			window.redrawForwardingPaused = false
 			window.win32InputMode = !tc.starting
