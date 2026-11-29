@@ -528,6 +528,41 @@ void registerDomainModelsAcpTimelineTests() {
     });
 
     group('AcpTimelineBuilder session-scoped updates', () {
+      test('interleaved unnamed replies keep one message per session across eviction', () {
+        final builder = AcpTimelineBuilder(
+          limits: const AcpTimelineLimits(maxEntries: 3),
+        );
+        void send(String text, [String? child]) {
+          builder.apply(
+            _chunk('agent_message_chunk', text),
+            childSessionId: child,
+          );
+        }
+
+        send('evicted', 'old');
+        send('ro');
+        send('ch', 'child');
+        send('other', 'sibling');
+        send('ot');
+        send('ild', 'child');
+        final entries = builder.snapshot().entries.whereType<AcpMessageEntry>();
+        expect(entries.map((e) => (e.content.single as AcpTextContent).text), [
+          'root',
+          'child',
+          'other',
+        ]);
+        builder.apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'child',
+            'state': {'state': 'idle'},
+          }),
+        );
+        send('next turn', 'child');
+        final next = builder.snapshot().entries.last as AcpMessageEntry;
+        expect((next.content.single as AcpTextContent).text, 'next turn');
+      });
+
       test('does not affect the timeline', () {
         final builder = AcpTimelineBuilder();
         expect(builder.apply(const AcpPlanUpdate()), isNull);

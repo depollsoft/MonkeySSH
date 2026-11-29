@@ -537,11 +537,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _renderStartChildIndex = _childIndexByKey[firstKey] ?? 0;
   }
 
-  void _toggleTranscript(String id) {
+  void _toggleDisclosure(Set<String> toggled, String id) {
     _userOwnsScrollPosition = true;
     widget.onStickyPromptTap?.call();
     setState(() {
-      if (!_collapsedTranscripts.remove(id)) _collapsedTranscripts.add(id);
+      if (!toggled.remove(id)) toggled.add(id);
       _refreshTranscriptDisclosure();
     });
     _scheduleStickyUpdate();
@@ -1149,7 +1149,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             subagentExpanded: expanded,
             onToggleSubagent: subagent == null
                 ? null
-                : () => _toggleTranscript(subagent.id),
+                : () => _toggleDisclosure(_collapsedTranscripts, subagent.id),
             revealToken: _searchRevealToken(entry),
             onOpenLocation: navigation.onOpenLocation,
             onTapLink: navigation.onTapLink,
@@ -1169,7 +1169,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           key: ValueKey('acp-subagent-transcript-${entry.launchToolCallId}'),
           name: 'Subagent',
           expanded: !_collapsedTranscripts.contains(entry.id),
-          onTap: () => _toggleTranscript(entry.id),
+          onTap: () => _toggleDisclosure(_collapsedTranscripts, entry.id),
         );
       case AcpStatusEntry() when subagent != null:
         return _SubagentHeader(
@@ -1177,7 +1177,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           name: entry.message,
           detail: entry.detail,
           expanded: expanded!,
-          onTap: () => _toggleTranscript(subagent.id),
+          onTap: () => _toggleDisclosure(_collapsedTranscripts, subagent.id),
         );
       case AcpUsageEntry():
         return AcpUsageView(usage: entry.usage);
@@ -1197,14 +1197,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
               style: Theme.of(context).textTheme.labelLarge,
             ),
             trailing: Icon(open ? Icons.expand_less : Icons.expand_more),
-            onTap: () => setState(() {
-              if (open) {
-                _expandedActivities.remove(entry.id);
-              } else {
-                _expandedActivities.add(entry.id);
-              }
-              _refreshTranscriptDisclosure();
-            }),
+            onTap: () => _toggleDisclosure(_expandedActivities, entry.id),
           ),
         );
     }

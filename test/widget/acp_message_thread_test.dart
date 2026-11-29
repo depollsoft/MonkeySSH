@@ -55,9 +55,11 @@ void main() {
     'opens the reported plan file and reveals the compaction summary',
     (tester) async {
       String? opened;
+      var pausedFollowing = false;
       await tester.pumpWidget(
         wrap(
           AcpMessageThread(
+            onStickyPromptTap: () => pausedFollowing = true,
             onOpenLocation: (location) => opened = location.path,
             entries: [
               AcpPlanEntry(
@@ -99,6 +101,7 @@ void main() {
       expect(opened, '/repo/plan.md');
       expect(find.text('Retained decisions', findRichText: true), findsNothing);
       await tester.tap(find.text('Context compacted'));
+      expect(pausedFollowing, isTrue);
       await tester.pumpAndSettle();
       expect(find.text('Retained decisions', findRichText: true), findsWidgets);
     },
