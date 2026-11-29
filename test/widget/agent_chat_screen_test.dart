@@ -923,12 +923,16 @@ void main() {
     expect(pillSafeAreas, isNotEmpty);
   });
 
-  testWidgets('opens an inline image in a sized interactive viewer', (
+  testWidgets('opens an inline image at source resolution for zooming', (
     tester,
   ) async {
+    // A 2048 × 128 PNG with alternating black and white pixel columns.
     const png =
-        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC'
-        'AAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+        'iVBORw0KGgoAAAANSUhEUgAACAAAAACAAQAAAAC3g7QiAAAAqklEQVR42u3QMQEA'
+        'AAwCIEvav4oxdgwikD4XAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAg'
+        'QIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAA'
+        'AQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIE'
+        'CBAgQIAAAQIECBAg4N4AiUCCd8XMcIUAAAAASUVORK5CYII=';
     final session = fakeAcpSession(
       timeline: AcpTimeline(
         entries: [
@@ -944,6 +948,9 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byType(Image), findsOneWidget);
+    final preview =
+        tester.widget<Image>(find.byType(Image)).image as ResizeImage;
+    expect(preview.width, kAcpDefaultImageDecodeDimension);
     final inlineImage = tester.widget<AcpInlineImage>(
       find.byType(AcpInlineImage),
     );
@@ -971,7 +978,14 @@ void main() {
     );
     expect(viewerSize.width, greaterThan(0));
     expect(viewerSize.height, greaterThan(0));
-    expect(find.byType(Image), findsNWidgets(2));
+    final zoomImage = tester.widget<Image>(
+      find.descendant(
+        of: find.byType(InteractiveViewer),
+        matching: find.byType(Image),
+      ),
+    );
+    final zoomDecode = zoomImage.image as ResizeImage;
+    expect((zoomDecode.width, zoomDecode.height), (2048, 128));
   });
 
   testWidgets('renders a persistent session rail on wide layouts', (
