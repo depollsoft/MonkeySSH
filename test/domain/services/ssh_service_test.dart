@@ -1353,7 +1353,43 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(script, contains(_automaticPortWatcherSnapshotBeginMarker));
       expect(script, contains(_automaticPortWatcherSnapshotEndMarker));
       expect(script, contains(r'$__flStream.Flush()'));
+      expect(script, contains('OpenStandardInput().ReadAsync('));
+      expect(script, contains(r'if($__flEnded.Wait(500)){break}'));
     });
+
+    test('Windows watcher exits when its channel sends EOF', () async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final session = _testSession(
+        client,
+        connectionId: 7,
+        hostname: 'dev.example.com',
+      );
+
+      // Windows OpenSSH runs an exec command through `cmd.exe /c` with a
+      // pipe for stdin. Closing the stdin that Dart gives a child process
+      // does not reach the watcher, so cmd.exe supplies a pipe that stays
+      // open for about five seconds and then ends.
+      final command = session.buildAutomaticPortForwardWatcherCommand();
+      final elapsed = Stopwatch()..start();
+      final process = await Process.start('cmd.exe', [
+        '/c',
+        '(ping -n 6 127.0.0.1 >NUL) | $command',
+      ]);
+      addTearDown(
+        () => Process.run('taskkill', ['/PID', '${process.pid}', '/T', '/F']),
+      );
+      process.stderr.drain<void>().ignore();
+      final output = process.stdout.transform(utf8.decoder).join();
+
+      // Nothing changes on a quiet host, so the watcher writes nothing after
+      // its first snapshot and only stdin can tell it the channel is gone.
+      await process.exitCode.timeout(const Duration(seconds: 30));
+
+      expect(await output, contains(_automaticPortWatcherSnapshotEndMarker));
+      expect(elapsed.elapsed, greaterThan(const Duration(seconds: 4)));
+    }, skip: Platform.isWindows ? false : 'Needs Windows PowerShell');
 
     test('keeps shell lineage stable across reconnect connection IDs', () {
       const config = SshConnectionConfig(
