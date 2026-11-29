@@ -164,6 +164,8 @@ resolveAcpRemoteProviderLaunch({
   ValueChanged<AcpLaunchProfile>? onProfileSelected,
 }) async {
   String? unavailableReason;
+  // A probe that failed says nothing about what the host is missing.
+  var probeFailed = false;
   final Map<String, String> found;
   Iterable<String> candidates = const [];
   if (provider.id == AcpBuiltinProviderIds.antigravity) {
@@ -172,6 +174,7 @@ resolveAcpRemoteProviderLaunch({
       candidates = [await resolveAntigravityAcpExecutable(session)];
     } on AntigravityAcpUnavailable catch (error) {
       unavailableReason = error.message;
+      probeFailed = error.probeFailed;
     }
   } else {
     found = await loadAcpRemoteExecutables(session);
@@ -246,45 +249,66 @@ resolveAcpRemoteProviderLaunch({
     );
   }
 
-  // A separately installed adapter is the package Agent Management lists, so
-  // install it with the command that screen runs.
-  final adapter = agentStandaloneAcpRuntimeDefinitions.firstWhereOrNull(
-    (definition) =>
-        definition.tool == provider.tool &&
-        definition.registry == AgentPackageRegistry.npm,
-  );
+  // Install what Agent Management lists for this provider, with the command
+  // that screen runs: the adapter's own package, or the agent CLI when its
+  // ACP server ships inside it.
+  final runtime = probeFailed
+      ? null
+      : agentRuntimeDefinitions
+            .where((definition) => definition.tool == provider.tool)
+            .sorted(
+              (a, b) => (a.kind == AgentRuntimeKind.acpAdapter ? 0 : 1)
+                  .compareTo(b.kind == AgentRuntimeKind.acpAdapter ? 0 : 1),
+            )
+            .firstOrNull;
+  final installSummary = runtime == null
+      ? null
+      : _acpInstallSummary(runtime, windows: session.remoteIsWindows);
   // npx ships with npm, and the launch probe already looks for it.
-  final hasNpm = found.containsKey(provider.adapterFallbackCommand?.executable);
-  final installCommand = adapter == null || !hasNpm
+  final missingNpm =
+      (installSummary?.startsWith('npm ') ?? false) &&
+      !found.containsKey('npx');
+  final installCommand = runtime == null || missingNpm
       ? null
       : buildAgentInstallCommand(
-          adapter,
+          runtime,
           windows: session.remoteIsWindows,
           update: false,
         );
+  final isAdapter = runtime?.kind == AgentRuntimeKind.acpAdapter;
+  // What gets installed, as the dialogs name it.
+  final subject = isAdapter
+      ? '${provider.label} adapter'
+      : runtime?.label ?? provider.label;
+  final missing = isAdapter
+      ? 'Native chat talks to ${provider.label} through its ACP adapter, '
+            'which is not installed on this host.'
+      : unavailableReason ??
+            'Native chat needs $subject, which is not installed on this '
+                'host.';
   if (!context.mounted) return null;
   final choice = await showDialog<_AcpUnavailableChoice>(
     context: context,
     builder: (context) => _AcpUnavailableDialog(
-      title: adapter == null
-          ? '${provider.label} unavailable'
-          : installCommand == null
-          ? '${provider.label} adapter not installed'
-          : 'Install the ${provider.label} adapter?',
-      message: adapter == null
-          ? unavailableReason ??
+      title: installCommand != null
+          ? isAdapter
+                ? 'Install the $subject?'
+                : unavailableReason == null
+                ? 'Install $subject?'
+                : 'Install or update $subject?'
+          : missingNpm
+          ? '$subject not installed'
+          : '${provider.label} unavailable',
+      message: installCommand != null
+          ? '$missing MonkeySSH can install it the way Agent Management '
+                'does, then start the chat.'
+          : missingNpm
+          ? '$missing Installing it needs npm, which this host’s shell does '
+                'not have.'
+          : unavailableReason ??
                 'The native provider executable is not available in this '
-                    'host’s interactive shell.'
-          : installCommand == null
-          ? 'Native chat talks to ${provider.label} through its ACP adapter, '
-                'which is not installed on this host. Installing it needs '
-                'npm, which this host’s shell does not have.'
-          : 'Native chat talks to ${provider.label} through its ACP adapter, '
-                'which is not installed on this host. MonkeySSH can install '
-                'it the way Agent Management does, then start the chat.',
-      command: installCommand == null
-          ? null
-          : 'npm install -g ${adapter!.packageName}@latest',
+                    'host’s interactive shell.',
+      command: installCommand == null ? null : installSummary,
       canInstall: installCommand != null,
       canUseTerminalCli: canUseTerminalCli,
     ),
@@ -299,23 +323,34 @@ resolveAcpRemoteProviderLaunch({
             session,
             provider,
             command: installCommand!,
-            subject: '${provider.label} adapter',
+            subject: subject,
             event: 'adapter_install',
             verify: () async {
               invalidateAcpRemoteExecutables(session);
+              if (provider.id == AcpBuiltinProviderIds.antigravity) {
+                try {
+                  await resolveAntigravityAcpExecutable(session);
+                  return null;
+                } on AntigravityAcpUnavailable catch (error) {
+                  return error.probeFailed
+                      ? error.message
+                      : 'The install finished, but the Antigravity CLI on '
+                            'this host still has no built-in ACP server.';
+                }
+              }
               final installed = await loadAcpRemoteExecutables(session);
               final names = provider.executableProbe.candidateExecutableNames;
               return names.any(installed.containsKey)
                   ? null
-                  : 'npm installed the adapter, but ${names.first} is not on '
-                        'this host’s PATH. Add npm’s global bin directory to '
-                        'your shell profile, then start the chat again.';
+                  : 'The install finished, but ${names.first} is not on this '
+                        'host’s PATH. Add its install directory to your '
+                        'shell profile, then start the chat again.';
             },
           ) ||
           !context.mounted) {
         return null;
       }
-      // The adapter is on PATH now, so this resolves it without asking again.
+      // The executable resolves now, so this does not ask again.
       return resolveAcpRemoteProviderLaunch(
         context: context,
         session: session,
@@ -329,6 +364,21 @@ resolveAcpRemoteProviderLaunch({
       return null;
   }
 }
+
+/// What installing [runtime] runs, as the dialog shows it: the official
+/// installer's address when there is one, the package command otherwise.
+/// Mirrors the choice [buildAgentInstallCommand] makes for a new install.
+String? _acpInstallSummary(
+  AgentRuntimeDefinition runtime, {
+  required bool windows,
+}) =>
+    (windows ? runtime.windowsInstallerUrl : runtime.posixInstallerUrl) ??
+    switch (runtime.registry) {
+      AgentPackageRegistry.npm =>
+        'npm install -g ${runtime.packageName}@latest',
+      AgentPackageRegistry.pipx => 'pipx install ${runtime.installPackageSpec}',
+      null => null,
+    };
 
 enum _AcpUnavailableChoice { install, terminal, cancel }
 

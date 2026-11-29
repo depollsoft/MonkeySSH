@@ -154,6 +154,7 @@ void registerAcpConnectionSupportTests() {
                 find.textContaining('Could not check Antigravity CLI'),
                 findsOneWidget,
               );
+              expect(find.text('Install and start'), findsNothing);
               await tester.tap(find.text('Cancel'));
               await tester.pumpAndSettle();
               expect(await failed, isNull);
@@ -165,7 +166,18 @@ void registerAcpConnectionSupportTests() {
                 find.textContaining('Install or update Antigravity CLI'),
                 findsOneWidget,
               );
-              expect(find.text('Install and start'), findsNothing);
+              // The CLI's official installer is offered, as in Agent
+              // Management.
+              expect(find.text('Install or update Antigravity?'), findsOne);
+              expect(
+                find.text(
+                  windows
+                      ? 'https://antigravity.google/cli/install.ps1'
+                      : 'https://antigravity.google/cli',
+                ),
+                findsOne,
+              );
+              expect(find.text('Install and start'), findsOne);
               await tester.tap(find.text('Cancel'));
               await tester.pumpAndSettle();
               expect(await launch, isNull);
@@ -357,6 +369,109 @@ void registerAcpConnectionSupportTests() {
             },
           );
         }
+      }
+    }
+
+    for (final windows in [false, true]) {
+      for (final (provider, runtimeId, executable, title, summary) in [
+        (
+          acpClaudeAgentProvider,
+          'acp:claude',
+          'claude-agent-acp',
+          'Install the Claude Agent adapter?',
+          'npm install -g @agentclientprotocol/claude-agent-acp@latest',
+        ),
+        (
+          acpCursorAgentProvider,
+          'cli:cursor',
+          'cursor-agent',
+          'Install Cursor Agent?',
+          windows
+              ? 'https://cursor.com/install?win32=true'
+              : 'https://cursor.com/install',
+        ),
+      ]) {
+        testWidgets('a missing provider installs what Agent Management '
+            'installs: windows=$windows runtime=$runtimeId', (tester) async {
+          final expected = buildAgentInstallCommand(
+            agentRuntimeDefinitions.singleWhere(
+              (definition) => definition.id == runtimeId,
+            ),
+            windows: windows,
+            update: false,
+          )!;
+          final client = MockSshClient();
+          when(() => client.remoteVersion).thenReturn(
+            windows ? 'SSH-2.0-OpenSSH_for_Windows_9.5' : 'SSH-2.0-OpenSSH_9.6',
+          );
+          final prefix = windows ? 'C:/tools' : '/opt/tools';
+          var installs = 0;
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((invocation) async {
+                final command = invocation.positionalArguments.single as String;
+                var stdout = 'npx\u001f$prefix/npx\n';
+                if (command == expected) {
+                  installs++;
+                  stdout = '';
+                } else if (installs > 0) {
+                  stdout += '$executable\u001f$prefix/$executable\n';
+                }
+                final channel = MockSSHSession();
+                when(() => channel.stdout).thenAnswer(
+                  (_) => Stream<Uint8List>.value(
+                    Uint8List.fromList(utf8.encode(stdout)),
+                  ),
+                );
+                when(() => channel.stderr)
+                    .thenAnswer((_) => const Stream<Uint8List>.empty());
+                when(() => channel.done).thenAnswer((_) async {});
+                when(() => channel.exitCode).thenReturn(0);
+                when(channel.close).thenReturn(null);
+                return channel;
+              });
+          final session = SshSession(
+            connectionId: 98,
+            hostId: 3,
+            client: client,
+            config: const SshConnectionConfig(
+              hostname: 'example.test',
+              port: 22,
+              username: 'dev',
+            ),
+          );
+          final results = <({AcpLaunchCommand? override, bool terminal})?>[];
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Builder(
+                builder: (context) => Scaffold(
+                  body: TextButton(
+                    onPressed: () async => results.add(
+                      await resolveAcpRemoteProviderLaunch(
+                        context: context,
+                        session: session,
+                        provider: provider,
+                        canUseTerminalCli: true,
+                      ),
+                    ),
+                    child: const Text('Launch'),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.tap(find.text('Launch'));
+          await tester.pumpAndSettle();
+          expect(find.text(title), findsOne);
+          expect(find.text(summary), findsOne);
+          await tester.tap(find.text('Install and start'));
+          await tester.pumpAndSettle();
+          expect(installs, 1);
+          expect(results.single!.terminal, isFalse);
+          expect(results.single!.override!.argv, [
+            '$prefix/$executable',
+            ...provider.launchCommand.arguments,
+          ]);
+        });
       }
     }
 
