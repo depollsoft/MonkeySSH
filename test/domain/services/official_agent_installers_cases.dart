@@ -248,6 +248,7 @@ function Invoke-WebRequest {
             expect(File(await downloaded.readAsString()).existsSync(), isFalse);
           },
           skip: !Platform.isWindows,
+          tags: ['windows-ci'],
         );
       }
     }

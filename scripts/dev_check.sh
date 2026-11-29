@@ -14,7 +14,9 @@
 #   --fix             Apply dart format changes instead of check-only
 #   --analyze         Run daemon-backed dart analyze (--fatal-warnings --fatal-infos)
 #   --test            Run targeted tests (or full suite with --all)
+#   --race            Run Go race detector tests (go test -race ./...) in remote/monkeymux
 #   --android-debug   Build single-ABI Android private debug APK (--no-pub)
+#   --ios-debug       Build unsigned iOS private debug app (--no-pub)
 #   -h, --help        Show this help message
 
 set -euo pipefail
@@ -23,7 +25,7 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
 usage() {
-  sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 detect_cpus() {
@@ -70,7 +72,9 @@ do_format=false
 do_fix=false
 do_analyze=false
 do_test=false
+do_race=false
 do_android_debug=false
+do_ios_debug=false
 explicit_steps=false
 
 while [[ $# -gt 0 ]]; do
@@ -102,8 +106,16 @@ while [[ $# -gt 0 ]]; do
     do_test=true
     explicit_steps=true
     ;;
+  --race)
+    do_race=true
+    explicit_steps=true
+    ;;
   --android-debug)
     do_android_debug=true
+    explicit_steps=true
+    ;;
+  --ios-debug)
+    do_ios_debug=true
     explicit_steps=true
     ;;
   -h | --help)
@@ -324,7 +336,9 @@ run_tests() {
         exit 1
       fi
       go vet ./...
-      go test ./...
+      if [[ "$do_race" == false ]]; then
+        go test ./...
+      fi
     )
     ran_any=true
   fi
@@ -392,6 +406,14 @@ run_tests() {
   fi
 }
 
+run_go_race() {
+  echo "Running Go race detector tests in remote/monkeymux..."
+  (
+    cd "$REPO_ROOT/remote/monkeymux"
+    go test -race ./...
+  )
+}
+
 run_android_debug() {
   local java17
   if ! java17="$(resolve_java17_home)"; then
@@ -401,6 +423,15 @@ run_android_debug() {
   echo "Building single-ABI Android private debug APK (JAVA_HOME=$java17)..."
   JAVA_HOME="$java17" PATH="$java17/bin:$PATH" \
     flutter build apk --debug --flavor private --target-platform android-arm64 --no-pub
+}
+
+run_ios_debug() {
+  if [[ "$(uname -s)" != "Darwin" ]]; then
+    echo "error: --ios-debug requires macOS with Xcode." >&2
+    exit 1
+  fi
+  echo "Building unsigned iOS private debug app..."
+  flutter build ios --debug --no-codesign --flavor private --no-pub
 }
 
 # Run format + analyze in parallel when both are requested without --fix.
@@ -432,6 +463,12 @@ fi
 if [[ "$do_test" == true ]]; then
   run_tests
 fi
+if [[ "$do_race" == true ]]; then
+  run_go_race
+fi
 if [[ "$do_android_debug" == true ]]; then
   run_android_debug
+fi
+if [[ "$do_ios_debug" == true ]]; then
+  run_ios_debug
 fi
