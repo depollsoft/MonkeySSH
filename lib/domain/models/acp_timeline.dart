@@ -8,6 +8,12 @@ import 'acp_attachment.dart';
 import 'acp_content.dart';
 import 'acp_json.dart';
 import 'acp_updates.dart';
+import 'mcp_ui.dart';
+
+/// Prefix of synthetic [AcpToolCallEntry.toolCallId]s created for
+/// `monkeyssh/mcp_ui/tool_event` notifications that have not yet correlated
+/// with an ACP `tool_call`.
+const String kAcpSyntheticMcpUiToolCallPrefix = 'mcp-ui-';
 
 /// Bounds applied to a single session's in-memory [AcpTimeline].
 ///
@@ -24,9 +30,11 @@ final class AcpTimelineLimits {
     this.maxEntryBytes = 512 * 1024,
     this.maxRetainedImageBytes = kAcpAttachmentImageDisplayMaxBytes,
     this.maxRetainedAudioBytes = kAcpAttachmentAudioMaxBytes,
+    this.maxRetainedMcpUiBytes = kMcpUiMaxResourceBytes,
     this.maxTotalBytes = 16 * 1024 * 1024,
   }) : assert(maxRetainedImageBytes >= 0),
-       assert(maxRetainedAudioBytes >= 0);
+       assert(maxRetainedAudioBytes >= 0),
+       assert(maxRetainedMcpUiBytes >= 0);
 
   /// Maximum retained timeline entries. Oldest entries are dropped first.
   final int maxEntries;
@@ -51,6 +59,10 @@ final class AcpTimelineLimits {
   /// replaced by a memory marker. It is separate from the image budget so a
   /// prompt with a screenshot and a voice clip can retain both.
   final int maxRetainedAudioBytes;
+
+  /// Maximum approximate bytes of MCP UI HTML resources protected within a
+  /// single tool call or message entry before ordinary entry truncation runs.
+  final int maxRetainedMcpUiBytes;
 
   /// Maximum approximate total bytes retained across the whole timeline.
   final int maxTotalBytes;
@@ -277,8 +289,14 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     this.rawOutput,
     this.parentToolCallId,
     this.isSubagent = false,
+    AcpJsonMap meta = const <String, Object?>{},
+    List<McpUiAttachment> mcpUiAttachments = const <McpUiAttachment>[],
   }) : content = List<AcpToolContent>.unmodifiable(content),
-       locations = List<AcpToolLocation>.unmodifiable(locations);
+       locations = List<AcpToolLocation>.unmodifiable(locations),
+       meta = meta.isEmpty
+           ? const <String, Object?>{}
+           : AcpJson.immutableObject(meta),
+       mcpUiAttachments = List<McpUiAttachment>.unmodifiable(mcpUiAttachments);
 
   /// Tool-call identifier.
   final String toolCallId;
@@ -316,28 +334,101 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   /// Whether this tool launches a nested subagent transcript.
   final bool isSubagent;
 
+  /// Latest merged `_meta` map carried by ACP tool-call updates (never logged).
+  final AcpJsonMap meta;
+
+  /// MCP App / MCP UI attachments discovered on or correlated with this tool
+  /// call.
+  final List<McpUiAttachment> mcpUiAttachments;
+
+  /// Whether this entry was synthesized from an uncorrelated
+  /// `monkeyssh/mcp_ui/tool_event` notification.
+  bool get isSyntheticMcpUi =>
+      toolCallId.startsWith(kAcpSyntheticMcpUiToolCallPrefix);
+
   /// Returns a copy with the non-null fields of [update] merged in.
   ///
   /// Content, locations, input, and output are treated as complete
   /// replacements per the ACP tool-call-update semantics; unspecified fields
   /// retain their previous value.
-  AcpToolCallEntry merge(AcpToolCallUpdate update) => AcpToolCallEntry(
+  AcpToolCallEntry merge(AcpToolCallUpdate update) {
+    final nextTitle = update.title ?? title;
+    final nextName = update.name ?? name;
+    final nextStatus = update.status ?? status;
+    final nextContent = update.content == null
+        ? content
+        : List<AcpToolContent>.unmodifiable(update.content!);
+    final nextLocations = update.locations == null
+        ? locations
+        : List<AcpToolLocation>.unmodifiable(update.locations!);
+    final nextRawInput = update.rawInput ?? rawInput;
+    final nextRawOutput = update.rawOutput ?? rawOutput;
+    final nextMeta = update.meta.isEmpty
+        ? meta
+        : <String, Object?>{...meta, ...update.meta};
+    final isCancelled =
+        nextStatus == AcpToolStatus.cancelled ||
+        nextStatus == AcpToolStatus.failed;
+    final extracted = extractMcpUiAttachmentsFromToolCall(
+      toolCallId: toolCallId,
+      title: nextTitle,
+      name: nextName,
+      meta: nextMeta,
+      content: nextContent,
+      rawInput: nextRawInput,
+      rawOutput: nextRawOutput,
+      isCancelled: isCancelled,
+    );
+    final mergedAttachments = _mergeToolCallAttachments(
+      existing: mcpUiAttachments,
+      incoming: extracted,
+      toolInput: AcpJson.object(nextRawInput),
+      toolResult: extractMcpCallToolResult(
+        rawOutput: nextRawOutput,
+        content: nextContent,
+      ),
+      isCancelled: isCancelled,
+    );
+    return AcpToolCallEntry(
+      toolCallId: toolCallId,
+      order: order,
+      title: nextTitle,
+      name: nextName,
+      toolKind: update.toolKind ?? toolKind,
+      status: nextStatus,
+      content: nextContent,
+      locations: nextLocations,
+      rawInput: nextRawInput,
+      rawOutput: nextRawOutput,
+      parentToolCallId: _claudeParentToolUseId(update.meta) ?? parentToolCallId,
+      isSubagent: isSubagent || _claudeSubagent(update.meta),
+      meta: nextMeta,
+      mcpUiAttachments: mergedAttachments,
+    );
+  }
+
+  /// Returns a copy with updated [mcpUiAttachments] and optional status/raw
+  /// payload overrides.
+  AcpToolCallEntry withMcpUiAttachments(
+    List<McpUiAttachment> attachments, {
+    AcpToolStatus? status,
+    Object? rawInput,
+    Object? rawOutput,
+  }) => AcpToolCallEntry(
     toolCallId: toolCallId,
     order: order,
-    title: update.title ?? title,
-    name: update.name ?? name,
-    toolKind: update.toolKind ?? toolKind,
-    status: update.status ?? status,
-    content: update.content == null
-        ? content
-        : List<AcpToolContent>.unmodifiable(update.content!),
-    locations: update.locations == null
-        ? locations
-        : List<AcpToolLocation>.unmodifiable(update.locations!),
-    rawInput: update.rawInput ?? rawInput,
-    rawOutput: update.rawOutput ?? rawOutput,
-    parentToolCallId: _claudeParentToolUseId(update.meta) ?? parentToolCallId,
-    isSubagent: isSubagent || _claudeSubagent(update.meta),
+    title: title,
+    name: name,
+    toolKind: toolKind,
+    status: status ?? this.status,
+    content: content,
+    locations: locations,
+    rawInput: rawInput ?? this.rawInput,
+    rawOutput: rawOutput ?? this.rawOutput,
+    parentToolCallId: parentToolCallId,
+    isSubagent: isSubagent,
+    meta: meta,
+    mcpUiAttachments: attachments,
   );
 
   @override
@@ -354,6 +445,11 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
           rawOutput == other.rawOutput &&
           parentToolCallId == other.parentToolCallId &&
           isSubagent == other.isSubagent &&
+          const DeepCollectionEquality().equals(meta, other.meta) &&
+          const ListEquality<McpUiAttachment>().equals(
+            mcpUiAttachments,
+            other.mcpUiAttachments,
+          ) &&
           const ListEquality<AcpToolContent>().equals(content, other.content) &&
           const ListEquality<AcpToolLocation>().equals(
             locations,
@@ -372,6 +468,8 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     rawOutput,
     parentToolCallId,
     isSubagent,
+    const DeepCollectionEquality().hash(meta),
+    const ListEquality<McpUiAttachment>().hash(mcpUiAttachments),
     const ListEquality<AcpToolContent>().hash(content),
     const ListEquality<AcpToolLocation>().hash(locations),
   );
@@ -608,12 +706,16 @@ int _approximateToolCallBytes(AcpToolCallEntry entry) {
       _utf8ByteLength(entry.title ?? '') +
       _utf8ByteLength(entry.name ?? '') +
       _approximateJsonBytes(entry.rawInput) +
-      _approximateJsonBytes(entry.rawOutput);
+      _approximateJsonBytes(entry.rawOutput) +
+      (entry.meta.isEmpty ? 0 : _approximateJsonBytes(entry.meta));
   for (final content in entry.content) {
     total += _approximateToolContentBytes(content);
   }
   for (final location in entry.locations) {
     total += _approximateToolLocationBytes(location);
+  }
+  for (final attachment in entry.mcpUiAttachments) {
+    total += attachment.approximateBytes;
   }
   _timelineEntryByteCache[entry] = total;
   return total;
@@ -791,6 +893,107 @@ class AcpTimelineBuilder {
     }
   }
 
+  /// Applies a proxied `monkeyssh/mcp_ui/tool_event` notification, correlating
+  /// it into an existing matching [AcpToolCallEntry] or synthesizing a
+  /// placeholder `mcp-ui-<eventId>` [AcpToolCallEntry] when no ACP tool call
+  /// matches yet.
+  ///
+  /// Returns an immutable snapshot when the timeline changed, or `null` when
+  /// [event] carried no actionable MCP UI resource and matched no prior event.
+  AcpTimeline? applyMcpUiToolEvent(
+    McpUiToolEvent event, {
+    bool createSnapshot = true,
+  }) {
+    final incomingAttachment = attachmentFromMcpUiToolEvent(event);
+    final syntheticId = '$kAcpSyntheticMcpUiToolCallPrefix${event.eventId}';
+
+    // 1. Update an entry already bound to this eventId (either correlated onto
+    // a real tool call or previously synthesized as `mcp-ui-<eventId>`).
+    for (var i = _entries.length - 1; i >= 0; i--) {
+      final entry = _entries[i];
+      if (entry is! AcpToolCallEntry) continue;
+      final existingAttachmentIndex = entry.mcpUiAttachments.indexWhere(
+        (attachment) => attachment.id == event.eventId,
+      );
+      if (existingAttachmentIndex < 0 && entry.toolCallId != syntheticId) {
+        continue;
+      }
+      final updatedAttachments = List<McpUiAttachment>.of(
+        entry.mcpUiAttachments,
+      );
+      if (existingAttachmentIndex >= 0) {
+        updatedAttachments[existingAttachmentIndex] = _mergeEventIntoAttachment(
+          updatedAttachments[existingAttachmentIndex],
+          event,
+          incomingAttachment,
+        );
+      } else if (incomingAttachment != null) {
+        updatedAttachments.add(incomingAttachment);
+      }
+      final nextEntry = entry.isSyntheticMcpUi
+          ? entry.withMcpUiAttachments(
+              updatedAttachments,
+              status: _mcpUiStatusForEvent(event),
+              rawInput: event.arguments ?? entry.rawInput,
+              rawOutput:
+                  event.result ??
+                  (event.error != null
+                      ? <String, Object?>{'error': event.error}
+                      : entry.rawOutput),
+            )
+          : entry.withMcpUiAttachments(updatedAttachments);
+      _replaceEntry(i, nextEntry);
+      _enforceLimits();
+      return createSnapshot ? snapshot() : null;
+    }
+
+    if (incomingAttachment == null) {
+      return null;
+    }
+
+    // 2. Correlate onto a recent real ACP tool call matching the MCP tool name
+    // (and arguments when both are known).
+    final matchIndex = _findMatchingToolCallIndex(event);
+    if (matchIndex != null) {
+      final existing = _entries[matchIndex] as AcpToolCallEntry;
+      final merged = _mergeProxyAttachmentIntoList(
+        existing.mcpUiAttachments,
+        incomingAttachment,
+      );
+      _replaceEntry(matchIndex, existing.withMcpUiAttachments(merged));
+      _enforceLimits();
+      return createSnapshot ? snapshot() : null;
+    }
+
+    // 3. No matching ACP tool call yet: create a synthetic tool-call entry that
+    // can be absorbed later if the real ACP `tool_call` arrives right after.
+    _clearPendingUserEcho();
+    final order = _nextOrder++;
+    final entry = _boundedToolCall(
+      AcpToolCallEntry(
+        toolCallId: syntheticId,
+        order: order,
+        title: event.toolName,
+        name: event.toolName,
+        toolKind: AcpToolKind.other,
+        status: _mcpUiStatusForEvent(event),
+        rawInput: event.arguments,
+        rawOutput:
+            event.result ??
+            (event.error != null
+                ? <String, Object?>{'error': event.error}
+                : null),
+        mcpUiAttachments: <McpUiAttachment>[incomingAttachment],
+      ),
+    );
+    _toolCallIndex[syntheticId] = _entries.length;
+    _totalBytes += approximateTimelineEntryBytes(entry);
+    _entries.add(entry);
+    _openMessageIndex = null;
+    _enforceLimits();
+    return createSnapshot ? snapshot() : null;
+  }
+
   /// Returns an immutable snapshot of the current timeline.
   AcpTimeline snapshot() =>
       AcpTimeline(entries: _entries, overflowed: _overflowed, source: _source);
@@ -854,6 +1057,8 @@ class AcpTimelineBuilder {
       rawOutput: defaults?.rawOutput,
       parentToolCallId: defaults?.parentToolCallId,
       isSubagent: defaults?.isSubagent ?? false,
+      meta: defaults?.meta ?? const <String, Object?>{},
+      mcpUiAttachments: defaults?.mcpUiAttachments ?? const <McpUiAttachment>[],
     );
   }
 
@@ -955,19 +1160,107 @@ class AcpTimelineBuilder {
     if (existingIndex != null && existingIndex < _entries.length) {
       final existing = _entries[existingIndex];
       if (existing is AcpToolCallEntry) {
-        _replaceEntry(existingIndex, existing.merge(update));
+        final merged = existing.merge(update);
+        final absorbed = _absorbMatchingSyntheticMcpUi(merged);
+        final currentIndex = _toolCallIndex[update.toolCallId] ?? existingIndex;
+        if (currentIndex < _entries.length) {
+          _replaceEntry(currentIndex, absorbed);
+        }
         return;
       }
     }
     final order = _nextOrder++;
-    final entry = _boundedToolCall(
-      _newToolCall(update.toolCallId, order).merge(update),
-    );
+    final merged = _newToolCall(update.toolCallId, order).merge(update);
+    final absorbed = _absorbMatchingSyntheticMcpUi(merged);
+    final entry = _boundedToolCall(absorbed);
     _toolCallIndex[update.toolCallId] = _entries.length;
     _totalBytes += approximateTimelineEntryBytes(entry);
     _entries.add(entry);
     // A tool call interrupts any open streaming message.
     _openMessageIndex = null;
+  }
+
+  /// If a synthetic `mcp-ui-<eventId>` entry arrived just before this real
+  /// ACP tool call (same tool name and compatible arguments), absorbs its
+  /// proxy-backed [McpUiAttachment]s into [entry] and removes the duplicate
+  /// synthetic row.
+  AcpToolCallEntry _absorbMatchingSyntheticMcpUi(AcpToolCallEntry entry) {
+    if (entry.isSyntheticMcpUi) return entry;
+    if (entry.mcpUiAttachments.any((a) => a.serverId != null)) return entry;
+    final synthIndex = _findMatchingSyntheticIndex(entry);
+    if (synthIndex == null) return entry;
+    final synthetic = _entries[synthIndex] as AcpToolCallEntry;
+    var mergedAttachments = entry.mcpUiAttachments;
+    for (final attachment in synthetic.mcpUiAttachments) {
+      mergedAttachments = _mergeProxyAttachmentIntoList(
+        mergedAttachments,
+        attachment,
+      );
+    }
+    _totalBytes -= approximateTimelineEntryBytes(_entries.removeAt(synthIndex));
+    _rebuildIndexes();
+    return entry.withMcpUiAttachments(mergedAttachments);
+  }
+
+  int? _findMatchingToolCallIndex(McpUiToolEvent event) {
+    final minIndex = math.max(0, _entries.length - 24);
+    int? nameOnlyCandidate;
+    for (var i = _entries.length - 1; i >= minIndex; i--) {
+      final entry = _entries[i];
+      if (entry is! AcpToolCallEntry || entry.isSyntheticMcpUi) continue;
+      // Do not overwrite an entry already bound to a different MCP proxy event
+      // for the same tool call.
+      final hasDifferentEvent = entry.mcpUiAttachments.any(
+        (attachment) =>
+            attachment.serverId != null && attachment.id != event.eventId,
+      );
+      if (hasDifferentEvent) continue;
+      if (!_toolCallMatchesName(entry, event.toolName)) continue;
+      final entryInput = AcpJson.object(entry.rawInput);
+      final eventArgs = event.arguments;
+      if (entryInput != null &&
+          entryInput.isNotEmpty &&
+          eventArgs != null &&
+          eventArgs.isNotEmpty) {
+        if (const DeepCollectionEquality().equals(entryInput, eventArgs)) {
+          return i;
+        }
+        // Conflicting non-empty arguments: keep searching for a better match.
+        continue;
+      }
+      nameOnlyCandidate ??= i;
+    }
+    return nameOnlyCandidate;
+  }
+
+  int? _findMatchingSyntheticIndex(AcpToolCallEntry realEntry) {
+    final minIndex = math.max(0, _entries.length - 24);
+    int? nameOnlyCandidate;
+    final realInput = AcpJson.object(realEntry.rawInput);
+    for (var i = _entries.length - 1; i >= minIndex; i--) {
+      final candidate = _entries[i];
+      if (candidate is! AcpToolCallEntry || !candidate.isSyntheticMcpUi) {
+        continue;
+      }
+      final synthToolName =
+          candidate.mcpUiAttachments.firstOrNull?.toolName ?? candidate.name;
+      if (synthToolName == null ||
+          !_toolCallMatchesName(realEntry, synthToolName)) {
+        continue;
+      }
+      final synthInput = AcpJson.object(candidate.rawInput);
+      if (realInput != null &&
+          realInput.isNotEmpty &&
+          synthInput != null &&
+          synthInput.isNotEmpty) {
+        if (const DeepCollectionEquality().equals(realInput, synthInput)) {
+          return i;
+        }
+        continue;
+      }
+      nameOnlyCandidate ??= i;
+    }
+    return nameOnlyCandidate;
   }
 
   void _replaceEntry(int index, AcpTimelineEntry updated) {
@@ -992,10 +1285,13 @@ class AcpTimelineBuilder {
   /// whole timeline drops its oldest entries), then truncates a single
   /// remaining oversized block as a last resort.
   AcpMessageEntry _boundedMessageEntry(AcpMessageEntry entry) {
-    // Streamed text never carries media, so skip the protected-media scans
-    // (and the per-block fold inside the limit) on that hot path.
-    final protectedImages = entry.content.any((b) => b is AcpMediaContent)
-        ? <AcpMediaContent>{
+    // Streamed text never carries media or inline MCP UI resources, so skip
+    // the protected scans on that hot path.
+    final hasProtectableBlock = entry.content.any(
+      (b) => b is AcpMediaContent || b is AcpResourceContent,
+    );
+    final protectedBlocks = hasProtectableBlock
+        ? <AcpContentBlock>{
             ..._protectedMedia<AcpImageContent>(
               entry.content,
               _limits.maxRetainedImageBytes,
@@ -1004,19 +1300,24 @@ class AcpTimelineBuilder {
               entry.content,
               _limits.maxRetainedAudioBytes,
             ),
+            ..._protectedMcpUiResources(
+              entry.content,
+              _limits.maxRetainedMcpUiBytes,
+            ),
           }
-        : const <AcpMediaContent>{};
+        : const <AcpContentBlock>{};
     int byteLimit(Iterable<AcpContentBlock> content) => math.min(
       _limits.maxTotalBytes,
       _limits.maxEntryBytes +
-          (protectedImages.isEmpty
+          (protectedBlocks.isEmpty
               ? 0
-              : content.whereType<AcpMediaContent>().fold<int>(
-                  0,
-                  (sum, block) =>
-                      sum +
-                      (protectedImages.contains(block) ? block.data.length : 0),
-                )),
+              : content.fold<int>(0, (sum, block) {
+                  if (!protectedBlocks.contains(block)) return sum;
+                  if (block is AcpMediaContent) {
+                    return sum + block.data.length;
+                  }
+                  return sum + approximateContentBlockBytes(block);
+                })),
     );
     if (_approximateMessageBytes(entry) <= byteLimit(entry.content)) {
       return entry;
@@ -1027,7 +1328,7 @@ class AcpTimelineBuilder {
     while (content.isNotEmpty && total > byteLimit(content)) {
       final unprotected = <int>[
         for (var index = 0; index < content.length; index++)
-          if (!protectedImages.contains(content[index])) index,
+          if (!protectedBlocks.contains(content[index])) index,
       ];
       if (content.length > 1 && unprotected.length != 1) {
         final index = unprotected.isEmpty ? 0 : unprotected.first;
@@ -1093,10 +1394,56 @@ class AcpTimelineBuilder {
     return ((encoded.length * 3) ~/ 4) - padding;
   }
 
+  /// Newest-first inline MCP UI resource blocks whose approximate byte size
+  /// fits within [byteBudget]; kept intact while a message entry is bounded.
+  Set<AcpResourceContent> _protectedMcpUiResources(
+    List<AcpContentBlock> content,
+    int byteBudget,
+  ) {
+    var remaining = byteBudget;
+    final protected = <AcpResourceContent>{};
+    for (final block in content.reversed) {
+      if (block is! AcpResourceContent) continue;
+      if (!isMcpUiEmbeddedResource(block.resource)) continue;
+      final bytes = approximateContentBlockBytes(block);
+      if (bytes <= 0 || bytes > remaining) continue;
+      protected.add(block);
+      remaining -= bytes;
+    }
+    return protected;
+  }
+
   /// Truncates a merged tool-call entry so its retained payload stays under
-  /// [AcpTimelineLimits.maxEntryBytes].
+  /// [AcpTimelineLimits.maxEntryBytes], while protecting MCP UI attachments up
+  /// to [AcpTimelineLimits.maxRetainedMcpUiBytes].
   AcpToolCallEntry _boundedToolCall(AcpToolCallEntry entry) {
-    final budget = math.min(_limits.maxEntryBytes, _limits.maxTotalBytes);
+    final protectedAttachments = <McpUiAttachment>[];
+    var protectedAttachmentBytes = 0;
+    var uiBudgetRemaining = _limits.maxRetainedMcpUiBytes;
+    for (final attachment in entry.mcpUiAttachments) {
+      final bytes = attachment.approximateBytes;
+      if (bytes <= uiBudgetRemaining) {
+        protectedAttachments.add(attachment);
+        protectedAttachmentBytes += bytes;
+        uiBudgetRemaining -= bytes;
+      }
+    }
+    var protectedInlineContentBytes = 0;
+    for (final item in entry.content) {
+      if (_isMcpUiToolContent(item)) {
+        final bytes = _approximateToolContentBytes(item);
+        if (bytes <= uiBudgetRemaining) {
+          protectedInlineContentBytes += bytes;
+          uiBudgetRemaining -= bytes;
+        }
+      }
+    }
+    final budget = math.min(
+      _limits.maxTotalBytes,
+      _limits.maxEntryBytes +
+          protectedAttachmentBytes +
+          protectedInlineContentBytes,
+    );
     if (_approximateToolCallBytes(entry) <= budget) {
       return entry;
     }
@@ -1105,13 +1452,32 @@ class AcpTimelineBuilder {
     final rawOutput = entry.rawOutput == null
         ? null
         : const {'_truncated': true};
+    final boundedMeta = _boundedToolMeta(entry.meta);
+    final keptAttachments = <McpUiAttachment>[];
+    var attachmentBudget = math.min(
+      _limits.maxTotalBytes,
+      _limits.maxRetainedMcpUiBytes,
+    );
+    for (final attachment in entry.mcpUiAttachments) {
+      final bytes = attachment.approximateBytes;
+      if (bytes <= attachmentBudget) {
+        keptAttachments.add(attachment);
+        attachmentBudget -= bytes;
+      }
+    }
+    final keptAttachmentsBytes = keptAttachments.fold<int>(
+      0,
+      (sum, a) => sum + a.approximateBytes,
+    );
     var remaining = math.max(
       0,
       budget -
           entry.toolCallId.length -
           (entry.parentToolCallId?.length ?? 0) -
           _approximateJsonBytes(rawInput) -
-          _approximateJsonBytes(rawOutput),
+          _approximateJsonBytes(rawOutput) -
+          (boundedMeta.isEmpty ? 0 : _approximateJsonBytes(boundedMeta)) -
+          keptAttachmentsBytes,
     );
     var title = entry.title;
     if (title != null) {
@@ -1169,6 +1535,8 @@ class AcpTimelineBuilder {
       rawOutput: rawOutput,
       parentToolCallId: entry.parentToolCallId,
       isSubagent: entry.isSubagent,
+      meta: boundedMeta,
+      mcpUiAttachments: keptAttachments,
     );
   }
 
@@ -1243,4 +1611,186 @@ class AcpTimelineBuilder {
     'agent_thought_chunk' => AcpMessageRole.thought,
     _ => null,
   };
+}
+
+bool _isMcpUiToolContent(AcpToolContent item) =>
+    item is AcpToolContentBlock &&
+    item.content is AcpResourceContent &&
+    isMcpUiEmbeddedResource((item.content as AcpResourceContent).resource);
+
+AcpJsonMap _boundedToolMeta(AcpJsonMap meta) {
+  if (meta.isEmpty) return const <String, Object?>{};
+  if (_approximateJsonBytes(meta) <= 4096) return meta;
+  final toolMeta = McpUiToolMeta.tryFromMeta(meta);
+  if (toolMeta == null) return const <String, Object?>{};
+  return AcpJson.immutableObject(<String, Object?>{'ui': toolMeta.toJson()});
+}
+
+AcpToolStatus _mcpUiStatusForEvent(McpUiToolEvent event) =>
+    switch (event.phase) {
+      McpUiToolEventPhase.input => AcpToolStatus.inProgress,
+      McpUiToolEventPhase.result =>
+        event.result?['isError'] == true
+            ? AcpToolStatus.failed
+            : AcpToolStatus.completed,
+      McpUiToolEventPhase.error => AcpToolStatus.failed,
+    };
+
+List<McpUiAttachment> _mergeToolCallAttachments({
+  required List<McpUiAttachment> existing,
+  required List<McpUiAttachment> incoming,
+  required AcpJsonMap? toolInput,
+  required AcpJsonMap? toolResult,
+  required bool isCancelled,
+}) {
+  if (existing.isEmpty) return incoming;
+  if (incoming.isEmpty) {
+    return List<McpUiAttachment>.unmodifiable([
+      for (final item in existing)
+        item.copyWith(
+          toolInput: toolInput ?? item.toolInput,
+          toolResult: toolResult ?? item.toolResult,
+          isCancelled: item.isCancelled || isCancelled,
+        ),
+    ]);
+  }
+  final merged = <McpUiAttachment>[];
+  final matchedIncoming = <int>{};
+  for (final item in existing) {
+    final matchIndex = incoming.indexWhere(
+      (candidate) => candidate.resourceUri == item.resourceUri,
+    );
+    if (matchIndex >= 0) {
+      matchedIncoming.add(matchIndex);
+      final candidate = incoming[matchIndex];
+      merged.add(
+        item.copyWith(
+          title: candidate.title.isNotEmpty ? candidate.title : item.title,
+          toolName: item.toolName ?? candidate.toolName,
+          toolInput: candidate.toolInput ?? toolInput ?? item.toolInput,
+          toolResult: candidate.toolResult ?? toolResult ?? item.toolResult,
+          inlineResource: candidate.inlineResource ?? item.inlineResource,
+          isCancelled: item.isCancelled || candidate.isCancelled || isCancelled,
+          isLegacyUiResource:
+              item.serverId == null && candidate.isLegacyUiResource,
+          visibility: item.serverId != null
+              ? item.visibility
+              : candidate.visibility,
+        ),
+      );
+    } else if (item.serverId != null) {
+      merged.add(
+        item.copyWith(
+          toolInput: toolInput ?? item.toolInput,
+          toolResult: toolResult ?? item.toolResult,
+          isCancelled: item.isCancelled || isCancelled,
+        ),
+      );
+    }
+  }
+  for (var i = 0; i < incoming.length; i++) {
+    if (!matchedIncoming.contains(i)) {
+      merged.add(incoming[i]);
+    }
+  }
+  return List<McpUiAttachment>.unmodifiable(merged);
+}
+
+McpUiAttachment _mergeEventIntoAttachment(
+  McpUiAttachment existing,
+  McpUiToolEvent event,
+  McpUiAttachment? incoming,
+) => existing.copyWith(
+  resourceUri: incoming?.resourceUri ?? existing.resourceUri,
+  title: existing.title.isNotEmpty
+      ? existing.title
+      : (incoming?.title ?? event.toolName),
+  serverId: event.serverId,
+  serverName: event.serverName,
+  toolName: event.toolName,
+  toolInput: event.arguments ?? existing.toolInput,
+  toolResult: event.result ?? existing.toolResult,
+  inlineResource: incoming?.inlineResource ?? existing.inlineResource,
+  isCancelled:
+      existing.isCancelled ||
+      event.phase == McpUiToolEventPhase.error ||
+      event.result?['isError'] == true,
+  isLegacyUiResource: incoming != null
+      ? incoming.isLegacyUiResource
+      : existing.isLegacyUiResource,
+  visibility: event.visibility.isNotEmpty
+      ? event.visibility
+      : existing.visibility,
+);
+
+List<McpUiAttachment> _mergeProxyAttachmentIntoList(
+  List<McpUiAttachment> existing,
+  McpUiAttachment incoming,
+) {
+  final result = List<McpUiAttachment>.of(existing);
+  final byId = result.indexWhere((item) => item.id == incoming.id);
+  if (byId >= 0) {
+    final prev = result[byId];
+    result[byId] = prev.copyWith(
+      resourceUri: incoming.resourceUri,
+      serverId: incoming.serverId ?? prev.serverId,
+      serverName: incoming.serverName ?? prev.serverName,
+      toolName: incoming.toolName ?? prev.toolName,
+      toolInput: incoming.toolInput ?? prev.toolInput,
+      toolResult: incoming.toolResult ?? prev.toolResult,
+      inlineResource: incoming.inlineResource ?? prev.inlineResource,
+      isCancelled: prev.isCancelled || incoming.isCancelled,
+      isLegacyUiResource: incoming.isLegacyUiResource,
+      visibility: incoming.visibility,
+    );
+    return List<McpUiAttachment>.unmodifiable(result);
+  }
+  final byUri = result.indexWhere(
+    (item) => item.resourceUri == incoming.resourceUri,
+  );
+  if (byUri >= 0) {
+    final prev = result[byUri];
+    result[byUri] = incoming.copyWith(
+      title: prev.title.isNotEmpty ? prev.title : incoming.title,
+      toolInput: incoming.toolInput ?? prev.toolInput,
+      toolResult: incoming.toolResult ?? prev.toolResult,
+      inlineResource: incoming.inlineResource ?? prev.inlineResource,
+      isCancelled: prev.isCancelled || incoming.isCancelled,
+    );
+    return List<McpUiAttachment>.unmodifiable(result);
+  }
+  result.add(incoming);
+  return List<McpUiAttachment>.unmodifiable(result);
+}
+
+bool _toolCallMatchesName(AcpToolCallEntry entry, String mcpToolName) {
+  final target = mcpToolName.trim().toLowerCase();
+  if (target.isEmpty) return false;
+  final candidates = <String>[
+    if (entry.name != null) entry.name!,
+    if (entry.title != null) entry.title!,
+    ..._claudeToolNames(entry.meta),
+  ];
+  for (final raw in candidates) {
+    final normalized = raw.trim().toLowerCase();
+    if (normalized.isEmpty) continue;
+    if (normalized == target) return true;
+    // Match provider-prefixed MCP tool names such as `mcp__srv__tool`,
+    // `srv__tool`, `srv:tool`, `srv/tool`, `srv.tool`, or `Tool: tool`.
+    if (normalized.endsWith('__$target') ||
+        normalized.endsWith(':$target') ||
+        normalized.endsWith('/$target') ||
+        normalized.endsWith('.$target') ||
+        normalized.endsWith(' $target')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+Iterable<String> _claudeToolNames(AcpJsonMap meta) sync* {
+  final claude = AcpJson.objectField(meta, 'claudeCode');
+  if (claude == null) return;
+  final toolName = AcpJson.string(claude, 'toolName');
+  if (toolName != null && toolName.isNotEmpty) yield toolName;
 }
