@@ -6,6 +6,13 @@ import 'package:flutter/foundation.dart';
 /// `terminal/output`; the chat only needs the live tail.
 const kAcpTerminalDisplayMaxCharacters = 32 * 1024;
 
+/// Identity and command of a live client-owned terminal. Output is read on demand.
+typedef AcpRunningTerminal = ({
+  String sessionId,
+  String terminalId,
+  String command,
+});
+
 /// What the chat shows for a terminal the client runs for an agent.
 ///
 /// Agents embed `{type: "terminal", terminalId}` in tool calls and expect the

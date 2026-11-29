@@ -38,6 +38,7 @@ import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_elicitation_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
+import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
@@ -181,6 +182,118 @@ Future<void> _pumpWithSftpRoute(
 }
 
 void main() {
+  testWidgets(
+    'activity survives an idle root, reveals a folded child, and ignores historical tools',
+    (tester) async {
+      FluttyTheme.debugUseSystemFonts = true;
+      addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+      final timeline = AcpTimelineBuilder();
+      void add(Map<String, Object?> update, [String? child]) {
+        timeline.apply(
+          AcpSessionUpdate.fromJson(update),
+          childSessionId: child,
+        );
+      }
+
+      add({
+        'sessionUpdate': 'subagent_update',
+        'sessionId': 'scout',
+        'title': 'Reconnect review',
+      });
+      add({
+        'sessionUpdate': 'tool_call',
+        'toolCallId': 'watch',
+        'title': 'Watch CI',
+        'status': 'in_progress',
+      }, 'scout');
+      add({
+        'sessionUpdate': 'tool_call',
+        'toolCallId': 'old',
+        'title': 'Old monitor',
+        'status': 'in_progress',
+      });
+      final session = fakeAcpSession(timeline: timeline.snapshot()).copyWith(
+        childStates: {'scout': (status: 'running', title: 'Reconnect review')},
+        liveTools: {
+          acpScopedToolId('scout', 'watch'): AcpLiveTool(
+            sessionId: 'scout',
+            status: 'in_progress',
+            title: 'Watch CI',
+          ),
+        },
+      );
+      final manager = FakeAcpSessionManager(sessions: [session]);
+      addTearDown(manager.dispose);
+      // The running tool animates continuously. Settle just the layout and scroll.
+      Future<void> settleLayout() async {
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump();
+      }
+
+      await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+      await settleLayout();
+      await tester.tap(find.text('Reconnect review (subagent)'));
+      await settleLayout();
+      expect(find.text('Watch CI'), findsNothing);
+      await tester.tap(find.text('2 running'));
+      await settleLayout();
+      final panel = find.byType(AcpOngoingActivityBar);
+      expect(
+        find.descendant(of: panel, matching: find.text('Old monitor')),
+        findsNothing,
+      );
+      await tester.tap(
+        find.descendant(of: panel, matching: find.text('Watch CI')),
+      );
+      await settleLayout();
+      expect(find.text('Watch CI'), findsOneWidget);
+      expect(
+        find.descendant(of: panel, matching: find.text('Watch CI')),
+        findsNothing,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('trimmed live activity stays inspectable above the composer', (
+    tester,
+  ) async {
+    FluttyTheme.debugUseSystemFonts = true;
+    addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+    final session = fakeAcpSession().copyWith(
+      childStates: {'scout': (status: 'running', title: 'Reconnect review')},
+      liveTools: {
+        acpScopedToolId('scout', 'watch'): AcpLiveTool(
+          sessionId: 'scout',
+          status: 'pending',
+          title: 'Watch CI',
+        ),
+      },
+    );
+    final manager = FakeAcpSessionManager(sessions: [session]);
+    addTearDown(manager.dispose);
+    await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+    await tester.pumpAndSettle();
+    final panel = find.byType(AcpOngoingActivityBar);
+    for (final title in ['Reconnect review', 'Watch CI']) {
+      await tester.tap(find.text('1 running · 1 queued'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.descendant(of: panel, matching: find.text(title)));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text(title),
+        ),
+        findsOneWidget,
+      );
+      expect(find.textContaining('has been trimmed'), findsOneWidget);
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+    }
+  });
+
   for (final (markdown, path) in [
     ('lib/main.dart:42', 'lib/main.dart'),
     ('`lib/main.dart`', 'lib/main.dart'),

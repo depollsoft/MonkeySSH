@@ -37,11 +37,15 @@ class AcpElicitationSurface extends StatefulWidget {
     required this.onCancel,
     required this.onOpenUrl,
     required this.onDismissAwaiting,
+    this.anchorKey,
     this.labelForSession,
     this.titleForScopedTool,
     this.toolTitles = const <String, String>{},
     super.key,
   });
+
+  /// Optional scroll anchor for a decision selected in the activity list.
+  final Key? Function(String)? anchorKey;
 
   /// Display name of the agent asking.
   final String agentLabel;
@@ -213,6 +217,9 @@ class _AcpElicitationSurfaceState extends State<AcpElicitationSurface> {
             key: ValueKey('elicitation-awaiting:${awaiting.elicitationId}'),
             padding: const EdgeInsets.only(bottom: FluttyTheme.spacingSm),
             child: _AwaitingCard(
+              key: widget.anchorKey?.call(
+                'elicitation-awaiting:${awaiting.elicitationId}',
+              ),
               awaiting: awaiting,
               onOpenAgain: () => _open(awaiting.url),
               onDismiss: () => widget.onDismissAwaiting(awaiting.elicitationId),
@@ -223,6 +230,7 @@ class _AcpElicitationSurfaceState extends State<AcpElicitationSurface> {
             key: ValueKey('elicitation:${item.requestKey}'),
             padding: const EdgeInsets.only(bottom: FluttyTheme.spacingSm),
             child: _ElicitationCard(
+              key: widget.anchorKey?.call('elicitation:${item.requestKey}'),
               agentLabel: switch (item.request.scope.sessionId) {
                 final id? =>
                   widget.labelForSession?.call(id) ?? widget.agentLabel,
@@ -284,6 +292,7 @@ class _CardFrame extends StatelessWidget {
 
 class _ElicitationCard extends StatelessWidget {
   const _ElicitationCard({
+    super.key,
     required this.agentLabel,
     required this.item,
     required this.toolTitle,
@@ -402,6 +411,7 @@ class _ElicitationCard extends StatelessWidget {
 
 class _AwaitingCard extends StatelessWidget {
   const _AwaitingCard({
+    super.key,
     required this.awaiting,
     required this.onOpenAgain,
     required this.onDismiss,

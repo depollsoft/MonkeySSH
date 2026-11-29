@@ -784,6 +784,21 @@ class AcpSessionManager {
     return controller.state.cwd;
   }
 
+  /// Signals changes to the live terminal list on this session's attachment.
+  Listenable? terminalActivity(AcpSessionKey key) =>
+      _controllers[key.value]?.attachment.capabilityService?.terminalActivity;
+
+  /// Only terminals owned by this conversation or an admitted descendant.
+  Iterable<AcpRunningTerminal> runningTerminals(AcpSessionKey key) {
+    final controller = _controllers[key.value];
+    final terminals =
+        controller?.attachment.capabilityService?.runningTerminals;
+    if (controller == null || terminals == null) return const [];
+    return terminals.where(
+      (terminal) => controller._ownsSession(terminal.sessionId),
+    );
+  }
+
   /// Live output of terminal [terminalId] that [key]'s agent runs through
   /// this client, for tool calls that embed it.
   ///
@@ -2875,7 +2890,7 @@ class _SessionController {
 
     // A provider can announce a child or a plan in the same transport read as
     // the session/new response, before its Future publishes the new root ID.
-    final earlyUpdates = <(AcpJsonMap, int)>[];
+    final earlyUpdates = <(AcpSessionNotification, int)>[];
     var earlyBytes = 0;
     final earlySubscription = existingSessionId != null
         ? null
@@ -2892,7 +2907,10 @@ class _SessionController {
             }
             if (earlyBytes <= acpJsonRpcDefaultMaxFrameBytes) {
               earlyUpdates.add((
-                params,
+                AcpSessionNotification.fromJson(
+                  params,
+                  isReplay: event.isReplay,
+                ),
                 attachment.client.receivedRequestCount,
               ));
             }
@@ -2945,8 +2963,7 @@ class _SessionController {
     // A brand-new session's id was unknown until session/new returned, so its
     // update subscription is established here.
     if (existingSessionId == null) {
-      for (final (params, receivedRequests) in earlyUpdates) {
-        final event = AcpSessionNotification.fromJson(params);
+      for (final (event, receivedRequests) in earlyUpdates) {
         if (_ownsSession(event.sessionId)) {
           _onSessionUpdate(event, receivedRequests: receivedRequests);
         }
@@ -2973,6 +2990,12 @@ class _SessionController {
     AcpInitializeResult init,
     AcpAuthenticationChooser? chooseAuthentication,
   ) async {
+    // Start a new attachment with fresh liveness. A setup refresh after a
+    // detached turn uses the same attachment and keeps its confirmed work.
+    if (existingSessionId != null &&
+        (_state.childStates.isNotEmpty || _state.liveTools.isNotEmpty)) {
+      _update((s) => s.copyWith(childStates: const {}, liveTools: const {}));
+    }
     try {
       return await _establishSession(existingSessionId, init);
     } on _LaunchException catch (error) {
@@ -3174,9 +3197,6 @@ class _SessionController {
     AcpInitializeResult init,
   ) async {
     final caps = init.agentCapabilities;
-    if (existingSessionId != null && _state.childStates.isNotEmpty) {
-      _update((s) => s.copyWith(childStates: const {}));
-    }
     final workspace = _workspaceSetup(init);
     try {
       if (existingSessionId == null) {
@@ -3697,7 +3717,10 @@ class _SessionController {
       final historical = attachment.client.connection.isLoadingSession(
         _key.acpSessionId,
       );
-      if (!historical && fields.containsKey('state')) {
+      if (!historical &&
+          !notification.isReplay &&
+          (fields.containsKey('state') || fields.containsKey('title'))) {
+        final previous = _state.childStates[child];
         final reported = AcpJson.objectField(fields, 'state');
         final state = reported?['state'];
         if (state == 'idle' && reported?['stopReason'] == 'cancelled') {
@@ -3710,12 +3733,19 @@ class _SessionController {
         _state = _state.copyWith(
           childStates: {
             ..._state.childStates,
-            child: switch (state) {
-              'running' => 'running',
-              'idle' => 'idle',
-              'requires_action' => 'requires_action',
-              _ => 'unknown',
-            },
+            child: (
+              title: fields.containsKey('title')
+                  ? _activityTitle(fields['title'])
+                  : previous?.title,
+              status: !fields.containsKey('state')
+                  ? previous?.status ?? 'unknown'
+                  : switch (state) {
+                      'running' => 'running',
+                      'idle' => 'idle',
+                      'requires_action' => 'requires_action',
+                      _ => 'unknown',
+                    },
+            ),
           },
         );
       }
@@ -3739,6 +3769,65 @@ class _SessionController {
         _syncAllowedRoots();
       }
     }
+    if (notification.update case final AcpToolCallUpdate update
+        when !notification.isReplay &&
+            !attachment.client.connection.isLoadingSession(_key.acpSessionId)) {
+      _recordLiveTool(notification.sessionId, update);
+    }
+    _enqueueTimelineUpdate(notification);
+  }
+
+  static String? _activityTitle(Object? value) {
+    if (value is! String || value.trim().isEmpty) return null;
+    return value.length > 256 ? '${value.substring(0, 255)}…' : value;
+  }
+
+  void _recordLiveTool(String sessionId, AcpToolCallUpdate update) {
+    if (update.toolCallId.isEmpty) return;
+    final id = acpScopedToolId(_childScope(sessionId), update.toolCallId);
+    final previous = _state.liveTools[id];
+    final status =
+        update.status?.value ??
+        previous?.status ??
+        (update.isInitial ? 'pending' : null);
+    if (status != 'pending' && status != 'in_progress') {
+      if (previous != null) {
+        _state = _state.copyWith(
+          liveTools: Map.of(_state.liveTools)..remove(id),
+        );
+      }
+      return;
+    }
+    var terminalIds = previous?.terminalIds ?? const <String>{};
+    if (update.content case final content?) {
+      // The ACP client creates terminals before their IDs can be referenced.
+      // Intersect with its bounded registry before retaining any IDs.
+      final running = {
+        for (final terminal in _manager.runningTerminals(_key))
+          if (terminal.sessionId == sessionId) terminal.terminalId,
+      };
+      terminalIds = {
+        if (running.isNotEmpty)
+          for (final reference in content.whereType<AcpToolTerminal>())
+            if (running.contains(reference.terminalId)) reference.terminalId,
+      };
+    }
+    final next = AcpLiveTool(
+      sessionId: sessionId,
+      title: _activityTitle(update.title) ?? previous?.title ?? 'Tool call',
+      status: status!,
+      terminalIds: terminalIds,
+    );
+    if (previous == next) return;
+    final tools = Map.of(_state.liveTools);
+    if (previous == null &&
+        tools.length >= const AcpTimelineLimits().maxEntries) {
+      tools.remove(tools.keys.first);
+    }
+    _state = _state.copyWith(liveTools: tools..[id] = next);
+  }
+
+  void _enqueueTimelineUpdate(AcpSessionNotification notification) {
     _pendingSessionUpdates.addLast(notification);
     _sessionUpdatesEnqueued += 1;
     _scheduleSessionUpdatePump();
@@ -4040,7 +4129,7 @@ class _SessionController {
   ) {
     if (permission.toolCall.toolCallId.isEmpty) return;
     if (!_mergedPermissionToolCalls.add(requestKey)) return;
-    _onSessionUpdate(
+    _enqueueTimelineUpdate(
       AcpSessionNotification(
         sessionId: permission.sessionId,
         update: permission.toolCall,
@@ -5026,12 +5115,12 @@ class _SessionController {
   }) {
     final previousStatus = _state.status;
     _state = transform(_state);
-    if (_state.childStates.isNotEmpty &&
+    if ((_state.childStates.isNotEmpty || _state.liveTools.isNotEmpty) &&
         (!_state.attached ||
             _state.status == AcpConnectionStatus.reconnecting ||
             _state.status == AcpConnectionStatus.closed ||
             _state.status == AcpConnectionStatus.failed)) {
-      _state = _state.copyWith(childStates: const {});
+      _state = _state.copyWith(childStates: const {}, liveTools: const {});
     }
     // Rebuild under a new identity through the single copyWith path so no
     // field can ever be silently dropped when the key changes.

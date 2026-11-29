@@ -10,6 +10,7 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/presentation/models/acp_ongoing_activity.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart' as p;
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
 
@@ -69,6 +70,120 @@ p.AcpImageContent _mapUserImage(AcpImageContent block) {
 
 void registerAcpTimelineMapperTests() {
   group('acp_timeline_mapper', () {
+    test(
+      'one live terminal represents its tool and plan progress stays separate',
+      () {
+        final state =
+            _state(
+              timeline: AcpTimeline(
+                entries: [
+                  AcpToolCallEntry(
+                    toolCallId: 'run',
+                    order: 1,
+                    title: 'Watch tests',
+                    content: [
+                      for (var i = 0; i < 8; i++)
+                        AcpToolTerminal(terminalId: 'released-$i'),
+                      const AcpToolTerminal(terminalId: 'term'),
+                    ],
+                  ),
+                ],
+              ),
+              plan: [
+                AcpPlanEntry.fromJson({
+                  'content': 'Review results',
+                  'priority': 'medium',
+                  'status': 'pending',
+                }),
+              ],
+            ).copyWith(
+              liveTools: {
+                'run': AcpLiveTool(
+                  sessionId: 'session',
+                  title: 'Watch tests',
+                  status: 'in_progress',
+                ),
+              },
+            );
+        final entries = mapAcpSessionTimeline(state);
+        const terminal = (
+          sessionId: 'session',
+          terminalId: 'term',
+          command: 'flutter test',
+        );
+        expect(
+          (entries.first as p.AcpToolCallEntry).toolCall.terminalIds,
+          isNot(contains('term')),
+        );
+        expect(
+          acpOngoingActivity(state, entries, [
+            (sessionId: 'other', terminalId: 'term', command: 'other'),
+          ]).map((i) => i.kind),
+          contains(AcpActivityKind.tool),
+        );
+        final items = acpOngoingActivity(state, entries, [terminal]);
+        expect(items.map((i) => i.kind), [
+          AcpActivityKind.terminal,
+          AcpActivityKind.checklist,
+        ]);
+        expect(acpActivitySummary(items), '1 running');
+        expect(
+          (items.first.target as AcpActivityTerminalTarget).terminal,
+          terminal,
+        );
+        final finished = state.copyWith(liveTools: {});
+        expect(
+          acpActivitySummary(acpOngoingActivity(finished, entries, [])),
+          'Plan · 0 of 1 complete',
+        );
+        expect(
+          acpOngoingActivity(state.copyWith(attached: false), entries, [
+            terminal,
+          ]),
+          isEmpty,
+        );
+      },
+    );
+
+    test('a partial update after eviction restores the target and keeps the tool name', () {
+      final builder = AcpTimelineBuilder(
+        limits: const AcpTimelineLimits(maxEntries: 1),
+      );
+      final tool = AcpLiveTool(
+        sessionId: 'worker',
+        status: 'in_progress',
+        title: 'Watch CI',
+      );
+      final id = acpScopedToolId('worker', 'watch');
+      AcpOngoingItem activity() {
+        final state = _state(timeline: builder.snapshot())
+            .copyWith(liveTools: {id: tool});
+        return acpOngoingActivity(
+          state,
+          mapAcpSessionTimeline(state),
+          [],
+        ).single;
+      }
+
+      builder
+        ..apply(
+          const AcpToolCallUpdate(toolCallId: 'watch', title: 'Watch CI'),
+          childSessionId: 'worker',
+        )
+        ..apply(const AcpToolCallUpdate(toolCallId: 'other'));
+      expect(activity().target, isA<AcpActivityDetailsTarget>());
+      builder.apply(
+        const AcpToolCallUpdate(
+          toolCallId: 'watch',
+          status: AcpToolStatus.inProgress,
+        ),
+        childSessionId: 'worker',
+      );
+      final restored = activity();
+      expect(restored.title, 'Watch CI');
+      expect(restored.target, isA<AcpActivityEntryTarget>());
+    });
+
     test(
       'builds previews from only the newest lines in chronological order',
       () {

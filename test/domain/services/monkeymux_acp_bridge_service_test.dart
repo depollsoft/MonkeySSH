@@ -1836,14 +1836,12 @@ touch "$HOME/installed"
       providerId: 'copilot',
     );
     addTearDown(transport.close);
-    final incoming = StreamIterator<List<int>>(transport.incoming);
+    final incoming = StreamIterator(transport.incomingFrames);
     addTearDown(incoming.cancel);
 
     expect(await incoming.moveNext(), isTrue);
-    expect(
-      (jsonDecode(utf8.decode(incoming.current)) as Map)['method'],
-      'short-history/1',
-    );
+    expect(incoming.current.message['method'], 'short-history/1');
+    expect(incoming.current.isReplay, isTrue);
     for (var id = 1; id <= 32; id++) {
       await transport.write(
         utf8.encode(
@@ -1891,6 +1889,10 @@ touch "$HOME/installed"
 
     expect(transport.lastDeliveredSequence, 2);
     expect(transport.didSkipHistoricalReplay(), isFalse);
+    expect(incoming.current.isReplay, isTrue);
+    channel.addText(_historyOutput(3, {'jsonrpc': '2.0', 'method': 'live'}));
+    expect(await incoming.moveNext(), isTrue);
+    expect(incoming.current.isReplay, isFalse);
   });
 
   for (final overflow in [false, true]) {

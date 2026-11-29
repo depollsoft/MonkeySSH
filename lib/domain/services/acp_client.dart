@@ -594,7 +594,9 @@ final class AcpClient {
     if (params == null) {
       return;
     }
-    _updates.add(AcpSessionNotification.fromJson(params));
+    _updates.add(
+      AcpSessionNotification.fromJson(params, isReplay: notification.isReplay),
+    );
   }
 
   void _emitServerRequest(AcpJsonRpcServerRequest request) => _emitRouterEvent(

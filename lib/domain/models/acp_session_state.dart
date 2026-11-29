@@ -274,6 +274,49 @@ final class AcpPendingWrite {
       Object.hash(requestKey, sessionId, path, contentByteLength, requestedAt);
 }
 
+/// Last announcement for a child admitted on this connection.
+typedef AcpChildActivity = ({String status, String? title});
+
+/// Live tool metadata retained independently of its transcript row.
+@immutable
+final class AcpLiveTool {
+  /// Records a tool and any locally running terminals referenced by its content.
+  AcpLiveTool({
+    required this.sessionId,
+    required this.status,
+    required this.title,
+    Iterable<String> terminalIds = const [],
+  }) : terminalIds = Set.unmodifiable(terminalIds);
+
+  /// ACP session that owns the invocation and its terminal references.
+  final String sessionId;
+
+  /// Latest nonfinal state reported by the agent.
+  final String status;
+
+  /// Bounded label used when the original row has been trimmed.
+  final String title;
+
+  /// Attached terminal IDs that were running when content was received.
+  final Set<String> terminalIds;
+
+  @override
+  bool operator ==(Object other) =>
+      other is AcpLiveTool &&
+      sessionId == other.sessionId &&
+      status == other.status &&
+      title == other.title &&
+      const SetEquality<String>().equals(terminalIds, other.terminalIds);
+
+  @override
+  int get hashCode => Object.hash(
+    sessionId,
+    status,
+    title,
+    const SetEquality<String>().hash(terminalIds),
+  );
+}
+
 /// Immutable snapshot of a single ACP session's normalized state.
 ///
 /// Everything here is either an identifier, a capability/config descriptor, a
@@ -306,7 +349,8 @@ final class AcpSessionState {
     List<AcpPlanEntry> plan = const <AcpPlanEntry>[],
     this.usage,
     this.notice,
-    Map<String, String> childStates = const {},
+    Map<String, AcpChildActivity> childStates = const {},
+    Map<String, AcpLiveTool> liveTools = const {},
     this.lastStopReason,
     this.promptStatus = AcpPromptStatus.idle,
     List<AcpPendingPermission> pendingPermissions =
@@ -322,6 +366,7 @@ final class AcpSessionState {
     this.warning,
     this.timeline = const AcpTimeline.empty(),
   }) : childStates = Map.unmodifiable(childStates),
+       liveTools = Map.unmodifiable(liveTools),
        authMethods = List<AcpAuthMethod>.unmodifiable(authMethods),
        configOptions = List<AcpSessionConfigOption>.unmodifiable(configOptions),
        availableCommands = List<AcpAvailableCommand>.unmodifiable(
@@ -397,7 +442,10 @@ final class AcpSessionState {
   final AcpNoticeUpdate? notice;
 
   /// Activity confirmed by child announcements on the current connection.
-  final Map<String, String> childStates;
+  final Map<String, AcpChildActivity> childStates;
+
+  /// Nonfinal tool statuses confirmed live, keyed by the scoped tool ID.
+  final Map<String, AcpLiveTool> liveTools;
 
   /// Latest usage/context update.
   final AcpUsageUpdate? usage;
@@ -523,7 +571,8 @@ final class AcpSessionState {
     AcpUsageUpdate? usage,
     AcpNoticeUpdate? notice,
     bool clearNotice = false,
-    Map<String, String>? childStates,
+    Map<String, AcpChildActivity>? childStates,
+    Map<String, AcpLiveTool>? liveTools,
     AcpStopReason? lastStopReason,
     bool clearLastStopReason = false,
     AcpPromptStatus? promptStatus,
@@ -559,6 +608,7 @@ final class AcpSessionState {
     plan: plan ?? this.plan,
     usage: usage ?? this.usage,
     childStates: childStates ?? this.childStates,
+    liveTools: liveTools ?? this.liveTools,
     notice: clearNotice ? null : notice ?? this.notice,
     lastStopReason: clearLastStopReason
         ? null
@@ -593,9 +643,13 @@ final class AcpSessionState {
           modelState == other.modelState &&
           autoApprovePermissions == other.autoApprovePermissions &&
           notice == other.notice &&
-          const MapEquality<String, String>().equals(
+          const MapEquality<String, AcpChildActivity>().equals(
             childStates,
             other.childStates,
+          ) &&
+          const MapEquality<String, AcpLiveTool>().equals(
+            liveTools,
+            other.liveTools,
           ) &&
           usage == other.usage &&
           lastStopReason == other.lastStopReason &&
@@ -660,7 +714,8 @@ final class AcpSessionState {
     timeline,
     Object.hash(
       notice,
-      const MapEquality<String, String>().hash(childStates),
+      const MapEquality<String, AcpChildActivity>().hash(childStates),
+      const MapEquality<String, AcpLiveTool>().hash(liveTools),
       const ListEquality<AcpAuthMethod>().hash(authMethods),
       const ListEquality<AcpSessionConfigOption>().hash(configOptions),
       const ListEquality<AcpAvailableCommand>().hash(availableCommands),

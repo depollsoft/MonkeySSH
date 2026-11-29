@@ -12,6 +12,7 @@ import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
 import 'package:monkeyssh/domain/services/acp_mcp_server_service.dart';
@@ -245,10 +246,11 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
           containsPair('code', -32800),
         );
         expect(terminals.lastCommand, contains('/repo/work'));
-        expect(
-          manager.state.byKeyValue(key.value)!.timeline.entries,
-          hasLength(2),
+        final published = await manager.states.firstWhere(
+          (snapshot) =>
+              snapshot.byKeyValue(key.value)!.timeline.entries.isNotEmpty,
         );
+        expect(published.byKeyValue(key.value)!.timeline.entries, hasLength(2));
       },
     );
 
@@ -319,6 +321,84 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       },
     );
 
+    test(
+      'activity labels and states survive transcript eviction until completion',
+      () async {
+        final connector = _Connector();
+        final manager = build(connector);
+        final key = await start(manager);
+        final transport = connector.transports[key.bridgeId]!;
+        void update(String owner, Map<String, Object?> value) => transport
+            .notify('session/update', {'sessionId': owner, 'update': value});
+        AcpSessionState state() => manager.state.byKeyValue(key.value)!;
+        void child(Map<String, Object?> fields) => update(key.acpSessionId, {
+          'sessionUpdate': 'subagent_update',
+          'sessionId': 'child',
+          ...fields,
+        });
+        void tool(String kind, Map<String, Object?> fields) => update('child', {
+          'sessionUpdate': kind,
+          'toolCallId': 'monitor',
+          ...fields,
+        });
+        child({
+          'title': 'Scout',
+          'state': {'state': 'running'},
+        });
+        tool('tool_call', {'status': 'in_progress', 'title': 'Watcher'});
+        child({'title': 'Reconnect review'});
+        tool('tool_call_update', {'title': 'Watch CI'});
+        final count = const AcpTimelineLimits().maxEntries;
+        for (var i = 0; i < count; i++) {
+          update(key.acpSessionId, {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'done-$i',
+            'status': 'completed',
+          });
+        }
+        await manager.states.firstWhere((snapshot) {
+          final last = snapshot
+              .byKeyValue(key.value)!
+              .timeline
+              .entries
+              .lastOrNull;
+          return last is AcpToolCallEntry &&
+              last.toolCallId == 'done-${count - 1}';
+        });
+        expect(state().timeline.overflowed, isTrue);
+        expect(
+          state().timeline.entries.whereType<AcpActivityRecord>(),
+          isEmpty,
+        );
+        final toolId = acpScopedToolId('child', 'monitor');
+        expect(
+          state().timeline.entries.whereType<AcpToolCallEntry>().any(
+            (row) => row.toolCallId == toolId,
+          ),
+          isFalse,
+        );
+        expect(
+          state().liveTools[toolId],
+          AcpLiveTool(
+            sessionId: 'child',
+            title: 'Watch CI',
+            status: 'in_progress',
+          ),
+        );
+        expect(state().childStates['child'], (
+          title: 'Reconnect review',
+          status: 'running',
+        ));
+        child({
+          'state': {'state': 'idle'},
+        });
+        tool('tool_call_update', {'status': 'completed'});
+        await _pump();
+        expect(state().liveTools, isEmpty);
+        expect(state().childStates['child']?.status, 'idle');
+      },
+    );
+
     test('announced children keep their own approvals and live notices stay ephemeral', () async {
       final connector = _Connector(
         capabilityBinding: AcpHostCapabilityBinding(
@@ -368,7 +448,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       });
       await _pump();
       expect(state().pendingPermissions.single.sessionId, key.acpSessionId);
-      expect(state().childStates['child'], 'idle');
+      expect(state().childStates['child']?.status, 'idle');
       await manager.respondToPermission(
         key,
         state().pendingPermissions.single.requestKey,
@@ -567,7 +647,17 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
             'title': 'Partial history',
             'severity': 'warning',
           });
+          update({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'old-monitor',
+            'status': 'in_progress',
+          });
           transport.reply(id, {});
+          update({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'watch',
+            'status': 'in_progress',
+          });
           update({
             'sessionUpdate': 'subagent_update',
             'sessionId': 'current',
@@ -587,7 +677,10 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       );
       final key = (result as AcpSessionLaunchStarted).key;
       final state = manager.state.byKeyValue(key.value)!;
-      expect(state.childStates, {'current': 'idle'});
+      expect(state.liveTools.keys, ['watch']);
+      expect(state.liveTools['watch']?.status, 'in_progress');
+      expect(state.childStates.keys, ['current']);
+      expect(state.childStates['current']?.status, 'idle');
       expect(state.notice?.title, 'Partial history');
       connector.transports[key.bridgeId]!.sendServerRequest('terminal/create', {
         'sessionId': 'old',
@@ -597,6 +690,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       expect(terminals.lastCommand, contains('/repo'));
       await manager.detachSession(key);
       expect(manager.state.byKeyValue(key.value)!.childStates, isEmpty);
+      expect(manager.state.byKeyValue(key.value)!.liveTools, isEmpty);
     });
 
     test('resuming a discovered session through session/load sends the '

@@ -905,22 +905,30 @@ final class AcpSessionNotification implements AcpExtensible {
   const AcpSessionNotification({
     required this.sessionId,
     required this.update,
+    this.isReplay = false,
     this.meta = const <String, Object?>{},
     this.extensions = const <String, Object?>{},
   });
 
   /// Parses a session notification.
-  factory AcpSessionNotification.fromJson(AcpJsonMap json) {
+  factory AcpSessionNotification.fromJson(
+    AcpJsonMap json, {
+    bool isReplay = false,
+  }) {
     final update =
         AcpJson.objectField(json, 'update') ??
         const <String, Object?>{'sessionUpdate': 'unknown'};
     return AcpSessionNotification(
+      isReplay: isReplay,
       sessionId: AcpJson.identifier(json, 'sessionId') ?? '',
       update: AcpSessionUpdate.fromJson(update),
       meta: AcpJson.meta(json),
       extensions: AcpJson.extensions(json, const ['sessionId', 'update']),
     );
   }
+
+  /// Historical bridge output can populate the transcript without confirming activity.
+  final bool isReplay;
 
   /// Session receiving the update.
   final String sessionId;
