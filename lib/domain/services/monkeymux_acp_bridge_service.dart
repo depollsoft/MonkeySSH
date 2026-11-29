@@ -1717,8 +1717,9 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
       );
       return;
     }
-    final sequence = _readNonNegativeInt(message['sequence']);
-    if (sequence == null || sequence == 0) {
+    final rawSequence = message['sequence'];
+    final sequence = rawSequence == null ? 0 : _readNonNegativeInt(rawSequence);
+    if (sequence == null) {
       _failTerminal(
         const MonkeyMuxAcpBridgeException(
           MonkeyMuxAcpBridgeErrorKind.invalidFrame,
@@ -1727,7 +1728,6 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
       );
       return;
     }
-    if (!_sequenceIsAcceptable(sequence)) return;
     final data = message['data'];
     if (data is! Map) {
       _failTerminal(
@@ -1738,6 +1738,14 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
       );
       return;
     }
+    if (sequence == 0) {
+      // Direct, unsequenced bridge output (such as non-replayed MCP UI RPC
+      // responses) is delivered immediately without touching replay cursors
+      // or sending sequence acknowledgements.
+      _deliverOutput(output!);
+      return;
+    }
+    if (!_sequenceIsAcceptable(sequence)) return;
     _commitSequence(sequence);
     _forgetAnsweredPrompt(data);
     _deliverOutput(output!);

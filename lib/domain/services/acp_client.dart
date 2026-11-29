@@ -5,6 +5,7 @@ import '../models/acp_content.dart';
 import '../models/acp_json.dart';
 import '../models/acp_protocol.dart';
 import '../models/acp_updates.dart';
+import '../models/mcp_ui.dart';
 import 'acp_json_rpc_connection.dart';
 
 /// A requested operation is not advertised by the initialized ACP agent.
@@ -47,6 +48,9 @@ final class AcpClient {
   final _elicitationCompletions = StreamController<String>.broadcast(
     sync: true,
   );
+  final _mcpUiToolEvents = StreamController<McpUiToolEvent>.broadcast(
+    sync: true,
+  );
   // Exactly one capability router answers provider-to-client requests. Keep a
   // small, bridge-bounded pre-listener queue because pending replay can arrive
   // as soon as the transport attaches, before that router has rebound. The
@@ -83,11 +87,19 @@ final class AcpClient {
   /// Opaque ids from `elicitation/complete` notifications.
   Stream<String> get elicitationCompletions => _elicitationCompletions.stream;
 
+  /// Proxied MCP UI tool lifecycle notifications (`monkeyssh/mcp_ui/tool_event`).
+  Stream<McpUiToolEvent> get mcpUiToolEvents => _mcpUiToolEvents.stream;
+
   /// Initializes the ACP connection.
   Future<AcpInitializeResult> initialize({
     int protocolVersion = 1,
     AcpClientCapabilities capabilities = const AcpClientCapabilities(
-      meta: <String, Object?>{'subagent-transcript': true},
+      meta: <String, Object?>{
+        'subagent-transcript': true,
+        kMcpUiExtensionId: <String, Object?>{
+          'mimeTypes': <String>[kMcpUiHtmlMimeType],
+        },
+      },
     ),
     AcpImplementation clientInfo = const AcpImplementation(
       name: 'monkeyssh',
@@ -386,6 +398,79 @@ final class AcpClient {
     );
   }
 
+  /// Reads a `ui://` resource from a proxied MCP server via the MonkeyMux
+  /// bridge (`monkeyssh/mcp_ui/resources_read`) and returns the raw MCP
+  /// `ReadResourceResult` object.
+  Future<AcpJsonMap> readMcpUiResourceRaw({
+    required String serverId,
+    required String uri,
+    Duration? timeout,
+  }) async {
+    final trimmedServerId = serverId.trim();
+    final trimmedUri = uri.trim();
+    if (trimmedServerId.isEmpty) {
+      throw ArgumentError.value(serverId, 'serverId', 'Must be non-empty');
+    }
+    if (!trimmedUri.toLowerCase().startsWith(kMcpUiUriScheme)) {
+      throw ArgumentError.value(uri, 'uri', 'Must start with $kMcpUiUriScheme');
+    }
+    final result = await connection.request(
+      kMcpUiResourcesReadMethod,
+      params: <String, Object?>{'serverId': trimmedServerId, 'uri': trimmedUri},
+      timeout: timeout,
+    );
+    return _requireObject(result);
+  }
+
+  /// Reads and decodes a `ui://` resource from a proxied MCP server via
+  /// `monkeyssh/mcp_ui/resources_read`.
+  Future<McpUiResourcePayload> readMcpUiResource({
+    required String serverId,
+    required String uri,
+    Duration? timeout,
+  }) async {
+    final raw = await readMcpUiResourceRaw(
+      serverId: serverId,
+      uri: uri,
+      timeout: timeout,
+    );
+    final payload = McpUiResourcePayload.tryFromReadResult(raw);
+    if (payload == null) {
+      throw const AcpProtocolException(
+        'MCP UI resource response did not contain a supported UI payload',
+      );
+    }
+    return payload;
+  }
+
+  /// Invokes a tool on a proxied MCP server via `monkeyssh/mcp_ui/tools_call`,
+  /// returning the raw MCP `CallToolResult` map.
+  Future<Map<String, Object?>> callMcpUiTool({
+    required String serverId,
+    required String name,
+    Map<String, Object?>? arguments,
+    Duration? timeout,
+  }) async {
+    final trimmedServerId = serverId.trim();
+    final trimmedName = name.trim();
+    if (trimmedServerId.isEmpty) {
+      throw ArgumentError.value(serverId, 'serverId', 'Must be non-empty');
+    }
+    if (trimmedName.isEmpty) {
+      throw ArgumentError.value(name, 'name', 'Must be non-empty');
+    }
+    final result = await connection.request(
+      kMcpUiToolsCallMethod,
+      params: <String, Object?>{
+        'serverId': trimmedServerId,
+        'name': trimmedName,
+        'arguments': ?arguments,
+      },
+      timeout: timeout,
+    );
+    return _requireObject(result);
+  }
+
   /// Closes the client and its underlying connection.
   Future<void> close() async {
     if (_closed) return;
@@ -398,6 +483,7 @@ final class AcpClient {
     await _serverRequests.close();
     await _serverRequestCancellations.close();
     await _elicitationCompletions.close();
+    await _mcpUiToolEvents.close();
   }
 
   Future<AcpSessionSetupResult> _sessionSetupRequest(
@@ -430,6 +516,15 @@ final class AcpClient {
             : AcpJson.identifier(params, 'elicitationId');
         if (elicitationId != null && elicitationId.isNotEmpty) {
           _emitRouterEvent(_ElicitationCompleted(elicitationId));
+        }
+        return;
+      case kMcpUiToolEventMethod:
+        final params = AcpJson.object(notification.params);
+        if (params != null) {
+          final event = McpUiToolEvent.tryFromJson(params);
+          if (event != null) {
+            _mcpUiToolEvents.add(event);
+          }
         }
         return;
       case 'session/update':

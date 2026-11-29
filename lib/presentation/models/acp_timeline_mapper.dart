@@ -18,6 +18,7 @@ import '../../domain/models/acp_protocol.dart' as d;
 import '../../domain/models/acp_session_state.dart' as d;
 import '../../domain/models/acp_timeline.dart' as d;
 import '../../domain/models/acp_updates.dart' as d;
+import '../../domain/models/mcp_ui.dart';
 import '../widgets/syntax_highlight_language.dart';
 import 'acp_timeline.dart';
 
@@ -146,8 +147,9 @@ String? buildAcpConversationPreview(
       final line = switch (entry) {
         AcpUserPromptEntry() =>
           'You: ${clean(entry.parts.whereType<AcpTextPart>().map((part) => part.text).join(' '))}',
-        AcpAssistantMessageEntry() when entry.audio.isNotEmpty =>
-          'Agent: ${'${clean(entry.markdown)} [audio]'.trim()}',
+        AcpAssistantMessageEntry()
+            when entry.audio.isNotEmpty || entry.mcpUiAttachments.isNotEmpty =>
+          'Agent: ${[clean(entry.markdown), if (entry.audio.isNotEmpty) '[audio]', for (final app in entry.mcpUiAttachments) '[${app.title}]'].where((part) => part.isNotEmpty).join(' ')}',
         AcpAssistantMessageEntry() => 'Agent: ${clean(entry.markdown)}',
         AcpToolCallEntry() =>
           '${entry.isSubagent ? 'Subagent' : 'Tool'}: '
@@ -346,12 +348,27 @@ AcpTimelineEntry? _mapMessage(
         queued: entry.queued,
       );
     case d.AcpMessageRole.agent:
+      final entryId = acpPresentationEntryId(entry);
+      final userVisibleBlocks = <d.AcpContentBlock>[
+        for (final block in entry.content)
+          if (_isForUser(block)) block,
+      ];
+      final mcpUiAttachments = List<McpUiAttachment>.unmodifiable(
+        <McpUiAttachment>[
+          for (final attachment in extractMcpUiAttachmentsFromContentBlocks(
+            userVisibleBlocks,
+            ownerId: entryId,
+          ))
+            if (attachment.isVisibleToUser) attachment,
+        ],
+      );
       return AcpAssistantMessageEntry(
-        id: acpPresentationEntryId(entry),
+        id: entryId,
         markdown: _markdownFromContent(entry.content),
         parentToolCallId: entry.parentToolCallId,
         status: status,
         audio: _audioFromContent(entry.content),
+        mcpUiAttachments: mcpUiAttachments,
       );
     case d.AcpMessageRole.thought:
       return AcpThoughtEntry(
@@ -487,7 +504,9 @@ String _markdownFromContent(List<d.AcpContentBlock> content) {
       case d.AcpResourceLinkContent():
         buffer.write('\n\n[${block.title ?? block.name}](${block.uri})');
       case d.AcpResourceContent(:final resource):
-        buffer.write(_embeddedResourceMarkdown(resource));
+        if (!isMcpUiEmbeddedResource(resource)) {
+          buffer.write(_embeddedResourceMarkdown(resource));
+        }
       case d.AcpAudioContent():
       case d.AcpUnknownContent():
         break;
@@ -527,6 +546,28 @@ String _markdownLinkText(String text) =>
     text.replaceAllMapped(RegExp(r'[\\\[\]]'), (m) => '\\${m[0]}');
 
 AcpToolCallEntry _mapToolCall(d.AcpToolCallEntry entry) {
+  final rawMcpUiAttachments = entry.mcpUiAttachments.isNotEmpty
+      ? entry.mcpUiAttachments
+      : extractMcpUiAttachmentsFromToolCall(
+          toolCallId: entry.toolCallId,
+          title: entry.title,
+          name: entry.name,
+          meta: entry.meta,
+          content: entry.content,
+          rawInput: entry.rawInput,
+          rawOutput: entry.rawOutput,
+          isCancelled:
+              entry.status == d.AcpToolStatus.cancelled ||
+              entry.status == d.AcpToolStatus.failed,
+        );
+  final mcpUiAttachments = List<McpUiAttachment>.unmodifiable(<McpUiAttachment>[
+    for (final attachment in rawMcpUiAttachments)
+      if (attachment.isVisibleToUser) attachment,
+  ]);
+  final mcpUiUris = <String>{
+    for (final attachment in mcpUiAttachments) attachment.resourceUri.trim(),
+  };
+
   final diffs = <AcpDiff>[];
   final audio = <AcpAudioClip>[];
   final (images, outputText) = _extractRawToolOutput(entry.rawOutput);
@@ -562,9 +603,14 @@ AcpToolCallEntry _mapToolCall(d.AcpToolCallEntry entry) {
         } else if (inner is d.AcpAudioContent) {
           audio.add(_mapAudio(inner));
         } else if (inner is d.AcpResourceLinkContent) {
-          resources.add(_resourceLinkRef(inner));
+          if (!mcpUiUris.contains(inner.uri.trim())) {
+            resources.add(_resourceLinkRef(inner));
+          }
         } else if (inner is d.AcpResourceContent) {
-          resources.add(_embeddedResourceRef(inner));
+          if (!isMcpUiEmbeddedResource(inner.resource) &&
+              !mcpUiUris.contains(inner.resource.uri.trim())) {
+            resources.add(_embeddedResourceRef(inner));
+          }
         }
       case d.AcpToolTerminal(:final terminalId):
         if (terminalId.isEmpty || terminalIds.contains(terminalId)) continue;
@@ -600,9 +646,17 @@ AcpToolCallEntry _mapToolCall(d.AcpToolCallEntry entry) {
   // ACP content blocks are the adapter's user-facing result stream. Prefer
   // them over rawOutput, which may be a very large provider/Fabric tracing
   // envelope containing duplicated args, call ids, phases, and results.
+  final hasInlineMcpUi = rawMcpUiAttachments.any(
+    (attachment) => attachment.inlineResource != null,
+  );
+  final rawOutputForDisplay = hasInlineMcpUi
+      ? _stripMcpUiResourcesFromRawOutput(entry.rawOutput)
+      : entry.rawOutput;
   final formattedOutput =
       visibleOutputBlocks.isEmpty && images.isEmpty && audio.isEmpty
-      ? _formatCached(_sharedFormattedOutputs, entry.rawOutput)
+      ? (identical(rawOutputForDisplay, entry.rawOutput)
+            ? _formatCached(_sharedFormattedOutputs, entry.rawOutput)
+            : formatAcpToolPayload(rawOutputForDisplay))
       : null;
   final selectedRawOutput = visibleOutputBlocks.isEmpty
       ? formattedOutput?.text
@@ -632,6 +686,7 @@ AcpToolCallEntry _mapToolCall(d.AcpToolCallEntry entry) {
       rawOutputIsStructured: textualDiff == null && rawOutputIsStructured,
       name: entry.name,
       resources: resources,
+      mcpUiAttachments: mcpUiAttachments,
       terminalIds: terminalIds.toList(),
       omittedTerminalCount: omittedTerminalIds.length,
       locations: [
@@ -698,6 +753,9 @@ AcpToolCallEntry _mapToolCall(d.AcpToolCallEntry entry) {
         }
         return;
       }
+      if (_isRawMcpUiResourceEntry(map)) {
+        return;
+      }
       final entries = map.entries.iterator;
       while (visitedNodes < maxNodes && entries.moveNext()) {
         final entry = entries.current;
@@ -729,6 +787,58 @@ AcpToolCallEntry _mapToolCall(d.AcpToolCallEntry entry) {
 
   visit(rawOutput, 0);
   return (images, output);
+}
+
+bool _isRawMcpUiResourceEntry(Map<Object?, Object?> map) {
+  final stringMap = <String, Object?>{
+    for (final entry in map.entries)
+      if (entry.key is String) entry.key! as String: entry.value,
+  };
+  if (stringMap['type'] == 'resource') {
+    final inner = stringMap['resource'];
+    if (inner is Map) {
+      final innerMap = <String, Object?>{
+        for (final entry in inner.entries)
+          if (entry.key is String) entry.key! as String: entry.value,
+      };
+      return McpUiResourcePayload.tryFromResourceObject(innerMap) != null;
+    }
+    return false;
+  }
+  if (stringMap.containsKey('uri') &&
+      (stringMap.containsKey('text') || stringMap.containsKey('blob'))) {
+    return McpUiResourcePayload.tryFromResourceObject(stringMap) != null;
+  }
+  return false;
+}
+
+Object? _stripMcpUiResourcesFromRawOutput(Object? rawOutput) {
+  if (rawOutput is List) {
+    final kept = <Object?>[
+      for (final item in rawOutput)
+        if (item is! Map || !_isRawMcpUiResourceEntry(item)) item,
+    ];
+    return kept.isEmpty ? null : kept;
+  }
+  if (rawOutput is Map) {
+    if (_isRawMcpUiResourceEntry(rawOutput)) return null;
+    final content = rawOutput['content'];
+    if (content is List) {
+      final keptContent = <Object?>[
+        for (final item in content)
+          if (item is! Map || !_isRawMcpUiResourceEntry(item)) item,
+      ];
+      if (keptContent.length == content.length) return rawOutput;
+      final copy = <Object?, Object?>{...rawOutput};
+      if (keptContent.isEmpty) {
+        copy.remove('content');
+      } else {
+        copy['content'] = keptContent;
+      }
+      return copy.isEmpty ? null : copy;
+    }
+  }
+  return rawOutput;
 }
 
 bool _looksLikeSerializedImagePayload(String text) {

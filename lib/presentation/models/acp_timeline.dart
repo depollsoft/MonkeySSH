@@ -13,6 +13,8 @@ library;
 import 'package:equatable/equatable.dart';
 import 'package:flutter/foundation.dart';
 
+import '../../domain/models/mcp_ui.dart';
+
 /// Streaming lifecycle of a piece of assistant content.
 enum AcpStreamStatus {
   /// Content is still being appended by the agent.
@@ -83,6 +85,7 @@ final class AcpAssistantMessageEntry extends AcpTimelineEntry {
     super.parentToolCallId,
     this.status = AcpStreamStatus.complete,
     this.audio = const [],
+    this.mcpUiAttachments = const [],
   });
 
   /// The raw Markdown produced by the assistant.
@@ -94,8 +97,18 @@ final class AcpAssistantMessageEntry extends AcpTimelineEntry {
   /// Audio clips in the message, in order, rendered after the Markdown.
   final List<AcpAudioClip> audio;
 
+  /// Interactive MCP App / MCP UI attachments embedded in the message.
+  final List<McpUiAttachment> mcpUiAttachments;
+
   @override
-  List<Object?> get props => [id, parentToolCallId, markdown, status, audio];
+  List<Object?> get props => [
+    id,
+    parentToolCallId,
+    markdown,
+    status,
+    audio,
+    mcpUiAttachments,
+  ];
 }
 
 /// A thought / reasoning group emitted by the assistant.
@@ -549,6 +562,7 @@ class AcpToolCall extends Equatable {
     List<AcpImageContent> images = const [],
     List<AcpAudioClip> audio = const [],
     List<AcpResourceRef> resources = const [],
+    List<McpUiAttachment> mcpUiAttachments = const [],
     List<String> terminalIds = const [],
     this.omittedTerminalCount = 0,
   }) : locations = List.unmodifiable(locations),
@@ -556,6 +570,7 @@ class AcpToolCall extends Equatable {
        images = List.unmodifiable(images),
        audio = List.unmodifiable(audio),
        resources = List.unmodifiable(resources),
+       mcpUiAttachments = List.unmodifiable(mcpUiAttachments),
        terminalIds = List.unmodifiable(terminalIds);
 
   /// The tool-call identifier used to merge updates.
@@ -597,6 +612,10 @@ class AcpToolCall extends Equatable {
   /// Resources (links or embedded contents) produced by the tool call.
   final List<AcpResourceRef> resources;
 
+  /// Interactive MCP App / MCP UI attachments bound to or returned by this tool
+  /// call.
+  final List<McpUiAttachment> mcpUiAttachments;
+
   /// Client-run terminals whose live output this tool call embeds, at most
   /// [kAcpToolMaxTerminals].
   final List<String> terminalIds;
@@ -620,6 +639,7 @@ class AcpToolCall extends Equatable {
     images,
     audio,
     resources,
+    mcpUiAttachments,
     terminalIds,
     omittedTerminalCount,
   ];

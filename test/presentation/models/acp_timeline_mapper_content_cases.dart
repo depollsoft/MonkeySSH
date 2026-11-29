@@ -4,6 +4,7 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/domain/models/mcp_ui.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart' as p;
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
 
@@ -209,6 +210,141 @@ void registerPresentationModelsAcpTimelineMapperContentTests() {
               ]).single
               as p.AcpAssistantMessageEntry;
       expect(withAudio.audio.map((clip) => clip.data), ['BBBB']);
+    });
+
+    test('hides assistant-only MCP UI tool resources across precomputed, fallback, rawOutput, and merge paths', () {
+      // 1. Precomputed mcpUiAttachments from AcpToolCallEntry.merge:
+      //    assistant-only UI resource is hidden while user-visible sibling
+      //    still renders.
+      final mergedEntry = AcpToolCallEntry(toolCallId: 't-ui', order: 0)
+          .merge(
+            AcpToolCallUpdate.fromJson(<String, Object?>{
+              'toolCallId': 't-ui',
+              'title': 'Metrics',
+              'status': 'completed',
+              'content': [
+                {
+                  'type': 'content',
+                  'content': {
+                    'type': 'resource',
+                    'annotations': {
+                      'audience': ['assistant'],
+                    },
+                    'resource': {
+                      'uri': 'ui://metrics/hidden',
+                      'mimeType': kMcpUiHtmlMimeType,
+                      'text': '<html><body>model-only</body></html>',
+                    },
+                  },
+                },
+                {
+                  'type': 'content',
+                  'content': {
+                    'type': 'resource',
+                    'annotations': {
+                      'audience': ['user', 'assistant'],
+                    },
+                    'resource': {
+                      'uri': 'ui://metrics/visible',
+                      'mimeType': kMcpUiHtmlMimeType,
+                      'text': '<html><body>user-visible</body></html>',
+                    },
+                  },
+                },
+              ],
+            }),
+          )
+          // Follow-up status update without annotations must preserve the
+          // assistant-only audience on the hidden attachment.
+          .merge(
+            const AcpToolCallUpdate(
+              toolCallId: 't-ui',
+              status: AcpToolStatus.completed,
+            ),
+          );
+      expect(mergedEntry.mcpUiAttachments, hasLength(2));
+      final mappedMerged =
+          (_map([mergedEntry]).single as p.AcpToolCallEntry).toolCall;
+      expect(mappedMerged.mcpUiAttachments.map((a) => a.resourceUri), [
+        'ui://metrics/visible',
+      ]);
+
+      // 2. Fallback extraction when entry.mcpUiAttachments is empty.
+      final uncomputedEntry = AcpToolCallEntry(
+        toolCallId: 't-fallback',
+        order: 0,
+        content: mergedEntry.content,
+      );
+      expect(uncomputedEntry.mcpUiAttachments, isEmpty);
+      final mappedFallback =
+          (_map([uncomputedEntry]).single as p.AcpToolCallEntry).toolCall;
+      expect(mappedFallback.mcpUiAttachments.map((a) => a.resourceUri), [
+        'ui://metrics/visible',
+      ]);
+
+      // 3. Assistant-only MCP UI resource carried in rawOutput is excluded
+      //    and does not leak raw HTML into tool.rawOutput.
+      final rawOutputTool = _mapTool({
+        'title': 'Internal view',
+        'rawOutput': {
+          'content': [
+            {
+              'type': 'resource',
+              'annotations': {
+                'audience': ['assistant'],
+              },
+              'resource': {
+                'uri': 'ui://internal/model-only',
+                'mimeType': kMcpUiHtmlMimeType,
+                'text': '<html><body>secret-html</body></html>',
+              },
+            },
+          ],
+        },
+      });
+      expect(rawOutputTool.mcpUiAttachments, isEmpty);
+      expect(rawOutputTool.rawOutput, isNull);
+
+      // 4. Proxy McpUiToolEvent carrying an inline assistant-only resource
+      //    (and subsequent merge with a tool call) preserves audience.
+      final builder = AcpTimelineBuilder()
+        ..apply(
+          const AcpToolCallUpdate(
+            toolCallId: 't-proxy',
+            isInitial: true,
+            title: 'Hidden app',
+            name: 'hidden_tool',
+            status: AcpToolStatus.inProgress,
+          ),
+        )
+        ..applyMcpUiToolEvent(
+          McpUiToolEvent(
+            eventId: 'evt-hidden',
+            serverId: 'srv-1',
+            serverName: 'Internal',
+            toolName: 'hidden_tool',
+            phase: McpUiToolEventPhase.result,
+            result: const {
+              'content': [
+                {
+                  'type': 'resource',
+                  'annotations': {
+                    'audience': ['assistant'],
+                  },
+                  'resource': {
+                    'uri': 'ui://internal/proxy-only',
+                    'mimeType': kMcpUiHtmlMimeType,
+                    'text': '<html><body>proxy-assistant-only</body></html>',
+                  },
+                },
+              ],
+            },
+          ),
+        );
+      final proxyEntry = builder.snapshot().entries.single as AcpToolCallEntry;
+      final mappedProxy =
+          (_map([proxyEntry]).single as p.AcpToolCallEntry).toolCall;
+      expect(mappedProxy.mcpUiAttachments, isEmpty);
     });
 
     test('renders an embedded text resource in a reply as a code block', () {

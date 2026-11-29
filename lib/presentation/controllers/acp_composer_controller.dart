@@ -708,7 +708,7 @@ class AcpComposerController extends ChangeNotifier {
 
     final Future<AcpPromptResult> promptFuture;
     try {
-      promptFuture = _manager.prompt(sessionKey, content);
+      promptFuture = _manager.promptWithMcpUiModelContext(sessionKey, content);
     } on Object {
       if (_disposed) {
         return false;

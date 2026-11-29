@@ -285,6 +285,8 @@ type acpBridge struct {
 	beforeClientVisible  func()
 	beforePublishVisible func(acpWireMessage)
 	push                 acpBridgePushSignals
+	socketPath           string
+	mcpUi                *mcpUiBridgeState
 	stopOnce             sync.Once
 	done                 chan struct{}
 }
@@ -897,6 +899,7 @@ func serveAcpBridge(bridge *acpBridge) error {
 	if err != nil {
 		return err
 	}
+	bridge.setSocketPath(socket)
 	if err := os.MkdirAll(filepath.Dir(socket), 0o700); err != nil {
 		return err
 	}
@@ -1065,6 +1068,7 @@ func (b *acpBridge) allowProviderReapLocked() {
 }
 
 func (b *acpBridge) stopProviderProcess() {
+	b.closeMcpUiProxies()
 	if b.providerReapReady == nil {
 		stopAcpProvider(b.cmd, b.providerOutputDone)
 		return
@@ -1443,6 +1447,7 @@ func (b *acpBridge) publish(
 	if cancelledID != "" {
 		cancelResponse = b.cancelPendingRequestLocked(cancelledID)
 	}
+	var failedMcpUiEntries []*mcpUiServerEntry
 	if providerResponseID != "" {
 		delete(b.inFlightTurns, providerResponseID)
 		b.push.observeProviderResponseLocked(providerResponseID)
@@ -1453,13 +1458,22 @@ func (b *acpBridge) publish(
 			delete(b.initializeRequestIDs, providerResponseID)
 		}
 		if requestedSessionID, ok := b.sessionSetupRequests[providerResponseID]; ok {
-			if len(envelope.Error) == 0 && len(envelope.Result) > 0 {
-				if sessionID := acpSessionID(envelope.Result); sessionID != "" {
-					b.sessionID = sessionID
+			resultSessionID := ""
+			succeeded := len(envelope.Error) == 0
+			if succeeded && len(envelope.Result) > 0 {
+				resultSessionID = acpSessionID(envelope.Result)
+				if resultSessionID != "" {
+					b.sessionID = resultSessionID
 				} else if validAcpSessionID(requestedSessionID) {
 					b.sessionID = requestedSessionID
 				}
 			}
+			failedMcpUiEntries = b.completeMcpUiSessionSetupLocked(
+				providerResponseID,
+				resultSessionID,
+				requestedSessionID,
+				succeeded,
+			)
 			delete(b.sessionSetupRequests, providerResponseID)
 		}
 	}
@@ -1491,6 +1505,9 @@ func (b *acpBridge) publish(
 		detached = append(detached, client)
 	}
 	b.mu.Unlock()
+	for _, entry := range failedMcpUiEntries {
+		entry.close()
+	}
 	for _, client := range detached {
 		client.cancel()
 	}
@@ -1636,6 +1653,10 @@ func (b *acpBridge) handleConnection(conn net.Conn) {
 	}
 	if first.Type == "command" {
 		b.handleCommand(conn, first)
+		return
+	}
+	if first.Type == mcpProxyHelloFrameType {
+		b.handleMcpProxyConnection(conn, reader, first)
 		return
 	}
 	if first.Type != "hello" || first.Version != acpBridgeProtocolVersion ||
@@ -1864,6 +1885,11 @@ func (b *acpBridge) handleAttach(
 				continue
 			}
 			if !b.clientCanSend(clientID) {
+				if len(message.Data) > 0 && len(message.Data) <= acpMaxFrameBytes &&
+					json.Valid(message.Data) &&
+					b.handleMcpUiReadOnlyClientRequest(client, parseAcpEnvelope(message.Data)) {
+					continue
+				}
 				b.enqueue(client, acpWireMessage{
 					Version: acpBridgeProtocolVersion,
 					Type:    "error",
@@ -1881,6 +1907,10 @@ func (b *acpBridge) handleAttach(
 				continue
 			}
 			envelope := parseAcpEnvelope(message.Data)
+			if b.handleMcpUiClientRequest(client, message.Data, envelope) {
+				continue
+			}
+			b.observeInitializeMcpUiCapability(envelope)
 			if response := b.cachedInitializeResponse(envelope); len(response) > 0 {
 				b.publish("output", response, "", nil)
 				continue
@@ -1898,8 +1928,20 @@ func (b *acpBridge) handleAttach(
 				continue
 			case acpClaimForward:
 			}
+			providerData := message.Data
+			var rollbackMcpServers func()
 			requestID, trackedRequest := b.trackClientRequest(envelope)
-			if err := b.writeProvider(message.Data); err != nil {
+			if isAcpSessionSetupMethod(envelope.method) {
+				providerData, rollbackMcpServers = b.rewriteSessionMcpServers(
+					message.Data,
+					envelope.method,
+					requestID,
+				)
+			}
+			if err := b.writeProvider(providerData); err != nil {
+				if rollbackMcpServers != nil {
+					rollbackMcpServers()
+				}
 				if trackedRequest {
 					b.untrackClientRequest(requestID)
 				}

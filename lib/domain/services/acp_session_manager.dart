@@ -10,6 +10,7 @@ import '../models/acp_authentication.dart';
 import '../models/acp_client_capabilities.dart' as cap;
 import '../models/acp_content.dart';
 import '../models/acp_elicitation.dart';
+import '../models/acp_json.dart';
 import '../models/acp_mcp_server.dart';
 import '../models/acp_protocol.dart';
 import '../models/acp_provider.dart';
@@ -22,6 +23,7 @@ import '../models/acp_timeline.dart';
 import '../models/acp_tool_subject.dart';
 import '../models/acp_updates.dart';
 import '../models/acp_writer_lease.dart';
+import '../models/mcp_ui.dart';
 import '../models/monkeymux_acp_bridge.dart';
 import 'acp_bridge_connector.dart';
 import 'acp_client.dart';
@@ -808,6 +810,153 @@ class AcpSessionManager {
   /// Stops showing that a URL elicitation is being finished in a browser.
   void dismissAwaitingElicitation(AcpSessionKey key, String elicitationId) =>
       _requireController(key).dismissAwaitingElicitation(elicitationId);
+
+  /// Reads and decodes a `ui://` resource from [serverId] through [key]'s
+  /// active MonkeyMux bridge (`monkeyssh/mcp_ui/resources_read`).
+  Future<McpUiResourcePayload> readMcpUiResource(
+    AcpSessionKey key, {
+    required String serverId,
+    required String uri,
+    Duration? timeout,
+  }) =>
+      _requireController(key)
+          .readMcpUiResource(serverId: serverId, uri: uri, timeout: timeout);
+
+  /// Reads a raw MCP `ReadResourceResult` object for a `ui://` resource from
+  /// [serverId] through [key]'s active MonkeyMux bridge.
+  Future<AcpJsonMap> readMcpUiResourceRaw(
+    AcpSessionKey key, {
+    required String serverId,
+    required String uri,
+    Duration? timeout,
+  }) =>
+      _requireController(key)
+          .readMcpUiResourceRaw(serverId: serverId, uri: uri, timeout: timeout);
+
+  /// Invokes an MCP tool on [serverId] through [key]'s active MonkeyMux bridge
+  /// (`monkeyssh/mcp_ui/tools_call`), returning the raw `CallToolResult`.
+  Future<Map<String, Object?>> callMcpUiTool(
+    AcpSessionKey key, {
+    required String serverId,
+    required String name,
+    Map<String, Object?>? arguments,
+    Duration? timeout,
+  }) => _requireController(key).callMcpUiTool(
+    serverId: serverId,
+    name: name,
+    arguments: arguments,
+    timeout: timeout,
+  );
+
+  /// Stores or replaces bounded per-app model context for [appId] on [key].
+  ///
+  /// Passing an empty [blocks] list removes [appId]'s stored context.
+  void updateMcpUiModelContext(
+    AcpSessionKey key,
+    String appId,
+    List<AcpContentBlock> blocks, {
+    String? title,
+  }) {
+    final controller = _controllers[key.value];
+    if (controller == null) return;
+    controller.updateMcpUiModelContext(appId, blocks, title: title);
+  }
+
+  /// Clears stored MCP UI model context for [appId] (or all apps when [appId]
+  /// is omitted) on [key].
+  void clearMcpUiModelContext(AcpSessionKey key, [String? appId]) {
+    final controller = _controllers[key.value];
+    if (controller == null) return;
+    controller.clearMcpUiModelContext(appId);
+  }
+
+  /// Returns active bounded MCP UI model-context entries stored for [key].
+  List<McpUiModelContext> mcpUiModelContexts(AcpSessionKey key) =>
+      _controllers[key.value]?.mcpUiModelContexts ??
+      const <McpUiModelContext>[];
+
+  /// Returns all active MCP UI model-context blocks for [key], stamped with
+  /// `AcpAnnotations(audience: ['assistant'])` so they can be prepended to the
+  /// next prompt without rendering inside the user's chat bubble.
+  List<AcpContentBlock> mcpUiModelContextPromptBlocks(AcpSessionKey key) {
+    final contexts = mcpUiModelContexts(key);
+    if (contexts.isEmpty) return const <AcpContentBlock>[];
+    return List<AcpContentBlock>.unmodifiable(<AcpContentBlock>[
+      for (final context in contexts) ...context.toPromptBlocks(),
+    ]);
+  }
+
+  /// Sends [content] as a prompt on [key], prepending any active assistant-only
+  /// MCP UI model-context blocks stored for that session.
+  ///
+  /// Both the chat composer and MCP App `ui/message` callbacks route through
+  /// this entry point so app-triggered prompts include attached model context.
+  Future<AcpPromptResult> promptWithMcpUiModelContext(
+    AcpSessionKey key,
+    List<AcpContentBlock> content,
+  ) {
+    final mcpContextBlocks = mcpUiModelContextPromptBlocks(key);
+    final promptContent = mcpContextBlocks.isEmpty
+        ? content
+        : <AcpContentBlock>[...mcpContextBlocks, ...content];
+    return prompt(key, promptContent);
+  }
+
+  bool _shouldHandleMcpUiEvent(
+    _SessionController controller,
+    McpUiToolEvent event,
+  ) {
+    final attachment = controller.attachment;
+    final eventSessionId = event.sessionId;
+    if (eventSessionId != null && eventSessionId.isNotEmpty) {
+      final matches = controller.state.key.acpSessionId == eventSessionId;
+      if (matches) {
+        attachment.bindMcpUiEventOwner(
+          event.eventId,
+          controller.state.key.value,
+        );
+      }
+      return matches;
+    }
+
+    final boundOwnerKey = attachment.mcpUiEventOwner(event.eventId);
+    if (boundOwnerKey != null) {
+      return controller.state.key.value == boundOwnerKey;
+    }
+
+    final siblings = _controllers.values
+        .where(
+          (candidate) =>
+              !candidate._disposed &&
+              identical(candidate.attachment, attachment) &&
+              candidate.state.attached,
+        )
+        .toList(growable: false);
+    if (siblings.isEmpty) return false;
+    final _SessionController owner;
+    if (siblings.length == 1) {
+      owner = siblings.first;
+    } else {
+      final activePrompts = siblings
+          .where(
+            (candidate) => candidate.state.promptStatus != AcpPromptStatus.idle,
+          )
+          .toList(growable: false);
+      final selectedActive = activePrompts.firstWhereOrNull(
+        (candidate) => candidate.state.key.value == _selectedKeyValue,
+      );
+      final selected = siblings.firstWhereOrNull(
+        (candidate) => candidate.state.key.value == _selectedKeyValue,
+      );
+      owner =
+          selectedActive ??
+          activePrompts.firstOrNull ??
+          selected ??
+          siblings.first;
+    }
+    attachment.bindMcpUiEventOwner(event.eventId, owner.state.key.value);
+    return identical(owner, controller);
+  }
 
   /// Completes an `agent` sign-in [method] on [key]'s live connection.
   ///
@@ -1854,10 +2003,14 @@ class _BridgeAttachment {
        _initialization = initialization,
        _capabilityService = capabilityService;
 
+  static const int _maxMcpUiEventOwners = 512;
+
   final AcpBridgeKey bridgeKey;
   final String providerId;
   final AcpBridgeSession _session;
   final Future<AcpClientCapabilityService> Function() _capabilityServiceFactory;
+  final LinkedHashMap<String, String> _mcpUiEventOwners =
+      LinkedHashMap<String, String>();
   int _refCount = 0;
   AcpInitializeResult? _initialization;
   Future<AcpInitializeResult>? _initializeFuture;
@@ -1865,8 +2018,20 @@ class _BridgeAttachment {
   AcpClientCapabilityService? _capabilityService;
   var _terminated = false;
 
+  String? mcpUiEventOwner(String eventId) => _mcpUiEventOwners[eventId];
+
+  void bindMcpUiEventOwner(String eventId, String controllerKeyValue) {
+    if (_mcpUiEventOwners[eventId] == controllerKeyValue) return;
+    _mcpUiEventOwners.remove(eventId);
+    _mcpUiEventOwners[eventId] = controllerKeyValue;
+    while (_mcpUiEventOwners.length > _maxMcpUiEventOwners) {
+      _mcpUiEventOwners.remove(_mcpUiEventOwners.keys.first);
+    }
+  }
+
   AcpClient get client => _session.client;
   Stream<AcpSessionNotification> get notifications => client.updates;
+  Stream<McpUiToolEvent> get mcpUiToolEvents => client.mcpUiToolEvents;
   Stream<MonkeyMuxAcpTransportState> get transportStates =>
       _session.transportStates;
   Stream<MonkeyMuxAcpBridgeException> get transportErrors =>
@@ -2077,9 +2242,12 @@ class _SessionController {
   final _mergedPermissionToolCalls = <String>{};
 
   StreamSubscription<AcpSessionNotification>? _updatesSub;
+  StreamSubscription<McpUiToolEvent>? _mcpUiToolEventsSub;
   StreamSubscription<List<cap.AcpPendingClientRequest>>? _capabilityRequestsSub;
   StreamSubscription<MonkeyMuxAcpTransportState>? _transportSub;
   StreamSubscription<MonkeyMuxAcpBridgeException>? _transportErrorSub;
+  final LinkedHashMap<String, McpUiModelContext> _mcpUiModelContexts =
+      LinkedHashMap<String, McpUiModelContext>();
 
   late AcpSessionState _state;
   AcpSessionState? _publishedState;
@@ -2836,9 +3004,155 @@ class _SessionController {
 
   void _subscribeSessionNotifications() {
     _updatesSub?.cancel();
+    _mcpUiToolEventsSub?.cancel();
     _updatesSub = attachment.notifications
         .where((notification) => notification.sessionId == _key.acpSessionId)
         .listen(_onSessionUpdate);
+    _mcpUiToolEventsSub = attachment.mcpUiToolEvents.listen(_onMcpUiToolEvent);
+  }
+
+  void _onMcpUiToolEvent(McpUiToolEvent event) {
+    if (_disposed || !_manager._shouldHandleMcpUiEvent(this, event)) return;
+    _applyReceivedSessionUpdates();
+    (_loadingTimelineBuilder ?? _timelineBuilder).applyMcpUiToolEvent(
+      event,
+      createSnapshot: false,
+    );
+    _diagnostics.debug(
+      'acp.mcp_ui',
+      'tool_event',
+      fields: {
+        'phase': event.phase.wireValue,
+        'hasResourceUri': event.resourceUri != null,
+        'hasResult': event.result != null,
+      },
+    );
+    _update(
+      (s) => s.copyWith(
+        lastActivityAt: _clock(),
+        timeline: _timelineBuilder.snapshot(),
+      ),
+    );
+  }
+
+  Future<McpUiResourcePayload> readMcpUiResource({
+    required String serverId,
+    required String uri,
+    Duration? timeout,
+  }) async {
+    _requireAttachedForMcpUi(requireWriter: false);
+    final payload = await attachment.client.readMcpUiResource(
+      serverId: serverId,
+      uri: uri,
+      timeout: timeout,
+    );
+    _diagnostics.debug(
+      'acp.mcp_ui',
+      'resource_read',
+      fields: {
+        'kind': payload.kind.name,
+        'legacy': payload.isLegacyUiResource,
+        'byteLength': payload.approximateBytes,
+      },
+    );
+    return payload;
+  }
+
+  Future<AcpJsonMap> readMcpUiResourceRaw({
+    required String serverId,
+    required String uri,
+    Duration? timeout,
+  }) {
+    _requireAttachedForMcpUi(requireWriter: false);
+    return attachment.client.readMcpUiResourceRaw(
+      serverId: serverId,
+      uri: uri,
+      timeout: timeout,
+    );
+  }
+
+  Future<Map<String, Object?>> callMcpUiTool({
+    required String serverId,
+    required String name,
+    Map<String, Object?>? arguments,
+    Duration? timeout,
+  }) async {
+    _requireAttachedForMcpUi(requireWriter: true);
+    final result = await attachment.client.callMcpUiTool(
+      serverId: serverId,
+      name: name,
+      arguments: arguments,
+      timeout: timeout,
+    );
+    _diagnostics.debug(
+      'acp.mcp_ui',
+      'tool_called',
+      fields: {'isError': result['isError'] == true},
+    );
+    return result;
+  }
+
+  void _requireAttachedForMcpUi({required bool requireWriter}) {
+    if (_disposed || !_holdsAttachment || !_state.attached) {
+      throw StateError('ACP session is not attached');
+    }
+    if (requireWriter && isHeldElsewhere) {
+      throw const AcpInputHeldElsewhereException(
+        delivery: AcpInputDelivery.notSent,
+      );
+    }
+  }
+
+  List<McpUiModelContext> get mcpUiModelContexts =>
+      List<McpUiModelContext>.unmodifiable(_mcpUiModelContexts.values);
+
+  void updateMcpUiModelContext(
+    String appId,
+    List<AcpContentBlock> blocks, {
+    String? title,
+  }) {
+    if (_disposed) return;
+    final trimmedId = appId.trim();
+    if (trimmedId.isEmpty) return;
+    if (blocks.isEmpty) {
+      clearMcpUiModelContext(trimmedId);
+      return;
+    }
+    final boundedBlocks = <AcpContentBlock>[];
+    var totalBytes = 0;
+    for (final block in blocks) {
+      if (boundedBlocks.length >= kMcpUiMaxModelContextBlocks) break;
+      final bytes = approximateContentBlockBytes(block);
+      if (totalBytes + bytes > kMcpUiMaxModelContextBytes) break;
+      totalBytes += bytes;
+      boundedBlocks.add(block);
+    }
+    if (boundedBlocks.isEmpty) {
+      clearMcpUiModelContext(trimmedId);
+      return;
+    }
+    _mcpUiModelContexts.remove(trimmedId);
+    while (_mcpUiModelContexts.length >= kMcpUiMaxModelContextApps) {
+      _mcpUiModelContexts.remove(_mcpUiModelContexts.keys.first);
+    }
+    _mcpUiModelContexts[trimmedId] = McpUiModelContext(
+      appId: trimmedId,
+      title: title,
+      content: boundedBlocks,
+      updatedAt: _clock(),
+    );
+    _update((s) => s.copyWith(mcpUiModelContexts: mcpUiModelContexts));
+  }
+
+  void clearMcpUiModelContext([String? appId]) {
+    if (_disposed) return;
+    if (appId == null) {
+      if (_mcpUiModelContexts.isEmpty) return;
+      _mcpUiModelContexts.clear();
+    } else {
+      if (_mcpUiModelContexts.remove(appId.trim()) == null) return;
+    }
+    _update((s) => s.copyWith(mcpUiModelContexts: mcpUiModelContexts));
   }
 
   void _subscribeCapabilityRequests() {
@@ -4100,6 +4414,7 @@ class _SessionController {
 
   Future<void> _cancelSubscriptions() async {
     await _updatesSub?.cancel();
+    await _mcpUiToolEventsSub?.cancel();
     final updatePump = _sessionUpdatePumpFuture;
     if (updatePump != null) await updatePump;
     _pendingSessionUpdates.clear();
@@ -4108,6 +4423,7 @@ class _SessionController {
     await _transportSub?.cancel();
     await _transportErrorSub?.cancel();
     _updatesSub = null;
+    _mcpUiToolEventsSub = null;
     _capabilityRequestsSub = null;
     _transportSub = null;
     _transportErrorSub = null;

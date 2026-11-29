@@ -3220,4 +3220,93 @@ touch "$HOME/installed"
     );
     expect(channel.localCloseCount, 1);
   });
+
+  test('delivers unsequenced direct output frames without mutating replay sequence', () async {
+    final diagnostics = _DecodeDiagnostics();
+    final (:transport, :channel) = await _openHistoryTransport(diagnostics);
+    final received = <Map<String, Object?>>[];
+    final sub = transport.incomingFrames.listen(
+      (frame) => received.add(frame.message),
+    );
+    addTearDown(sub.cancel);
+
+    // Deliver sequenced frame #1.
+    channel.addText(
+      _historyOutput(1, const {
+        'jsonrpc': '2.0',
+        'method': 'session/update',
+        'params': {'sessionId': 's1'},
+      }),
+    );
+    await _waitUntil(() => received.length == 1);
+    expect(transport.lastDeliveredSequence, 1);
+
+    // Deliver unsequenced direct responses with omitted sequence (Go omitempty)
+    // and explicit sequence: 0.
+    channel
+      ..addText(
+        _frame({
+          'version': 1,
+          'type': 'output',
+          'bridgeId': _bridgeId,
+          'data': {
+            'jsonrpc': '2.0',
+            'id': 'mcp-read-1',
+            'result': {'contents': <Object?>[]},
+          },
+        }),
+      )
+      ..addText(
+        _frame({
+          'version': 1,
+          'type': 'output',
+          'bridgeId': _bridgeId,
+          'sequence': 0,
+          'data': {
+            'jsonrpc': '2.0',
+            'id': 'mcp-call-2',
+            'result': {'content': <Object?>[]},
+          },
+        }),
+      );
+    await _waitUntil(() => received.length == 3);
+    expect(received[1]['id'], 'mcp-read-1');
+    expect(received[2]['id'], 'mcp-call-2');
+    // Sequence cursor stayed at 1!
+    expect(transport.lastDeliveredSequence, 1);
+
+    // Next sequenced frame #2 is accepted cleanly without a sequence gap.
+    channel.addText(
+      _historyOutput(2, const {
+        'jsonrpc': '2.0',
+        'method': 'session/update',
+        'params': {'sessionId': 's1'},
+      }),
+    );
+    await _waitUntil(() => received.length == 4);
+    expect(transport.lastDeliveredSequence, 2);
+  });
+
+  test('rejects negative output sequence as invalidFrame', () async {
+    final diagnostics = _DecodeDiagnostics();
+    final (:transport, :channel) = await _openHistoryTransport(diagnostics);
+    final failed = transport.errors.first;
+
+    channel.addText(
+      _frame({
+        'version': 1,
+        'type': 'output',
+        'bridgeId': _bridgeId,
+        'sequence': -1,
+        'data': const {
+          'jsonrpc': '2.0',
+          'id': 1,
+          'result': <String, Object?>{},
+        },
+      }),
+    );
+
+    final error = await failed;
+    expect(error.kind, MonkeyMuxAcpBridgeErrorKind.invalidFrame);
+  });
 }
