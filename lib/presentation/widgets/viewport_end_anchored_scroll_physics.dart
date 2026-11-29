@@ -11,9 +11,9 @@ import 'package:flutter/widgets.dart';
 /// the start of the viewport, so output appended below it does not move what
 /// the reader sees.
 ///
-/// The parent physics decide instead when [anchorsEnd] returns false, and
-/// when the position is animating or out of range (overscrolled, or
-/// springing back).
+/// The parent physics decide instead when [anchorsEnd] returns false, while
+/// a drag, fling or animation is moving the position, and when it is out of
+/// range (overscrolled, or springing back).
 class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
   /// Creates physics that anchor the end of the viewport, on top of [parent].
   const ViewportEndAnchoredScrollPhysics({super.parent, this.anchorsEnd});
@@ -50,15 +50,12 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
       );
     }
     final lost = oldPosition.viewportDimension - newPosition.viewportDimension;
-    if (velocity != 0 ||
+    // A drag, fling or animation in progress owns the offset: a drag
+    // reports no velocity, and may have pulled the offset past an edge.
+    if (isScrolling ||
+        velocity != 0 ||
         lost.abs() <= precisionErrorTolerance ||
         oldPosition.outOfRange ||
-        // A drag has pulled the offset past an edge since the last layout:
-        // the overscroll stays the user's.
-        newPosition.pixels <
-            oldPosition.minScrollExtent - precisionErrorTolerance ||
-        newPosition.pixels >
-            oldPosition.maxScrollExtent + precisionErrorTolerance ||
         oldPosition.axis != newPosition.axis ||
         !(anchorsEnd?.call() ?? true)) {
       return super.adjustPositionForNewDimensions(

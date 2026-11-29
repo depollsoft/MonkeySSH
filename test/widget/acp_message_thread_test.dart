@@ -1050,11 +1050,12 @@ void main() {
     double adjust(
       FixedScrollMetrics oldPosition,
       FixedScrollMetrics newPosition, {
+      bool isScrolling = false,
       double velocity = 0,
     }) => physics.adjustPositionForNewDimensions(
       oldPosition: oldPosition,
       newPosition: newPosition,
-      isScrolling: velocity != 0,
+      isScrolling: isScrolling || velocity != 0,
       velocity: velocity,
     );
     FixedScrollMetrics atEnd() => metrics(pixels: 500, viewport: 500, max: 500);
@@ -1075,9 +1076,22 @@ void main() {
     );
     expect(adjust(atEnd(), metrics(pixels: 500), velocity: 900), 500);
     expect(
-      adjust(metrics(pixels: 0, viewport: 500, max: 500), metrics(pixels: -20)),
+      adjust(
+        metrics(pixels: 0, viewport: 500, max: 500),
+        metrics(pixels: -20),
+        isScrolling: true,
+      ),
       -20,
       reason: 'a drag pulled past the start keeps its overscroll',
+    );
+    // At rest, a sliver's correction may have moved the offset past the
+    // last layout's end; the resize is still anchored from there.
+    expect(
+      adjust(
+        metrics(pixels: 400, viewport: 500, max: 500),
+        metrics(pixels: 1150, max: 1600),
+      ),
+      1350,
     );
     expect(
       adjust(
