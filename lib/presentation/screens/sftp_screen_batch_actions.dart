@@ -557,10 +557,12 @@ extension _SftpScreenBatchActions on _SftpScreenState {
           ? _LocalFileExport.cancelled
           : _LocalFileExport.shared;
     }
-    final directory = await FilePicker.getDirectoryPath(
+    // Desktop only, where the picked directory is always a `file` URI.
+    final directoryUri = await FilePicker.pickDirectory(
       dialogTitle: 'Save ${files.length} files',
     );
-    if (directory == null) return _LocalFileExport.cancelled;
+    if (directoryUri == null) return _LocalFileExport.cancelled;
+    final directory = directoryUri.toFilePath();
     for (final file in files) {
       final target = reserveLocalExportPath(
         directory,

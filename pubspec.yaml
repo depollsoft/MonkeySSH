@@ -26,7 +26,7 @@ dependencies:
   path: ^1.9.1
 
   # SSH
-  dartssh2: ^4.1.0
+  dartssh2: ^4.2.0
 
   # Terminal
   # Vendored fork of xterm.dart 4.0.0 (upstream unmaintained since 2024-02).
@@ -63,21 +63,21 @@ dependencies:
   # reference its AST types.
   flutter_markdown_plus: ^1.0.12
   markdown: ^7.3.1
-  flutter_local_notifications: ^22.3.1
+  flutter_local_notifications: ^23.0.4
   webview_flutter: ^4.14.1
   webview_flutter_android: ^4.14.1
-  webview_flutter_wkwebview: ^3.26.1
+  webview_flutter_wkwebview: ^3.27.2
 
   # Utilities
   uuid: ^4.6.0
   collection: ^1.19.1
   cross_file: ^0.3.5+5
-  equatable: ^2.1.0
-  pasteboard: ^0.5.0
+  equatable: ^3.0.0
+  pasteboard: ^0.6.2
   url_launcher: ^6.3.2
   package_info_plus: ^10.2.1
   in_app_purchase: ^3.3.0
-  in_app_purchase_android: ^0.5.2
+  in_app_purchase_android: ^0.5.5
   in_app_purchase_storekit: ^0.4.13
   in_app_review: ^2.0.12
   quick_actions: ^1.1.1
@@ -103,17 +103,12 @@ dependency_overrides:
   # A process on a host with SSH agent forwarding could stall the app and
   # exhaust its memory through the forwarded agent channel, and OpenSSH's
   # refusal of a repeated agent request failed later sessions. Patched copy of
-  # 4.1.0 until the fix ships upstream; see third_party/dartssh2/README.md.
+  # 4.2.0 until the fix ships upstream; see third_party/dartssh2/README.md.
   dartssh2:
     path: third_party/dartssh2
-  # Play Billing can invoke one callback twice and crash Android while the app
-  # is backgrounded. Use the vendored upstream single-reply guard until Flutter
-  # packages releases it: https://github.com/flutter/packages/pull/12640
-  in_app_purchase_android:
-    path: third_party/in_app_purchase_android
   # The SOCKS browser keeps each host's website data in its own iOS 17
   # WKWebsiteDataStore, which must be set on the web view's configuration
-  # before the plugin creates the WKWebView. 3.26.1 plus two accessors for
+  # before the plugin creates the WKWebView. 3.27.2 plus two accessors for
   # that configuration; see third_party/webview_flutter_wkwebview/UPSTREAM.md.
   webview_flutter_wkwebview:
     path: third_party/webview_flutter_wkwebview

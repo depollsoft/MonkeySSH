@@ -146,7 +146,7 @@ jobs:
             echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/setup-go@v7.0.0
+      - uses: actions/setup-go@v7.1.0
         if: steps.monkeymux-ready.outputs.ready != 'true'
         with:
           go-version-file: remote/monkeymux/go.mod

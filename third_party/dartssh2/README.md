@@ -1,14 +1,14 @@
 # dartssh2 (vendored)
 
 > **Vendored fork.** This is a copy of [`dartssh2`](https://pub.dev/packages/dartssh2)
-> **4.1.0** from pub.dev (`vicajilau/dartssh2`), carrying one small patch for
+> **4.2.0** from pub.dev (`vicajilau/dartssh2`), carrying one small patch for
 > SSH agent forwarding. Everything outside the files listed below is
 > byte-for-byte the published package. Upstream is MIT licensed; see
 > [`LICENSE`](LICENSE). Only `lib/`, `LICENSE` and `pubspec.yaml` are kept; the
 > upstream tests, examples and tooling live in the upstream repository.
 
 MonkeySSH lets a host use the phone's keys through agent forwarding. Upstream
-4.1.0 lets a process on that host stall the app and exhaust its memory through
+4.2.0 lets a process on that host stall the app and exhaust its memory through
 `$SSH_AUTH_SOCK`, and makes every session after the first on an OpenSSH
 connection fail once forwarding is on. The patch fixes both and should go
 upstream; replace this directory with the released package once it does.
