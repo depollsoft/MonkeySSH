@@ -1670,6 +1670,8 @@ class AgentSessionDiscoveryService {
   }) : _now = now ?? DateTime.now,
        _terminalBackendService = terminalBackendService;
 
+  static const _antigravityFirstPromptCacheLimit = 256;
+
   final DateTime Function() _now;
   final TerminalConnectionBackendService? _terminalBackendService;
   final Map<_AgentSessionDiscoveryKey, _CachedDiscoveryResult> _discoveryCache =
@@ -1703,6 +1705,8 @@ class AgentSessionDiscoveryService {
     ({DateTime modifiedAt, String? label, DateTime cachedAt})
   >
   _cursorPromptLabelCache = {};
+  final Map<(_AgentSessionDiscoveryScopeKey, String), String>
+  _antigravityFirstPromptCache = {};
 
   /// Invalidates cached and in-flight discovery state for [session].
   ///
@@ -1721,6 +1725,7 @@ class AgentSessionDiscoveryService {
     _inFlightRelatedWorkingDirectories.removeWhere((key, _) => matches(key));
     _piLabelCache.removeWhere((key, _) => matches(key.$1));
     _cursorPromptLabelCache.removeWhere((key, _) => matches(key.$1));
+    _antigravityFirstPromptCache.removeWhere((key, _) => matches(key.$1));
   }
 
   /// Warms the discovery cache for the given scope without changing UI state.
@@ -2824,11 +2829,17 @@ class AgentSessionDiscoveryService {
           annotationPaths,
           maxLines: 20,
         );
-
+        final annotationTitlesById = <String, String>{};
+        final promptCacheScope = _AgentSessionDiscoveryScopeKey.fromSession(
+          session,
+          workingDirectory: null,
+          toolName: 'Antigravity',
+        );
+        final firstPromptTitlesById = <String, String>{};
+        final missingPromptIds = <String>[];
         for (final file in conversationFiles) {
           final sessionId = _fileNameWithoutExtension(file.path);
-          if (sessionId.isEmpty || !seenSessionIds.add(sessionId)) continue;
-          final history = historyById[sessionId];
+          if (sessionId.isEmpty) continue;
           final annotationPath = _antigravityAnnotationPathForConversationFile(
             file.path,
           );
@@ -2837,13 +2848,57 @@ class AgentSessionDiscoveryService {
               : _extractAntigravityAnnotationTitle(
                   annotationSnapshots[annotationPath]?.content ?? '',
                 );
+          if (annotationTitle != null) {
+            annotationTitlesById[sessionId] = annotationTitle;
+            continue;
+          }
+          final cachedTitle =
+              _antigravityFirstPromptCache[(promptCacheScope, sessionId)];
+          if (cachedTitle != null) {
+            firstPromptTitlesById[sessionId] = cachedTitle;
+          } else {
+            missingPromptIds.add(sessionId);
+          }
+        }
+        if (missingPromptIds.isNotEmpty) {
+          final firstPromptsCommand = _antigravityFirstPromptsCommand(
+            missingPromptIds,
+            windows: session.remoteIsWindows,
+          );
+          final firstPromptOutput = session.remoteIsWindows
+              ? await _execWindowsPowerShell(session, firstPromptsCommand)
+              : await _exec(session, firstPromptsCommand);
+          final firstPromptsById = _parseAntigravityHistoryJsonl(
+            firstPromptOutput,
+          );
+          for (final entry in firstPromptsById.entries) {
+            final title = entry.value.summary;
+            if (title == null) continue;
+            firstPromptTitlesById[entry.key] = title;
+            if (_antigravityFirstPromptCache.length >=
+                _antigravityFirstPromptCacheLimit) {
+              _antigravityFirstPromptCache.remove(
+                _antigravityFirstPromptCache.keys.first,
+              );
+            }
+            _antigravityFirstPromptCache[(promptCacheScope, entry.key)] = title;
+          }
+        }
+
+        for (final file in conversationFiles) {
+          final sessionId = _fileNameWithoutExtension(file.path);
+          if (sessionId.isEmpty || !seenSessionIds.add(sessionId)) continue;
+          final history = historyById[sessionId];
           sessions.add(
             ToolSessionInfo(
               toolName: 'Antigravity',
               sessionId: sessionId,
               workingDirectory: history?.workingDirectory,
               lastActive: history?.updatedAt ?? file.modifiedAt,
-              summary: history?.summary ?? annotationTitle,
+              summary:
+                  annotationTitlesById[sessionId] ??
+                  firstPromptTitlesById[sessionId] ??
+                  history?.summary,
             ),
           );
         }
@@ -4896,13 +4951,129 @@ Map<String, _AntigravityHistoryEntry> _parseAntigravityHistoryJsonl(
     if (decoded == null) continue;
     final conversationId = _readStringField(decoded, 'conversationId');
     if (conversationId == null || conversationId.isEmpty) continue;
+    final display = _readStringField(decoded, 'display')?.trim();
+    // Until Antigravity titles a conversation, its first prompt names it;
+    // later prompts such as "Continue" and slash commands do not.
+    final prompt = display == null || display.isEmpty || display.startsWith('/')
+        ? null
+        : display;
     entries[conversationId] = _AntigravityHistoryEntry(
-      summary: _readStringField(decoded, 'display'),
+      summary: entries[conversationId]?.summary ?? prompt,
       workingDirectory: _readStringField(decoded, 'workspace'),
       updatedAt: _parseDateTimeValue(decoded['timestamp']),
     );
   }
   return entries;
+}
+
+String _antigravityFirstPromptsCommand(
+  Iterable<String> sessionIds, {
+  required bool windows,
+}) {
+  final ids = sessionIds
+      .where((id) => RegExp(r'^[A-Za-z0-9._-]+$').hasMatch(id))
+      .toSet()
+      .toList(growable: false);
+  if (ids.isEmpty) return ':';
+
+  if (windows) {
+    final body = StringBuffer()
+      ..write(r'$__flPath=Join-Path $env:USERPROFILE ')
+      ..write(powerShellSingleQuote('.gemini/antigravity-cli/history.jsonl'))
+      ..write(r';$__flIds=@(')
+      ..write(ids.map(powerShellSingleQuote).join(','))
+      ..write(r');$__flSeen=@{};$__flRemaining=$__flIds.Count;')
+      ..write(r'if(Test-Path -LiteralPath $__flPath -PathType Leaf){')
+      ..write(r'foreach($__flLine in [System.IO.File]::ReadLines($__flPath)){')
+      ..write(
+        r'try{$__flEntry=ConvertFrom-Json -InputObject $__flLine -ErrorAction Stop;',
+      )
+      ..write(r'$__flId=[string]$__flEntry.conversationId;')
+      ..write(r'$__flDisplay=([string]$__flEntry.display).Trim();')
+      ..write(
+        r'if($__flIds -contains $__flId -and !$__flSeen.ContainsKey($__flId) -and ',
+      )
+      ..write(r'$__flDisplay -and !$__flDisplay.StartsWith(')
+      ..write("'/')){")
+      ..write(r'$__flSeen[$__flId]=$true;')
+      ..write(r'[void]$__flOut.Append($__flLine);')
+      ..write(r'[void]$__flOut.Append([char]10);')
+      ..write(r'$__flRemaining--;if($__flRemaining -eq 0){break}}}catch{}}}');
+    return powerShellUtf8OutputScript(body.toString());
+  }
+
+  const awk = r'''
+function json_string(line, key,    marker, pos, rest, value, escaped, i, ch) {
+  marker = "\"" key "\""
+  pos = index(line, marker)
+  if (!pos) return ""
+  rest = substr(line, pos + length(marker))
+  sub(/^[[:space:]]*:[[:space:]]*"/, "", rest)
+  value = ""
+  escaped = 0
+  for (i = 1; i <= length(rest); i++) {
+    ch = substr(rest, i, 1)
+    if (escaped) {
+      if (ch == "t" || ch == "n" || ch == "r" || ch == "b" || ch == "f") {
+        value = value " "
+      } else if (ch == "u" && i + 4 <= length(rest)) {
+        unicode = tolower(substr(rest, i + 1, 4))
+        if (unicode == "002f") {
+          value = value "/"
+        } else if (unicode == "0009" || unicode == "000a" ||
+                   unicode == "000b" || unicode == "000c" ||
+                   unicode == "000d" || unicode == "0020" ||
+                   unicode == "0085" || unicode == "00a0" ||
+                   unicode == "1680" || unicode == "2000" ||
+                   unicode == "2001" || unicode == "2002" ||
+                   unicode == "2003" || unicode == "2004" ||
+                   unicode == "2005" || unicode == "2006" ||
+                   unicode == "2007" || unicode == "2008" ||
+                   unicode == "2009" || unicode == "200a" ||
+                   unicode == "2028" || unicode == "2029" ||
+                   unicode == "202f" || unicode == "205f" ||
+                   unicode == "3000") {
+          value = value " "
+        } else {
+          value = value "u" unicode
+        }
+        i += 4
+      } else {
+        value = value ch
+      }
+      escaped = 0
+    } else if (ch == "\\") {
+      escaped = 1
+    } else if (ch == "\"") {
+      return value
+    } else {
+      value = value ch
+    }
+  }
+  return ""
+}
+BEGIN {
+  count = split(ids, id, ",")
+  for (i = 1; i <= count; i++) {
+    if (!wanted[id[i]]) remaining++
+    wanted[id[i]] = 1
+  }
+}
+{
+  session_id = json_string($0, "conversationId")
+  if (!wanted[session_id] || seen[session_id]) next
+  display = json_string($0, "display")
+  sub(/^[[:space:]]+/, "", display)
+  sub(/[[:space:]]+$/, "", display)
+  if (display == "" || substr(display, 1, 1) == "/") next
+  print $0
+  seen[session_id] = 1
+  if (--remaining == 0) exit
+}
+''';
+  return 'awk -v ids=${shellEscapePosix(ids.join(','))} '
+      '${shellEscapePosix(awk)} '
+      '~/.gemini/antigravity-cli/history.jsonl 2>/dev/null';
 }
 
 String _fileNameWithoutExtension(String path) {

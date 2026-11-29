@@ -2165,6 +2165,7 @@ branch refs/heads/main
           '$root/implicit/annotation.pb',
           '$root/conversations/fallback.pb',
           '$root/conversations/contextless.pb',
+          '$root/conversations/prompted.pb',
         ];
         final contents = {
           jsonPaths[0]: jsonEncode({
@@ -2206,26 +2207,54 @@ branch refs/heads/main
             return _buildExecSession(stdout: jsonPaths.join('\n'));
           }
           if (command.contains('history.jsonl')) {
-            return _buildExecSession(
-              stdout: [
-                jsonEncode({
-                  'conversationId': 'history',
-                  'display': 'Old history',
-                }),
-                'malformed history',
-                jsonEncode({
-                  'conversationId': 'history',
-                  'display': 'Newest history',
-                  'workspace': cwd,
-                  'timestamp': 1780000000000,
-                }),
-                jsonEncode({
-                  'conversationId': 'encoded',
-                  'display': 'Ignored history',
-                }),
-                jsonEncode({'conversationId': 'fallback', 'workspace': cwd}),
-              ].join('\n'),
-            );
+            final isRecentHistoryRead = windows
+                ? command.contains(' -Tail ')
+                : command.contains('tail -n ');
+            final historyEntries = isRecentHistoryRead
+                ? [
+                    jsonEncode({
+                      'conversationId': 'history',
+                      'display': 'Newest history',
+                      'workspace': cwd,
+                      'timestamp': 1780000000000,
+                    }),
+                    jsonEncode({
+                      'conversationId': 'encoded',
+                      'display': 'Ignored history',
+                    }),
+                    jsonEncode({
+                      'conversationId': 'fallback',
+                      'workspace': cwd,
+                    }),
+                    jsonEncode({
+                      'conversationId': 'prompted',
+                      'display': 'Continue',
+                    }),
+                  ]
+                : [
+                    jsonEncode({
+                      'conversationId': 'history',
+                      'display': 'Old history',
+                    }),
+                    'malformed history',
+                    jsonEncode({
+                      'conversationId': 'prompted',
+                      'display': ' /model',
+                    }),
+                    jsonEncode({
+                      'conversationId': 'prompted',
+                      'display': '\t/model',
+                    }),
+                    jsonEncode({
+                      'conversationId': 'prompted',
+                      'display': '   ',
+                    }),
+                    jsonEncode({
+                      'conversationId': 'prompted',
+                      'display': 'First prompt',
+                    }),
+                  ];
+            return _buildExecSession(stdout: historyEntries.join('\n'));
           }
           if (command.contains('antigravity-cli')) {
             return _buildExecSession(
@@ -2255,6 +2284,7 @@ branch refs/heads/main
             'history',
             'annotation',
             'fallback',
+            'prompted',
           ]),
         );
         expect(byId['encoded']!.workingDirectory, cwd);
@@ -2263,7 +2293,10 @@ branch refs/heads/main
           byId['encoded']!.lastActive,
           DateTime.parse('2026-07-05T20:15:00Z'),
         );
-        expect(byId['history']!.summary, 'Newest history');
+        // Antigravity's own title wins over prompts, and without one the
+        // first prompt names the conversation rather than the latest.
+        expect(byId['history']!.summary, 'Old annotation');
+        expect(byId['prompted']!.summary, 'First prompt');
         expect(
           byId['history']!.lastActive,
           DateTime.fromMillisecondsSinceEpoch(1780000000000),
@@ -2285,6 +2318,33 @@ branch refs/heads/main
             .last;
         expect(scoped.sessions.single.sessionId, 'encoded');
         expect(scoped.sessions.single.workingDirectory, cwd);
+        final firstPromptCommands = commands
+            .where(
+              (command) => windows
+                  ? command.contains('[System.IO.File]::ReadLines')
+                  : command.contains('awk -v ids='),
+            )
+            .toList();
+        expect(firstPromptCommands, isNotEmpty);
+        expect(firstPromptCommands.first, contains('prompted'));
+        expect(firstPromptCommands.first, isNot(contains("'encoded'")));
+        expect(firstPromptCommands.first, isNot(contains("'history'")));
+        expect(firstPromptCommands.first, isNot(contains("'annotation'")));
+        expect(
+          firstPromptCommands.first,
+          contains(windows ? '.Trim()' : 'sub(/^[[:space:]]+/, "", display)'),
+        );
+        expect(
+          firstPromptCommands.first,
+          contains(
+            windows
+                ? r'if($__flRemaining -eq 0){break}}}catch'
+                : 'if (--remaining == 0) exit',
+          ),
+        );
+        if (firstPromptCommands.length > 1) {
+          expect(firstPromptCommands[1], isNot(contains('prompted')));
+        }
         if (!windows) {
           // Legacy roots must resolve under the home directory: MonkeyMux runs
           // client commands from the active window's cwd, where `./` is wrong.
@@ -2348,14 +2408,19 @@ branch refs/heads/main
                 );
               }
               if (command.contains('history.jsonl')) {
-                expect(
-                  command,
-                  contains(
-                    windows
-                        ? '-Tail ${scanLimit * 5}'
-                        : 'tail -n ${scanLimit * 5}',
-                  ),
-                );
+                final readsEarliestPrompts = windows
+                    ? command.contains('[System.IO.File]::ReadLines')
+                    : command.contains('awk -v ids=');
+                if (!readsEarliestPrompts) {
+                  expect(
+                    command,
+                    contains(
+                      windows
+                          ? '-Tail ${scanLimit * 5}'
+                          : 'tail -n ${scanLimit * 5}',
+                    ),
+                  );
+                }
               } else if (command.contains('antigravity-cli')) {
                 return _buildExecSession(
                   stdout: conversationPaths

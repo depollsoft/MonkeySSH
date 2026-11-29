@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.268"
+	monkeyMuxVersion                  = "0.1.269"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -987,10 +987,13 @@ type muxWindow struct {
 	piNativeSessionBridgeID   string
 	piNativeSessionPath       string
 	piNativeSessionCheckedAt  time.Time
-	nativeAgentTitle          nativeAgentSessionTitle
-	nativeAcpBridgeID         string
-	nativeAcpProviderID       string
-	foregroundPid             int
+	// antigravityTitle labels a terminal window's bound Antigravity
+	// conversation. piTitleMu guards it too.
+	antigravityTitle    antigravityConversationTitle
+	nativeAgentTitle    nativeAgentSessionTitle
+	nativeAcpBridgeID   string
+	nativeAcpProviderID string
+	foregroundPid       int
 	// interactiveShell marks a window started as the user's shell rather than
 	// with a command.
 	interactiveShell bool
@@ -18131,6 +18134,7 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 		w.agentTool, w.agentToolConfirmed, w.paneTitle, w.name,
 	)
 	sessionID := w.agentSessionID
+	boundSessionID := sessionID
 	sessionPath := w.agentSessionPath
 	bridgeID := w.nativeAcpBridgeID
 	s.mu.Unlock()
@@ -18140,7 +18144,7 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 	if command != "" {
 		tool = firstNonEmptyString(agentToolFromCommandName(command), fallbackTool)
 	}
-	sessionTitle := w.readAgentSessionTitle(tool, sessionPath, bridgeID, now)
+	sessionTitle := w.readAgentSessionTitle(tool, sessionID, sessionPath, bridgeID, now)
 	if sessionID == "" && tool == "cursor-agent" && pgrp > 0 {
 		if started := processStartedAtForMetadata(pgrp); !started.IsZero() {
 			sessionID = cursorSessionIDForWorkspace(readCursorChatEntries(), identity.cwd, started)
@@ -18162,7 +18166,8 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 		w.noteForegroundCommandLocked(pgrp, command)
 		w.resetWheelGovernorIfInactiveLocked()
 	}
-	if w.agentSessionPath == sessionPath && w.nativeAcpBridgeID == bridgeID {
+	if w.agentSessionPath == sessionPath && w.nativeAcpBridgeID == bridgeID &&
+		w.agentSessionID == boundSessionID {
 		w.agentSessionTitle = sessionTitle
 	}
 	if w.agentSessionID == "" && sessionID != "" && s.allowAgentSessionFallbackLocked(w, tool, sessionID) {
@@ -19749,6 +19754,7 @@ func (s *muxServer) refreshQuietAgentSessionTitles() bool {
 	type titleSource struct {
 		window      *muxWindow
 		tool        string
+		sessionID   string
 		sessionPath string
 		bridgeID    string
 	}
@@ -19767,6 +19773,7 @@ func (s *muxServer) refreshQuietAgentSessionTitles() bool {
 			sources = append(sources, titleSource{
 				window:      window,
 				tool:        window.agentToolLocked(),
+				sessionID:   window.agentSessionID,
 				sessionPath: window.agentSessionPath,
 				bridgeID:    window.nativeAcpBridgeID,
 			})
@@ -19776,10 +19783,11 @@ func (s *muxServer) refreshQuietAgentSessionTitles() bool {
 	now := time.Now()
 	for _, source := range sources {
 		window := source.window
-		title := window.readAgentSessionTitle(source.tool, source.sessionPath, source.bridgeID, now)
+		title := window.readAgentSessionTitle(source.tool, source.sessionID, source.sessionPath, source.bridgeID, now)
 		s.mu.Lock()
 		if s.windowByIDLocked(window.id) != window || window.closed ||
 			window.agentToolLocked() != source.tool ||
+			window.agentSessionID != source.sessionID ||
 			window.agentSessionPath != source.sessionPath ||
 			window.nativeAcpBridgeID != source.bridgeID ||
 			window.agentSessionTitle == title {
