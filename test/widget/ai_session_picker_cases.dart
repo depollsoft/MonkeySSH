@@ -705,6 +705,46 @@ void registerWidgetAiSessionPickerTests() {
         expect(picked(), sessions[1]);
       });
 
+      testWidgets('ignores a tap right after a late title adds a match above '
+          'the filtered rows', (tester) async {
+        final controller = StreamController<DiscoveredSessionsResult>();
+        closeAtTearDown(controller);
+        final keys = codex('keys', summary: 'Rotate the deploy keys');
+        List<ToolSessionInfo> rows({required String? firstTitle}) => [
+          codex('first', summary: firstTitle),
+          ...numbered(7),
+          keys,
+        ];
+
+        final picked = await openPicker(
+          tester,
+          loadSessions: (_) => controller.stream,
+        );
+        controller.add(result(rows(firstTitle: null)));
+        await pumpStream(tester);
+        await tester.enterText(find.byType(TextField), 'deploy');
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(find.text('Rotate the deploy keys'), findsOneWidget);
+
+        // No row changes place in the full list, but the first one now
+        // matches and slots in above the match already shown.
+        controller.add(result(rows(firstTitle: 'Deploy configuration')));
+        await pumpStream(tester);
+        expect(find.text('Deploy configuration'), findsOneWidget);
+
+        await tester.tap(find.text('Rotate the deploy keys'));
+        await tester.pump();
+
+        expect(picked(), isNull);
+        expect(find.byType(BottomSheet), findsOneWidget);
+
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.tap(find.text('Rotate the deploy keys'));
+        await tester.pumpAndSettle();
+
+        expect(picked()?.sessionId, 'keys');
+      });
+
       testWidgets('filters a long list by title, directory and id', (
         tester,
       ) async {

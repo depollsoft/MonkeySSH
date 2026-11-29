@@ -1328,6 +1328,10 @@ class AcpSessionManager {
       // After a failed load this session takes prompts again.
       current._endReplacement();
     }
+    if (result is! AcpSessionLaunchStarted) {
+      // Nothing will show or answer what the abandoned load asked for.
+      await current.attachment.capabilityService?.closeSession(acpSessionId);
+    }
     if (result case AcpSessionLaunchStarted(key: final resumedKey)) {
       final resumed = _controllers[resumedKey.value];
       final hint = title?.trim();
@@ -2737,6 +2741,16 @@ class _SessionController {
     _syncAllowedRoots();
     if (reattachingLiveBridge) _subscribeCapabilityRequests();
 
+    // The capability service answers a session it has no policy for with the
+    // policy the bridge started with. Register this session's own choice
+    // before the load, which can ask for permission or write a file.
+    if (existingSessionId != null) {
+      attachment.capabilityService?.setSessionAutoApprovePermissions(
+        existingSessionId,
+        enabled: _autoApprovePermissions,
+      );
+    }
+
     // For an existing session, the id is already known, so subscribe to session
     // updates BEFORE issuing session/load or session/resume. History replay is
     // emitted while the load RPC is still in flight; subscribing first ensures
@@ -3657,7 +3671,11 @@ class _SessionController {
         case cap.AcpPendingPermission(:final permission):
           final toolCall = permission.toolCall;
           pendingPermissionKeys.add(request.id);
-          _mergePermissionToolCall(request.id, permission);
+          // A request borrowed from a loading replacement is only shown: its
+          // tool call belongs to that session's transcript, not this one.
+          if (request.sessionId == _key.acpSessionId) {
+            _mergePermissionToolCall(request.id, permission);
+          }
           permissions.add(
             AcpPendingPermission(
               requestKey: request.id,
@@ -3753,7 +3771,7 @@ class _SessionController {
     for (final awaiting
         in attachment.capabilityService?.registry.awaitingElicitations ??
             const <AcpAwaitingElicitation>[])
-      if (awaiting.sessionId == null || awaiting.sessionId == _key.acpSessionId)
+      if (awaiting.sessionId == null || _showsRequestsFor(awaiting.sessionId))
         awaiting,
   ];
 

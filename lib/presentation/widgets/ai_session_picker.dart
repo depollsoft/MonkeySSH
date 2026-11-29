@@ -748,6 +748,9 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
   void _applyRows(List<ToolSessionInfo> incoming, {required bool prune}) {
     final merged = mergeAiSessionRows(_rows, incoming, prune: prune);
     final hadRows = _rows.isNotEmpty;
+    final shownBefore = [
+      for (final session in _filteredRows()) _aiSessionRowKey(session),
+    ];
     _rows = merged.rows;
     // The filter appearing above rows already on screen pushes them down.
     var filterAppeared = false;
@@ -755,7 +758,22 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
       _showFilter = true;
       filterAppeared = hadRows;
     }
-    if (merged.shifted || filterAppeared) {
+    // With a filter typed, a title arriving late can make a row match and
+    // slot in above the matches already listed, though no row changed place
+    // in the full list.
+    var filteredShifted = false;
+    if (_query.isNotEmpty && shownBefore.isNotEmpty) {
+      final shownNow = [
+        for (final session in _filteredRows()) _aiSessionRowKey(session),
+      ];
+      for (var index = 0; index < shownBefore.length; index++) {
+        if (index >= shownNow.length || shownNow[index] != shownBefore[index]) {
+          filteredShifted = true;
+          break;
+        }
+      }
+    }
+    if (merged.shifted || filterAppeared || filteredShifted) {
       _shiftGuardTimer?.cancel();
       _shiftGuardTimer = Timer(_shiftTapGuard, () => _shiftGuardTimer = null);
     }

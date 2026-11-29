@@ -1815,6 +1815,70 @@ void registerDomainServicesAcpSessionManagerTests() {
         );
       });
 
+      test('asks before approving when the open chat was switched from '
+          'auto-approve to ask', () async {
+        final gate = Completer<void>();
+        final custom = resumeConnector(
+          loadResponseGate: gate.future,
+          permissionIdOnLoad: 'perm-load',
+        );
+        final target = buildManagerWith(custom);
+        // The bridge starts in auto-approve; the user then switches to ask.
+        final started = await target.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/repo',
+          autoApprovePermissions: true,
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+        await target.setAutoApprovePermissions(key, enabled: false);
+        final server = custom.servers[key.bridgeId]!;
+
+        final resuming = target.resumeSessionInPlace(
+          key,
+          acpSessionId: 'stored-1',
+        );
+        await _pump();
+
+        // The stored session follows the chat's current choice, not the
+        // policy the bridge started with.
+        expect(server.permissionResponses, isEmpty);
+        final pending = target.state.byKeyValue(key.value)!.pendingPermissions;
+        expect(pending, hasLength(1));
+
+        final answering = target.respondToPermission(
+          key,
+          pending.single.requestKey,
+          'deny',
+        );
+        gate.complete();
+        await answering;
+        expect(await resuming, isA<AcpSessionLaunchStarted>());
+      });
+
+      test(
+        'a failed load leaves no trace of its approval on the open chat',
+        () async {
+          final custom = resumeConnector(
+            loadErrorMessage: 'No such session',
+            permissionIdOnLoad: 'perm-load',
+          );
+          final target = buildManagerWith(custom);
+          final key = await start(target);
+
+          final result = await target.resumeSessionInPlace(
+            key,
+            acpSessionId: 'missing',
+          );
+          await _pump();
+
+          expect(result, isA<AcpSessionLaunchFailed>());
+          final state = target.state.byKeyValue(key.value)!;
+          expect(state.pendingPermissions, isEmpty);
+          expect(state.timeline.entries.whereType<AcpToolCallEntry>(), isEmpty);
+        },
+      );
+
       test('hands over without waiting for the replaced session to '
           'close', () async {
         final custom = resumeConnector();
