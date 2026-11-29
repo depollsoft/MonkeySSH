@@ -2,6 +2,7 @@
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
@@ -12,7 +13,6 @@ import 'package:monkeyssh/domain/models/terminal_program_status.dart';
 import 'package:monkeyssh/domain/models/terminal_progress.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/widgets/acp_mux_window_status_badge.dart';
 import 'package:monkeyssh/presentation/widgets/acp_session_presentation.dart';
 import 'package:monkeyssh/presentation/widgets/attention_presentation.dart';

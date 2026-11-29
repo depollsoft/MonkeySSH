@@ -2,6 +2,7 @@
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
@@ -13,10 +14,11 @@ import 'package:monkeyssh/domain/services/acp_attachment_service.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:xterm/xterm.dart';
+
+import '../helpers/tooltip_finder.dart';
 
 class _FakeConnector extends Fake implements AcpBridgeConnector {}
 
@@ -204,9 +206,9 @@ void registerWidgetAcpComposerTests() {
       addTearDown(controller.dispose);
       await _pump(tester, controller);
 
-      expect(find.byTooltip('Stop active turn'), findsOneWidget);
-      expect(find.byTooltip('Queue message'), findsNothing);
-      await tester.tap(find.byTooltip('Stop active turn'));
+      expect(findTooltip('Stop active turn'), findsOneWidget);
+      expect(findTooltip('Queue message'), findsNothing);
+      await tester.tap(findTooltip('Stop active turn'));
       await tester.pump();
       expect(manager.cancelCount, 1);
     });
@@ -554,7 +556,7 @@ void registerWidgetAcpComposerTests() {
       expect(controller.attachments, hasLength(1));
       expect(find.text('notes.txt'), findsOneWidget);
 
-      await tester.tap(find.byTooltip('Remove notes.txt'));
+      await tester.tap(findTooltip('Remove notes.txt'));
       await tester.pump();
       expect(controller.attachments, isEmpty);
     });
@@ -698,7 +700,7 @@ void registerWidgetAcpComposerTests() {
       await tester.pump();
       expect(find.text('That file is too large to attach.'), findsOneWidget);
 
-      await tester.tap(find.byTooltip('Dismiss error'));
+      await tester.tap(findTooltip('Dismiss error'));
       await tester.pump();
       expect(find.text('That file is too large to attach.'), findsNothing);
     });
@@ -794,9 +796,9 @@ void registerWidgetAcpComposerTests() {
 
       final field = tester.widget<TextField>(find.byType(TextField));
       expect(field.readOnly, isFalse);
-      expect(find.byTooltip('Add to prompt'), findsOneWidget);
-      expect(find.byTooltip('Queue message'), findsOneWidget);
-      expect(find.byTooltip('Stop active turn'), findsOneWidget);
+      expect(findTooltip('Add to prompt'), findsOneWidget);
+      expect(findTooltip('Queue message'), findsOneWidget);
+      expect(findTooltip('Stop active turn'), findsOneWidget);
     });
 
     testWidgets('adds no extra keyboard inset padding under a Scaffold', (
@@ -853,7 +855,7 @@ void registerWidgetAcpComposerTests() {
         ),
       );
 
-      final addButton = find.byTooltip('Add to prompt');
+      final addButton = findTooltip('Add to prompt');
       await tester.tap(addButton);
       await tester.pumpAndSettle();
 
@@ -956,7 +958,7 @@ void registerWidgetAcpComposerTests() {
       await _pump(tester, controller, size: const Size(360, 700));
 
       final surface = find.byKey(const ValueKey('acp-composer-surface'));
-      final send = find.byTooltip('Send');
+      final send = findTooltip('Send');
       final initialSurface = tester.getRect(surface);
       final initialSendBottom = tester.getBottomLeft(send).dy;
 

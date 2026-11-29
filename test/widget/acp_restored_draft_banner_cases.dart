@@ -1,15 +1,16 @@
 // ignore_for_file: public_member_api_docs
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_composer_draft.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_restored_draft_banner.dart';
 
+import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 
 AcpSessionKey _key() => AcpSessionKey.of(
@@ -96,7 +97,7 @@ void registerWidgetAcpRestoredDraftBannerTests() {
       addTearDown(controller.dispose);
       await _pump(tester, controller);
 
-      final dismiss = find.byTooltip('Hide notice');
+      final dismiss = findTooltip('Hide notice');
       final size = tester.getSize(dismiss);
       expect(size.width, greaterThanOrEqualTo(48));
       expect(size.height, greaterThanOrEqualTo(48));

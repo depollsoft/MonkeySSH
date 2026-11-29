@@ -8,6 +8,7 @@ import 'dart:async';
 import 'package:collection/collection.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
@@ -21,7 +22,6 @@ import '../../domain/services/monkeymux_installer_service.dart';
 import '../../domain/services/ssh_exec_queue.dart';
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/tmux_service.dart';
-import '../../framework_material.dart';
 import '../providers/entity_list_providers.dart';
 import '../providers/host_setup_checklist_providers.dart';
 import '../screens/agent_management_screen.dart';

@@ -4,7 +4,7 @@ import 'dart:async';
 import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
 import 'package:drift/native.dart';
-import 'package:monkeyssh/framework_material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -60,6 +60,7 @@ import '../support/fake_agent_worktree.dart';
 
 import '../support/settings_import_test_helpers.dart'
     show FakeAuthService, MockAuthStateNotifier;
+import '../helpers/tooltip_finder.dart';
 
 Stream<TmuxWindowChangeEvent> _idleWindowChanges() {
   // Keep cancellation futures in the widget test's fake-async zone. Empty
@@ -536,12 +537,12 @@ void main() {
           await tester.pump(const Duration(milliseconds: 300));
 
           if (tab == HomeScreenTab.hosts) {
-            await tester.tap(find.byTooltip('Host actions'));
+            await tester.tap(findTooltip('Host actions'));
             await tester.pump();
             await tester.pump(const Duration(milliseconds: 300));
             await tester.tap(find.text('Export Encrypted File (Pro)'));
           } else {
-            await tester.tap(find.byTooltip('Export encrypted'));
+            await tester.tap(findTooltip('Export encrypted'));
           }
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 300));
@@ -705,7 +706,7 @@ void main() {
       await tester.pump();
 
       expect(
-        tester.getRect(find.byTooltip('Reorder')).right,
+        tester.getRect(findTooltip('Reorder')).right,
         lessThanOrEqualTo(466 - 84),
       );
       expect(
@@ -713,7 +714,7 @@ void main() {
         lessThanOrEqualTo(466 - 84),
       );
       // Without a vertical bar, Add Host stays in the panel header.
-      expect(find.byTooltip('Add host'), findsNothing);
+      expect(findTooltip('Add host'), findsNothing);
     });
 
     testWidgets('keeps the wide sidebar whole beside a side strip', (
@@ -828,7 +829,7 @@ void main() {
           tester.getRect(find.byType(PanelHeader).first).top,
           tester.getRect(find.byType(PanelHeader).last).top,
         );
-        final settings = find.byTooltip('Settings');
+        final settings = findTooltip('Settings');
         expect(settings, findsOneWidget);
         expect(tester.getRect(settings).left, greaterThanOrEqualTo(475));
 
@@ -905,7 +906,7 @@ void main() {
         lessThanOrEqualTo(466 - 84),
       );
 
-      final settings = tester.getRect(find.byTooltip('Settings'));
+      final settings = tester.getRect(findTooltip('Settings'));
       expect(settings.top, 174);
       expect(settings.center.dx, verticalBar.itemColumn.center.dx);
       final tabs = tester.getRect(find.byType(VerticalBarTabs));
@@ -1079,7 +1080,7 @@ void main() {
       expect(find.byType(NavigationBar), findsNothing);
       expect(find.byType(AppBar), findsNothing);
       expect(find.text('Settings'), findsNothing);
-      final settings = find.byTooltip('Settings');
+      final settings = findTooltip('Settings');
       expect(settings.hitTestable(), findsOneWidget);
       expect(tester.getRect(settings).top, bar.itemColumn.top);
       expect(tester.getRect(settings).center.dx, bar.itemColumn.center.dx);
@@ -1202,7 +1203,7 @@ void main() {
           greaterThanOrEqualTo(84),
         );
         // The add key would need 4 pt more, so Add Host stays in the header.
-        expect(find.byTooltip('Add host'), findsNothing);
+        expect(findTooltip('Add host'), findsNothing);
         expect(headerAddButton(), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
@@ -1239,7 +1240,7 @@ void main() {
           );
         }
         expect(
-          find.byTooltip('Settings').hitTestable(),
+          findTooltip('Settings').hitTestable(),
           showsSettings ? findsOneWidget : findsNothing,
           reason: 'at $top',
         );
@@ -1262,7 +1263,7 @@ void main() {
           reason: label,
         );
       }
-      expect(find.byTooltip('Settings').hitTestable(), findsOneWidget);
+      expect(findTooltip('Settings').hitTestable(), findsOneWidget);
       expect(tester.takeException(), isNull);
       semantics.dispose();
     });
@@ -1379,7 +1380,7 @@ void main() {
         await tester.tap(find.text(tab));
         await tester.pump();
 
-        final key = find.byTooltip(name);
+        final key = findTooltip(name);
         expect(key.hitTestable(), findsOneWidget, reason: tab);
         expect(headerAddButton(), findsNothing, reason: tab);
         final rect = tester.getRect(key);
@@ -1422,7 +1423,7 @@ void main() {
       await tester.ensureVisible(find.text('Deploy (1)'));
       await tester.tap(find.text('Deploy (1)'));
       await tester.pump();
-      await openRoute(tester, find.byTooltip('Add snippet'));
+      await openRoute(tester, findTooltip('Add snippet'));
       expect(find.text('opened /snippets/add 1'), findsOneWidget);
       await goBack(tester, router);
       expect(tester.takeException(), isNull);
@@ -1433,13 +1434,13 @@ void main() {
         'rail', (tester) async {
       await pumpInPose(tester, closed);
       final tabs = tester.getRect(find.byType(VerticalBarTabs));
-      final settings = tester.getRect(find.byTooltip('Settings'));
-      expect(find.byTooltip('Add host'), findsOneWidget);
+      final settings = tester.getRect(findTooltip('Settings'));
+      expect(findTooltip('Add host'), findsOneWidget);
 
       await tester.tap(find.text('Connections'));
       await tester.pump();
 
-      expect(find.byTooltip(RegExp('^Add ')), findsNothing);
+      expect(findTooltip(RegExp('^Add ')), findsNothing);
       expect(headerAddButton(), findsNothing);
       expect(tester.getRect(find.byType(VerticalBarTabs)), tabs);
       expect(
@@ -1448,7 +1449,7 @@ void main() {
             .showsLabels,
         isTrue,
       );
-      expect(tester.getRect(find.byTooltip('Settings')), settings);
+      expect(tester.getRect(findTooltip('Settings')), settings);
     });
 
     for (final (name, pose) in [('book', book), ('flat', flat)]) {
@@ -1458,7 +1459,7 @@ void main() {
 
         // Connections has the right page, so the key adds hosts, as the
         // left page shows them.
-        final addHost = find.byTooltip('Add host');
+        final addHost = findTooltip('Add host');
         expect(addHost.hitTestable(), findsOneWidget);
         expect(
           tester.getRect(addHost).bottom,
@@ -1472,7 +1473,7 @@ void main() {
 
         await tester.tap(find.text('Keys'));
         await tester.pump();
-        await openRoute(tester, find.byTooltip('Add key'));
+        await openRoute(tester, findTooltip('Add key'));
         expect(find.text('opened /keys/add null'), findsOneWidget);
       });
     }
@@ -1500,7 +1501,7 @@ void main() {
         await changePose(tester, pose, shortened(height));
         final reason = 'at $height pt';
         expect(
-          find.byTooltip('Add host').hitTestable(),
+          findTooltip('Add host').hitTestable(),
           showsKey ? findsOneWidget : findsNothing,
           reason: reason,
         );
@@ -1518,7 +1519,7 @@ void main() {
         );
         expect(tester.getRect(find.byType(VerticalBarTabs)).bottom, 644);
         expect(
-          find.byTooltip('Settings').hitTestable(),
+          findTooltip('Settings').hitTestable(),
           showsSettings ? findsOneWidget : findsNothing,
           reason: reason,
         );
@@ -1656,7 +1657,7 @@ void main() {
       expect(find.text('db.c.createIndex({key:1})'), findsOneWidget);
       expect(find.text(r'db.c.createIndex(\{key:1})'), findsNothing);
 
-      await tester.tap(find.byTooltip('Snippet actions'));
+      await tester.tap(findTooltip('Snippet actions'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Copy command'));
       await tester.pumpAndSettle();

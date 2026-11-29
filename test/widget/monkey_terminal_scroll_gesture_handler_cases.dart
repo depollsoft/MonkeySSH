@@ -3,7 +3,7 @@ import 'package:fake_async/fake_async.dart';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:monkeyssh/framework_material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_scroll_gesture_handler.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_scroll_mouse_input.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_wheel_scroll_calibrator.dart';

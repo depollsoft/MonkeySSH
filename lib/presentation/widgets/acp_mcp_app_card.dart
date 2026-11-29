@@ -1,13 +1,13 @@
 import 'dart:async';
 
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/mcp_ui.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/services/mcp_ui_host_bridge.dart';
 import '../../domain/services/port_forward_browser_service.dart';
-import '../../framework_material.dart';
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
 import 'acp_mcp_app_actions.dart';

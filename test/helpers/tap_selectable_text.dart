@@ -1,5 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:monkeyssh/framework_material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Taps the first occurrence of [substring] within selectable text.
 Future<void> tapSelectableSubstring(

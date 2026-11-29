@@ -3,15 +3,17 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/services/app_permission_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/socks_browser_proxy_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/screens/port_forward_browser_screen.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:webview_flutter_platform_interface/webview_flutter_platform_interface.dart';
+
+import '../helpers/tooltip_finder.dart';
 
 class _Settings extends Mock implements SettingsService {}
 
@@ -174,7 +176,7 @@ void registerWidgetPortForwardBrowserScreenTests() {
 
       final firstTab = find.widgetWithText(InputChip, 'First');
       await tester.tap(
-        find.descendant(of: firstTab, matching: find.byTooltip('Delete')),
+        find.descendant(of: firstTab, matching: findTooltip('Delete')),
       );
       await tester.pump();
       await tester.pump();
@@ -315,7 +317,7 @@ void registerWidgetPortForwardBrowserScreenTests() {
 
       // Focus widens the field to the whole toolbar; the move must keep the
       // field's input connection, or the keyboard closes again at once.
-      expect(find.byTooltip('Back'), findsNothing);
+      expect(findTooltip('Back'), findsNothing);
       expect(tester.testTextInput.hasAnyClients, isTrue);
       expect(tester.testTextInput.isVisible, isTrue);
     });

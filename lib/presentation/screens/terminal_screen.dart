@@ -14,6 +14,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:image_picker_platform_interface/image_picker_platform_interface.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:pasteboard/pasteboard.dart';
 import 'package:path/path.dart' as path;
 import 'package:url_launcher/url_launcher.dart';
@@ -90,7 +91,6 @@ import '../../domain/services/terminal_notification.dart';
 import '../../domain/services/terminal_theme_service.dart';
 import '../../domain/services/terminal_wake_lock_service.dart';
 import '../../domain/services/tmux_service.dart';
-import '../../framework_material.dart';
 import '../controllers/acp_chat_actions_controller.dart';
 import '../controllers/system_keyboard_visibility_controller.dart';
 import '../controllers/terminal_session_controller.dart';
@@ -11326,6 +11326,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required List<Widget> railOverflowMenuItems,
   }) => MenuAnchor(
     key: _terminalOverflowMenuButtonKey,
+    childFocusNode: TerminalMenuStyles.anchorFocusNode,
     style: _terminalOverflowMenuStyle(
       context: context,
       isMobilePlatform: isMobile,

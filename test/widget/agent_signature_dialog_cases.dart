@@ -3,9 +3,9 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/agent_signature_prompt.dart';
 import 'package:monkeyssh/domain/services/ssh_agent_forwarding.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/widgets/agent_forwarding_indicator.dart';
 import 'package:monkeyssh/presentation/widgets/agent_signature_dialog.dart';
 

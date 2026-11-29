@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
@@ -29,7 +30,6 @@ import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_chat_typography.dart';
@@ -46,6 +46,7 @@ import 'package:monkeyssh/presentation/widgets/terminal_pinch_zoom_gesture_handl
 import '../helpers/keyboard_visibility_channel.dart';
 import '../helpers/mocks.dart';
 import '../helpers/tap_selectable_text.dart';
+import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_git_working_tree_service.dart';
 
@@ -365,9 +366,9 @@ void main() {
     );
     expect(find.textContaining('Hello from the agent'), findsOneWidget);
     expect(find.byType(AcpComposer), findsOneWidget);
-    expect(find.byTooltip('MonkeyMux windows'), findsOneWidget);
-    expect(find.byTooltip('Session settings'), findsNothing);
-    expect(find.byTooltip('Chat actions'), findsOneWidget);
+    expect(findTooltip('MonkeyMux windows'), findsOneWidget);
+    expect(findTooltip('Session settings'), findsNothing);
+    expect(findTooltip('Chat actions'), findsOneWidget);
     await tester.tap(find.byIcon(Icons.more_vert));
     await tester.pumpAndSettle();
     expect(find.text('Session settings'), findsOneWidget);
@@ -380,7 +381,7 @@ void main() {
     await tester.pumpWidget(_wrap(manager));
     await tester.pumpAndSettle();
 
-    expect(find.byTooltip('Switch agent session'), findsOneWidget);
+    expect(findTooltip('Switch agent session'), findsOneWidget);
     expect(find.textContaining('Type / for commands'), findsOneWidget);
     expect(find.textContaining('Ctrl/⌘ + Enter'), findsOneWidget);
     expect(find.textContaining('pinch to resize'), findsOneWidget);
@@ -389,7 +390,7 @@ void main() {
     expect(find.text('Ask'), findsOneWidget);
     expect(find.text('Permission'), findsNothing);
 
-    await tester.tap(find.byTooltip('Change permission'));
+    await tester.tap(findTooltip('Change permission'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('YOLO').last);
     await tester.pumpAndSettle();
@@ -495,7 +496,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byTooltip('Change model'));
+    await tester.tap(findTooltip('Change model'));
     await tester.pumpAndSettle();
     expect(find.text('Model'), findsOneWidget);
     expect(find.text('Scoped models'), findsOneWidget);
@@ -656,7 +657,7 @@ void main() {
         'mode': 'Code',
         'permission': 'Ask',
       }.entries) {
-        final pill = find.byTooltip('Change ${entry.key}');
+        final pill = findTooltip('Change ${entry.key}');
         final pillLabel = find.text(entry.value);
         await tester.scrollUntilVisible(pill, 80, scrollable: scrollable);
         await tester.pumpAndSettle();
@@ -678,7 +679,7 @@ void main() {
       expect(find.ancestor(of: controls, matching: surface), findsOneWidget);
 
       await tester.scrollUntilVisible(
-        find.byTooltip('Change model'),
+        findTooltip('Change model'),
         -80,
         scrollable: scrollable,
       );
@@ -688,56 +689,56 @@ void main() {
         greaterThan(tester.getTopLeft(find.byType(AcpComposer)).dy),
       );
 
-      await tester.tap(find.byTooltip('Change model'));
+      await tester.tap(findTooltip('Change model'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Opus').last);
       await tester.pumpAndSettle();
       expect(manager.configOptionSets, contains(('model', 'opus')));
 
       await tester.scrollUntilVisible(
-        find.byTooltip('Change effort'),
+        findTooltip('Change effort'),
         80,
         scrollable: scrollable,
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('Change effort'));
+      await tester.tap(findTooltip('Change effort'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('High').last);
       await tester.pumpAndSettle();
       expect(manager.configOptionSets, contains(('effort', 'high')));
 
       await tester.scrollUntilVisible(
-        find.byTooltip('Change mode'),
+        findTooltip('Change mode'),
         80,
         scrollable: scrollable,
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('Change mode'));
+      await tester.tap(findTooltip('Change mode'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Ask').last);
       await tester.pumpAndSettle();
       expect(manager.modeSets, contains('ask'));
 
       await tester.scrollUntilVisible(
-        find.byTooltip('Change fast mode'),
+        findTooltip('Change fast mode'),
         80,
         scrollable: scrollable,
       );
       await tester.pumpAndSettle();
       expect(find.text('Off'), findsOneWidget);
-      await tester.tap(find.byTooltip('Change fast mode'));
+      await tester.tap(findTooltip('Change fast mode'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('On').last);
       await tester.pumpAndSettle();
       expect(manager.configOptionSets, contains(('fast-mode', 'on')));
 
       await tester.scrollUntilVisible(
-        find.byTooltip('Change permission'),
+        findTooltip('Change permission'),
         -80,
         scrollable: scrollable,
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('Change permission'));
+      await tester.tap(findTooltip('Change permission'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('YOLO').last);
       await tester.pumpAndSettle();
@@ -773,7 +774,7 @@ void main() {
 
     expect(find.text('Ask'), findsOneWidget);
     expect(find.text('Permission'), findsNothing);
-    await tester.tap(find.byTooltip('Change permission'));
+    await tester.tap(findTooltip('Change permission'));
     await tester.pumpAndSettle();
     expect(find.text('Permission'), findsOneWidget);
     expect(find.text('YOLO'), findsOneWidget);
@@ -810,8 +811,8 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Default'), findsOneWidget);
-    expect(find.byTooltip('Change mode'), findsOneWidget);
-    expect(find.byTooltip('Change effort'), findsNothing);
+    expect(findTooltip('Change mode'), findsOneWidget);
+    expect(findTooltip('Change effort'), findsNothing);
     final pillSafeAreas = tester
         .widgetList<SafeArea>(
           find.ancestor(
@@ -865,7 +866,7 @@ void main() {
         .widgetList<AcpInlineImage>(find.byType(AcpInlineImage))
         .last;
     expect(viewerImage.showFrame, isFalse);
-    expect(find.byTooltip('Close image'), findsOneWidget);
+    expect(findTooltip('Close image'), findsOneWidget);
     final viewerSize = tester.getSize(
       find.byKey(const ValueKey('acp-image-viewer')),
     );
@@ -1363,7 +1364,7 @@ void main() {
     expect(service.statusDirectories, ['/home/dev/project']);
     await tester.tap(find.text('a.dart'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Ask the agent about this hunk'));
+    await tester.tap(findTooltip('Ask the agent about this hunk'));
     await tester.pumpAndSettle();
 
     final field = tester.widget<TextField>(
@@ -1679,7 +1680,7 @@ void main() {
 
       expect(find.text('sessions'), findsNothing);
       expect(find.byType(AppBar), findsNothing);
-      expect(find.byTooltip('MonkeyMux windows'), findsNothing);
+      expect(findTooltip('MonkeyMux windows'), findsNothing);
       final threadContext = tester.element(find.byType(AcpMessageThread));
       expect(
         MediaQuery.of(threadContext).textScaler.scale(14),
@@ -1854,7 +1855,7 @@ void main() {
 
     expect(position.pixels, lessThan(40));
     expect(find.text('take me back to this prompt'), findsOneWidget);
-    expect(find.byTooltip('Jump to latest'), findsOneWidget);
+    expect(findTooltip('Jump to latest'), findsOneWidget);
   });
 
   testWidgets('user scrolling up is not overridden by streaming updates', (
@@ -1931,7 +1932,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
 
     expect(position.pixels, closeTo(userPosition, 1));
-    expect(find.byTooltip('Jump to latest'), findsOneWidget);
+    expect(findTooltip('Jump to latest'), findsOneWidget);
   });
 
   testWidgets('embedded long conversation mounts only its recent tail', (
@@ -2027,7 +2028,7 @@ void main() {
       restoredPosition.maxScrollExtent,
     );
     expect(restoredPosition.pixels, closeTo(clampedOffset, 1));
-    expect(find.byTooltip('Jump to latest'), findsOneWidget);
+    expect(findTooltip('Jump to latest'), findsOneWidget);
   });
 
   testWidgets('remote selection adds a visible composer attachment', (
@@ -2051,7 +2052,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byTooltip('Add to prompt'));
+    await tester.tap(findTooltip('Add to prompt'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Remote file (SFTP)'));
     await tester.pumpAndSettle();

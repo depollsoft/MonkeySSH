@@ -2,7 +2,7 @@
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:monkeyssh/framework_material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/widgets/keyboard_shortcuts_sheet.dart';
 
 /// The numbered windows row; a word joiner keeps the range on one line.

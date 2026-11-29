@@ -461,9 +461,10 @@ const agentAcpRuntimeDefinitions = <AgentRuntimeDefinition>[
     label: 'Antigravity ACP',
     kind: AgentRuntimeKind.acpAdapter,
     tool: AgentLaunchTool.antigravity,
-    executableNames: ['agy-acp', 'antigravity-acp', 'npx'],
-    registry: AgentPackageRegistry.npm,
-    packageName: 'agy-acp',
+    executableNames: ['agy', 'antigravity', 'antigravity-cli'],
+    posixInstallerUrl: 'https://antigravity.google/cli',
+    windowsInstallerUrl: 'https://antigravity.google/cli/install.ps1',
+    sharesCliInstallation: true,
   ),
   AgentRuntimeDefinition(
     id: 'acp:pi',
@@ -1231,10 +1232,7 @@ class AgentManagementService {
         message: 'Required setup scripts did not run. Repair the installation before launching this agent.',
       );
     }
-    var source = metadata?.detectionSource;
-    source ??= _executableBasename(path) == 'npx'
-        ? 'npx on demand'
-        : _detectionSourceFromPath(path);
+    var source = metadata?.detectionSource ?? _detectionSourceFromPath(path);
     installed ??= parseAgentVersion(metadata?.installedVersionOutput ?? '');
     // The source names the running copy, not whatever a retired registry
     // still lists.
@@ -2598,9 +2596,6 @@ String _buildPosixProbeBody(AgentRuntimeDefinition definition) {
       '$versionProbe'
       'break; done';
 }
-
-String _executableBasename(String path) =>
-    path.replaceAll('\\', '/').split('/').last.toLowerCase();
 
 // The line Hermes's `--version` prints for the running copy.
 final _installMethodPattern = RegExp(r'Install method: (\S+)');

@@ -6,6 +6,7 @@
 library;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/agent_worktree.dart';
@@ -13,7 +14,6 @@ import '../../domain/services/agent_worktree_registry.dart';
 import '../../domain/services/agent_worktree_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/ssh_service.dart';
-import '../../framework_material.dart';
 import 'terminal_overlay_focus.dart';
 
 /// Key of the confirm action in the removal dialog.

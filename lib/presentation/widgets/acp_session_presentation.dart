@@ -5,10 +5,11 @@
 /// already-in-memory identifiers, coarse status, and timestamps for display.
 library;
 
+import 'package:material_ui/material_ui.dart';
+
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/acp_updates.dart';
 import '../../domain/models/terminal_progress.dart';
-import '../../framework_material.dart';
 
 /// A short, mono status label plus a color role for an ACP connection status.
 @immutable

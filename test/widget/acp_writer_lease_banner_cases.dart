@@ -4,6 +4,7 @@ import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
@@ -12,13 +13,13 @@ import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_writer_lease_banner.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 
 final _now = DateTime(2026, 10, 9, 12);
@@ -452,13 +453,13 @@ void registerWidgetAcpWriterLeaseBannerTests() {
       await tester.pumpAndSettle();
       expect(find.byType(AcpWriterLeaseBanner), findsOneWidget);
 
-      await tester.tap(find.byTooltip('Search chat'));
+      await tester.tap(findTooltip('Search chat'));
       await tester.pumpAndSettle();
       expect(find.byType(AcpTranscriptSearchBar), findsOneWidget);
       expect(find.byType(AcpComposer), findsNothing);
       expect(find.byType(AcpWriterLeaseBanner), findsNothing);
 
-      await tester.tap(find.byTooltip('Close search'));
+      await tester.tap(findTooltip('Close search'));
       await tester.pumpAndSettle();
       expect(find.byType(AcpComposer), findsOneWidget);
       expect(find.byType(AcpWriterLeaseBanner), findsOneWidget);

@@ -1,7 +1,7 @@
 import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/swipe_snack_bar_messenger.dart';
-import 'package:monkeyssh/framework_material.dart';
 
 /// Registers tests from swipe_snack_bar_messenger_test.dart.
 void registerAppSwipeSnackBarMessengerTests() {

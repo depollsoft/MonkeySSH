@@ -1,13 +1,15 @@
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/services/remote_file_edit_session.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/screens/remote_text_editor_conflict.dart';
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
+
+import '../../helpers/tooltip_finder.dart';
 
 /// Records what the editor asked the host to do.
 class _FakeHost {
@@ -278,7 +280,7 @@ void registerPresentationScreensRemoteTextEditorConflictTests() {
         expect(_editorIsEditable(tester), isTrue);
 
         // The reloaded text is the new baseline: closing needs no prompt.
-        await tester.tap(find.byTooltip('Close editor'));
+        await tester.tap(findTooltip('Close editor'));
         await tester.pumpAndSettle();
         expect(find.text('Discard changes?'), findsNothing);
         expect(find.byType(RemoteTextEditorScreen), findsNothing);

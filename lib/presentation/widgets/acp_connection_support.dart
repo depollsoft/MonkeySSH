@@ -5,6 +5,7 @@ import 'package:collection/collection.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
@@ -13,15 +14,13 @@ import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/command_names.dart';
 import '../../domain/services/acp_concurrency_policy.dart';
+import '../../domain/services/acp_executable_probe.dart';
 import '../../domain/services/acp_launch_profile_service.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/monkeymux_acp_bridge_service.dart';
 import '../../domain/services/monkeymux_installer_service.dart';
-import '../../domain/services/ssh_exec_queue.dart';
 import '../../domain/services/ssh_service.dart';
-import '../../domain/services/windows_remote_powershell.dart';
-import '../../framework_material.dart';
 import 'acp_concurrency_choice.dart';
 import 'connection_attempt_dialog.dart';
 
@@ -59,105 +58,6 @@ Future<SshConnectionResult> ensureAcpHostConnection(
   return connectToHostWithProgressDialog(context, ref, host, forceNew: false);
 }
 
-const _acpExecutableProbeCacheTtl = Duration(seconds: 30);
-final _acpExecutableProbeCaches = Expando<_AcpExecutableProbeCache>(
-  'acp-executable-probe',
-);
-
-class _AcpExecutableProbeCache {
-  Map<String, String>? value;
-  DateTime? loadedAt;
-  Future<Map<String, String>>? pending;
-}
-
-Set<String> _allBuiltinAcpExecutableNames() => <String>{
-  for (final provider in acpBuiltinProviders) ...[
-    ...provider.executableProbe.candidateExecutableNames,
-    ...provider.executableProbe.requiredExecutableNames,
-    if (provider.adapterFallbackCommand case final fallback?)
-      fallback.executable,
-  ],
-};
-
-Map<String, String> _builtinAcpExecutableOverrideVariables() => {
-  for (final provider in acpBuiltinProviders)
-    ...provider.executableProbe.executableOverrideEnvironmentVariables,
-};
-
-Future<Map<String, String>> _loadAcpRemoteExecutables(
-  SshSession session,
-) async {
-  final cache = _acpExecutableProbeCaches[session] ??=
-      _AcpExecutableProbeCache();
-  final now = DateTime.now();
-  if (cache.value case final value?
-      when cache.loadedAt != null &&
-          now.difference(cache.loadedAt!) < _acpExecutableProbeCacheTtl) {
-    DiagnosticsLogService.instance.debug(
-      'acp.launch',
-      'executable_probe_cache_hit',
-      fields: {
-        'connectionId': session.connectionId,
-        'ageMs': now.difference(cache.loadedAt!).inMilliseconds,
-      },
-    );
-    return value;
-  }
-  if (cache.pending case final pending?) return pending;
-  final requested = _allBuiltinAcpExecutableNames();
-  final overrideVariables = _builtinAcpExecutableOverrideVariables();
-  final startedAt = DateTime.now();
-  final future = session.runQueuedExec(() async {
-    final command = session.remoteIsWindows
-        ? buildWindowsPowerShellCommand(
-            buildMonkeyMuxAcpWindowsExecutableProbeScript(
-              requested,
-              overrideVariables: overrideVariables,
-            ),
-          )
-        : buildMonkeyMuxAcpExecutableProbeCommand(
-            requested,
-            overrideVariables: overrideVariables,
-          );
-    SSHSession? shell;
-    try {
-      shell = await session.execute(command);
-      shell.stderr.drain<void>().ignore();
-      final output = await utf8.decodeStream(shell.stdout);
-      await shell.done;
-      return parseMonkeyMuxAcpExecutableProbeOutput(
-        output,
-        requested,
-        dependencyNames: {
-          for (final provider in acpBuiltinProviders)
-            ...provider.executableProbe.requiredExecutableNames,
-        },
-      );
-    } finally {
-      shell?.close();
-    }
-  }, priority: SshExecPriority.low);
-  cache.pending = future;
-  try {
-    final value = await future;
-    cache
-      ..value = value
-      ..loadedAt = DateTime.now();
-    DiagnosticsLogService.instance.debug(
-      'acp.launch',
-      'executable_probe_complete',
-      fields: {
-        'connectionId': session.connectionId,
-        'durationMs': DateTime.now().difference(startedAt).inMilliseconds,
-        'matchCount': value.length,
-      },
-    );
-    return value;
-  } finally {
-    cache.pending = null;
-  }
-}
-
 /// Returns the terminal sign-in command for [providerId], if the provider is
 /// a built-in that advertises one.
 AcpLaunchCommand? acpTerminalAuthCommandFor(String providerId) =>
@@ -188,7 +88,7 @@ Future<AcpLaunchCommand?> resolveAcpTerminalAuthCommand({
     return command;
   }
   try {
-    final found = await _loadAcpRemoteExecutables(session);
+    final found = await loadAcpRemoteExecutables(session);
     for (final candidate in candidates) {
       if (found.containsKey(candidate)) {
         return AcpLaunchCommand(
@@ -239,7 +139,7 @@ Future<AcpLaunchCommand?> copyAcpTerminalAuthCommand(
 /// the same deduplicated probe if the user acts before it completes.
 Future<void> prewarmAcpRemoteExecutables(SshSession session) async {
   try {
-    await _loadAcpRemoteExecutables(session);
+    await loadAcpRemoteExecutables(session);
   } on Object {
     // Launch performs the normal checked probe and surfaces any real failure.
   }
@@ -260,64 +160,75 @@ resolveAcpRemoteProviderLaunch({
   bool startInYoloMode = false,
   ValueChanged<AcpLaunchProfile>? onProfileSelected,
 }) async {
-  final found = await _loadAcpRemoteExecutables(session);
-
-  if (!context.mounted) return null;
-  final missing = provider.executableProbe.requiredExecutableNames
-      .where((name) => !found.containsKey(name))
-      .toList();
-  if (missing.isNotEmpty) {
-    await showDialog<void>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text('${provider.label} unavailable'),
-        content: Text(
-          'Install ${missing.join(', ')} on this host before starting ${provider.label} native chat.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('OK'),
-          ),
-        ],
-      ),
-    );
-    return null;
-  }
-  for (final candidate in provider.executableProbe.candidateExecutableNames) {
-    final executable = found[candidate];
-    if (executable != null) {
-      final status = await _checkAcpSupport(session, provider, executable);
-      if (status == AcpSupportStatus.missing) {
-        if (!context.mounted ||
-            !await _confirmAcpSupportInstall(context, provider) ||
-            !context.mounted ||
-            !await _installAcpSupport(context, session, provider, executable)) {
-          return null;
-        }
-      }
-      if (!context.mounted) return null;
-      final resolved = AcpLaunchCommand(
-        executable: executable,
-        arguments: provider.launchCommand.arguments,
-      );
-      final profiled = await resolveAcpLaunchProfile(
-        context: context,
-        session: session,
-        provider: provider,
-        resolvedCommand: resolved,
-        onProfileSelected: onProfileSelected,
-      );
-      if (profiled == null) return null;
-      return (
-        override: applyAcpAgentLaunchSettings(
-          provider: provider,
-          command: profiled,
-          startInYoloMode: startInYoloMode,
-        ),
-        terminal: false,
-      );
+  String? unavailableReason;
+  final Map<String, String> found;
+  Iterable<String> candidates = const [];
+  if (provider.id == AcpBuiltinProviderIds.antigravity) {
+    found = const {};
+    try {
+      candidates = [await resolveAntigravityAcpExecutable(session)];
+    } on AntigravityAcpUnavailable catch (error) {
+      unavailableReason = error.message;
     }
+  } else {
+    found = await loadAcpRemoteExecutables(session);
+    if (!context.mounted) return null;
+    final missing = provider.executableProbe.requiredExecutableNames
+        .where((name) => !found.containsKey(name))
+        .toList();
+    if (missing.isNotEmpty) {
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text('${provider.label} unavailable'),
+          content: Text(
+            'Install ${missing.join(', ')} on this host before starting ${provider.label} native chat.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
+      return null;
+    }
+    candidates = provider.executableProbe.candidateExecutableNames
+        .map((name) => found[name])
+        .nonNulls;
+  }
+  for (final executable in candidates) {
+    final status = await _checkAcpSupport(session, provider, executable);
+    if (status == AcpSupportStatus.missing) {
+      if (!context.mounted ||
+          !await _confirmAcpSupportInstall(context, provider) ||
+          !context.mounted ||
+          !await _installAcpSupport(context, session, provider, executable)) {
+        return null;
+      }
+    }
+    if (!context.mounted) return null;
+    final resolved = AcpLaunchCommand(
+      executable: executable,
+      arguments: provider.launchCommand.arguments,
+    );
+    final profiled = await resolveAcpLaunchProfile(
+      context: context,
+      session: session,
+      provider: provider,
+      resolvedCommand: resolved,
+      onProfileSelected: onProfileSelected,
+    );
+    if (profiled == null) return null;
+    return (
+      override: applyAcpAgentLaunchSettings(
+        provider: provider,
+        command: profiled,
+        startInYoloMode: startInYoloMode,
+      ),
+      terminal: false,
+    );
   }
 
   final fallback = provider.adapterFallbackCommand;
@@ -343,7 +254,7 @@ resolveAcpRemoteProviderLaunch({
         fallbackOverride != null
             ? 'The ACP adapter is not installed. MonkeySSH can run the pinned adapter with npx:\n\n${fallback!.argv.join(' ')}'
             : fallback == null
-            ? 'The native provider executable is not available in this host’s interactive shell.'
+            ? unavailableReason ?? 'The native provider executable is not available in this host’s interactive shell.'
             : 'The ACP adapter is not installed and npx is unavailable on this host.',
       ),
       actions: [
@@ -371,54 +282,8 @@ resolveAcpRemoteProviderLaunch({
   };
 }
 
-const _acpSupportCheckTimeout = Duration(seconds: 30);
 const _acpSupportInstallTimeout = Duration(minutes: 10);
 final _acpSupportedExecutables = Expando<Set<String>>('acp-supported');
-
-/// Runs [command] in the exec queue, bounded by one [timeout] from opening
-/// the channel to its exit, and returns stdout, all output, and the exit
-/// status.
-Future<({String stdout, String output, int? exitCode})> _runAcpSupportCommand(
-  SshSession session,
-  String command,
-  Duration timeout,
-) => session.runQueuedExec(() async {
-  // Opening is bounded too: a stalled connection must not hold the launch,
-  // and a channel that opens after the deadline is destroyed.
-  final deadline = DateTime.now().add(timeout);
-  final shell = await openSshExec(session.execute(command), timeout);
-  var finished = false;
-  try {
-    final stdout = StringBuffer();
-    final output = StringBuffer();
-    // Time out inside the queued exec so a hung command frees its channel
-    // before the queue slot is released.
-    await Future.wait<void>([
-      shell.stdout.cast<List<int>>().transform(utf8.decoder).forEach((chunk) {
-        stdout.write(chunk);
-        output.write(chunk);
-      }),
-      shell.stderr
-          .cast<List<int>>()
-          .transform(utf8.decoder)
-          .forEach(output.write),
-      shell.done,
-    ]).timeout(deadline.difference(DateTime.now()));
-    finished = true;
-    return (
-      stdout: stdout.toString(),
-      output: output.toString(),
-      exitCode: shell.exitCode,
-    );
-  } finally {
-    if (finished) {
-      shell.close();
-    } else {
-      // close() only sends EOF, which a hung command can ignore.
-      await closeAbandonedSshExec(shell);
-    }
-  }
-});
 
 /// Runs [provider]'s support check against [executable].
 ///
@@ -436,14 +301,14 @@ Future<AcpSupportStatus> _checkAcpSupport(
   if (supported.contains(executable)) return AcpSupportStatus.supported;
   final startedAt = DateTime.now();
   try {
-    final result = await _runAcpSupportCommand(
+    final result = await runAcpSupportCommand(
       session,
       buildAcpSupportCheckCommand(
         check,
         executable,
         isWindows: session.remoteIsWindows,
       ),
-      _acpSupportCheckTimeout,
+      acpSupportCheckTimeout,
     );
     final status = parseAcpSupportCheckOutput(result.stdout);
     if (status == AcpSupportStatus.supported) supported.add(executable);
@@ -537,7 +402,7 @@ Future<bool> _installAcpSupport(
   final startedAt = DateTime.now();
   String? failure;
   try {
-    final result = await _runAcpSupportCommand(
+    final result = await runAcpSupportCommand(
       session,
       buildAcpSupportRepairCommand(
         provider.supportCheck!,

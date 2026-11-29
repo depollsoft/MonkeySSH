@@ -1,5 +1,6 @@
+import 'package:material_ui/material_ui.dart';
+
 import '../../app/theme.dart';
-import '../../framework_material.dart';
 
 /// Supplies the monospace face used by native-agent machine content.
 ///

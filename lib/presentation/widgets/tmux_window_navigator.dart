@@ -4,6 +4,7 @@ import 'dart:ui' show SemanticsRole;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_provider.dart';
@@ -25,7 +26,6 @@ import '../../domain/services/ssh_error_policy.dart';
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/telemetry_service.dart';
 import '../../domain/services/tmux_service.dart';
-import '../../framework_material.dart';
 import '../shortcuts/app_shortcuts.dart';
 import 'acp_mux_window_status_badge.dart';
 import 'acp_native_badge.dart';

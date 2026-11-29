@@ -1,6 +1,6 @@
 import 'package:flutter/semantics.dart';
 
-import '../../framework_material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Progress of a paste upload (clipboard image, picked media, or files) that
 /// the terminal screen is pushing over SFTP before pasting the remote paths.

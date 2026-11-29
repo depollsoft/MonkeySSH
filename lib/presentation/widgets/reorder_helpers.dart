@@ -1,6 +1,6 @@
 import 'dart:collection';
 
-import '../../framework_material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Reorders visible items within the full ordered list while preserving hidden ones.
 ///

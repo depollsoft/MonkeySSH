@@ -1,7 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/services/acp_launch_profile_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
 
 void registerAcpLaunchProfilePickerTests() {
@@ -47,6 +47,24 @@ void registerAcpLaunchProfilePickerTests() {
       expect(hermes.arguments, ['--profile', 'work', '--yolo', 'acp']);
       expect(
         isApprovedAcpBuiltinLaunchOverride(acpHermesProvider, hermes),
+        isTrue,
+      );
+
+      final antigravity = applyAcpAgentLaunchSettings(
+        provider: acpAntigravityProvider,
+        command: AcpLaunchCommand(
+          executable: '/bin/agy',
+          arguments: const ['acp'],
+        ),
+        startInYoloMode: true,
+      );
+      expect(antigravity.argv, [
+        '/bin/agy',
+        '--dangerously-skip-permissions',
+        'acp',
+      ]);
+      expect(
+        isApprovedAcpBuiltinLaunchOverride(acpAntigravityProvider, antigravity),
         isTrue,
       );
 
@@ -121,7 +139,6 @@ void registerAcpLaunchProfilePickerTests() {
       for (final provider in [
         acpClaudeAgentProvider,
         acpCodexProvider,
-        acpAntigravityProvider,
         acpPiProvider,
       ]) {
         final adapter = AcpLaunchCommand(

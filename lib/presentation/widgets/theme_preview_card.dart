@@ -1,5 +1,6 @@
+import 'package:material_ui/material_ui.dart';
+
 import '../../domain/models/terminal_theme.dart';
-import '../../framework_material.dart';
 
 /// A visual preview card showing a terminal theme.
 ///

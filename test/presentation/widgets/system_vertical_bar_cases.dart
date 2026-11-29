@@ -1,14 +1,16 @@
 import 'dart:async';
 
+import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart';
-import 'package:monkeyssh/framework_cupertino.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
+
+import '../../helpers/tooltip_finder.dart';
 
 // iPhone Duo's outer display, as the iOS 27.1 simulator reports it: a vertical
 // bar down the right edge whose item column starts below the status cluster
@@ -271,16 +273,16 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
         final back = tester.getRect(find.byType(BackButton));
         expect(back.top, 174);
         expect(back.center.dx, _bar.itemColumn.center.dx);
-        final favorite = tester.getRect(find.byTooltip('Favorite'));
+        final favorite = tester.getRect(findTooltip('Favorite'));
         expect(favorite.bottom, 644);
 
-        await tester.tap(find.byTooltip('Favorite'));
+        await tester.tap(findTooltip('Favorite'));
         expect(saved, 1);
 
         await tester.tap(find.byType(BackButton));
         await tester.pumpAndSettle();
         expect(find.text('Edit Host'), findsNothing);
-        expect(find.byTooltip('Favorite'), findsNothing);
+        expect(findTooltip('Favorite'), findsNothing);
       });
 
       testWidgets('gathers the actions it has no room for into a menu', (
@@ -331,9 +333,9 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
         // Two keys fit: Back, and a menu holding every action, with the
         // popup's items set apart at its end.
         expect(find.byType(BackButton), findsOneWidget);
-        expect(find.byTooltip('Search chat'), findsNothing);
-        expect(find.byTooltip('Chat options'), findsNothing);
-        await tester.tap(find.byTooltip('Show menu'));
+        expect(findTooltip('Search chat'), findsNothing);
+        expect(findTooltip('Chat options'), findsNothing);
+        await tester.tap(findTooltip('Show menu'));
         await tester.pumpAndSettle();
         for (final name in ['Search chat', 'Windows', 'Save', 'Export chat']) {
           expect(find.text(name), findsOneWidget, reason: name);
@@ -364,7 +366,7 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
         await tester.pumpAndSettle();
         expect(pressed, ['Windows']);
 
-        await tester.tap(find.byTooltip('Show menu'));
+        await tester.tap(findTooltip('Show menu'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Export chat'));
         await tester.pumpAndSettle();
@@ -392,7 +394,7 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
         );
         await tester.tap(find.text('open'));
         await tester.pumpAndSettle();
-        await tester.tap(find.byTooltip('Show menu'));
+        await tester.tap(findTooltip('Show menu'));
         await tester.pumpAndSettle();
 
         final panel = tester.getRect(
@@ -464,10 +466,10 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
         // Back, one menu key, and the action nearest the thumb: never a second
         // key that looks and reads the same as the menu key.
         expect(find.byType(BackButton), findsOneWidget);
-        expect(find.byTooltip('Show menu'), findsOneWidget);
+        expect(findTooltip('Show menu'), findsOneWidget);
         expect(find.byType(PopupMenuButton<_ChatAction>), findsNothing);
-        expect(find.byTooltip('MonkeyMux windows'), findsOneWidget);
-        await tester.tap(find.byTooltip('Show menu'));
+        expect(findTooltip('MonkeyMux windows'), findsOneWidget);
+        await tester.tap(findTooltip('Show menu'));
         await tester.pumpAndSettle();
         expect(find.text('Search chat'), findsOneWidget);
         await tester.tap(find.text('Export chat'));
@@ -498,7 +500,7 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
         );
         await tester.tap(find.text('open'));
         await tester.pumpAndSettle();
-        await tester.tap(find.byTooltip('Show menu'));
+        await tester.tap(findTooltip('Show menu'));
         await tester.pumpAndSettle();
 
         final colorScheme = Theme.of(tester.element(find.text('Agent')))
@@ -640,7 +642,7 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
 
         // A full-screen dialog has no edge swipe, so Close stays in reach.
         expect(find.byType(CloseButton), findsNothing);
-        await tester.tap(find.byTooltip('Show menu'));
+        await tester.tap(findTooltip('Show menu'));
         await tester.pumpAndSettle();
         expect(find.text('Save'), findsOneWidget);
         await tester.tap(find.text('Close'));
@@ -696,10 +698,10 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
         final appBar = find.byType(AppBar);
         expect(find.byType(VerticalBarRail), findsNothing);
         expect(
-          find.descendant(of: appBar, matching: find.byTooltip('Save')),
+          find.descendant(of: appBar, matching: findTooltip('Save')),
           findsOneWidget,
         );
-        await tester.tap(find.byTooltip('Save'));
+        await tester.tap(findTooltip('Save'));
         expect(saved, 1);
         await tester.tap(
           find.descendant(of: appBar, matching: find.byType(CloseButton)),
@@ -717,7 +719,7 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
 
         final appBar = find.byType(AppBar);
         expect(
-          find.descendant(of: appBar, matching: find.byTooltip('Favorite')),
+          find.descendant(of: appBar, matching: findTooltip('Favorite')),
           findsOneWidget,
         );
         expect(
@@ -783,7 +785,7 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
         // The page is still sliding in, and the rail already takes taps.
         final route = ModalRoute.of(tester.element(find.text('Agent')))!;
         expect(route.animation!.value, lessThan(1));
-        await tester.tap(find.byTooltip('Favorite'));
+        await tester.tap(findTooltip('Favorite'));
         expect(favorites, 1);
         await tester.pumpAndSettle();
 

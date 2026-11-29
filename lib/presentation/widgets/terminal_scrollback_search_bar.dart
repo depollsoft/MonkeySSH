@@ -2,10 +2,10 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:xterm/xterm.dart' show TerminalKey;
 
 import '../../app/theme.dart';
-import '../../framework_material.dart';
 import 'terminal_menu_style.dart';
 import 'terminal_scrollback_search.dart';
 
@@ -566,6 +566,7 @@ class _SearchOptionsButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => MenuAnchor(
+    childFocusNode: TerminalMenuStyles.anchorFocusNode,
     style: TerminalMenuStyles.menuStyle(context),
     onClose: onClose,
     menuChildren: [

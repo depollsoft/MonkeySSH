@@ -5,11 +5,11 @@ import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
 
 import '../../helpers/mock_ssh_exec_session.dart';
@@ -69,6 +69,116 @@ void registerAcpConnectionSupportTests() {
             );
             expect(command?.argv, [executable, 'auth', 'login']);
             expect(probes, 1);
+          },
+        );
+      }
+    }
+    for (final windows in [false, true]) {
+      for (final (installed, native) in [
+        (true, true),
+        (true, false),
+        (false, false),
+      ]) {
+        testWidgets(
+          'Antigravity requires built-in ACP: windows=$windows installed=$installed native=$native',
+          (tester) async {
+            var failNextProbe = native;
+            final executable = windows ? 'antigravity-cli' : 'agy';
+            final client = MockSshClient();
+            when(() => client.remoteVersion).thenReturn(
+              windows
+                  ? 'SSH-2.0-OpenSSH_for_Windows_9.5'
+                  : 'SSH-2.0-OpenSSH_9.6',
+            );
+            final prefix = windows ? 'C:/tools' : '/opt/tools';
+            when(
+              () => client.execute(any(), pty: any(named: 'pty')),
+            ).thenAnswer((call) async {
+              final command = decodeEncodedPowerShell(
+                call.positionalArguments.single as String,
+              );
+              final help = command.contains('--help');
+              if (help && failNextProbe) {
+                failNextProbe = false;
+                throw TimeoutException('test probe timed out');
+              }
+              final channel = MockSSHSession();
+              Stream<Uint8List> output(String text) =>
+                  Stream.value(Uint8List.fromList(utf8.encode(text)));
+              when(() => channel.stdout).thenAnswer(
+                (_) => output(
+                  help
+                      ? ''
+                      : '${installed ? '$executable\u001f$prefix/$executable\n' : ''}'
+                            'npx\u001f$prefix/npx\nagy-acp\u001f$prefix/agy-acp\n',
+                ),
+              );
+              // agy prints its subcommand list to stderr.
+              when(() => channel.stderr).thenAnswer(
+                (_) => output(
+                  help
+                      ? 'Available subcommands:\n  help   Show help\n${native ? '  acp    Start the ACP server\n' : ''}'
+                      : '',
+                ),
+              );
+              when(() => channel.done).thenAnswer((_) async {});
+              when(() => channel.exitCode).thenReturn(0);
+              when(channel.close).thenReturn(null);
+              return channel;
+            });
+            final session = SshSession(
+              connectionId: 95,
+              hostId: 3,
+              client: client,
+              config: const SshConnectionConfig(
+                hostname: 'example.test',
+                port: 22,
+                username: 'dev',
+              ),
+            );
+            await tester.pumpWidget(
+              const MaterialApp(home: Scaffold(body: SizedBox())),
+            );
+            Future<({AcpLaunchCommand? override, bool terminal})?>
+            launchChat() => resolveAcpRemoteProviderLaunch(
+              context: tester.element(find.byType(Scaffold)),
+              session: session,
+              provider: acpAntigravityProvider,
+              canUseTerminalCli: true,
+            );
+            if (native) {
+              final failed = launchChat();
+              await tester.pumpAndSettle();
+              expect(
+                find.textContaining('Could not check Antigravity CLI'),
+                findsOneWidget,
+              );
+              await tester.tap(find.text('Cancel'));
+              await tester.pumpAndSettle();
+              expect(await failed, isNull);
+            }
+            final launch = launchChat();
+            await tester.pumpAndSettle();
+            if (!native) {
+              expect(
+                find.textContaining('Install or update Antigravity CLI'),
+                findsOneWidget,
+              );
+              expect(find.text('Run adapter'), findsNothing);
+              await tester.tap(find.text('Cancel'));
+              await tester.pumpAndSettle();
+              expect(await launch, isNull);
+              return;
+            }
+            final command = (await launch)!.override!;
+            expect(command.argv, ['$prefix/$executable', 'acp']);
+            expect(
+              isApprovedAcpBuiltinLaunchOverride(
+                acpAntigravityProvider,
+                command,
+              ),
+              isTrue,
+            );
           },
         );
       }

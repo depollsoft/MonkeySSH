@@ -1,6 +1,6 @@
 import 'package:collection/collection.dart';
 
-import '../../framework_material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'terminal_theme.dart';
 

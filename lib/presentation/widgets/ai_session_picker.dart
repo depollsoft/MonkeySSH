@@ -1,10 +1,11 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:material_ui/material_ui.dart';
+
 import '../../app/theme.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
-import '../../framework_material.dart';
 import 'acp_session_presentation.dart';
 import 'agent_tool_icon.dart';
 import 'brand_empty_state.dart';

@@ -4,13 +4,15 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
 import 'package:monkeyssh/domain/services/acp_audio_clip_cache.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 import 'package:monkeyssh/presentation/widgets/acp_audio_player.dart';
 import 'package:video_player/video_player.dart';
+
+import '../helpers/tooltip_finder.dart';
 
 class FakeAcpAudioController extends ValueNotifier<VideoPlayerValue>
     implements VideoPlayerController {
@@ -139,7 +141,7 @@ void registerWidgetAcpAudioPlayerTests() {
 
       expect(find.text('Audio clip'), findsOneWidget);
       expect(find.text('MP3 · 1.2 MB'), findsOneWidget);
-      expect(find.byTooltip('Play audio clip'), findsOneWidget);
+      expect(findTooltip('Play audio clip'), findsOneWidget);
       expect(cache.acquired, 0);
       expect(find.bySemanticsLabel('Audio clip, MP3 · 1.2 MB'), findsOneWidget);
       semantics.dispose();
@@ -163,7 +165,7 @@ void registerWidgetAcpAudioPlayerTests() {
 
       expect(cache.acquired, 1);
       expect(controller.playCount, 1);
-      expect(find.byTooltip('Pause audio clip'), findsOneWidget);
+      expect(findTooltip('Pause audio clip'), findsOneWidget);
       expect(find.text('0:00 / 1:03'), findsOneWidget);
       expect(find.byKey(const ValueKey('acp-audio-seek')), findsOneWidget);
 
@@ -174,7 +176,7 @@ void registerWidgetAcpAudioPlayerTests() {
       await tester.tap(_toggle());
       await tester.pump();
       expect(controller.pauseCount, 1);
-      expect(find.byTooltip('Play audio clip'), findsOneWidget);
+      expect(findTooltip('Play audio clip'), findsOneWidget);
     });
 
     testWidgets('scrubbing seeks once the drag ends', (tester) async {
@@ -283,9 +285,9 @@ void registerWidgetAcpAudioPlayerTests() {
       expect(find.text('WAV · Plays in another app'), findsOneWidget);
 
       // Android is the default test platform, so "open" is the share sheet.
-      await tester.tap(find.byTooltip('Share audio clip'));
+      await tester.tap(findTooltip('Share audio clip'));
       await tester.pump();
-      await tester.tap(find.byTooltip('Save audio clip'));
+      await tester.tap(findTooltip('Save audio clip'));
       await tester.pump();
 
       expect(opened.single.mimeType, 'audio/wav');
@@ -315,7 +317,7 @@ void registerWidgetAcpAudioPlayerTests() {
       expect(find.textContaining('Can’t play here'), findsOneWidget);
       expect(find.byIcon(Icons.error_outline), findsOneWidget);
       expect(controller.disposed, isTrue);
-      await tester.tap(find.byTooltip('Save audio clip'));
+      await tester.tap(findTooltip('Save audio clip'));
       await tester.pump();
       expect(saved.single.fileName, 'audio-clip.ogg');
     });
@@ -338,7 +340,7 @@ void registerWidgetAcpAudioPlayerTests() {
 
       expect(find.textContaining('Couldn’t decode this clip'), findsOneWidget);
       expect(_toggle(), findsNothing);
-      expect(find.byTooltip('Save audio clip'), findsNothing);
+      expect(findTooltip('Save audio clip'), findsNothing);
     });
 
     testWidgets('shows a placeholder for clips above the playback cap', (
@@ -360,7 +362,7 @@ void registerWidgetAcpAudioPlayerTests() {
         findsOneWidget,
       );
       expect(_toggle(), findsNothing);
-      expect(find.byTooltip('Save audio clip'), findsNothing);
+      expect(findTooltip('Save audio clip'), findsNothing);
     });
 
     test('playback support follows the video_player platform matrix', () {

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:xterm/xterm.dart';
 
 import 'app/agent_signature_prompt.dart';
@@ -21,7 +22,6 @@ import 'domain/services/push/push_background_message.dart';
 import 'domain/services/settings_service.dart';
 import 'domain/services/ssh_error_policy.dart';
 import 'domain/services/telemetry_service.dart';
-import 'framework_material.dart';
 import 'presentation/widgets/terminal_scrollback_export.dart';
 
 /// Entry point for the MonkeySSH client.

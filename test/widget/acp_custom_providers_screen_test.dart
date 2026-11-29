@@ -6,12 +6,14 @@ import 'package:drift/native.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/screens/acp_custom_providers_screen.dart';
+
+import '../helpers/tooltip_finder.dart';
 
 Future<AcpCustomProviderService> _pump(
   WidgetTester tester,
@@ -442,7 +444,7 @@ void main() {
     });
     await _pump(tester, db);
 
-    await tester.tap(find.byTooltip('More actions'));
+    await tester.tap(findTooltip('More actions'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Export all'));
     await tester.pumpAndSettle();
@@ -470,7 +472,7 @@ void main() {
 
     await tester.tap(find.text('Goose'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Delete'));
+    await tester.tap(findTooltip('Delete'));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
     await tester.pumpAndSettle();

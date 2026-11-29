@@ -3,10 +3,10 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as path;
 
 import '../../domain/services/remote_file_service.dart';
-import '../../framework_material.dart';
 
 /// Largest file the SFTP browser will preview inline.
 const maxSftpPreviewBytes = 10 * 1024 * 1024;

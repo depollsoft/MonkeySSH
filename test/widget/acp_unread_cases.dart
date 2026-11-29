@@ -5,6 +5,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
@@ -15,7 +16,6 @@ import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/controllers/acp_unread_tracker.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 import 'package:monkeyssh/presentation/models/acp_unread.dart';
@@ -25,6 +25,7 @@ import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_unread_digest_bar.dart';
 
+import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 
 class _MockSshService extends Mock implements SshService {}
@@ -232,7 +233,7 @@ void registerAcpUnreadWidgetTests() {
       final jump = find.byKey(const ValueKey('acp-unread-jump'));
       expect(tester.getSize(jump).height, greaterThanOrEqualTo(48));
       await tester.tap(jump);
-      await tester.tap(find.byTooltip('Dismiss'));
+      await tester.tap(findTooltip('Dismiss'));
       expect(jumped, isTrue);
       expect(dismissed, isTrue);
     });
@@ -257,7 +258,7 @@ void registerAcpUnreadWidgetTests() {
       );
       // The divider is at the top of what is loaded, so the action says so.
       expect(find.text('Top'), findsOneWidget);
-      expect(find.byTooltip('Jump to the oldest loaded message'), findsOne);
+      expect(findTooltip('Jump to the oldest loaded message'), findsOne);
     });
 
     Widget sizedBar(
@@ -306,7 +307,7 @@ void registerAcpUnreadWidgetTests() {
       expect(find.text('Jump'), findsNothing);
       final jump = find.byKey(const ValueKey('acp-unread-jump'));
       expect(tester.widget(jump), isA<IconButton>());
-      expect(find.byTooltip('Jump to first unread'), findsOneWidget);
+      expect(findTooltip('Jump to first unread'), findsOneWidget);
       expect(tester.getSize(jump).height, greaterThanOrEqualTo(48));
       final text = tester.getRect(
         find.byKey(const ValueKey('acp-unread-digest-text')),
@@ -362,7 +363,7 @@ void registerAcpUnreadWidgetTests() {
         greaterThanOrEqualTo(tester.getRect(text).bottom),
       );
       expect(
-        tester.getRect(find.byTooltip('Dismiss')).top,
+        tester.getRect(findTooltip('Dismiss')).top,
         greaterThanOrEqualTo(tester.getRect(text).bottom),
       );
     });
@@ -458,7 +459,7 @@ void registerAcpUnreadWidgetTests() {
       await tester.pumpAndSettle();
       expect(find.byType(AcpUnreadDigestBar), findsOneWidget);
       expect(find.text('unread since you left'), findsOneWidget);
-      await tester.tap(find.byTooltip('Dismiss'));
+      await tester.tap(findTooltip('Dismiss'));
       await tester.pumpAndSettle();
       expect(find.byType(AcpUnreadDigestBar), findsNothing);
       expect(find.text('unread since you left'), findsOneWidget);
@@ -631,7 +632,7 @@ void registerAcpUnreadWidgetTests() {
       );
       expect(_shownDigest(tester), 'Since you left: 1 request waiting');
       expect(find.byKey(const ValueKey('acp-unread-jump')), findsNothing);
-      final dismiss = tester.getSize(find.byTooltip('Dismiss'));
+      final dismiss = tester.getSize(findTooltip('Dismiss'));
       expect(dismiss.width, greaterThanOrEqualTo(48));
       expect(dismiss.height, greaterThanOrEqualTo(48));
     });
@@ -867,14 +868,14 @@ void registerAcpUnreadWidgetTests() {
       await tester.pumpAndSettle();
       expect(find.byType(AcpUnreadDigestBar), findsOneWidget);
 
-      await tester.tap(find.byTooltip('Search chat'));
+      await tester.tap(findTooltip('Search chat'));
       await tester.pumpAndSettle();
-      expect(find.byTooltip('Close search'), findsOneWidget);
+      expect(findTooltip('Close search'), findsOneWidget);
       expect(find.byType(AcpUnreadDigestBar), findsNothing);
       // Only the bar steps aside; the divider stays in the transcript.
       expect(find.text('unread since you left'), findsOneWidget);
 
-      await tester.tap(find.byTooltip('Close search'));
+      await tester.tap(findTooltip('Close search'));
       await tester.pumpAndSettle();
       expect(find.byType(AcpUnreadDigestBar), findsOneWidget);
     });

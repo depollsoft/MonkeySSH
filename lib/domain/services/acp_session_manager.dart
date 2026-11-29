@@ -29,6 +29,7 @@ import 'acp_bridge_connector.dart';
 import 'acp_client.dart';
 import 'acp_client_capability_service.dart';
 import 'acp_concurrency_policy.dart';
+import 'acp_executable_probe.dart';
 import 'acp_json_rpc_connection.dart';
 import 'acp_mcp_server_service.dart';
 import 'acp_provider_service.dart';
@@ -1381,6 +1382,38 @@ class AcpSessionManager {
 
   // ---- internal lifecycle ------------------------------------------------
 
+  // agy-acp kept its own session IDs in this host-side file. The CLI's
+  // built-in ACP server loads the conversation ID from the binding instead.
+  Future<String?> _antigravityResumeId(int hostId, String id) async {
+    try {
+      final binding = await _connector.resolveCapabilityBinding(hostId);
+      if (binding == null) return id;
+      final bytes = await binding.fileSystem.read(
+        '.agy-acp-state/sessions.json',
+        maxBytes: 4 * 1024 * 1024,
+      );
+      final Object? store = jsonDecode(utf8.decode(bytes));
+      if (store case {'sessions': final Map<String, Object?> sessions}) {
+        final entry = AcpJson.object(sessions[id]);
+        if (entry != null) {
+          // The old adapter assigned an ID before the first prompt. With no
+          // conversation yet, reopen that empty chat as a new native session.
+          if (entry.containsKey('conversationId') &&
+              entry['conversationId'] == null) {
+            return null;
+          }
+          final conversationId = AcpJson.identifier(entry, 'conversationId');
+          if (conversationId != null && conversationId.isNotEmpty) {
+            return conversationId;
+          }
+        }
+      }
+    } on Object {
+      // A host using native ACP may have no adapter state file.
+    }
+    return id;
+  }
+
   Future<AcpSessionLaunchResult> _startBridgeAndSession({
     required int hostId,
     required _ResolvedLaunch launch,
@@ -1392,6 +1425,14 @@ class AcpSessionManager {
     AcpAuthenticationChooser? chooseAuthentication,
   }) async {
     final startedAt = _clock();
+    final sessionId =
+        existingSessionId != null &&
+            launch.providerId == AcpBuiltinProviderIds.antigravity
+        ? await _antigravityResumeId(hostId, existingSessionId).timeout(
+            const AcpClientCapabilityLimits().fileTimeout,
+            onTimeout: () => existingSessionId,
+          )
+        : existingSessionId;
     MonkeyMuxAcpBridgeStartResult startResult;
     try {
       if (_disposed) throw const AcpConnectionClosedException();
@@ -1427,7 +1468,7 @@ class AcpSessionManager {
       launch: launch,
       bridgeId: startResult.bridgeId,
       cwd: cwd,
-      existingSessionId: existingSessionId,
+      existingSessionId: sessionId,
       confirmInstall: confirmInstall,
       chooseAuthentication: chooseAuthentication,
       startedBridge: true,
@@ -2098,6 +2139,15 @@ class AcpSessionManager {
       });
 
   AcpSessionError _mapBridgeError(Object error) {
+    if (error is AntigravityAcpUnavailable) {
+      return AcpSessionError(
+        kind: error.probeFailed
+            ? AcpSessionErrorKind.transport
+            : AcpSessionErrorKind.unsupportedCapability,
+        message: error.message,
+        retryable: error.probeFailed,
+      );
+    }
     if (error is MonkeyMuxInstallConfirmationRequiredException) {
       return const AcpSessionError(
         kind: AcpSessionErrorKind.bridgeUnavailable,

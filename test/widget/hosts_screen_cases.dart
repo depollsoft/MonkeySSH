@@ -6,6 +6,7 @@ import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
@@ -15,13 +16,13 @@ import 'package:monkeyssh/domain/services/home_screen_shortcut_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/socks_browser_store_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/hosts_screen.dart';
 import 'package:monkeyssh/presentation/widgets/brand_list_skeleton.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
+import '../helpers/tooltip_finder.dart';
 
 void _callReorderItemCallback(
   ReorderCallback? callback,
@@ -225,7 +226,7 @@ void registerWidgetHostsScreenTests() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.byTooltip('Reorder'), findsNWidgets(2));
+      expect(findTooltip('Reorder'), findsNWidgets(2));
 
       final list = tester.widget<ReorderableListView>(
         find.byType(ReorderableListView),
@@ -259,10 +260,10 @@ void registerWidgetHostsScreenTests() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.byTooltip('Host actions'), findsOneWidget);
+      expect(findTooltip('Host actions'), findsOneWidget);
       expect(find.byIcon(Icons.edit_outlined), findsNothing);
 
-      await tester.tap(find.byTooltip('Host actions'));
+      await tester.tap(findTooltip('Host actions'));
       await tester.pumpAndSettle();
 
       expect(find.text('Connect'), findsOneWidget);
@@ -304,7 +305,7 @@ void registerWidgetHostsScreenTests() {
       expect(find.text('switch to key login'), findsNothing);
       expect(find.byIcon(Icons.checklist_rounded), findsNothing);
 
-      await tester.tap(find.byTooltip('Host actions'));
+      await tester.tap(findTooltip('Host actions'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Setup Checklist'));
       await tester.pumpAndSettle();
@@ -391,7 +392,7 @@ void registerWidgetHostsScreenTests() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byTooltip('Host actions'));
+      await tester.tap(findTooltip('Host actions'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Delete'));
       await tester.pumpAndSettle();
