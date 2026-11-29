@@ -2208,10 +2208,15 @@ class SshService {
             );
           } on Object catch (error) {
             if (error is! Exception && error is! SSHError) rethrow;
+            // An attempt limited to what was left of the window ends on a
+            // timer, which has millisecond resolution and can fire a fraction
+            // of a millisecond before the stopwatch reaches the window. That
+            // sliver is not time for another attempt.
+            final left = reconnectAfterDropWindow - elapsed.elapsed;
             if (error is SshConnectionCancelledException ||
                 (jumpClient?.isClosed ?? false) ||
-                reconnectAfterDropWindow - elapsed.elapsed <=
-                    reconnectAfterDropRetryDelay) {
+                left <= reconnectAfterDropRetryDelay ||
+                left < const Duration(milliseconds: 1)) {
               rethrow;
             }
             DiagnosticsLogService.instance.info(
