@@ -17,6 +17,8 @@ final RegExp _dnsLabelPattern = RegExp(
   r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$',
 );
 final RegExp _ipv4LiteralPattern = RegExp(r'^\d{1,3}(?:\.\d{1,3}){3}$');
+final RegExp _leadingBomAndSpacePattern = RegExp(r'^\uFEFF?\s*');
+final RegExp _leadingSpacePattern = RegExp(r'\s*');
 final RegExp _headOpenTagPattern = RegExp(
   r'<head\b[^>]*>',
   caseSensitive: false,
@@ -188,28 +190,45 @@ String buildMcpUiCspHeader(McpUiCsp csp) {
 }
 
 /// Injects a `<meta http-equiv="Content-Security-Policy" ...>` tag into
-/// [guestHtml] as early in the document `<head>` as possible.
+/// [guestHtml] anchored strictly at document start so guest comments or
+/// pre-`<head>` tags cannot bypass CSP injection.
 String injectMcpUiCspIntoHtml(String guestHtml, McpUiCsp csp) {
   final policy = buildMcpUiCspHeader(csp);
   final metaTag =
       '<meta http-equiv="Content-Security-Policy" content="${_escapeHtmlAttribute(policy)}">';
 
-  final headMatch = _headOpenTagPattern.firstMatch(guestHtml);
+  // Only walk an optional anchored document-start prefix (BOM/whitespace,
+  // <!doctype ...>, <html ...>, <head ...>). Never scan past HTML comments
+  // (`<!--`) or executable tags such as `<script>`.
+  var cursor = _leadingBomAndSpacePattern.matchAsPrefix(guestHtml)?.end ?? 0;
+  var insertAt = cursor;
+  var matchedDocumentWrapper = false;
+
+  final doctypeMatch = _doctypePattern.matchAsPrefix(guestHtml, cursor);
+  if (doctypeMatch != null) {
+    matchedDocumentWrapper = true;
+    insertAt = doctypeMatch.end;
+    cursor =
+        _leadingSpacePattern.matchAsPrefix(guestHtml, insertAt)?.end ??
+        insertAt;
+  }
+
+  final htmlMatch = _htmlOpenTagPattern.matchAsPrefix(guestHtml, cursor);
+  if (htmlMatch != null) {
+    matchedDocumentWrapper = true;
+    insertAt = htmlMatch.end;
+    cursor =
+        _leadingSpacePattern.matchAsPrefix(guestHtml, insertAt)?.end ??
+        insertAt;
+  }
+
+  final headMatch = _headOpenTagPattern.matchAsPrefix(guestHtml, cursor);
   if (headMatch != null) {
     return '${guestHtml.substring(0, headMatch.end)}$metaTag${guestHtml.substring(headMatch.end)}';
   }
 
-  final htmlMatch = _htmlOpenTagPattern.firstMatch(guestHtml);
-  if (htmlMatch != null) {
-    return '${guestHtml.substring(0, htmlMatch.end)}<head>$metaTag</head>${guestHtml.substring(htmlMatch.end)}';
-  }
-
-  final doctypeMatch = _doctypePattern.firstMatch(guestHtml);
-  if (doctypeMatch != null) {
-    return '${guestHtml.substring(0, doctypeMatch.end)}<head>$metaTag</head>${guestHtml.substring(doctypeMatch.end)}';
-  }
-
-  return '$metaTag$guestHtml';
+  final injected = matchedDocumentWrapper ? '<head>$metaTag</head>' : metaTag;
+  return '${guestHtml.substring(0, insertAt)}$injected${guestHtml.substring(insertAt)}';
 }
 
 /// Builds the outer sandboxed host-shell HTML document that mounts [guestHtml]
@@ -234,6 +253,7 @@ String buildMcpUiHostShellHtml({
 <html>
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="connect-src 'none'; img-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
 <meta name="referrer" content="no-referrer">
 <style>
@@ -277,12 +297,15 @@ html, body {
     } catch (_) {}
   }
 
-  frame.addEventListener('load', function() {
+  function markFrameReady() {
+    if (frameLoaded) return;
     frameLoaded = true;
     while (pendingToGuest.length > 0) {
       deliverRaw(pendingToGuest.shift());
     }
-  });
+  }
+
+  frame.addEventListener('load', markFrameReady);
 
   window.$kMcpUiHostDeliverFunction = function(jsonText) {
     if (typeof jsonText !== 'string') return;
@@ -299,6 +322,7 @@ html, body {
     if (!frame || event.source !== frame.contentWindow) return;
     var data = event.data;
     if (!data || typeof data !== 'object') return;
+    markFrameReady();
     var serialized;
     try {
       serialized = JSON.stringify(data);
@@ -353,6 +377,77 @@ bool isAllowedMcpUiTopLevelNavigation(String url, {String? initialBaseUrl}) {
       initialBaseUrl.isNotEmpty &&
       trimmed == initialBaseUrl) {
     return true;
+  }
+  return false;
+}
+
+/// Returns whether a subframe (iframe) WebView navigation to [url] should be
+/// allowed under [csp].
+///
+/// Only `about:blank`, `about:srcdoc`, and `https:` URLs whose host and port
+/// match an allowlisted origin in `sanitizeMcpUiCspDomains(csp.frameDomains)`
+/// (supporting exact host/port matches and `*.domain` subdomain wildcards) are
+/// permitted. All other URLs (`http:`, non-allowlisted `https:`, IP literals,
+/// `localhost`, `data:`, `javascript:`, `file:`, etc.) are blocked so an
+/// untrusted `srcdoc` iframe cannot self-navigate out of its CSP sandbox.
+bool isAllowedMcpUiSubframeNavigation(String url, McpUiCsp csp) {
+  if (url.isEmpty || url.length > 4096) return false;
+  for (var i = 0; i < url.length; i++) {
+    final code = url.codeUnitAt(i);
+    if (code < 0x20 || code == 0x7F) return false;
+  }
+  final trimmed = url.trim();
+  if (trimmed.isEmpty) return false;
+  if (trimmed.contains(' ')) return false;
+  final lower = trimmed.toLowerCase();
+  if (lower == 'about:blank' || lower == 'about:srcdoc') return true;
+
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null ||
+      uri.scheme.toLowerCase() != 'https' ||
+      !uri.hasAuthority ||
+      uri.userInfo.isNotEmpty ||
+      uri.host.isEmpty) {
+    return false;
+  }
+
+  final targetHost = uri.host.toLowerCase();
+  if (targetHost == 'localhost' ||
+      targetHost.endsWith('.localhost') ||
+      targetHost.contains(':') ||
+      _ipv4LiteralPattern.hasMatch(targetHost)) {
+    return false;
+  }
+  final targetLabels = targetHost.split('.');
+  if (targetLabels.length < 2) return false;
+  for (final label in targetLabels) {
+    if (!_dnsLabelPattern.hasMatch(label)) return false;
+  }
+  if (RegExp(r'^\d+$').hasMatch(targetLabels.last)) return false;
+
+  final targetPort = uri.hasPort ? uri.port : 443;
+  final allowedDomains = sanitizeMcpUiCspDomains(csp.frameDomains);
+  if (allowedDomains.isEmpty) return false;
+
+  for (final allowed in allowedDomains) {
+    // Sanitized entries always have the canonical form `https://<host>[:port]`.
+    final authority = allowed.substring('https://'.length);
+    var allowedHost = authority;
+    var allowedPort = 443;
+    final colonIndex = authority.lastIndexOf(':');
+    if (colonIndex >= 0) {
+      allowedHost = authority.substring(0, colonIndex);
+      allowedPort = int.parse(authority.substring(colonIndex + 1));
+    }
+    if (targetPort != allowedPort) continue;
+    if (allowedHost.startsWith('*.')) {
+      final suffix = allowedHost.substring(1); // `.example.com`
+      if (targetHost.endsWith(suffix) && targetHost.length > suffix.length) {
+        return true;
+      }
+    } else if (targetHost == allowedHost) {
+      return true;
+    }
   }
   return false;
 }
