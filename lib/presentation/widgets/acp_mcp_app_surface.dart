@@ -226,11 +226,24 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
       return;
     }
 
-    if (_payload == null && widget.attachment.inlineResource != null) {
-      _payload = widget.attachment.inlineResource;
-      _loadError = null;
-      _loading = false;
-      widget.onPayloadLoaded?.call(_payload!);
+    final inlineReplacement =
+        widget.attachment.inlineResource != null &&
+            widget.attachment.inlineResource !=
+                oldWidget.attachment.inlineResource
+        ? widget.attachment.inlineResource
+        : null;
+    final initialReplacement =
+        widget.initialPayload != null &&
+            widget.initialPayload != oldWidget.initialPayload
+        ? widget.initialPayload
+        : null;
+    final replacement =
+        inlineReplacement ??
+        initialReplacement ??
+        (_payload == null ? widget.attachment.inlineResource : null);
+    if (replacement != null && replacement != _payload) {
+      _reloadWithPayload(replacement);
+      return;
     }
 
     final bridge = _bridge;
@@ -253,6 +266,27 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
         bridge.sendToolCancelled();
       }
     }
+  }
+
+  void _reloadWithPayload(McpUiResourcePayload payload) {
+    final oldBridge = _bridge;
+    _bridge = null;
+    if (oldBridge != null) {
+      unawaited(oldBridge.teardown());
+      oldBridge.dispose();
+    }
+    _hostShellHtml = null;
+    _hostShellDarkTheme = null;
+    _pendingOutbound.clear();
+    _payload = payload;
+    _loadError = null;
+    _loading = false;
+    _loadGeneration++;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _payload == payload) {
+        widget.onPayloadLoaded?.call(payload);
+      }
+    });
   }
 
   void _resetForNewAttachment() {
@@ -863,6 +897,23 @@ class _AcpMcpAppSheetState extends State<AcpMcpAppSheet> {
   void initState() {
     super.initState();
     _loadedPayload = widget.initialPayload ?? widget.attachment.inlineResource;
+  }
+
+  @override
+  void didUpdateWidget(covariant AcpMcpAppSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.attachment.id != widget.attachment.id ||
+        oldWidget.attachment.resourceUri != widget.attachment.resourceUri) {
+      _loadedPayload =
+          widget.initialPayload ?? widget.attachment.inlineResource;
+    } else if (widget.attachment.inlineResource != null &&
+        widget.attachment.inlineResource !=
+            oldWidget.attachment.inlineResource) {
+      _loadedPayload = widget.attachment.inlineResource;
+    } else if (widget.initialPayload != null &&
+        widget.initialPayload != oldWidget.initialPayload) {
+      _loadedPayload = widget.initialPayload;
+    }
   }
 
   String? get _inspectableSource {

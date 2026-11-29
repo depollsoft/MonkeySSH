@@ -19,16 +19,23 @@ final RegExp _dnsLabelPattern = RegExp(
 final RegExp _ipv4LiteralPattern = RegExp(r'^\d{1,3}(?:\.\d{1,3}){3}$');
 final RegExp _leadingBomAndSpacePattern = RegExp(r'^\uFEFF?\s*');
 final RegExp _leadingSpacePattern = RegExp(r'\s*');
+// Valid HTML5 start-tag attribute list: each attribute must be separated by
+// whitespace, with double-quoted, single-quoted, or strictly unquoted values
+// (forbidding quotes, `=`, `<`, `>`, and backticks inside unquoted values) so
+// malformed attributes like `<head x=a"><script ...>` fail closed and never
+// push CSP injection past executable markup.
+const String _htmlTagAttributePattern =
+    r'''(?:\s+[^\s"'<>/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*/?>''';
 final RegExp _headOpenTagPattern = RegExp(
-  r'''<head(?=[\s/>])(?:"[^"]*"|'[^']*'|[^>"'])*>''',
+  '<head$_htmlTagAttributePattern',
   caseSensitive: false,
 );
 final RegExp _htmlOpenTagPattern = RegExp(
-  r'''<html(?=[\s/>])(?:"[^"]*"|'[^']*'|[^>"'])*>''',
+  '<html$_htmlTagAttributePattern',
   caseSensitive: false,
 );
 final RegExp _doctypePattern = RegExp(
-  r'''<!doctype(?=\s)(?:"[^>"]*"|'[^>']*'|[^>"'])*>''',
+  r'''<!doctype(?:\s+(?:"[^>"]*"|'[^>']*'|[^\s>"']+))*\s*>''',
   caseSensitive: false,
 );
 

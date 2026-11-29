@@ -275,6 +275,44 @@ void main() {
         injectedCustom,
         startsWith('<meta http-equiv="Content-Security-Policy"'),
       );
+
+      // Quotes inside unquoted attribute values on <head>, <html>, and
+      // <!doctype> must fail closed before any executable markup.
+      for (final malformed in const <String>[
+        '<head x=a"><script src="https://evil.example/x.js"></script>">',
+        "<head x=a'><script src='https://evil.example/x.js'></script>'>",
+        '<html x=a"><script src="https://evil.example/x.js"></script>">',
+        "<html x=a'><script src='https://evil.example/x.js'></script>'>",
+        '<!doctype html x=a"><script src="https://evil.example/x.js"></script>">',
+      ]) {
+        final injected = injectMcpUiCspIntoHtml(
+          malformed,
+          const McpUiCsp.empty(),
+        );
+        expect(
+          injected,
+          startsWith('<meta http-equiv="Content-Security-Policy"'),
+          reason: 'Expected fail-closed prefix injection for $malformed',
+        );
+        expect(
+          injected.indexOf('<meta http-equiv="Content-Security-Policy"'),
+          lessThan(injected.indexOf('<script')),
+        );
+      }
+
+      // Valid unquoted + quoted attributes still match cleanly.
+      const validAttrs =
+          '<html lang=en data-x=">"><head dir=ltr data-y=\'ok\'><title>Ok</title></head></html>';
+      final injectedValid = injectMcpUiCspIntoHtml(
+        validAttrs,
+        const McpUiCsp.empty(),
+      );
+      const validHeadEnd =
+          '<html lang=en data-x=">"><head dir=ltr data-y=\'ok\'>'.length;
+      expect(
+        injectedValid.indexOf('<meta http-equiv="Content-Security-Policy"'),
+        validHeadEnd,
+      );
     });
 
     test('mounts guest HTML inside opaque-origin sandboxed iframe without allow-same-origin', () {

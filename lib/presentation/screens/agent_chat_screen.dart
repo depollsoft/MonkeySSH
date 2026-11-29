@@ -1133,7 +1133,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             arguments: arguments,
           ),
       sendMessage: (content) async {
-        await manager.prompt(_key, content);
+        await manager.promptWithMcpUiModelContext(_key, content);
       },
       updateModelContext: (appId, content, {title}) =>
           manager.updateMcpUiModelContext(_key, appId, content, title: title),

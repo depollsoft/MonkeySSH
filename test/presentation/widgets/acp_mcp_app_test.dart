@@ -1198,5 +1198,106 @@ void main() {
         expect(harness.mountCount, 0);
       },
     );
+
+    testWidgets(
+      'replacing attachment inlineResource refreshes AcpMcpAppCard cache and reloads expanded AcpMcpAppSurface',
+      (tester) async {
+        final harness = _FakeWebViewHarness();
+        String? inspectedSource;
+        final actions = AcpMcpAppActionsData(
+          isWebViewSupported: true,
+          webViewBuilder: harness.build,
+          inspectResourceText: (_, source) => inspectedSource = source,
+        );
+
+        final v1Payload = McpUiResourcePayload(
+          uri: 'ui://telemetry/metrics',
+          mimeType: kMcpUiHtmlMimeType,
+          kind: McpUiResourceKind.html,
+          html: '<!doctype html><html><body><h1>Version 1</h1></body></html>',
+          meta: McpUiResourceMeta(
+            csp: McpUiCsp(connectDomains: const ['https://v1.example.com']),
+          ),
+        );
+        final v2Payload = McpUiResourcePayload(
+          uri: 'ui://telemetry/metrics',
+          mimeType: kMcpUiHtmlMimeType,
+          kind: McpUiResourceKind.html,
+          html: '<!doctype html><html><body><h1>Version 2</h1></body></html>',
+          meta: McpUiResourceMeta(
+            csp: McpUiCsp(connectDomains: const ['https://v2.example.com']),
+          ),
+        );
+
+        final v1Attachment = McpUiAttachment(
+          id: 'att-same',
+          resourceUri: 'ui://telemetry/metrics',
+          title: 'Metrics Viewer',
+          inlineResource: v1Payload,
+        );
+        final v2Attachment = McpUiAttachment(
+          id: 'att-same',
+          resourceUri: 'ui://telemetry/metrics',
+          title: 'Metrics Viewer',
+          inlineResource: v2Payload,
+        );
+
+        await tester.pumpWidget(
+          _wrapApp(
+            actions: actions,
+            child: AcpMcpAppCard(attachment: v1Attachment),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Expand inline and complete handshake on v1.
+        await tester.tap(find.text('Show inline'));
+        await tester.pumpAndSettle();
+        expect(harness.lastConfig?.payload.html, contains('Version 1'));
+        expect(
+          harness.lastConfig?.hostShellHtml,
+          contains('connect-src https://v1.example.com'),
+        );
+        await harness.completeHandshake();
+        harness.hostMessages.clear();
+
+        // Update card with replacement inlineResource sharing the same id & URI.
+        await tester.pumpWidget(
+          _wrapApp(
+            actions: actions,
+            child: AcpMcpAppCard(attachment: v2Attachment),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Expanded surface must reload with v2 HTML and v2 CSP (not stale v1).
+        expect(harness.lastConfig?.payload.html, contains('Version 2'));
+        expect(harness.lastConfig?.hostShellHtml, contains('Version 2'));
+        expect(
+          harness.lastConfig?.hostShellHtml,
+          contains('connect-src https://v2.example.com'),
+        );
+        expect(
+          harness.lastConfig?.hostShellHtml,
+          isNot(contains('v1.example.com')),
+        );
+        // Old bridge was torn down when reloading the replacement payload.
+        expect(
+          harness.hostMessages.any(
+            (m) => m['method'] == 'ui/resource-teardown',
+          ),
+          isTrue,
+        );
+
+        // Reopening fullscreen and inspecting source must also reflect v2, not
+        // stale v1.
+        await tester.tap(find.text('Open'));
+        await tester.pumpAndSettle();
+        expect(harness.lastConfig?.payload.html, contains('Version 2'));
+        await tester.tap(find.byTooltip('Inspect source'));
+        await tester.pumpAndSettle();
+        expect(inspectedSource, contains('Version 2'));
+      },
+    );
   });
 }

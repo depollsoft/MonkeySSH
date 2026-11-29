@@ -554,6 +554,27 @@ void main() {
       expect(promptBlocks, hasLength(1));
       expect(promptBlocks.single.annotations?.audience, const ['assistant']);
 
+      // Direct MCP App prompts via promptWithMcpUiModelContext must prepend
+      // the session's active assistant-only model context blocks.
+      await manager.promptWithMcpUiModelContext(key, const [
+        AcpTextContent('Explain selection'),
+      ]);
+      final promptReq = transport.sentMessages.lastWhere(
+        (msg) => msg['method'] == 'session/prompt',
+      );
+      final sentPrompt =
+          (promptReq['params']! as Map<String, Object?>)['prompt']!
+              as List<Object?>;
+      expect(sentPrompt, hasLength(2));
+      final firstBlock = sentPrompt[0]! as Map<String, Object?>;
+      final secondBlock = sentPrompt[1]! as Map<String, Object?>;
+      expect(firstBlock['text'], 'selectedRow=3');
+      expect(
+        (firstBlock['annotations']! as Map<String, Object?>)['audience'],
+        const ['assistant'],
+      );
+      expect(secondBlock['text'], 'Explain selection');
+
       manager.clearMcpUiModelContext(key, 'app-1');
       expect(manager.mcpUiModelContexts(key), isEmpty);
       expect(manager.state.byKeyValue(key.value)!.mcpUiModelContexts, isEmpty);

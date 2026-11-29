@@ -886,6 +886,22 @@ class AcpSessionManager {
     ]);
   }
 
+  /// Sends [content] as a prompt on [key], prepending any active assistant-only
+  /// MCP UI model-context blocks stored for that session.
+  ///
+  /// Both the chat composer and MCP App `ui/message` callbacks route through
+  /// this entry point so app-triggered prompts include attached model context.
+  Future<AcpPromptResult> promptWithMcpUiModelContext(
+    AcpSessionKey key,
+    List<AcpContentBlock> content,
+  ) {
+    final mcpContextBlocks = mcpUiModelContextPromptBlocks(key);
+    final promptContent = mcpContextBlocks.isEmpty
+        ? content
+        : <AcpContentBlock>[...mcpContextBlocks, ...content];
+    return prompt(key, promptContent);
+  }
+
   bool _shouldHandleMcpUiEvent(
     _SessionController controller,
     McpUiToolEvent event,

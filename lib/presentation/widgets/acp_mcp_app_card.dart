@@ -72,8 +72,10 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
       _inlineExpanded = false;
       _inlineHeight = kMcpUiInlineDefaultHeight;
       _loadedPayload = widget.attachment.inlineResource;
-    } else if (_loadedPayload == null &&
-        widget.attachment.inlineResource != null) {
+    } else if (widget.attachment.inlineResource != null &&
+        (widget.attachment.inlineResource !=
+                oldWidget.attachment.inlineResource ||
+            _loadedPayload == null)) {
       _loadedPayload = widget.attachment.inlineResource;
     }
   }
