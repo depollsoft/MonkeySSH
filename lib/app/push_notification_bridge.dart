@@ -12,6 +12,7 @@ import '../domain/services/push/push_event.dart';
 import '../domain/services/push/push_messaging_gateway.dart';
 import '../domain/services/push/push_notification_service.dart';
 import '../domain/services/settings_service.dart';
+import '../domain/services/ssh_service.dart';
 import '../presentation/providers/push_page_focus.dart';
 import 'notification_navigation.dart';
 import 'router.dart';
@@ -68,6 +69,57 @@ String pushForegroundMessage(PushEventKind kind) => switch (kind) {
   PushEventKind.test => 'Test notification received. Push is working.',
 };
 
+/// Whether [focus], the page on screen, shows exactly what the push for
+/// [target] was about: its window, or its native chat.
+bool pushFocusShowsTarget(PushPageFocus focus, PushNavigationTarget target) {
+  if (target.kind == PushEventKind.test || focus.hostId != target.hostId) {
+    return false;
+  }
+  // A chat covers its page's terminal, whose window the page still names.
+  if (target.bridgeId != null || focus.bridgeId != null) {
+    final chat = pushNativeChat(focus.bridgeId, focus.acpSessionId);
+    return chat != null &&
+        chat.bridgeId == target.bridgeId &&
+        chat.sessionRef == target.acpSessionRef;
+  }
+  return target.hasWindow &&
+      focus.sessionName == target.sessionName &&
+      focus.windowId == target.windowId;
+}
+
+/// Whether [focus] shows what a notification the app raised itself was
+/// about, going by its tap [payload]. A tmux window is never matched: the
+/// page does not say which one it shows, and the window bar clears its bells.
+bool pushFocusShowsLocalNotification(PushPageFocus focus, String payload) {
+  if (AcpNotificationPayload.decode(payload) case final chat?) {
+    return chat.hostId == focus.hostId &&
+        chat.bridgeId == focus.bridgeId &&
+        chat.acpSessionId == focus.acpSessionId;
+  }
+  // A chat covers its page's terminal, whose window the page still names.
+  if (focus.bridgeId != null) return false;
+  if (TmuxAlertNotificationPayload.decode(payload) case final alert?) {
+    return alert.hostId == focus.hostId &&
+        alert.windowId != null &&
+        alert.windowId == focus.windowId &&
+        alert.tmuxSessionName == focus.sessionName;
+  }
+  if (TerminalNotificationPayload.decode(payload) case final notice?) {
+    if (notice.hostId != focus.hostId) return false;
+    // A plain shell has neither a session nor a window, only its connection.
+    if (notice.tmuxSessionName == null && notice.tmuxWindowId == null) {
+      return focus.sessionName == null &&
+          focus.windowId == null &&
+          notice.connectionId == focus.connectionId;
+    }
+    // Any connection to the session shows the same window.
+    return notice.tmuxWindowId != null &&
+        notice.tmuxWindowId == focus.windowId &&
+        notice.tmuxSessionName == focus.sessionName;
+  }
+  return false;
+}
+
 @immutable
 class _PushTap {
   const _PushTap(this.target);
@@ -75,8 +127,9 @@ class _PushTap {
   final PushNavigationTarget? target;
 }
 
-/// Wires Firebase push messages to navigation and reports app visibility to
-/// the push controller. Does nothing in builds without push support.
+/// Wires Firebase push messages to navigation, reports app visibility to the
+/// push controller, and removes notifications for what the user opens
+/// without tapping them. Builds without push support get only the last.
 class PushNotificationBridge extends ConsumerStatefulWidget {
   /// Creates the bridge around [child].
   const PushNotificationBridge({required this.child, super.key});
@@ -100,9 +153,20 @@ class _PushNotificationBridgeState
   GoRouter? _router;
   LocalKey? _focusPage;
   ProviderSubscription<PushPageFocus?>? _focus;
-  final _finishedNotices = <_FinishedTurnNotice>{};
+  final _notices = <_ViewableNotice>{};
   bool _active = false;
   bool _foreground = true;
+
+  /// The focus whose notifications were last removed, so a page rebuild
+  /// does not list them again.
+  PushPageFocus? _sweptFocus;
+  bool _sweeping = false;
+  bool _sweepAgain = false;
+
+  /// What each delivered push names, so one that stays in the list is opened
+  /// once. One that could not be read is tried again: the keychain or the
+  /// host list may only have been out of reach.
+  final _deliveredTargets = <String, PushNavigationTarget>{};
 
   /// Payloads of the taps already opened. When FCM started the process just
   /// before the tap, Android delivers that tap through both
@@ -126,14 +190,24 @@ class _PushNotificationBridgeState
   @override
   void initState() {
     super.initState();
-    if (!ref.read(pushNotificationsAvailableProvider)) return;
-    _active = true;
     _lifecycle = AppLifecycleListener(onStateChange: _handleLifecycle);
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     _foreground =
         lifecycle == null ||
         lifecycle == AppLifecycleState.resumed ||
         lifecycle == AppLifecycleState.inactive;
+    // The router is rebuilt on auth transitions, which happen while the app
+    // starts. Following only the first one left presence on a discarded
+    // router whose location stayed `/`, so no device ever reported watching
+    // a terminal and hosts pushed alerts for the window on screen.
+    _routerSubscription = ref.listenManual<GoRouter>(
+      routerProvider,
+      (previous, next) => _followRouter(next, report: previous != null),
+      fireImmediately: true,
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) => _reportVisibility());
+    if (!ref.read(pushNotificationsAvailableProvider)) return;
+    _active = true;
     // Builds the controller, which loads settings and starts host sync.
     ref.read(pushNotificationControllerProvider);
     final gateway = ref.read(pushMessagingGatewayProvider);
@@ -147,29 +221,19 @@ class _PushNotificationBridgeState
       (payload) => unawaited(_handleOpenedMessage(_localPushMessage(payload))),
     );
     unawaited(_handleLaunchPush(notifications));
-    // The router is rebuilt on auth transitions, which happen while the app
-    // starts. Following only the first one left presence on a discarded
-    // router whose location stayed `/`, so no device ever reported watching
-    // a terminal and hosts pushed alerts for the window on screen.
-    _routerSubscription = ref.listenManual<GoRouter>(
-      routerProvider,
-      (previous, next) => _followRouter(next, report: previous != null),
-      fireImmediately: true,
-    );
     _authSubscription = ref.listenManual<AuthState>(
       authStateProvider,
       (_, _) => _navigation.flush(),
     );
-    WidgetsBinding.instance.addPostFrameCallback((_) => _reportVisibility());
   }
 
   @override
   void dispose() {
+    _lifecycle?.dispose();
+    _routerSubscription?.close();
+    _focus?.close();
+    _router?.routerDelegate.removeListener(_reportVisibility);
     if (_active) {
-      _lifecycle?.dispose();
-      _routerSubscription?.close();
-      _focus?.close();
-      _router?.routerDelegate.removeListener(_reportVisibility);
       unawaited(_foregroundMessages?.cancel());
       unawaited(_openedMessages?.cancel());
       unawaited(_localPushTaps?.cancel());
@@ -196,10 +260,16 @@ class _PushNotificationBridgeState
       AppLifecycleState.paused ||
       AppLifecycleState.detached => false,
     };
-    if (foreground == _foreground) return;
+    // What arrived while the app was away, or under a system overlay, is
+    // listed again.
+    if (state == AppLifecycleState.resumed) _sweptFocus = null;
+    if (foreground == _foreground) {
+      _sweepViewedNotifications();
+      return;
+    }
     _foreground = foreground;
     _reportVisibility();
-    if (foreground) unawaited(_handleActivityPush());
+    if (foreground && _active) unawaited(_handleActivityPush());
   }
 
   /// Opens a push whose tap started a new activity on the running engine
@@ -243,6 +313,8 @@ class _PushNotificationBridgeState
               (_, _) => _reportVisibility(),
             );
     }
+    _sweepViewedNotifications();
+    if (!_active) return;
     final focus = _focus?.read();
     final connectionId =
         (focus?.hostId == hostId ? focus?.connectionId : null) ??
@@ -256,10 +328,98 @@ class _PushNotificationBridgeState
             : null,
         viewedConnectionId: _foreground && hostId != null ? connectionId : null,
       );
-    for (final notice in _finishedNotices) {
+    for (final notice in _notices) {
       if (_shouldSuppress(controller, notice.target)) {
         notice.value = true;
       }
+    }
+  }
+
+  /// The page the user is looking at, or null when the app is in the
+  /// background or shows neither a terminal nor a chat.
+  PushPageFocus? _viewedFocus() => _foreground ? _focus?.read() : null;
+
+  /// Removes the delivered notifications for the window or chat on screen:
+  /// the user has seen what they were about, so they need not tap them.
+  void _sweepViewedNotifications() {
+    final focus = _viewedFocus();
+    if (focus == null) {
+      _sweptFocus = null;
+      return;
+    }
+    if (focus == _sweptFocus) return;
+    if (_sweeping) {
+      _sweepAgain = true;
+      return;
+    }
+    _sweptFocus = focus;
+    _sweeping = true;
+    unawaited(
+      _removeViewedNotifications().whenComplete(() {
+        _sweeping = false;
+        if (!_sweepAgain || !mounted) return;
+        _sweepAgain = false;
+        _sweepViewedNotifications();
+      }),
+    );
+  }
+
+  Future<void> _removeViewedNotifications() async {
+    final notifications = ref.read(localNotificationServiceProvider);
+    try {
+      final delivered = await notifications.deliveredNotifications();
+      if (!mounted) return;
+      final pushes = {
+        for (final notification in delivered) ?notification.pushPayload,
+      };
+      _deliveredTargets.removeWhere((payload, _) => !pushes.contains(payload));
+      if (_active) {
+        final controller = ref.read(
+          pushNotificationControllerProvider.notifier,
+        );
+        for (final payload in pushes) {
+          if (_deliveredTargets.containsKey(payload)) continue;
+          final target = await controller.resolve(
+            PushRemoteMessage(data: {'v': '1', 'p': payload}),
+          );
+          if (!mounted) return;
+          if (target != null) _deliveredTargets[payload] = target;
+        }
+      }
+      // The user may have moved on while the pushes were opened.
+      final focus = _viewedFocus();
+      if (focus == null) return;
+      final viewed = [
+        for (final notification in delivered)
+          if (switch (notification) {
+            DeliveredNotification(:final String pushPayload) =>
+              switch (_deliveredTargets[pushPayload]) {
+                final target? => pushFocusShowsTarget(focus, target),
+                null => false,
+              },
+            DeliveredNotification(:final String payload) =>
+              pushFocusShowsLocalNotification(focus, payload),
+            _ => false,
+          })
+            notification,
+      ];
+      if (viewed.isEmpty) return;
+      final removed = await notifications.removeDeliveredNotifications(viewed);
+      if (!mounted) return;
+      // A program must not be told its notification still shows. Only for
+      // what was removed: one replaced meanwhile keeps its own expiry.
+      final closeTerminalNotification = ref.read(
+        terminalNotificationViewedHandlerProvider,
+      );
+      for (final notification in removed) {
+        if (TerminalNotificationPayload.decode(notification.payload)
+            case final notice?) {
+          closeTerminalNotification(notice);
+        }
+      }
+    } on Object {
+      // Best effort: what could not be removed stays until the user clears
+      // it.
     }
   }
 
@@ -267,8 +427,8 @@ class _PushNotificationBridgeState
     PushNotificationController controller,
     PushNavigationTarget target,
   ) {
-    final focus = _focus?.read();
-    if (_foreground && focus != null && target.kind != PushEventKind.test) {
+    final focus = _viewedFocus();
+    if (focus != null && target.kind != PushEventKind.test) {
       if (focus.hostId != target.hostId) return false;
       if (target.bridgeId != null ||
           (focus.bridgeId != null && target.kind != PushEventKind.alert)) {
@@ -280,6 +440,8 @@ class _PushNotificationBridgeState
       if (target.hasWindow &&
           focus.sessionName != null &&
           focus.windowId != null) {
+        // The window bar raises its own alert for another window of the
+        // session on screen.
         return focus.sessionName == target.sessionName &&
             (focus.windowId == target.windowId ||
                 target.kind == PushEventKind.alert);
@@ -361,12 +523,14 @@ class _PushNotificationBridgeState
     if (navigatorContext == null || !navigatorContext.mounted) return;
     final messenger = ScaffoldMessenger.maybeOf(navigatorContext);
     if (messenger == null) return;
-    final notice = target.kind == PushEventKind.finished
-        ? _FinishedTurnNotice(target)
-        : null;
+    // A test names nothing the user could open.
+    final notice = target.kind == PushEventKind.test
+        ? null
+        : _ViewableNotice(target);
     final snackBar = SnackBar(
       content: Text(pushForegroundMessage(target.kind)),
-      persist: notice == null ? null : false,
+      // A request waits for the user; a finished turn expires.
+      persist: target.kind == PushEventKind.finished ? false : null,
       action: target.kind == PushEventKind.test
           ? null
           : SnackBarAction(
@@ -378,11 +542,11 @@ class _PushNotificationBridgeState
       messenger.showSnackBar(snackBar);
       return;
     }
-    _finishedNotices.add(notice);
-    final bar = messenger.showSnackBar(_FinishedTurnSnackBar(notice, snackBar));
+    _notices.add(notice);
+    final bar = messenger.showSnackBar(_ViewableSnackBar(notice, snackBar));
     notice.close = bar.close;
     await bar.closed;
-    _finishedNotices.remove(notice);
+    _notices.remove(notice);
     notice
       ..close = null
       ..dispose();
@@ -392,35 +556,36 @@ class _PushNotificationBridgeState
   Widget build(BuildContext context) => widget.child;
 }
 
-/// Becomes true as soon as the user views the turn, even while its snackbar
-/// is queued behind another message.
-class _FinishedTurnNotice extends ValueNotifier<bool> {
-  _FinishedTurnNotice(this.target) : super(false);
+/// Becomes true as soon as the user views what the push was about, even
+/// while its snackbar is queued behind another message.
+class _ViewableNotice extends ValueNotifier<bool> {
+  _ViewableNotice(this.target) : super(false);
 
   final PushNavigationTarget target;
   VoidCallback? close;
 }
 
-class _FinishedTurnSnackBar extends SnackBar {
-  _FinishedTurnSnackBar(this.notice, this.bar, {super.key})
-    : super(content: bar.content, persist: false);
+class _ViewableSnackBar extends SnackBar {
+  // ScaffoldMessenger reads the timeout fields from the outer SnackBar.
+  _ViewableSnackBar(this.notice, this.bar, {super.key})
+    : super(content: bar.content, persist: bar.persist);
 
-  final _FinishedTurnNotice notice;
+  final _ViewableNotice notice;
   final SnackBar bar;
 
   @override
   SnackBar withAnimation(Animation<double> newAnimation, {Key? fallbackKey}) =>
-      _FinishedTurnSnackBar(
+      _ViewableSnackBar(
         notice,
         bar.withAnimation(newAnimation, fallbackKey: fallbackKey),
         key: fallbackKey,
       );
 
   @override
-  State<SnackBar> createState() => _FinishedTurnSnackBarState();
+  State<SnackBar> createState() => _ViewableSnackBarState();
 }
 
-class _FinishedTurnSnackBarState extends State<_FinishedTurnSnackBar> {
+class _ViewableSnackBarState extends State<_ViewableSnackBar> {
   @override
   Widget build(BuildContext context) => ValueListenableBuilder<bool>(
     valueListenable: widget.notice,
