@@ -10,6 +10,7 @@ import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
+import 'package:monkeyssh/domain/services/shell_quoting.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/terminal_connection_backend_service.dart';
@@ -155,6 +156,32 @@ String _listedFileLine(String path, {int mtime = 0}) => '$mtime\t$path';
 
 String _markedDiscoveryOutput(String stdout) =>
     '$stdout\n__flutty_agent_discovery_exec_done__:0\n';
+
+const _environmentCaptureMarker = '__flutty_agent_discovery_env__';
+
+/// The output of a completed login environment capture holding [variables].
+String _capturedEnvironment(Map<String, String> variables) => [
+  for (final MapEntry(:key, :value) in variables.entries)
+    '$_environmentCaptureMarker:$key=${base64Encode(utf8.encode(value))}',
+  '$_environmentCaptureMarker:done',
+].join('\n');
+
+/// An exec session that writes [stdout] and then stays open without a done
+/// marker, like a host that stopped answering.
+SSHSession _buildStalledExecSession({String stdout = ''}) {
+  final session = MockSessionWithChannel();
+  final stdoutController = StreamController<Uint8List>();
+  if (stdout.isNotEmpty) {
+    stdoutController.add(Uint8List.fromList(utf8.encode(stdout)));
+  }
+  when(() => session.stdout).thenAnswer((_) => stdoutController.stream);
+  when(() => session.stderr).thenAnswer((_) => const Stream<Uint8List>.empty());
+  when(() => session.write(any())).thenAnswer(_ignoreInvocation);
+  when(session.close).thenAnswer((_) {
+    if (!stdoutController.isClosed) unawaited(stdoutController.close());
+  });
+  return session;
+}
 
 void main() {
   tearDown(resetQueuedSshExecsForTesting);
@@ -559,14 +586,6 @@ branch refs/heads/fix/session-resumption
         }),
         '/Users/depoll/Code/flutty',
       );
-    });
-  });
-
-  group('calculateClaudeMetadataSnapshotLimit', () {
-    test('caps Claude metadata snapshots to a smaller recent window', () {
-      expect(calculateClaudeMetadataSnapshotLimit(6), 40);
-      expect(calculateClaudeMetadataSnapshotLimit(24), 80);
-      expect(calculateClaudeMetadataSnapshotLimit(48), 80);
     });
   });
 
@@ -1096,6 +1115,20 @@ cwd: /tmp/demo
       // A prompt that starts with markup is still the user's.
       expect(metadata.summary, '<div> breaks the layout');
     });
+
+    test('reads the leading fields of records a byte limit cut', () {
+      final metadata = parseCodexRolloutMetadata(r'''
+{"timestamp":"2026-10-01T09:00:00.000Z","type":"session_meta","payload":{"id":"01a0fb23-0000-7000-8000-000000000000","cwd":"/work","base_instructions":"You are Codex, a coding ag
+{"timestamp":"2026-10-01T09:00:02.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /work\n\nAlways run the te
+{"timestamp":"2026-10-01T09:00:03.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Rework the importer so that it
+''');
+
+      expect(metadata.sessionId, '01a0fb23-0000-7000-8000-000000000000');
+      expect(metadata.workingDirectory, '/work');
+      expect(metadata.updatedAt, DateTime.parse('2026-10-01T09:00:00.000Z'));
+      // The injected instructions are still recognised by their opening.
+      expect(metadata.summary, 'Rework the importer so that it');
+    });
   });
 
   group('parseClaudeSessionMetadata', () {
@@ -1133,6 +1166,20 @@ cwd: /tmp/demo
         expect(metadata.lastPrompt, 'newer');
       },
     );
+
+    test('reads the leading fields of a record a byte limit cut', () {
+      final metadata = parseClaudeSessionMetadata('''
+{"type":"user","message":{"role":"user","content":"A pasted prompt that runs past the li
+{"type":"user","isMeta":false,"message":{"role":"user","content":"Second prompt"}}
+{"type":"last-prompt","lastPrompt":"Ship the fi
+''');
+
+      expect(metadata.parsedAny, isTrue);
+      // The cut record may be a message Claude injected: `isMeta` can follow
+      // the content.
+      expect(metadata.userSummary, 'Second prompt');
+      expect(metadata.lastPrompt, 'Ship the fi');
+    });
   });
 
   group('parseAntigravitySessionMetadata', () {
@@ -1641,6 +1688,176 @@ cwd: /tmp/demo
 
       expect(metadata.parentId, 'parent');
       expect(metadata.isArchived, isTrue);
+    });
+  });
+
+  group('decodeTruncatedJsonObject', () {
+    test('returns a complete object unchanged', () {
+      expect(decodeTruncatedJsonObject('{"a":1,"b":{"c":[true]}}'), {
+        'a': 1,
+        'b': {
+          'c': [true],
+        },
+      });
+    });
+
+    test('keeps the text of a string value that was cut', () {
+      expect(
+        decodeTruncatedJsonObject(
+          '{"type":"user","message":{"role":"user","content":"Fix the bu',
+        ),
+        {
+          'type': 'user',
+          'message': {'role': 'user', 'content': 'Fix the bu'},
+        },
+      );
+      expect(
+        decodeTruncatedJsonObject(
+          '{"payload":{"content":[{"type":"input_text","text":"# AGENTS',
+        ),
+        {
+          'payload': {
+            'content': [
+              {'type': 'input_text', 'text': '# AGENTS'},
+            ],
+          },
+        },
+      );
+    });
+
+    test('drops a value, key or escape that the cut left unfinished', () {
+      expect(decodeTruncatedJsonObject('{"a":1,"b'), {'a': 1});
+      expect(decodeTruncatedJsonObject('{"a":1,"b":'), {'a': 1});
+      // 12 may be the start of a longer number.
+      expect(decodeTruncatedJsonObject('{"a":1,"b":12'), {'a': 1});
+      expect(decodeTruncatedJsonObject('{"a":1,"b":tru'), {'a': 1});
+      expect(decodeTruncatedJsonObject(r'{"a":"x\'), {'a': 'x'});
+      expect(decodeTruncatedJsonObject(r'{"a":"x\u00'), {'a': 'x'});
+      expect(decodeTruncatedJsonObject(r'{"a":"x\"y'), {'a': 'x"y'});
+      // A cut inside a multi-byte character decodes to U+FFFD.
+      expect(decodeTruncatedJsonObject('{"a":"é�'), {'a': 'é'});
+      expect(decodeTruncatedJsonObject('{"a":{"b":[1,2'), {
+        'a': {
+          'b': [1],
+        },
+      });
+    });
+
+    test('rejects text that does not start an object', () {
+      expect(decodeTruncatedJsonObject(''), isNull);
+      expect(decodeTruncatedJsonObject('[1,2'), isNull);
+      expect(decodeTruncatedJsonObject('tail of a record"}'), isNull);
+      expect(decodeTruncatedJsonObject('{"a":1]'), isNull);
+    });
+  });
+
+  group('parseProfileEnvironmentCapture', () {
+    test('exports the captured variables in a fixed order', () {
+      final prefix = parseProfileEnvironmentCapture(
+        'banner from a login script\n'
+        '${_capturedEnvironment({'HERMES_HOME': '/data/her mes', 'PATH': "/opt/it's/bin:/usr/bin", 'AWS_SECRET_ACCESS_KEY': 'never read'})}\n',
+      );
+
+      expect(
+        prefix,
+        'export PATH=${shellEscapePosix("/opt/it's/bin:/usr/bin")}; '
+        "export HERMES_HOME='/data/her mes'; ",
+      );
+    });
+
+    test('rejects a capture that was cut short or has no PATH', () {
+      final complete = _capturedEnvironment({'PATH': '/usr/bin'});
+      expect(parseProfileEnvironmentCapture(complete), isNotNull);
+      expect(
+        parseProfileEnvironmentCapture(
+          complete.replaceFirst('$_environmentCaptureMarker:done', ''),
+        ),
+        isNull,
+      );
+      expect(
+        parseProfileEnvironmentCapture(
+          _capturedEnvironment({'XDG_DATA_HOME': '/data'}),
+        ),
+        isNull,
+      );
+      expect(parseProfileEnvironmentCapture(''), isNull);
+    });
+  });
+
+  group('posixSnapshotBatches', () {
+    test('keeps a command within the batch budget', () {
+      // Claude: two 16 KiB segments per transcript.
+      expect(posixSnapshotBatches(64, perFileBytes: 32 * 1024), (
+        batchSize: 22,
+        batchCount: 3,
+      ));
+      // Small files still share one command, up to the batch size.
+      expect(posixSnapshotBatches(48, perFileBytes: 2048), (
+        batchSize: 40,
+        batchCount: 2,
+      ));
+      // A file larger than the budget gets a command to itself.
+      expect(posixSnapshotBatches(3, perFileBytes: 4 << 20), (
+        batchSize: 1,
+        batchCount: 3,
+      ));
+      for (final perFileBytes in [2048, 16384, 32768, 65536]) {
+        final batch = posixSnapshotBatches(500, perFileBytes: perFileBytes);
+        // Base64 adds a third: under 1 MB on the wire.
+        expect(batch.batchSize * perFileBytes * 4 ~/ 3, lessThan(1 << 20));
+      }
+    });
+  });
+
+  group('posixFileSnapshotCommand', () {
+    test('windows, filters and cuts a transcript read on the remote', () {
+      final command = posixFileSnapshotCommand(
+        const ['/home/demo/a b.jsonl'],
+        maxLines: 120,
+        tailLines: 120,
+        scanBytes: 65536,
+        lineFilter: const ['"customTitle"', r'a\b'],
+        maxLineBytes: 2048,
+      );
+
+      expect(command, contains("for path in '/home/demo/a b.jsonl'; do"));
+      // The head keeps the first line; both ends keep the marked lines.
+      expect(
+        command,
+        contains(
+          r'$HEAD_BIN -c 65536 "$path" 2>/dev/null | LC_ALL=C $AWK_BIN '
+          r"""'NR>120{exit}NR==1||index($0,"\"customTitle\"")||index($0,"a\\b"){print substr($0,1,2048)}'"""
+          r' | $HEAD_BIN -c 16384 | $BASE64_BIN',
+        ),
+      );
+      expect(
+        command,
+        contains(
+          r'$TAIL_BIN -c 65536 "$path" 2>/dev/null | $TAIL_BIN -n 120 | LC_ALL=C $AWK_BIN '
+          r"""'index($0,"\"customTitle\"")||index($0,"a\\b"){print substr($0,1,2048)}'"""
+          r' | $TAIL_BIN -c 16384 | $BASE64_BIN',
+        ),
+      );
+    });
+
+    test('bounds every kind of read', () {
+      expect(
+        posixFileSnapshotCommand(const ['/f'], maxLines: 20),
+        contains(r'$HEAD_BIN -n 20 "$path" 2>/dev/null | $HEAD_BIN -c 16384'),
+      );
+      expect(
+        posixFileSnapshotCommand(const ['/f'], maxBytes: 65536),
+        contains(r'$HEAD_BIN -c 65536 "$path" 2>/dev/null | $BASE64_BIN'),
+      );
+      // A whole-file read is a small metadata document.
+      expect(
+        posixFileSnapshotCommand(const ['/f']),
+        contains(r'$CAT_BIN "$path" 2>/dev/null | $HEAD_BIN -c 16384'),
+      );
+      expect(
+        posixFileSnapshotCommand(const ['/f'], maxLines: 20),
+        isNot(contains('AWK_BIN')),
+      );
     });
   });
 
@@ -2726,7 +2943,7 @@ branch refs/heads/main
         'createdAtMs': 1783404550969,
         'hasConversation': true,
         'title': 'Open stream Cursor session',
-        'padding': 'x' * 100000,
+        'padding': 'x' * 12000,
         'updatedAtMs': 1783405351095,
         'cwd': '/Users/depoll/Code/flutty',
       });
@@ -2738,7 +2955,7 @@ branch refs/heads/main
         if (command.contains(metaPath)) {
           return _buildOpenMarkerExecSession(
             stdout: _remoteSnapshotLine(metaPath, metaJson),
-            chunkSize: 7,
+            chunkSize: 1,
           );
         }
         return _buildOpenMarkerExecSession(chunkSize: 1);
@@ -2747,8 +2964,9 @@ branch refs/heads/main
       final discovery = AgentSessionDiscoveryService();
       final session = _buildDiscoverySession(client);
 
-      // About 15,000 seven-byte chunks: a loaded machine takes several
-      // seconds, so this only guards against a hang.
+      // About 16,000 one-byte chunks, the most a line read returns for one
+      // file: a loaded machine takes several seconds, so this only guards
+      // against a hang.
       final result = await discovery
           .discoverSessionsStream(session, toolName: 'Cursor Agent')
           .last
@@ -2896,57 +3114,169 @@ branch refs/heads/main
       },
     );
 
-    test('line-limited snapshot reads stop at a byte ceiling on complete records', () async {
-      final root = await Directory.systemTemp.createTemp('snapshot-ceiling-');
-      addTearDown(() => root.delete(recursive: true));
-      const sessionId = '019dcbf6-c80e-7c30-b7fa-3d352bda8c4d';
-      // A multi-byte image-sized record that the ceiling cuts mid-character.
-      final rollout =
-          File(
-            '${root.path}/rollout-2026-04-26T15-44-01-$sessionId.jsonl',
-          )..writeAsStringSync(
-            '{"timestamp":"2026-04-26T22:44:20.349Z","type":"session_meta",'
-            '"payload":{"id":"$sessionId","cwd":"/repo"}}\n'
-            '${jsonEncode({'type': 'response_item', 'text': 'é' * (3 << 20)})}\n'
-            '{"type":"event_msg","payload":{"type":"user_message",'
-            '"message":"beyond the ceiling","images":[]}}\n',
+    test(
+      'a rollout read leaves its bulk on the remote and cuts long records',
+      () async {
+        final root = await Directory.systemTemp.createTemp('snapshot-ceiling-');
+        addTearDown(() => root.delete(recursive: true));
+        const sessionId = '019dcbf6-c80e-7c30-b7fa-3d352bda8c4d';
+        final rollout =
+            File('${root.path}/rollout-2026-04-26T15-44-01-$sessionId.jsonl')
+              ..writeAsStringSync(
+                [
+                  // The header carries the whole base prompt after its ids.
+                  jsonEncode({
+                    'timestamp': '2026-04-26T22:44:20.349Z',
+                    'type': 'session_meta',
+                    'payload': {
+                      'id': sessionId,
+                      'cwd': '/repo',
+                      'base_instructions': 'x' * 20000,
+                    },
+                  }),
+                  // Tool lists and state that discovery never reads.
+                  jsonEncode({'type': 'response_item', 'text': 'é' * 150000}),
+                  jsonEncode({
+                    'type': 'response_item',
+                    'payload': {
+                      'type': 'message',
+                      'role': 'user',
+                      'content': [
+                        {
+                          'type': 'input_text',
+                          'text': '# AGENTS.md instructions${' rule' * 5000}',
+                        },
+                      ],
+                    },
+                  }),
+                  // A long prompt, cut inside a multi-byte character.
+                  jsonEncode({
+                    'type': 'response_item',
+                    'payload': {
+                      'type': 'message',
+                      'role': 'user',
+                      'content': [
+                        {
+                          'type': 'input_text',
+                          'text': 'Find the bug ${'é' * (1 << 20)}',
+                        },
+                      ],
+                    },
+                  }),
+                  // More prompts than the ceiling holds.
+                  for (var index = 0; index < 40; index++)
+                    jsonEncode({
+                      'type': 'event_msg',
+                      'payload': {
+                        'type': 'user_message',
+                        'message': 'later prompt $index ${'y' * 4000}',
+                      },
+                    }),
+                  '',
+                ].join('\n'),
+              );
+        final client = MockSshClient();
+        var snapshotChars = 0;
+        _stubDiscoveryExec(client, (command) async {
+          if (command.contains('find ~/.codex/sessions')) {
+            return _buildExecSession(
+              stdout: _listedFileLine(rollout.path, mtime: 1777000000),
+            );
+          }
+          if (!command.contains(rollout.path)) return _buildExecSession();
+          final result = await Process.run(
+            'bash',
+            ['-c', command],
+            environment: {'HOME': root.path, 'PATH': '/usr/bin:/bin'},
+            includeParentEnvironment: false,
           );
+          snapshotChars = (result.stdout as String).length;
+          return _buildExecSession(stdout: result.stdout as String);
+        });
+
+        final result = await AgentSessionDiscoveryService()
+            .discoverSessionsStream(
+              _buildDiscoverySession(client),
+              toolName: 'Codex',
+            )
+            .last;
+
+        // One 16 KiB segment in base64, of a rollout a few megabytes long.
+        expect(snapshotChars, inInclusiveRange(1024, 16384 * 4 ~/ 3 + 1024));
+        expect(result.failedTools, isEmpty);
+        final session = result.sessions.single;
+        expect(session.sessionId, sessionId);
+        expect(session.workingDirectory, '/repo');
+        expect(session.summary, startsWith('Find the bug é'));
+      },
+      skip: Platform.isWindows,
+    );
+
+    test('a Claude transcript read returns only its title records', () async {
+      final home = await Directory.systemTemp.createTemp('claude-titles-');
+      addTearDown(() => home.delete(recursive: true));
+      const sessionId = '0d8d2b7c-6f1e-4d0f-9c1a-2b3c4d5e6f70';
+      File('${home.path}/.claude/history.jsonl')
+        ..createSync(recursive: true)
+        ..writeAsStringSync(
+          '${jsonEncode({'sessionId': sessionId, 'project': '/repo', 'display': 'Latest prompt', 'timestamp': 1780000000000})}\n',
+        );
+      final toolResult = jsonEncode({
+        'type': 'user',
+        'message': {
+          'role': 'user',
+          'content': [
+            {'type': 'tool_result', 'content': 'z' * (2 << 20)},
+          ],
+        },
+      });
+      File('${home.path}/.claude/projects/-repo/$sessionId.jsonl')
+        ..createSync(recursive: true)
+        ..writeAsStringSync(
+          [
+            jsonEncode({'type': 'file-history-snapshot', 'data': 'q' * 9000}),
+            jsonEncode({
+              'type': 'user',
+              'message': {'role': 'user', 'content': 'Original prompt'},
+            }),
+            jsonEncode({'type': 'custom-title', 'customTitle': 'First title'}),
+            for (var index = 0; index < 30; index++) toolResult,
+            // Claude appends a session's titles again as the file grows.
+            jsonEncode({
+              'type': 'custom-title',
+              'customTitle': 'Renamed title',
+            }),
+            jsonEncode({'type': 'last-prompt', 'lastPrompt': 'Latest prompt'}),
+            '',
+          ].join('\n'),
+        );
       final client = MockSshClient();
-      var snapshotChars = 0;
+      final snapshotChars = <int>[];
       _stubDiscoveryExec(client, (command) async {
-        if (command.contains('find ~/.codex/sessions')) {
-          return _buildExecSession(
-            stdout: _listedFileLine(rollout.path, mtime: 1777000000),
-          );
-        }
-        if (!command.contains(rollout.path)) return _buildExecSession();
-        // Like a login shell, unlike `sh`, bash survives the profile
-        // sourcing of files this temporary home lacks.
         final result = await Process.run(
           'bash',
           ['-c', command],
-          environment: {'HOME': root.path, 'PATH': '/usr/bin:/bin'},
+          environment: {'HOME': home.path, 'PATH': '/usr/bin:/bin'},
           includeParentEnvironment: false,
         );
-        snapshotChars = (result.stdout as String).length;
-        return _buildExecSession(stdout: result.stdout as String);
+        final stdout = result.stdout as String;
+        if (command.contains('SEP=')) snapshotChars.add(stdout.length);
+        return _buildExecSession(stdout: stdout);
       });
 
-      final result = await AgentSessionDiscoveryService()
+      final results = await AgentSessionDiscoveryService()
           .discoverSessionsStream(
             _buildDiscoverySession(client),
-            toolName: 'Codex',
+            toolName: 'Claude Code',
           )
-          .last;
+          .toList();
 
-      final ceiling = snapshotSegmentMaxBytes(1, withTail: false);
-      expect(snapshotChars, lessThan(ceiling * 4 ~/ 3 + 4096));
-      expect(result.failedTools, isEmpty);
-      final session = result.sessions.single;
-      expect(session.sessionId, sessionId);
-      expect(session.workingDirectory, '/repo');
-      // The prompt lies past the ceiling, so the row keeps its fallback.
-      expect(session.summary, 'repo');
+      // The index row first, then the title Claude shows for the session.
+      expect(results.first.sessions.single.summary, 'Latest prompt');
+      expect(results.last.sessions.single.summary, 'Renamed title');
+      expect(results.last.failedTools, isEmpty);
+      // About 60 MB of transcript, of which a few records are returned.
+      expect(snapshotChars.single, inInclusiveRange(200, 8192));
     }, skip: Platform.isWindows);
 
     test('Codex ranks sessions without an index entry by file mtime', () async {
@@ -3071,8 +3401,19 @@ branch refs/heads/main
             .where((command) => command.contains('SEP='))
             .toList(growable: false);
         expect(snapshots, hasLength(1));
-        expect(snapshots.single, contains(r'$HEAD_BIN -n 120 '));
-        expect(snapshots.single, contains(r'$TAIL_BIN -n 120'));
+        expect(
+          snapshots.single,
+          contains(
+            r'$HEAD_BIN -c 65536 "$path" 2>/dev/null | LC_ALL=C $AWK_BIN',
+          ),
+        );
+        expect(snapshots.single, contains('NR>120{exit}'));
+        expect(
+          snapshots.single,
+          contains(
+            r'$TAIL_BIN -c 65536 "$path" 2>/dev/null | $TAIL_BIN -n 120',
+          ),
+        );
         expect(snapshots.single, isNot(contains('STAT_BIN')));
       },
     );
@@ -4976,6 +5317,610 @@ branch refs/heads/main
         );
       },
     );
+  });
+  group('discovery speed and reliability', () {
+    bool isEnvironmentCapture(String command) =>
+        command.contains(_environmentCaptureMarker);
+    bool isSnapshot(String command) => command.contains('SEP=');
+
+    test('sources the login profile once and reuses what it set', () async {
+      final client = MockSshClient();
+      final commands = <String>[];
+      _stubDiscoveryExec(client, (command) async {
+        commands.add(command);
+        if (isEnvironmentCapture(command)) {
+          return _buildExecSession(
+            stdout: _capturedEnvironment({
+              'PATH': '/opt/tools/bin:/usr/bin',
+              'HERMES_HOME': '/data/hermes',
+            }),
+          );
+        }
+        return _buildExecSession();
+      });
+      final discovery = AgentSessionDiscoveryService();
+      final session = _buildDiscoverySession(client);
+
+      await discovery.discoverSessionsStream(session, toolName: 'Hermes').last;
+      await discovery
+          .discoverSessionsStream(session, toolName: 'Grok Build')
+          .last;
+
+      final captures = commands.where(isEnvironmentCapture).toList();
+      expect(captures, hasLength(1));
+      expect(captures.single, contains('. ~/.zshrc'));
+      const exports =
+          "export PATH='/opt/tools/bin:/usr/bin'; "
+          "export HERMES_HOME='/data/hermes'; ";
+      final queries = commands
+          .where((c) => c.contains('state.db') || c.contains('summary.json'))
+          .toList();
+      expect(queries, hasLength(2));
+      for (final query in queries) {
+        expect(query, startsWith('{ $exports'));
+        expect(query, isNot(contains('. ~/.zshrc')));
+      }
+
+      // An agent install changes PATH: invalidation captures it again.
+      discovery.invalidateSession(session);
+      await discovery.discoverSessionsStream(session, toolName: 'Hermes').last;
+      expect(commands.where(isEnvironmentCapture), hasLength(2));
+    });
+
+    test(
+      'sources the profile per command when the capture fails, and retries',
+      () async {
+        final client = MockSshClient();
+        final commands = <String>[];
+        _stubDiscoveryExec(client, (command) async {
+          commands.add(command);
+          // A capture cut short: PATH arrives but not the closing record.
+          if (isEnvironmentCapture(command)) {
+            return _buildExecSession(
+              stdout: '$_environmentCaptureMarker:PATH=L3Vzci9iaW4=',
+            );
+          }
+          return _buildExecSession();
+        });
+        var now = DateTime(2026, 11, 29, 9);
+        final discovery = AgentSessionDiscoveryService(now: () => now);
+        final session = _buildDiscoverySession(client);
+
+        await discovery
+            .discoverSessionsStream(session, toolName: 'Hermes')
+            .last;
+        await discovery
+            .discoverSessionsStream(session, toolName: 'Grok Build')
+            .last;
+
+        final queries = commands
+            .where((c) => c.contains('state.db') || c.contains('summary.json'))
+            .toList();
+        expect(queries, hasLength(2));
+        for (final query in queries) {
+          expect(query, contains('. ~/.zshrc'));
+          expect(query, isNot(contains("export PATH='/usr/bin'")));
+        }
+        // The failure is remembered briefly instead of repeated per command.
+        expect(commands.where(isEnvironmentCapture), hasLength(1));
+
+        now = now.add(const Duration(minutes: 2));
+        await discovery
+            .discoverSessionsStream(session, toolName: 'Hermes')
+            .last;
+        expect(commands.where(isEnvironmentCapture), hasLength(2));
+      },
+    );
+
+    test('refreshes an old capture behind the command that uses it', () async {
+      final client = MockSshClient();
+      final commands = <String>[];
+      var path = '/first/bin';
+      var captureFails = false;
+      _stubDiscoveryExec(client, (command) async {
+        commands.add(command);
+        if (isEnvironmentCapture(command)) {
+          return _buildExecSession(
+            stdout: captureFails ? '' : _capturedEnvironment({'PATH': path}),
+          );
+        }
+        return _buildExecSession();
+      });
+      var now = DateTime(2026, 11, 29, 9);
+      final discovery = AgentSessionDiscoveryService(now: () => now);
+      final session = _buildDiscoverySession(client);
+      Future<String> hermesQuery() async {
+        commands.clear();
+        await discovery
+            .discoverSessionsStream(session, toolName: 'Hermes')
+            .last;
+        // Let a refresh that runs behind the query finish.
+        await pumpEventQueue();
+        return commands.firstWhere((c) => c.contains('state.db'));
+      }
+
+      expect(await hermesQuery(), contains("export PATH='/first/bin'; "));
+
+      // Past the refresh age the query still runs with what is known, and
+      // the next one sees the new environment.
+      now = now.add(const Duration(minutes: 11));
+      path = '/second/bin';
+      expect(await hermesQuery(), contains("export PATH='/first/bin'; "));
+      expect(commands.where(isEnvironmentCapture), hasLength(1));
+      now = now.add(const Duration(minutes: 1));
+      expect(await hermesQuery(), contains("export PATH='/second/bin'; "));
+      expect(commands.where(isEnvironmentCapture), isEmpty);
+
+      // A refresh that fails keeps the environment, and is not retried by
+      // every command after it.
+      now = now.add(const Duration(minutes: 11));
+      captureFails = true;
+      expect(await hermesQuery(), contains("export PATH='/second/bin'; "));
+      expect(commands.where(isEnvironmentCapture), hasLength(1));
+      now = now.add(const Duration(minutes: 1));
+      expect(await hermesQuery(), contains("export PATH='/second/bin'; "));
+      expect(commands.where(isEnvironmentCapture), isEmpty);
+    });
+
+    test(
+      'reads of fixed paths and the git probe never wait for the profile',
+      () async {
+        final client = MockSshClient();
+        final commands = <String>[];
+        _stubDiscoveryExec(client, (command) async {
+          commands.add(command);
+          return _buildExecSession();
+        });
+
+        for (final toolName in ['Claude Code', 'Codex', 'Cursor Agent']) {
+          await AgentSessionDiscoveryService()
+              .discoverSessionsStream(
+                _buildDiscoverySession(client),
+                workingDirectory: '/repo',
+                toolName: toolName,
+              )
+              .last;
+        }
+
+        expect(commands, anyElement(contains('worktree list --porcelain')));
+        expect(commands, anyElement(contains('.claude/history.jsonl')));
+        expect(commands, anyElement(contains('find ~/.codex/sessions')));
+        expect(commands, isNot(anyElement(contains('. ~/.zshrc'))));
+        expect(commands.where(isEnvironmentCapture), isEmpty);
+      },
+    );
+
+    test('the control channel captures the login environment once', () async {
+      final client = MockSshClient();
+      final backendService = _MockTerminalConnectionBackendService();
+      final backend = _MockTerminalConnectionBackend();
+      final commands = <String>[];
+      final session = _buildDiscoverySession(client)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'dev';
+      when(() => backendService.resolve(session)).thenReturn(backend);
+      when(() => backend.capabilities).thenReturn(
+        const TerminalBackendCapabilities(
+          clientCommandsUseControlChannel: true,
+        ),
+      );
+      when(
+        () => backend.runClientCommand(any(), priority: any(named: 'priority')),
+      ).thenAnswer((invocation) async {
+        final command = invocation.positionalArguments.first as String;
+        commands.add(command);
+        return TerminalClientCommandResult(
+          output: _markedDiscoveryOutput(
+            isEnvironmentCapture(command)
+                ? _capturedEnvironment({'PATH': '/opt/tools/bin:/usr/bin'})
+                : '',
+          ),
+          exitCode: 0,
+        );
+      });
+      final discovery = AgentSessionDiscoveryService(
+        terminalBackendService: backendService,
+      );
+
+      // Every tool at once: the commands that need the profile share one
+      // capture instead of sourcing it each.
+      await discovery.discoverSessionsStream(session).last;
+
+      expect(commands.where(isEnvironmentCapture), hasLength(1));
+      expect(
+        commands.where((c) => c.contains('. ~/.zshrc')),
+        hasLength(1),
+        reason: 'only the capture sources the profile',
+      );
+      expect(
+        commands.firstWhere((c) => c.contains('state.db')),
+        startsWith("{ export PATH='/opt/tools/bin:/usr/bin'; "),
+      );
+      verifyNever(() => client.execute(any()));
+    });
+
+    test('a Windows remote is never asked for a POSIX environment', () async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final commands = <String>[];
+      _stubDiscoveryExec(client, (command) async {
+        commands.add(command);
+        return _buildExecSession();
+      });
+
+      await AgentSessionDiscoveryService()
+          .discoverSessionsStream(_buildDiscoverySession(client))
+          .last;
+
+      expect(commands, isNotEmpty);
+      expect(commands.where(isEnvironmentCapture), isEmpty);
+    });
+
+    group('Claude', () {
+      const sessionId = '0d8d2b7c-6f1e-4d0f-9c1a-2b3c4d5e6f70';
+      const transcriptPath =
+          '/Users/demo/.claude/projects/-repo/$sessionId.jsonl';
+      final history = jsonEncode({
+        'sessionId': sessionId,
+        'project': '/repo',
+        'display': 'Latest prompt',
+        'timestamp': 1780000000000,
+      });
+      String snapshot(String title) =>
+          '$transcriptPath\x1f\x1f'
+          '${base64Encode(utf8.encode('{"customTitle":"$title"}\n'))}\n';
+
+      test('lists the index rows before any transcript is read', () async {
+        final client = MockSshClient();
+        final transcriptRead = Completer<void>();
+        _stubDiscoveryExec(client, (command) async {
+          if (command.contains('.claude/history.jsonl')) {
+            return _buildExecSession(stdout: history);
+          }
+          if (command.contains('find ~/.claude/projects')) {
+            return _buildExecSession(stdout: _listedFileLine(transcriptPath));
+          }
+          if (isSnapshot(command)) {
+            await transcriptRead.future;
+            return _buildExecSession(stdout: snapshot('Renamed title'));
+          }
+          return _buildExecSession();
+        });
+        final results = <DiscoveredSessionsResult>[];
+        final done = AgentSessionDiscoveryService()
+            .discoverSessionsStream(
+              _buildDiscoverySession(client),
+              toolName: 'Claude Code',
+            )
+            .forEach(results.add);
+
+        await pumpEventQueue();
+        expect(results, hasLength(1));
+        expect(results.single.sessions.single.summary, 'Latest prompt');
+
+        transcriptRead.complete();
+        await done;
+        expect(results, hasLength(2));
+        expect(results.last.sessions.single.summary, 'Renamed title');
+      });
+
+      test('searches only the transcripts of the sessions it lists', () async {
+        final client = MockSshClient();
+        final commands = <String>[];
+        String id(int index) =>
+            '00000000-0000-4000-8000-${index.toString().padLeft(12, '0')}';
+        _stubDiscoveryExec(client, (command) async {
+          commands.add(command);
+          if (command.contains('.claude/history.jsonl')) {
+            return _buildExecSession(
+              stdout: [
+                for (var index = 0; index < 60; index++)
+                  jsonEncode({
+                    'sessionId': id(index),
+                    'project': '/repo',
+                    'display': 'Prompt $index',
+                    'timestamp': 1780000000000 + index,
+                  }),
+              ].join('\n'),
+            );
+          }
+          if (command.contains('find ~/.claude/projects')) {
+            return _buildExecSession(
+              stdout: [
+                for (var index = 0; index < 60; index++)
+                  if (command.contains(id(index)))
+                    _listedFileLine(
+                      '/Users/demo/.claude/projects/-repo/${id(index)}.jsonl',
+                    ),
+              ].join('\n'),
+            );
+          }
+          return _buildExecSession();
+        });
+
+        final result = await AgentSessionDiscoveryService()
+            .discoverSessionsStream(
+              _buildDiscoverySession(client),
+              toolName: 'Claude Code',
+              maxPerTool: 30,
+            )
+            .last;
+
+        expect(result.sessions, hasLength(30));
+        int transcripts(String command) =>
+            RegExp(r'\.claude/projects/-repo/').allMatches(command).length;
+        final snapshots = commands.where(isSnapshot).toList();
+        // 30 transcripts at two 16 KiB segments each: two commands of at
+        // most 22, not one command for all 60 sessions.
+        expect(snapshots.map(transcripts), [22, 8]);
+        expect(
+          snapshots,
+          everyElement(contains(r'$HEAD_BIN -c 65536 "$path"')),
+        );
+        expect(
+          snapshots,
+          everyElement(contains(r'$TAIL_BIN -c 65536 "$path"')),
+        );
+        expect(
+          snapshots,
+          everyElement(contains(r'index($0,"\"customTitle\"")')),
+        );
+      });
+
+      test('a reopened picker keeps titles and reads only changed '
+          'transcripts', () async {
+        final client = MockSshClient();
+        final commands = <String>[];
+        var size = 1000;
+        var title = 'Renamed title';
+        Completer<void>? transcriptRead;
+        _stubDiscoveryExec(client, (command) async {
+          commands.add(command);
+          if (command.contains('.claude/history.jsonl')) {
+            return _buildExecSession(stdout: history);
+          }
+          if (command.contains('find ~/.claude/projects')) {
+            return _buildExecSession(
+              stdout: '1780000000\t$size\t$transcriptPath',
+            );
+          }
+          if (isSnapshot(command)) {
+            await transcriptRead?.future;
+            return _buildExecSession(stdout: snapshot(title));
+          }
+          return _buildExecSession();
+        });
+        var now = DateTime(2026, 11, 29, 9);
+        final discovery = AgentSessionDiscoveryService(now: () => now);
+        final session = _buildDiscoverySession(client);
+        Stream<DiscoveredSessionsResult> load() =>
+            discovery.discoverSessionsStream(session, toolName: 'Claude Code');
+
+        expect((await load().last).sessions.single.summary, 'Renamed title');
+        expect(commands.where(isSnapshot), hasLength(1));
+
+        // Reopened ten minutes later, unchanged: the old list shows at once,
+        // a new discovery still runs, and the transcript is not read again.
+        now = now.add(const Duration(minutes: 10));
+        final reopened = await load().toList();
+        expect(reopened.length, greaterThan(1));
+        expect(
+          reopened.map((result) => result.sessions.single.summary),
+          everyElement('Renamed title'),
+        );
+        expect(
+          commands.where((c) => c.contains('.claude/history.jsonl')),
+          hasLength(2),
+        );
+        expect(commands.where(isSnapshot), hasLength(1));
+
+        // The transcript grew and was renamed. Until it is read, the row
+        // keeps the title it had instead of falling back to the prompt.
+        now = now.add(const Duration(minutes: 10));
+        size = 2000;
+        title = 'Renamed again';
+        transcriptRead = Completer<void>();
+        final results = <DiscoveredSessionsResult>[];
+        final done = load().forEach(results.add);
+        await pumpEventQueue();
+        expect(results.length, greaterThanOrEqualTo(2));
+        expect(
+          results.map((result) => result.sessions.single.summary),
+          everyElement('Renamed title'),
+        );
+        transcriptRead.complete();
+        await done;
+        expect(results.last.sessions.single.summary, 'Renamed again');
+        expect(commands.where(isSnapshot), hasLength(2));
+      });
+    });
+
+    test('Codex names rows from the header and index, then searches '
+        'prompts only for unnamed ones', () async {
+      final client = MockSshClient();
+      const root = '/Users/demo/.codex/sessions/2026/04/20';
+      const namedId = '019dcbf6-c80e-7c30-b7fa-3d352bda8c4d';
+      const unnamedId = '019dcbf6-c80e-7c30-b7fa-3d352bda8c4e';
+      const named = '$root/rollout-2026-04-20T10-00-00-$namedId.jsonl';
+      const unnamed = '$root/rollout-2026-04-20T11-00-00-$unnamedId.jsonl';
+      String header(String id) =>
+          '{"timestamp":"2026-04-20T10:00:00Z","type":"session_meta",'
+          '"payload":{"id":"$id","cwd":"/repo","base_instructions":"You are';
+      final commands = <String>[];
+      final promptSearch = Completer<void>();
+      _stubDiscoveryExec(client, (command) async {
+        commands.add(command);
+        if (command.contains('find ~/.codex/sessions')) {
+          return _buildExecSession(
+            stdout:
+                '1776682800\t9000000\t$named\n1776686400\t9000000\t$unnamed',
+          );
+        }
+        if (command.contains('session_index.jsonl')) {
+          return _buildExecSession(
+            stdout: jsonEncode({'id': namedId, 'thread_name': 'Named thread'}),
+          );
+        }
+        if (isSnapshot(command) && command.contains('AWK_BIN')) {
+          await promptSearch.future;
+          return _buildExecSession(
+            stdout: _remoteSnapshotLine(
+              unnamed,
+              '${header(unnamedId)}\n'
+              '{"type":"event_msg","payload":{"type":"user_message",'
+              '"message":"Found prompt"}}\n',
+            ),
+          );
+        }
+        if (isSnapshot(command)) {
+          return _buildExecSession(
+            stdout:
+                _remoteSnapshotLine(named, header(namedId)) +
+                _remoteSnapshotLine(unnamed, header(unnamedId)),
+          );
+        }
+        return _buildExecSession();
+      });
+      var now = DateTime(2026, 11, 29, 9);
+      final discovery = AgentSessionDiscoveryService(now: () => now);
+      final session = _buildDiscoverySession(client);
+      final results = <DiscoveredSessionsResult>[];
+      final done = discovery
+          .discoverSessionsStream(session, toolName: 'Codex')
+          .forEach(results.add);
+
+      await pumpEventQueue();
+      // Both rows are listed and scoped from 4 KiB headers alone.
+      expect(results, hasLength(1));
+      expect(
+        results.single.sessions.map((info) => info.summary),
+        unorderedEquals(['Named thread', 'repo']),
+      );
+      final headers = commands.where(isSnapshot).first;
+      expect(headers, contains(r'$HEAD_BIN -c 4096 "$path"'));
+
+      promptSearch.complete();
+      await done;
+      expect(
+        results.last.sessions.map((info) => info.summary),
+        unorderedEquals(['Named thread', 'Found prompt']),
+      );
+      final search = commands.where(isSnapshot).last;
+      expect(search, contains(unnamed));
+      expect(search, isNot(contains(named)));
+      expect(search, contains(r'$HEAD_BIN -c 1048576 "$path"'));
+
+      // Unchanged rollouts are not read again.
+      now = now.add(const Duration(minutes: 10));
+      final snapshotCount = commands.where(isSnapshot).length;
+      final reopened = await discovery
+          .discoverSessionsStream(session, toolName: 'Codex')
+          .last;
+      expect(
+        reopened.sessions.map((info) => info.summary),
+        unorderedEquals(['Named thread', 'Found prompt']),
+      );
+      expect(commands.where(isSnapshot), hasLength(snapshotCount));
+    });
+
+    test('a longer list shows the shorter one it replaces at once', () async {
+      final client = MockSshClient();
+      Completer<void>? listing;
+      _stubDiscoveryExec(client, (command) async {
+        if (command.contains('session list --format json')) {
+          await listing?.future;
+          return _buildExecSession(
+            stdout: jsonEncode([
+              {
+                'id': 'session-1',
+                'title': 'Listed session',
+                'directory': '/project',
+                'updated': '2026-04-21T20:00:00.000Z',
+              },
+            ]),
+          );
+        }
+        return _buildExecSession();
+      });
+      var now = DateTime(2026, 11, 29, 9);
+      final discovery = AgentSessionDiscoveryService(now: () => now);
+      final session = _buildDiscoverySession(client);
+      await discovery
+          .discoverSessionsStream(session, toolName: 'OpenCode')
+          .last;
+
+      // "Load more" a few minutes later asks for a longer list.
+      now = now.add(const Duration(minutes: 5));
+      listing = Completer<void>();
+      final results = <DiscoveredSessionsResult>[];
+      final done = discovery
+          .discoverSessionsStream(session, toolName: 'OpenCode', maxPerTool: 24)
+          .forEach(results.add);
+      await pumpEventQueue();
+      expect(results, hasLength(1));
+      expect(results.single.sessions.single.sessionId, 'session-1');
+
+      listing.complete();
+      await done;
+      expect(results.length, greaterThan(1));
+    });
+
+    // Real timers: a stream that ends by timeout completes through the root
+    // zone, which a widget test's fake clock never runs.
+    test('a listing that stalls keeps its rows and says more may exist', () async {
+      final client = MockSshClient();
+      _stubDiscoveryExec(client, (command) async {
+        if (command.contains('.claude/history.jsonl')) {
+          return _buildStalledExecSession(
+            stdout:
+                '${jsonEncode({'sessionId': 'session-1', 'project': '/repo', 'display': 'Listed before the stall', 'timestamp': 1780000000000})}\n',
+          );
+        }
+        return _buildExecSession();
+      });
+
+      final result =
+          await AgentSessionDiscoveryService(
+                execOutputTimeout: const Duration(milliseconds: 50),
+              )
+              .discoverSessionsStream(
+                _buildDiscoverySession(client),
+                toolName: 'Claude Code',
+              )
+              .last;
+
+      expect(result.sessions.single.summary, 'Listed before the stall');
+      expect(result.incompleteTools, {'Claude Code'});
+      expect(result.isIncomplete, isTrue);
+      expect(result.failedTools, isEmpty);
+    });
+
+    test('a listing that stalls before any row is a failure, not an empty '
+        'history', () async {
+      final client = MockSshClient();
+      _stubDiscoveryExec(client, (command) async {
+        if (command.contains('.claude/history.jsonl')) {
+          return _buildStalledExecSession();
+        }
+        return _buildExecSession();
+      });
+
+      final result =
+          await AgentSessionDiscoveryService(
+                execOutputTimeout: const Duration(milliseconds: 50),
+              )
+              .discoverSessionsStream(
+                _buildDiscoverySession(client),
+                toolName: 'Claude Code',
+              )
+              .last;
+
+      expect(result.sessions, isEmpty);
+      expect(result.failedTools, {'Claude Code'});
+      expect(result.incompleteTools, isEmpty);
+      expect(result.isIncomplete, isFalse);
+    });
   });
 }
 
