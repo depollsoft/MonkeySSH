@@ -925,6 +925,23 @@ func TestAcpFreshAttachSkipsHistoricalReplayButKeepsPending(t *testing.T) {
 	}
 }
 
+func TestAcpReconnectPrimesCurrentChildWorkspaceBeforeOlderUpdates(t *testing.T) {
+	bridge := newTestAcpBridge()
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"first"}`), "", nil)
+	for _, path := range []string{"/repo", "/repo/work"} {
+		raw := fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child","cwd":%q}}}`, path)
+		bridge.publish("output", json.RawMessage(raw), "", nil)
+	}
+	peer, reader := attachTestClient(t, bridge, acpWireMessage{LastAck: 1})
+	hello := readTestAcpFrame(t, reader, peer)
+	current := readTestAcpFrame(t, reader, peer)
+	old := readTestAcpFrame(t, reader, peer)
+	if hello.Type != "hello" || current.Sequence != 0 || !bytes.Contains(current.Data, []byte(`"cwd":"/repo/work"`)) ||
+		old.Sequence != 2 || !old.HistoricalChild {
+		t.Fatalf("unexpected reconnect order: %v %v %v", hello.Type, current.Sequence, old.Sequence)
+	}
+}
+
 func TestAcpPendingReplayModeRequiresFreshAck(t *testing.T) {
 	t.Parallel()
 	bridge := newTestAcpBridge()

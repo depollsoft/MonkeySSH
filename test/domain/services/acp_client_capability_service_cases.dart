@@ -722,6 +722,29 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
         },
       );
 
+      test('child cancellation invalidates a write still validating and permits a later turn', () async {
+        service.setSessionAllowedRoots('child', [
+          '/workspace',
+        ], rootSessionId: 'root');
+        final gate = Completer<void>();
+        files.canonicalizeGate = gate.future;
+        void submit(String id) => transport.sendRequest(
+          id,
+          'fs/write_text_file',
+          {'sessionId': 'child', 'path': '/workspace/a', 'content': 'ok'},
+        );
+        submit('before');
+        await _settle();
+        await service.cancelSessionRequests('child');
+        gate.complete();
+        await _settle();
+        expect(transport.responseFor('before')['error'], isNotNull);
+        expect(registry.requests, isEmpty);
+        submit('after');
+        await _settle();
+        expect(registry.requests.single.sessionId, 'child');
+      });
+
       test('each session sharing the bridge keeps its own roots', () async {
         for (final path in [
           '/workspace/a.txt',

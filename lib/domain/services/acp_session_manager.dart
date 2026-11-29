@@ -3396,9 +3396,7 @@ class _SessionController {
         final reported = AcpJson.objectField(fields, 'state');
         final state = reported?['state'];
         if (state == 'idle' && reported?['stopReason'] == 'cancelled') {
-          unawaited(
-            attachment.capabilityService?.registry.cancelForSession(child),
-          );
+          unawaited(attachment.capabilityService?.cancelSessionRequests(child));
         }
         _state = _state.copyWith(
           childStates: {

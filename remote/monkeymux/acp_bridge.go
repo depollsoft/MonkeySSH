@@ -92,26 +92,27 @@ type acpProviderInput struct {
 // channel. Data is intentionally opaque: MonkeyMux relays it but never logs or
 // writes ACP content to disk.
 type acpWireMessage struct {
-	Version         int             `json:"version,omitempty"`
-	Type            string          `json:"type"`
-	BridgeID        string          `json:"bridgeId,omitempty"`
-	WindowID        string          `json:"windowId,omitempty"`
-	ClientID        string          `json:"clientId,omitempty"`
-	Sequence        uint64          `json:"sequence,omitempty"`
-	Ack             uint64          `json:"ack,omitempty"`
-	LastAck         uint64          `json:"lastAck,omitempty"`
-	RetainedFrom    uint64          `json:"retainedFrom,omitempty"`
-	Data            json.RawMessage `json:"data,omitempty"`
-	State           string          `json:"state,omitempty"`
-	CanSend         bool            `json:"canSend,omitempty"`
-	Error           string          `json:"error,omitempty"`
-	Command         string          `json:"command,omitempty"`
-	Bridge          *acpBridgeInfo  `json:"bridge,omitempty"`
-	Bridges         []acpBridgeInfo `json:"bridges,omitempty"`
-	HistoricalChild bool            `json:"historicalChild,omitempty"`
-	ProviderState   string          `json:"providerState,omitempty"`
-	ReplayMode      string          `json:"replayMode,omitempty"`
-	ExitCode        *int            `json:"exitCode,omitempty"`
+	Version           int             `json:"version,omitempty"`
+	Type              string          `json:"type"`
+	BridgeID          string          `json:"bridgeId,omitempty"`
+	WindowID          string          `json:"windowId,omitempty"`
+	ClientID          string          `json:"clientId,omitempty"`
+	Sequence          uint64          `json:"sequence,omitempty"`
+	Ack               uint64          `json:"ack,omitempty"`
+	LastAck           uint64          `json:"lastAck,omitempty"`
+	RetainedFrom      uint64          `json:"retainedFrom,omitempty"`
+	Data              json.RawMessage `json:"data,omitempty"`
+	State             string          `json:"state,omitempty"`
+	CanSend           bool            `json:"canSend,omitempty"`
+	Error             string          `json:"error,omitempty"`
+	Command           string          `json:"command,omitempty"`
+	Bridge            *acpBridgeInfo  `json:"bridge,omitempty"`
+	Bridges           []acpBridgeInfo `json:"bridges,omitempty"`
+	childAnnouncement bool            // marks a replay copy after its latest workspace snapshot is sent
+	HistoricalChild   bool            `json:"historicalChild,omitempty"`
+	ProviderState     string          `json:"providerState,omitempty"`
+	ReplayMode        string          `json:"replayMode,omitempty"`
+	ExitCode          *int            `json:"exitCode,omitempty"`
 	// Writer lease fields; see acp_writer_lease.go.
 	Capabilities []string       `json:"capabilities,omitempty"`
 	DeviceLabel  string         `json:"deviceLabel,omitempty"`
@@ -1585,14 +1586,15 @@ func (b *acpBridge) publish(
 	}
 	b.nextSequence++
 	message := acpWireMessage{
-		Version:         acpBridgeProtocolVersion,
-		Type:            eventType,
-		BridgeID:        b.id,
-		Sequence:        b.nextSequence,
-		HistoricalChild: historicalChild,
-		Data:            data,
-		State:           state,
-		ExitCode:        exitCode,
+		Version:           acpBridgeProtocolVersion,
+		Type:              eventType,
+		BridgeID:          b.id,
+		Sequence:          b.nextSequence,
+		HistoricalChild:   historicalChild,
+		childAnnouncement: child != nil,
+		Data:              data,
+		State:             state,
+		ExitCode:          exitCode,
 	}
 	b.appendReplayLocked(message, pendingID)
 	b.lastActivity = time.Now()
@@ -1897,7 +1899,7 @@ func (b *acpBridge) handleAttach(
 		// process's old connection.
 		PreviousAcceptedInputs: b.previousAcceptedInputsLocked(lease),
 	}}
-	if pendingOnly || replayIncomplete {
+	if pendingOnly || replayIncomplete || hello.LastAck < b.nextSequence {
 		// Unsequenced association snapshots precede the pending RPCs and live
 		// output. Repeating an association does not reset its title or state.
 		for _, child := range b.childAssociations {
@@ -2211,7 +2213,13 @@ func (b *acpBridge) writeClientReplay(client *acpBridgeClient) bool {
 		if replay[index].message.Sequence <= client.replayAfter {
 			continue
 		}
-		if !write(replay[index].message) {
+		message := replay[index].message
+		if message.childAnnouncement {
+			// Its current policy was primed before replay. A past directory
+			// patch cannot authorize requests interleaved with replay frames.
+			message.HistoricalChild = true
+		}
+		if !write(message) {
 			return false
 		}
 	}

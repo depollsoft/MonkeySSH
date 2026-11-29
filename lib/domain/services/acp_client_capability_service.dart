@@ -734,6 +734,13 @@ final class AcpClientCapabilityService {
     await registry.close();
   }
 
+  /// Invalidates in-flight work and dismisses decisions for a cancelled turn.
+  /// Later requests on the same session can use its existing workspace again.
+  Future<void> cancelSessionRequests(String sessionId) {
+    _activeRequests.removeWhere((_, owner) => owner == sessionId);
+    return registry.cancelForSession(sessionId);
+  }
+
   /// Cancels and removes only the pending permission/write requests that
   /// belong to [sessionId], leaving any other session sharing this bridge
   /// attachment (for example a fork) untouched.
