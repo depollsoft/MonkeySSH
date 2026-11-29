@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.271"
+	monkeyMuxVersion                  = "0.1.272"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -1106,7 +1106,13 @@ type muxWindow struct {
 	// escape-sequence replies — be delivered as win32-input-mode key events.
 	// ConPTY's input parser drops raw OSC/DCS sequences, so synthetic replies
 	// written into the window pty must be re-encoded while this mode is on.
-	win32InputMode                       bool
+	win32InputMode bool
+	// cursorQuerySplit holds the start of a cursor position query cut off at
+	// the end of a ConPTY window's read until the rest arrives; see
+	// deliverWindowOutput. outputMu orders delivering it against later reads.
+	outputMu                             sync.Mutex
+	cursorQuerySplit                     []byte
+	cursorQuerySplitGeneration           uint64
 	privateModes                         map[string]bool
 	terminalProgress                     *terminalProgressSnapshot
 	insertModeEnabled                    bool
@@ -7348,12 +7354,79 @@ func (s *muxServer) readWindow(window *muxWindow) {
 		n, err := window.pty.Read(buf)
 		if n > 0 {
 			s.scheduleProcessMetadataRefresh(window)
-			s.handleWindowOutput(window.id, buf[:n])
+			s.deliverWindowOutput(window, buf[:n])
 		}
 		if err != nil {
+			s.flushCursorQuerySplit(window, 0, true)
 			return
 		}
 	}
+}
+
+// conPtyCursorQuerySplitDelay bounds how long the start of a cursor position
+// query cut off at the end of a read waits for the rest.
+const conPtyCursorQuerySplitDelay = 25 * time.Millisecond
+
+// deliverWindowOutput hands a read of the window's pty to handleWindowOutput.
+//
+// MonkeyMux answers a ConPTY window's cursor position queries itself (see
+// conPtyCursorQueriesLocked), but only a query that arrives whole: one cut
+// off at the end of a read would otherwise go to the terminal, whose answer
+// can come after ConPTY stopped waiting. So the start of a query at the end
+// of a ConPTY window's read is held until the next read completes it, or
+// briefly if none does.
+func (s *muxServer) deliverWindowOutput(window *muxWindow, chunk []byte) {
+	window.outputMu.Lock()
+	defer window.outputMu.Unlock()
+	data := chunk
+	if len(window.cursorQuerySplit) > 0 {
+		data = append(window.cursorQuerySplit, chunk...)
+		window.cursorQuerySplit = nil
+	}
+	window.cursorQuerySplitGeneration++
+	s.mu.Lock()
+	conPty := window.win32InputMode
+	s.mu.Unlock()
+	if hold := cursorQueryPrefixSuffixLength(data); conPty && hold > 0 {
+		window.cursorQuerySplit = append([]byte(nil), data[len(data)-hold:]...)
+		data = data[:len(data)-hold]
+		generation := window.cursorQuerySplitGeneration
+		time.AfterFunc(conPtyCursorQuerySplitDelay, func() {
+			s.flushCursorQuerySplit(window, generation, false)
+		})
+	}
+	if len(data) > 0 {
+		s.handleWindowOutput(window.id, data)
+	}
+}
+
+// flushCursorQuerySplit delivers a held query start that nothing completed:
+// with force, or when generation is still the latest delivery.
+func (s *muxServer) flushCursorQuerySplit(window *muxWindow, generation uint64, force bool) {
+	window.outputMu.Lock()
+	defer window.outputMu.Unlock()
+	if len(window.cursorQuerySplit) == 0 ||
+		(!force && window.cursorQuerySplitGeneration != generation) {
+		return
+	}
+	data := window.cursorQuerySplit
+	window.cursorQuerySplit = nil
+	window.cursorQuerySplitGeneration++
+	s.handleWindowOutput(window.id, data)
+}
+
+// cursorQueryPrefixSuffixLength returns the length of the longest suffix of
+// data that begins a cursor position query without completing it.
+func cursorQueryPrefixSuffixLength(data []byte) int {
+	for length := min(len(data), len(extendedCursorPositionQuery)-1); length > 0; length-- {
+		suffix := string(data[len(data)-length:])
+		if (length < len(cursorPositionQuery) &&
+			strings.HasPrefix(cursorPositionQuery, suffix)) ||
+			strings.HasPrefix(extendedCursorPositionQuery, suffix) {
+			return length
+		}
+	}
+	return 0
 }
 
 // scheduleProcessMetadataRefresh runs a due metadata refresh off the output
@@ -7459,7 +7532,10 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 	var cursorQueries [][2]int
 	heldByRedraw := window.terminalOutputForwarding && window.redrawForwardingPaused
 	if window.win32InputMode {
-		cursorQueries = window.conPtyCursorQueriesLocked(chunk)
+		cursorQueries = window.conPtyCursorQueriesLocked(
+			chunk,
+			!s.terminalOwesRepliesLocked(windowID),
+		)
 	} else if heldByRedraw && !s.terminalOwesRepliesLocked(windowID) {
 		cursorQueries = window.redrawHeldCursorQueriesLocked(chunk)
 	}
@@ -15809,50 +15885,59 @@ const extendedCursorPositionQuery = "\x1b[?6n"
 // reply (terminalOwesRepliesLocked), and call this before the chunk is
 // observed.
 func (w *muxWindow) redrawHeldCursorQueriesLocked(chunk []byte) [][2]int {
-	if !w.redrawForwardingPaused ||
-		len(w.redrawForwardingQueryBuffer) > 0 ||
+	if !w.redrawForwardingPaused || w.holdsTerminalQueriesLocked() {
+		return nil
+	}
+	return w.leadingCursorQueriesLocked(chunk, true)
+}
+
+// holdsTerminalQueriesLocked reports whether the window holds or queues a
+// query for the terminal, whose reply a local answer must not overtake.
+func (w *muxWindow) holdsTerminalQueriesLocked() bool {
+	return len(w.redrawForwardingQueryBuffer) > 0 ||
 		len(w.secondaryQueryCarry) > 0 ||
 		len(w.attachOscBuffer) > 0 ||
 		len(w.pendingTerminalQueryCarry) > 0 ||
 		len(w.pendingTerminalQueries) > 0 ||
-		len(w.pendingTerminalQueriesInFlight) > 0 {
-		return nil
-	}
-	return w.leadingCursorQueriesLocked(chunk)
+		len(w.pendingTerminalQueriesInFlight) > 0
 }
 
 // conPtyCursorQueriesLocked returns the byte ranges of the cursor position
 // queries in a ConPTY window's chunk that MonkeyMux answers itself from the
-// screen model.
+// screen model. ordered reports that no reply to an earlier query is still to
+// come: the window holds no query for the terminal and none is owed.
 //
-// Most of them are ConPTY's own. When a program reads its console cursor after
-// output ConPTY passed through without interpreting, which Codex does after
-// every resize, ConPTY asks the terminal where the cursor is, keeps the
-// program waiting for the answer, and gives up after half a second. An answer
-// that arrives later is handed to the program as input, where it can show up
-// as typed text ("[28;35R" in Codex's composer). The terminal's answer is
-// never sooner than a network round trip, and a redraw pause, a reply the
-// terminal still owes, or the window not being shown (whose queries wait until
-// it is) makes it later still. A phone keyboard opening or closing resizes the
-// window several times in a row.
+// ConPTY asks the terminal where the cursor is (CSI 6 n) when a program reads
+// its console cursor after output ConPTY passed through without interpreting,
+// which Codex does after every resize. It keeps the program waiting for the
+// answer and gives up after half a second; an answer that arrives later is
+// handed to the program as input, where it can show up as typed text
+// ("[28;35R" in Codex's composer). The terminal's answer is never sooner than
+// a network round trip, and a redraw pause, a reply the terminal still owes,
+// or the window not being shown (whose queries wait until it is) makes it
+// later still. A phone keyboard opening or closing resizes the window several
+// times in a row.
 //
-// ConPTY takes the answer to its own query out of its input, so the answer
-// cannot be out of order with the program's replies, and an earlier query
-// does not hold it back. A program's own query reaches the program's input,
-// though, and one written behind another query in the same output may be
-// waiting for the replies in order, so the scan stops at the first other
-// query in the chunk. Call this before the chunk is observed.
-func (w *muxWindow) conPtyCursorQueriesLocked(chunk []byte) [][2]int {
-	return w.leadingCursorQueriesLocked(chunk)
+// ConPTY takes the answer to its own query out of its input, so it cannot be
+// out of order with the program's replies, and an earlier query does not hold
+// a CSI 6 n back. ConPTY never asks with DECXCPR (CSI ? 6 n), so that query is
+// the program's own and is answered locally only when ordered. A program's
+// query may also be waiting behind another in the same output, so the scan
+// stops at the first other query in the chunk. Call this before the chunk is
+// observed.
+func (w *muxWindow) conPtyCursorQueriesLocked(chunk []byte, ordered bool) [][2]int {
+	return w.leadingCursorQueriesLocked(chunk, ordered && !w.holdsTerminalQueriesLocked())
 }
 
 // leadingCursorQueriesLocked returns the byte ranges of the cursor position
-// queries in chunk ahead of every other query.
+// queries in chunk ahead of every other query. DECXCPR counts as a cursor
+// position query only with extended; otherwise it ends the scan like any
+// other query.
 //
 // The query scanner does not know every string or sequence the screen model
 // is inside, so nothing is returned unless the output starts between
 // sequences; appendHistoryReportingCursorLocked checks each query in turn.
-func (w *muxWindow) leadingCursorQueriesLocked(chunk []byte) [][2]int {
+func (w *muxWindow) leadingCursorQueriesLocked(chunk []byte, extended bool) [][2]int {
 	if !w.terminalOutputIsGroundLocked() {
 		return nil
 	}
@@ -15873,7 +15958,7 @@ func (w *muxWindow) leadingCursorQueriesLocked(chunk []byte) [][2]int {
 		}
 		if isQuery {
 			if query := string(chunk[i:end]); query != cursorPositionQuery &&
-				query != extendedCursorPositionQuery {
+				(!extended || query != extendedCursorPositionQuery) {
 				break
 			}
 			queries = append(queries, [2]int{i, end})
@@ -19483,7 +19568,20 @@ func pathFromOsc7(value string) string {
 	if !strings.HasPrefix(parsed.Path, "/") {
 		return ""
 	}
+	if runtime.GOOS == "windows" {
+		return windowsFileURIPath(parsed.Path)
+	}
 	return parsed.Path
+}
+
+// windowsFileURIPath turns the path of a Windows file URI into a native path:
+// file:///C:/Users/me has the path /C:/Users/me, which is C:\Users\me.
+func windowsFileURIPath(path string) string {
+	if len(path) >= 3 && path[0] == '/' && path[2] == ':' &&
+		(path[1] >= 'A' && path[1] <= 'Z' || path[1] >= 'a' && path[1] <= 'z') {
+		path = path[1:]
+	}
+	return filepath.FromSlash(path)
 }
 
 func (s *muxServer) clearAlertsLocked(activeID string) {

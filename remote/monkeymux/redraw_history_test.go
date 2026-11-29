@@ -337,6 +337,20 @@ func TestRedrawFallbackSurvivesIncrementalHistoryEviction(t *testing.T) {
 	}
 }
 
+// holdOutputForRedraw begins a redraw pause for window, as a resize does.
+// selectWindow begins one too, but it ends on a timer that a loaded run can
+// reach while a test builds the output the pause should hold.
+func holdOutputForRedraw(t *testing.T, server *muxServer, window *muxWindow) {
+	t.Helper()
+	server.mu.Lock()
+	server.pauseAttachForwardingForRedrawLocked(window, server.width, server.height)
+	paused := window.redrawForwardingPaused
+	server.mu.Unlock()
+	if !paused {
+		t.Fatal("the window's output is not held for a redraw")
+	}
+}
+
 // TestOversizedRedrawPaintsScreenModel covers the other byte cut: a repaint
 // longer than the redraw buffer budget used to lose its head, which is where
 // the top rows are painted.
@@ -357,6 +371,7 @@ func TestOversizedRedrawPaintsScreenModel(t *testing.T) {
 	for repaint.Len() <= foregroundRedrawBufferLimitBytes+4096 {
 		repaint.WriteString("\x1b[2Ktail status ·\r")
 	}
+	holdOutputForRedraw(t, server, window)
 	server.handleWindowOutput(window.id, repaint.Bytes())
 	server.mu.Lock()
 	generation := window.redrawForwardingGeneration
@@ -474,6 +489,7 @@ func TestOversizedRedrawReplaysEveryPlaceholderImage(t *testing.T) {
 	for repaint.Len() <= foregroundRedrawBufferLimitBytes+4096 {
 		repaint.WriteString("\x1b[2Ktail status ·\r")
 	}
+	holdOutputForRedraw(t, server, window)
 	server.handleWindowOutput(window.id, repaint.Bytes())
 	server.mu.Lock()
 	generation := window.redrawForwardingGeneration

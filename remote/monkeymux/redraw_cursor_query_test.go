@@ -542,18 +542,19 @@ func TestConPtyCursorQueryIsAnsweredFromScreenModel(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		earlier   func(*muxWindow)
-		chunk     string
+		chunks    []string
 		report    string
 		forwarded string
+		history   string
 	}{
 		{
 			name:   "outside a redraw pause",
-			chunk:  "\x1b[5;10H\x1b[?25h" + cursorPositionQuery,
+			chunks: []string{"\x1b[5;10H\x1b[?25h" + cursorPositionQuery},
 			report: "\x1b[5;10R",
 		},
 		{
 			name:   "extended",
-			chunk:  "\x1b[5;10H" + extendedCursorPositionQuery,
+			chunks: []string{"\x1b[5;10H" + extendedCursorPositionQuery},
 			report: "\x1b[?5;10R",
 		},
 		{
@@ -561,7 +562,7 @@ func TestConPtyCursorQueryIsAnsweredFromScreenModel(t *testing.T) {
 			earlier: func(window *muxWindow) {
 				window.pendingTerminalQueriesInFlight = []byte("\x1b[c")
 			},
-			chunk:  "\x1b[5;10H" + cursorPositionQuery,
+			chunks: []string{"\x1b[5;10H" + cursorPositionQuery},
 			report: "\x1b[5;10R",
 		},
 		{
@@ -569,19 +570,45 @@ func TestConPtyCursorQueryIsAnsweredFromScreenModel(t *testing.T) {
 			earlier: func(window *muxWindow) {
 				window.pendingTerminalQueries = []byte("\x1b[c")
 			},
-			chunk:  "\x1b[5;10H" + cursorPositionQuery,
+			chunks: []string{"\x1b[5;10H" + cursorPositionQuery},
 			report: "\x1b[5;10R",
 		},
 		{
 			// The model cannot answer as the terminal would, so the terminal
 			// still does.
 			name:      "after printing",
-			chunk:     "\x1b[5;10Hhi" + cursorPositionQuery,
+			chunks:    []string{"\x1b[5;10Hhi" + cursorPositionQuery},
 			forwarded: cursorPositionQuery,
 		},
 		{
+			// ConPTY never asks with DECXCPR, so it is the program's own
+			// query, answered by the terminal behind the earlier reply.
+			name: "extended behind a query sent to the terminal",
+			earlier: func(window *muxWindow) {
+				window.pendingTerminalQueriesInFlight = []byte("[c")
+			},
+			chunks:    []string{"[5;10H" + extendedCursorPositionQuery},
+			forwarded: extendedCursorPositionQuery,
+		},
+		{
+			name:   "split across reads",
+			chunks: []string{"[5;10H[", "6n"},
+			report: "[5;10R",
+		},
+		{
+			name:   "extended split across reads",
+			chunks: []string{"[5;10H[?6", "n"},
+			report: "[?5;10R",
+		},
+		{
+			// A held start that nothing completes is still delivered.
+			name:    "a query start nothing completes",
+			chunks:  []string{"[5;10Hx["},
+			history: "x[",
+		},
+		{
 			name:      "behind another query in the same output",
-			chunk:     "\x1b[5;10H\x1b[c" + cursorPositionQuery,
+			chunks:    []string{"\x1b[5;10H\x1b[c" + cursorPositionQuery},
 			forwarded: "\x1b[c" + cursorPositionQuery,
 		},
 	} {
@@ -594,7 +621,16 @@ func TestConPtyCursorQueryIsAnsweredFromScreenModel(t *testing.T) {
 				tc.earlier(window)
 			}
 
-			server.handleWindowOutput("@1", []byte(tc.chunk))
+			for _, chunk := range tc.chunks {
+				server.deliverWindowOutput(window, []byte(chunk))
+			}
+			waitUntil(t, time.Second, time.Millisecond, func() bool {
+				window.outputMu.Lock()
+				defer window.outputMu.Unlock()
+				return len(window.cursorQuerySplit) == 0
+			}, func() {
+				t.Fatal("the held query start was never delivered")
+			})
 			waitForWindowReplies(t, window)
 			waitForTestAttachWrites(t, server)
 
@@ -607,6 +643,12 @@ func TestConPtyCursorQueryIsAnsweredFromScreenModel(t *testing.T) {
 			}
 			if !strings.Contains(got, tc.forwarded) {
 				t.Fatalf("attach output = %q, want %q forwarded", got, tc.forwarded)
+			}
+			server.mu.Lock()
+			history := string(window.history)
+			server.mu.Unlock()
+			if !strings.HasSuffix(history, tc.history) {
+				t.Fatalf("window history = %q, want it to end with %q", history, tc.history)
 			}
 		})
 	}
