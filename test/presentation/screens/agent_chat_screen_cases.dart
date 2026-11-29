@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/presentation/screens/acp_quick_selectors.dart';
 
 import '../../support/fake_acp_session_manager.dart';
@@ -14,6 +15,7 @@ void registerPresentationScreensAgentChatScreenTests() {
     List<AcpQuickSelectorData> selectors(
       AcpSessionState session, {
       List<String>? scope,
+      String? fusionTier,
     }) => buildAcpQuickSelectors(
       session,
       providerId: session.key.providerId,
@@ -23,7 +25,102 @@ void registerPresentationScreensAgentChatScreenTests() {
       setMode: (value) async => selected.add(('mode', value)),
       setAutoApprovePermissions: ({required enabled}) async =>
           selected.add(('autoApprove', enabled)),
+      copilotFusionTier: fusionTier,
+      setCopilotFusionTier: (tier) async => selected.add(('fusionTier', tier)),
     );
+
+    group('Copilot Fusion', () {
+      // Copilot CLI 1.0.117 offers Fusion as "Auto" and drops its effort
+      // option while that model is selected.
+      AcpSessionState copilot({
+        String model = 'auto',
+        String providerId = AcpBuiltinProviderIds.copilotCli,
+        List<AcpAvailableCommand> commands = const [
+          AcpAvailableCommand(name: 'model', description: ''),
+        ],
+      }) => fakeAcpSession(
+        key: fakeAcpKey(providerId: providerId),
+        availableCommands: commands,
+        configOptions: [
+          AcpSelectConfigOption(
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            currentValue: model,
+            options: const [
+              AcpConfigValue(
+                value: 'auto',
+                name: 'Auto',
+                description: 'Let Copilot pick the best model',
+              ),
+              AcpConfigValue(value: 'claude-sonnet-5.5', name: 'Sonnet'),
+            ],
+          ),
+        ],
+      );
+
+      test('names the Auto model and offers its tiers', () async {
+        final result = selectors(copilot());
+        expect(result.map((item) => item.label), [
+          'Model',
+          'Fusion tier',
+          'Permission',
+        ]);
+        expect(result.first.currentValue, 'auto');
+        expect(result.first.choices.map((choice) => choice.label), [
+          'Copilot Fusion',
+          'Sonnet',
+        ]);
+        final tier = result[1];
+        expect(tier.currentValue, isEmpty);
+        expect(tier.choices.map((choice) => (choice.value, choice.label)), [
+          ('standard', 'Standard'),
+          ('high', 'High'),
+          ('max', 'Max'),
+        ]);
+        await tier.onSelected('max');
+        await result.first.onSelected('claude-sonnet-5.5');
+        expect(selected, [
+          ('fusionTier', 'max'),
+          ('model', 'claude-sonnet-5.5'),
+        ]);
+        expect(copilotFusionTierCommand('max'), '/model fusion max');
+      });
+
+      test('shows the tier chosen in this chat', () {
+        final result = selectors(copilot(), fusionTier: 'high');
+        expect(result[1].currentValue, 'high');
+      });
+
+      test('holds tier changes during a turn', () {
+        expect(selectors(copilot())[1].enabled, isTrue);
+        final busy = copilot().copyWith(
+          promptStatus: AcpPromptStatus.streaming,
+        );
+        final result = selectors(busy);
+        expect(result[1].enabled, isFalse);
+        expect(result.first.enabled, isTrue);
+      });
+
+      test('offers no tier for another model', () {
+        final result = selectors(copilot(model: 'claude-sonnet-5.5'));
+        expect(result.map((item) => item.label), ['Model', 'Permission']);
+        expect(result.first.choices.first.label, 'Copilot Fusion');
+      });
+
+      test('offers no tier when Copilot has no model command', () {
+        final result = selectors(copilot(commands: const []));
+        expect(result.map((item) => item.label), ['Model', 'Permission']);
+      });
+
+      test("leaves another agent's Auto model alone", () {
+        final result = selectors(
+          copilot(providerId: AcpBuiltinProviderIds.codex),
+        );
+        expect(result.map((item) => item.label), ['Model', 'Permission']);
+        expect(result.first.choices.first.label, 'Auto');
+      });
+    });
 
     test('empty sessions expose the fallback permission choices', () async {
       final result = selectors(fakeAcpSession());

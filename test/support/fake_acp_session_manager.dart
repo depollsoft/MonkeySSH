@@ -161,6 +161,15 @@ class FakeAcpSessionManager extends AcpSessionManager {
 
   final List<(String, Object)> configOptionSets = <(String, Object)>[];
 
+  /// Prompts sent with [prompt], in call order.
+  final List<List<AcpContentBlock>> sentPrompts = <List<AcpContentBlock>>[];
+
+  /// When set, [prompt] fails with this error.
+  Object? promptError;
+
+  /// The stop reason [prompt] ends with.
+  AcpStopReason promptStopReason = AcpStopReason.endTurn;
+
   /// Sign-in choosers passed to [startNewSession], in call order.
   final List<AcpAuthenticationChooser?> startChoosers =
       <AcpAuthenticationChooser?>[];
@@ -390,6 +399,20 @@ class FakeAcpSessionManager extends AcpSessionManager {
   }
 
   @override
+  Future<AcpPromptResult> prompt(
+    AcpSessionKey key,
+    List<AcpContentBlock> content,
+  ) async {
+    sentPrompts.add(List<AcpContentBlock>.of(content));
+    final error = promptError;
+    if (error != null) {
+      // ignore: only_throw_errors
+      throw error;
+    }
+    return AcpPromptResult(stopReason: promptStopReason);
+  }
+
+  @override
   Future<void> setAutoApprovePermissions(
     AcpSessionKey key, {
     required bool enabled,
@@ -482,6 +505,7 @@ AcpSessionState fakeAcpSession({
       const <AcpAwaitingElicitation>[],
   AcpTimeline timeline = const AcpTimeline.empty(),
   List<AcpAuthMethod> authMethods = const <AcpAuthMethod>[],
+  List<AcpAvailableCommand> availableCommands = const <AcpAvailableCommand>[],
   AcpSessionError? error,
 }) {
   final now = lastActivityAt ?? DateTime(2026);
@@ -512,6 +536,7 @@ AcpSessionState fakeAcpSession({
     pendingWrites: pendingWrites,
     pendingElicitations: pendingElicitations,
     awaitingElicitations: awaitingElicitations,
+    availableCommands: availableCommands,
     timeline: timeline,
   );
 }

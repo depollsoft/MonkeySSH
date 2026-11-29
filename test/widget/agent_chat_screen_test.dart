@@ -745,6 +745,107 @@ void main() {
     },
   );
 
+  testWidgets('Copilot Fusion tier is set with the model command', (
+    tester,
+  ) async {
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(
+          availableCommands: const [
+            AcpAvailableCommand(name: 'model', description: ''),
+          ],
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              currentValue: 'auto',
+              options: [
+                AcpConfigValue(value: 'auto', name: 'Auto'),
+                AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+              ],
+            ),
+          ],
+        ),
+      ],
+    );
+    await tester.pumpWidget(_wrap(manager));
+    await tester.pumpAndSettle();
+
+    // The pill names itself until a tier is chosen: Copilot does not report
+    // the tier in use.
+    final pill = find.byKey(
+      const ValueKey('acp-quick-selector-pill-Fusion tier'),
+    );
+    expect(find.text('Copilot Fusion'), findsOneWidget);
+    expect(
+      find.descendant(of: pill, matching: find.text('Fusion tier')),
+      findsOneWidget,
+    );
+
+    await tester.tap(findTooltip('Change fusion tier'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('High').last);
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: pill, matching: find.text('High')),
+      findsOneWidget,
+    );
+
+    // Copilot refuses a tier that a managed setting locks.
+    manager.promptError = StateError('locked');
+    await tester.tap(findTooltip('Change fusion tier'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Max').last);
+    await tester.pumpAndSettle();
+    expect(find.text('Could not change fusion tier.'), findsOneWidget);
+    expect(
+      find.descendant(of: pill, matching: find.text('High')),
+      findsOneWidget,
+    );
+    // A command Copilot refuses or the user cancels ends without an error.
+    manager
+      ..promptError = null
+      ..promptStopReason = AcpStopReason.refusal;
+    ScaffoldMessenger.of(tester.element(pill)).clearSnackBars();
+    await tester.pumpAndSettle();
+    await tester.tap(findTooltip('Change fusion tier'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Standard').last);
+    await tester.pumpAndSettle();
+    expect(find.text('Could not change fusion tier.'), findsOneWidget);
+    expect(
+      find.descendant(of: pill, matching: find.text('High')),
+      findsOneWidget,
+    );
+    expect(manager.sentPrompts.map((prompt) => prompt.single), [
+      isA<AcpTextContent>().having((c) => c.text, 'text', '/model fusion high'),
+      isA<AcpTextContent>().having((c) => c.text, 'text', '/model fusion max'),
+      isA<AcpTextContent>().having(
+        (c) => c.text,
+        'text',
+        '/model fusion standard',
+      ),
+    ]);
+
+    // During a turn the command would wait behind it, so the pill is off.
+    manager.emit(
+      AcpSessionManagerState(
+        sessions: [
+          manager.state.sessions.single.copyWith(
+            promptStatus: AcpPromptStatus.streaming,
+          ),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    ScaffoldMessenger.of(tester.element(pill)).clearSnackBars();
+    await tester.pumpAndSettle();
+    await tester.tap(findTooltip('Change fusion tier'), warnIfMissed: false);
+    await tester.pumpAndSettle();
+    expect(find.text('Max'), findsNothing);
+  });
+
   testWidgets('permission pill preserves provider-supported modes', (
     tester,
   ) async {
