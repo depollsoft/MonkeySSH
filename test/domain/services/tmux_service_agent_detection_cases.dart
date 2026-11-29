@@ -566,8 +566,34 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
         expect(metadata?.title, 'Fix the flaky CI job');
 
         await File('$root/annotations/$conversation.pbtxt')
+            .writeAsString(r'title:"Investigate C:\\temp"  plan_execute:true');
+        metadata = await probe();
+        expect(metadata?.title, r'Investigate C:\temp');
+
+        await File('$root/annotations/$conversation.pbtxt')
+            .writeAsString(r'title:"Fix\nCI"  plan_execute:true');
+        metadata = await probe();
+        expect(metadata?.title, 'Fix CI');
+
+        await File('$root/annotations/$conversation.pbtxt')
             .writeAsString(r'title:"Stabilize \"CI\""  plan_execute:true');
         metadata = await probe();
+        expect(metadata?.title, 'Stabilize "CI"');
+
+        await fakeLsof.writeAsString('#!/bin/sh\nexit 0\n');
+        await fakePs.writeAsString(
+          [
+            '#!/bin/sh',
+            r'case "$*" in',
+            '  "-eo pid=,ppid=,comm=,args=")',
+            "    printf '%s\\n' '42 1 zsh zsh' \"501 42 agy agy --conversation '$conversation'\"",
+            '    ;;',
+            'esac',
+            '',
+          ].join('\n'),
+        );
+        metadata = await probe();
+        expect(metadata?.sessionId, conversation);
         expect(metadata?.title, 'Stabilize "CI"');
       }, skip: Platform.isWindows ? 'Requires a POSIX shell.' : false);
 

@@ -2207,35 +2207,46 @@ branch refs/heads/main
             return _buildExecSession(stdout: jsonPaths.join('\n'));
           }
           if (command.contains('history.jsonl')) {
-            return _buildExecSession(
-              stdout: [
-                jsonEncode({
-                  'conversationId': 'history',
-                  'display': 'Old history',
-                }),
-                'malformed history',
-                jsonEncode({
-                  'conversationId': 'history',
-                  'display': 'Newest history',
-                  'workspace': cwd,
-                  'timestamp': 1780000000000,
-                }),
-                jsonEncode({
-                  'conversationId': 'encoded',
-                  'display': 'Ignored history',
-                }),
-                jsonEncode({'conversationId': 'fallback', 'workspace': cwd}),
-                jsonEncode({'conversationId': 'prompted', 'display': '/model'}),
-                jsonEncode({
-                  'conversationId': 'prompted',
-                  'display': 'First prompt',
-                }),
-                jsonEncode({
-                  'conversationId': 'prompted',
-                  'display': 'Continue',
-                }),
-              ].join('\n'),
-            );
+            final isRecentHistoryRead = windows
+                ? command.contains(' -Tail ')
+                : command.contains('tail -n ');
+            final historyEntries = isRecentHistoryRead
+                ? [
+                    jsonEncode({
+                      'conversationId': 'history',
+                      'display': 'Newest history',
+                      'workspace': cwd,
+                      'timestamp': 1780000000000,
+                    }),
+                    jsonEncode({
+                      'conversationId': 'encoded',
+                      'display': 'Ignored history',
+                    }),
+                    jsonEncode({
+                      'conversationId': 'fallback',
+                      'workspace': cwd,
+                    }),
+                    jsonEncode({
+                      'conversationId': 'prompted',
+                      'display': 'Continue',
+                    }),
+                  ]
+                : [
+                    jsonEncode({
+                      'conversationId': 'history',
+                      'display': 'Old history',
+                    }),
+                    'malformed history',
+                    jsonEncode({
+                      'conversationId': 'prompted',
+                      'display': '/model',
+                    }),
+                    jsonEncode({
+                      'conversationId': 'prompted',
+                      'display': 'First prompt',
+                    }),
+                  ];
+            return _buildExecSession(stdout: historyEntries.join('\n'));
           }
           if (command.contains('antigravity-cli')) {
             return _buildExecSession(
@@ -2362,14 +2373,19 @@ branch refs/heads/main
                 );
               }
               if (command.contains('history.jsonl')) {
-                expect(
-                  command,
-                  contains(
-                    windows
-                        ? '-Tail ${scanLimit * 5}'
-                        : 'tail -n ${scanLimit * 5}',
-                  ),
-                );
+                final readsEarliestPrompts = windows
+                    ? command.contains('[System.IO.File]::ReadLines')
+                    : command.contains('awk -v ids=');
+                if (!readsEarliestPrompts) {
+                  expect(
+                    command,
+                    contains(
+                      windows
+                          ? '-Tail ${scanLimit * 5}'
+                          : 'tail -n ${scanLimit * 5}',
+                    ),
+                  );
+                }
               } else if (command.contains('antigravity-cli')) {
                 return _buildExecSession(
                   stdout: conversationPaths

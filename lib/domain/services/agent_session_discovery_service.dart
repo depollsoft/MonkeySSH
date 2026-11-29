@@ -2812,6 +2812,16 @@ class AgentSessionDiscoveryService {
                 '~/.gemini/antigravity-cli/history.jsonl 2>/dev/null',
               );
         final historyById = _parseAntigravityHistoryJsonl(historyOutput);
+        final firstPromptsCommand = _antigravityFirstPromptsCommand(
+          conversationFiles.map((file) => _fileNameWithoutExtension(file.path)),
+          windows: session.remoteIsWindows,
+        );
+        final firstPromptOutput = session.remoteIsWindows
+            ? await _execWindowsPowerShell(session, firstPromptsCommand)
+            : await _exec(session, firstPromptsCommand);
+        final firstPromptsById = _parseAntigravityHistoryJsonl(
+          firstPromptOutput,
+        );
         final annotationPaths = conversationFiles
             .map(
               (file) =>
@@ -2843,7 +2853,10 @@ class AgentSessionDiscoveryService {
               sessionId: sessionId,
               workingDirectory: history?.workingDirectory,
               lastActive: history?.updatedAt ?? file.modifiedAt,
-              summary: annotationTitle ?? history?.summary,
+              summary:
+                  annotationTitle ??
+                  firstPromptsById[sessionId]?.summary ??
+                  history?.summary,
             ),
           );
         }
@@ -4909,6 +4922,83 @@ Map<String, _AntigravityHistoryEntry> _parseAntigravityHistoryJsonl(
     );
   }
   return entries;
+}
+
+String _antigravityFirstPromptsCommand(
+  Iterable<String> sessionIds, {
+  required bool windows,
+}) {
+  final ids = sessionIds
+      .where((id) => RegExp(r'^[A-Za-z0-9._-]+$').hasMatch(id))
+      .toSet()
+      .toList(growable: false);
+  if (ids.isEmpty) return ':';
+
+  if (windows) {
+    final body = StringBuffer()
+      ..write(r'$__flPath=Join-Path $env:USERPROFILE ')
+      ..write(powerShellSingleQuote('.gemini/antigravity-cli/history.jsonl'))
+      ..write(r';$__flIds=@(')
+      ..write(ids.map(powerShellSingleQuote).join(','))
+      ..write(r');$__flSeen=@{};')
+      ..write(r'if(Test-Path -LiteralPath $__flPath -PathType Leaf){')
+      ..write(r'foreach($__flLine in [System.IO.File]::ReadLines($__flPath)){')
+      ..write(
+        r'try{$__flEntry=ConvertFrom-Json -InputObject $__flLine -ErrorAction Stop;',
+      )
+      ..write(r'$__flId=[string]$__flEntry.conversationId;')
+      ..write(r'$__flDisplay=[string]$__flEntry.display;')
+      ..write(
+        r'if($__flIds -contains $__flId -and !$__flSeen.ContainsKey($__flId) -and ',
+      )
+      ..write(r'$__flDisplay -and !$__flDisplay.StartsWith(')
+      ..write("'/')){")
+      ..write(r'$__flSeen[$__flId]=$true;')
+      ..write(r'[void]$__flOut.Append($__flLine);')
+      ..write(r'[void]$__flOut.Append([char]10)}}catch{}}}');
+    return powerShellUtf8OutputScript(body.toString());
+  }
+
+  const awk = r'''
+function json_string(line, key,    marker, pos, rest, value, escaped, i, ch) {
+  marker = "\"" key "\""
+  pos = index(line, marker)
+  if (!pos) return ""
+  rest = substr(line, pos + length(marker))
+  sub(/^[[:space:]]*:[[:space:]]*"/, "", rest)
+  value = ""
+  escaped = 0
+  for (i = 1; i <= length(rest); i++) {
+    ch = substr(rest, i, 1)
+    if (escaped) {
+      value = value ch
+      escaped = 0
+    } else if (ch == "\\") {
+      escaped = 1
+    } else if (ch == "\"") {
+      return value
+    } else {
+      value = value ch
+    }
+  }
+  return ""
+}
+BEGIN {
+  count = split(ids, id, ",")
+  for (i = 1; i <= count; i++) wanted[id[i]] = 1
+}
+{
+  session_id = json_string($0, "conversationId")
+  if (!wanted[session_id] || seen[session_id]) next
+  display = json_string($0, "display")
+  if (display == "" || substr(display, 1, 1) == "/") next
+  print $0
+  seen[session_id] = 1
+}
+''';
+  return 'awk -v ids=${shellEscapePosix(ids.join(','))} '
+      '${shellEscapePosix(awk)} '
+      '~/.gemini/antigravity-cli/history.jsonl 2>/dev/null';
 }
 
 String _fileNameWithoutExtension(String path) {

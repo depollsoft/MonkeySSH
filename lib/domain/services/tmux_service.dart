@@ -4453,15 +4453,26 @@ flutty_arg_value() {
   option=\$1
   command_text=\$2
   printf '%s\\n' "\$command_text" | awk -v opt="\$option" '
+function unquote(value, first, last, double_quote, single_quote) {
+  first = substr(value, 1, 1)
+  last = substr(value, length(value), 1)
+  double_quote = sprintf("%c", 34)
+  single_quote = sprintf("%c", 39)
+  if ((first == double_quote && last == double_quote) ||
+      (first == single_quote && last == single_quote)) {
+    return substr(value, 2, length(value) - 2)
+  }
+  return value
+}
 {
   for (i = 1; i <= NF; i++) {
     if (\$i == opt && i < NF) {
-      print \$(i + 1)
+      print unquote(\$(i + 1))
       exit
     }
     prefix = opt "="
     if (index(\$i, prefix) == 1) {
-      print substr(\$i, length(prefix) + 1)
+      print unquote(substr(\$i, length(prefix) + 1))
       exit
     }
   }
@@ -4524,6 +4535,50 @@ flutty_clean_session_title() {
     tr "\\037\\r\\n" "   " |
     awk '{ \$1=\$1; print }' |
     cut -c 1-80
+}
+flutty_antigravity_annotation_title() {
+  annotation_file=\$1
+  [ -r "\$annotation_file" ] || return 0
+  awk '
+BEGIN {
+  quote = sprintf("%c", 34)
+  slash = sprintf("%c", 92)
+}
+{
+  value = \$0
+  if (value !~ /^[[:space:]]*title[[:space:]]*:[[:space:]]*"/) next
+  sub(/^[[:space:]]*title[[:space:]]*:[[:space:]]*"/, "", value)
+  decoded = ""
+  escaped = 0
+  for (i = 1; i <= length(value); i++) {
+    ch = substr(value, i, 1)
+    if (escaped) {
+      if (ch == "n" || ch == "r" || ch == "t" || ch == "b" || ch == "f") {
+        decoded = decoded " "
+      } else if (ch == quote) {
+        decoded = decoded quote
+      } else if (ch == slash) {
+        decoded = decoded slash
+      } else if (ch == "/") {
+        decoded = decoded "/"
+      } else {
+        decoded = decoded slash ch
+      }
+      escaped = 0
+    } else if (ch == slash) {
+      escaped = 1
+    } else if (ch == quote) {
+      gsub(/[[:space:]]+/, " ", decoded)
+      sub(/^ /, "", decoded)
+      sub(/ \$/, "", decoded)
+      if (decoded != "") print substr(decoded, 1, 80)
+      exit
+    } else {
+      decoded = decoded ch
+    }
+  }
+  next
+}' "\$annotation_file" 2>/dev/null
 }
 flutty_copilot_workspace_title() {
   workspace=\$1
@@ -4849,10 +4904,10 @@ flutty_antigravity_session_title() {
   [ -n "\$session_id" ] || return 0
   title=
   annotation_file="\$home/.gemini/antigravity-cli/annotations/\${session_id}.pbtxt"
-  if [ -r "\$annotation_file" ]; then
-    title=\$(grep -E '^[[:space:]]*title[[:space:]]*:[[:space:]]*"' "\$annotation_file" 2>/dev/null |
-      head -n 1 |
-      sed -E 's/^[[:space:]]*title[[:space:]]*:[[:space:]]*"(([^"\\\\]|\\\\.)*)".*/\\1/; s/\\\\(.)/\\1/g')
+  title=\$(flutty_antigravity_annotation_title "\$annotation_file")
+  if [ -n "\$title" ]; then
+    printf '%s\\n' "\$title"
+    return 0
   fi
   if [ -z "\$title" ] && [ -r "\$home/.gemini/antigravity-cli/history.jsonl" ]; then
     title=\$(grep -F "\\"conversationId\\":\\"\$session_id\\"" "\$home/.gemini/antigravity-cli/history.jsonl" 2>/dev/null |
@@ -4877,12 +4932,16 @@ flutty_antigravity_recent_session_match() {
     flutty_json_string_field_from_stdin conversationId)
   if [ -n "\$session_id" ]; then
     title=\$(flutty_antigravity_session_title "\$session_id")
-    flutty_emit_lsof_match "\$session_id" "\$title"
+    flutty_emit_lsof_match "\$session_id" "\$title" normalized
   fi
 }
 flutty_emit_lsof_match() {
   value=\$(printf '%s' "\$1" | tr "\\037\\r\\n" "   ")
-  title=\$(flutty_clean_session_title "\$2")
+  if [ "\${3:-}" = normalized ]; then
+    title=\$2
+  else
+    title=\$(flutty_clean_session_title "\$2")
+  fi
   [ -n "\$value" ] || return 0
   printf '%s%s%s\\n' "\$value" "\$sep" "\$title"
 }
@@ -4916,7 +4975,7 @@ flutty_lsof_session_match() {
         # agy holds its conversation's presence lock open while it runs.
         file=\${path##*/}
         session_id=\${file%.lock}
-        flutty_emit_lsof_match "\$session_id" "\$(flutty_antigravity_session_title "\$session_id")"
+        flutty_emit_lsof_match "\$session_id" "\$(flutty_antigravity_session_title "\$session_id")" normalized
         break
         ;;
       copilot:*/.copilot/session-state/*/workspace.yaml)
