@@ -12,6 +12,7 @@ import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
 import 'package:monkeyssh/domain/services/acp_mcp_server_service.dart';
@@ -319,6 +320,88 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       },
     );
 
+    test(
+      'activity labels and states survive transcript eviction until completion',
+      () async {
+        final connector = _Connector();
+        final manager = build(connector);
+        final key = await start(manager);
+        final transport = connector.transports[key.bridgeId]!;
+        void update(String owner, Map<String, Object?> value) => transport
+            .notify('session/update', {'sessionId': owner, 'update': value});
+        AcpSessionState state() => manager.state.byKeyValue(key.value)!;
+        void child(Map<String, Object?> fields) => update(key.acpSessionId, {
+          'sessionUpdate': 'subagent_update',
+          'sessionId': 'child',
+          ...fields,
+        });
+        void tool(String kind, Map<String, Object?> fields) => update('child', {
+          'sessionUpdate': kind,
+          'toolCallId': 'monitor',
+          ...fields,
+        });
+        child({
+          'title': 'Scout',
+          'state': {'state': 'running'},
+        });
+        tool('tool_call', {'status': 'in_progress', 'title': 'Watcher'});
+        child({'title': 'Reconnect review'});
+        tool('tool_call_update', {'title': 'Watch CI'});
+        final count = const AcpTimelineLimits().maxEntries;
+        for (var i = 0; i < count; i++) {
+          update(key.acpSessionId, {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'done-$i',
+            'status': 'completed',
+          });
+        }
+        Future<bool> trimmed() async {
+          for (var i = 0; i < 100; i++) {
+            await _pump();
+            if (state().timeline.entries.lastOrNull
+                case AcpToolCallEntry(toolCallId: final id)
+                when id == 'done-${count - 1}') {
+              return true;
+            }
+          }
+          return false;
+        }
+
+        expect(await trimmed(), isTrue);
+        expect(state().timeline.overflowed, isTrue);
+        expect(
+          state().timeline.entries.whereType<AcpActivityRecord>(),
+          isEmpty,
+        );
+        final toolId = acpScopedToolId('child', 'monitor');
+        expect(
+          state().timeline.entries.whereType<AcpToolCallEntry>().any(
+            (row) => row.toolCallId == toolId,
+          ),
+          isFalse,
+        );
+        expect(
+          state().liveTools[toolId],
+          AcpLiveTool(
+            sessionId: 'child',
+            title: 'Watch CI',
+            status: 'in_progress',
+          ),
+        );
+        expect(state().childStates['child'], (
+          title: 'Reconnect review',
+          status: 'running',
+        ));
+        child({
+          'state': {'state': 'idle'},
+        });
+        tool('tool_call_update', {'status': 'completed'});
+        await _pump();
+        expect(state().liveTools, isEmpty);
+        expect(state().childStates['child']?.status, 'idle');
+      },
+    );
+
     test('announced children keep their own approvals and live notices stay ephemeral', () async {
       final connector = _Connector(
         capabilityBinding: AcpHostCapabilityBinding(
@@ -368,7 +451,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       });
       await _pump();
       expect(state().pendingPermissions.single.sessionId, key.acpSessionId);
-      expect(state().childStates['child'], 'idle');
+      expect(state().childStates['child']?.status, 'idle');
       await manager.respondToPermission(
         key,
         state().pendingPermissions.single.requestKey,
@@ -597,8 +680,10 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       );
       final key = (result as AcpSessionLaunchStarted).key;
       final state = manager.state.byKeyValue(key.value)!;
-      expect(state.liveTools, {'watch': 'in_progress'});
-      expect(state.childStates, {'current': 'idle'});
+      expect(state.liveTools.keys, ['watch']);
+      expect(state.liveTools['watch']?.status, 'in_progress');
+      expect(state.childStates.keys, ['current']);
+      expect(state.childStates['current']?.status, 'idle');
       expect(state.notice?.title, 'Partial history');
       connector.transports[key.bridgeId]!.sendServerRequest('terminal/create', {
         'sessionId': 'old',

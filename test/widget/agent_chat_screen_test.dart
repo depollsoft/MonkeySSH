@@ -209,8 +209,14 @@ void main() {
         'status': 'in_progress',
       });
       final session = fakeAcpSession(timeline: timeline.snapshot()).copyWith(
-        childStates: {'scout': 'running'},
-        liveTools: {acpScopedToolId('scout', 'watch'): 'in_progress'},
+        childStates: {'scout': (status: 'running', title: 'Reconnect review')},
+        liveTools: {
+          acpScopedToolId('scout', 'watch'): AcpLiveTool(
+            sessionId: 'scout',
+            status: 'in_progress',
+            title: 'Watch CI',
+          ),
+        },
       );
       final manager = FakeAcpSessionManager(sessions: [session]);
       addTearDown(manager.dispose);
@@ -245,6 +251,44 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('trimmed live activity stays inspectable above the composer', (
+    tester,
+  ) async {
+    FluttyTheme.debugUseSystemFonts = true;
+    addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+    final session = fakeAcpSession().copyWith(
+      childStates: {'scout': (status: 'running', title: 'Reconnect review')},
+      liveTools: {
+        acpScopedToolId('scout', 'watch'): AcpLiveTool(
+          sessionId: 'scout',
+          status: 'pending',
+          title: 'Watch CI',
+        ),
+      },
+    );
+    final manager = FakeAcpSessionManager(sessions: [session]);
+    addTearDown(manager.dispose);
+    await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+    await tester.pumpAndSettle();
+    final panel = find.byType(AcpOngoingActivityBar);
+    for (final title in ['Reconnect review', 'Watch CI']) {
+      await tester.tap(find.text('1 running · 1 queued'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.descendant(of: panel, matching: find.text(title)));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text(title),
+        ),
+        findsOneWidget,
+      );
+      expect(find.textContaining('has been trimmed'), findsOneWidget);
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+    }
+  });
 
   for (final (markdown, path) in [
     ('lib/main.dart:42', 'lib/main.dart'),

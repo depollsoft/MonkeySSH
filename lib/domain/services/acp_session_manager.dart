@@ -3469,7 +3469,10 @@ class _SessionController {
       final historical = attachment.client.connection.isLoadingSession(
         _key.acpSessionId,
       );
-      if (!historical && fields.containsKey('state')) {
+      if (!historical &&
+          !notification.isReplay &&
+          (fields.containsKey('state') || fields.containsKey('title'))) {
+        final previous = _state.childStates[child];
         final reported = AcpJson.objectField(fields, 'state');
         final state = reported?['state'];
         if (state == 'idle' && reported?['stopReason'] == 'cancelled') {
@@ -3482,12 +3485,19 @@ class _SessionController {
         _state = _state.copyWith(
           childStates: {
             ..._state.childStates,
-            child: switch (state) {
-              'running' => 'running',
-              'idle' => 'idle',
-              'requires_action' => 'requires_action',
-              _ => 'unknown',
-            },
+            child: (
+              title: fields.containsKey('title')
+                  ? _activityTitle(fields['title'])
+                  : previous?.title,
+              status: !fields.containsKey('state')
+                  ? previous?.status ?? 'unknown'
+                  : switch (state) {
+                      'running' => 'running',
+                      'idle' => 'idle',
+                      'requires_action' => 'requires_action',
+                      _ => 'unknown',
+                    },
+            ),
           },
         );
       }
@@ -3511,38 +3521,62 @@ class _SessionController {
         _syncAllowedRoots();
       }
     }
-    if (notification.update
-        case AcpToolCallUpdate(
-          :final toolCallId,
-          :final status,
-          :final isInitial,
-        )
-        when toolCallId.isNotEmpty &&
-            !notification.isReplay &&
-            !attachment.client.connection.isLoadingSession(_key.acpSessionId) &&
-            (status != null || isInitial)) {
-      final id = acpScopedToolId(
-        _childScope(notification.sessionId),
-        toolCallId,
-      );
-      final reported = status?.value ?? 'pending';
-      final live = reported == 'pending' || reported == 'in_progress';
-      if ((live && _state.liveTools[id] != reported) ||
-          (!live && _state.liveTools.containsKey(id))) {
-        final tools = Map.of(_state.liveTools);
-        if (live) {
-          if (tools.length >= const AcpTimelineLimits().maxEntries &&
-              !tools.containsKey(id)) {
-            tools.remove(tools.keys.first);
-          }
-          tools[id] = reported;
-        } else {
-          tools.remove(id);
-        }
-        _state = _state.copyWith(liveTools: tools);
-      }
+    if (notification.update case final AcpToolCallUpdate update
+        when !notification.isReplay &&
+            !attachment.client.connection.isLoadingSession(_key.acpSessionId)) {
+      _recordLiveTool(notification.sessionId, update);
     }
     _enqueueTimelineUpdate(notification);
+  }
+
+  static String? _activityTitle(Object? value) {
+    if (value is! String || value.trim().isEmpty) return null;
+    return value.length > 256 ? '${value.substring(0, 255)}…' : value;
+  }
+
+  void _recordLiveTool(String sessionId, AcpToolCallUpdate update) {
+    if (update.toolCallId.isEmpty) return;
+    final id = acpScopedToolId(_childScope(sessionId), update.toolCallId);
+    final previous = _state.liveTools[id];
+    final status =
+        update.status?.value ??
+        previous?.status ??
+        (update.isInitial ? 'pending' : null);
+    if (status != 'pending' && status != 'in_progress') {
+      if (previous != null) {
+        _state = _state.copyWith(
+          liveTools: Map.of(_state.liveTools)..remove(id),
+        );
+      }
+      return;
+    }
+    var terminalIds = previous?.terminalIds ?? const <String>{};
+    if (update.content case final content?) {
+      // The ACP client creates terminals before their IDs can be referenced.
+      // Intersect with its bounded registry before retaining any IDs.
+      final running = {
+        for (final terminal in _manager.runningTerminals(_key))
+          if (terminal.sessionId == sessionId) terminal.terminalId,
+      };
+      terminalIds = {
+        if (running.isNotEmpty)
+          for (final reference in content.whereType<AcpToolTerminal>())
+            if (running.contains(reference.terminalId)) reference.terminalId,
+      };
+    }
+    final next = AcpLiveTool(
+      sessionId: sessionId,
+      title: _activityTitle(update.title) ?? previous?.title ?? 'Tool call',
+      status: status!,
+      terminalIds: terminalIds,
+    );
+    if (previous == next) return;
+    final tools = Map.of(_state.liveTools);
+    if (previous == null &&
+        tools.length >= const AcpTimelineLimits().maxEntries) {
+      tools.remove(tools.keys.first);
+    }
+    _state = _state.copyWith(liveTools: tools..[id] = next);
   }
 
   void _enqueueTimelineUpdate(AcpSessionNotification notification) {

@@ -2013,6 +2013,24 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             entryIndex: index,
           );
         });
+      case AcpActivityDetailsTarget(:final title, :final detail):
+        unawaited(
+          showDialog<void>(
+            context: context,
+            builder: (context) => AlertDialog(
+              title: Text(title),
+              content: Text(
+                '$detail\n\nThe earlier transcript for this activity has been trimmed.',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  child: const Text('Close'),
+                ),
+              ],
+            ),
+          ),
+        );
       case AcpActivityRequestTarget(:final key):
         setState(() => _selectedRequest = key);
         WidgetsBinding.instance.addPostFrameCallback((_) {

@@ -73,30 +73,53 @@ void registerAcpTimelineMapperTests() {
     test(
       'one live terminal represents its tool and plan progress stays separate',
       () {
-        final state = _state(
-          timeline: AcpTimeline(
-            entries: [
-              AcpToolCallEntry(
-                toolCallId: 'run',
-                order: 1,
-                title: 'Watch tests',
-                content: const [AcpToolTerminal(terminalId: 'term')],
+        final state =
+            _state(
+              timeline: AcpTimeline(
+                entries: [
+                  AcpToolCallEntry(
+                    toolCallId: 'run',
+                    order: 1,
+                    title: 'Watch tests',
+                    content: [
+                      for (var i = 0; i < 8; i++)
+                        AcpToolTerminal(terminalId: 'released-$i'),
+                      const AcpToolTerminal(terminalId: 'term'),
+                    ],
+                  ),
+                ],
               ),
-            ],
-          ),
-          plan: [
-            AcpPlanEntry.fromJson({
-              'content': 'Review results',
-              'priority': 'medium',
-              'status': 'pending',
-            }),
-          ],
-        ).copyWith(liveTools: {'run': 'in_progress'});
+              plan: [
+                AcpPlanEntry.fromJson({
+                  'content': 'Review results',
+                  'priority': 'medium',
+                  'status': 'pending',
+                }),
+              ],
+            ).copyWith(
+              liveTools: {
+                'run': AcpLiveTool(
+                  sessionId: 'session',
+                  title: 'Watch tests',
+                  status: 'in_progress',
+                ),
+              },
+            );
         final entries = mapAcpSessionTimeline(state);
         const terminal = (
           sessionId: 'session',
           terminalId: 'term',
           command: 'flutter test',
+        );
+        expect(
+          (entries.first as p.AcpToolCallEntry).toolCall.terminalIds,
+          isNot(contains('term')),
+        );
+        expect(
+          acpOngoingActivity(state, entries, [
+            (sessionId: 'other', terminalId: 'term', command: 'other'),
+          ]).map((i) => i.kind),
+          contains(AcpActivityKind.tool),
         );
         final items = acpOngoingActivity(state, entries, [terminal]);
         expect(items.map((i) => i.kind), [

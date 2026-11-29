@@ -208,7 +208,7 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
     final mapped = switch (entry) {
       d.AcpActivityRecord(kind: 'child') => _mapActivity(
         entry,
-        liveState: state.childStates[entry.id],
+        liveState: state.childStates[entry.id]?.status,
       ),
       d.AcpActivityRecord(kind: 'message') => _mapActivity(
         entry,

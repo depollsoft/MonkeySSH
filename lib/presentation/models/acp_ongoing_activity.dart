@@ -1,7 +1,9 @@
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/acp_terminal_display.dart';
+import '../../domain/models/acp_timeline.dart' as domain show AcpToolCallEntry;
 import '../../domain/models/acp_timeline.dart'
     show acpChildSessionId, acpScopedToolId;
+import '../../domain/models/acp_updates.dart' show AcpToolTerminal;
 import 'acp_timeline.dart';
 
 /// Where the user can inspect or act on an activity.
@@ -19,6 +21,18 @@ final class AcpActivityEntryTarget extends AcpActivityTarget {
 
   /// Stable row identifier, including any child scope.
   final String id;
+}
+
+/// Last reported activity details when its transcript row was trimmed.
+final class AcpActivityDetailsTarget extends AcpActivityTarget {
+  /// Creates an inspection target for a retained activity.
+  const AcpActivityDetailsTarget(this.title, this.detail);
+
+  /// Activity name.
+  final String title;
+
+  /// Owner and last reported status.
+  final String detail;
 }
 
 /// An existing decision form above the composer.
@@ -199,6 +213,28 @@ List<AcpOngoingItem> acpOngoingActivity(
   }
   final running = terminals.toList(growable: false);
   final terminalIds = {for (final t in running) (t.sessionId, t.terminalId)};
+  final attachedTools = <String>{
+    if (terminalIds.isNotEmpty)
+      for (final entry
+          in session.timeline.entries.whereType<domain.AcpToolCallEntry>())
+        if (session.liveTools[entry.toolCallId] case final tool?)
+          if (entry.content.whereType<AcpToolTerminal>().any(
+            (reference) =>
+                terminalIds.contains((tool.sessionId, reference.terminalId)),
+          ))
+            entry.toolCallId,
+  };
+  final childRows = <String, ({String title, AcpActivityEntryTarget target})>{};
+  final toolRows =
+      <
+        String,
+        ({
+          String title,
+          String? owner,
+          bool subagent,
+          AcpActivityEntryTarget target,
+        })
+      >{};
   void collect(AcpTimelineEntry entry, int index, String? ownerLabel) {
     final target = AcpActivityEntryTarget(index, entry.id);
     switch (entry) {
@@ -208,21 +244,12 @@ List<AcpOngoingItem> acpOngoingActivity(
         final label = switch (owner) {
           AcpStatusEntry(:final message) => message,
           AcpToolCallEntry(:final toolCall) => toolCall.title,
-          _ => 'Subagent',
+          _ => session.childStates[child]?.title ?? 'Subagent',
         };
-        final state = session.childStates[child];
-        if (child != null &&
-            (state == 'running' || state == 'requires_action') &&
-            !blockedOwners.contains(child)) {
-          final waiting = state == 'requires_action';
-          work.add(
-            AcpOngoingItem(
-              AcpActivityKind.subagent,
-              waiting ? AcpActivityPhase.needsInput : AcpActivityPhase.running,
-              label,
-              waiting ? 'Subagent · Needs input' : 'Subagent · Running',
-              AcpActivityEntryTarget(index, owner?.id ?? entry.id),
-            ),
+        if (child != null) {
+          childRows[child] = (
+            title: label,
+            target: AcpActivityEntryTarget(index, owner?.id ?? entry.id),
           );
         }
         if (owner is AcpToolCallEntry) collect(owner, index, ownerLabel);
@@ -230,27 +257,14 @@ List<AcpOngoingItem> acpOngoingActivity(
           collect(nested, index, label);
         }
       case AcpToolCallEntry(:final toolCall):
-        final status = session.liveTools[toolCall.id];
-        if (status == null ||
-            blockedTools.contains(toolCall.id) ||
-            toolCall.terminalIds.any(
-              (id) => terminalIds.contains((
-                entry.sessionId ?? session.key.acpSessionId,
-                id,
-              )),
-            )) {
-          return;
+        if (session.liveTools.containsKey(toolCall.id)) {
+          toolRows[toolCall.id] = (
+            title: toolCall.title,
+            owner: ownerLabel,
+            subagent: entry.isSubagent,
+            target: target,
+          );
         }
-        final queued = status == 'pending';
-        work.add(
-          AcpOngoingItem(
-            entry.isSubagent ? AcpActivityKind.subagent : AcpActivityKind.tool,
-            queued ? AcpActivityPhase.queued : AcpActivityPhase.running,
-            toolCall.title,
-            '${ownerLabel ?? (entry.isSubagent ? "Subagent" : "Tool")} · ${queued ? "Queued" : "Running"}',
-            target,
-          ),
-        );
       case AcpPlanEntry(:final plan):
         if (plan.completedCount >= plan.totalCount) return;
         final step =
@@ -276,6 +290,54 @@ List<AcpOngoingItem> acpOngoingActivity(
 
   for (var i = 0; i < entries.length; i++) {
     collect(entries[i], i, null);
+  }
+  for (final child in session.childStates.entries) {
+    final status = child.value.status;
+    if ((status != 'running' && status != 'requires_action') ||
+        blockedOwners.contains(child.key)) {
+      continue;
+    }
+    final row = childRows[child.key];
+    final title = child.value.title ?? row?.title ?? 'Subagent';
+    final waiting = status == 'requires_action';
+    final detail = waiting ? 'Subagent · Needs input' : 'Subagent · Running';
+    work.add(
+      AcpOngoingItem(
+        AcpActivityKind.subagent,
+        waiting ? AcpActivityPhase.needsInput : AcpActivityPhase.running,
+        title,
+        detail,
+        row?.target ?? AcpActivityDetailsTarget(title, detail),
+      ),
+    );
+  }
+  for (final entry in session.liveTools.entries) {
+    final tool = entry.value;
+    if (blockedTools.contains(entry.key) ||
+        attachedTools.contains(entry.key) ||
+        tool.terminalIds.any(
+          (id) => terminalIds.contains((tool.sessionId, id)),
+        )) {
+      continue;
+    }
+    final row = toolRows[entry.key];
+    final title = row?.title ?? tool.title;
+    final queued = tool.status == 'pending';
+    final subagent = row?.subagent ?? false;
+    final owner =
+        row?.owner ??
+        session.childStates[tool.sessionId]?.title ??
+        (subagent ? 'Subagent' : 'Tool');
+    final detail = '$owner · ${queued ? "Queued" : "Running"}';
+    work.add(
+      AcpOngoingItem(
+        subagent ? AcpActivityKind.subagent : AcpActivityKind.tool,
+        queued ? AcpActivityPhase.queued : AcpActivityPhase.running,
+        title,
+        detail,
+        row?.target ?? AcpActivityDetailsTarget(title, detail),
+      ),
+    );
   }
   for (final terminal in running) {
     work.add(
