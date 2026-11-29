@@ -3219,13 +3219,15 @@ func TestStreamingResponseFragmentsRenewInactivityDeadline(t *testing.T) {
 	t.Parallel()
 	client := &attachClient{}
 	client.expectTerminalResponses("@1", 1)
-	client.activityMu.Lock()
-	client.terminalResponseUntil = time.Now().Add(20 * time.Millisecond)
-	client.activityMu.Unlock()
 	largePrefix := append(
 		[]byte("\x1b]52;c;"),
 		bytes.Repeat([]byte{'A'}, terminalResponseCarryLimitBytes+1)...,
 	)
+	// Short of the renewed deadline checked below, yet long enough for a
+	// loaded -race run to route the prefix before it passes.
+	client.activityMu.Lock()
+	client.terminalResponseUntil = time.Now().Add(500 * time.Millisecond)
+	client.activityMu.Unlock()
 
 	first := client.routeInput(largePrefix)
 
