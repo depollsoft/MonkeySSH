@@ -92,6 +92,18 @@ class _Connector extends FakeAcpBridgeConnector {
                    'content': {'type': 'text', 'text': 'Ready'},
                  },
                })
+               ..request('earlier-terminal', 'terminal/create', {
+                 'sessionId': 'child',
+                 'command': 'whoami',
+               })
+               ..notify('session/update', {
+                 'sessionId': 'root',
+                 'update': {
+                   'sessionUpdate': 'subagent_update',
+                   'sessionId': 'child',
+                   'state': {'state': 'idle', 'stopReason': 'cancelled'},
+                 },
+               })
                ..sendServerRequest('terminal/create', {
                  'sessionId': 'child',
                  'command': 'pwd',
@@ -214,20 +226,24 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
     }
 
     test(
-      'keeps child announcements adjacent to the session/new reply',
+      'setup preserves child workspace and cancels only earlier requests',
       () async {
         final terminals = _NoTerminals();
-        final manager = build(
-          _Connector(
-            announceDuringSetup: true,
-            capabilityBinding: AcpHostCapabilityBinding(
-              fileSystem: _MemoryFileSystem(),
-              terminalExecutor: terminals,
-            ),
+        final connector = _Connector(
+          announceDuringSetup: true,
+          capabilityBinding: AcpHostCapabilityBinding(
+            fileSystem: _MemoryFileSystem(),
+            terminalExecutor: terminals,
           ),
         );
+        final manager = build(connector);
         final key = await start(manager);
         await _pump();
+        final wire = connector.transports[key.bridgeId]!;
+        expect(
+          wire.responses['earlier-terminal']?['error'],
+          containsPair('code', -32800),
+        );
         expect(terminals.lastCommand, contains('/repo/work'));
         expect(
           manager.state.byKeyValue(key.value)!.timeline.entries,

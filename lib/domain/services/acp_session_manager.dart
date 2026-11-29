@@ -2311,6 +2311,7 @@ class _SessionController {
   Future<void>? _sessionUpdatePumpFuture;
   var _sessionUpdatesEnqueued = 0;
   var _sessionUpdatesApplied = 0;
+  var _rootOutputRevision = 0;
   var _coalescingSessionUpdateNotifications = false;
   var _historyReplayPublicationHeld = false;
   var _historyRestoreUnavailable = false;
@@ -2578,7 +2579,7 @@ class _SessionController {
 
     // A provider can announce a child or a plan in the same transport read as
     // the session/new response, before its Future publishes the new root ID.
-    final earlyUpdates = <AcpJsonMap>[];
+    final earlyUpdates = <(AcpJsonMap, int)>[];
     var earlyBytes = 0;
     final earlySubscription = existingSessionId != null
         ? null
@@ -2594,7 +2595,10 @@ class _SessionController {
               earlyBytes = acpJsonRpcDefaultMaxFrameBytes + 1;
             }
             if (earlyBytes <= acpJsonRpcDefaultMaxFrameBytes) {
-              earlyUpdates.add(params);
+              earlyUpdates.add((
+                params,
+                attachment.client.receivedRequestCount,
+              ));
             }
           });
     late final String resolvedSessionId;
@@ -2645,9 +2649,11 @@ class _SessionController {
     // A brand-new session's id was unknown until session/new returned, so its
     // update subscription is established here.
     if (existingSessionId == null) {
-      for (final params in earlyUpdates) {
+      for (final (params, receivedRequests) in earlyUpdates) {
         final event = AcpSessionNotification.fromJson(params);
-        if (_ownsSession(event.sessionId)) _onSessionUpdate(event);
+        if (_ownsSession(event.sessionId)) {
+          _onSessionUpdate(event, receivedRequests: receivedRequests);
+        }
       }
       _subscribeSessionStreams();
       attachment.client.finishSessionRoutingSetup();
@@ -3354,7 +3360,10 @@ class _SessionController {
     return directories;
   }
 
-  void _onSessionUpdate(AcpSessionNotification notification) {
+  void _onSessionUpdate(
+    AcpSessionNotification notification, {
+    int? receivedRequests,
+  }) {
     if (notification.update case AcpActivityUpdate(
       kind: 'subagent_update',
       :final fields,
@@ -3396,6 +3405,10 @@ class _SessionController {
         final reported = AcpJson.objectField(fields, 'state');
         final state = reported?['state'];
         if (state == 'idle' && reported?['stopReason'] == 'cancelled') {
+          attachment.client.cancelBufferedSessionRequests(
+            child,
+            through: receivedRequests ?? attachment.client.receivedRequestCount,
+          );
           unawaited(attachment.capabilityService?.cancelSessionRequests(child));
         }
         _state = _state.copyWith(
@@ -3554,6 +3567,12 @@ class _SessionController {
 
   void _applySessionUpdate(AcpSessionNotification notification) {
     final update = notification.update;
+    if (notification.sessionId == _key.acpSessionId &&
+        (update is AcpToolCallUpdate ||
+            update.kind == 'agent_message_chunk' ||
+            update.kind == 'agent_thought_chunk')) {
+      _rootOutputRevision++;
+    }
     (_loadingTimelineBuilder ?? _timelineBuilder).apply(
       update,
       childSessionId: _childScope(notification.sessionId),
@@ -3900,13 +3919,8 @@ class _SessionController {
         _applyReceivedSessionUpdates();
         final dispatchedTimeline = _timelineBuilder
             .markLocalUserPromptDispatched(queued.localMessageId);
-        // Output newer than this belongs to this prompt. A queued prompt's
-        // row was added before the previous turn's tail, so output after
-        // that row is not enough.
-        final dispatchedOrder = dispatchedTimeline.entries.fold<int>(
-          -1,
-          (newest, entry) => entry.order > newest ? entry.order : newest,
-        );
+        // A queued prompt's row may precede the tail of the previous turn.
+        final outputAtDispatch = _rootOutputRevision;
         _update(
           (s) => s.copyWith(
             promptStatus: AcpPromptStatus.streaming,
@@ -3983,10 +3997,11 @@ class _SessionController {
           }
           // Once the agent has acted on the prompt it stays in the transcript
           // above that output; otherwise the failed prompt is rolled back.
+          _applyReceivedSessionUpdates();
           final midTurn =
               sent &&
               error is AcpRemoteException &&
-              _turnProgressedSince(dispatchedOrder);
+              _rootOutputRevision != outputAtDispatch;
           final rolledBackTimeline = midTurn
               ? _timelineBuilder.snapshot()
               : _timelineBuilder.removeLocalUserPrompt(queued.localMessageId);
@@ -4019,18 +4034,6 @@ class _SessionController {
       _promptActive = false;
       _scheduleRecentPersistence();
     }
-  }
-
-  /// Whether the agent replied, reasoned or started a tool call after
-  /// [dispatchedOrder], counting updates received but not yet applied.
-  bool _turnProgressedSince(int dispatchedOrder) {
-    _applyReceivedSessionUpdates();
-    return _timelineBuilder.snapshot().entries.any(
-      (entry) =>
-          entry.order > dispatchedOrder &&
-          (entry is AcpToolCallEntry ||
-              (entry is AcpMessageEntry && entry.role != AcpMessageRole.user)),
-    );
   }
 
   Future<void> cancelPrompt() async {

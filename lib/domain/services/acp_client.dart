@@ -63,6 +63,29 @@ final class AcpClient {
   static const _maxQueuedRouterBytes = 16 * 1024 * 1024;
   var _queuedRouterBytes = 0;
   bool _routingHeldForSetup = false;
+  var _receivedRequestCount = 0;
+
+  /// Arrival order of the most recent provider request on this connection.
+  int get receivedRequestCount => _receivedRequestCount;
+
+  /// Withdraws queued requests that preceded a child's cancellation. Requests
+  /// from later turns can already be buffered when setup establishes ownership.
+  void cancelBufferedSessionRequests(String sessionId, {required int through}) {
+    final cancelled = <AcpJsonRpcServerRequest>[];
+    _pendingRouterEvents.removeWhere((event) {
+      if (event is! _ServerRequestReceived || event.sequence > through) {
+        return false;
+      }
+      final params = event.request.params;
+      if (params is! Map || params['sessionId'] != sessionId) return false;
+      _queuedRouterBytes -= event.retainedBytes;
+      cancelled.add(event.request);
+      return true;
+    });
+    for (final request in cancelled) {
+      if (!request.isAnswered) request.respondCancelled().ignore();
+    }
+  }
 
   /// A new bridge has no session owner until session/new returns. Hold its
   /// workspace and permission requests until initial child roots are set.
@@ -574,8 +597,9 @@ final class AcpClient {
     _updates.add(AcpSessionNotification.fromJson(params));
   }
 
-  void _emitServerRequest(AcpJsonRpcServerRequest request) =>
-      _emitRouterEvent(_ServerRequestReceived(request));
+  void _emitServerRequest(AcpJsonRpcServerRequest request) => _emitRouterEvent(
+    _ServerRequestReceived(request, ++_receivedRequestCount),
+  );
 
   void _emitRouterEvent(_RouterEvent event) {
     if (_closed) return;
@@ -683,7 +707,9 @@ sealed class _RouterEvent {
 }
 
 final class _ServerRequestReceived extends _RouterEvent {
-  const _ServerRequestReceived(this.request);
+  const _ServerRequestReceived(this.request, this.sequence);
+
+  final int sequence;
 
   final AcpJsonRpcServerRequest request;
 }
