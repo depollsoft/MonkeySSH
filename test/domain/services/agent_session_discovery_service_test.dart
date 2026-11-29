@@ -2338,7 +2338,7 @@ branch refs/heads/main
           firstPromptCommands.first,
           contains(
             windows
-                ? r'if($__flRemaining -eq 0){break}'
+                ? r'if($__flRemaining -eq 0){break}}}catch'
                 : 'if (--remaining == 0) exit',
           ),
         );

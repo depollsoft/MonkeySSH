@@ -4998,7 +4998,7 @@ String _antigravityFirstPromptsCommand(
       ..write(r'$__flSeen[$__flId]=$true;')
       ..write(r'[void]$__flOut.Append($__flLine);')
       ..write(r'[void]$__flOut.Append([char]10);')
-      ..write(r'$__flRemaining--;if($__flRemaining -eq 0){break}}catch{}}}');
+      ..write(r'$__flRemaining--;if($__flRemaining -eq 0){break}}}catch{}}}');
     return powerShellUtf8OutputScript(body.toString());
   }
 
