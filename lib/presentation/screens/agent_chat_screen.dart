@@ -1068,6 +1068,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                       resolver: _resolveChatImage,
                       maxWidth: size.width,
                       maxHeight: size.height,
+                      defaultDecodeDimension: kAcpMaxImageDecodeDimension,
                       showFrame: false,
                     ),
                   ),
