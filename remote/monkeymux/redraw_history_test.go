@@ -647,6 +647,13 @@ func TestAttachReplayFollowsUpWithPlaceholderImages(t *testing.T) {
 	if !strings.HasPrefix(got, string(replay)) {
 		t.Fatal("client did not receive the replay first")
 	}
+	// The replay asks the app to redraw, and the frame that ends that redraw
+	// pause carries the images it shows again; a loaded run can reach it
+	// before this read. Only the replay and its follow-up are under test.
+	if !strings.HasPrefix(got, string(replay)+string(followUp)) {
+		t.Fatal("client did not receive the follow-up right behind the replay")
+	}
+	got = got[:len(replay)+len(followUp)]
 	for _, id := range ids {
 		if count := strings.Count(got, marker(id)); count != 1 {
 			t.Fatalf("client received image %s %d times, want once", id, count)

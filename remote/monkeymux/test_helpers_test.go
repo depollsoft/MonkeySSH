@@ -228,7 +228,9 @@ func trimReplayHistoryForAttach(history []byte) []byte {
 
 func waitForTestAttachWrites(t *testing.T, server *muxServer) {
 	t.Helper()
-	waitUntil(t, time.Second, time.Millisecond, func() bool {
+	// Polled, so only a stuck queue waits this long; a loaded -race run can
+	// take seconds to write a multi-megabyte replay.
+	waitUntil(t, 10*time.Second, time.Millisecond, func() bool {
 		pending := false
 		server.mu.Lock()
 		for _, client := range server.attachClients {
