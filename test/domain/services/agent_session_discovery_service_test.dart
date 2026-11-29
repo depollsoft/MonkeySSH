@@ -2239,7 +2239,11 @@ branch refs/heads/main
                     'malformed history',
                     jsonEncode({
                       'conversationId': 'prompted',
-                      'display': '/model',
+                      'display': ' /model',
+                    }),
+                    jsonEncode({
+                      'conversationId': 'prompted',
+                      'display': '   ',
                     }),
                     jsonEncode({
                       'conversationId': 'prompted',
@@ -2310,6 +2314,33 @@ branch refs/heads/main
             .last;
         expect(scoped.sessions.single.sessionId, 'encoded');
         expect(scoped.sessions.single.workingDirectory, cwd);
+        final firstPromptCommands = commands
+            .where(
+              (command) => windows
+                  ? command.contains('[System.IO.File]::ReadLines')
+                  : command.contains('awk -v ids='),
+            )
+            .toList();
+        expect(firstPromptCommands, isNotEmpty);
+        expect(firstPromptCommands.first, contains('prompted'));
+        expect(firstPromptCommands.first, isNot(contains("'encoded'")));
+        expect(firstPromptCommands.first, isNot(contains("'history'")));
+        expect(firstPromptCommands.first, isNot(contains("'annotation'")));
+        expect(
+          firstPromptCommands.first,
+          contains(windows ? '.Trim()' : 'sub(/^[[:space:]]+/, "", display)'),
+        );
+        expect(
+          firstPromptCommands.first,
+          contains(
+            windows
+                ? r'if($__flRemaining -eq 0){break}'
+                : 'if (--remaining == 0) exit',
+          ),
+        );
+        if (firstPromptCommands.length > 1) {
+          expect(firstPromptCommands[1], isNot(contains('prompted')));
+        }
         if (!windows) {
           // Legacy roots must resolve under the home directory: MonkeyMux runs
           // client commands from the active window's cwd, where `./` is wrong.
