@@ -23,6 +23,7 @@ import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/shortcuts/app_shortcut_scope.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
+import 'package:monkeyssh/presentation/widgets/acp_tool_call_group.dart';
 import 'package:monkeyssh/presentation/widgets/acp_unread_digest_bar.dart';
 
 import '../helpers/tooltip_finder.dart';
@@ -151,6 +152,55 @@ void registerAcpUnreadWidgetTests() {
       // The divider sits directly above the first unread entry.
       expect(tester.getTopLeft(find.text('Reply 5')).dy, greaterThan(top));
     });
+
+    testWidgets(
+      'splits consecutive tool calls across the unread divider and reports the last grouped entry as seen',
+      (tester) async {
+        final entries = <AcpTimelineEntry>[
+          for (var i = 0; i < 4; i++)
+            AcpToolCallEntry(
+              id: 'tool-$i',
+              toolCall: AcpToolCall(
+                id: 'tool-$i',
+                title: 'Read file $i',
+                kind: AcpToolKind.read,
+                status: AcpToolStatus.completed,
+              ),
+            ),
+        ];
+        (int, String)? lastSeen;
+        await tester.pumpWidget(
+          _app(
+            AcpMessageThread(
+              entries: entries,
+              unreadDivider: const AcpThreadUnreadDivider(
+                entryIndex: 2,
+                earlierHistoryUnavailable: false,
+              ),
+              onLastVisibleEntryChanged: (entryIndex, rowEntryId) =>
+                  lastSeen = (entryIndex, rowEntryId),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(AcpToolCallGroupView), findsNWidgets(2));
+        expect(find.text('unread since you left'), findsOneWidget);
+        final groups = tester
+            .widgetList<AcpToolCallGroupView>(find.byType(AcpToolCallGroupView))
+            .toList();
+        expect(groups[0].entries.map((e) => e.id), ['tool-0', 'tool-1']);
+        expect(groups[1].entries.map((e) => e.id), ['tool-2', 'tool-3']);
+        final dividerY = tester
+            .getTopLeft(find.text('unread since you left'))
+            .dy;
+        final firstGroupY = tester.getTopLeft(find.byWidget(groups[0])).dy;
+        final secondGroupY = tester.getTopLeft(find.byWidget(groups[1])).dy;
+        expect(firstGroupY, lessThan(dividerY));
+        expect(dividerY, lessThan(secondGroupY));
+        expect(lastSeen, (3, 'tool-3'));
+      },
+    );
 
     testWidgets('the fallback divider says history is not available', (
       tester,

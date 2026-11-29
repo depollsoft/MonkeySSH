@@ -21,6 +21,7 @@ import 'acp_status_entry.dart';
 import 'acp_thought.dart';
 import 'acp_thread_projection.dart';
 import 'acp_tool_call.dart';
+import 'acp_tool_call_group.dart';
 import 'acp_usage.dart';
 import 'acp_user_prompt.dart';
 
@@ -270,6 +271,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   final GlobalKey _sliverListKey = GlobalKey();
   ScrollController? _ownedController;
   List<AcpTimelineEntry>? _threadEntries;
+  int? _splitBeforeEntryIndex;
   List<AcpThreadChild> _threadChildren = const [];
   int _loadedStartEntryIndex = 0;
   int _initialVisibleChildCount = 1;
@@ -434,37 +436,48 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   }
 
   void _syncThreadChildren() {
-    final entriesChanged = !identical(_threadEntries, widget.entries);
+    final nextSplit = widget.unreadDivider?.entryIndex;
+    final entriesChanged =
+        !identical(_threadEntries, widget.entries) ||
+        _splitBeforeEntryIndex != nextSplit;
     if (!entriesChanged) return;
     final initialProjection = _threadEntries == null;
-    if (entriesChanged) {
-      final firstLoadedEntryId = _threadChildren.firstOrNull?.entry.id;
-      _threadEntries = widget.entries;
-      if (widget.followTail) {
-        final tail = projectAcpThreadWindow(widget.entries);
-        _loadedStartEntryIndex = tail.startEntryIndex;
-        _initialVisibleChildCount = tail.initialVisibleChildren;
-        _threadChildren = tail.children;
-      } else if (initialProjection || firstLoadedEntryId == null) {
-        _loadedStartEntryIndex = 0;
-        _threadChildren = buildAcpThreadChildren(
-          widget.entries,
-          startEntryIndex: 0,
-        );
-      } else {
-        final retainedStart = widget.entries.indexWhere(
-          (entry) => entry.id == firstLoadedEntryId,
-        );
-        _loadedStartEntryIndex = retainedStart < 0
-            ? _loadedStartEntryIndex.clamp(0, widget.entries.length)
-            : retainedStart;
-        _threadChildren = buildAcpThreadChildren(
-          widget.entries,
-          startEntryIndex: _loadedStartEntryIndex,
-        );
-      }
-      _rebuildThreadChildIndexes();
+    final firstLoadedEntryId = _threadChildren.firstOrNull?.entry.id;
+    _threadEntries = widget.entries;
+    _splitBeforeEntryIndex = nextSplit;
+    if (widget.followTail) {
+      final tail = projectAcpThreadWindow(
+        widget.entries,
+        splitBeforeEntryIndex: nextSplit,
+      );
+      _loadedStartEntryIndex = tail.startEntryIndex;
+      _initialVisibleChildCount = tail.initialVisibleChildren;
+      _threadChildren = tail.children;
+    } else if (initialProjection || firstLoadedEntryId == null) {
+      _loadedStartEntryIndex = 0;
+      _threadChildren = buildAcpThreadChildren(
+        widget.entries,
+        startEntryIndex: 0,
+        splitBeforeEntryIndex: nextSplit,
+      );
+    } else {
+      final retainedStart = widget.entries.indexWhere(
+        (entry) => entry.id == firstLoadedEntryId,
+      );
+      _loadedStartEntryIndex = retainedStart < 0
+          ? _loadedStartEntryIndex.clamp(0, widget.entries.length)
+          : acpToolRunStart(
+              widget.entries,
+              retainedStart,
+              splitBeforeEntryIndex: nextSplit,
+            );
+      _threadChildren = buildAcpThreadChildren(
+        widget.entries,
+        startEntryIndex: _loadedStartEntryIndex,
+        splitBeforeEntryIndex: nextSplit,
+      );
     }
+    _rebuildThreadChildIndexes();
     if (widget.followTail) {
       _renderStartChildIndex =
           (_threadChildren.length - _initialVisibleChildCount).clamp(
@@ -479,17 +492,25 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
 
   void _rebuildThreadChildIndexes() {
     final firstChildIndexByEntry = <int, int>{};
+    final childIndexByKey = <String, int>{};
     for (var index = 0; index < _threadChildren.length; index++) {
-      firstChildIndexByEntry.putIfAbsent(
-        _threadChildren[index].entryIndex,
-        () => index,
-      );
+      final child = _threadChildren[index];
+      if (child.toolGroupEntryIndices case final groupIndices?) {
+        for (final entryIndex in groupIndices) {
+          firstChildIndexByEntry.putIfAbsent(entryIndex, () => index);
+        }
+      } else {
+        firstChildIndexByEntry.putIfAbsent(child.entryIndex, () => index);
+      }
+      childIndexByKey[child.keyValue] = index;
+      if (child.toolGroupEntries case final groupEntries?) {
+        for (final groupEntry in groupEntries) {
+          childIndexByKey[groupEntry.id] = index;
+        }
+      }
     }
     _firstChildIndexByEntry = firstChildIndexByEntry;
-    _childIndexByKey = <String, int>{
-      for (var index = 0; index < _threadChildren.length; index++)
-        _threadChildren[index].keyValue: index,
-    };
+    _childIndexByKey = childIndexByKey;
   }
 
   void _scheduleTailAnchor({bool reset = false}) {
@@ -608,7 +629,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           index - _leadingWindowChildCount + _renderStartChildIndex;
       if (absolute >= 0 && absolute < _threadChildren.length) {
         final row = _threadChildren[absolute];
-        lastVisible = (row.entryIndex, row.entry.id);
+        lastVisible = (row.lastEntryIndex, row.lastEntry.id);
       }
     }
     if (lastVisible == null || lastVisible == _reportedLastVisibleRow) {
@@ -682,13 +703,20 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     final prefix = <AcpThreadChild>[];
     while (_loadedStartEntryIndex > 0 &&
         _threadChildren.length + prefix.length < desiredVisible) {
-      _loadedStartEntryIndex -= 1;
+      final previousEnd = _loadedStartEntryIndex;
+      final runStart = acpToolRunStart(
+        widget.entries,
+        previousEnd - 1,
+        splitBeforeEntryIndex: _splitBeforeEntryIndex,
+      );
+      _loadedStartEntryIndex = runStart;
       prefix.insertAll(
         0,
         buildAcpThreadChildren(
           widget.entries,
-          startEntryIndex: _loadedStartEntryIndex,
-          endEntryIndex: _loadedStartEntryIndex + 1,
+          startEntryIndex: runStart,
+          endEntryIndex: previousEnd,
+          splitBeforeEntryIndex: _splitBeforeEntryIndex,
         ),
       );
     }
@@ -893,14 +921,20 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     var absoluteTargetChildIndex = resolveTarget();
     if (absoluteTargetChildIndex == null &&
         entryIndex < _loadedStartEntryIndex) {
+      final runStart = acpToolRunStart(
+        widget.entries,
+        entryIndex,
+        splitBeforeEntryIndex: _splitBeforeEntryIndex,
+      );
       setState(() {
         final prefix = buildAcpThreadChildren(
           widget.entries,
-          startEntryIndex: entryIndex,
+          startEntryIndex: runStart,
           endEntryIndex: _loadedStartEntryIndex,
+          splitBeforeEntryIndex: _splitBeforeEntryIndex,
         );
         _threadChildren = <AcpThreadChild>[...prefix, ..._threadChildren];
-        _loadedStartEntryIndex = entryIndex;
+        _loadedStartEntryIndex = runStart;
         _renderStartChildIndex = 0;
         _rebuildThreadChildIndexes();
       });
@@ -1083,8 +1117,32 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
     final threadChild = _threadChildren[absoluteIndex];
     final entry = threadChild.entry;
+    final focus = widget.searchFocus;
     Widget content;
-    if (entry is AcpUserPromptEntry && threadChild.userParts != null) {
+    if (threadChild.isToolGroup) {
+      final groupEntries = threadChild.toolGroupEntries!;
+      String? matchingEntryId;
+      if (focus != null) {
+        for (final groupEntry in groupEntries) {
+          if (focus.entryId == groupEntry.id ||
+              focus.childKey == groupEntry.id) {
+            matchingEntryId = groupEntry.id;
+            break;
+          }
+        }
+      }
+      content = AcpResourceActions(
+        onOpen: widget.onOpenResource,
+        onCopy: widget.onCopyResource,
+        child: AcpToolCallGroupView(
+          entries: groupEntries,
+          revealEntryId: matchingEntryId,
+          revealToken: matchingEntryId != null ? focus!.serial : null,
+          onOpenLocation: widget.onOpenLocation,
+          onTapLink: widget.onTapLink,
+        ),
+      );
+    } else if (entry is AcpUserPromptEntry && threadChild.userParts != null) {
       content = AcpUserPromptView(
         entry: entry,
         parts: threadChild.userParts,
@@ -1112,10 +1170,16 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       content = _buildEntry(context, entry);
     }
     // Always wrapped so moving the highlight never remounts a child's state.
-    content = _SearchMatchHighlight(
-      active: widget.searchFocus?.childKey == threadChild.keyValue,
-      child: content,
-    );
+    final highlightActive =
+        focus != null &&
+        (focus.childKey == threadChild.keyValue ||
+            (threadChild.toolGroupEntries?.any(
+                  (groupEntry) =>
+                      groupEntry.id == focus.entryId ||
+                      groupEntry.id == focus.childKey,
+                ) ??
+                false));
+    content = _SearchMatchHighlight(active: highlightActive, child: content);
     var gap = absoluteIndex == 0 || threadChild.isEntryContinuation
         ? 0.0
         : FluttyTheme.spacingSm;

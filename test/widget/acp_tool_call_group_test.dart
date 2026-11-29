@@ -1,0 +1,412 @@
+// ignore_for_file: public_member_api_docs
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/presentation/models/acp_timeline.dart';
+import 'package:monkeyssh/presentation/widgets/acp_diff.dart';
+import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
+import 'package:monkeyssh/presentation/widgets/acp_tool_call_group.dart';
+import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
+
+Widget _wrap(
+  Widget child, {
+  ThemeData? theme,
+  bool disableAnimations = true,
+  double textScale = 1,
+  double? width,
+}) => MaterialApp(
+  theme: theme ?? FluttyTheme.dark,
+  home: MediaQuery(
+    data: MediaQueryData(
+      disableAnimations: disableAnimations,
+      textScaler: TextScaler.linear(textScale),
+    ),
+    child: Scaffold(
+      body: SingleChildScrollView(
+        child: width == null ? child : SizedBox(width: width, child: child),
+      ),
+    ),
+  ),
+);
+
+AcpToolCallEntry _entry(
+  String id, {
+  required String title,
+  AcpToolKind kind = AcpToolKind.read,
+  AcpToolStatus status = AcpToolStatus.completed,
+  String? rawInput,
+  String? rawOutput,
+  List<AcpToolLocation> locations = const [],
+  List<AcpDiff> diffs = const [],
+}) => AcpToolCallEntry(
+  id: id,
+  toolCall: AcpToolCall(
+    id: id,
+    title: title,
+    kind: kind,
+    status: status,
+    rawInput: rawInput,
+    rawOutput: rawOutput,
+    locations: locations,
+    diffs: diffs,
+  ),
+);
+
+void main() {
+  group('AcpToolCallGroupView', () {
+    setUp(() => FluttyTheme.debugUseSystemFonts = true);
+    tearDown(() => FluttyTheme.debugUseSystemFonts = false);
+
+    testWidgets('summarizes homogeneous and mixed runs with diff tallies', (
+      tester,
+    ) async {
+      final reads = [
+        _entry(
+          'r1',
+          title: 'Read',
+          rawInput: 'path: lib/a.dart',
+          rawOutput: 'a',
+        ),
+        _entry(
+          'r2',
+          title: 'Read',
+          rawInput: 'path: lib/b.dart',
+          rawOutput: 'b',
+        ),
+        _entry(
+          'r3',
+          title: 'Read',
+          rawInput: 'path: lib/c.dart',
+          rawOutput: 'c',
+        ),
+        _entry(
+          'r4',
+          title: 'Read',
+          rawInput: 'path: lib/d.dart',
+          rawOutput: 'd',
+        ),
+      ];
+      await tester.pumpWidget(_wrap(AcpToolCallGroupView(entries: reads)));
+      await tester.pump();
+      expect(
+        find.textContaining('4 reads', findRichText: true),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('a.dart, b.dart, +2', findRichText: true),
+        findsOneWidget,
+      );
+      expect(find.byIcon(Icons.check_rounded), findsOneWidget);
+      expect(find.byType(AcpToolCallView), findsNothing);
+
+      final mixed = [
+        _entry('m1', title: 'Read', rawInput: 'path: pubspec.yaml'),
+        _entry(
+          'm2',
+          title: 'Search',
+          kind: AcpToolKind.search,
+          rawInput: 'query: theme',
+        ),
+        _entry(
+          'm3',
+          title: 'Edit a',
+          kind: AcpToolKind.edit,
+          diffs: const [
+            AcpDiff(
+              path: 'lib/a.dart',
+              unifiedDiff: '@@ -1 +1,2 @@\n-old\n+new1\n+new2',
+            ),
+          ],
+        ),
+        _entry(
+          'm4',
+          title: 'Edit b',
+          kind: AcpToolKind.edit,
+          diffs: const [
+            AcpDiff(path: 'lib/b.dart', unifiedDiff: '@@ -1 +1 @@\n-x\n+y'),
+          ],
+        ),
+        _entry('m5', title: 'Run tests', kind: AcpToolKind.execute),
+      ];
+      await tester.pumpWidget(_wrap(AcpToolCallGroupView(entries: mixed)));
+      await tester.pump();
+      expect(
+        find.textContaining('5 tools', findRichText: true),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('2 edit, 1 read, 1 search, …', findRichText: true),
+        findsOneWidget,
+      );
+      expect(find.text('+3 -2'), findsOneWidget);
+    });
+
+    testWidgets(
+      'shows live ticker when collapsed and keeps a single CursorBlock',
+      (tester) async {
+        final entries = [
+          _entry('t1', title: 'Read', rawInput: 'path: lib/a.dart'),
+          _entry(
+            't2',
+            title: 'Run tests',
+            kind: AcpToolKind.execute,
+            status: AcpToolStatus.running,
+            rawInput: 'command: flutter test',
+            rawOutput: 'running...',
+          ),
+          _entry(
+            't3',
+            title: 'Analyze',
+            kind: AcpToolKind.execute,
+            status: AcpToolStatus.pending,
+            rawInput: 'command: flutter analyze',
+          ),
+        ];
+
+        await tester.pumpWidget(_wrap(AcpToolCallGroupView(entries: entries)));
+        await tester.pump();
+
+        expect(find.byType(CursorBlock), findsOneWidget);
+        expect(find.text('1/3'), findsOneWidget);
+        expect(find.text('Run tests'), findsOneWidget);
+        expect(find.textContaining('flutter test'), findsOneWidget);
+        expect(find.text('+1'), findsOneWidget);
+
+        // Expanding hides the collapsed ticker and keeps the single CursorBlock
+        // in the group header (none inside child AcpToolCallView rows).
+        await tester.tap(find.byKey(const ValueKey('acp-tool-group-header')));
+        await tester.pump();
+
+        expect(find.byType(AcpToolCallView), findsNWidgets(3));
+        expect(find.byType(CursorBlock), findsOneWidget);
+        expect(find.byIcon(Icons.sync), findsOneWidget);
+        expect(find.text('+1'), findsNothing);
+        // Child calls pass autoExpandWhenActive: false so running output stays
+        // collapsed until the user taps the child row.
+        expect(find.textContaining('running...'), findsNothing);
+      },
+    );
+
+    testWidgets('displays failed badge, icon, and error border', (
+      tester,
+    ) async {
+      final settledFailure = [
+        _entry('f1', title: 'Read'),
+        _entry('f2', title: 'Run tests', status: AcpToolStatus.failed),
+      ];
+      await tester.pumpWidget(
+        _wrap(AcpToolCallGroupView(entries: settledFailure)),
+      );
+      await tester.pump();
+
+      expect(find.text('1 failed'), findsOneWidget);
+      expect(find.byIcon(Icons.error_outline), findsOneWidget);
+      final settledBox = tester.widget<DecoratedBox>(
+        find
+            .descendant(
+              of: find.byType(AcpToolCallGroupView),
+              matching: find.byType(DecoratedBox),
+            )
+            .first,
+      );
+      final settledBorder =
+          (settledBox.decoration as BoxDecoration).border! as Border;
+      expect(
+        settledBorder.top.color,
+        FluttyTheme.dark.colorScheme.error.withValues(alpha: 0.45),
+      );
+
+      // While still active with failures, the group header retains CursorBlock
+      // as its leading indicator and pairs the failed badge with an error icon.
+      final activeFailure = [
+        _entry('a1', title: 'Read', status: AcpToolStatus.failed),
+        _entry('a2', title: 'Run tests', status: AcpToolStatus.running),
+      ];
+      await tester.pumpWidget(
+        _wrap(AcpToolCallGroupView(entries: activeFailure)),
+      );
+      await tester.pump();
+
+      expect(find.byType(CursorBlock), findsOneWidget);
+      expect(find.byIcon(Icons.error_outline), findsOneWidget);
+      expect(find.text('1 failed'), findsOneWidget);
+      expect(find.text('1/2'), findsOneWidget);
+    });
+
+    testWidgets('expands group and individual child call details on tap', (
+      tester,
+    ) async {
+      final entries = [
+        _entry(
+          'c1',
+          title: 'Read config',
+          rawInput: 'path: pubspec.yaml',
+          rawOutput: 'name: monkeyssh',
+        ),
+        _entry(
+          'c2',
+          title: 'Apply edit',
+          kind: AcpToolKind.edit,
+          diffs: const [
+            AcpDiff(
+              path: 'lib/app.dart',
+              unifiedDiff: '@@ -1 +1 @@\n-old\n+new',
+            ),
+          ],
+        ),
+      ];
+
+      await tester.pumpWidget(_wrap(AcpToolCallGroupView(entries: entries)));
+      await tester.pump();
+      expect(find.byType(AcpToolCallView), findsNothing);
+
+      await tester.tap(find.byKey(const ValueKey('acp-tool-group-header')));
+      await tester.pump();
+      expect(find.byType(AcpToolCallView), findsNWidgets(2));
+      expect(find.textContaining('name: monkeyssh'), findsNothing);
+      expect(find.byType(AcpDiffView), findsNothing);
+
+      await tester.tap(find.byKey(const ValueKey('group-tool-c1')));
+      await tester.pump();
+      expect(
+        find.textContaining(
+          'input:\n  path: pubspec.yaml\nresult:\n  name: monkeyssh',
+        ),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.byKey(const ValueKey('group-tool-c2')));
+      await tester.pump();
+      expect(find.byType(AcpDiffView), findsOneWidget);
+      expect(find.text('-old'), findsOneWidget);
+      expect(find.text('+new'), findsOneWidget);
+    });
+
+    testWidgets('honours disableAnimations for reduced motion', (tester) async {
+      final entries = [
+        _entry('m1', title: 'Read a', rawOutput: 'alpha'),
+        _entry('m2', title: 'Read b', rawOutput: 'beta'),
+      ];
+
+      await tester.pumpWidget(_wrap(AcpToolCallGroupView(entries: entries)));
+      await tester.pump();
+      expect(find.byType(AnimatedSize), findsNothing);
+
+      await tester.pumpWidget(
+        _wrap(AcpToolCallGroupView(entries: entries), disableAnimations: false),
+      );
+      await tester.pump();
+      expect(find.byType(AnimatedSize), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('acp-tool-group-header')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(find.byType(AcpToolCallView), findsNWidgets(2));
+    });
+
+    testWidgets(
+      'renders cleanly across light/dark and narrow scaled viewports',
+      (tester) async {
+        final entries = [
+          _entry(
+            'n1',
+            title: 'Edit deeply nested configuration file',
+            kind: AcpToolKind.edit,
+            status: AcpToolStatus.failed,
+            rawInput: 'path: lib/very/long/path/to/configuration_file.dart',
+            diffs: const [
+              AcpDiff(
+                path: 'lib/very/long/path/to/configuration_file.dart',
+                unifiedDiff: '@@ -1 +1,2 @@\n-old\n+new1\n+new2',
+              ),
+            ],
+          ),
+          _entry(
+            'n2',
+            title: 'Run integration verification suite',
+            kind: AcpToolKind.execute,
+            status: AcpToolStatus.running,
+            rawInput: 'command: flutter test --reporter expanded',
+          ),
+        ];
+
+        for (final theme in [FluttyTheme.light, FluttyTheme.dark]) {
+          await tester.pumpWidget(
+            _wrap(
+              AcpToolCallGroupView(entries: entries),
+              theme: theme,
+              textScale: 2,
+              width: 280,
+            ),
+          );
+          await tester.pump();
+          expect(tester.takeException(), isNull);
+
+          await tester.tap(find.byKey(const ValueKey('acp-tool-group-header')));
+          await tester.pump();
+          expect(tester.takeException(), isNull);
+        }
+      },
+    );
+
+    testWidgets('revealEntryId and revealToken expand group and target child', (
+      tester,
+    ) async {
+      final entries = [
+        _entry('s1', title: 'Read one', rawOutput: 'first output'),
+        _entry('s2', title: 'Read two', rawOutput: 'needle in second output'),
+      ];
+
+      await tester.pumpWidget(_wrap(AcpToolCallGroupView(entries: entries)));
+      await tester.pump();
+      expect(find.byType(AcpToolCallView), findsNothing);
+
+      await tester.pumpWidget(
+        _wrap(
+          AcpToolCallGroupView(
+            entries: entries,
+            revealEntryId: 's2',
+            revealToken: 1,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.byType(AcpToolCallView), findsNWidgets(2));
+      expect(find.textContaining('first output'), findsNothing);
+      expect(find.textContaining('needle in second output'), findsOneWidget);
+    });
+
+    testWidgets(
+      'shows partial cancelled count and keeps expanded child semantics independent',
+      (tester) async {
+        final semantics = tester.ensureSemantics();
+        final entries = [
+          _entry('c1', title: 'Read first'),
+          _entry('c2', title: 'Read second', status: AcpToolStatus.cancelled),
+        ];
+
+        await tester.pumpWidget(_wrap(AcpToolCallGroupView(entries: entries)));
+        await tester.pump();
+        expect(find.text('1 cancelled'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('acp-tool-group-header')));
+        await tester.pump();
+        expect(
+          tester
+              .getSemantics(find.byKey(const ValueKey('group-tool-c1')))
+              .label,
+          'Read first, Completed',
+        );
+        expect(
+          tester
+              .getSemantics(find.byKey(const ValueKey('group-tool-c2')))
+              .label,
+          'Read second, Cancelled',
+        );
+        semantics.dispose();
+      },
+    );
+  });
+}

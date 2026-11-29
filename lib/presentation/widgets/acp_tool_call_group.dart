@@ -1,0 +1,474 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../app/theme.dart';
+import '../models/acp_timeline.dart';
+import 'acp_chat_typography.dart';
+import 'acp_diff.dart' show legibleDiffColor;
+import 'acp_terminal_output.dart';
+import 'acp_tool_call.dart';
+import 'acp_tool_call_summary.dart';
+import 'cursor_block.dart';
+
+/// Renders a consecutive run of ACP tool calls inside a single collapsible
+/// hairline container.
+///
+/// When collapsed, the header displays a compact count/headline summary,
+/// status-plus-shape badge or diff tally, and—while active—a single-line live
+/// ticker of the active tool call. Expanding reveals individual
+/// [AcpToolCallView] rows separated by hairline dividers with no nested cards.
+class AcpToolCallGroupView extends StatefulWidget {
+  /// Creates a grouped tool call view.
+  const AcpToolCallGroupView({
+    required this.entries,
+    super.key,
+    this.initiallyExpanded = false,
+    this.revealEntryId,
+    this.revealToken,
+    this.onOpenLocation,
+    this.onTapLink,
+  });
+
+  /// Ordered tool call entries belonging to this group.
+  final List<AcpToolCallEntry> entries;
+
+  /// Whether the group starts expanded.
+  final bool initiallyExpanded;
+
+  /// Entry ID of a child tool call to expand when [revealToken] changes.
+  final String? revealEntryId;
+
+  /// Keeps the group expanded while non-null and re-expands when changed.
+  final Object? revealToken;
+
+  /// Called when a file location inside a child tool call is tapped.
+  final ValueChanged<AcpToolLocation>? onOpenLocation;
+
+  /// Handles links and detected paths inside child tool call results.
+  final MarkdownTapLinkCallback? onTapLink;
+
+  @override
+  State<AcpToolCallGroupView> createState() => _AcpToolCallGroupViewState();
+}
+
+class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
+  late bool _expanded = widget.initiallyExpanded || widget.revealToken != null;
+  late AcpToolGroupSummary _summary = acpSummarizeToolCallGroup(widget.entries);
+
+  @override
+  void didUpdateWidget(covariant AcpToolCallGroupView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.revealToken != null &&
+        widget.revealToken != oldWidget.revealToken) {
+      _expanded = true;
+    }
+    if (!listEquals(oldWidget.entries, widget.entries)) {
+      _summary = acpSummarizeToolCallGroup(widget.entries);
+    }
+  }
+
+  Widget _leadingIndicator(
+    ColorScheme scheme,
+    AcpToolGroupSummary summary, {
+    required bool hasExpandedLiveTerminal,
+    required Color primaryText,
+    required Color errorText,
+  }) {
+    if (summary.isRunning) {
+      if (hasExpandedLiveTerminal) {
+        return Icon(Icons.sync, size: 14, color: primaryText);
+      }
+      return CursorBlock(size: 11, color: scheme.primary);
+    }
+    if (summary.isPending) {
+      return Icon(Icons.schedule, size: 15, color: scheme.onSurfaceVariant);
+    }
+    if (summary.hasFailures) {
+      return Icon(Icons.error_outline, size: 15, color: errorText);
+    }
+    if (summary.allCancelled) {
+      return Icon(
+        Icons.cancel_outlined,
+        size: 15,
+        color: scheme.onSurfaceVariant,
+      );
+    }
+    return Icon(Icons.check_rounded, size: 15, color: scheme.onSurfaceVariant);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final monoStyle = AcpChatTypography.monoStyleOf(context);
+    final summary = _summary;
+    final reduceMotion =
+        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final active = summary.activeCall;
+    final surfaceBackground = Color.lerp(
+      scheme.surface,
+      scheme.surfaceContainerHighest,
+      0.35,
+    )!;
+    final primaryText = legibleDiffColor(
+      scheme.primary,
+      background: surfaceBackground,
+      ink: scheme.onSurface,
+    );
+    final errorText = legibleDiffColor(
+      scheme.error,
+      background: surfaceBackground,
+      ink: scheme.onSurface,
+    );
+    final hasExpandedLiveTerminal =
+        _expanded &&
+        AcpTerminalOutputScope.maybeOf(context) != null &&
+        widget.entries.any(
+          (entry) =>
+              entry.toolCall.status == AcpToolStatus.running &&
+              entry.toolCall.terminalIds.isNotEmpty,
+        );
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: surfaceBackground,
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+        border: Border.all(
+          color: summary.hasFailures && !summary.isActive
+              ? scheme.error.withValues(alpha: 0.45)
+              : scheme.outlineVariant,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Semantics(
+            container: true,
+            button: true,
+            expanded: _expanded,
+            label: summary.semanticsLabel,
+            child: ExcludeSemantics(
+              child: InkWell(
+                key: const ValueKey('acp-tool-group-header'),
+                onTap: () => setState(() => _expanded = !_expanded),
+                borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 44),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        child: LayoutBuilder(
+                          builder: (context, constraints) {
+                            final trailingMaxWidth =
+                                constraints.maxWidth.isFinite &&
+                                    constraints.maxWidth > 0
+                                ? constraints.maxWidth * 0.48
+                                : double.infinity;
+                            return Row(
+                              children: [
+                                SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: Center(
+                                    child: _leadingIndicator(
+                                      scheme,
+                                      summary,
+                                      hasExpandedLiveTerminal:
+                                          hasExpandedLiveTerminal,
+                                      primaryText: primaryText,
+                                      errorText: errorText,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Row(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.baseline,
+                                    textBaseline: TextBaseline.alphabetic,
+                                    children: [
+                                      Flexible(
+                                        flex: 2,
+                                        child: Text(
+                                          summary.headline,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: monoStyle.copyWith(
+                                            color: scheme.onSurface,
+                                            fontSize: 12.5,
+                                            height: 1.2,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                      if (summary.detail case final detail?)
+                                        Flexible(
+                                          flex: 3,
+                                          child: Text(
+                                            ' · $detail',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: monoStyle.copyWith(
+                                              color: scheme.onSurfaceVariant,
+                                              fontSize: 11.5,
+                                              height: 1.2,
+                                              fontWeight: FontWeight.w400,
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                ConstrainedBox(
+                                  constraints: BoxConstraints(
+                                    maxWidth: trailingMaxWidth,
+                                  ),
+                                  child: FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    alignment: Alignment.centerRight,
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        if (summary.hasFailures) ...[
+                                          if (summary.isActive) ...[
+                                            Icon(
+                                              Icons.error_outline,
+                                              size: 13,
+                                              color: errorText,
+                                            ),
+                                            const SizedBox(width: 3),
+                                          ],
+                                          Text(
+                                            '${summary.failedCount} failed',
+                                            style: monoStyle.copyWith(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600,
+                                              color: errorText,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 6),
+                                        ],
+                                        if (summary.isRunning) ...[
+                                          Text(
+                                            '${summary.settledCount}/${summary.totalCount}',
+                                            style: monoStyle.copyWith(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600,
+                                              color: primaryText,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 4),
+                                        ] else if (summary.isPending) ...[
+                                          Text(
+                                            'pending',
+                                            style: monoStyle.copyWith(
+                                              fontSize: 11,
+                                              color: scheme.onSurfaceVariant,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 4),
+                                        ] else if (summary.allCancelled) ...[
+                                          Text(
+                                            'cancelled',
+                                            style: monoStyle.copyWith(
+                                              fontSize: 11,
+                                              color: scheme.onSurfaceVariant,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 4),
+                                        ] else if (summary.cancelledCount >
+                                            0) ...[
+                                          Text(
+                                            '${summary.cancelledCount} cancelled',
+                                            style: monoStyle.copyWith(
+                                              fontSize: 11,
+                                              color: scheme.onSurfaceVariant,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 4),
+                                        ] else if (summary.diffTally
+                                            case final tally?) ...[
+                                          Text(
+                                            tally,
+                                            style: monoStyle.copyWith(
+                                              fontSize: 11,
+                                              color: scheme.onSurfaceVariant,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 4),
+                                        ],
+                                        Icon(
+                                          _expanded
+                                              ? Icons.expand_less
+                                              : Icons.expand_more,
+                                          size: 18,
+                                          color: scheme.onSurfaceVariant,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            );
+                          },
+                        ),
+                      ),
+                    ),
+                    if (!_expanded && active != null) ...[
+                      Divider(
+                        height: 1,
+                        thickness: 1,
+                        color: scheme.outlineVariant,
+                      ),
+                      _CollapsedLiveTicker(
+                        active: active,
+                        additionalActiveCount: summary.additionalActiveCount,
+                        isRunning: summary.isRunning,
+                        accentColor: primaryText,
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+          _ToolGroupBody(
+            reduceMotion: reduceMotion,
+            child: _expanded
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (final entry in widget.entries) ...[
+                        Divider(
+                          height: 1,
+                          thickness: 1,
+                          color: scheme.outlineVariant,
+                        ),
+                        AcpToolCallView(
+                          key: ValueKey('group-tool-${entry.id}'),
+                          toolCall: entry.toolCall,
+                          grouped: true,
+                          autoExpandWhenActive: false,
+                          revealToken: widget.revealEntryId == entry.id
+                              ? widget.revealToken
+                              : null,
+                          onOpenLocation: widget.onOpenLocation,
+                          onTapLink: widget.onTapLink,
+                        ),
+                      ],
+                    ],
+                  )
+                : const SizedBox(width: double.infinity),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CollapsedLiveTicker extends StatelessWidget {
+  const _CollapsedLiveTicker({
+    required this.active,
+    required this.additionalActiveCount,
+    required this.isRunning,
+    required this.accentColor,
+  });
+
+  final AcpToolCall active;
+  final int additionalActiveCount;
+  final bool isRunning;
+  final Color accentColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final monoStyle = AcpChatTypography.monoStyleOf(context);
+    final target = acpToolCallCompactTarget(active);
+    final tickerTint = isRunning ? accentColor : scheme.onSurfaceVariant;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      child: Row(
+        children: [
+          Icon(active.kind.icon, size: 13, color: tickerTint),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.baseline,
+              textBaseline: TextBaseline.alphabetic,
+              children: [
+                Flexible(
+                  flex: 2,
+                  child: Text(
+                    active.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: monoStyle.copyWith(
+                      color: scheme.onSurface,
+                      fontSize: 11.5,
+                      height: 1.2,
+                    ),
+                  ),
+                ),
+                if (target != null)
+                  Flexible(
+                    flex: 3,
+                    child: Text(
+                      ' · $target',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: monoStyle.copyWith(
+                        color: scheme.onSurfaceVariant,
+                        fontSize: 11,
+                        height: 1.2,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (additionalActiveCount > 0) ...[
+            const SizedBox(width: 6),
+            Flexible(
+              flex: 0,
+              child: Text(
+                '+$additionalActiveCount',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: monoStyle.copyWith(fontSize: 11, color: tickerTint),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _ToolGroupBody extends StatelessWidget {
+  const _ToolGroupBody({required this.reduceMotion, required this.child});
+
+  final bool reduceMotion;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (reduceMotion) {
+      return child;
+    }
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 150),
+      alignment: Alignment.topCenter,
+      curve: Curves.easeOut,
+      child: child,
+    );
+  }
+}

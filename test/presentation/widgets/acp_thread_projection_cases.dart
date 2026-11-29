@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/mcp_ui.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 import 'package:monkeyssh/presentation/widgets/acp_thread_projection.dart';
 
@@ -143,6 +144,231 @@ void registerPresentationWidgetsAcpThreadProjectionTests() {
         ),
         'diagram · main.dart',
       );
+    });
+
+    AcpToolCallEntry toolEntry(
+      String id, {
+      bool isSubagent = false,
+      List<AcpImageContent> images = const [],
+      List<AcpAudioClip> audio = const [],
+      List<McpUiAttachment> mcpUiAttachments = const [],
+    }) => AcpToolCallEntry(
+      id: id,
+      isSubagent: isSubagent,
+      toolCall: AcpToolCall(
+        id: id,
+        title: 'Tool $id',
+        kind: AcpToolKind.read,
+        status: AcpToolStatus.completed,
+        images: images,
+        audio: audio,
+        mcpUiAttachments: mcpUiAttachments,
+      ),
+    );
+
+    test('isGroupableAcpToolCall excludes subagents and rich attachments', () {
+      expect(isGroupableAcpToolCall(toolEntry('plain')), isTrue);
+      expect(
+        isGroupableAcpToolCall(toolEntry('subagent', isSubagent: true)),
+        isFalse,
+      );
+      expect(
+        isGroupableAcpToolCall(
+          toolEntry('img', images: [AcpImageContent(bytes: _pngBytes)]),
+        ),
+        isFalse,
+      );
+      expect(
+        isGroupableAcpToolCall(
+          toolEntry('aud', audio: const [AcpAudioClip(data: 'AAAA')]),
+        ),
+        isFalse,
+      );
+      expect(
+        isGroupableAcpToolCall(
+          toolEntry(
+            'mcp',
+            mcpUiAttachments: [
+              McpUiAttachment(
+                id: 'ui-1',
+                resourceUri: 'ui://test/view',
+                title: 'Test view',
+              ),
+            ],
+          ),
+        ),
+        isFalse,
+      );
+    });
+
+    test('acpToolRunStart walks back to run start and respects splits', () {
+      final entries = <AcpTimelineEntry>[
+        const AcpStatusEntry(id: 's0', message: 'start'),
+        toolEntry('t1'),
+        toolEntry('t2'),
+        toolEntry('t3'),
+        toolEntry('sub', isSubagent: true),
+        toolEntry('t5'),
+      ];
+      expect(acpToolRunStart(entries, -1), -1);
+      expect(acpToolRunStart(entries, 6), 6);
+      expect(acpToolRunStart(entries, 0), 0);
+      expect(acpToolRunStart(entries, 3), 1);
+      expect(acpToolRunStart(entries, 3, splitBeforeEntryIndex: 2), 2);
+      expect(acpToolRunStart(entries, 4), 4);
+      expect(acpToolRunStart(entries, 5), 5);
+    });
+
+    test('buildAcpThreadChildren groups top-level tool runs and splits', () {
+      final entries = <AcpTimelineEntry>[
+        toolEntry('t0'),
+        toolEntry('t1'),
+        toolEntry('t2'),
+        const AcpAssistantMessageEntry(id: 'm1', markdown: 'between'),
+        toolEntry('t4'),
+        toolEntry('sub', isSubagent: true),
+        toolEntry('t6'),
+        toolEntry('t7'),
+      ];
+
+      final children = buildAcpThreadChildren(entries, startEntryIndex: 0);
+      expect(children, hasLength(5));
+
+      expect(children[0].isToolGroup, isTrue);
+      expect(children[0].keyValue, 'tool-group-t0');
+      expect(children[0].entryIndex, 0);
+      expect(children[0].lastEntry.id, 't2');
+      expect(children[0].lastEntryIndex, 2);
+      expect(children[0].toolGroupEntries?.map((e) => e.id), [
+        't0',
+        't1',
+        't2',
+      ]);
+      expect(children[0].toolGroupEntryIndices, [0, 1, 2]);
+      expect(
+        () => children[0].toolGroupEntries!.add(toolEntry('extra')),
+        throwsUnsupportedError,
+      );
+
+      expect(children[1].entry.id, 'm1');
+      expect(children[1].isToolGroup, isFalse);
+
+      expect(children[2].entry.id, 't4');
+      expect(children[2].isToolGroup, isFalse);
+      expect(children[2].keyValue, 't4');
+      expect(children[2].lastEntry.id, 't4');
+      expect(children[2].lastEntryIndex, 4);
+
+      expect(children[3].entry.id, 'sub');
+      expect(children[3].isToolGroup, isFalse);
+
+      expect(children[4].isToolGroup, isTrue);
+      expect(children[4].keyValue, 'tool-group-t6');
+      expect(children[4].entryIndex, 6);
+      expect(children[4].lastEntryIndex, 7);
+
+      final splitChildren = buildAcpThreadChildren(
+        entries.sublist(0, 3),
+        startEntryIndex: 0,
+        splitBeforeEntryIndex: 2,
+      );
+      expect(splitChildren, hasLength(2));
+      expect(splitChildren[0].isToolGroup, isTrue);
+      expect(splitChildren[0].toolGroupEntries?.map((e) => e.id), ['t0', 't1']);
+      expect(splitChildren[1].isToolGroup, isFalse);
+      expect(splitChildren[1].keyValue, 't2');
+
+      final splitIntoTwoGroups = buildAcpThreadChildren(
+        [toolEntry('a'), toolEntry('b'), toolEntry('c'), toolEntry('d')],
+        startEntryIndex: 0,
+        splitBeforeEntryIndex: 2,
+      );
+      expect(splitIntoTwoGroups, hasLength(2));
+      expect(splitIntoTwoGroups[0].keyValue, 'tool-group-a');
+      expect(splitIntoTwoGroups[1].keyValue, 'tool-group-c');
+
+      final singleSlice = buildAcpThreadChildren(
+        [toolEntry('solo')],
+        startEntryIndex: 0,
+        endEntryIndex: 1,
+      );
+      expect(singleSlice, hasLength(1));
+      expect(singleSlice.single.isToolGroup, isFalse);
+      expect(singleSlice.single.keyValue, 'solo');
+    });
+
+    test('buildAcpThreadChildren groups nested subagent tool runs', () {
+      final entries = <AcpTimelineEntry>[
+        const AcpStatusEntry(id: 'before', message: 'before'),
+        AcpSubagentTranscriptEntry(
+          id: 'subagent',
+          launchToolCallId: 'launch',
+          entries: [
+            toolEntry('n0'),
+            toolEntry('n1'),
+            const AcpAssistantMessageEntry(id: 'nm', markdown: 'mid'),
+            toolEntry('n2'),
+            toolEntry('n3', isSubagent: true),
+            toolEntry('n4'),
+          ],
+        ),
+      ];
+
+      final children = buildAcpThreadChildren(entries, startEntryIndex: 1);
+      expect(children, hasLength(6));
+      expect(children[0].entry.id, 'subagent');
+      expect(children[0].depth, 1);
+
+      expect(children[1].isToolGroup, isTrue);
+      expect(children[1].depth, 1);
+      expect(children[1].entryIndex, 1);
+      expect(children[1].keyValue, 'tool-group-n0');
+      expect(children[1].toolGroupEntries?.map((e) => e.id), ['n0', 'n1']);
+      expect(children[1].toolGroupEntryIndices, [1, 1]);
+
+      expect(children[2].entry.id, 'nm');
+      expect(children[2].depth, 1);
+
+      expect(children[3].entry.id, 'n2');
+      expect(children[3].isToolGroup, isFalse);
+      expect(children[3].depth, 1);
+
+      expect(children[4].entry.id, 'n3');
+      expect(children[4].isToolGroup, isFalse);
+      expect(children[4].depth, 1);
+
+      expect(children[5].entry.id, 'n4');
+      expect(children[5].isToolGroup, isFalse);
+      expect(children[5].depth, 1);
+    });
+
+    test('projectAcpThreadWindow budgets tool runs without starving tail', () {
+      final entries = <AcpTimelineEntry>[
+        const AcpAssistantMessageEntry(id: 'msg-before', markdown: 'hello'),
+        for (var i = 0; i < 200; i++) toolEntry('t-$i'),
+        const AcpAssistantMessageEntry(id: 'msg-after', markdown: 'world'),
+      ];
+
+      final full = projectAcpThreadWindow(entries);
+      expect(full.startEntryIndex, 0);
+      expect(full.children, hasLength(3));
+      expect(full.children[0].entry.id, 'msg-before');
+      expect(full.children[1].isToolGroup, isTrue);
+      expect(full.children[1].toolGroupEntries, hasLength(200));
+      expect(full.children[2].entry.id, 'msg-after');
+      expect(full.initialVisibleChildren, 3);
+
+      final split = projectAcpThreadWindow([
+        toolEntry('a'),
+        toolEntry('b'),
+        toolEntry('c'),
+        toolEntry('d'),
+      ], splitBeforeEntryIndex: 2);
+      expect(split.startEntryIndex, 0);
+      expect(split.children, hasLength(2));
+      expect(split.children[0].keyValue, 'tool-group-a');
+      expect(split.children[1].keyValue, 'tool-group-c');
+      expect(split.initialVisibleChildren, 2);
     });
   });
 }
