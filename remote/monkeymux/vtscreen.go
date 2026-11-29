@@ -217,12 +217,20 @@ const (
 // vtScrollback holds scrolled-off lines, oldest first, in a ring, so evicting
 // the oldest line from a full history costs the same however long it is.
 type vtScrollback struct {
-	lines   []vtScrollbackLine
-	head    int // index in lines of the oldest line
-	n       int
-	bytes   int
-	slab    []byte
-	slabOff int
+	lines     []vtScrollbackLine
+	head      int // index in lines of the oldest line
+	n         int
+	bytes     int
+	byteLimit int // overrides vtScrollbackByteLimit when positive (used by tests)
+	slab      []byte
+	slabOff   int
+}
+
+func (b *vtScrollback) maxBytes() int {
+	if b.byteLimit > 0 {
+		return b.byteLimit
+	}
+	return vtScrollbackByteLimit
 }
 
 // copyBytes returns an immutable copy of src, carving from a shared slab for
@@ -312,7 +320,7 @@ func (b *vtScrollback) clear() {
 
 // clone copies the ring; the rendered lines are never mutated and are shared.
 func (b *vtScrollback) clone() vtScrollback {
-	c := vtScrollback{lines: make([]vtScrollbackLine, b.n), n: b.n, bytes: b.bytes}
+	c := vtScrollback{lines: make([]vtScrollbackLine, b.n), n: b.n, bytes: b.bytes, byteLimit: b.byteLimit}
 	for i := range c.lines {
 		c.lines[i] = *b.at(i)
 	}
@@ -1080,7 +1088,7 @@ func (s *terminalScreen) appendScrollback(row []vtCell, wrapped bool, prompt uin
 func (s *terminalScreen) trimScrollback() {
 	b := &s.scrollback
 	trimmed := false
-	for b.len() > vtScrollbackLimit || (b.len() > 0 && b.bytes > vtScrollbackByteLimit) {
+	for b.len() > vtScrollbackLimit || (b.len() > 0 && b.bytes > b.maxBytes()) {
 		s.noteEvictedKittyPlaceholders(b.at(0))
 		b.popFront()
 		trimmed = true

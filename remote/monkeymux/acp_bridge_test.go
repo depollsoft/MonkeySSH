@@ -1240,7 +1240,21 @@ func TestAcpPendingProviderRequestsAreBoundedByCount(t *testing.T) {
 func TestAcpPendingProviderRequestsAreBoundedByBytes(t *testing.T) {
 	t.Parallel()
 	bridge := newTestAcpBridge()
-	value := strings.Repeat("x", acpMaxFrameBytes/2)
+	if got := bridge.maxPendingReplayBytes(); got != acpPendingReplayMaxBytes {
+		t.Fatalf("default pending replay byte cap = %d, want %d", got, acpPendingReplayMaxBytes)
+	}
+	if acpPendingReplayMaxBytes != acpReplayMaxBytes || acpPendingReplayMaxBytes <= acpMaxFrameBytes {
+		t.Fatalf(
+			"unexpected production byte limits: pending=%d replay=%d maxFrame=%d",
+			acpPendingReplayMaxBytes,
+			acpReplayMaxBytes,
+			acpMaxFrameBytes,
+		)
+	}
+
+	const byteCap = 4 * 1024
+	bridge.pendingReplayMaxBytes = byteCap
+	value := strings.Repeat("x", 1024)
 	rejected := false
 	for index := range acpPendingReplayMaxEvents {
 		request := json.RawMessage(fmt.Sprintf(
@@ -1258,16 +1272,49 @@ func TestAcpPendingProviderRequestsAreBoundedByBytes(t *testing.T) {
 	}
 
 	bridge.mu.Lock()
+	usedBeforeExact := bridge.pendingReplayBytes
+	eventsBeforeExact := bridge.pendingReplayEvents
+	bridge.mu.Unlock()
+
+	if usedBeforeExact <= 0 || usedBeforeExact > byteCap {
+		t.Fatalf("pending replay bytes = %d, want in (0, %d]", usedBeforeExact, byteCap)
+	}
+	if eventsBeforeExact == 0 || eventsBeforeExact >= acpPendingReplayMaxEvents {
+		t.Fatalf("pending replay events = %d, want byte limit before event limit (%d)", eventsBeforeExact, acpPendingReplayMaxEvents)
+	}
+
+	// Verify exact-fit acceptance at byteCap and rejection at byteCap+1.
+	const exactTemplate = `{"jsonrpc":"2.0","id":"exact","method":"session/request_permission","params":{"value":"%s"}}`
+	emptyExactBytes := len(fmt.Sprintf(exactTemplate, "")) + acpReplayEventOverheadBytes
+	if pad := byteCap - usedBeforeExact - emptyExactBytes; pad >= 0 {
+		exact := json.RawMessage(fmt.Sprintf(exactTemplate, strings.Repeat("y", pad)))
+		if !bridge.publish("output", exact, "", nil) {
+			t.Fatalf("request filling exact byte cap (%d) was rejected", byteCap)
+		}
+		overflow := json.RawMessage(`{"jsonrpc":"2.0","id":"overflow","method":"session/request_permission"}`)
+		if bridge.publish("output", overflow, "", nil) {
+			t.Fatal("request above exact byte cap was retained")
+		}
+	}
+
+	bridge.mu.Lock()
 	defer bridge.mu.Unlock()
-	if bridge.pendingReplayBytes > acpPendingReplayMaxBytes {
+	if bridge.pendingReplayBytes > byteCap {
 		t.Fatalf(
 			"pending replay bytes = %d, limit %d",
 			bridge.pendingReplayBytes,
-			acpPendingReplayMaxBytes,
+			byteCap,
 		)
 	}
 	if bridge.pendingReplayEvents >= acpPendingReplayMaxEvents {
 		t.Fatal("byte limit did not trigger before the event limit")
+	}
+	if len(bridge.pendingRequests) != bridge.pendingReplayEvents {
+		t.Fatalf(
+			"pending request map count = %d, replay event count = %d",
+			len(bridge.pendingRequests),
+			bridge.pendingReplayEvents,
+		)
 	}
 }
 

@@ -1131,18 +1131,30 @@ func TestRuneWidthMatchesSharedTable(t *testing.T) {
 
 func TestVTScreenScrollbackByteBudget(t *testing.T) {
 	t.Parallel()
-	s := newTerminalScreen(4000, 2)
+	s := newTerminalScreen(200, 2)
+	if got := s.scrollback.maxBytes(); got != vtScrollbackByteLimit || vtScrollbackByteLimit != 1<<20 {
+		t.Fatalf("default scrollback byte limit = %d (const %d), want %d", got, vtScrollbackByteLimit, 1<<20)
+	}
+	const byteLimit = 32 << 10
+	s.scrollback.byteLimit = byteLimit
 	// Each scrolled line alternates truecolor renditions per cell, so a single
-	// line renders to well over 50 KB.
+	// line renders to over 3 KB (past vtScrollbackSlabMaxLine) and 20 lines
+	// comfortably exceed the injected 32 KB byte budget while staying well
+	// below vtScrollbackLimit.
 	var line strings.Builder
-	for i := 0; i < 4000; i++ {
+	for i := 0; i < 200; i++ {
 		fmt.Fprintf(&line, "\x1b[38;2;%d;%d;%dmx", i%256, (i*7)%256, (i*13)%256)
 	}
-	for i := 0; i < 60; i++ {
-		s.Write([]byte(line.String() + "\x1b[0m\r\n"))
+	payload := []byte(line.String() + "\x1b[0m\r\n")
+	const linesWritten = 20
+	for i := 0; i < linesWritten; i++ {
+		s.Write(payload)
 	}
-	if s.scrollback.bytes > vtScrollbackByteLimit || s.scrollback.len() == 0 {
-		t.Fatalf("scrollback holds %d bytes in %d lines", s.scrollback.bytes, s.scrollback.len())
+	if s.scrollback.bytes > byteLimit || s.scrollback.len() == 0 {
+		t.Fatalf("scrollback holds %d bytes in %d lines (limit %d)", s.scrollback.bytes, s.scrollback.len(), byteLimit)
+	}
+	if s.scrollback.len() >= linesWritten {
+		t.Fatalf("byte budget did not evict lines: kept %d of %d", s.scrollback.len(), linesWritten)
 	}
 	total := 0
 	for _, kept := range vtScrollbackLines(s) {
@@ -1152,8 +1164,8 @@ func TestVTScreenScrollbackByteBudget(t *testing.T) {
 		t.Fatalf("byte accounting drifted: %d vs %d", total, s.scrollback.bytes)
 	}
 	s.Write([]byte("\x1b[3J"))
-	if s.scrollback.bytes != 0 {
-		t.Fatal("ED 3 must reset the byte accounting")
+	if s.scrollback.bytes != 0 || s.scrollback.len() != 0 {
+		t.Fatalf("ED 3 must reset scrollback: %d bytes in %d lines", s.scrollback.bytes, s.scrollback.len())
 	}
 }
 
