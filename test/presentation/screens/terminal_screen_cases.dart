@@ -8981,6 +8981,8 @@ void registerTerminalScreenTests({required int partIndex}) {
         testWidgets(
           'shell completion tap discards stale IME text on ${platform.name}',
           (tester) async {
+            debugSetModifierChordClock(tester.binding.clock.now);
+            addTearDown(() => debugSetModifierChordClock(null));
             final completionService = _TestShellCompletionService(
               cachedSuggestions: const [
                 ShellCompletionSuggestion(
@@ -16985,7 +16987,8 @@ void registerTerminalScreenTests({required int partIndex}) {
             expect(written, contains('new-session'));
           }
           await tester.pumpWidget(const SizedBox.shrink());
-          await tester.pump();
+          // Let the pending detection retry observe that the screen was disposed.
+          await tester.pump(resolveTmuxDetectionRetrySchedule().last);
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
       }
 
