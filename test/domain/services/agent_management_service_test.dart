@@ -4128,62 +4128,86 @@ exit "$result"
           executableNames: ['broken-agent'],
         ),
       ];
-      final script = File('${root.path}/probe.sh')
+      // The version deadline both cuts the hanging CLI short and bounds the
+      // others, so the rows that must answer get a deadline no loaded machine
+      // reaches, and only the hanging batch uses a short one. Neither batch
+      // waits out its deadline unless a CLI hangs.
+      File probe(
+        String name,
+        List<AgentRuntimeDefinition> rows,
+        int versionTimeoutSeconds,
+      ) => File('${root.path}/$name.sh')
         ..writeAsStringSync(
           buildAgentBatchProbeCommand(
-            definitions,
+            rows,
             windows: false,
-            versionTimeoutSeconds: 1,
+            versionTimeoutSeconds: versionTimeoutSeconds,
           ),
         );
+      final answers = probe('answers', [
+        for (final row in definitions)
+          if (row.id != 'cli:hanging') row,
+      ], 60);
+      final hangs = probe('hangs', definitions, 1);
       final shells = <String>['bash'];
       if (File('/bin/zsh').existsSync()) shells.add('/bin/zsh');
       for (final shell in shells) {
-        final stopwatch = Stopwatch()..start();
-        final result = await Process.run(
-          shell,
-          [script.path],
-          environment: {
-            'HOME': root.path,
-            'PATH': '${bin.path}:/usr/bin:/bin',
-            'TMPDIR': root.path,
-          },
-        );
-        stopwatch.stop();
-        final snapshots = parseAgentBatchProbeOutput(result.stdout as String);
+        Future<({Map<String, AgentProbeSnapshot> rows, Duration elapsed})> run(
+          File script,
+        ) async {
+          final stopwatch = Stopwatch()..start();
+          final result = await Process.run(
+            shell,
+            [script.path],
+            environment: {
+              'HOME': root.path,
+              'PATH': '${bin.path}:/usr/bin:/bin',
+              'TMPDIR': root.path,
+            },
+          );
+          stopwatch.stop();
+          expect(
+            result.exitCode,
+            0,
+            reason: '$shell: ${result.stderr as String}',
+          );
+          return (
+            rows: parseAgentBatchProbeOutput(result.stdout as String),
+            elapsed: stopwatch.elapsed,
+          );
+        }
 
+        final answered = await run(answers);
         expect(
-          result.exitCode,
-          0,
-          reason: '$shell: ${result.stderr as String}',
+          answered.rows['cli:quick']?.versionOutput,
+          'quick-agent 1.2.3',
+          reason: shell,
         );
+        expect(answered.rows['cli:broken']?.needsRepair, isTrue, reason: shell);
+
+        final hung = await run(hangs);
+        // Far short of the hanging CLI's 20 seconds.
         expect(
-          stopwatch.elapsed,
-          lessThan(const Duration(seconds: 3)),
+          hung.elapsed,
+          lessThan(const Duration(seconds: 15)),
           reason: shell,
         );
         expect(
-          snapshots['cli:quick']?.executablePath,
+          hung.rows['cli:quick']?.executablePath,
           quick.path,
           reason: shell,
         );
         expect(
-          snapshots['cli:quick']?.versionOutput,
-          'quick-agent 1.2.3',
-          reason: shell,
-        );
-        expect(
-          snapshots['cli:hanging']?.executablePath,
+          hung.rows['cli:hanging']?.executablePath,
           hanging.path,
           reason: shell,
         );
-        expect(snapshots['cli:hanging']?.versionOutput, isNull, reason: shell);
+        expect(hung.rows['cli:hanging']?.versionOutput, isNull, reason: shell);
         expect(
-          snapshots['cli:broken']?.executablePath,
+          hung.rows['cli:broken']?.executablePath,
           broken.path,
           reason: shell,
         );
-        expect(snapshots['cli:broken']?.needsRepair, isTrue, reason: shell);
       }
     });
 
