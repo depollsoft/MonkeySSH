@@ -10,7 +10,6 @@ library;
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/models/acp_provider.dart';
@@ -23,6 +22,7 @@ import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/models/terminal_program_status.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/ssh_service.dart';
+import '../../framework_material.dart';
 import '../providers/connection_attention_provider.dart';
 import 'acp_session_presentation.dart';
 import 'attention_presentation.dart';

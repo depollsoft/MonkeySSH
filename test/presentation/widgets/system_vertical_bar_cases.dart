@@ -1,13 +1,13 @@
 import 'dart:async';
 
-import 'package:flutter/cupertino.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart';
+import 'package:monkeyssh/framework_cupertino.dart';
+import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 
 // iPhone Duo's outer display, as the iOS 27.1 simulator reports it: a vertical

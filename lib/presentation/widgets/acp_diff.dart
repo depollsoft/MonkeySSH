@@ -1,9 +1,8 @@
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
-
 import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show contrastRatio;
+import '../../framework_material.dart';
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
 

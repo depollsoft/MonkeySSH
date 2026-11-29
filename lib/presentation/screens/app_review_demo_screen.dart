@@ -1,12 +1,12 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../app/routes.dart';
 import '../../app/theme.dart';
 import '../../domain/services/app_review_demo_service.dart';
+import '../../framework_material.dart';
 import '../providers/entity_list_providers.dart';
 import '../widgets/system_vertical_bar.dart';
 

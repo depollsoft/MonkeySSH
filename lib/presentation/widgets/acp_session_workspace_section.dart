@@ -4,11 +4,10 @@ library;
 
 import 'dart:async';
 
-import 'package:flutter/material.dart';
-
 import '../../app/theme.dart';
 import '../../domain/models/acp_mcp_server.dart';
 import '../../domain/models/acp_session_workspace.dart';
+import '../../framework_material.dart';
 import '../screens/acp_mcp_servers_screen.dart';
 
 /// Holds the MCP server selection and additional-directory drafts for one

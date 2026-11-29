@@ -3,9 +3,8 @@ library;
 
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
-
 import '../../app/theme.dart';
+import '../../framework_material.dart';
 import '../controllers/acp_turn_recovery.dart';
 
 /// A compact notice above the composer with an Edit action.

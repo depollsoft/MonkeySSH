@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import '../../framework_material.dart';
 
 /// Asks the user to confirm a destructive delete.
 ///

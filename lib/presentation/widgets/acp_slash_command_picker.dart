@@ -1,7 +1,6 @@
-import 'package:flutter/material.dart';
-
 import '../../app/theme.dart';
 import '../../domain/models/acp_updates.dart';
+import '../../framework_material.dart';
 
 /// A floating autocomplete list of ACP slash commands.
 ///

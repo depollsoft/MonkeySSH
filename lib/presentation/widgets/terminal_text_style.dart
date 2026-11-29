@@ -1,5 +1,6 @@
-import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
+
+import '../../framework_material.dart';
 
 /// Resolves the platform-specific system monospace family.
 String resolveMonospaceFontFamily(TargetPlatform platform) =>

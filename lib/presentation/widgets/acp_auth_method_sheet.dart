@@ -9,7 +9,6 @@ library;
 
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/theme.dart';
@@ -22,6 +21,7 @@ import '../../domain/services/acp_json_rpc_connection.dart';
 import '../../domain/services/acp_provider_service.dart';
 import '../../domain/services/monkeymux_acp_bridge_service.dart';
 import '../../domain/services/ssh_service.dart';
+import '../../framework_material.dart';
 import 'acp_sign_in_terminal.dart';
 import 'cursor_block.dart';
 

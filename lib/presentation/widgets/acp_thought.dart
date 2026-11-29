@@ -1,6 +1,5 @@
-import 'package:flutter/material.dart';
-
 import '../../app/theme.dart';
+import '../../framework_material.dart';
 import '../models/acp_timeline.dart';
 import 'acp_inline_image.dart';
 import 'acp_markdown.dart';

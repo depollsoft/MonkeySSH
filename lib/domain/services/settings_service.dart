@@ -8,10 +8,10 @@ import 'package:drift/drift.dart'
         GeneratedColumn,
         StringExpressionOperators,
         Value;
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/database/database.dart';
+import '../../framework_material.dart';
 import '../models/host_cli_launch_preferences.dart';
 import '../models/terminal_theme.dart';
 import '../models/terminal_themes.dart';

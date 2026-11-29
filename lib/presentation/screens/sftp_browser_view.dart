@@ -1,13 +1,13 @@
 import 'dart:async';
 
 import 'package:dartssh2/dartssh2.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widget_previews.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/theme.dart';
 import '../../domain/services/settings_service.dart';
+import '../../framework_material.dart';
 
 /// Settings key holding each host's SFTP sort and hidden-file choices.
 const sftpBrowserViewsSettingKey = SettingKeys.sftpBrowserViews;

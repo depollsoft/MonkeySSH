@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
@@ -13,6 +12,7 @@ import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/services/acp_json_rpc_connection.dart';
 import '../../domain/services/mcp_ui_host_bridge.dart';
 import '../../domain/services/mcp_ui_sandbox.dart';
+import '../../framework_material.dart';
 import 'acp_chat_typography.dart';
 import 'acp_mcp_app_actions.dart';
 import 'system_vertical_bar.dart';

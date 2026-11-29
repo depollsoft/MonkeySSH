@@ -1,10 +1,9 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
-
 import '../../app/theme.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/services/acp_device_label.dart';
+import '../../framework_material.dart';
 import 'acp_chat_typography.dart';
 
 /// Describes how long ago [lastActiveAt] was, such as `active 3 min ago`.

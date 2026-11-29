@@ -3,12 +3,12 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:dartssh2/dartssh2.dart';
-import 'package:flutter/material.dart';
 
 import '../../domain/models/terminal_theme.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/remote_file_edit_session.dart';
 import '../../domain/services/remote_file_service.dart';
+import '../../framework_material.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/terminal_pinch_zoom_gesture_handler.dart';
 import '../widgets/terminal_text_style.dart';

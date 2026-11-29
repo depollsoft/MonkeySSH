@@ -1,6 +1,5 @@
-import 'package:flutter/material.dart';
-
 import '../../app/theme.dart';
+import '../../framework_material.dart';
 import 'cursor_block.dart';
 
 /// A small, dry message-of-the-day rendered as a faux shell prompt.

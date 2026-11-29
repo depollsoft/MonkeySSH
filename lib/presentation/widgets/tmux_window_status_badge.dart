@@ -1,9 +1,8 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
-
 import '../../domain/models/terminal_program_status.dart';
 import '../../domain/models/tmux_state.dart';
+import '../../framework_material.dart';
 import 'mux_window_status_badge.dart';
 
 /// Compact status badge for a tmux window.

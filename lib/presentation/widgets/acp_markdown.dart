@@ -1,12 +1,12 @@
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:markdown/markdown.dart' as md;
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../app/theme.dart';
+import '../../framework_material.dart';
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
 import 'acp_code_block.dart';

@@ -2,11 +2,11 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dartssh2/dartssh2.dart';
-import 'package:flutter/material.dart';
 import 'package:path/path.dart' as path;
 
 import '../../app/theme.dart';
 import '../../domain/services/remote_file_service.dart';
+import '../../framework_material.dart';
 
 /// How one item in a batch ended.
 enum SftpBatchOutcome {

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import '../../framework_material.dart';
 
 /// Shared visual styling for terminal menus.
 class TerminalMenuStyles {

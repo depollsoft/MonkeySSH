@@ -1,8 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
-import 'package:flutter/material.dart';
-
 import '../../domain/models/agent_runtime_info.dart';
+import '../../framework_material.dart';
 
 const _redactStoreScreenshotIdentities = bool.fromEnvironment(
   'STORE_SCREENSHOT_REDACT_IDENTITIES',

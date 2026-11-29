@@ -1,5 +1,4 @@
 import 'package:collection/collection.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -10,6 +9,7 @@ import '../domain/services/auth_service.dart';
 import '../domain/services/local_notification_service.dart';
 import '../domain/services/port_forward_browser_service.dart';
 import '../domain/services/telemetry_service.dart';
+import '../framework_material.dart';
 import '../presentation/screens/agent_chat_screen.dart';
 import '../presentation/screens/app_review_demo_screen.dart';
 import '../presentation/screens/auth_setup_screen.dart';

@@ -1,11 +1,11 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/theme.dart';
 import '../../domain/services/auth_service.dart';
+import '../../framework_material.dart';
 import '../widgets/system_vertical_bar.dart';
 
 /// Screen for setting up PIN/biometric authentication.

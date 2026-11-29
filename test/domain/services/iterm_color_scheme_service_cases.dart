@@ -1,12 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:monkeyssh/domain/models/iterm_color_scheme.dart';
 import 'package:monkeyssh/domain/services/iterm_color_scheme_service.dart';
+import 'package:monkeyssh/framework_material.dart';
 
 void registerItermColorSchemeServiceTests() {
   group('iterm_color_scheme_service', () {

@@ -1,4 +1,3 @@
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/theme.dart';
@@ -6,6 +5,7 @@ import '../../domain/models/acp_protocol.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/services/acp_session_manager.dart';
+import '../../framework_material.dart';
 
 /// Sets a generic session configuration option by id.
 typedef AcpConfigOptionSetter = Future<void> Function(

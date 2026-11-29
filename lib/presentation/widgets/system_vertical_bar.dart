@@ -1,10 +1,10 @@
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart' show SemanticsRole;
 
 import '../../domain/models/terminal_theme.dart' show legibleColor;
+import '../../framework_material.dart';
 import '../controllers/platform_display_features_controller.dart';
 import 'terminal_menu_style.dart';
 

@@ -1,12 +1,12 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:xterm/xterm.dart';
 
 import '../../app/theme.dart';
+import '../../framework_material.dart';
 import 'system_bottom_inset.dart';
 import 'system_vertical_bar.dart';
 import 'terminal_key_input.dart';

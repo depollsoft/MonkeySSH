@@ -245,7 +245,7 @@ concurrency:
   cancel-in-progress: ${{ inputs.deployment-cancel-in-progress }}
 
 env:
-  FLUTTER_VERSION: '3.47.4'
+  FLUTTER_VERSION: '3.50.1'
   # Source builds check out an older or PR commit over the workflow commit.
   # These files always come from the workflow commit: archived before the
   # source checkout and restored after it (word splitting is intentional).

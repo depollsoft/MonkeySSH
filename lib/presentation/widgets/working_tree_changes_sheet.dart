@@ -1,13 +1,13 @@
 import 'dart:async';
 
 import 'package:collection/collection.dart';
-import 'package:flutter/material.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/git_working_tree.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/git_working_tree_service.dart';
 import '../../domain/services/ssh_service.dart';
+import '../../framework_material.dart';
 import '../models/acp_timeline.dart';
 import 'acp_diff.dart';
 import 'brand_empty_state.dart';

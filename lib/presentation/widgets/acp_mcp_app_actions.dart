@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../app/theme.dart';
@@ -10,6 +9,7 @@ import '../../domain/models/mcp_ui.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/services/mcp_ui_sandbox.dart';
 import '../../domain/services/port_forward_browser_service.dart';
+import '../../framework_material.dart';
 import '../models/acp_timeline.dart' as ui;
 import 'acp_chat_typography.dart';
 import 'acp_resource_text_sheet.dart';

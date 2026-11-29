@@ -2,9 +2,9 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 
 import '../../app/theme.dart';
+import '../../framework_material.dart';
 import '../shortcuts/app_shortcuts.dart';
 
 /// One visible row in the shortcuts list. The numbered window shortcuts

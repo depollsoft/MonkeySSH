@@ -5,12 +5,12 @@ library;
 
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_mcp_server.dart';
 import '../../domain/services/acp_mcp_server_service.dart';
+import '../../framework_material.dart';
 import '../widgets/brand_empty_state.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/system_vertical_bar.dart';

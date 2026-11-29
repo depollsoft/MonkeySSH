@@ -1,11 +1,10 @@
 /// Host-edit fields for a preset's git worktree and native initial prompt.
 library;
 
-import 'package:flutter/material.dart';
-
 import '../../app/theme.dart';
 import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/agent_worktree.dart';
+import '../../framework_material.dart';
 
 /// Editable text and toggle state behind [AgentPresetWorkspaceFields].
 class AgentPresetWorkspaceFormState {

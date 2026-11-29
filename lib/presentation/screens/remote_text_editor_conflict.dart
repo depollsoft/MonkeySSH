@@ -1,8 +1,7 @@
-import 'package:flutter/material.dart';
-
 import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show contrastRatio;
 import '../../domain/services/remote_file_edit_session.dart';
+import '../../framework_material.dart';
 
 /// Lets the remote editor check the host's file before saving and resolve a
 /// conflict when something else changed it.

@@ -6,7 +6,6 @@ library;
 import 'dart:async';
 
 import 'package:collection/collection.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/theme.dart';
@@ -20,6 +19,7 @@ import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/telemetry_service.dart';
 import '../../domain/services/tmux_service.dart';
+import '../../framework_material.dart';
 import '../providers/connection_actions.dart';
 import '../providers/entity_list_providers.dart';
 import 'connection_attempt_dialog.dart';

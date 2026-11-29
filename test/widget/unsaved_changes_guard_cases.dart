@@ -1,7 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/widgets/unsaved_changes_guard.dart';
 
 /// Registers tests from unsaved_changes_guard_test.dart.

@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/models/iterm_color_scheme.dart';
@@ -8,6 +7,7 @@ import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/services/iterm_color_scheme_service.dart';
 import '../../domain/services/terminal_theme_service.dart';
+import '../../framework_material.dart';
 import 'brand_error_state.dart';
 import 'brand_list_skeleton.dart';
 import 'delete_confirmation_dialog.dart';
