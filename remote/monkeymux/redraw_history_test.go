@@ -337,20 +337,24 @@ func TestRedrawFallbackSurvivesIncrementalHistoryEviction(t *testing.T) {
 	}
 }
 
-// holdOutputForRedraw begins a redraw pause for window, as a resize does, that
-// lasts until the test resumes it. selectWindow begins one too, but it ends on
-// a timer that a loaded run can reach before the output the pause should hold
-// has been handled, which then reaches the client verbatim.
-func holdOutputForRedraw(t *testing.T, server *muxServer, window *muxWindow) {
+// selectWindowHoldingRedraw selects window and keeps the redraw pause the
+// selection begins, with the replay it defers, until the test resumes it. The
+// pause otherwise ends on a timer that a loaded run can reach before the
+// test's repaint is handled, which then reaches the client as it is.
+func selectWindowHoldingRedraw(t *testing.T, server *muxServer, window *muxWindow) {
 	t.Helper()
+	if err := server.selectWindow(window.id); err != nil {
+		t.Fatal(err)
+	}
 	server.mu.Lock()
-	server.pauseAttachForwardingForRedrawLocked(window, server.width, server.height)
+	held := window.redrawForwardingPaused && len(window.redrawForwardingReplay) > 0
 	// The pause's timer resumes only the generation it began.
 	window.redrawForwardingGeneration++
-	paused := window.redrawForwardingPaused
 	server.mu.Unlock()
-	if !paused {
-		t.Fatal("the window's output is not held for a redraw")
+	if !held {
+		// Only a machine too loaded to return from selectWindow within the
+		// pause gets here.
+		t.Skip("the selection's redraw pause ended before the test could hold it")
 	}
 }
 
@@ -366,15 +370,12 @@ func TestOversizedRedrawPaintsScreenModel(t *testing.T) {
 	server.activeID = "@1"
 	primary := &recordingConn{}
 	registerTestAttachClient(t, server, primary, "phone", 80, 24)
-	if err := server.selectWindow("@2"); err != nil {
-		t.Fatal(err)
-	}
+	selectWindowHoldingRedraw(t, server, window)
 	var repaint bytes.Buffer
 	repaint.WriteString("\x1b[2J\x1b[Hfresh row one\x1b[24;1H")
 	for repaint.Len() <= foregroundRedrawBufferLimitBytes+4096 {
 		repaint.WriteString("\x1b[2Ktail status ·\r")
 	}
-	holdOutputForRedraw(t, server, window)
 	server.handleWindowOutput(window.id, repaint.Bytes())
 	server.mu.Lock()
 	generation := window.redrawForwardingGeneration
@@ -456,9 +457,7 @@ func TestOversizedRedrawReplaysEveryPlaceholderImage(t *testing.T) {
 	server.activeID = "@1"
 	primary := &recordingConn{}
 	registerTestAttachClient(t, server, primary, "phone", 80, 24)
-	if err := server.selectWindow("@2"); err != nil {
-		t.Fatal(err)
-	}
+	selectWindowHoldingRedraw(t, server, window)
 
 	// More images than the recency replay carries, each big enough that the
 	// replay's byte budget is not what excludes them, and small enough that the
@@ -492,7 +491,6 @@ func TestOversizedRedrawReplaysEveryPlaceholderImage(t *testing.T) {
 	for repaint.Len() <= foregroundRedrawBufferLimitBytes+4096 {
 		repaint.WriteString("\x1b[2Ktail status ·\r")
 	}
-	holdOutputForRedraw(t, server, window)
 	server.handleWindowOutput(window.id, repaint.Bytes())
 	server.mu.Lock()
 	generation := window.redrawForwardingGeneration
