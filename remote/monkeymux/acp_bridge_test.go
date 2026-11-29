@@ -828,6 +828,46 @@ func TestAcpChildAssociationRetainsOnlyRoutingFields(t *testing.T) {
 	}
 }
 
+func TestAcpSiblingForkRetainsChildrenWhenOriginalRootIsFull(t *testing.T) {
+	b := newTestAcpBridge()
+	announce := func(parent, child string) bool {
+		raw := fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":%q,"update":{"sessionUpdate":"subagent_update","sessionId":%q,"cwd":"/work"}}}`, parent, child)
+		if !b.publish("output", json.RawMessage(raw), "", nil) {
+			t.Fatal("failed to publish child")
+		}
+		return b.replay[len(b.replay)-1].message.childAnnouncement
+	}
+
+	// The first child arrives while the root's identity is still provisional.
+	announce("root", "first")
+	b.trackClientRequest(parseAcpEnvelope(json.RawMessage(`{"id":1,"method":"session/fork","params":{"sessionId":"root"}}`)))
+	b.publish("output", json.RawMessage(`{"id":1,"result":{"sessionId":"fork"}}`), "", nil)
+	for i := 1; i < acpMaxChildrenPerRoot; i++ {
+		if !announce("first", fmt.Sprintf("descendant-%d", i)) {
+			t.Fatal("root filled before its limit")
+		}
+	}
+	if announce("root", "extra") || announce("fork", "first") {
+		t.Fatal("unretained announcement marked as primed")
+	}
+	if !announce("fork", "sibling-child") || !announce("sibling-child", "nested") {
+		t.Fatal("sibling fork lost its child snapshots")
+	}
+	last := b.childAssociations[len(b.childAssociations)-1]
+	if last.Parent != "sibling-child" || last.root != "fork" || string(last.Update.Cwd) != `"/work"` {
+		t.Fatalf("incorrect nested workspace: %+v", last)
+	}
+
+	for i := range acpMaxChildrenPerRoot {
+		if !announce(fmt.Sprintf("unknown-%d", i), fmt.Sprintf("other-%d", i)) {
+			t.Fatal("provisional allowance did not reset after confirming root")
+		}
+	}
+	if announce("another-unknown", "overflow") || !announce("fork", "next") {
+		t.Fatal("provisional allowance must be bounded independently of confirmed forks")
+	}
+}
+
 func TestAcpChildWorkspaceReplayPreservesLatestLiveRoots(t *testing.T) {
 	bridge := newTestAcpBridge()
 	announce := func(parent, child, cwd string) {

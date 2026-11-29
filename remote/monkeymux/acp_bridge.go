@@ -249,6 +249,9 @@ type acpBridge struct {
 	lastActivity         time.Time
 	nextSequence         uint64
 	childAssociations    []acpChildAssociation
+	childIndex           map[string]int
+	rootChildCounts      map[string]int // only roots established by client session setup
+	provisionalChildren  int
 	replay               []acpReplayEvent
 	replayBytes          int
 	pendingReplayEvents  int
@@ -1102,9 +1105,12 @@ func (b *acpBridge) waitForProviderOutput() {
 	<-b.providerOutputDone
 }
 
+const acpMaxChildrenPerRoot = 256
+
 // Keep just the association, in announcement order, so an evicted transcript
 // cannot orphan a live child request during a pending-only reattachment.
 type acpChildAssociation struct {
+	root   string
 	Parent string `json:"sessionId"`
 	Update struct {
 		Kind        string          `json:"sessionUpdate"`
@@ -1147,42 +1153,80 @@ func (b *acpBridge) childInLoadLocked(parent string) bool {
 				return true
 			}
 		}
-		found := false
-		for _, known := range b.childAssociations {
-			if known.Update.Child == parent {
-				parent = known.Parent
-				found = true
-				break
-			}
-		}
-		if !found {
+		index, ok := b.childIndex[parent]
+		if !ok {
 			return false
 		}
+		parent = b.childAssociations[index].Parent
 	}
 	return false
 }
 
-func (b *acpBridge) retainChildLocked(child *acpChildAssociation) {
-	if child == nil {
+func (b *acpBridge) confirmChildRootLocked(root string) {
+	if !validAcpSessionID(root) {
 		return
 	}
-	for i := range b.childAssociations {
-		known := &b.childAssociations[i]
-		if known.Update.Child == child.Update.Child {
-			if known.Parent == child.Parent {
-				if child.Update.Cwd != nil {
-					known.Update.Cwd = child.Update.Cwd
-				}
-				if child.Update.Directories != nil {
-					known.Update.Directories = child.Update.Directories
-				}
+	if _, ok := b.rootChildCounts[root]; ok {
+		return
+	}
+	if b.rootChildCounts == nil {
+		b.rootChildCounts = make(map[string]int)
+	}
+	b.rootChildCounts[root] = 0
+	// A provider can announce children before the setup response names the root.
+	if b.provisionalChildren > 0 {
+		for _, child := range b.childAssociations {
+			if child.root == root {
+				b.provisionalChildren--
+				b.rootChildCounts[root]++
 			}
-			return
 		}
 	}
-	if len(b.childAssociations) < 256 {
-		b.childAssociations = append(b.childAssociations, *child)
+}
+
+func (b *acpBridge) retainChildLocked(child *acpChildAssociation) bool {
+	if child == nil {
+		return false
 	}
+	if index, ok := b.childIndex[child.Update.Child]; ok {
+		known := &b.childAssociations[index]
+		if known.Parent != child.Parent {
+			return false
+		}
+		if child.Update.Cwd != nil {
+			known.Update.Cwd = child.Update.Cwd
+		}
+		if child.Update.Directories != nil {
+			known.Update.Directories = child.Update.Directories
+		}
+		return true
+	}
+	root := child.Parent
+	if index, ok := b.childIndex[child.Parent]; ok {
+		root = b.childAssociations[index].root
+	}
+	if _, isRoot := b.rootChildCounts[child.Update.Child]; isRoot || root == child.Update.Child {
+		return false
+	}
+	if count, confirmed := b.rootChildCounts[root]; confirmed {
+		if count >= acpMaxChildrenPerRoot {
+			return false
+		}
+		b.rootChildCounts[root]++
+	} else {
+		// Unconfirmed parent IDs share one bounded allowance until setup completes.
+		if b.provisionalChildren >= acpMaxChildrenPerRoot {
+			return false
+		}
+		b.provisionalChildren++
+	}
+	child.root = root
+	if b.childIndex == nil {
+		b.childIndex = make(map[string]int)
+	}
+	b.childIndex[child.Update.Child] = len(b.childAssociations)
+	b.childAssociations = append(b.childAssociations, *child)
+	return true
 }
 
 type acpEnvelope struct {
@@ -1533,7 +1577,7 @@ func (b *acpBridge) publish(
 		child.Update.Cwd = nil
 		child.Update.Directories = nil
 	}
-	b.retainChildLocked(child)
+	retainedChild := b.retainChildLocked(child)
 	if pendingID != "" &&
 		(b.pendingReplayEvents >= acpPendingReplayMaxEvents ||
 			b.pendingReplayBytes+messageBytes > b.maxPendingReplayBytes()) {
@@ -1569,6 +1613,8 @@ func (b *acpBridge) publish(
 			succeeded := len(envelope.Error) == 0
 			if succeeded && len(envelope.Result) > 0 {
 				resultSessionID = acpSessionID(envelope.Result)
+				b.confirmChildRootLocked(requestedSessionID)
+				b.confirmChildRootLocked(resultSessionID)
 				if resultSessionID != "" {
 					b.sessionID = resultSessionID
 				} else if validAcpSessionID(requestedSessionID) {
@@ -1591,7 +1637,7 @@ func (b *acpBridge) publish(
 		BridgeID:          b.id,
 		Sequence:          b.nextSequence,
 		HistoricalChild:   historicalChild,
-		childAnnouncement: child != nil,
+		childAnnouncement: retainedChild,
 		Data:              data,
 		State:             state,
 		ExitCode:          exitCode,
