@@ -7,6 +7,7 @@ import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_timeline.dart';
 import 'acp_inline_image.dart';
 import 'acp_markdown.dart';
+import 'acp_markdown_data_images.dart';
 
 const int _streamingSentenceSplitThreshold = 60;
 const int _minStreamingSentenceLength = 8;
@@ -25,6 +26,11 @@ final RegExp _blockPrefixPattern = RegExp(
 final RegExp _htmlCommentPattern = RegExp('<!--.*?-->');
 final RegExp _imagePattern = RegExp(r'!\[([^\]]*)\]\([^)]*\)?');
 final RegExp _linkPattern = RegExp(r'\[([^\]]+)\]\([^)]*\)?');
+final RegExp _unclosedWrappedDataImagePattern = RegExp(
+  r'(!\[[^\]]*\]\()data:image/[a-z0-9.+-]+(?:;[a-z0-9.+_=-]+)*;base64,'
+  r'[a-z0-9+/=_-]*(?:[ \t]*\r?\n[ \t]*[a-z0-9+/=_-]+)+(?=[ \t]*(?:\r?\n|\r?$))',
+  caseSensitive: false,
+);
 final RegExp _boldUnderscorePattern = RegExp(
   '(?<![A-Za-z0-9])__(.+?)__(?![A-Za-z0-9])',
 );
@@ -32,7 +38,7 @@ final RegExp _italicUnderscorePattern = RegExp(
   '(?<![A-Za-z0-9])_(.+?)_(?![A-Za-z0-9])',
 );
 final RegExp _italicAsteriskPattern = RegExp(r'\*(?=\S)(.+?)(?<=\S)\*');
-final RegExp _inlineDelimitersPattern = RegExp(r'\*{2,}|~{2,}|`+');
+final RegExp _inlineDelimitersPattern = RegExp(r'\*{2,}|~{2,}');
 final RegExp _trailingHeadingHashesPattern = RegExp(r'\s+#+$');
 final RegExp _whitespaceRunPattern = RegExp(r'\s+');
 final RegExp _readableCharPattern = RegExp(r'[\p{L}\p{N}]', unicode: true);
@@ -56,6 +62,8 @@ final RegExp _terminalSentencePunctuationPattern = RegExp(r'[.!?…]$');
 String? acpThoughtSummary(String markdown, {bool streaming = false}) {
   if (markdown.trim().isEmpty) return null;
 
+  final normalized = _normalizeThoughtDataImages(markdown);
+
   var inFence = false;
   var fenceChar = '';
   var fenceLength = 0;
@@ -65,7 +73,7 @@ String? acpThoughtSummary(String markdown, {bool streaming = false}) {
   String? firstCode;
   String? lastCode;
 
-  for (final rawLine in LineSplitter.split(markdown)) {
+  for (final rawLine in LineSplitter.split(normalized)) {
     final fenceMatch = _fencePattern.firstMatch(rawLine);
     if (fenceMatch != null) {
       final marker = fenceMatch.group(1)!;
@@ -109,6 +117,18 @@ String? acpThoughtSummary(String markdown, {bool streaming = false}) {
   return _capSummaryLength(summary);
 }
 
+String _normalizeThoughtDataImages(String markdown) {
+  var result = normalizeAcpMarkdownDataImages(markdown);
+  if (result.contains('data:')) {
+    result = result.replaceAllMapped(
+      _unclosedWrappedDataImagePattern,
+      (match) => match.group(1)!,
+    );
+    result = result.replaceAll(acpBase64DataUriPattern, '');
+  }
+  return result;
+}
+
 String? _cleanThoughtLine(String rawLine, {required bool inCodeBlock}) {
   final trimmed = rawLine.trim();
   if (trimmed.isEmpty) return null;
@@ -121,7 +141,12 @@ String? _cleanThoughtLine(String rawLine, {required bool inCodeBlock}) {
     }
     text = text
         .replaceAll(_htmlCommentPattern, ' ')
-        .replaceFirst(_blockPrefixPattern, '')
+        .replaceFirst(_blockPrefixPattern, '');
+
+    final (:masked, :spans, :openSentinel, :closeSentinel) = _maskCodeSpans(
+      text,
+    );
+    text = masked
         .replaceAllMapped(_imagePattern, (m) => m.group(1) ?? '')
         .replaceAllMapped(_linkPattern, (m) => m.group(1) ?? '')
         .replaceAll(_inlineDelimitersPattern, '')
@@ -129,6 +154,12 @@ String? _cleanThoughtLine(String rawLine, {required bool inCodeBlock}) {
         .replaceAllMapped(_italicUnderscorePattern, (m) => m.group(1) ?? '')
         .replaceAllMapped(_italicAsteriskPattern, (m) => m.group(1) ?? '')
         .replaceFirst(_trailingHeadingHashesPattern, '');
+
+    if (spans.isNotEmpty) {
+      for (var i = 0; i < spans.length; i++) {
+        text = text.replaceAll('$openSentinel$i$closeSentinel', spans[i]);
+      }
+    }
   }
 
   text = text.replaceAll(_whitespaceRunPattern, ' ').trim();
@@ -136,6 +167,92 @@ String? _cleanThoughtLine(String rawLine, {required bool inCodeBlock}) {
     return null;
   }
   return text;
+}
+
+({String masked, List<String> spans, String openSentinel, String closeSentinel})
+_maskCodeSpans(String input) {
+  if (!input.contains('`')) {
+    return (
+      masked: input,
+      spans: const [],
+      openSentinel: '',
+      closeSentinel: '',
+    );
+  }
+
+  var sentinelWidth = 1;
+  while (input.contains('\uE000' * sentinelWidth) ||
+      input.contains('\uE001' * sentinelWidth)) {
+    sentinelWidth++;
+  }
+  final openSentinel = '\uE000' * sentinelWidth;
+  final closeSentinel = '\uE001' * sentinelWidth;
+
+  final spans = <String>[];
+  final buffer = StringBuffer();
+  var index = 0;
+  while (index < input.length) {
+    final tickStart = input.indexOf('`', index);
+    if (tickStart < 0) {
+      buffer.write(input.substring(index));
+      break;
+    }
+    buffer.write(input.substring(index, tickStart));
+
+    var tickEnd = tickStart;
+    while (tickEnd < input.length && input.codeUnitAt(tickEnd) == 0x60) {
+      tickEnd++;
+    }
+    final tickCount = tickEnd - tickStart;
+
+    var search = tickEnd;
+    var closeStart = -1;
+    while (search < input.length) {
+      final candidate = input.indexOf('`', search);
+      if (candidate < 0) break;
+      var candidateEnd = candidate;
+      while (candidateEnd < input.length &&
+          input.codeUnitAt(candidateEnd) == 0x60) {
+        candidateEnd++;
+      }
+      if (candidateEnd - candidate == tickCount) {
+        closeStart = candidate;
+        break;
+      }
+      search = candidateEnd;
+    }
+
+    String content;
+    if (closeStart >= 0) {
+      content = input.substring(tickEnd, closeStart);
+      if (content.length >= 2 &&
+          content.startsWith(' ') &&
+          content.endsWith(' ') &&
+          content.trim().isNotEmpty) {
+        content = content.substring(1, content.length - 1);
+      }
+      index = closeStart + tickCount;
+    } else {
+      // Streaming chunk with an unclosed inline code span: keep the literal
+      // contents intact through end-of-line.
+      content = input.substring(tickEnd);
+      index = input.length;
+    }
+
+    final slot = spans.length;
+    spans.add(content);
+    buffer
+      ..write(openSentinel)
+      ..write(slot)
+      ..write(closeSentinel);
+  }
+
+  return (
+    masked: buffer.toString(),
+    spans: spans,
+    openSentinel: openSentinel,
+    closeSentinel: closeSentinel,
+  );
 }
 
 String _selectStreamingSentence(String line) {

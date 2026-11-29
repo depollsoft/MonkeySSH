@@ -846,6 +846,45 @@ void main() {}
         );
         expect(
           acpThoughtSummary(
+            'Checking screenshot\n\n![](data:image/png;base64,\nQUFB)',
+            streaming: true,
+          ),
+          'Checking screenshot',
+        );
+        expect(
+          acpThoughtSummary(
+            'Checking screenshot\n\n![](data:image/png;base64,\nQUFB',
+            streaming: true,
+          ),
+          'Checking screenshot',
+        );
+        expect(
+          acpThoughtSummary(
+            'Checking screenshot\n\n![diagram](data:image/png;base64,\nQUFB)',
+            streaming: true,
+          ),
+          'diagram',
+        );
+        expect(
+          acpThoughtSummary('Inspecting `__init__.py` and `a**b`'),
+          'Inspecting __init__.py and a**b',
+        );
+        expect(
+          acpThoughtSummary(
+            '**Checking** `__init__.py` with `~~raw~~` and `fn[x](y)`',
+          ),
+          'Checking __init__.py with ~~raw~~ and fn[x](y)',
+        );
+        expect(
+          acpThoughtSummary('Reading `__init__.py', streaming: true),
+          'Reading __init__.py',
+        );
+        expect(
+          acpThoughtSummary('Running ``a`b**c`` now'),
+          'Running a`b**c now',
+        );
+        expect(
+          acpThoughtSummary(
             'Let me inspect the style:\n\n```dart\nfinal x = 1;\n```',
             streaming: true,
           ),
