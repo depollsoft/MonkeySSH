@@ -528,6 +528,90 @@ func TestCursorPositionQueryOutsideRedrawPauseReachesTerminal(t *testing.T) {
 	}
 }
 
+// ConPTY asks where the cursor is whenever a program such as Codex reads its
+// console cursor, which Codex does after every resize, and stops waiting after
+// half a second. A later answer reaches the program as input, and showed up as
+// "[28;35R" in Codex's composer. MonkeyMux answers from the screen model at
+// once, also outside a redraw pause, behind a reply the terminal still owes,
+// and while the window is not shown. ConPTY consumes the answer to its own
+// query, so it cannot overtake a reply the program is waiting for. A query
+// behind another in the same output may be the program's own, waiting for the
+// replies in order, so the terminal answers that one.
+func TestConPtyCursorQueryIsAnsweredFromScreenModel(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		earlier   func(*muxWindow)
+		chunk     string
+		report    string
+		forwarded string
+	}{
+		{
+			name:   "outside a redraw pause",
+			chunk:  "\x1b[5;10H\x1b[?25h" + cursorPositionQuery,
+			report: "\x1b[5;10R",
+		},
+		{
+			name:   "extended",
+			chunk:  "\x1b[5;10H" + extendedCursorPositionQuery,
+			report: "\x1b[?5;10R",
+		},
+		{
+			name: "behind a query sent to the terminal",
+			earlier: func(window *muxWindow) {
+				window.pendingTerminalQueriesInFlight = []byte("\x1b[c")
+			},
+			chunk:  "\x1b[5;10H" + cursorPositionQuery,
+			report: "\x1b[5;10R",
+		},
+		{
+			name: "queued until the window is shown",
+			earlier: func(window *muxWindow) {
+				window.pendingTerminalQueries = []byte("\x1b[c")
+			},
+			chunk:  "\x1b[5;10H" + cursorPositionQuery,
+			report: "\x1b[5;10R",
+		},
+		{
+			// The model cannot answer as the terminal would, so the terminal
+			// still does.
+			name:      "after printing",
+			chunk:     "\x1b[5;10Hhi" + cursorPositionQuery,
+			forwarded: cursorPositionQuery,
+		},
+		{
+			name:      "behind another query in the same output",
+			chunk:     "\x1b[5;10H\x1b[c" + cursorPositionQuery,
+			forwarded: "\x1b[c" + cursorPositionQuery,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server, window, pty, attach := newRedrawCursorQueryTestServer(t)
+			window.redrawForwardingPaused = false
+			window.win32InputMode = true
+			if tc.earlier != nil {
+				tc.earlier(window)
+			}
+
+			server.handleWindowOutput("@1", []byte(tc.chunk))
+			waitForWindowReplies(t, window)
+			waitForTestAttachWrites(t, server)
+
+			if got := pty.String(); got != tc.report {
+				t.Fatalf("window got %q, want %q", got, tc.report)
+			}
+			got := attach.String()
+			if tc.report != "" && strings.Contains(got, "6n") {
+				t.Fatalf("attach output = %q, want the answered query dropped", got)
+			}
+			if !strings.Contains(got, tc.forwarded) {
+				t.Fatalf("attach output = %q, want %q forwarded", got, tc.forwarded)
+			}
+		})
+	}
+}
+
 // A cursor query sent to the terminal before the pause may still be waiting
 // for its reply when the next one is held. Answering the held one first would
 // pair each position with the wrong query, so the local answer waits until the

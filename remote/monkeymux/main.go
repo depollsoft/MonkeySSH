@@ -7457,8 +7457,10 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 	window.lastActivity = now
 	// Found before the chunk moves the output parser state they depend on.
 	var cursorQueries [][2]int
-	if window.terminalOutputForwarding && window.redrawForwardingPaused &&
-		!s.terminalOwesRepliesLocked(windowID) {
+	heldByRedraw := window.terminalOutputForwarding && window.redrawForwardingPaused
+	if window.win32InputMode {
+		cursorQueries = window.conPtyCursorQueriesLocked(chunk)
+	} else if heldByRedraw && !s.terminalOwesRepliesLocked(windowID) {
 		cursorQueries = window.redrawHeldCursorQueriesLocked(chunk)
 	}
 	// Modes are observed before metadata so a `CSI ? 9001 h` arriving in the
@@ -7482,7 +7484,7 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 		cursorQueries,
 	)
 	cursorQueries = cursorQueries[:answered]
-	if answered > 0 {
+	if answered > 0 && heldByRedraw {
 		window.redrawForwardingAnsweredCursor = true
 	}
 	window.outputGeneration++
@@ -15813,8 +15815,45 @@ func (w *muxWindow) redrawHeldCursorQueriesLocked(chunk []byte) [][2]int {
 		len(w.attachOscBuffer) > 0 ||
 		len(w.pendingTerminalQueryCarry) > 0 ||
 		len(w.pendingTerminalQueries) > 0 ||
-		len(w.pendingTerminalQueriesInFlight) > 0 ||
-		!w.terminalOutputIsGroundLocked() {
+		len(w.pendingTerminalQueriesInFlight) > 0 {
+		return nil
+	}
+	return w.leadingCursorQueriesLocked(chunk)
+}
+
+// conPtyCursorQueriesLocked returns the byte ranges of the cursor position
+// queries in a ConPTY window's chunk that MonkeyMux answers itself from the
+// screen model.
+//
+// Most of them are ConPTY's own. When a program reads its console cursor after
+// output ConPTY passed through without interpreting, which Codex does after
+// every resize, ConPTY asks the terminal where the cursor is, keeps the
+// program waiting for the answer, and gives up after half a second. An answer
+// that arrives later is handed to the program as input, where it can show up
+// as typed text ("[28;35R" in Codex's composer). The terminal's answer is
+// never sooner than a network round trip, and a redraw pause, a reply the
+// terminal still owes, or the window not being shown (whose queries wait until
+// it is) makes it later still. A phone keyboard opening or closing resizes the
+// window several times in a row.
+//
+// ConPTY takes the answer to its own query out of its input, so the answer
+// cannot be out of order with the program's replies, and an earlier query
+// does not hold it back. A program's own query reaches the program's input,
+// though, and one written behind another query in the same output may be
+// waiting for the replies in order, so the scan stops at the first other
+// query in the chunk. Call this before the chunk is observed.
+func (w *muxWindow) conPtyCursorQueriesLocked(chunk []byte) [][2]int {
+	return w.leadingCursorQueriesLocked(chunk)
+}
+
+// leadingCursorQueriesLocked returns the byte ranges of the cursor position
+// queries in chunk ahead of every other query.
+//
+// The query scanner does not know every string or sequence the screen model
+// is inside, so nothing is returned unless the output starts between
+// sequences; appendHistoryReportingCursorLocked checks each query in turn.
+func (w *muxWindow) leadingCursorQueriesLocked(chunk []byte) [][2]int {
+	if !w.terminalOutputIsGroundLocked() {
 		return nil
 	}
 	leadingUtf8Prefix := leadingUtf8ContinuationPrefix(
