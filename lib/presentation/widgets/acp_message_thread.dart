@@ -952,10 +952,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   }) {
     final groupEntries = row.toolGroupEntries;
     final groupIndices = row.toolGroupEntryIndices;
-    if (groupEntries == null ||
-        groupIndices == null ||
-        !rowBox.attached ||
-        rowTop + rowBox.size.height <= viewportBottom) {
+    if (groupEntries == null || groupIndices == null || !rowBox.attached) {
       return (row.lastEntryIndex, row.lastEntry.id);
     }
     final root = _findGroupElement(row.keyValue);

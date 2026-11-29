@@ -865,6 +865,60 @@ void registerAcpUnreadWidgetTests() {
       },
     );
 
+    testWidgets(
+      'expanded batched group does not report unmounted tools when scrolled to show-more',
+      (tester) async {
+        final entries = <AcpTimelineEntry>[
+          for (var i = 0; i < 25; i++)
+            AcpToolCallEntry(
+              id: 't-$i',
+              toolCall: AcpToolCall(
+                id: 't-$i',
+                title: 'Read file $i',
+                status: AcpToolStatus.completed,
+                rawInput: 'path: lib/file_$i.dart',
+              ),
+            ),
+        ];
+        final controller = ScrollController();
+        addTearDown(controller.dispose);
+        int? lastVisible;
+        String? lastRowId;
+        await tester.pumpWidget(
+          _app(
+            SizedBox(
+              height: 300,
+              child: AcpMessageThread(
+                entries: entries,
+                controller: controller,
+                onLastVisibleEntryChanged: (index, rowId) {
+                  lastVisible = index;
+                  lastRowId = rowId;
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const ValueKey('acp-tool-group-header')));
+        await tester.pumpAndSettle();
+        controller.jumpTo(controller.position.maxScrollExtent);
+        await tester.pumpAndSettle();
+        expect(lastVisible, 19);
+        expect(lastRowId, 't-19');
+
+        await tester.tap(
+          find.byKey(const ValueKey('acp-tool-group-show-more')),
+        );
+        await tester.pumpAndSettle();
+        controller.jumpTo(controller.position.maxScrollExtent);
+        await tester.pumpAndSettle();
+        expect(lastVisible, 24);
+        expect(lastRowId, 't-24');
+      },
+    );
+
     group('presence', () {
       var now = DateTime(2026, 10, 9, 12);
       setUp(() {
