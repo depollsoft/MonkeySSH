@@ -803,7 +803,7 @@ String? buildAgentInstallCommand(
 class AgentProbeTimeouts {
   /// Creates time limits with the production defaults.
   const AgentProbeTimeouts({
-    this.batchProbe = const Duration(seconds: 8),
+    this.batchProbe = const Duration(seconds: 20),
     this.metadataProbe = const Duration(seconds: 30),
     this.metadataProbeBase = const Duration(seconds: 20),
     this.metadataProbePerBatch = const Duration(seconds: 10),
@@ -812,7 +812,9 @@ class AgentProbeTimeouts {
     this.defaultRun = const Duration(seconds: 15),
   });
 
-  /// Base timeout for a batch of runtime probes.
+  /// Base timeout for a batch of runtime probes. Each version command is
+  /// capped at five seconds on the host, so the rest of this budget is for
+  /// the login profile, which a slow or busy host can take seconds to load.
   final Duration batchProbe;
 
   /// Timeout for one group of registry metadata probes.
@@ -1055,10 +1057,19 @@ class AgentManagementService {
           AgentRuntimeInfo(
             definition: definition,
             status: AgentRuntimeStatus.failed,
-            message: error.toString(),
+            message: _probeFailureMessage(error),
           ),
       ];
-      return _cacheRuntimes(session, failed);
+      // One failed probe must not replace what an earlier one found: the
+      // manager and the update check keep that until it expires.
+      _pruneRuntimeCache();
+      final known = _runtimeCache[session.connectionId]?.runtimes;
+      return known != null &&
+              known.any(
+                (runtime) => runtime.status != AgentRuntimeStatus.failed,
+              )
+          ? failed
+          : _cacheRuntimes(session, failed);
     }
     final snapshots = parseAgentBatchProbeOutput(batch.output);
     final installedDefinitions = definitions
@@ -1180,7 +1191,7 @@ class AgentManagementService {
       return AgentRuntimeInfo(
         definition: definition,
         status: AgentRuntimeStatus.failed,
-        message: error.toString(),
+        message: _probeFailureMessage(error),
       );
     }
   }
@@ -1369,14 +1380,21 @@ class AgentManagementService {
 
   /// Reads quotas requested by the manager or a visible Pro usage-ring icon.
   /// Never runs as part of version checks. Credentials remain on the host.
+  ///
+  /// A quota read within [agentUsageRefreshInterval] is returned as it was.
+  /// [forceRefresh] is for a refresh the user asked for: it reads again
+  /// anything older than [agentUsageForcedRefreshInterval], and still waits
+  /// out a provider's rate limit.
   Future<Map<String, AgentUsage>> readUsage(
     SshSession session,
-    List<AgentRuntimeInfo> runtimes,
-  ) => _readUsageWhenCurrent(session, runtimes);
+    List<AgentRuntimeInfo> runtimes, {
+    bool forceRefresh = false,
+  }) => _readUsageWhenCurrent(session, runtimes, forceRefresh: forceRefresh);
 
   Future<Map<String, AgentUsage>> _readUsageWhenCurrent(
     SshSession session,
     List<AgentRuntimeInfo> runtimes, {
+    bool forceRefresh = false,
     bool Function()? shouldContinue,
   }) async {
     bool current() => shouldContinue?.call() ?? true;
@@ -1390,7 +1408,8 @@ class AgentManagementService {
             runtime.status == AgentRuntimeStatus.updateAvailable)
           jsonEncode([runtime.definition.id, runtime.executablePath]),
     ]..sort();
-    final selection = jsonEncode(selectedRows);
+    // A forced read must not settle for an unforced one already in flight.
+    final selection = jsonEncode([forceRefresh, ...selectedRows]);
     while (true) {
       if (!current() || !await _canManageAgents() || !current()) {
         return const {};
@@ -1412,8 +1431,13 @@ class AgentManagementService {
     final observers = <bool Function()>[current];
     bool requested() => observers.any((observer) => observer());
     late final Future<Map<String, AgentUsage>> check;
-    check = _readUsage(session, snapshot, shouldContinue: requested)
-        .whenComplete(() {
+    check =
+        _readUsage(
+          session,
+          snapshot,
+          forceRefresh: forceRefresh,
+          shouldContinue: requested,
+        ).whenComplete(() {
           if (identical(
             _inFlightUsageChecks[session.connectionId]?.future,
             check,
@@ -1472,6 +1496,7 @@ class AgentManagementService {
   Future<Map<String, AgentUsage>> _readUsage(
     SshSession session,
     List<AgentRuntimeInfo> runtimes, {
+    required bool forceRefresh,
     required bool Function() shouldContinue,
   }) async {
     final selected = <String, String>{};
@@ -1485,9 +1510,9 @@ class AgentManagementService {
       final id = runtime.definition.usageId;
       if (id != null && runtime.executablePath != null) {
         selected[id] = runtime.executablePath!;
-        refreshIntervals[id] = agentUsageRefreshInterval(
-          runtime.definition.tool,
-        );
+        refreshIntervals[id] = forceRefresh
+            ? agentUsageForcedRefreshInterval
+            : agentUsageRefreshInterval(runtime.definition.tool);
       }
       result[runtime.definition.id] = AgentUsage(
         status: id == null
@@ -2073,6 +2098,12 @@ class AgentManagementService {
     }
   }, priority: priority);
 }
+
+/// What a failed probe shows on its row. A timeout says so in plain words
+/// instead of the exception's own text.
+String _probeFailureMessage(Object error) => error is TimeoutException
+    ? 'The host took too long to answer. Check the connection, then try again.'
+    : error.toString();
 
 class _UsageReadCancelled implements Exception {
   const _UsageReadCancelled();

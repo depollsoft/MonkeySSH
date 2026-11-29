@@ -40,7 +40,13 @@ void main() {
     service = _MockAgentManagementService();
 
     session = MockSshSession();
-    when(() => service.readUsage(session, any())).thenAnswer((_) async => {});
+    when(
+      () => service.readUsage(
+        session,
+        any(),
+        forceRefresh: any(named: 'forceRefresh'),
+      ),
+    ).thenAnswer((_) async => {});
     runtimes = [
       AgentRuntimeInfo(
         definition: agentCliRuntimeDefinitions.first,
@@ -227,8 +233,13 @@ void main() {
   ) async {
     final semantics = tester.ensureSemantics();
     final pending = Completer<Map<String, AgentUsage>>();
-    when(() => service.readUsage(session, any()))
-        .thenAnswer((_) => pending.future);
+    when(
+      () => service.readUsage(
+        session,
+        any(),
+        forceRefresh: any(named: 'forceRefresh'),
+      ),
+    ).thenAnswer((_) => pending.future);
     await pumpScreen(tester);
     expect(find.text('Checking usage…'), findsWidgets);
     final announcement = find.byKey(const ValueKey('agent-usage-announcement'));
@@ -261,7 +272,13 @@ void main() {
     );
     await tester.tap(find.byKey(const ValueKey('agent-management-refresh')));
     await tester.pumpAndSettle();
-    verify(() => service.readUsage(session, any())).called(2);
+    verify(
+      () => service.readUsage(
+        session,
+        any(),
+        forceRefresh: any(named: 'forceRefresh'),
+      ),
+    ).called(2);
     semantics.dispose();
   });
 
@@ -270,7 +287,13 @@ void main() {
   ) async {
     final pending = Completer<Map<String, AgentUsage>>();
     List<AgentRuntimeInfo>? requested;
-    when(() => service.readUsage(session, any())).thenAnswer((call) {
+    when(
+      () => service.readUsage(
+        session,
+        any(),
+        forceRefresh: any(named: 'forceRefresh'),
+      ),
+    ).thenAnswer((call) {
       requested = call.positionalArguments[1] as List<AgentRuntimeInfo>;
       return pending.future;
     });
@@ -314,8 +337,13 @@ void main() {
         ),
     ];
     final pending = Completer<Map<String, AgentUsage>>();
-    when(() => service.readUsage(session, any()))
-        .thenAnswer((_) => pending.future);
+    when(
+      () => service.readUsage(
+        session,
+        any(),
+        forceRefresh: any(named: 'forceRefresh'),
+      ),
+    ).thenAnswer((_) => pending.future);
     await pumpScreen(tester);
     final announcement = find.byKey(const ValueKey('agent-usage-announcement'));
     expect(
@@ -702,8 +730,13 @@ void main() {
         const FakeAccessibilityFeatures(disableAnimations: true);
     addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
     final pending = Completer<Map<String, AgentUsage>>();
-    when(() => service.readUsage(session, any()))
-        .thenAnswer((_) => pending.future);
+    when(
+      () => service.readUsage(
+        session,
+        any(),
+        forceRefresh: any(named: 'forceRefresh'),
+      ),
+    ).thenAnswer((_) => pending.future);
     await pumpScreen(tester);
     pending.complete({
       'cli:claude': const AgentUsage(
@@ -739,8 +772,13 @@ void main() {
     };
     when(() => service.cachedState(session))
         .thenReturn((runtimes: runtimes, usage: usage));
-    when(() => service.readUsage(session, any()))
-        .thenAnswer((_) async => usage);
+    when(
+      () => service.readUsage(
+        session,
+        any(),
+        forceRefresh: any(named: 'forceRefresh'),
+      ),
+    ).thenAnswer((_) async => usage);
     final metadata = Completer<List<AgentRuntimeInfo>>();
     when(
       () =>
@@ -797,8 +835,13 @@ void main() {
     tester,
   ) async {
     final pending = Completer<Map<String, AgentUsage>>();
-    when(() => service.readUsage(session, any()))
-        .thenAnswer((_) => pending.future);
+    when(
+      () => service.readUsage(
+        session,
+        any(),
+        forceRefresh: any(named: 'forceRefresh'),
+      ),
+    ).thenAnswer((_) => pending.future);
     await pumpScreen(tester);
     final toggle = find.byKey(const ValueKey('agent-absent-toggle-cli'));
     final before = tester.getRect(toggle);

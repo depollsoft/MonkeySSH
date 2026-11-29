@@ -61,8 +61,10 @@ Claude and Cursor environment-token overrides bypass credential files and
 keychain reads, including when those stores cannot be read.
 The installed CLIs may maintain their own authentication sessions when queried.
 
-Successful snapshots are reused for five minutes for Claude and Pi, and two minutes
-for other agents, within the same SSH session and executable path. Reading one
+Successful snapshots are reused for ten minutes for Claude and Pi, and five minutes
+for other agents, within the same SSH session and executable path. Opening Agent
+Management reuses them too; its refresh button and pull-to-refresh read again
+anything older than 30 seconds, and still wait out a rate limit. Reading one
 agent preserves the other agents' cached snapshots and reset markers. Sign-in
 and transient failures remain retryable unless throttling is active.
 
@@ -151,8 +153,8 @@ rings and stops polling without overwriting the preference.
 
 A visible, connected, foreground icon requests only its agent's quotas. The
 initial path/version probe targets that CLI and never fetches upstream version
-metadata or installs anything. Claude and Pi refresh normally every five minutes;
-other agents use two minutes. Refreshes honor the shared cache and longer provider
+metadata or installs anything. Claude and Pi refresh normally every ten minutes;
+other agents use five minutes. Refreshes honor the shared cache and longer provider
 cooldowns, with a bounded refresh at a reported reset only when not throttled.
 Hiding the bar, covering the terminal route, disabling rings, disconnecting, or
 backgrounding the app stops scheduled checks. Already-started requests remain

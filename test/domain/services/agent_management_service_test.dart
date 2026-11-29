@@ -68,7 +68,7 @@ SshSession _remoteSession(
 void main() {
   test('keeps production probe timeout defaults', () {
     const timeouts = AgentProbeTimeouts();
-    expect(timeouts.batchProbe, const Duration(seconds: 8));
+    expect(timeouts.batchProbe, const Duration(seconds: 20));
     expect(timeouts.metadataProbe, const Duration(seconds: 30));
     expect(timeouts.metadataProbeBase, const Duration(seconds: 20));
     expect(timeouts.usageProbe, const Duration(seconds: 14));
@@ -829,7 +829,7 @@ void main() {
         initialCalls,
         reason: 'Cooldown must prevent both path and quota probes',
       );
-      now = checkedAt.add(const Duration(minutes: 6));
+      now = checkedAt.add(const Duration(minutes: 11));
       final stale = await service.readUsageForTool(session, AgentLaunchTool.pi);
       expect(stale!.checkedAt, checkedAt);
       expect(
@@ -943,7 +943,7 @@ void main() {
       AgentUsageStatus.available,
     );
     available = false;
-    now = now.add(const Duration(minutes: 5));
+    now = now.add(const Duration(minutes: 10));
     expect(
       (await service.readUsage(session, runtimes))['cli:claude']!.retryAt,
       now.add(const Duration(minutes: 5)),
@@ -1165,7 +1165,7 @@ void main() {
       final result = concurrent.first;
       expect(result['cli:copilot']!.status, AgentUsageStatus.available);
       expect(result.keys, ['cli:copilot']);
-      now = now.add(const Duration(minutes: 2));
+      now = now.add(const Duration(minutes: 5));
       await service.readUsage(session, runtimes);
       expect(calls, 2);
       await service.readUsage(
@@ -1175,6 +1175,76 @@ void main() {
       expect(calls, 3);
     },
   );
+
+  test(
+    'a requested refresh reads usage again, but not twice in a row',
+    () async {
+      var now = DateTime.utc(2026, 9, 10);
+      final client = MockSshClient();
+      var calls = 0;
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async {
+            calls++;
+            return _execOutput(
+              '__monkeyssh_usage__={"id":"copilot","status":"available",'
+              '"windows":[{"label":"Premium requests","usedPercent":42}]}',
+            );
+          });
+      final session = _remoteSession(client);
+      final runtimes = [
+        AgentRuntimeInfo(
+          definition: agentCliRuntimeDefinitions[1],
+          status: AgentRuntimeStatus.installed,
+          executablePath: '/usr/local/bin/copilot',
+        ),
+      ];
+      final service = AgentManagementService(
+        _MockDiscovery(),
+        canManageAgents: () async => true,
+        now: () => now,
+      );
+      await service.readUsage(session, runtimes);
+      now = now.add(const Duration(minutes: 4));
+      await service.readUsage(session, runtimes);
+      expect(calls, 1, reason: 'Opening the manager reuses a recent read');
+      await service.readUsage(session, runtimes, forceRefresh: true);
+      expect(calls, 2);
+      now = now.add(const Duration(seconds: 29));
+      await service.readUsage(session, runtimes, forceRefresh: true);
+      expect(calls, 2, reason: 'Repeated taps share one read');
+      now = now.add(const Duration(seconds: 1));
+      await service.readUsage(session, runtimes, forceRefresh: true);
+      expect(calls, 3);
+    },
+  );
+
+  test('a failed probe keeps what the last one found', () async {
+    final client = MockSshClient();
+    var fail = false;
+    when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+      _,
+    ) async {
+      if (fail) throw TimeoutException('probe', const Duration(seconds: 20));
+      return _execOutput(
+        '__monkeyssh_agent_runtime__=cli:claude\n'
+        '__monkeyssh_agent_path__=/bin/claude\n'
+        '__monkeyssh_agent_version__=1.0.0\n'
+        '__monkeyssh_agent_runtime_end__\n',
+      );
+    });
+    final service = _unlockedManagementService(_MockDiscovery());
+    final session = _remoteSession(client);
+    final found = await service.refreshAll(session);
+    fail = true;
+    final failed = await service.refreshAll(session);
+    expect(
+      failed.every((runtime) => runtime.status == AgentRuntimeStatus.failed),
+      isTrue,
+    );
+    expect(failed.first.message, contains('took too long to answer'));
+    expect(failed.first.message, isNot(contains('TimeoutException')));
+    expect(service.cachedState(session)!.runtimes, found);
+  });
 
   test(
     'failed usage checks retry immediately for every supported agent',
@@ -1295,7 +1365,7 @@ void main() {
     );
     await tester.pump();
     expect(activeQueuedSshExecCountForTesting(session.connectionId), 1);
-    await tester.pump(const Duration(milliseconds: 7999));
+    await tester.pump(const Duration(milliseconds: 19999));
     expect(completed, isFalse);
     await tester.pump(const Duration(milliseconds: 1));
     expect(completed, isTrue);
@@ -1305,7 +1375,7 @@ void main() {
       runtimes.every((runtime) => runtime.status == AgentRuntimeStatus.failed),
       isTrue,
     );
-    expect(runtimes.first.message, contains('TimeoutException'));
+    expect(runtimes.first.message, contains('took too long to answer'));
     expect(activeQueuedSshExecCountForTesting(session.connectionId), 0);
     expect(pendingQueuedSshExecCountForTesting(session.connectionId), 0);
     final late = _execOutput('late');
@@ -1339,7 +1409,7 @@ void main() {
           .refreshAll(session);
       await tester.pump();
       expect(closed, isFalse);
-      await tester.pump(const Duration(seconds: 8));
+      await tester.pump(const Duration(seconds: 20));
       expect((await result).first.status, AgentRuntimeStatus.failed);
       expect(messages.whereType<SSH_Message_Channel_Close>(), hasLength(1));
       expect(closed, isTrue);
