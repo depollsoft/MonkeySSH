@@ -719,6 +719,65 @@ void main() {}
           );
           await tester.pump();
           expect(find.text('Inspecting acp_thought.dart'), findsOneWidget);
+
+          await tester.tap(find.text('Inspecting acp_thought.dart'));
+          await tester.pump();
+          final header = find.byType(InkWell);
+          expect(
+            find.descendant(of: header, matching: find.text('Thinking')),
+            findsOneWidget,
+          );
+          expect(
+            find.descendant(
+              of: header,
+              matching: find.text('Inspecting acp_thought.dart'),
+            ),
+            findsNothing,
+          );
+
+          await tester.tap(find.text('Thinking'));
+          await tester.pump();
+          expect(
+            find.descendant(
+              of: header,
+              matching: find.text('Inspecting acp_thought.dart'),
+            ),
+            findsOneWidget,
+          );
+        },
+      );
+
+      testWidgets(
+        'uses Thinking… header when an active streaming thought is expanded',
+        (tester) async {
+          await tester.pumpWidget(
+            wrap(
+              const AcpThoughtView(
+                entry: AcpThoughtEntry(
+                  id: 'th1',
+                  markdown: 'Checking contrast in `theme.dart`.',
+                  status: AcpStreamStatus.streaming,
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          expect(find.text('Checking contrast in theme.dart.'), findsOneWidget);
+
+          await tester.tap(find.text('Checking contrast in theme.dart.'));
+          await tester.pump();
+          final header = find.byType(InkWell);
+          expect(
+            find.descendant(of: header, matching: find.text('Thinking…')),
+            findsOneWidget,
+          );
+          expect(
+            find.descendant(
+              of: header,
+              matching: find.text('Checking contrast in theme.dart.'),
+            ),
+            findsNothing,
+          );
         },
       );
 

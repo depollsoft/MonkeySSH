@@ -227,11 +227,14 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
 
   String get _headerLabel {
     if (widget.entry.status == AcpStreamStatus.streaming) {
-      return _summary ?? 'Thinking…';
+      return _expanded ? 'Thinking…' : (_summary ?? 'Thinking…');
     }
     final title = widget.entry.title?.trim();
     if (title != null && title.isNotEmpty) {
       return title;
+    }
+    if (_expanded) {
+      return 'Thinking';
     }
     return _summary ?? 'Thought';
   }
@@ -254,7 +257,9 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
     );
     final headerLabel = _headerLabel;
     final semanticsLabel = streaming
-        ? (_summary != null ? 'Thinking, $headerLabel' : 'Thinking')
+        ? (!_expanded && _summary != null
+              ? 'Thinking, $headerLabel'
+              : 'Thinking')
         : 'Reasoning, $headerLabel';
 
     return Semantics(
