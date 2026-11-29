@@ -284,12 +284,14 @@ resolveAcpRemoteProviderLaunch({
     );
     return null;
   }
+  var agyProbeFailed = false;
   for (final candidate in provider.executableProbe.candidateExecutableNames) {
     final executable = found[candidate];
     if (executable != null) {
-      if (provider.id == AcpBuiltinProviderIds.antigravity &&
-          !await _agyHasAcpServer(session, executable)) {
-        continue;
+      if (provider.id == AcpBuiltinProviderIds.antigravity) {
+        final status = await _agyAcpSupport(session, executable);
+        if (status == AcpSupportStatus.unknown) agyProbeFailed = true;
+        if (status != AcpSupportStatus.supported) continue;
       }
       final status = await _checkAcpSupport(session, provider, executable);
       if (status == AcpSupportStatus.missing) {
@@ -335,8 +337,9 @@ resolveAcpRemoteProviderLaunch({
           arguments: fallback.arguments,
         );
   if (!context.mounted) return null;
-  final nativeUnavailableReason =
-      provider.id == AcpBuiltinProviderIds.antigravity
+  final nativeUnavailableReason = agyProbeFailed
+      ? 'Could not check Antigravity CLI on this host. Try again to start native chat.'
+      : provider.id == AcpBuiltinProviderIds.antigravity
       ? 'Install or update Antigravity CLI on this host to use its built-in ACP server.'
       : 'The native provider executable is not available in this host’s interactive shell.';
   final choice = await showDialog<String>(
@@ -430,22 +433,39 @@ Future<({String stdout, String output, int? exitCode})> _runAcpSupportCommand(
 
 // Older agy versions can interpret an unknown subcommand as a prompt. Read
 // the top-level help to check for ACP without starting an interactive turn.
-Future<bool> _agyHasAcpServer(SshSession session, String executable) async {
+Future<AcpSupportStatus> _agyAcpSupport(
+  SshSession session,
+  String executable,
+) async {
   final supported = _acpSupportedExecutables[session] ??= <String>{};
-  if (supported.contains(executable)) return true;
-  final result = await _runAcpSupportCommand(
-    session,
-    buildMonkeyMuxAcpProviderCommand([
-      executable,
-      '--help',
-    ], isWindows: session.remoteIsWindows),
-    _acpSupportCheckTimeout,
-  );
-  final hasAcp =
-      result.exitCode == 0 &&
-      RegExp(r'^\s*acp[ \t]+', multiLine: true).hasMatch(result.output);
-  if (hasAcp) supported.add(executable);
-  return hasAcp;
+  if (supported.contains(executable)) return AcpSupportStatus.supported;
+  try {
+    final result = await _runAcpSupportCommand(
+      session,
+      buildMonkeyMuxAcpProviderCommand([
+        executable,
+        '--help',
+      ], isWindows: session.remoteIsWindows),
+      _acpSupportCheckTimeout,
+    );
+    if (result.exitCode != 0) return AcpSupportStatus.unknown;
+    if (!RegExp(r'^\s*acp[ \t]+', multiLine: true).hasMatch(result.output)) {
+      return AcpSupportStatus.missing;
+    }
+    supported.add(executable);
+    return AcpSupportStatus.supported;
+  } on Object catch (error) {
+    DiagnosticsLogService.instance.warning(
+      'acp.launch',
+      'support_check_failed',
+      fields: {
+        'connectionId': session.connectionId,
+        'provider': acpAntigravityProvider.telemetryCategory,
+        'errorType': error.runtimeType,
+      },
+    );
+    return AcpSupportStatus.unknown;
+  }
 }
 
 /// Runs [provider]'s support check against [executable].

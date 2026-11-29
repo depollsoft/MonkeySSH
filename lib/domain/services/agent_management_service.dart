@@ -462,6 +462,8 @@ const agentAcpRuntimeDefinitions = <AgentRuntimeDefinition>[
     kind: AgentRuntimeKind.acpAdapter,
     tool: AgentLaunchTool.antigravity,
     executableNames: ['agy', 'antigravity', 'antigravity-cli'],
+    posixInstallerUrl: 'https://antigravity.google/cli',
+    windowsInstallerUrl: 'https://antigravity.google/cli/install.ps1',
     sharesCliInstallation: true,
   ),
   AgentRuntimeDefinition(

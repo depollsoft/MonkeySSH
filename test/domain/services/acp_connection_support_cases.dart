@@ -82,6 +82,7 @@ void registerAcpConnectionSupportTests() {
         testWidgets(
           'Antigravity requires built-in ACP: windows=$windows installed=$installed native=$native',
           (tester) async {
+            var failNextProbe = native;
             final client = MockSshClient();
             when(() => client.remoteVersion).thenReturn(
               windows
@@ -96,6 +97,10 @@ void registerAcpConnectionSupportTests() {
                 call.positionalArguments.single as String,
               );
               final help = command.contains('--help');
+              if (help && failNextProbe) {
+                failNextProbe = false;
+                throw TimeoutException('test probe timed out');
+              }
               final channel = MockSSHSession();
               Stream<Uint8List> output(String text) =>
                   Stream.value(Uint8List.fromList(utf8.encode(text)));
@@ -133,12 +138,25 @@ void registerAcpConnectionSupportTests() {
             await tester.pumpWidget(
               const MaterialApp(home: Scaffold(body: SizedBox())),
             );
-            final launch = resolveAcpRemoteProviderLaunch(
+            Future<({AcpLaunchCommand? override, bool terminal})?>
+            launchChat() => resolveAcpRemoteProviderLaunch(
               context: tester.element(find.byType(Scaffold)),
               session: session,
               provider: acpAntigravityProvider,
               canUseTerminalCli: true,
             );
+            if (native) {
+              final failed = launchChat();
+              await tester.pumpAndSettle();
+              expect(
+                find.textContaining('Could not check Antigravity CLI'),
+                findsOneWidget,
+              );
+              await tester.tap(find.text('Cancel'));
+              await tester.pumpAndSettle();
+              expect(await failed, isNull);
+            }
+            final launch = launchChat();
             await tester.pumpAndSettle();
             if (!native) {
               expect(
