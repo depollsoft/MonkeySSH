@@ -161,10 +161,8 @@ part 'terminal/terminal_screen_path_links.dart';
 part 'terminal/terminal_screen_shortcuts.dart';
 part 'terminal/terminal_screen_theme.dart';
 
-/// Lets the pop transition back to home finish before the rating sheet. The
-/// delay starts with the pop, and the longest transition (Android's) runs for
-/// 800 ms.
-const _appReviewAfterLeavingDelay = Duration(seconds: 1);
+/// Lets the pop transition back to home finish before the rating sheet.
+const _appReviewAfterLeavingDelay = Duration(milliseconds: 700);
 
 /// Whether home is the only route on the root navigator, so no other screen,
 /// dialog or sheet sits on top of it.

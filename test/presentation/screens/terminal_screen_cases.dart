@@ -117,6 +117,11 @@ ThemeData _defaultDarkTheme() =>
 
 Future<int> _settle(WidgetTester tester) =>
     tester.pumpAndSettle(_fastSettleStep);
+
+/// Settles a page transition in steps short enough that the wait ends well
+/// inside the 700 ms the rating prompt waits after leaving a terminal.
+Future<int> _settleRoute(WidgetTester tester) =>
+    tester.pumpAndSettle(const Duration(milliseconds: 50));
 String _trueColorLoginShellCommand(
   SshConnectionConfig config, {
   int hostId = 1,
@@ -4725,7 +4730,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
 
         router.pop();
-        await _settle(tester);
+        await _settleRoute(tester);
         expect(find.text('Home'), findsOneWidget);
         expect(reviewPrompt.requestCount, 0);
 
@@ -4813,9 +4818,9 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
 
         router.pop();
-        await _settle(tester);
+        await _settleRoute(tester);
         unawaited(router.push<void>('/hosts'));
-        await _settle(tester);
+        await _settleRoute(tester);
         await tester.pump(const Duration(seconds: 1));
 
         expect(find.text('Hosts'), findsOneWidget);
@@ -4833,14 +4838,14 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
 
         router.pop();
-        await _settle(tester);
+        await _settleRoute(tester);
         unawaited(
           showDialog<void>(
             context: tester.element(find.text('Home')),
             builder: (context) => const AlertDialog(content: Text('Dialog')),
           ),
         );
-        await _settle(tester);
+        await _settleRoute(tester);
         await tester.pump(const Duration(seconds: 1));
 
         expect(find.text('Dialog'), findsOneWidget);
