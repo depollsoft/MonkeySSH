@@ -89,6 +89,24 @@ Test on the smallest supported phone size:
 Check VoiceOver/TalkBack labels, Dynamic Type/font scaling, landscape, and
 light/dark mode while completing the same flow.
 
+## Resume in place
+
+Use a real agent that has earlier sessions on the host (Claude Code or Codex).
+
+1. Open a native window, type `/res`, and pick `/resume` from the
+   slash-command picker. The session sheet opens and nothing is sent to the
+   agent. The terminal's overflow menu offers the same sheet as **Resume
+   Session**.
+2. Rows appear within about a second. The open session is marked `current`
+   and does not respond to taps.
+3. Pick an earlier session. The current chat stays on screen with a
+   `loading <title>` strip above the composer, then the same window shows the
+   earlier session's history. The navigator still lists one window for it.
+4. Send a prompt. The agent answers with the earlier session's context.
+5. Start a turn, run `/resume` while it streams, and pick a session. A message
+   says to stop the current turn first, and the chat is unchanged.
+6. Background and reopen the app. The window reopens on the resumed session.
+
 ## Tool output, resources, and permission details
 
 1. Run `/terminal`. The tool card shows `$ sh -c ...`, the first line, a
