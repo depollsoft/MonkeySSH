@@ -1,11 +1,17 @@
 import 'agent_launch_preset.dart';
 
-/// Normal usage-read cadence. Anthropic's OAuth endpoint is more restrictive.
-/// Pi's multi-provider reader can include Anthropic alongside other accounts.
+/// How long a quota read is reused before the provider is asked again, both
+/// by a visible usage ring and by opening Agent Management. Anthropic's OAuth
+/// endpoint is more restrictive. Pi's multi-provider reader can include
+/// Anthropic alongside other accounts.
 Duration agentUsageRefreshInterval(AgentLaunchTool? tool) =>
     (tool == AgentLaunchTool.claudeCode || tool == AgentLaunchTool.pi)
-    ? const Duration(minutes: 5)
-    : const Duration(minutes: 2);
+    ? const Duration(minutes: 10)
+    : const Duration(minutes: 5);
+
+/// How long a quota read is reused when the user asks for a refresh, so
+/// repeated taps do not run into a provider's rate limit.
+const agentUsageForcedRefreshInterval = Duration(seconds: 30);
 
 /// Conservative backoff for throttling when the provider gives no longer delay.
 Duration agentUsageThrottleBackoff(int attempts) => Duration(

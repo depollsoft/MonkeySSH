@@ -75,7 +75,7 @@ class AgentManagementViewModel extends ChangeNotifier {
     _usageClock = Timer.periodic(const Duration(minutes: 1), (_) {
       if (mounted && usage.isNotEmpty) notifyListeners();
     });
-    unawaited(refresh());
+    unawaited(refresh(automatic: true));
   }
 
   @override
@@ -85,7 +85,7 @@ class AgentManagementViewModel extends ChangeNotifier {
     super.dispose();
   }
 
-  Future<void> _refreshUsage() async {
+  Future<void> _refreshUsage({bool force = false}) async {
     final generation = ++usageGeneration;
     _change(() => checkingUsage = true);
     try {
@@ -94,6 +94,7 @@ class AgentManagementViewModel extends ChangeNotifier {
         runtimes
             .where((runtime) => runtime.definition.kind == AgentRuntimeKind.cli)
             .toList(),
+        forceRefresh: force,
       );
       if (!mounted || generation != usageGeneration) return;
       _change(() => this.usage = usage);
@@ -115,9 +116,16 @@ class AgentManagementViewModel extends ChangeNotifier {
     }
   }
 
-  Future<void> refresh({bool afterAction = false}) async {
+  /// Re-checks every agent. Account usage is read again only when the user
+  /// asked for the refresh: opening the screen ([automatic]) and the check
+  /// after an install or update ([afterAction]) reuse a recent read.
+  Future<void> refresh({
+    bool afterAction = false,
+    bool automatic = false,
+  }) async {
     if (!await canManageAgents() || !mounted) return;
     if (refreshing || (busy && !afterAction)) return;
+    final forceUsage = !afterAction && !automatic;
     _change(() {
       refreshing = true;
       refreshError = null;
@@ -130,14 +138,33 @@ class AgentManagementViewModel extends ChangeNotifier {
           if (!mounted) return;
           _change(() => this.runtimes = _keepKnownVersions(discovered));
           usageStarted = true;
-          unawaited(_refreshUsage());
+          unawaited(_refreshUsage(force: forceUsage));
         },
       );
       if (!mounted) return;
+      // A check that failed outright says nothing about the agents. Keep the
+      // rows already on screen and report the failure above them.
+      final failure =
+          runtimes.isNotEmpty &&
+          runtimes.every(
+            (runtime) => runtime.status == AgentRuntimeStatus.failed,
+          ) &&
+          this.runtimes.any(
+            (runtime) =>
+                runtime.status != AgentRuntimeStatus.failed &&
+                runtime.status != AgentRuntimeStatus.checking,
+          );
+      if (failure) {
+        _change(
+          () => refreshError =
+              runtimes.first.message ?? 'Could not check this host.',
+        );
+        return;
+      }
       _change(() => this.runtimes = runtimes);
       onRuntimesRefreshed(runtimes);
       onProvidersRefreshed();
-      if (!usageStarted) unawaited(_refreshUsage());
+      if (!usageStarted) unawaited(_refreshUsage(force: forceUsage));
     } on Object catch (error) {
       if (!mounted) return;
       _change(() => refreshError = error.toString());

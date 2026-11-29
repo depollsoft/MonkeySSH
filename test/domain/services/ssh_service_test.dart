@@ -5569,6 +5569,30 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       },
     );
 
+    test('a notification removed on view cancels its expiry timer', () async {
+      final notifier = container.read(activeSessionsProvider.notifier);
+      final result = await notifier.connect(42, forceNew: true);
+      final session = notifier.getSession(result.connectionId!)!;
+      notificationService.releaseShow.complete();
+
+      session.debugHandlePrivateOsc('99', const ['i=viewed:w=60000', 'Seen']);
+      for (
+        var attempt = 0;
+        attempt < 20 && notificationService.lastPayload == null;
+        attempt += 1
+      ) {
+        await pumpEventQueue();
+      }
+      expect(notifier.debugTerminalNotificationExpiryTimerCount, 1);
+
+      container.read(terminalNotificationViewedHandlerProvider)(
+        notificationService.lastPayload!,
+      );
+
+      expect(notifier.debugTerminalNotificationExpiryTimerCount, 0);
+      expect(notifier.debugTerminalNotificationGenerationCount, 0);
+    });
+
     test(
       'terminal notification stamps the published mux window focus',
       () async {

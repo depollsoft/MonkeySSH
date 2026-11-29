@@ -2200,23 +2200,21 @@ class SshService {
         final elapsed = Stopwatch()..start();
         for (var attempt = 1; ; attempt++) {
           final remaining = reconnectAfterDropWindow - elapsed.elapsed;
+          final lastAttempt = remaining < config.connectionTimeout;
           try {
             return await openEndpointSocket(
-              timeout: remaining < config.connectionTimeout
-                  ? remaining
-                  : config.connectionTimeout,
+              timeout: lastAttempt ? remaining : config.connectionTimeout,
             );
           } on Object catch (error) {
             if (error is! Exception && error is! SSHError) rethrow;
-            // An attempt limited to what was left of the window ends on a
-            // timer, which has millisecond resolution and can fire a fraction
-            // of a millisecond before the stopwatch reaches the window. That
-            // sliver is not time for another attempt.
-            final left = reconnectAfterDropWindow - elapsed.elapsed;
+            // An attempt cut short by the window used the rest of it. Its
+            // timer can fire a moment before the stopwatch agrees, which
+            // would otherwise start further attempts with no time left.
             if (error is SshConnectionCancelledException ||
+                (lastAttempt && error is TimeoutException) ||
                 (jumpClient?.isClosed ?? false) ||
-                left <= reconnectAfterDropRetryDelay ||
-                left < const Duration(milliseconds: 1)) {
+                reconnectAfterDropWindow - elapsed.elapsed <=
+                    reconnectAfterDropRetryDelay) {
               rethrow;
             }
             DiagnosticsLogService.instance.info(
@@ -7439,6 +7437,17 @@ void Function(Object, StackTrace) _nonFatalReporter(
     (error, stackTrace) =>
         unawaited(telemetry.recordError(error, stackTrace, fatal: false));
 
+/// Tells the session that raised a terminal notification that the app
+/// removed it once its window was on screen (see
+/// [ActiveSessionsNotifier.handleTerminalNotificationViewed]).
+final terminalNotificationViewedHandlerProvider =
+    Provider<void Function(TerminalNotificationPayload)>(
+      (ref) =>
+          (payload) => ref
+              .read(activeSessionsProvider.notifier)
+              .handleTerminalNotificationViewed(payload),
+    );
+
 /// Provider for tracking active SSH sessions.
 final activeSessionsProvider =
     NotifierProvider<ActiveSessionsNotifier, Map<int, SshConnectionState>>(
@@ -7913,7 +7922,19 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       _terminalNotificationQueues[connectionId]?.pending.length ?? 0;
 
   /// Cancels expiration and reports a native terminal-notification tap.
-  void handleTerminalNotificationTap(TerminalNotificationPayload payload) {
+  void handleTerminalNotificationTap(TerminalNotificationPayload payload) =>
+      _closeTerminalNotification(payload, activated: true);
+
+  /// Records a native terminal notification the app removed because the user
+  /// opened its window: cancels its expiration and closes its identifier,
+  /// without the activation report a tap sends.
+  void handleTerminalNotificationViewed(TerminalNotificationPayload payload) =>
+      _closeTerminalNotification(payload, activated: false);
+
+  void _closeTerminalNotification(
+    TerminalNotificationPayload payload, {
+    required bool activated,
+  }) {
     final notificationId =
         payload.platformNotificationId ??
         buildTerminalNotificationId(
@@ -7926,10 +7947,15 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     );
     _terminalNotificationExpiries.remove(expiryKey)?.timer.cancel();
     _terminalNotificationGenerations.remove(expiryKey);
-    getSession(payload.connectionId)?.handleTerminalNotificationActivated(
-      payload.notificationIdentifier,
-      reportsActivation: payload.reportsActivation,
-    );
+    final session = getSession(payload.connectionId);
+    if (activated) {
+      session?.handleTerminalNotificationActivated(
+        payload.notificationIdentifier,
+        reportsActivation: payload.reportsActivation,
+      );
+    } else {
+      session?.markTerminalNotificationClosed(payload.notificationIdentifier);
+    }
   }
 
   /// Active tunnels owned by any connected session for [hostId].

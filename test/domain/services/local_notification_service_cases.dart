@@ -212,6 +212,104 @@ void registerDomainServicesLocalNotificationServiceTests() {
         expect(cancelled, [9, 10]);
       });
 
+      for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
+        test('${platform.name} lists and removes what was delivered', () async {
+          const channel = MethodChannel(
+            'dexterous.com/flutter/local_notifications',
+          );
+          const pushes = MethodChannel(
+            'xyz.depollsoft.monkeyssh/delivered_push_notifications',
+          );
+          final previousPlatform = FlutterLocalNotificationsPlatform.instance;
+          FlutterLocalNotificationsPlatform.instance =
+              platform == TargetPlatform.android
+              ? AndroidFlutterLocalNotificationsPlugin()
+              : IOSFlutterLocalNotificationsPlugin();
+          debugDefaultTargetPlatformOverride = platform;
+          final service = LocalNotificationService();
+          final cancelled = <Object?>[];
+          final removed = <Object?>[];
+          const bell = '{"type":"tmux-alert"}';
+          var showing = bell;
+          final messenger =
+              TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+                ..setMockMethodCallHandler(channel, (call) async {
+                  switch (call.method) {
+                    case 'getNotificationAppLaunchDetails':
+                      return null;
+                    case 'getActiveNotifications':
+                      return [
+                        {'id': 7, 'payload': pushTapPayload('sealed')},
+                        {'id': 9, 'payload': showing},
+                        // Nothing says what these were about.
+                        {'id': 10},
+                        {'id': 0, 'payload': ''},
+                      ];
+                    case 'cancel':
+                      cancelled.add(
+                        call.arguments is Map
+                            ? (call.arguments as Map)['id']
+                            : call.arguments,
+                      );
+                  }
+                  return true;
+                })
+                ..setMockMethodCallHandler(pushes, (call) async {
+                  if (call.method == 'list') {
+                    return [
+                      {'id': 'collapse', 'p': 'sealed-remote'},
+                      {'id': '', 'p': 'sealed'},
+                      {'id': 'no-payload'},
+                    ];
+                  }
+                  final asked = (call.arguments as Map)['pushes'] as List;
+                  removed.add(asked);
+                  return [for (final push in asked) (push as Map)['id']];
+                });
+          addTearDown(() {
+            service.dispose();
+            messenger
+              ..setMockMethodCallHandler(channel, null)
+              ..setMockMethodCallHandler(pushes, null);
+            FlutterLocalNotificationsPlatform.instance = previousPlatform;
+            debugDefaultTargetPlatformOverride = null;
+          });
+
+          final delivered = await service.deliveredNotifications();
+          expect(
+            [for (final one in delivered) (one.payload, one.pushPayload)],
+            [
+              (null, 'sealed'),
+              (bell, null),
+              if (platform == TargetPlatform.iOS) (null, 'sealed-remote'),
+            ],
+          );
+          expect(
+            await service.removeDeliveredNotifications(delivered),
+            unorderedEquals(delivered),
+          );
+          // Unlike clearWindowNotification, this removes a push too.
+          expect(cancelled, [7, 9]);
+          // The payload goes along so a replacement is left alone.
+          expect(removed, [
+            if (platform == TargetPlatform.iOS)
+              [
+                {'id': 'collapse', 'p': 'sealed-remote'},
+              ],
+          ]);
+
+          // A newer notification that took the id meanwhile stays.
+          showing = '{"type":"terminal-notification"}';
+          cancelled.clear();
+          expect(
+            (await service.removeDeliveredNotifications(delivered))
+                .map((one) => one.payload),
+            isNot(contains(bell)),
+          );
+          expect(cancelled, [7]);
+        });
+      }
+
       test('a push clears only what the app raised in a slot', () {
         final active = [
           const ActiveNotification(id: 1, channelId: 'agent-updates-v2'),
