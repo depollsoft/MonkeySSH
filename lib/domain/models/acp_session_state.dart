@@ -306,6 +306,7 @@ final class AcpSessionState {
     List<AcpPlanEntry> plan = const <AcpPlanEntry>[],
     this.usage,
     this.notice,
+    Map<String, String> childStates = const {},
     this.lastStopReason,
     this.promptStatus = AcpPromptStatus.idle,
     List<AcpPendingPermission> pendingPermissions =
@@ -320,7 +321,8 @@ final class AcpSessionState {
     this.error,
     this.warning,
     this.timeline = const AcpTimeline.empty(),
-  }) : authMethods = List<AcpAuthMethod>.unmodifiable(authMethods),
+  }) : childStates = Map.unmodifiable(childStates),
+       authMethods = List<AcpAuthMethod>.unmodifiable(authMethods),
        configOptions = List<AcpSessionConfigOption>.unmodifiable(configOptions),
        availableCommands = List<AcpAvailableCommand>.unmodifiable(
          availableCommands,
@@ -393,6 +395,9 @@ final class AcpSessionState {
 
   /// Most recent undismissed live advisory.
   final AcpNoticeUpdate? notice;
+
+  /// Activity confirmed by child announcements on the current connection.
+  final Map<String, String> childStates;
 
   /// Latest usage/context update.
   final AcpUsageUpdate? usage;
@@ -518,6 +523,7 @@ final class AcpSessionState {
     AcpUsageUpdate? usage,
     AcpNoticeUpdate? notice,
     bool clearNotice = false,
+    Map<String, String>? childStates,
     AcpStopReason? lastStopReason,
     bool clearLastStopReason = false,
     AcpPromptStatus? promptStatus,
@@ -552,6 +558,7 @@ final class AcpSessionState {
     availableCommands: availableCommands ?? this.availableCommands,
     plan: plan ?? this.plan,
     usage: usage ?? this.usage,
+    childStates: childStates ?? this.childStates,
     notice: clearNotice ? null : notice ?? this.notice,
     lastStopReason: clearLastStopReason
         ? null
@@ -586,6 +593,10 @@ final class AcpSessionState {
           modelState == other.modelState &&
           autoApprovePermissions == other.autoApprovePermissions &&
           notice == other.notice &&
+          const MapEquality<String, String>().equals(
+            childStates,
+            other.childStates,
+          ) &&
           usage == other.usage &&
           lastStopReason == other.lastStopReason &&
           promptStatus == other.promptStatus &&
@@ -649,6 +660,7 @@ final class AcpSessionState {
     timeline,
     Object.hash(
       notice,
+      const MapEquality<String, String>().hash(childStates),
       const ListEquality<AcpAuthMethod>().hash(authMethods),
       const ListEquality<AcpSessionConfigOption>().hash(configOptions),
       const ListEquality<AcpAvailableCommand>().hash(availableCommands),

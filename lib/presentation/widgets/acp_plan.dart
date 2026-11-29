@@ -24,10 +24,22 @@ class AcpPlanView extends StatelessWidget {
   /// Creates a plan view.
   const AcpPlanView({
     required this.plan,
+    this.markdownSegment,
+    this.first = true,
+    this.last = true,
     this.onTapLink,
     this.onOpenLocation,
     super.key,
   });
+
+  /// The Markdown for this virtual segment of a long plan.
+  final String? markdownSegment;
+
+  /// Whether this segment owns the plan heading.
+  final bool first;
+
+  /// Whether this segment owns the plan file action.
+  final bool last;
 
   /// Opens links in the plan using the chat navigation policy.
   final MarkdownTapLinkCallback? onTapLink;
@@ -52,8 +64,20 @@ class AcpPlanView extends StatelessWidget {
           : 'Plan',
       child: DecoratedBox(
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-          border: Border.all(color: scheme.outline),
+          borderRadius: BorderRadius.vertical(
+            top: first
+                ? const Radius.circular(FluttyTheme.radiusSm)
+                : Radius.zero,
+            bottom: last
+                ? const Radius.circular(FluttyTheme.radiusSm)
+                : Radius.zero,
+          ),
+          border: Border(
+            left: BorderSide(color: scheme.outline),
+            right: BorderSide(color: scheme.outline),
+            top: first ? BorderSide(color: scheme.outline) : BorderSide.none,
+            bottom: last ? BorderSide(color: scheme.outline) : BorderSide.none,
+          ),
         ),
         child: Padding(
           padding: const EdgeInsets.all(FluttyTheme.spacingSm),
@@ -61,32 +85,34 @@ class AcpPlanView extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
             children: [
-              Row(
-                children: [
-                  Icon(
-                    Icons.checklist_rounded,
-                    size: 16,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                  const SizedBox(width: FluttyTheme.spacingSm),
-                  Expanded(
-                    child: Text(
-                      'Plan',
-                      style: theme.textTheme.labelMedium?.copyWith(
-                        color: scheme.onSurface,
-                        fontWeight: FontWeight.w600,
+              if (first)
+                Row(
+                  children: [
+                    Icon(
+                      Icons.checklist_rounded,
+                      size: 16,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: FluttyTheme.spacingSm),
+                    Expanded(
+                      child: Text(
+                        'Plan',
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          color: scheme.onSurface,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
-                  ),
-                  if (plan.markdown == null)
-                    Text(
-                      '$completed/$total',
-                      style: AcpChatTypography.monoStyleOf(
-                        context,
-                      ).copyWith(fontSize: 12, color: scheme.onSurfaceVariant),
-                    ),
-                ],
-              ),
+                    if (plan.markdown == null)
+                      Text(
+                        '$completed/$total',
+                        style: AcpChatTypography.monoStyleOf(context).copyWith(
+                          fontSize: 12,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                  ],
+                ),
               if (total > 0) ...[
                 const SizedBox(height: FluttyTheme.spacingSm),
                 ClipRRect(
@@ -99,10 +125,11 @@ class AcpPlanView extends StatelessWidget {
                   ),
                 ),
               ],
-              const SizedBox(height: FluttyTheme.spacingSm),
-              if (plan.markdown case final markdown?)
+              if (first) const SizedBox(height: FluttyTheme.spacingSm),
+              if (markdownSegment ?? plan.markdown case final markdown?)
                 AcpMarkdown(data: markdown, onTapLink: onTapLink),
-              if (plan.path case final path? when onOpenLocation != null)
+              if (plan.path case final path?
+                  when last && onOpenLocation != null)
                 Align(
                   alignment: AlignmentDirectional.centerStart,
                   child: TextButton.icon(

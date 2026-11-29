@@ -941,6 +941,26 @@ class AcpTimelineBuilder {
         _applyActivity(update, childSessionId);
         _enforceLimits();
         return createSnapshot ? snapshot() : null;
+      case AcpPlanUpdate(:final entries) when childSessionId != null:
+        _applyActivity(
+          AcpActivityUpdate({
+            'sessionUpdate': 'legacy_plan',
+            'plan': {
+              'type': 'items',
+              'entries': [
+                for (final item in entries)
+                  {
+                    'content': item.content,
+                    'priority': item.priority.value,
+                    'status': item.status.value,
+                  },
+              ],
+            },
+          }),
+          childSessionId,
+        );
+        _enforceLimits();
+        return createSnapshot ? snapshot() : null;
       case AcpNoticeUpdate():
       // Session-scoped updates are normalized on the session state, not here.
       case AcpPlanUpdate():
@@ -1215,6 +1235,7 @@ class AcpTimelineBuilder {
     final wire = update.fields;
     final plan = AcpJson.objectField(wire, 'plan');
     final (kind, id) = switch (update.kind) {
+      'legacy_plan' => ('legacyPlan', 'checklist'),
       'plan_update' => (
         'plan',
         plan == null ? null : AcpJson.identifier(plan, 'planId'),

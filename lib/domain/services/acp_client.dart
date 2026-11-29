@@ -59,6 +59,18 @@ final class AcpClient {
   // attachment would never be dropped.
   late final StreamController<AcpJsonRpcServerRequest> _serverRequests;
   final Queue<_RouterEvent> _pendingRouterEvents = Queue<_RouterEvent>();
+  bool _routingHeldForSetup = false;
+
+  /// A new bridge has no session owner until session/new returns. Hold its
+  /// ordered request and cancellation queue until initial child roots are set.
+  void holdRoutingForSessionSetup() => _routingHeldForSetup = true;
+
+  /// Releases requests buffered during setup in their original order.
+  void finishSessionRoutingSetup() {
+    _routingHeldForSetup = false;
+    _schedulePendingServerRequestFlush();
+  }
+
   var _pendingServerRequestFlushScheduled = false;
   late final StreamSubscription<AcpJsonRpcNotification>
   _notificationSubscription;
@@ -563,11 +575,12 @@ final class AcpClient {
       _emitRouterEvent(_ServerRequestReceived(request));
 
   void _emitRouterEvent(_RouterEvent event) {
-    if (!_serverRequests.hasListener ||
+    if (_routingHeldForSetup ||
+        !_serverRequests.hasListener ||
         _pendingServerRequestFlushScheduled ||
         _pendingRouterEvents.isNotEmpty) {
       _pendingRouterEvents.addLast(event);
-      if (_serverRequests.hasListener) {
+      if (!_routingHeldForSetup && _serverRequests.hasListener) {
         _schedulePendingServerRequestFlush();
       }
       return;
@@ -596,7 +609,7 @@ final class AcpClient {
 
   void _flushPendingServerRequests() {
     _pendingServerRequestFlushScheduled = false;
-    if (_closed || !_serverRequests.hasListener) return;
+    if (_closed || _routingHeldForSetup || !_serverRequests.hasListener) return;
     while (_pendingRouterEvents.isNotEmpty) {
       _deliverRouterEvent(_pendingRouterEvents.removeFirst());
     }

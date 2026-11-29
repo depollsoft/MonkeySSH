@@ -828,6 +828,28 @@ func TestAcpChildAssociationRetainsOnlyRoutingFields(t *testing.T) {
 	}
 }
 
+func TestAcpChildWorkspaceReplayPreservesLatestLiveRoots(t *testing.T) {
+	bridge := newTestAcpBridge()
+	announce := func(parent, child, cwd string) {
+		raw := fmt.Sprintf(`{"jsonrpc":"2.0","id":null,"method":"session/update","params":{"sessionId":%q,"update":{"sessionUpdate":"subagent_update","sessionId":%q,"cwd":%q}}}`, parent, child, cwd)
+		if !bridge.publish("output", json.RawMessage(raw), "", nil) {
+			t.Fatal("notification rejected")
+		}
+	}
+	announce("root", "child", "/repo/work")
+	announce("child", "nested", "/repo/work/nested")
+	bridge.trackClientRequest(parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"root"}}`)))
+	announce("child", "nested", "/repo")
+	if !bridge.replay[len(bridge.replay)-1].message.HistoricalChild || string(bridge.childAssociations[1].Update.Cwd) != `"/repo/work/nested"` {
+		t.Fatal("history replaced the nested child's workspace")
+	}
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{}}`), "", nil)
+	announce("child", "nested", "/repo/next")
+	if bridge.pendingReplayEvents != 0 || bridge.replay[len(bridge.replay)-1].message.HistoricalChild || string(bridge.childAssociations[1].Update.Cwd) != `"/repo/next"` {
+		t.Fatal("live null-ID update was retained as a request or lost its workspace")
+	}
+}
+
 func TestAcpFreshAttachSkipsHistoricalReplayButKeepsPending(t *testing.T) {
 	t.Parallel()
 	bridge := newTestAcpBridge()

@@ -206,6 +206,10 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
   };
   for (final entry in domainEntries) {
     final mapped = switch (entry) {
+      d.AcpActivityRecord(kind: 'child') => _mapActivity(
+        entry,
+        liveState: state.childStates[entry.id],
+      ),
       d.AcpActivityRecord(kind: 'message') => _mapActivity(
         entry,
         participants: participants,
@@ -264,12 +268,13 @@ AcpTimelineEntry? _mapTimelineEntryCached(
 
 AcpTimelineEntry? _mapActivity(
   d.AcpActivityRecord record, {
+  String? liveState,
   Map<String, String> participants = const {},
 }) {
   final id = acpPresentationEntryId(record);
   final parent = record.scope == null ? null : d.acpChildGroup(record.scope!);
   final fields = record.fields;
-  if (record.kind == 'plan') {
+  if (record.kind == 'plan' || record.kind == 'legacyPlan') {
     final plan = switch (fields['type']) {
       'items' => _mapPlan(d.AcpPlanUpdate.fromJson(fields).entries),
       'markdown' => AcpPlan(
@@ -284,15 +289,13 @@ AcpTimelineEntry? _mapActivity(
   }
   if (record.kind == 'child') {
     final title = fields['title'];
-    final state = fields['state'];
-    final status = state is Map ? state['state'] : null;
     return AcpStatusEntry(
       id: id,
       parentToolCallId: parent,
       groupId: d.acpChildGroup(record.id),
       message: title is String && title.trim().isNotEmpty ? title : 'Subagent',
       detail: [
-        switch (status) {
+        switch (liveState) {
           'running' => 'Working',
           'idle' => 'Idle',
           'requires_action' => 'Needs input',
@@ -1627,7 +1630,7 @@ AcpUsage? _mapUsage(d.AcpUsageUpdate? usage) {
       amount.isFinite &&
       amount >= 0 &&
       currency is String &&
-      RegExp(r'^[A-Z]{3}$').hasMatch(currency);
+      currency.trim().isNotEmpty;
   if (window == null && used == null && !validCost) {
     return null;
   }
@@ -1635,7 +1638,7 @@ AcpUsage? _mapUsage(d.AcpUsageUpdate? usage) {
     contextWindow: window,
     contextUsedTokens: used,
     costAmount: validCost ? amount : null,
-    currency: validCost ? currency : null,
+    currency: validCost ? currency.trim() : null,
   );
 }
 

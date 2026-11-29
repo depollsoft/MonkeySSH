@@ -239,8 +239,10 @@ final class _PendingResponse {
     required this.timer,
     this.cancellation,
     this.onWriteStarted,
+    this.loadingSessionId,
   });
 
+  final String? loadingSessionId;
   final AcpRequestId id;
   final Completer<Object?> completer;
   final Timer? timer;
@@ -303,6 +305,11 @@ final class AcpJsonRpcConnection {
   final AcpTransport _transport;
   final AcpRequestIdFactory _requestIdFactory;
   final _frameBytes = BytesBuilder(copy: false);
+
+  /// True up to the load response frame, including within one transport read.
+  bool isLoadingSession(String id) =>
+      _pending.values.any((request) => request.loadingSessionId == id);
+
   final _pending = <AcpRequestId, _PendingResponse>{};
   // Unanswered peer requests by their exact JSON-RPC id. Dart map keys keep
   // numeric `1` and string `"1"` distinct, matching JSON-RPC identity.
@@ -386,6 +393,9 @@ final class AcpJsonRpcConnection {
     pending = _PendingResponse(
       id: requestId,
       completer: completer,
+      loadingSessionId: method == 'session/load'
+          ? AcpJson.identifier(AcpJson.object(params) ?? const {}, 'sessionId')
+          : null,
       timer: timer,
       cancellation: cancellation,
       onWriteStarted: onWriteStarted,

@@ -688,6 +688,40 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
         expect(transport.responseFor('read-1')['result'], {'content': 'two\n'});
       });
 
+      test(
+        'rechecks a cached child policy after awaiting the root policy',
+        () async {
+          const path = '/workspace/a.txt';
+          files.files[path] = Uint8List.fromList([65]);
+          service
+            ..setSessionAllowedRoots('root', ['/workspace'])
+            ..setSessionAllowedRoots('child', [
+              '/workspace',
+            ], rootSessionId: 'root');
+          void read(String id) => transport.sendRequest(
+            id,
+            'fs/read_text_file',
+            {'sessionId': 'child', 'path': path},
+          );
+          read('warm');
+          await _settle();
+          expect(files.readPaths, [path]);
+          final gate = Completer<void>();
+          files.pathGates['/new'] = gate.future;
+          service.setSessionAllowedRoots('root', ['/workspace', '/new']);
+          read('pending');
+          await _settle();
+          expect(files.canonicalizedPaths, contains('/new'));
+          service.setSessionAllowedRoots('child', [
+            '/workspace/work',
+          ], rootSessionId: 'root');
+          gate.complete();
+          await _settle();
+          expect(transport.responseFor('pending')['error'], isNotNull);
+          expect(files.readPaths, [path]);
+        },
+      );
+
       test('each session sharing the bridge keeps its own roots', () async {
         for (final path in [
           '/workspace/a.txt',
@@ -1974,6 +2008,7 @@ final class _FakeFileSystem implements AcpRemoteFileSystem {
   final canonicalPaths = <String, String>{};
   final canonicalWritePaths = <String, String>{};
   final canonicalizedPaths = <String>[];
+  final pathGates = <String, Future<void>>{};
   final readPaths = <String>[];
   Exception? writeFailure;
   Future<void>? canonicalizeGate;
@@ -1984,6 +2019,7 @@ final class _FakeFileSystem implements AcpRemoteFileSystem {
   @override
   Future<String> canonicalizeExistingPath(String path) async {
     canonicalizedPaths.add(path);
+    if (pathGates[path] case final gate?) await gate;
     if (canonicalizeGate case final gate?) await gate;
     return canonicalPaths[path] ?? path;
   }

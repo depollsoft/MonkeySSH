@@ -1439,12 +1439,16 @@ final class AcpClientCapabilityService {
     if (normalized == null || includesTraversal || fileSystem == null) {
       throw const AcpClientCapabilityException('Path is not allowed');
     }
+    final rootSession = _rootSessionIds[sessionId];
+    final policies = {
+      for (final owner in [sessionId, ?rootSession])
+        owner: _allowedRootsForSession(owner),
+    };
     try {
       final resolved = forWrite
           ? await fileSystem!.canonicalizeWritePath(normalized)
           : await fileSystem!.canonicalizeExistingPath(normalized);
-      final rootSession = _rootSessionIds[sessionId];
-      for (final owner in [sessionId, ?rootSession]) {
+      for (final owner in policies.keys) {
         final canonicalRoots = await _canonicalRootsForSession(owner);
         final allowed = canonicalRoots.any(
           (root) =>
@@ -1454,6 +1458,12 @@ final class AcpClientCapabilityService {
         if (!allowed) {
           throw const AcpClientCapabilityException('Path is not allowed');
         }
+      }
+      if (rootSession != _rootSessionIds[sessionId] ||
+          policies.entries.any(
+            (p) => !identical(p.value, _allowedRootsForSession(p.key)),
+          )) {
+        throw const AcpClientCapabilityException('Workspace changed');
       }
       return resolved;
     } on AcpClientCapabilityException {

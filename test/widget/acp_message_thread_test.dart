@@ -76,6 +76,10 @@ void main() {
                 ),
               ),
               const AcpUsageEntry(
+                id: 'credits',
+                usage: AcpUsage(costAmount: 1.25, currency: 'credits'),
+              ),
+              const AcpUsageEntry(
                 id: 'usage',
                 usage: AcpUsage(
                   contextUsedTokens: 50,
@@ -90,6 +94,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('<USD 0.01'), findsOneWidget);
+      expect(find.text('1.25 credits'), findsOneWidget);
       await tester.tap(find.text('Open plan file'));
       expect(opened, '/repo/plan.md');
       expect(find.text('Retained decisions', findRichText: true), findsNothing);

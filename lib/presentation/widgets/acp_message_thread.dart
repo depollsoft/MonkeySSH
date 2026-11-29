@@ -273,6 +273,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   List<AcpTimelineEntry>? _threadEntries;
   List<AcpThreadChild> _threadChildren = const [];
   final _collapsedTranscripts = <String>{};
+  final _expandedActivities = <String>{};
   int _loadedStartEntryIndex = 0;
   int _initialVisibleChildCount = 1;
   Map<int, int> _firstChildIndexByEntry = const {};
@@ -344,11 +345,15 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   /// Scrolls to a search match. Search navigation is the user moving through
   /// the transcript, so it suspends live-follow like a drag does.
   void _revealSearchFocus(AcpThreadSearchFocus focus) {
-    if (_collapsedTranscripts.isNotEmpty) {
-      final root = widget.entries.elementAtOrNull(focus.entryIndex);
-      final previousCount = _collapsedTranscripts.length;
-      if (root != null) _openAncestorsOf(root, focus.entryId);
-      if (previousCount != _collapsedTranscripts.length) {
+    final root = widget.entries.elementAtOrNull(focus.entryIndex);
+    if (root != null) {
+      final previousCount = (
+        _collapsedTranscripts.length,
+        _expandedActivities.length,
+      );
+      _openAncestorsOf(root, focus.entryId);
+      if (previousCount !=
+          (_collapsedTranscripts.length, _expandedActivities.length)) {
         _refreshTranscriptDisclosure();
       }
     }
@@ -456,6 +461,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         final tail = projectAcpThreadWindow(
           widget.entries,
           collapsedTranscripts: _collapsedTranscripts,
+          expandedActivities: _expandedActivities,
         );
         _loadedStartEntryIndex = tail.startEntryIndex;
         _initialVisibleChildCount = tail.initialVisibleChildren;
@@ -465,6 +471,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         _threadChildren = buildAcpThreadChildren(
           widget.entries,
           collapsedTranscripts: _collapsedTranscripts,
+          expandedActivities: _expandedActivities,
           startEntryIndex: 0,
         );
       } else {
@@ -477,6 +484,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         _threadChildren = buildAcpThreadChildren(
           widget.entries,
           collapsedTranscripts: _collapsedTranscripts,
+          expandedActivities: _expandedActivities,
           startEntryIndex: _loadedStartEntryIndex,
         );
       }
@@ -505,6 +513,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       widget.entries,
       startEntryIndex: _loadedStartEntryIndex,
       collapsedTranscripts: _collapsedTranscripts,
+      expandedActivities: _expandedActivities,
     );
     _rebuildThreadChildIndexes();
     _renderStartChildIndex = _childIndexByKey[firstKey] ?? 0;
@@ -521,7 +530,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   }
 
   bool _openAncestorsOf(AcpTimelineEntry entry, String target) {
-    if (entry.id == target) return true;
+    if (entry.id == target) {
+      if (entry is AcpStatusEntry && entry.body != null) {
+        _expandedActivities.add(entry.id);
+      }
+      return true;
+    }
     if (entry is AcpSubagentTranscriptEntry &&
         entry.allEntries.any((child) => _openAncestorsOf(child, target))) {
       _collapsedTranscripts.remove(entry.id);
@@ -741,6 +755,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         buildAcpThreadChildren(
           widget.entries,
           collapsedTranscripts: _collapsedTranscripts,
+          expandedActivities: _expandedActivities,
           startEntryIndex: _loadedStartEntryIndex,
           endEntryIndex: _loadedStartEntryIndex + 1,
         ),
@@ -951,6 +966,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         final prefix = buildAcpThreadChildren(
           widget.entries,
           collapsedTranscripts: _collapsedTranscripts,
+          expandedActivities: _expandedActivities,
           startEntryIndex: entryIndex,
           endEntryIndex: _loadedStartEntryIndex,
         );
@@ -1149,27 +1165,28 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       case AcpStatusEntry():
         final body = entry.body;
         if (body == null) return AcpStatusEntryView(entry: entry);
-        final reveal = _searchRevealToken(entry);
-        return ExpansionTile(
-          key: PageStorageKey((entry.id, reveal)),
-          initiallyExpanded: reveal != null,
-          tilePadding: const EdgeInsets.symmetric(
-            horizontal: FluttyTheme.spacingSm,
-          ),
-          childrenPadding: const EdgeInsets.all(FluttyTheme.spacingSm),
-          leading: const Icon(Icons.subject_outlined),
-          title: Text(
-            entry.message,
-            style: Theme.of(context).textTheme.labelLarge,
-          ),
-          children: [
-            // Selectable Markdown owns scroll positions. Keep their offsets
-            // separate from the expansion tile's persisted boolean state.
-            KeyedSubtree(
-              key: const PageStorageKey('activity-body'),
-              child: _buildEntry(context, body),
+        final open = _expandedActivities.contains(entry.id);
+        return Semantics(
+          expanded: open,
+          child: ListTile(
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: FluttyTheme.spacingSm,
             ),
-          ],
+            leading: const Icon(Icons.subject_outlined),
+            title: Text(
+              entry.message,
+              style: Theme.of(context).textTheme.labelLarge,
+            ),
+            trailing: Icon(open ? Icons.expand_less : Icons.expand_more),
+            onTap: () => setState(() {
+              if (open) {
+                _expandedActivities.remove(entry.id);
+              } else {
+                _expandedActivities.add(entry.id);
+              }
+              _refreshTranscriptDisclosure();
+            }),
+          ),
         );
     }
   }
@@ -1214,10 +1231,22 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         onCopyResource: widget.onCopyResource,
         onTapPath: acpPathTapHandler(widget.onTapLink),
       );
-    } else if (entry is AcpAssistantMessageEntry &&
-        threadChild.markdown != null) {
+    } else if (entry is AcpPlanEntry && threadChild.markdown != null) {
+      content = AcpPlanView(
+        plan: entry.plan,
+        markdownSegment: threadChild.markdown,
+        first: threadChild.markdownPartIndex == 0,
+        last:
+            threadChild.markdownPartIndex == threadChild.markdownPartCount! - 1,
+        onTapLink: widget.onTapLink,
+        onOpenLocation: widget.onOpenLocation,
+      );
+    } else if (threadChild.markdown != null &&
+        (entry is AcpAssistantMessageEntry || entry is AcpStatusEntry)) {
       content = _AssistantMessage(
-        entry: entry,
+        entry: entry is AcpAssistantMessageEntry
+            ? entry
+            : (entry as AcpStatusEntry).body!,
         markdown: threadChild.markdown,
         partIndex: threadChild.markdownPartIndex,
         partCount: threadChild.markdownPartCount,

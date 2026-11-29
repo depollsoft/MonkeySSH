@@ -790,7 +790,7 @@ class AcpUsage extends Equatable {
   /// Cumulative cost in the currency reported by the agent.
   final num? costAmount;
 
-  /// ISO currency code reported by the agent.
+  /// Currency code or non-monetary cost unit reported by the agent.
   final String? currency;
 
   /// Fraction of the context window in use (`0.0`–`1.0`), when derivable.

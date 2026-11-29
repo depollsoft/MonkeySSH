@@ -99,8 +99,8 @@ final class AcpLastSeenMarker {
       i--
     ) {
       final entry = entries[i];
-      if (entry is d.AcpMessageEntry && entry.role != d.AcpMessageRole.user) {
-        messageSizes[entry.order] = entry.streamedSize;
+      if (_streamedSize(entry) case final size?) {
+        messageSizes[entry.order] = size;
       }
     }
     final newestOrder = entries.last.order;
@@ -323,10 +323,15 @@ bool acpChangedSince(
 /// dropped to stay within memory limits, so a reply at the size cap still
 /// grows.
 bool _grewSince(int? seenSize, d.AcpTimelineEntry entry) =>
-    seenSize != null &&
-    entry is d.AcpMessageEntry &&
-    entry.role != d.AcpMessageRole.user &&
-    entry.streamedSize > seenSize;
+    seenSize != null && (_streamedSize(entry) ?? 0) > seenSize;
+
+int? _streamedSize(d.AcpTimelineEntry entry) => switch (entry) {
+  d.AcpMessageEntry() when entry.role != d.AcpMessageRole.user =>
+    entry.streamedSize,
+  d.AcpActivityRecord(kind: 'compaction' || 'message') =>
+    entry.body.streamedSize,
+  _ => null,
+};
 
 /// What arrived since the user left, counted from structured data only.
 @immutable

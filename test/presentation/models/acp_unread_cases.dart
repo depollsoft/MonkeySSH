@@ -396,6 +396,28 @@ void registerAcpUnreadTests() {
       expect(waiting.digest!.summary, '1 request waiting · 1 error');
     });
 
+    for (final kind in ['compaction', 'message']) {
+      test('additional $kind content at the same order is unread', () {
+        d.AcpTimeline activity(String text) => _timeline([
+          ...seen,
+          d.AcpActivityRecord(
+            order: 2,
+            kind: kind,
+            id: 'x',
+            scope: null,
+            fields: const {},
+            body: _agent(2, text),
+          ),
+        ], source: source);
+        final before = activity('First');
+        final marker = AcpLastSeenMarker.of(before)!;
+        expect(acpChangedSince(marker, before), isFalse);
+        final after = activity('First and second');
+        expect(acpChangedSince(marker, after), isTrue);
+        expect(_unread(marker, after)!.dividerEntryIndex, 2);
+      });
+    }
+
     test('a reply that kept streaming while away is unread', () {
       final marker = AcpLastSeenMarker.of(
         _timeline([...seen, _agent(2, 'Still')], source: source),

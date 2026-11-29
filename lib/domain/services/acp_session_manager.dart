@@ -1598,13 +1598,20 @@ class AcpSessionManager {
         // Cancel only this session's own pending permission/write requests
         // before releasing its lease. A sibling fork keeps its own requests
         // and terminals through the shared capability service.
-        for (final child in controller._childParents.keys) {
-          await controller.attachment.capabilityService?.closeSession(child);
+        try {
+          await controller._cancelSubscriptions();
+          final service = controller.attachment.capabilityService;
+          if (service != null) {
+            await Future.wait(
+              [
+                ...controller._childParents.keys,
+                key.acpSessionId,
+              ].map(service.closeSession),
+            );
+          }
+        } finally {
+          await controller.disposeLocal();
         }
-        await controller.attachment.capabilityService?.closeSession(
-          key.acpSessionId,
-        );
-        await controller.disposeLocal();
         _telemetry.sessionEnded(reason: 'stopped');
       }
     } finally {
@@ -1726,11 +1733,7 @@ class AcpSessionManager {
 
   /// Loads the saved instructions for the folder chosen in the launch sheet.
   Future<String?> loadWorkspaceInstructions(int hostId, String cwd) async {
-    final folder = await _resolveWorkingDirectory(
-      hostId,
-      cwd,
-      trustAbsolute: true,
-    );
+    final folder = await _resolveWorkingDirectory(hostId, cwd);
     if (folder.value == null) throw const AcpWorkingDirectoryException();
     return _workspaceInstructions?.read(hostId, folder.value!);
   }
@@ -2517,6 +2520,9 @@ class _SessionController {
     final holdHistoryReplay = existingSessionId != null;
     _historyRestoreUnavailable = false;
     if (holdHistoryReplay) _historyReplayPublicationHeld = true;
+    if (existingSessionId == null) {
+      attachment.client.holdRoutingForSessionSetup();
+    }
     _subscribeTransport();
     if (reattachingLiveBridge) {
       // The MonkeyMux writer handshake can immediately replay notifications.
@@ -2630,6 +2636,7 @@ class _SessionController {
         if (_ownsSession(event.sessionId)) _onSessionUpdate(event);
       }
       _subscribeSessionStreams();
+      attachment.client.finishSessionRoutingSetup();
     }
     if (reattachingActiveTurn) _startDetachedTurnMonitor();
     // SSH recovery may have restored readiness while history was still held,
@@ -2851,6 +2858,9 @@ class _SessionController {
     AcpInitializeResult init,
   ) async {
     final caps = init.agentCapabilities;
+    if (existingSessionId != null && _state.childStates.isNotEmpty) {
+      _update((s) => s.copyWith(childStates: const {}));
+    }
     final workspace = _workspaceSetup(init);
     try {
       if (existingSessionId == null) {
@@ -3309,6 +3319,27 @@ class _SessionController {
     }
   }
 
+  static bool _fitsPathBudget(String path, int bytes) =>
+      path.length <= bytes && utf8.encode(path).length <= bytes;
+
+  static List<String> _boundedChildDirectories(Object value) {
+    if (value is! List || value.length > kAcpMaxAdditionalDirectories) {
+      return const [];
+    }
+    var remaining = 32768;
+    final directories = <String>[];
+    for (final path in value) {
+      if (path is! String || path.length > remaining || path.length > 8192) {
+        return const [];
+      }
+      final size = utf8.encode(path).length;
+      if (size > 8192 || size > remaining) return const [];
+      remaining -= size;
+      directories.add(path);
+    }
+    return directories;
+  }
+
   void _onSessionUpdate(AcpSessionNotification notification) {
     if (notification.update case AcpActivityUpdate(
       kind: 'subagent_update',
@@ -3344,17 +3375,41 @@ class _SessionController {
       } else if (parent != notification.sessionId) {
         return;
       }
-      if (fields.containsKey('cwd')) {
-        _childCwds.remove(child);
-        if (fields['cwd'] case final String cwd) _childCwds[child] = cwd;
+      final historical = attachment.client.connection.isLoadingSession(
+        _key.acpSessionId,
+      );
+      if (!historical && fields.containsKey('state')) {
+        final reported = AcpJson.objectField(fields, 'state');
+        final state = reported?['state'];
+        if (state == 'idle' && reported?['stopReason'] == 'cancelled') {
+          unawaited(
+            attachment.capabilityService?.registry.cancelForSession(child),
+          );
+        }
+        _state = _state.copyWith(
+          childStates: {
+            ..._state.childStates,
+            child: switch (state) {
+              'running' => 'running',
+              'idle' => 'idle',
+              'requires_action' => 'requires_action',
+              _ => 'unknown',
+            },
+          },
+        );
       }
-      if (fields.containsKey('additionalDirectories')) {
+      if (!historical && fields.containsKey('cwd')) {
+        _childCwds.remove(child);
+        if (fields['cwd'] case final Object value) {
+          _childCwds[child] = value is String && _fitsPathBudget(value, 8192)
+              ? value
+              : '';
+        }
+      }
+      if (!historical && fields.containsKey('additionalDirectories')) {
         _childDirectories.remove(child);
-        if (fields['additionalDirectories'] case final List<Object?> paths) {
-          _childDirectories[child] = paths
-              .whereType<String>()
-              .take(kAcpMaxAdditionalDirectories)
-              .toList();
+        if (fields['additionalDirectories'] case final Object value) {
+          _childDirectories[child] = _boundedChildDirectories(value);
         }
       }
       if (parent == null ||
@@ -3495,7 +3550,7 @@ class _SessionController {
     _update((s) {
       var next = s.copyWith(lastActivityAt: _clock());
       if (update is AcpNoticeUpdate) {
-        if (update.title.trim().isNotEmpty && _loadingTimelineBuilder == null) {
+        if (update.title.trim().isNotEmpty) {
           next = next.copyWith(notice: update);
         }
         return next;
@@ -4648,6 +4703,13 @@ class _SessionController {
   }) {
     final previousStatus = _state.status;
     _state = transform(_state);
+    if (_state.childStates.isNotEmpty &&
+        (!_state.attached ||
+            _state.status == AcpConnectionStatus.reconnecting ||
+            _state.status == AcpConnectionStatus.closed ||
+            _state.status == AcpConnectionStatus.failed)) {
+      _state = _state.copyWith(childStates: const {});
+    }
     // Rebuild under a new identity through the single copyWith path so no
     // field can ever be silently dropped when the key changes.
     if (key != null && key != _state.key) {

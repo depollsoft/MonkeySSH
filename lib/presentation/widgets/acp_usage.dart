@@ -33,8 +33,16 @@ class AcpUsageView extends StatelessWidget {
     final amount = usage.costAmount;
     final currency = usage.currency;
     if (amount == null || currency == null) return null;
+    final locale = Localizations.localeOf(context).toString();
+    if (!RegExp(r'^[A-Z]{3}$').hasMatch(currency)) {
+      final decimal = NumberFormat.decimalPattern(locale)
+        ..maximumFractionDigits = 6;
+      return amount > 0 && amount < 0.000001
+          ? '<${decimal.format(0.000001)} $currency'
+          : '${decimal.format(amount)} $currency';
+    }
     final formatter = NumberFormat.currency(
-      locale: Localizations.localeOf(context).toString(),
+      locale: locale,
       name: currency,
       symbol: '$currency ',
     );

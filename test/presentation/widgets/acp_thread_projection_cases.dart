@@ -38,6 +38,40 @@ void registerPresentationWidgetsAcpThreadProjectionTests() {
         List.generate(48, (i) => i + 52),
       );
     });
+    test(
+      'long plans and expanded summaries use the transcript segment budget',
+      () {
+        final markdown = List.filled(
+          1200,
+          'A paragraph of response.\n\n',
+        ).join();
+        final summary = AcpStatusEntry(
+          id: 'summary',
+          message: 'Context compacted',
+          body: AcpAssistantMessageEntry(id: 'body', markdown: markdown),
+        );
+        final plan = AcpPlanEntry(
+          id: 'plan',
+          plan: AcpPlan(markdown: markdown),
+        );
+        expect(projectAcpThreadWindow([summary]).children, hasLength(1));
+        for (final entry in [plan, summary]) {
+          final tail = projectAcpThreadWindow(
+            [entry],
+            expandedActivities: {'summary'},
+          );
+          final parts = tail.children.where((child) => child.markdown != null);
+          expect(tail.initialVisibleChildren, 1);
+          expect(parts.length, greaterThan(1));
+          expect(parts.map((p) => p.markdown).join(), markdown);
+          expect(
+            tail.children.map((p) => p.keyValue).toSet(),
+            hasLength(tail.children.length),
+          );
+        }
+      },
+    );
+
     test('oversized assistant tail starts at its last virtual segment', () {
       final markdown = List.filled(1200, 'A paragraph of response.\n\n').join();
       final entry = AcpAssistantMessageEntry(id: 'large', markdown: markdown);

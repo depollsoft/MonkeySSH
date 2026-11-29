@@ -248,7 +248,12 @@ final class AcpTranscriptSearchIndex {
   List<_EntryText> _buildTexts(AcpTimelineEntry entry) {
     debugEntryTextBuilds++;
     return _buildEntryTexts(
-      buildAcpThreadChildren([entry], startEntryIndex: 0, endEntryIndex: 1),
+      buildAcpThreadChildren(
+        [entry],
+        startEntryIndex: 0,
+        endEntryIndex: 1,
+        expandedActivities: null,
+      ),
     );
   }
 
@@ -380,13 +385,19 @@ List<_EntryText> _buildEntryTexts(List<AcpThreadChild> children) {
     // A long reply's segments repeat fence lines to stay valid on their own.
     // Match its own text instead and place matches by where each segment
     // starts in it.
-    if (entry case AcpAssistantMessageEntry(:final markdown)
-        when children[first].markdown != null) {
+    final markdown = acpThreadMarkdown(entry);
+    if (markdown != null && keys.length > 1) {
       final sourceStarts = <int>[];
       splitAcpMarkdownForVirtualization(markdown, sourceStarts: sourceStarts);
-      if (sourceStarts.length == keys.length) {
-        text = _withoutDataUris(normalizeAcpMarkdownDataImages(markdown));
-        starts = sourceStarts;
+      final hasHeader = entry is AcpStatusEntry;
+      if (sourceStarts.length + (hasHeader ? 1 : 0) == keys.length) {
+        final prefix = hasHeader ? '${_segmentText(children[first])}\n' : '';
+        text =
+            prefix + _withoutDataUris(normalizeAcpMarkdownDataImages(markdown));
+        starts = [
+          if (hasHeader) 0,
+          for (final start in sourceStarts) prefix.length + start,
+        ];
       }
     }
     final source = _sourceOf(entry);
@@ -459,9 +470,10 @@ String _segmentText(AcpThreadChild child) {
       plan.markdown,
       for (final item in plan.items) item.title,
     ]),
-    AcpStatusEntry(:final message, :final detail, :final body) => _joinNonEmpty(
-      [body?.markdown, message, detail],
-    ),
+    AcpStatusEntry(:final message, :final detail) => _joinNonEmpty([
+      message,
+      detail,
+    ]),
     AcpSubagentTranscriptEntry() || AcpUsageEntry() => '',
   };
 }

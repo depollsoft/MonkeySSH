@@ -84,6 +84,30 @@ void registerDomainModelsAcpTimelineTests() {
       },
     );
 
+    test(
+      'legacy child checklists replace in place without touching the root plan',
+      () {
+        final builder = AcpTimelineBuilder();
+        void apply(String status, [String? session]) => builder.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'plan',
+            'entries': [
+              {'content': 'Review', 'status': status, 'priority': 'high'},
+            ],
+          }),
+          childSessionId: session,
+        );
+        apply('pending');
+        apply('pending', 'worker');
+        apply('completed', 'worker');
+        final entry = builder.snapshot().entries.single as AcpActivityRecord;
+        expect(entry.scope, 'worker');
+        expect(entry.fields['entries'], [
+          {'content': 'Review', 'status': 'completed', 'priority': 'high'},
+        ]);
+      },
+    );
+
     test('identified plans replace and remove within their own session', () {
       final builder = AcpTimelineBuilder();
       void plan(String id, String text, {String? child}) => builder.apply(
