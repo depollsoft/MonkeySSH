@@ -612,15 +612,15 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         cwd: '/repo',
       );
       expect(result, isA<AcpSessionLaunchStarted>());
-      final resume = connector.transports[key.bridgeId]!
-          .paramsFor('session/resume')
+      final load = connector.transports[key.bridgeId]!
+          .paramsFor('session/load')
           .single;
-      expect((resume['systemPrompt']! as Map)['content'], [
+      expect((load['systemPrompt']! as Map)['content'], [
         {'type': 'text', 'text': 'Preserve the public API.'},
       ]);
-      expect(resume['sessionId'], key.acpSessionId);
-      expect(resume['mcpServers'], [_http.toAcpJson()]);
-      expect(resume['additionalDirectories'], ['/docs']);
+      expect(load['sessionId'], key.acpSessionId);
+      expect(load['mcpServers'], [_http.toAcpJson()]);
+      expect(load['additionalDirectories'], ['/docs']);
     });
 
     test('load replays child history without authorizing its folders or confirming its state', () async {
