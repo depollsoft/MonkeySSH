@@ -803,6 +803,49 @@ void registerPresentationControllersAcpComposerControllerTests() {
       );
 
       test(
+        'a client command with an attachment runs and keeps the attachment',
+        () async {
+          final manager = RecordingAcpSessionManager();
+          final ran = <String>[];
+          final controller =
+              _controller(manager, session: _session(image: true))
+                ..setClientCommands(const [
+                  resume,
+                ], (command) => ran.add(command.name))
+                ..setText('/resume')
+                ..addAttachment(
+                  AcpAttachmentCandidate.memory(
+                    name: 'shot.png',
+                    bytes: _png(),
+                    mimeType: 'image/png',
+                  ),
+                );
+          addTearDown(controller.dispose);
+
+          expect(await controller.send(), isTrue);
+
+          expect(ran, ['resume']);
+          expect(manager.prompts, isEmpty);
+          expect(controller.text, isEmpty);
+          expect(controller.attachments, hasLength(1));
+        },
+      );
+
+      test('sending pauses while the chat hands over to another session', () {
+        final manager = RecordingAcpSessionManager();
+        final controller = _controller(manager)..setText('next prompt');
+        addTearDown(controller.dispose);
+        expect(controller.canSend, isTrue);
+
+        controller.sendingPaused = true;
+        expect(controller.canSend, isFalse);
+
+        controller.sendingPaused = false;
+        expect(controller.canSend, isTrue);
+        expect(controller.text, 'next prompt');
+      });
+
+      test(
         'a longer word or a removed client command still reaches the agent',
         () async {
           final manager = RecordingAcpSessionManager();

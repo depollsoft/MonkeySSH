@@ -74,6 +74,9 @@ class _FakeAcpServer implements AcpTransport {
   /// Session ids closed with `session/close`, in order.
   final List<String> closedSessions = <String>[];
 
+  /// When true, `session/close` is recorded but never answered.
+  bool holdClose = false;
+
   final bool supportsResume;
 
   /// Advertises `agentCapabilities.auth.logout`.
@@ -351,7 +354,7 @@ class _FakeAcpServer implements AcpTransport {
       case 'session/close':
         final params = (message['params']! as Map).cast<String, Object?>();
         closedSessions.add(params['sessionId'] as String? ?? '');
-        _reply(id, <String, Object?>{});
+        if (!holdClose) _reply(id, <String, Object?>{});
       case 'session/delete':
         if (failDelete) {
           _replyError(id, -32603, 'Delete failed');
@@ -1675,6 +1678,8 @@ void registerDomainServicesAcpSessionManagerTests() {
         bool supportsResume = false,
         String? loadErrorMessage,
         List<Map<String, Object?>>? storedSessions,
+        Future<void>? loadResponseGate,
+        String? permissionIdOnLoad,
       }) => _FakeConnector(
         serverFactory: (_, _) => _FakeAcpServer(
           supportsLoad: supportsLoad,
@@ -1682,6 +1687,8 @@ void registerDomainServicesAcpSessionManagerTests() {
           replayTextOnLoad: 'Earlier answer',
           loadErrorMessage: loadErrorMessage,
           storedSessions: storedSessions,
+          loadResponseGate: loadResponseGate,
+          permissionIdOnLoad: permissionIdOnLoad,
         ),
       );
 
@@ -1740,6 +1747,88 @@ void registerDomainServicesAcpSessionManagerTests() {
           AcpTextContent('continue'),
         ]);
         expect(prompt.stopReason, AcpStopReason.endTurn);
+      });
+
+      test('takes no prompt while the stored session loads', () async {
+        final gate = Completer<void>();
+        final custom = resumeConnector(loadResponseGate: gate.future);
+        final target = buildManagerWith(custom);
+        final key = await start(target);
+        final server = custom.servers[key.bridgeId]!;
+
+        final resuming = target.resumeSessionInPlace(
+          key,
+          acpSessionId: 'stored-1',
+        );
+        await _pump();
+
+        // A turn started now would be cut off by the handoff.
+        await expectLater(
+          target.prompt(key, const [AcpTextContent('too early')]),
+          throwsA(isA<AcpPromptNotSentException>()),
+        );
+        expect(server.methods, isNot(contains('session/prompt')));
+
+        gate.complete();
+        expect(await resuming, isA<AcpSessionLaunchStarted>());
+      });
+
+      test('shows an approval the loading session asks for on the open '
+          'chat', () async {
+        final gate = Completer<void>();
+        final custom = resumeConnector(
+          loadResponseGate: gate.future,
+          permissionIdOnLoad: 'perm-load',
+        );
+        final target = buildManagerWith(custom);
+        final key = await start(target);
+        final server = custom.servers[key.bridgeId]!;
+
+        final resuming = target.resumeSessionInPlace(
+          key,
+          acpSessionId: 'stored-1',
+        );
+        await _pump();
+
+        // The load cannot finish until the user answers, and the open chat is
+        // the only one on screen.
+        final pending = target.state.byKeyValue(key.value)!.pendingPermissions;
+        expect(pending, hasLength(1));
+        expect(pending.single.sessionId, 'stored-1');
+
+        // The answer goes through the open chat's key. This fake holds its
+        // write of the load request until the gate opens and writes are
+        // sent in order, so the answer is delivered once the gate opens.
+        final answering = target.respondToPermission(
+          key,
+          pending.single.requestKey,
+          'allow',
+        );
+        gate.complete();
+        await answering;
+        final resumed = (await resuming as AcpSessionLaunchStarted).key;
+        await _pump();
+        expect(server.permissionResponses, contains('perm-load'));
+        expect(
+          target.state.byKeyValue(resumed.value)!.pendingPermissions,
+          isEmpty,
+        );
+      });
+
+      test('hands over without waiting for the replaced session to '
+          'close', () async {
+        final custom = resumeConnector();
+        final target = buildManagerWith(custom);
+        final key = await start(target);
+        final server = custom.servers[key.bridgeId]!..holdClose = true;
+
+        final result = await target
+            .resumeSessionInPlace(key, acpSessionId: 'stored-1')
+            .timeout(const Duration(seconds: 5));
+
+        expect(result, isA<AcpSessionLaunchStarted>());
+        await _pump();
+        expect(server.closedSessions, [key.acpSessionId]);
       });
 
       test('keeps the current session when the load fails', () async {

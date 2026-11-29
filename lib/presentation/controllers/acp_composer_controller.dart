@@ -218,6 +218,7 @@ class AcpComposerController extends ChangeNotifier {
   AcpSessionState? _session;
   List<AcpAvailableCommand> _clientCommands = const <AcpAvailableCommand>[];
   void Function(AcpAvailableCommand command)? _onClientCommand;
+  var _sendingPaused = false;
   var _text = '';
   var _caret = 0;
   final List<AcpComposerAttachment> _attachments = <AcpComposerAttachment>[];
@@ -332,7 +333,19 @@ class AcpComposerController extends ChangeNotifier {
 
   /// Whether the primary action can send or queue the current draft right now.
   bool get canSend =>
-      _sendState == _SendState.idle && hasContent && isSessionReady;
+      _sendState == _SendState.idle &&
+      hasContent &&
+      isSessionReady &&
+      !_sendingPaused;
+
+  /// Whether sending is held while the chat hands over to another session.
+  bool get sendingPaused => _sendingPaused;
+
+  set sendingPaused(bool value) {
+    if (_sendingPaused == value) return;
+    _sendingPaused = value;
+    if (!_disposed) notifyListeners();
+  }
 
   /// Whether the in-flight action can be cancelled.
   bool get canCancel =>
@@ -691,11 +704,11 @@ class AcpComposerController extends ChangeNotifier {
     if (!canSend) {
       return false;
     }
-    if (_attachments.isEmpty) {
-      if (_clientCommandForDraft() case final command?) {
-        _runClientCommand(command);
-        return true;
-      }
+    // Before attachments are prepared: an app-owned command never reaches
+    // the agent, and its attachments stay in the draft for the next prompt.
+    if (_clientCommandForDraft() case final command?) {
+      _runClientCommand(command);
+      return true;
     }
 
     final snapshotText = _text.trim();

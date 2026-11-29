@@ -1279,45 +1279,55 @@ class AcpSessionManager {
       );
     }
 
-    final workingDirectory = await _resolveWorkingDirectory(
-      key.hostId,
-      cwd == null || cwd.trim().isEmpty ? state.cwd : cwd,
-    );
-    if (workingDirectory.error case final error?) {
-      return AcpSessionLaunchFailed(key, error);
-    }
-    final workspace = await _resolveWorkspace(
-      key.hostId,
-      cwd: workingDirectory.value!,
-      options: AcpSessionWorkspaceOptions(
-        mcpServerIds: current._workspace.mcpServerIds,
-        additionalDirectories:
-            additionalDirectories ?? current._workspace.additionalDirectories,
-      ),
-    );
-    if (workspace.error case final error?) {
-      return AcpSessionLaunchFailed(key, error);
-    }
-    if (!identical(_controllers[key.value], current)) {
-      return AcpSessionLaunchFailed(key, _untrackedSessionError);
-    }
+    // Reserved from here, in the same turn as the idle check: prompts do not
+    // go through the lifecycle queue, so one sent during the awaits below
+    // would start a turn the handoff then cuts off.
+    current._replacementSessionId = acpSessionId;
+    AcpSessionLaunchResult result;
+    try {
+      final workingDirectory = await _resolveWorkingDirectory(
+        key.hostId,
+        cwd == null || cwd.trim().isEmpty ? state.cwd : cwd,
+      );
+      if (workingDirectory.error case final error?) {
+        return AcpSessionLaunchFailed(key, error);
+      }
+      final workspace = await _resolveWorkspace(
+        key.hostId,
+        cwd: workingDirectory.value!,
+        options: AcpSessionWorkspaceOptions(
+          mcpServerIds: current._workspace.mcpServerIds,
+          additionalDirectories:
+              additionalDirectories ?? current._workspace.additionalDirectories,
+        ),
+      );
+      if (workspace.error case final error?) {
+        return AcpSessionLaunchFailed(key, error);
+      }
+      if (!identical(_controllers[key.value], current)) {
+        return AcpSessionLaunchFailed(key, _untrackedSessionError);
+      }
 
-    final result = await _attachAndOpen(
-      hostId: key.hostId,
-      launch: _ResolvedLaunch(
-        providerId: key.providerId,
-        label: current._providerLabel,
-        argv: current._launchArgv,
-      ),
-      bridgeId: key.bridgeId,
-      cwd: workingDirectory.value!,
-      existingSessionId: acpSessionId,
-      confirmInstall: null,
-      autoApprovePermissions: current._autoApprovePermissions,
-      workspace: workspace.value!,
-      replacing: current,
-      loadStoredSession: true,
-    );
+      result = await _attachAndOpen(
+        hostId: key.hostId,
+        launch: _ResolvedLaunch(
+          providerId: key.providerId,
+          label: current._providerLabel,
+          argv: current._launchArgv,
+        ),
+        bridgeId: key.bridgeId,
+        cwd: workingDirectory.value!,
+        existingSessionId: acpSessionId,
+        confirmInstall: null,
+        autoApprovePermissions: current._autoApprovePermissions,
+        workspace: workspace.value!,
+        replacing: current,
+        loadStoredSession: true,
+      );
+    } finally {
+      // After a failed load this session takes prompts again.
+      current._endReplacement();
+    }
     if (result case AcpSessionLaunchStarted(key: final resumedKey)) {
       final resumed = _controllers[resumedKey.value];
       final hint = title?.trim();
@@ -1329,15 +1339,18 @@ class AcpSessionManager {
         await _recordRecent(resumed.state);
       }
       // The replaced conversation has no view left. Drop its pending
-      // requests, and let an agent that can close sessions free it.
+      // requests, and let an agent that can close sessions free it. The
+      // close is written to the connection now, ahead of any later load of
+      // the same session, but its answer is not awaited: the caller still
+      // holds the replaced key and must not wait on an optional request.
       await current.attachment.capabilityService?.closeSession(
         key.acpSessionId,
       );
-      try {
-        await current.closeRemoteSession();
-      } on Object {
-        // Best effort: the stored session is loaded either way.
-      }
+      unawaited(
+        current.closeRemoteSession().catchError((Object _) {
+          // Best effort: the stored session is loaded either way.
+        }),
+      );
       _diagnostics.info(
         'acp.manager',
         'session_resumed_in_place',
@@ -2511,6 +2524,29 @@ class _SessionController {
   /// Whether prompts are waiting behind the active turn.
   bool get hasQueuedPrompts => _promptQueue.isNotEmpty;
 
+  /// The stored session being loaded to replace this one in place, if any.
+  ///
+  /// While it is set this session takes no new prompt, since a turn started
+  /// now would be cut off when the replacement takes over. It also shows the
+  /// requests the loading session raises: the load cannot finish until the
+  /// user answers them, and this is the chat on screen.
+  String? _replacementSessionId;
+
+  void _endReplacement() {
+    if (_replacementSessionId == null) return;
+    _replacementSessionId = null;
+    if (_disposed) return;
+    // Drop the requests borrowed from the session that did not take over.
+    _onCapabilityRequestsChanged(
+      attachment.capabilityService?.registry.requests ??
+          const <cap.AcpPendingClientRequest>[],
+    );
+  }
+
+  bool _showsRequestsFor(String? sessionId) =>
+      sessionId == _key.acpSessionId ||
+      (sessionId != null && sessionId == _replacementSessionId);
+
   /// Updates who holds this read-only session's input, keeping whether this
   /// device lost it.
   void refreshRemoteWriter(MonkeyMuxAcpLeaseHolder holder) {
@@ -3616,7 +3652,7 @@ class _SessionController {
     final writes = <AcpPendingWrite>[];
     final pendingPermissionKeys = <String>{};
     for (final request in requests) {
-      if (request.sessionId != _key.acpSessionId) continue;
+      if (!_showsRequestsFor(request.sessionId)) continue;
       switch (request) {
         case cap.AcpPendingPermission(:final permission):
           final toolCall = permission.toolCall;
@@ -3705,7 +3741,7 @@ class _SessionController {
   ) => [
     for (final request in requests)
       if (request is cap.AcpPendingElicitation &&
-          (request.isRequestScoped || request.sessionId == _key.acpSessionId))
+          (request.isRequestScoped || _showsRequestsFor(request.sessionId)))
         AcpSessionElicitation(
           requestKey: request.id,
           request: request.elicitation,
@@ -3797,7 +3833,7 @@ class _SessionController {
   }
 
   Future<AcpPromptResult> prompt(List<AcpContentBlock> content) {
-    if (_disposed) {
+    if (_disposed || _replacementSessionId != null) {
       return Future<AcpPromptResult>.error(const AcpPromptNotSentException());
     }
     // A send that finished preparing after another device took the input

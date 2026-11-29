@@ -1465,9 +1465,31 @@ void main() {
       expect(request.acpSessionId, 'stored-1');
       expect(request.cwd, '/home/dev/other');
       expect(request.title, 'Fix the flaky parser test');
+      // Its own directories, not the open chat's: none here, passed as such.
+      expect(request.additionalDirectories, isEmpty);
       // The current chat stays up, saying what is loading.
       expect(find.text('loading Fix the flaky parser test'), findsOneWidget);
       expect(changed, isEmpty);
+      // Nothing can be sent to the session being replaced.
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(AcpComposer),
+          matching: find.byType(TextField),
+        ),
+        'too early',
+      );
+      await tester.pump();
+      expect(
+        tester
+            .widget<IconButton>(
+              find.ancestor(
+                of: find.byTooltip('Send'),
+                matching: find.byType(IconButton),
+              ),
+            )
+            .onPressed,
+        isNull,
+      );
 
       manager.resumeInPlaceGate!.complete();
       await tester.pumpAndSettle();

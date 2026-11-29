@@ -2427,19 +2427,24 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           ? 'session'
           : title,
     );
+    // A prompt sent now would go to the session being replaced.
+    _composer.sendingPaused = true;
     AcpSessionLaunchResult result;
     try {
       result = await manager.resumeSessionInPlace(
         _key,
         acpSessionId: selected.sessionId,
         cwd: selected.workingDirectory,
-        additionalDirectories: selected.additionalDirectories.isEmpty
-            ? null
-            : selected.additionalDirectories,
+        // The picked session's own directories, even when it has none: it
+        // must not inherit the folders shared with the chat it replaces.
+        additionalDirectories: selected.additionalDirectories,
         title: title,
       );
     } finally {
-      if (mounted) setState(() => _resumingSessionTitle = null);
+      if (mounted) {
+        _composer.sendingPaused = false;
+        setState(() => _resumingSessionTitle = null);
+      }
     }
     if (!mounted) return;
     switch (result) {
@@ -3062,11 +3067,8 @@ class _ResumeProgressBar extends StatelessWidget {
           ),
           child: Row(
             children: [
-              const SizedBox(
-                width: 14,
-                height: 14,
-                child: CircularProgressIndicator.adaptive(strokeWidth: 2),
-              ),
+              // The brand's loading mark; it holds still under reduced motion.
+              const CursorBlock(size: 12),
               const SizedBox(width: FluttyTheme.spacingSm),
               Expanded(
                 child: Text(
