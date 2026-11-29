@@ -5014,8 +5014,30 @@ function json_string(line, key,    marker, pos, rest, value, escaped, i, ch) {
   for (i = 1; i <= length(rest); i++) {
     ch = substr(rest, i, 1)
     if (escaped) {
-      if (ch == "t" || ch == "n" || ch == "r") {
+      if (ch == "t" || ch == "n" || ch == "r" || ch == "b" || ch == "f") {
         value = value " "
+      } else if (ch == "u" && i + 4 <= length(rest)) {
+        unicode = tolower(substr(rest, i + 1, 4))
+        if (unicode == "002f") {
+          value = value "/"
+        } else if (unicode == "0009" || unicode == "000a" ||
+                   unicode == "000b" || unicode == "000c" ||
+                   unicode == "000d" || unicode == "0020" ||
+                   unicode == "0085" || unicode == "00a0" ||
+                   unicode == "1680" || unicode == "2000" ||
+                   unicode == "2001" || unicode == "2002" ||
+                   unicode == "2003" || unicode == "2004" ||
+                   unicode == "2005" || unicode == "2006" ||
+                   unicode == "2007" || unicode == "2008" ||
+                   unicode == "2009" || unicode == "200a" ||
+                   unicode == "2028" || unicode == "2029" ||
+                   unicode == "202f" || unicode == "205f" ||
+                   unicode == "3000") {
+          value = value " "
+        } else {
+          value = value "u" unicode
+        }
+        i += 4
       } else {
         value = value ch
       }

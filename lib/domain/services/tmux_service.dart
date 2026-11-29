@@ -4902,21 +4902,88 @@ flutty_codex_recent_session_match() {
 flutty_antigravity_session_title() {
   session_id=\$1
   [ -n "\$session_id" ] || return 0
-  title=
   annotation_file="\$home/.gemini/antigravity-cli/annotations/\${session_id}.pbtxt"
   title=\$(flutty_antigravity_annotation_title "\$annotation_file")
   if [ -n "\$title" ]; then
     printf '%s\\n' "\$title"
     return 0
   fi
-  if [ -z "\$title" ] && [ -r "\$home/.gemini/antigravity-cli/history.jsonl" ]; then
-    title=\$(grep -F "\\"conversationId\\":\\"\$session_id\\"" "\$home/.gemini/antigravity-cli/history.jsonl" 2>/dev/null |
-      grep '"display"' | grep -v '"display":"/' | head -n 1 | flutty_json_string_field_from_stdin display)
+  title=\$(flutty_antigravity_first_prompt_title "\$session_id")
+  if [ -n "\$title" ]; then
+    printf '%s\\n' "\$title"
+    return 0
   fi
-  if [ -z "\$title" ]; then
-    title="\$session_id"
-  fi
-  flutty_clean_session_title "\$title"
+  flutty_clean_session_title "\$session_id"
+}
+flutty_antigravity_first_prompt_title() {
+  session_id=\$1
+  case "\$session_id" in ''|*[!A-Za-z0-9._-]*) return 0 ;; esac
+  history_file="\$home/.gemini/antigravity-cli/history.jsonl"
+  [ -r "\$history_file" ] || return 0
+  raw_title=\$(awk -v wanted="\$session_id" '
+BEGIN {
+  quote = sprintf("%c", 34)
+  slash = sprintf("%c", 92)
+}
+function json_string(line, key,    marker, pos, rest, value, escaped, i, ch) {
+  marker = quote key quote
+  pos = index(line, marker)
+  if (!pos) return ""
+  rest = substr(line, pos + length(marker))
+  sub(/^[[:space:]]*:[[:space:]]*"/, "", rest)
+  value = ""
+  escaped = 0
+  for (i = 1; i <= length(rest); i++) {
+    ch = substr(rest, i, 1)
+    if (escaped) {
+      if (ch == "t" || ch == "n" || ch == "r" || ch == "b" || ch == "f") {
+        value = value " "
+      } else if (ch == "u" && i + 4 <= length(rest)) {
+        unicode = tolower(substr(rest, i + 1, 4))
+        if (unicode == "002f") {
+          value = value "/"
+        } else if (unicode == "0009" || unicode == "000a" ||
+                   unicode == "000b" || unicode == "000c" ||
+                   unicode == "000d" || unicode == "0020" ||
+                   unicode == "0085" || unicode == "00a0" ||
+                   unicode == "1680" || unicode == "2000" ||
+                   unicode == "2001" || unicode == "2002" ||
+                   unicode == "2003" || unicode == "2004" ||
+                   unicode == "2005" || unicode == "2006" ||
+                   unicode == "2007" || unicode == "2008" ||
+                   unicode == "2009" || unicode == "200a" ||
+                   unicode == "2028" || unicode == "2029" ||
+                   unicode == "202f" || unicode == "205f" ||
+                   unicode == "3000") {
+          value = value " "
+        } else {
+          value = value "u" unicode
+        }
+        i += 4
+      } else {
+        value = value ch
+      }
+      escaped = 0
+    } else if (ch == slash) {
+      escaped = 1
+    } else if (ch == quote) {
+      return value
+    } else {
+      value = value ch
+    }
+  }
+  return ""
+}
+{
+  if (json_string(\$0, "conversationId") != wanted) next
+  display = json_string(\$0, "display")
+  sub(/^[[:space:]]+/, "", display)
+  sub(/[[:space:]]+\$/, "", display)
+  if (display == "" || substr(display, 1, 1) == "/") next
+  print \$0
+  exit
+}' "\$history_file" 2>/dev/null | flutty_json_string_field_from_stdin display)
+  flutty_clean_session_title "\$raw_title"
 }
 flutty_antigravity_recent_session_match() {
   process_cwd=\$1

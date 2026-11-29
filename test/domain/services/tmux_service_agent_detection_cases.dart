@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -526,9 +527,14 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
         ]);
         expect(chmod.exitCode, 0, reason: chmod.stderr as String?);
         await File('$root/history.jsonl').writeAsString(
-          '{"display":"/model","conversationId":"$conversation"}\n'
-          '{"display":"Fix the flaky CI job","conversationId":"$conversation"}\n'
-          '{"display":"Continue","conversationId":"$conversation"}\n',
+          [
+            for (final display in ['/model', ' /model', '\t/model', '   '])
+              jsonEncode({'display': display, 'conversationId': conversation}),
+            '{"display":"\\u0020/model","conversationId":"$conversation"}',
+            '{"display":"\\u002fmodel","conversationId":"$conversation"}',
+            for (final display in ['Fix the flaky CI job', 'Continue'])
+              jsonEncode({'display': display, 'conversationId': conversation}),
+          ].join('\n'),
         );
 
         final command = buildAgentActiveSessionMetadataCommand(const {42});
