@@ -2360,6 +2360,69 @@ void main() {
     expect(findTooltip('Jump to latest'), findsOneWidget);
   });
 
+  testWidgets('a native window remounted on a top target keeps it through '
+      'the keyboard', (tester) async {
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(
+          timeline: AcpTimeline(
+            entries: [
+              for (var index = 0; index < 40; index++)
+                AcpMessageEntry(
+                  order: index,
+                  role: AcpMessageRole.agent,
+                  messageId: 'top-$index',
+                  content: [AcpTextContent('Top response $index ' * 5)],
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+    final inset = ValueNotifier<double>(0);
+    addTearDown(inset.dispose);
+    AcpChatScrollState? retained;
+    Widget chat() => _wrap(
+      manager,
+      embedded: true,
+      keyboardInset: inset,
+      initialScrollState: retained,
+      onScrollChanged: (_, state) => retained = state,
+    );
+    ScrollPosition position() => tester
+        .state<ScrollableState>(
+          find
+              .descendant(
+                of: find.byType(AcpMessageThread),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        )
+        .position;
+    await tester.pumpWidget(chat());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.drag(find.byType(AcpMessageThread), const Offset(0, 300));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(findTooltip('Scroll to top'));
+    await tester.pumpAndSettle();
+    expect(position().pixels, closeTo(position().minScrollExtent, 1));
+    expect(retained?.targetAtTop, isTrue);
+
+    // Switching native windows unmounts the chat; coming back restores it.
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    await tester.pumpWidget(chat());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    final top = position().pixels;
+    expect(top, closeTo(position().minScrollExtent, 1));
+
+    inset.value = 300;
+    await tester.pump();
+    expect(position().pixels, closeTo(top, 0.5));
+  });
+
   testWidgets('remote selection adds a visible composer attachment', (
     tester,
   ) async {
