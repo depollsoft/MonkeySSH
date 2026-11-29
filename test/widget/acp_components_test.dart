@@ -2,6 +2,7 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ui' show Tristate;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -22,6 +23,7 @@ import 'package:monkeyssh/presentation/widgets/acp_markdown.dart';
 import 'package:monkeyssh/presentation/widgets/acp_resource_chip.dart';
 import 'package:monkeyssh/presentation/widgets/acp_thought.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
+import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
 
 import 'acp_attachment_strip_cases.dart';
 import 'acp_concurrency_choice_cases.dart';
@@ -101,15 +103,16 @@ void main() {
     tearDown(() => FluttyTheme.debugUseSystemFonts = false);
 
     group('AcpToolCallView', () {
-      testWidgets('renders every status with an icon and label', (
+      testWidgets('renders every status with compact icon and semantics', (
         tester,
       ) async {
-        const expectations = {
-          AcpToolStatus.pending: ('Pending', Icons.schedule),
-          AcpToolStatus.running: ('Running', Icons.sync),
-          AcpToolStatus.completed: ('Completed', Icons.check_circle_outline),
-          AcpToolStatus.failed: ('Failed', Icons.error_outline),
-          AcpToolStatus.cancelled: ('Cancelled', Icons.cancel_outlined),
+        final semantics = tester.ensureSemantics();
+        final expectations = <AcpToolStatus, (String?, IconData?, bool)>{
+          AcpToolStatus.pending: ('pending', Icons.schedule, false),
+          AcpToolStatus.running: ('running', null, true),
+          AcpToolStatus.completed: (null, Icons.check_rounded, false),
+          AcpToolStatus.failed: ('failed', Icons.error_outline, false),
+          AcpToolStatus.cancelled: ('cancelled', Icons.cancel_outlined, false),
         };
         for (final entry in expectations.entries) {
           await tester.pumpWidget(
@@ -124,17 +127,127 @@ void main() {
             ),
           );
           await tester.pump();
-          expect(find.text(entry.value.$1), findsOneWidget);
-          expect(find.byIcon(entry.value.$2), findsOneWidget);
-          final height = tester.getSize(find.byType(AcpToolCallView)).height;
-          if (entry.key == AcpToolStatus.pending ||
-              entry.key == AcpToolStatus.running) {
-            expect(find.textContaining('result: …'), findsOneWidget);
-            expect(height, greaterThan(44));
+          final (label, icon, usesCursor) = entry.value;
+          if (label != null) {
+            expect(find.text(label), findsOneWidget);
           } else {
-            expect(height, closeTo(44, 0.1));
+            expect(find.text('Completed'), findsNothing);
+            expect(find.text('completed'), findsNothing);
           }
+          if (icon != null) {
+            expect(find.byIcon(icon), findsOneWidget);
+          }
+          expect(
+            find.byType(CursorBlock),
+            usesCursor ? findsOneWidget : findsNothing,
+          );
+          // Active calls without output/terminal/diffs stay collapsed.
+          expect(find.textContaining('result: …'), findsNothing);
+          expect(
+            tester.getSize(find.byType(AcpToolCallView)).height,
+            closeTo(44, 0.1),
+          );
+          expect(
+            tester.getSemantics(find.byType(AcpToolCallView)).label,
+            contains('Run tests, ${entry.key.label}'),
+          );
         }
+        semantics.dispose();
+      });
+
+      testWidgets('exposes conditional button/tap/expanded semantics', (
+        tester,
+      ) async {
+        final semantics = tester.ensureSemantics();
+        await tester.pumpWidget(
+          wrap(
+            AcpToolCallView(
+              toolCall: AcpToolCall(
+                id: 'expandable',
+                title: 'Read file',
+                status: AcpToolStatus.completed,
+                rawInput: 'path: pubspec.yaml',
+                rawOutput: 'name: monkeyssh',
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(
+          tester.getSemantics(find.byType(AcpToolCallView)),
+          isSemantics(isButton: true, isExpanded: false, hasTapAction: true),
+        );
+        expect(find.textContaining('name: monkeyssh'), findsNothing);
+
+        final expandableNode = find.semantics.byLabel(
+          'Read file, pubspec.yaml, Completed',
+        );
+        tester.semantics.tap(expandableNode);
+        await tester.pump();
+        expect(find.textContaining('name: monkeyssh'), findsOneWidget);
+        expect(
+          tester.getSemantics(find.byType(AcpToolCallView)),
+          isSemantics(isButton: true, isExpanded: true, hasTapAction: true),
+        );
+
+        tester.semantics.tap(expandableNode);
+        await tester.pump();
+        expect(find.textContaining('name: monkeyssh'), findsNothing);
+        expect(
+          tester.getSemantics(find.byType(AcpToolCallView)),
+          isSemantics(isButton: true, isExpanded: false, hasTapAction: true),
+        );
+
+        await tester.pumpWidget(
+          wrap(
+            AcpToolCallView(
+              toolCall: AcpToolCall(
+                id: 'diff-semantics',
+                title: 'Edit file',
+                kind: AcpToolKind.edit,
+                status: AcpToolStatus.completed,
+                diffs: const [
+                  AcpDiff(
+                    path: 'lib/a.dart',
+                    unifiedDiff: '@@ -1 +1,2 @@\n-old\n+new1\n+new2',
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(
+          tester.getSemantics(find.byType(AcpToolCallView)).label,
+          'Edit file, lib/a.dart, +2 -1, Completed',
+        );
+
+        await tester.pumpWidget(
+          wrap(
+            AcpToolCallView(
+              toolCall: AcpToolCall(
+                id: 'no-details',
+                title: 'Ping server',
+                status: AcpToolStatus.completed,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        final noDetailsSemantics = tester.getSemantics(
+          find.byType(AcpToolCallView),
+        );
+        expect(
+          noDetailsSemantics,
+          isSemantics(isButton: false, hasTapAction: false),
+        );
+        expect(
+          noDetailsSemantics.getSemanticsData().flagsCollection.isExpanded,
+          Tristate.none,
+        );
+        semantics.dispose();
       });
 
       testWidgets('expands to show input and output', (tester) async {
@@ -152,10 +265,14 @@ void main() {
           ),
         );
         await tester.pump();
-        // Collapsed initially.
+        // Collapsed initially with single-line target preview.
+        expect(
+          find.textContaining('pubspec.yaml', findRichText: true),
+          findsOneWidget,
+        );
         expect(find.textContaining('input:'), findsNothing);
 
-        await tester.tap(find.text('Read file'));
+        await tester.tap(find.textContaining('Read file', findRichText: true));
         await tester.pump();
         expect(
           find.textContaining(
@@ -166,7 +283,7 @@ void main() {
       });
 
       testWidgets(
-        'streams active calls and collapses each one as it finishes',
+        'auto-expands only when output arrives and collapses when finished',
         (tester) async {
           Widget build(AcpToolStatus firstStatus, {String? firstOutput}) =>
               wrap(
@@ -196,33 +313,39 @@ void main() {
               );
 
           await tester.pumpWidget(build(AcpToolStatus.running));
-          // Active tools show a compact header preview plus their expanded payload.
-          expect(find.textContaining('query: TODO'), findsNWidgets(2));
+          // Active tools without output stay collapsed with compact previews.
           expect(
-            find.textContaining('command: flutter test'),
-            findsNWidgets(2),
+            find.textContaining('TODO', findRichText: true),
+            findsOneWidget,
           );
-          expect(find.textContaining('result: …'), findsNWidgets(2));
+          expect(
+            find.textContaining('flutter test', findRichText: true),
+            findsOneWidget,
+          );
+          expect(find.textContaining('result: …'), findsNothing);
+          expect(find.byType(CursorBlock), findsNWidgets(2));
 
           await tester.pumpWidget(
             build(AcpToolStatus.running, firstOutput: 'matches: 3'),
           );
           await tester.pump();
           expect(find.textContaining('matches: 3'), findsOneWidget);
-          expect(find.textContaining('result: …'), findsOneWidget);
+          expect(find.textContaining('result: …'), findsNothing);
 
           await tester.pumpWidget(
             build(AcpToolStatus.completed, firstOutput: 'matches: 3'),
           );
           await tester.pump();
           expect(find.textContaining('matches: 3'), findsNothing);
-          expect(find.textContaining('query: TODO'), findsOneWidget);
           expect(
-            find.textContaining('command: flutter test'),
-            findsNWidgets(2),
+            find.textContaining('TODO', findRichText: true),
+            findsOneWidget,
           );
+          expect(find.byType(CursorBlock), findsOneWidget);
 
-          await tester.tap(find.text('Search files'));
+          await tester.tap(
+            find.textContaining('Search files', findRichText: true),
+          );
           await tester.pump();
           expect(find.textContaining('matches: 3'), findsOneWidget);
         },
@@ -257,6 +380,7 @@ void main() {
         expect(streamText, startsWith('result:\n  …'));
         expect(streamText, contains('line 199'));
         expect(streamText, isNot(contains('line 0 ')));
+        expect(streamText, isNot(contains('line 180 ')));
       });
 
       testWidgets('renders locations and fires open callback', (tester) async {
@@ -278,12 +402,59 @@ void main() {
           ),
         );
         await tester.pump();
-        // The collapsed-density preview and expanded location row share the
-        // same useful target text; the latter remains independently tappable.
-        expect(find.text('lib/main.dart:42'), findsNWidgets(2));
-        await tester.tap(find.text('lib/main.dart:42').last);
+        // The single-line header preview and expanded location row share the
+        // target text; the expanded row remains independently tappable.
+        expect(
+          find.textContaining('lib/main.dart:42', findRichText: true),
+          findsNWidgets(2),
+        );
+        await tester.tap(find.text('lib/main.dart:42'));
         expect(opened?.path, 'lib/main.dart');
         expect(opened?.line, 42);
+      });
+
+      testWidgets('shows diff tally and respects grouped mode', (tester) async {
+        await tester.pumpWidget(
+          wrap(
+            AcpToolCallView(
+              toolCall: AcpToolCall(
+                id: 'diff-1',
+                title: 'Edit file',
+                kind: AcpToolKind.edit,
+                status: AcpToolStatus.completed,
+                diffs: const [
+                  AcpDiff(
+                    path: 'lib/a.dart',
+                    unifiedDiff: '@@ -1 +1,2 @@\n-old\n+new1\n+new2',
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(find.text('+2 -1'), findsOneWidget);
+        expect(find.byType(DecoratedBox), findsOneWidget);
+
+        await tester.pumpWidget(
+          wrap(
+            AcpToolCallView(
+              grouped: true,
+              autoExpandWhenActive: false,
+              toolCall: AcpToolCall(
+                id: 'run-1',
+                title: 'Run tests',
+                kind: AcpToolKind.execute,
+                status: AcpToolStatus.running,
+                rawOutput: 'pass',
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(find.byType(CursorBlock), findsNothing);
+        expect(find.byIcon(Icons.sync), findsOneWidget);
+        expect(find.textContaining('pass'), findsNothing);
       });
 
       testWidgets('keeps YAML list output monospaced instead of Markdown', (

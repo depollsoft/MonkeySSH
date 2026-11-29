@@ -71,7 +71,7 @@ void main() {
 
     final paragraphs = [
       tester.renderObject<RenderParagraph>(find.textContaining('gh pr').first),
-      tester.renderObject<RenderParagraph>(find.textContaining('command: gh')),
+      tester.renderObject<RenderParagraph>(find.textContaining('--watch')),
     ];
     for (final paragraph in paragraphs) {
       expect(paragraph.didExceedMaxLines, isTrue);

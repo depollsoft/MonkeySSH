@@ -16,6 +16,7 @@ import 'package:monkeyssh/presentation/widgets/acp_plan.dart';
 import 'package:monkeyssh/presentation/widgets/acp_resource_chip.dart';
 import 'package:monkeyssh/presentation/widgets/acp_status_entry.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
+import 'package:monkeyssh/presentation/widgets/acp_tool_call_group.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
 import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
 
@@ -1708,5 +1709,157 @@ void main() {
     );
     expect(statusSemantics.label, contains('Failed'));
     handle.dispose();
+  });
+
+  testWidgets('groups consecutive tool calls into a collapsible summary', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      wrap(
+        AcpMessageThread(
+          entries: [
+            AcpToolCallEntry(
+              id: 't1',
+              toolCall: AcpToolCall(
+                id: 't1',
+                title: 'Read a.dart',
+                kind: AcpToolKind.read,
+                status: AcpToolStatus.completed,
+                locations: const [AcpToolLocation(path: 'lib/a.dart')],
+                rawOutput: 'alpha output',
+              ),
+            ),
+            AcpToolCallEntry(
+              id: 't2',
+              toolCall: AcpToolCall(
+                id: 't2',
+                title: 'Read b.dart',
+                kind: AcpToolKind.read,
+                status: AcpToolStatus.completed,
+                locations: const [AcpToolLocation(path: 'lib/b.dart')],
+                rawOutput: 'beta output',
+              ),
+            ),
+            AcpToolCallEntry(
+              id: 't3',
+              toolCall: AcpToolCall(
+                id: 't3',
+                title: 'Read c.dart',
+                kind: AcpToolKind.read,
+                status: AcpToolStatus.completed,
+                locations: const [AcpToolLocation(path: 'lib/c.dart')],
+                rawOutput: 'gamma output',
+              ),
+            ),
+            AcpToolCallEntry(
+              id: 't4',
+              toolCall: AcpToolCall(
+                id: 't4',
+                title: 'Read d.dart',
+                kind: AcpToolKind.read,
+                status: AcpToolStatus.completed,
+                locations: const [AcpToolLocation(path: 'lib/d.dart')],
+                rawOutput: 'delta output',
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.byType(AcpToolCallGroupView), findsOneWidget);
+    expect(find.byType(AcpToolCallView), findsNothing);
+    expect(find.textContaining('4 reads', findRichText: true), findsOneWidget);
+    final collapsedHeight = tester
+        .getSize(find.byType(AcpToolCallGroupView))
+        .height;
+    expect(collapsedHeight, lessThan(80));
+
+    await tester.tap(find.byKey(const ValueKey('acp-tool-group-header')));
+    await tester.pumpAndSettle();
+    expect(find.byType(AcpToolCallView), findsNWidgets(4));
+
+    await tester.tap(find.text('Read b.dart', findRichText: true));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('beta output', findRichText: true),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('keeps standalone, image, and subagent launch tools ungrouped', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      wrap(
+        AcpMessageThread(
+          entries: [
+            AcpToolCallEntry(
+              id: 'solo',
+              toolCall: AcpToolCall(
+                id: 'solo',
+                title: 'Solo read',
+                kind: AcpToolKind.read,
+                status: AcpToolStatus.completed,
+              ),
+            ),
+            const AcpAssistantMessageEntry(id: 'msg', markdown: 'Between'),
+            AcpToolCallEntry(
+              id: 'img',
+              toolCall: AcpToolCall(
+                id: 'img',
+                title: 'Screenshot',
+                status: AcpToolStatus.completed,
+                images: [AcpImageContent(bytes: _pngBytes)],
+              ),
+            ),
+            AcpToolCallEntry(
+              id: 'launch',
+              isSubagent: true,
+              toolCall: AcpToolCall(
+                id: 'launch',
+                title: 'Delegate task',
+                status: AcpToolStatus.completed,
+              ),
+            ),
+            AcpSubagentTranscriptEntry(
+              id: 'subagent-launch',
+              launchToolCallId: 'launch',
+              entries: [
+                AcpToolCallEntry(
+                  id: 'sub-1',
+                  parentToolCallId: 'launch',
+                  toolCall: AcpToolCall(
+                    id: 'sub-1',
+                    title: 'Sub read 1',
+                    kind: AcpToolKind.read,
+                    status: AcpToolStatus.completed,
+                  ),
+                ),
+                AcpToolCallEntry(
+                  id: 'sub-2',
+                  parentToolCallId: 'launch',
+                  toolCall: AcpToolCall(
+                    id: 'sub-2',
+                    title: 'Sub read 2',
+                    kind: AcpToolKind.read,
+                    status: AcpToolStatus.completed,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.text('Solo read', findRichText: true), findsOneWidget);
+    expect(find.text('Screenshot', findRichText: true), findsOneWidget);
+    expect(find.text('Delegate task', findRichText: true), findsOneWidget);
+    expect(find.byType(AcpToolCallView), findsNWidgets(3));
+    expect(find.byType(AcpToolCallGroupView), findsOneWidget);
+    expect(find.textContaining('2 reads', findRichText: true), findsOneWidget);
   });
 }
