@@ -4,6 +4,7 @@ library;
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 import 'package:mime/mime.dart';
 
@@ -215,6 +216,8 @@ class AcpComposerController extends ChangeNotifier {
   final AcpAttachmentUploader? Function()? _uploaderBuilder;
 
   AcpSessionState? _session;
+  List<AcpAvailableCommand> _clientCommands = const <AcpAvailableCommand>[];
+  void Function(AcpAvailableCommand command)? _onClientCommand;
   var _text = '';
   var _caret = 0;
   final List<AcpComposerAttachment> _attachments = <AcpComposerAttachment>[];
@@ -603,9 +606,54 @@ class AcpComposerController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Inserts [command] for the active leading slash token.
+  /// Sets the commands this app runs itself, such as `/resume`.
+  ///
+  /// They are offered in the slash picker ahead of the agent's own commands
+  /// and replace an agent command with the same name. Choosing one, or
+  /// sending a draft that starts with one, calls [onRun] and never reaches
+  /// the agent.
+  void setClientCommands(
+    List<AcpAvailableCommand> commands,
+    void Function(AcpAvailableCommand command) onRun,
+  ) {
+    _onClientCommand = onRun;
+    if (const ListEquality<String>().equals(
+      [for (final command in _clientCommands) command.name],
+      [for (final command in commands) command.name],
+    )) {
+      return;
+    }
+    _clientCommands = List<AcpAvailableCommand>.unmodifiable(commands);
+    if (_disposed) return;
+    _recomputeSlash();
+    notifyListeners();
+  }
+
+  /// The client command the draft's leading `/token` names, if any.
+  AcpAvailableCommand? _clientCommandForDraft() {
+    final text = _text.trimLeft();
+    if (!text.startsWith('/')) return null;
+    final end = text.indexOf(RegExp(r'\s'));
+    final name = text.substring(1, end < 0 ? text.length : end);
+    return _clientCommands.where((command) => command.name == name).firstOrNull;
+  }
+
+  void _runClientCommand(AcpAvailableCommand command) {
+    _text = '';
+    _caret = 0;
+    _recomputeSlash();
+    notifyListeners();
+    _onClientCommand?.call(command);
+  }
+
+  /// Inserts [command] for the active leading slash token, or runs it when
+  /// it is one of this app's own commands.
   void selectSlashCommand(AcpAvailableCommand command) {
     if (!isEditable) {
+      return;
+    }
+    if (_clientCommands.contains(command)) {
+      _runClientCommand(command);
       return;
     }
     final insertion = applySlashCommand(fullText: _text, command: command);
@@ -642,6 +690,12 @@ class AcpComposerController extends ChangeNotifier {
   Future<bool> send() async {
     if (!canSend) {
       return false;
+    }
+    if (_attachments.isEmpty) {
+      if (_clientCommandForDraft() case final command?) {
+        _runClientCommand(command);
+        return true;
+      }
     }
 
     final snapshotText = _text.trim();
@@ -1109,10 +1163,13 @@ class AcpComposerController extends ChangeNotifier {
       _slashCommands = const <AcpAvailableCommand>[];
       return;
     }
-    _slashCommands = matchSlashCommands(
-      query.query,
-      _session?.availableCommands ?? const <AcpAvailableCommand>[],
-    );
+    final clientNames = {for (final command in _clientCommands) command.name};
+    _slashCommands = matchSlashCommands(query.query, [
+      ..._clientCommands,
+      for (final command
+          in _session?.availableCommands ?? const <AcpAvailableCommand>[])
+        if (!clientNames.contains(command.name)) command,
+    ]);
   }
 
   void _setError(AcpComposerError error) {

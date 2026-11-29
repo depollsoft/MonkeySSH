@@ -1160,6 +1160,192 @@ class AcpSessionManager {
     return controller.fork();
   });
 
+  /// Lists stored sessions that [key]'s running agent reports, newest first.
+  ///
+  /// The agent answers from its own store, so every id is one it can load.
+  /// Sessions for [cwd] are preferred; when the agent knows none there, all
+  /// of its sessions are listed. Reads at most [max] sessions.
+  ///
+  /// Throws [AcpUnsupportedCapabilityException] when the agent does not list
+  /// sessions, and [StateError] when the session is not attached.
+  Future<List<AcpSessionInfo>> listStoredSessions(
+    AcpSessionKey key, {
+    required int max,
+    String? cwd,
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    final controller = _controllers[key.value];
+    if (controller == null || !controller.state.isLive) {
+      throw StateError('Session is not attached.');
+    }
+    final client = controller.attachment.client;
+    Future<List<AcpSessionInfo>> read(String? scope) async {
+      final sessions = <AcpSessionInfo>[];
+      final seen = <String>{};
+      String? cursor;
+      // Bounded so a provider that keeps returning a cursor cannot loop.
+      for (var page = 0; page < _maxStoredSessionPages; page++) {
+        final result = await client.listSessions(
+          cwd: scope,
+          cursor: cursor,
+          timeout: timeout,
+        );
+        for (final session in result.sessions) {
+          if (seen.add(session.sessionId)) sessions.add(session);
+        }
+        cursor = result.nextCursor;
+        if (cursor == null || cursor.isEmpty || sessions.length >= max) break;
+      }
+      return sessions;
+    }
+
+    final scope = cwd?.trim();
+    var sessions = scope == null || scope.isEmpty
+        ? const <AcpSessionInfo>[]
+        : await read(scope);
+    if (sessions.isEmpty) sessions = await read(null);
+    return sessions.take(max).toList(growable: false);
+  }
+
+  static const _maxStoredSessionPages = 8;
+
+  /// Replaces [key]'s conversation with stored session [acpSessionId], on the
+  /// same bridge and agent process.
+  ///
+  /// The current conversation stays on screen until the stored one has
+  /// loaded; a failed load leaves it untouched. When the stored session is
+  /// already open in another bridge, that one is selected instead of loading
+  /// it a second time. The live-session count does not change, so this never
+  /// runs into the concurrency limit.
+  ///
+  /// [cwd] and [additionalDirectories] are the stored session's own folders;
+  /// without them it loads in the current session's folder. [title] names the
+  /// session until the agent reports one.
+  Future<AcpSessionLaunchResult> resumeSessionInPlace(
+    AcpSessionKey key, {
+    required String acpSessionId,
+    String? cwd,
+    List<String>? additionalDirectories,
+    String? title,
+  }) => _serialize(() async {
+    final current = _controllers[key.value];
+    if (current == null) {
+      return AcpSessionLaunchFailed(key, _untrackedSessionError);
+    }
+    if (acpSessionId == key.acpSessionId) return AcpSessionLaunchStarted(key);
+    final alreadyOpen = _controllers.values
+        .where(
+          (other) =>
+              !identical(other, current) &&
+              other.state.isLive &&
+              other.state.key.hostId == key.hostId &&
+              other.state.key.providerId == key.providerId &&
+              other.state.key.acpSessionId == acpSessionId,
+        )
+        .firstOrNull;
+    if (alreadyOpen != null) {
+      _select(alreadyOpen.state.key.value);
+      return AcpSessionLaunchStarted(alreadyOpen.state.key);
+    }
+    AcpSessionLaunchFailed refuse(AcpSessionErrorKind kind, String message) =>
+        AcpSessionLaunchFailed(
+          key,
+          AcpSessionError(kind: kind, message: message),
+        );
+
+    final state = current.state;
+    if (!state.isLive ||
+        state.status != AcpConnectionStatus.ready ||
+        current.isHeldElsewhere ||
+        current.attachment.isTerminated) {
+      return refuse(
+        AcpSessionErrorKind.bridgeUnavailable,
+        'Reconnect this session before resuming another one.',
+      );
+    }
+    if (state.promptStatus != AcpPromptStatus.idle ||
+        current.hasQueuedPrompts) {
+      return refuse(
+        AcpSessionErrorKind.unknown,
+        'Stop the current turn before resuming another session.',
+      );
+    }
+    final caps = current.attachment.initialization?.agentCapabilities;
+    if (caps == null || !(caps.loadSession || caps.session.resume)) {
+      return refuse(
+        AcpSessionErrorKind.unsupportedCapability,
+        'This agent cannot load saved sessions.',
+      );
+    }
+
+    final workingDirectory = await _resolveWorkingDirectory(
+      key.hostId,
+      cwd == null || cwd.trim().isEmpty ? state.cwd : cwd,
+    );
+    if (workingDirectory.error case final error?) {
+      return AcpSessionLaunchFailed(key, error);
+    }
+    final workspace = await _resolveWorkspace(
+      key.hostId,
+      cwd: workingDirectory.value!,
+      options: AcpSessionWorkspaceOptions(
+        mcpServerIds: current._workspace.mcpServerIds,
+        additionalDirectories:
+            additionalDirectories ?? current._workspace.additionalDirectories,
+      ),
+    );
+    if (workspace.error case final error?) {
+      return AcpSessionLaunchFailed(key, error);
+    }
+    if (!identical(_controllers[key.value], current)) {
+      return AcpSessionLaunchFailed(key, _untrackedSessionError);
+    }
+
+    final result = await _attachAndOpen(
+      hostId: key.hostId,
+      launch: _ResolvedLaunch(
+        providerId: key.providerId,
+        label: current._providerLabel,
+        argv: current._launchArgv,
+      ),
+      bridgeId: key.bridgeId,
+      cwd: workingDirectory.value!,
+      existingSessionId: acpSessionId,
+      confirmInstall: null,
+      autoApprovePermissions: current._autoApprovePermissions,
+      workspace: workspace.value!,
+      replacing: current,
+      loadStoredSession: true,
+    );
+    if (result case AcpSessionLaunchStarted(key: final resumedKey)) {
+      final resumed = _controllers[resumedKey.value];
+      final hint = title?.trim();
+      if (resumed != null &&
+          hint != null &&
+          hint.isNotEmpty &&
+          (resumed.state.title?.trim().isEmpty ?? true)) {
+        resumed._update((s) => s.copyWith(title: hint));
+        await _recordRecent(resumed.state);
+      }
+      // The replaced conversation has no view left. Drop its pending
+      // requests, and let an agent that can close sessions free it.
+      await current.attachment.capabilityService?.closeSession(
+        key.acpSessionId,
+      );
+      try {
+        await current.closeRemoteSession();
+      } on Object {
+        // Best effort: the stored session is loaded either way.
+      }
+      _diagnostics.info(
+        'acp.manager',
+        'session_resumed_in_place',
+        fields: {'hostId': key.hostId, 'bridgeId': key.bridgeId},
+      );
+    }
+    return result;
+  });
+
   /// Loads persisted recent sessions.
   Future<List<AcpRecentSessionRef>> loadRecentSessions() =>
       _recentSessions.list();
@@ -1267,6 +1453,7 @@ class AcpSessionManager {
     DateTime? bridgeStartedAt,
     bool takeOver = false,
     _SessionController? replacing,
+    bool loadStoredSession = false,
   }) async {
     final bridgeKey = AcpBridgeKey(
       host: AcpHostKey(hostId),
@@ -1301,7 +1488,9 @@ class AcpSessionManager {
       clock: _clock,
       diagnostics: _diagnostics,
       autoApprovePermissions: autoApprovePermissions,
-      freshBridge: startedBridge,
+      // A stored session the running agent does not own yet needs the same
+      // history load as one opened on a new bridge.
+      freshBridge: startedBridge || loadStoredSession,
       detachedTurnPollInterval: _detachedTurnPollInterval,
     ).._acquireLease(attachment);
 
@@ -2268,6 +2457,9 @@ class _SessionController {
 
   /// Whether another device holds this session's input, leaving it read-only.
   bool get isHeldElsewhere => _state.remoteWriter != null;
+
+  /// Whether prompts are waiting behind the active turn.
+  bool get hasQueuedPrompts => _promptQueue.isNotEmpty;
 
   /// Updates who holds this read-only session's input, keeping whether this
   /// device lost it.

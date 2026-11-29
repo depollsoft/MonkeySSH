@@ -34,9 +34,13 @@ import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/acp_terminal_display.dart';
 import '../../domain/models/acp_timeline.dart' as domain;
+import '../../domain/models/acp_updates.dart';
+import '../../domain/models/agent_launch_preset.dart';
+import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_attachment_service.dart';
 import '../../domain/services/acp_composer_draft_store.dart';
 import '../../domain/services/acp_session_manager.dart';
+import '../../domain/services/agent_session_discovery_service.dart';
 import '../../domain/services/git_working_tree_service.dart';
 import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/local_notification_service.dart';
@@ -52,6 +56,7 @@ import '../controllers/acp_transcript_search_controller.dart';
 import '../controllers/acp_unread_tracker.dart';
 import '../controllers/system_keyboard_visibility_controller.dart';
 import '../models/acp_attachment_picker_adapters.dart';
+import '../models/acp_resumable_sessions.dart';
 import '../models/acp_timeline.dart' as ui;
 import '../models/acp_timeline_mapper.dart';
 import '../models/acp_transcript_markdown.dart';
@@ -79,6 +84,7 @@ import '../widgets/acp_transcript_export_sheet.dart';
 import '../widgets/acp_transcript_search_bar.dart';
 import '../widgets/acp_unread_digest_bar.dart';
 import '../widgets/acp_writer_lease_banner.dart';
+import '../widgets/ai_session_picker.dart';
 import '../widgets/brand_error_state.dart';
 import '../widgets/cursor_block.dart';
 import '../widgets/delete_confirmation_dialog.dart';
@@ -87,6 +93,8 @@ import '../widgets/system_vertical_bar.dart';
 import '../widgets/terminal_overlay_focus.dart';
 import '../widgets/terminal_pinch_zoom_gesture_handler.dart';
 import '../widgets/terminal_text_style.dart';
+import '../widgets/tmux_window_navigator.dart'
+    show builtinNativeAcpProvidersByTool;
 import '../widgets/working_tree_changes_sheet.dart';
 import 'acp_quick_selectors.dart';
 import 'sftp_screen.dart';
@@ -246,6 +254,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   var _userDraggingTranscript = false;
   var _connecting = true;
   var _takingOver = false;
+
+  /// Title of the stored session being loaded into this chat, if any.
+  String? _resumingSessionTitle;
   var _takeOverFailed = false;
   AcpSessionError? _connectError;
   var _providerSignInRequested = false;
@@ -293,6 +304,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       uploaderBuilder: _buildUploader,
       initialSession: manager.state.byKeyValue(_key.value),
     );
+    _syncClientCommands();
     _draftPersistence = AcpComposerDraftPersistence(
       controller: _composer,
       store: ref.read(acpComposerDraftStoreProvider),
@@ -333,6 +345,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     this,
     openSearch: _openSearch,
     exportTranscript: () => unawaited(_exportTranscript()),
+    resumeSession: () => unawaited(_resumeStoredSession()),
   );
 
   void _onSearchChanged() {
@@ -1238,6 +1251,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     );
     ref.listen<AcpSessionState?>(sessionProvider, (previousSession, session) {
       _composer.updateSession(session);
+      _syncClientCommands();
       if (!identical(previousSession?.timeline, session?.timeline)) {
         _scheduleAutoScroll();
       }
@@ -1580,6 +1594,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                             ),
                           // The take-over sits on the composer it unlocks, in
                           // thumb reach, and folds away with it.
+                          if (_resumingSessionTitle case final title?)
+                            _ResumeProgressBar(
+                              key: const ValueKey('acp-chat-resume-progress'),
+                              title: title,
+                              gutter: gutter,
+                            ),
                           if (session.remoteWriter case final writer?
                               when composerVisible)
                             AcpWriterLeaseBanner(
@@ -2168,6 +2188,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             title: const Text('Export chat'),
           ),
         ),
+        if (acpAgentResumesStoredSessions(session.capabilities))
+          const PopupMenuItem(
+            value: _ChatAction.resume,
+            child: ListTile(
+              leading: Icon(Icons.history),
+              title: Text('Resume another session'),
+            ),
+          ),
         if (sessionCaps.fork)
           const PopupMenuItem(
             value: _ChatAction.fork,
@@ -2254,6 +2282,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           if (mounted) _leaveChat();
         case _ChatAction.fork:
           await _fork();
+        case _ChatAction.resume:
+          await _resumeStoredSession();
         case _ChatAction.export:
           await _exportTranscript();
         case _ChatAction.delete:
@@ -2317,6 +2347,120 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         _showSnack(error.message);
       case AcpSessionLaunchBlocked():
         // Still blocked after the resolution attempt: leave the session as-is.
+        break;
+    }
+  }
+
+  static const _resumeCommand = AcpAvailableCommand(
+    name: 'resume',
+    description: 'Switch this chat to an earlier session',
+  );
+
+  /// Offers `/resume` once the agent is known to load stored sessions.
+  void _syncClientCommands() {
+    final capabilities = ref
+        .read(acpSessionManagerProvider)
+        .state
+        .byKeyValue(_key.value)
+        ?.capabilities;
+    final canResume =
+        capabilities != null && acpAgentResumesStoredSessions(capabilities);
+    _composer.setClientCommands(canResume ? const [_resumeCommand] : const [], (
+      command,
+    ) {
+      if (command.name == _resumeCommand.name) {
+        unawaited(_resumeStoredSession());
+      }
+    });
+  }
+
+  /// Lets the user pick one of this agent's stored sessions and loads it
+  /// into this chat, keeping the same agent process and window.
+  Future<void> _resumeStoredSession() async {
+    if (_resumingSessionTitle != null) return;
+    final manager = ref.read(acpSessionManagerProvider);
+    final session = manager.state.byKeyValue(_key.value);
+    if (session == null) return;
+    final tool = builtinNativeAcpProvidersByTool().entries
+        .where((entry) => entry.value == _key.providerId)
+        .map((entry) => entry.key)
+        .firstOrNull;
+    final toolName = tool?.label ?? session.providerLabel;
+    final sshSession = tool == null
+        ? null
+        : ref
+              .read(sshServiceProvider)
+              .getSessionsForHost(widget.hostId)
+              .firstOrNull;
+    final selected = await showAiSessionPickerDialog(
+      context: context,
+      toolName: toolName,
+      title: 'Resume $toolName session',
+      currentSessionId: _key.acpSessionId,
+      loadSessions: (maxSessions) => loadResumableAcpSessions(
+        manager: manager,
+        key: _key,
+        toolName: toolName,
+        max: maxSessions,
+        cwd: session.cwd,
+        fallback: sshSession == null
+            ? null
+            : () => ref
+                  .read(agentSessionDiscoveryServiceProvider)
+                  .discoverSessionsStream(
+                    sshSession,
+                    workingDirectory: session.cwd,
+                    maxPerTool: maxSessions,
+                    toolName: toolName,
+                  ),
+      ),
+    );
+    if (!mounted || selected == null) return;
+    await _loadStoredSession(selected);
+  }
+
+  Future<void> _loadStoredSession(ToolSessionInfo selected) async {
+    final manager = ref.read(acpSessionManagerProvider);
+    final title = selected.summary?.trim();
+    setState(
+      () => _resumingSessionTitle = title == null || title.isEmpty
+          ? 'session'
+          : title,
+    );
+    AcpSessionLaunchResult result;
+    try {
+      result = await manager.resumeSessionInPlace(
+        _key,
+        acpSessionId: selected.sessionId,
+        cwd: selected.workingDirectory,
+        additionalDirectories: selected.additionalDirectories.isEmpty
+            ? null
+            : selected.additionalDirectories,
+        title: title,
+      );
+    } finally {
+      if (mounted) setState(() => _resumingSessionTitle = null);
+    }
+    if (!mounted) return;
+    switch (result) {
+      case AcpSessionLaunchStarted(:final key) when key == _key:
+        break;
+      case AcpSessionLaunchStarted(:final key):
+        if (widget.embedded) {
+          widget.onSessionChanged?.call(key);
+        } else {
+          context.replace(
+            buildAgentChatLocation(
+              hostId: key.hostId,
+              providerId: key.providerId,
+              bridgeId: key.bridgeId,
+              acpSessionId: key.acpSessionId,
+            ),
+          );
+        }
+      case AcpSessionLaunchFailed(:final error):
+        _showSnack(error.message);
+      case AcpSessionLaunchBlocked():
         break;
     }
   }
@@ -2885,12 +3029,71 @@ class _AgentChatZoomSurfaceState extends State<_AgentChatZoomSurface> {
   }
 }
 
+/// Says which stored session is loading while the current one stays on
+/// screen. Sits on the composer, where the user just asked for it.
+class _ResumeProgressBar extends StatelessWidget {
+  const _ResumeProgressBar({
+    required this.title,
+    required this.gutter,
+    super.key,
+  });
+
+  final String title;
+  final double gutter;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final mono = AcpChatTypography.monoStyleOf(context);
+    return Semantics(
+      container: true,
+      liveRegion: true,
+      label: 'Loading $title',
+      excludeSemantics: true,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerHigh,
+          border: Border(top: BorderSide(color: scheme.outlineVariant)),
+        ),
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: FluttyTheme.spacingMd + gutter,
+            vertical: FluttyTheme.spacingSm,
+          ),
+          child: Row(
+            children: [
+              const SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator.adaptive(strokeWidth: 2),
+              ),
+              const SizedBox(width: FluttyTheme.spacingSm),
+              Expanded(
+                child: Text(
+                  'loading $title',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: mono.copyWith(
+                    color: scheme.onSurfaceVariant,
+                    fontSize: 12,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 enum _ChatAction {
   settings,
   reconnect,
   detach,
   stop,
   fork,
+  resume,
   export,
   delete,
   signOut,

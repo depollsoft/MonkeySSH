@@ -17,6 +17,7 @@ import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
+import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -287,6 +288,72 @@ class FakeAcpSessionManager extends AcpSessionManager {
 
   @override
   void dismissAwaitingElicitation(AcpSessionKey key, String elicitationId) {}
+
+  /// Sessions returned by [listStoredSessions]; `null` makes it throw as an
+  /// agent without `session/list` does.
+  List<AcpSessionInfo>? storedSessions;
+
+  /// `(max, cwd)` of each [listStoredSessions] call.
+  final List<({int max, String? cwd})> storedSessionLists = [];
+
+  /// Each [resumeSessionInPlace] request, in order.
+  final List<
+    ({
+      AcpSessionKey key,
+      String acpSessionId,
+      String? cwd,
+      List<String>? additionalDirectories,
+      String? title,
+    })
+  >
+  resumesInPlace = [];
+
+  /// Result of [resumeSessionInPlace]; `null` succeeds with the requested
+  /// session on the same bridge. A completer holds the load open.
+  AcpSessionLaunchResult? resumeInPlaceResult;
+  Completer<void>? resumeInPlaceGate;
+
+  @override
+  Future<List<AcpSessionInfo>> listStoredSessions(
+    AcpSessionKey key, {
+    required int max,
+    String? cwd,
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    storedSessionLists.add((max: max, cwd: cwd));
+    final sessions = storedSessions;
+    if (sessions == null) {
+      throw const AcpUnsupportedCapabilityException('session/list');
+    }
+    return sessions.take(max).toList();
+  }
+
+  @override
+  Future<AcpSessionLaunchResult> resumeSessionInPlace(
+    AcpSessionKey key, {
+    required String acpSessionId,
+    String? cwd,
+    List<String>? additionalDirectories,
+    String? title,
+  }) async {
+    resumesInPlace.add((
+      key: key,
+      acpSessionId: acpSessionId,
+      cwd: cwd,
+      additionalDirectories: additionalDirectories,
+      title: title,
+    ));
+    await resumeInPlaceGate?.future;
+    return resumeInPlaceResult ??
+        AcpSessionLaunchStarted(
+          AcpSessionKey.of(
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: acpSessionId,
+          ),
+        );
+  }
 
   @override
   Future<AcpSessionLaunchResult> forkSession(

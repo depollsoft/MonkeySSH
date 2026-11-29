@@ -735,6 +735,102 @@ void registerPresentationControllersAcpComposerControllerTests() {
         );
         expect(controller.slashCommands.single.name, 'build');
       });
+
+      const resume = AcpAvailableCommand(
+        name: 'resume',
+        description: 'Switch this chat to an earlier session',
+      );
+
+      test('offers client commands first and in place of an agent command '
+          'with the same name', () {
+        final manager = RecordingAcpSessionManager();
+        final controller = _controller(
+          manager,
+          session: _session(
+            commands: [
+              const AcpAvailableCommand(name: 'review', description: 'Review'),
+              const AcpAvailableCommand(name: 'resume', description: 'Agent'),
+            ],
+          ),
+        )..setClientCommands(const [resume], (_) {});
+        addTearDown(controller.dispose);
+
+        controller.setText('/');
+        expect(controller.slashCommands, hasLength(2));
+        expect(controller.slashCommands.first, same(resume));
+        expect(controller.slashCommands.last.name, 'review');
+
+        controller.setText('/res');
+        expect(controller.slashCommands.single, same(resume));
+      });
+
+      test('choosing a client command runs it and clears the token', () {
+        final manager = RecordingAcpSessionManager();
+        final ran = <String>[];
+        final controller = _controller(manager)
+          ..setClientCommands(const [
+            resume,
+          ], (command) => ran.add(command.name))
+          ..setText('/res');
+        addTearDown(controller.dispose);
+
+        controller.selectSlashCommand(controller.slashCommands.single);
+
+        expect(ran, ['resume']);
+        expect(controller.text, isEmpty);
+        expect(controller.isSlashActive, isFalse);
+        expect(manager.prompts, isEmpty);
+      });
+
+      test(
+        'sending a client command runs it instead of prompting the agent',
+        () async {
+          final manager = RecordingAcpSessionManager();
+          final ran = <String>[];
+          final controller = _controller(manager)
+            ..setClientCommands(const [
+              resume,
+            ], (command) => ran.add(command.name))
+            ..setText('/resume');
+          addTearDown(controller.dispose);
+
+          expect(await controller.send(), isTrue);
+
+          expect(ran, ['resume']);
+          expect(controller.text, isEmpty);
+          expect(manager.prompts, isEmpty);
+        },
+      );
+
+      test(
+        'a longer word or a removed client command still reaches the agent',
+        () async {
+          final manager = RecordingAcpSessionManager();
+          final ran = <String>[];
+          final controller = _controller(manager)
+            ..setClientCommands(const [
+              resume,
+            ], (command) => ran.add(command.name))
+            ..setText('/resumeall now');
+          addTearDown(controller.dispose);
+
+          expect(await controller.send(), isTrue);
+          controller
+            ..setClientCommands(const [], (command) => ran.add(command.name))
+            ..setText('/resume');
+          expect(controller.slashCommands, isEmpty);
+          expect(await controller.send(), isTrue);
+
+          expect(ran, isEmpty);
+          expect(
+            [
+              for (final prompt in manager.prompts)
+                (prompt.single as AcpTextContent).text,
+            ],
+            ['/resumeall now', '/resume'],
+          );
+        },
+      );
     });
 
     test('reports upload progress on the affected attachment', () async {

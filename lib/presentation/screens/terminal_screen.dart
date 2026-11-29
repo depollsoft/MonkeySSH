@@ -95,6 +95,7 @@ import '../controllers/acp_chat_actions_controller.dart';
 import '../controllers/system_keyboard_visibility_controller.dart';
 import '../controllers/terminal_session_controller.dart';
 import '../controllers/terminal_visibility_controller.dart';
+import '../models/acp_resumable_sessions.dart';
 import '../models/app_platform_file.dart';
 import '../providers/connection_actions.dart';
 import '../providers/entity_list_providers.dart';
@@ -11348,6 +11349,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Export Chat',
           action: 'export_chat',
         ),
+        if (_activeNativeAcpSessionResumesStoredSessions)
+          _terminalOverflowMenuItem(
+            context: context,
+            icon: Icons.history,
+            label: 'Resume Session',
+            action: 'resume_chat',
+          ),
       ],
       if (showsTerminalViewportMenuActions)
         _terminalOverflowMenuItem(
@@ -13804,6 +13812,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
+  /// Whether the native chat on screen can load an earlier session in place.
+  bool get _activeNativeAcpSessionResumesStoredSessions {
+    final key = _activeNativeAcpSessionKey;
+    if (key == null) return false;
+    final capabilities = ref
+        .read(acpSessionManagerProvider)
+        .state
+        .byKeyValue(key.value)
+        ?.capabilities;
+    return capabilities != null && acpAgentResumesStoredSessions(capabilities);
+  }
+
   Future<void> _handleMenuAction(String action) async {
     switch (action) {
       case 'search_chat':
@@ -13811,6 +13831,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         break;
       case 'export_chat':
         _nativeChatActions.exportTranscript();
+        break;
+      case 'resume_chat':
+        _nativeChatActions.resumeSession();
         break;
       case 'snippets':
         await _showSnippetPicker();

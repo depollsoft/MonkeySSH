@@ -59,7 +59,20 @@ class _FakeAcpServer implements AcpTransport {
     this.authenticated = false,
     this.authenticateErrorMessage,
     this.promptRequiresAuthentication = false,
+    this.storedSessions,
   });
+
+  /// Sessions answered by `session/list`; `null` leaves it unadvertised.
+  final List<Map<String, Object?>>? storedSessions;
+
+  /// `cwd` filter of each `session/list` request, in order.
+  final List<String?> listedCwds = <String?>[];
+
+  /// `(sessionId, cwd)` of each `session/load` request, in order.
+  final List<(String, String)> loadRequests = <(String, String)>[];
+
+  /// Session ids closed with `session/close`, in order.
+  final List<String> closedSessions = <String>[];
 
   final bool supportsResume;
 
@@ -198,6 +211,7 @@ class _FakeAcpServer implements AcpTransport {
             if (supportsLogout) 'auth': {'logout': <String, Object?>{}},
             'sessionCapabilities': {
               if (supportsResume) 'resume': <String, Object?>{},
+              if (storedSessions != null) 'list': <String, Object?>{},
               'fork': <String, Object?>{},
               'close': <String, Object?>{},
               'delete': <String, Object?>{},
@@ -253,9 +267,21 @@ class _FakeAcpServer implements AcpTransport {
             },
           ],
         });
+      case 'session/list':
+        final params = (message['params']! as Map).cast<String, Object?>();
+        final cwd = params['cwd'] as String?;
+        listedCwds.add(cwd);
+        _reply(id, {
+          'sessions': [
+            for (final session
+                in storedSessions ?? const <Map<String, Object?>>[])
+              if (cwd == null || session['cwd'] == cwd) session,
+          ],
+        });
       case 'session/load':
         final params = (message['params']! as Map).cast<String, Object?>();
         final sessionId = params['sessionId'] as String? ?? '';
+        loadRequests.add((sessionId, params['cwd'] as String? ?? ''));
         if (rejectLoadAlreadyLoaded) {
           final loadedId = alreadyLoadedSessionId ?? sessionId;
           _replyError(id, -32602, 'Session $loadedId is already loaded');
@@ -323,6 +349,8 @@ class _FakeAcpServer implements AcpTransport {
           ],
         });
       case 'session/close':
+        final params = (message['params']! as Map).cast<String, Object?>();
+        closedSessions.add(params['sessionId'] as String? ?? '');
         _reply(id, <String, Object?>{});
       case 'session/delete':
         if (failDelete) {
@@ -1637,6 +1665,229 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(connector.stoppedBridges, isEmpty);
         },
       );
+    });
+
+    group('resume in place', () {
+      _FakeConnector resumeConnector({
+        bool supportsLoad = true,
+        bool supportsResume = false,
+        String? loadErrorMessage,
+        List<Map<String, Object?>>? storedSessions,
+      }) => _FakeConnector(
+        serverFactory: (_, _) => _FakeAcpServer(
+          supportsLoad: supportsLoad,
+          supportsResume: supportsResume,
+          replayTextOnLoad: 'Earlier answer',
+          loadErrorMessage: loadErrorMessage,
+          storedSessions: storedSessions,
+        ),
+      );
+
+      Future<AcpSessionKey> start(AcpSessionManager target) async {
+        final result = await target.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/repo',
+        );
+        return (result as AcpSessionLaunchStarted).key;
+      }
+
+      test('loads the stored session on the same bridge and replaces the '
+          'current one', () async {
+        final custom = resumeConnector(supportsResume: true);
+        final target = buildManagerWith(custom);
+        final key = await start(target);
+        final server = custom.servers[key.bridgeId]!;
+
+        final result = await target.resumeSessionInPlace(
+          key,
+          acpSessionId: 'stored-1',
+          cwd: '/other',
+          title: 'Fix the parser',
+        );
+        await _pump();
+
+        final resumed = (result as AcpSessionLaunchStarted).key;
+        expect(resumed.bridgeId, key.bridgeId);
+        expect(resumed.acpSessionId, 'stored-1');
+        // History comes from session/load even though the agent also
+        // advertises resume, which may acknowledge without replaying.
+        expect(server.loadRequests, [('stored-1', '/other')]);
+        expect(server.methods, isNot(contains('session/resume')));
+        expect(custom.startedBridges, hasLength(1));
+        expect(custom.stoppedBridges, isEmpty);
+        expect(server.closedSessions, [key.acpSessionId]);
+
+        expect(target.state.byKeyValue(key.value), isNull);
+        final state = target.state.byKeyValue(resumed.value)!;
+        expect(state.isLive, isTrue);
+        expect(state.cwd, '/other');
+        expect(state.title, 'Fix the parser');
+        expect(target.state.selectedKey, resumed.value);
+        final message = state.timeline.entries
+            .whereType<AcpMessageEntry>()
+            .single;
+        expect(
+          (message.content.single as AcpTextContent).text,
+          'Earlier answer',
+        );
+        expect(target.state.liveSessionKeyValues, {resumed.value});
+
+        // The resumed session accepts prompts on the shared bridge.
+        final prompt = await target.prompt(resumed, const [
+          AcpTextContent('continue'),
+        ]);
+        expect(prompt.stopReason, AcpStopReason.endTurn);
+      });
+
+      test('keeps the current session when the load fails', () async {
+        final custom = resumeConnector(loadErrorMessage: 'No such session');
+        final target = buildManagerWith(custom);
+        final key = await start(target);
+
+        final result = await target.resumeSessionInPlace(
+          key,
+          acpSessionId: 'missing',
+        );
+        await _pump();
+
+        expect(result, isA<AcpSessionLaunchFailed>());
+        expect(custom.stoppedBridges, isEmpty);
+        expect(custom.servers[key.bridgeId]!.closedSessions, isEmpty);
+        final state = target.state.byKeyValue(key.value)!;
+        expect(state.isLive, isTrue);
+        expect(target.state.selectedKey, key.value);
+        final prompt = await target.prompt(key, const [AcpTextContent('hi')]);
+        expect(prompt.stopReason, AcpStopReason.endTurn);
+      });
+
+      test('refuses while a turn is running', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!..holdPrompts = true;
+        final pending = manager.prompt(key, const [AcpTextContent('work')]);
+        await _pump();
+
+        final result = await manager.resumeSessionInPlace(
+          key,
+          acpSessionId: 'stored-1',
+        );
+
+        expect(
+          (result as AcpSessionLaunchFailed).error.message,
+          contains('Stop the current turn'),
+        );
+        expect(server.loadRequests, isEmpty);
+        server.completeNextPrompt();
+        await pending;
+      });
+
+      test('refuses an agent that can neither load nor resume', () async {
+        final custom = resumeConnector(supportsLoad: false);
+        final target = buildManagerWith(custom);
+        final key = await start(target);
+
+        final result = await target.resumeSessionInPlace(
+          key,
+          acpSessionId: 'stored-1',
+        );
+
+        expect(
+          (result as AcpSessionLaunchFailed).error.kind,
+          AcpSessionErrorKind.unsupportedCapability,
+        );
+        expect(target.state.byKeyValue(key.value)!.isLive, isTrue);
+      });
+
+      test('falls back to session/resume when the agent cannot load', () async {
+        final custom = resumeConnector(
+          supportsLoad: false,
+          supportsResume: true,
+        );
+        final target = buildManagerWith(custom);
+        final key = await start(target);
+
+        final result = await target.resumeSessionInPlace(
+          key,
+          acpSessionId: 'stored-1',
+        );
+
+        expect(
+          (result as AcpSessionLaunchStarted).key.acpSessionId,
+          'stored-1',
+        );
+        expect(
+          custom.servers[key.bridgeId]!.methods,
+          contains('session/resume'),
+        );
+      });
+
+      test('selects a stored session that is already open instead of loading '
+          'it twice', () async {
+        isPro = true;
+        // Each fake agent numbers its sessions from one, so a fork gives the
+        // first bridge a session id the second bridge does not also use.
+        final first = await startCopilot();
+        final open =
+            (await manager.forkSession(first) as AcpSessionLaunchStarted).key;
+        final second = await startCopilot();
+        expect(open.acpSessionId, isNot(second.acpSessionId));
+
+        final result = await manager.resumeSessionInPlace(
+          second,
+          acpSessionId: open.acpSessionId,
+        );
+
+        expect((result as AcpSessionLaunchStarted).key, open);
+        expect(connector.servers[second.bridgeId]!.loadRequests, isEmpty);
+        expect(manager.state.byKeyValue(second.value)!.isLive, isTrue);
+        expect(manager.state.selectedKey, open.value);
+      });
+
+      test('resuming the current session is a no-op', () async {
+        final key = await startCopilot();
+        final result = await manager.resumeSessionInPlace(
+          key,
+          acpSessionId: key.acpSessionId,
+        );
+        expect((result as AcpSessionLaunchStarted).key, key);
+        expect(connector.servers[key.bridgeId]!.loadRequests, isEmpty);
+      });
+
+      test('lists the agent\'s stored sessions for the folder, then all of '
+          'them when the folder has none', () async {
+        final custom = resumeConnector(
+          storedSessions: [
+            {'sessionId': 'a', 'cwd': '/repo', 'title': 'In repo'},
+            {'sessionId': 'b', 'cwd': '/elsewhere', 'title': 'Elsewhere'},
+          ],
+        );
+        final target = buildManagerWith(custom);
+        final key = await start(target);
+        final server = custom.servers[key.bridgeId]!;
+
+        final scoped = await target.listStoredSessions(
+          key,
+          max: 10,
+          cwd: '/repo',
+        );
+        expect([for (final session in scoped) session.sessionId], ['a']);
+
+        final unscoped = await target.listStoredSessions(
+          key,
+          max: 10,
+          cwd: '/nowhere',
+        );
+        expect([for (final session in unscoped) session.sessionId], ['a', 'b']);
+        expect(server.listedCwds, ['/repo', '/nowhere', null]);
+      });
+
+      test('listing fails when the agent does not list sessions', () async {
+        final key = await startCopilot();
+        await expectLater(
+          manager.listStoredSessions(key, max: 10),
+          throwsA(isA<AcpUnsupportedCapabilityException>()),
+        );
+      });
     });
 
     group('prompt lifecycle', () {
