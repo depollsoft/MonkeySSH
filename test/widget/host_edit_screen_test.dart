@@ -5,6 +5,7 @@ import 'dart:async';
 import 'package:drift/drift.dart' show InvalidDataException, Value;
 import 'package:flutter/services.dart' show MissingPluginException;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
@@ -20,12 +21,12 @@ import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/telemetry_service.dart';
 import 'package:monkeyssh/domain/services/wifi_network_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/host_edit_screen.dart';
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 
 import '../helpers/host_edit_fixture.dart';
+import '../helpers/tooltip_finder.dart';
 
 Host _testHost({
   required int id,
@@ -2003,7 +2004,7 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
         expect(find.text('JetBrains Mono'), findsOneWidget);
-        await tester.tap(find.byTooltip('Reset to default'));
+        await tester.tap(findTooltip('Reset to default'));
         await tester.pump();
         expect(find.text('JetBrains Mono'), findsNothing);
 

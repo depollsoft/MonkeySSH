@@ -1,5 +1,6 @@
+import 'package:material_ui/material_ui.dart';
+
 import '../../app/theme.dart';
-import '../../framework_material.dart';
 import '../widgets/cursor_block.dart';
 
 /// State of the SOCKS route behind the in-app browser.

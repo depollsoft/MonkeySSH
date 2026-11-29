@@ -3,11 +3,11 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widget_previews.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/agent_usage_rings.dart';
 import '../../domain/services/ssh_service.dart';
-import '../../framework_material.dart';
 import '../providers/agent_usage_rings_provider.dart';
 import 'agent_tool_icon.dart';
 

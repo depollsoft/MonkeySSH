@@ -1,11 +1,13 @@
 // ignore_for_file: public_member_api_docs
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/widgets/app_link_preset_sheet.dart';
+
+import '../helpers/tooltip_finder.dart';
 
 const _preset = AgentLaunchPreset(
   tool: AgentLaunchTool.claudeCode,
@@ -149,7 +151,7 @@ void registerWidgetAppLinkPresetSheetTests() {
     testWidgets('the close button resolves false', (tester) async {
       final answers = await _openSheet(tester, _review());
 
-      await tester.tap(find.byTooltip('Cancel'));
+      await tester.tap(findTooltip('Cancel'));
       await tester.pumpAndSettle();
 
       expect(answers, [false]);

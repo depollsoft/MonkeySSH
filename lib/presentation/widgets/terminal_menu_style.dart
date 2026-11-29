@@ -1,4 +1,4 @@
-import '../../framework_material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Shared visual styling for terminal menus.
 class TerminalMenuStyles {
@@ -27,6 +27,20 @@ class TerminalMenuStyles {
 
   /// Radius shared by terminal menu surfaces.
   static const borderRadius = 12.0;
+
+  /// Pass as `MenuAnchor.childFocusNode` so opening the menu leaves focus
+  /// where it is.
+  ///
+  /// A `MenuAnchor` without a child focus node moves focus into its menu when
+  /// it opens. That takes focus from the terminal or a text field, which
+  /// hides the mobile keyboard and resizes the screen behind the menu. With a
+  /// child focus node the anchor focuses that node instead, and this one
+  /// refuses focus, so nothing moves. It is never attached to a widget.
+  static final FocusNode anchorFocusNode = FocusNode(
+    debugLabel: 'terminal menu anchor',
+    canRequestFocus: false,
+    skipTraversal: true,
+  );
 
   /// Returns the shared terminal menu surface color.
   static Color surfaceColor(BuildContext context) =>

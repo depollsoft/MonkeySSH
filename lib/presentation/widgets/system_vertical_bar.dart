@@ -2,9 +2,9 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/semantics.dart' show SemanticsRole;
+import 'package:material_ui/material_ui.dart';
 
 import '../../domain/models/terminal_theme.dart' show legibleColor;
-import '../../framework_material.dart';
 import '../controllers/platform_display_features_controller.dart';
 import 'terminal_menu_style.dart';
 
@@ -898,6 +898,7 @@ class VerticalBarAppBar extends StatelessWidget implements PreferredSizeWidget {
   /// scrolls there instead of running under it.
   static Widget _menuKey(BuildContext context, List<_MenuEntry> entries) =>
       MenuAnchor(
+        childFocusNode: TerminalMenuStyles.anchorFocusNode,
         style: TerminalMenuStyles.menuStyle(context).copyWith(
           side: WidgetStatePropertyAll(
             BorderSide(color: Theme.of(context).colorScheme.outline),

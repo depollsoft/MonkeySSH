@@ -1,8 +1,9 @@
 /// One-line "since you left" digest above the native chat composer.
 library;
 
+import 'package:material_ui/material_ui.dart';
+
 import '../../app/theme.dart';
-import '../../framework_material.dart';
 import '../models/acp_unread.dart';
 
 /// Below this width the Jump action shows only its icon, giving the digest

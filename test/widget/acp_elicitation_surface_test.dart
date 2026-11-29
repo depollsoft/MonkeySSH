@@ -1,8 +1,10 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/widgets/acp_elicitation_surface.dart';
+
+import '../helpers/tooltip_finder.dart';
 
 AcpSessionElicitation _item(String key, Map<String, Object?> params) =>
     AcpSessionElicitation(
@@ -202,7 +204,7 @@ void main() {
     );
     await tester.tap(find.text('Respond').first);
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Dismiss without answering'));
+    await tester.tap(findTooltip('Dismiss without answering'));
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('Respond').last);
@@ -320,7 +322,7 @@ void main() {
     await tester.pumpWidget(_host(calls, items: [dated]));
     await tester.tap(find.text('Respond'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Pick a date'));
+    await tester.tap(findTooltip('Pick a date'));
     await tester.pumpAndSettle();
     expect(find.byType(DatePickerDialog), findsOneWidget);
 
@@ -367,7 +369,7 @@ void main() {
 
     // A default before the calendar's range opens at its first date and
     // leaves the entered value alone.
-    await tester.tap(find.byTooltip('Pick a date'));
+    await tester.tap(findTooltip('Pick a date'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(find.byType(DatePickerDialog), findsOneWidget);
@@ -401,7 +403,7 @@ void main() {
     expect(find.text('auth.example.com'), findsOneWidget);
     await tester.tap(find.text('Reopen'));
     await tester.pump();
-    await tester.tap(find.byTooltip('Stop waiting'));
+    await tester.tap(findTooltip('Stop waiting'));
     await tester.pump();
     expect(calls.log, ['open', 'stop:oauth-1']);
     expect(calls.opened.single, Uri.parse('https://auth.example.com/x'));

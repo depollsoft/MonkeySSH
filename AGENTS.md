@@ -4,6 +4,13 @@
 - Use JDK 17 for Android/Gradle builds in this repo. JDK 25 fails in the Android/Kotlin toolchain with `IllegalArgumentException: 25.0.1`.
 - On macOS, set `JAVA_HOME="$(/usr/libexec/java_home -v 17)"` before running `flutter build ...` or `./gradlew ...` for Android.
 
+## Material and Cupertino imports
+
+The app uses `package:material_ui/material_ui.dart` and `package:cupertino_ui/cupertino_ui.dart`. Flutter 3.50 deprecates `package:flutter/material.dart` and `package:flutter/cupertino.dart`, and CI rejects them. The two are separate implementations with different classes, so a package that still imports the SDK libraries cannot see the app's `Theme`; `flutter_markdown_plus` is vendored under `third_party/` for that reason.
+
+- In widget tests use `findTooltip` (`test/helpers/tooltip_finder.dart`), not `find.byTooltip`, which misses `material_ui` tooltips built with `excludeFromSemantics: true`.
+- Give a `MenuAnchor` `childFocusNode: TerminalMenuStyles.anchorFocusNode`. Without a child focus node it moves focus into the menu on open, which hides the mobile keyboard.
+
 ## What CI runs on which event
 
 `ci.yml` fires on `pull_request`, `merge_group` and `push` to `main`, but the three

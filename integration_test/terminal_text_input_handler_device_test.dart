@@ -1,8 +1,8 @@
 import 'package:flutter/services.dart' show TextInputClient;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/auto_connect_command.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_text_input_handler.dart';
 
 import '../test/helpers/terminal_input_harness.dart';

@@ -2,12 +2,14 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_scrollback_search.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_scrollback_search_bar.dart';
 import 'package:xterm/xterm.dart';
+
+import '../helpers/tooltip_finder.dart';
 
 const _field = ValueKey<String>('terminal-search-field');
 const _status = ValueKey<String>('terminal-search-status');
@@ -83,12 +85,12 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
         expect(_statusText(tester), '3/3');
         expect(revealed, [3]);
 
-        await tester.tap(find.byTooltip('Previous match'));
+        await tester.tap(findTooltip('Previous match'));
         await tester.pump();
         expect(_statusText(tester), '2/3');
-        await tester.tap(find.byTooltip('Next match'));
+        await tester.tap(findTooltip('Next match'));
         await tester.pump();
-        await tester.tap(find.byTooltip('Next match'));
+        await tester.tap(findTooltip('Next match'));
         await tester.pump();
         expect(_statusText(tester), '1/3');
         expect(revealed, [3, 2, 3, 0]);
@@ -105,7 +107,7 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
 
         await tester.sendKeyEvent(LogicalKeyboardKey.escape);
         expect(closes, 1);
-        await tester.tap(find.byTooltip('Close find'));
+        await tester.tap(findTooltip('Close find'));
         expect(closes, 2);
       });
 
@@ -295,7 +297,7 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
 
         // Stepping still works, and the count does not pretend to know where
         // the match is among all of them.
-        await tester.tap(find.byTooltip('Previous match'));
+        await tester.tap(findTooltip('Previous match'));
         await tester.pump();
         expect(search.currentIndex, 0);
         expect(_statusText(tester), '2+');
@@ -331,7 +333,7 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
         await _settle(tester);
         expect(_statusText(tester), '3/3');
 
-        await tester.tap(find.byTooltip('Search options'));
+        await tester.tap(findTooltip('Search options'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Match case'));
         await tester.pumpAndSettle();
@@ -462,7 +464,7 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
         await tester.enterText(find.byKey(_field), 'alpha');
         await _settle(tester);
 
-        await tester.tap(find.byTooltip('Search options'));
+        await tester.tap(findTooltip('Search options'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Match case'));
         await tester.pumpAndSettle();

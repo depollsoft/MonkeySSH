@@ -5,6 +5,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
@@ -12,13 +13,14 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/socks_browser_proxy_service.dart';
 import 'package:monkeyssh/domain/services/socks_forward_route.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/browser/socks_browser_store_binder.dart';
 import 'package:monkeyssh/presentation/screens/port_forward_browser_screen.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:webview_flutter/webview_flutter.dart'
     show WebViewController, WebViewWidget;
 import 'package:webview_flutter_platform_interface/webview_flutter_platform_interface.dart';
+
+import '../helpers/tooltip_finder.dart';
 
 class _Settings extends Mock implements SettingsService {}
 
@@ -481,8 +483,8 @@ void registerWidgetPortForwardBrowserSocksTests() {
       // keeps its data in the host's own store.
       expect(_events, _browserCreated);
       expect(find.text('browse via Office'), findsOneWidget);
-      expect(find.byTooltip('Open in system browser'), findsNothing);
-      expect(find.byTooltip('Routed through Office'), findsOneWidget);
+      expect(findTooltip('Open in system browser'), findsNothing);
+      expect(findTooltip('Routed through Office'), findsOneWidget);
 
       await openAddress(tester, '10.0.0.5:8080');
       final page = Uri.parse('http://10.0.0.5:8080');
@@ -502,8 +504,8 @@ void registerWidgetPortForwardBrowserSocksTests() {
       expect(find.text('tunnel down'), findsOneWidget);
       expect(find.text('Restart forward'), findsOneWidget);
       // The route button says the route is gone, not just its icon.
-      expect(find.byTooltip('Routed through Office'), findsNothing);
-      expect(find.byTooltip('Blocked until Office is running'), findsOneWidget);
+      expect(findTooltip('Routed through Office'), findsNothing);
+      expect(findTooltip('Blocked until Office is running'), findsOneWidget);
       // The page is stopped and the proxy moved off the freed port; nothing
       // clears it, which would let requests go direct.
       expect(_events, ['load:about:blank', 'apply:$_sinkPort']);
@@ -529,7 +531,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
       // lands on it.
       expect(_events, ['apply:41090', 'back']);
       expect(find.text('tunnel down'), findsNothing);
-      expect(find.byTooltip('Routed through Office'), findsOneWidget);
+      expect(findTooltip('Routed through Office'), findsOneWidget);
       expect(platform.controllers.single.reloads, 0);
       final controller = platform.controllers.single;
       expect(controller.history[controller.index], page);
@@ -1028,20 +1030,20 @@ void registerWidgetPortForwardBrowserSocksTests() {
 
       // Nothing to go back, forward or reload to before the first page.
       for (final tooltip in ['Back', 'Forward', 'Reload']) {
-        expect(find.byTooltip(tooltip), findsNothing, reason: tooltip);
+        expect(findTooltip(tooltip), findsNothing, reason: tooltip);
       }
       expect(find.text('Enter an address'), findsOneWidget);
-      expect(find.byTooltip('Routed through Office'), findsOneWidget);
+      expect(findTooltip('Routed through Office'), findsOneWidget);
 
       await openAddress(tester, '10.0.0.5:8080');
       // A focused address field takes the whole row; leave it.
       FocusManager.instance.primaryFocus?.unfocus();
       await tester.pump();
       for (final tooltip in ['Back', 'Forward', 'Reload']) {
-        expect(find.byTooltip(tooltip), findsOneWidget, reason: tooltip);
+        expect(findTooltip(tooltip), findsOneWidget, reason: tooltip);
       }
 
-      await tester.tap(find.byTooltip('Routed through Office'));
+      await tester.tap(findTooltip('Routed through Office'));
       await tester.pump();
       expect(
         find.text('Pages load through Office on Dev box.'),

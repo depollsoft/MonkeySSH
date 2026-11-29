@@ -6,6 +6,7 @@ import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app/app_metadata.dart';
 import '../../app/theme.dart';
@@ -42,7 +43,6 @@ import '../../domain/services/telemetry_service.dart';
 import '../../domain/services/terminal_theme_service.dart';
 import '../../domain/services/tmux_service.dart';
 import '../../domain/services/transfer_intent_service.dart';
-import '../../framework_material.dart';
 import '../providers/connection_actions.dart';
 import '../providers/connection_attention_provider.dart';
 import '../providers/entity_list_providers.dart';

@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
@@ -11,7 +12,6 @@ import '../../app/theme.dart';
 import '../../domain/models/acp_attachment.dart';
 import '../../domain/services/acp_audio_clip_cache.dart';
 import '../../domain/services/diagnostics_log_service.dart';
-import '../../framework_material.dart';
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
 import 'acp_resource_chip.dart' show formatResourceSize;

@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
@@ -14,7 +15,6 @@ import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/controllers/acp_chat_actions_controller.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/shortcuts/app_shortcut_scope.dart';
@@ -22,6 +22,7 @@ import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 
+import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 
 class _MockSshService extends Mock implements SshService {}
@@ -146,7 +147,7 @@ void registerAgentChatTranscriptToolsTests() {
         find.byKey(const ValueKey('acp-composer-field')),
         'half-written draft',
       );
-      await tester.tap(find.byTooltip('Search chat'));
+      await tester.tap(findTooltip('Search chat'));
       await tester.pumpAndSettle();
       expect(find.byType(AcpTranscriptSearchBar), findsOneWidget);
       // While the search field has focus in a short chat the composer folds
@@ -171,7 +172,7 @@ void registerAgentChatTranscriptToolsTests() {
         findsWidgets,
       );
 
-      await tester.tap(find.byTooltip('Close search'));
+      await tester.tap(findTooltip('Close search'));
       await tester.pumpAndSettle();
       expect(find.byType(AcpTranscriptSearchBar), findsNothing);
       expect(find.text('half-written draft'), findsOneWidget);
@@ -230,7 +231,7 @@ void registerAgentChatTranscriptToolsTests() {
         await tester.pumpAndSettle();
       }
 
-      await tester.tap(find.byTooltip('Search chat'));
+      await tester.tap(findTooltip('Search chat'));
       await tester.pumpAndSettle();
       FocusNode fieldFocus() => tester
           .widget<TextField>(
@@ -341,7 +342,7 @@ void registerAgentChatTranscriptToolsTests() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.byTooltip('Search chat'), findsNothing);
+      expect(findTooltip('Search chat'), findsNothing);
       expect(actions.isAttached, isTrue);
 
       actions.openSearch();
@@ -378,7 +379,7 @@ void registerAgentChatTranscriptToolsTests() {
       );
       await tester.pumpAndSettle();
       // The search bar's first frame already has the composer folded.
-      await tester.tap(find.byTooltip('Search chat'));
+      await tester.tap(findTooltip('Search chat'));
       await tester.pump();
       expect(tester.takeException(), isNull);
       await tester.pumpAndSettle();
@@ -400,7 +401,7 @@ void registerAgentChatTranscriptToolsTests() {
       expect(tester.takeException(), isNull);
       expect(find.byType(AcpComposer), findsOneWidget);
       expect(find.byType(AcpTranscriptSearchBar), findsNothing);
-      await tester.tap(find.byTooltip('Search chat'));
+      await tester.tap(findTooltip('Search chat'));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       expect(find.byType(AcpTranscriptSearchBar), findsOneWidget);
@@ -422,7 +423,7 @@ void registerAgentChatTranscriptToolsTests() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('Search chat'));
+      await tester.tap(findTooltip('Search chat'));
       await tester.pumpAndSettle();
       final field = tester.widget<TextField>(
         find.byKey(const ValueKey('acp-transcript-search-field')),
@@ -440,14 +441,14 @@ void registerAgentChatTranscriptToolsTests() {
       await tester.pumpAndSettle();
       await tester.drag(find.byType(AcpMessageThread), const Offset(0, 300));
       await tester.pumpAndSettle();
-      expect(find.byTooltip('Jump to latest'), findsOneWidget);
+      expect(findTooltip('Jump to latest'), findsOneWidget);
 
-      await tester.tap(find.byTooltip('Search chat'));
+      await tester.tap(findTooltip('Search chat'));
       await tester.pumpAndSettle();
-      expect(find.byTooltip('Jump to latest'), findsNothing);
-      await tester.tap(find.byTooltip('Close search'));
+      expect(findTooltip('Jump to latest'), findsNothing);
+      await tester.tap(findTooltip('Close search'));
       await tester.pumpAndSettle();
-      expect(find.byTooltip('Jump to latest'), findsOneWidget);
+      expect(findTooltip('Jump to latest'), findsOneWidget);
     });
 
     testWidgets('search waits for the session instead of opening later', (
@@ -476,7 +477,7 @@ void registerAgentChatTranscriptToolsTests() {
         _chat(FakeAcpSessionManager(sessions: [_session()])),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('Search chat'));
+      await tester.tap(findTooltip('Search chat'));
       await tester.pumpAndSettle();
       expect(find.byType(AcpTranscriptSearchBar), findsOneWidget);
 

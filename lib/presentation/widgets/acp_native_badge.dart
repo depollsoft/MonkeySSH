@@ -1,4 +1,4 @@
-import '../../framework_material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Places the compact native identity badge over an agent icon.
 class AcpNativeBadgeOverlay extends StatelessWidget {

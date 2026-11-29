@@ -10,6 +10,7 @@ import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_session_keys.dart';
@@ -18,7 +19,6 @@ import '../../domain/models/monetization.dart';
 import '../../domain/services/acp_concurrency_policy.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/monetization_service.dart';
-import '../../framework_material.dart';
 import 'acp_session_presentation.dart';
 
 /// The choice a user made in response to a concurrency block.

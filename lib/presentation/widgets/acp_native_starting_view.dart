@@ -1,6 +1,7 @@
+import 'package:material_ui/material_ui.dart';
+
 import '../../app/theme.dart';
 import '../../domain/models/agent_launch_preset.dart';
-import '../../framework_material.dart';
 import 'agent_tool_icon.dart';
 import 'cursor_block.dart';
 

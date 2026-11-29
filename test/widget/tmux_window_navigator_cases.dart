@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
@@ -34,7 +35,6 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/terminal_notification.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 import 'package:monkeyssh/presentation/shortcuts/app_shortcuts.dart';
 import 'package:monkeyssh/presentation/widgets/acp_mux_window_status_badge.dart';
@@ -46,6 +46,7 @@ import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_status_badge.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 
 class _TestConfirmMuxWindowCloseNotifier extends ConfirmMuxWindowCloseNotifier {
@@ -581,7 +582,7 @@ void registerTmuxWindowNavigatorTests() {
                 }
                 await tester.tap(find.text(presentation.title));
                 expect(taps, 1);
-                await tester.tap(find.byTooltip('Close window'));
+                await tester.tap(findTooltip('Close window'));
                 expect(closes, 1);
                 expect(taps, 1);
               },
@@ -1685,7 +1686,7 @@ void registerTmuxWindowNavigatorTests() {
 
           await tester.tap(find.text('Open'));
           await tester.pumpAndSettle();
-          await tester.tap(find.byTooltip('Close window').last);
+          await tester.tap(findTooltip('Close window').last);
           await tester.pumpAndSettle();
           await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
           await tester.pumpAndSettle();
@@ -1829,7 +1830,7 @@ void registerTmuxWindowNavigatorTests() {
         expect(find.textContaining('& then y close'), findsOneWidget);
         expect(find.textContaining('d detach'), findsOneWidget);
 
-        final closeButton = find.byTooltip('Close window').first;
+        final closeButton = findTooltip('Close window').first;
         await tester.tap(closeButton);
         await tester.pumpAndSettle();
         expect(find.text('Close window?'), findsOneWidget);
@@ -2695,10 +2696,7 @@ void registerTmuxWindowNavigatorTests() {
           findsOneWidget,
         );
         expect(
-          find.descendant(
-            of: nativeRow,
-            matching: find.byTooltip('Close window'),
-          ),
+          find.descendant(of: nativeRow, matching: findTooltip('Close window')),
           findsOneWidget,
         );
 

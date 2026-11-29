@@ -4,15 +4,16 @@ import 'dart:async';
 
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/git_working_tree.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/widgets/acp_diff.dart';
 import 'package:monkeyssh/presentation/widgets/working_tree_changes_sheet.dart';
 
+import '../helpers/tooltip_finder.dart';
 import '../support/fake_git_working_tree_service.dart';
 
-final askAgent = find.byTooltip('Ask the agent about this hunk');
+final askAgent = findTooltip('Ask the agent about this hunk');
 
 final refreshedAt = DateTime(2026, 10, 9, 14, 3, 7);
 
@@ -293,7 +294,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('Diff cut off at 512 KB'), findsOneWidget);
 
-    await tester.tap(find.byTooltip('Back to changed files'));
+    await tester.tap(findTooltip('Back to changed files'));
     await tester.pumpAndSettle();
     expect(find.text('Working tree changes'), findsOneWidget);
     expect(find.text('unstaged · 1'), findsOneWidget);
@@ -385,7 +386,7 @@ void main() {
     expect(enabled(askAgent.first), isTrue);
 
     final gate = service.diffGate = Completer<void>();
-    await tester.tap(find.byTooltip('Refresh'));
+    await tester.tap(findTooltip('Refresh'));
     await tester.pump();
     await tester.pump();
     // The old diff stays readable but cannot be quoted as current.
@@ -463,7 +464,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('binary file'), findsOneWidget);
 
-    await tester.tap(find.byTooltip('Back to changed files'));
+    await tester.tap(findTooltip('Back to changed files'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('guide.md'));
     await tester.pumpAndSettle();
@@ -552,7 +553,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('unstaged · 1'), findsOneWidget);
 
-    await tester.tap(find.byTooltip('Refresh'));
+    await tester.tap(findTooltip('Refresh'));
     await tester.pumpAndSettle();
     expect(find.text('untracked · 1'), findsOneWidget);
     expect(find.text('refreshed 2:05:00 PM'), findsOneWidget);
@@ -571,7 +572,7 @@ void main() {
     );
     await _pumpSheet(tester, service: service);
 
-    await tester.tap(find.byTooltip('Refresh'));
+    await tester.tap(findTooltip('Refresh'));
     await tester.pumpAndSettle();
     expect(find.text('unstaged · 1'), findsOneWidget);
     expect(find.text('Refresh failed'), findsOneWidget);
@@ -609,7 +610,7 @@ void main() {
     );
     await tester.tap(find.text('open'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Refresh'));
+    await tester.tap(findTooltip('Refresh'));
     await tester.pumpAndSettle();
 
     expect(tester.takeException(), isNull);
@@ -637,7 +638,7 @@ void main() {
     await _pumpSheet(tester, service: service);
     expect(find.text('nothing to commit'), findsOneWidget);
 
-    await tester.tap(find.byTooltip('Refresh'));
+    await tester.tap(findTooltip('Refresh'));
     await tester.pumpAndSettle();
     expect(find.text('Refresh failed'), findsOneWidget);
     await tester.tap(find.widgetWithText(TextButton, 'Retry'));
@@ -684,9 +685,9 @@ void main() {
     await _pumpSheet(tester, service: service, directory: null);
     expect(find.text('no working directory'), findsOneWidget);
     expect(service.statusDirectories, isEmpty);
-    expect(find.byTooltip('Refresh'), findsNothing);
+    expect(findTooltip('Refresh'), findsNothing);
 
-    await tester.tap(find.byTooltip('Close'));
+    await tester.tap(findTooltip('Close'));
     await tester.pumpAndSettle();
     expect(find.text('prompt: none'), findsOneWidget);
 

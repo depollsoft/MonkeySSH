@@ -6,13 +6,14 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/widgets/acp_sign_in_terminal.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/tooltip_finder.dart';
 
 final class _FakeSignInProcess implements AcpSignInProcess {
   final outputController = StreamController<List<int>>.broadcast();
@@ -191,7 +192,7 @@ void registerWidgetAcpSignInTerminalTests() {
       expect(opened.processes, hasLength(2));
       expect(opened.processes.first.closed, isTrue);
 
-      await tester.tap(find.byTooltip('Cancel sign-in'));
+      await tester.tap(findTooltip('Cancel sign-in'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       expect(opened.result(), isFalse);
@@ -228,7 +229,7 @@ void registerWidgetAcpSignInTerminalTests() {
         findsOneWidget,
       );
       expect(find.widgetWithText(TextButton, 'Run again'), findsOneWidget);
-      await tester.tap(find.byTooltip('Cancel sign-in'));
+      await tester.tap(findTooltip('Cancel sign-in'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       expect(result, isFalse);
