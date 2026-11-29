@@ -6,16 +6,19 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../app/theme.dart';
 import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/agent_launch_preset.dart';
+import '../../domain/models/agent_runtime_info.dart';
 import '../../domain/models/command_names.dart';
 import '../../domain/services/acp_concurrency_policy.dart';
 import '../../domain/services/acp_executable_probe.dart';
 import '../../domain/services/acp_launch_profile_service.dart';
 import '../../domain/services/acp_session_manager.dart';
+import '../../domain/services/agent_management_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/monkeymux_acp_bridge_service.dart';
 import '../../domain/services/monkeymux_installer_service.dart';
@@ -156,17 +159,24 @@ Future<void> prewarmAcpRemoteExecutables(
 /// Only absolute external executable paths survive the probe. Shell aliases and
 /// functions are ignored, and adapter fallbacks remain pinned to their bundled
 /// arguments.
+///
+/// Installing a missing agent or adapter is Agent Management's install, so it
+/// is gated the same way: [requireAgentManagementAccess] runs first and
+/// offers Pro to a user without it.
 Future<({AcpLaunchCommand? override, bool terminal})?>
 resolveAcpRemoteProviderLaunch({
   required BuildContext context,
   required SshSession session,
   required AcpBuiltinProvider provider,
   required bool canUseTerminalCli,
+  required Future<bool> Function() requireAgentManagementAccess,
   MonkeyMuxService? monkeyMux,
   bool startInYoloMode = false,
   ValueChanged<AcpLaunchProfile>? onProfileSelected,
 }) async {
   String? unavailableReason;
+  // A probe that failed says nothing about what the host is missing.
+  var probeFailed = false;
   final Map<String, String> found;
   Iterable<String> candidates = const [];
   if (provider.id == AcpBuiltinProviderIds.antigravity) {
@@ -177,6 +187,7 @@ resolveAcpRemoteProviderLaunch({
       ];
     } on AntigravityAcpUnavailable catch (error) {
       unavailableReason = error.message;
+      probeFailed = error.probeFailed;
     }
   } else {
     found = await loadAcpRemoteExecutables(session, monkeyMux: monkeyMux);
@@ -205,6 +216,12 @@ resolveAcpRemoteProviderLaunch({
     candidates = provider.executableProbe.candidateExecutableNames
         .map((name) => found[name])
         .nonNulls;
+    if (candidates.isEmpty && !acpRemoteExecutableProbeCompleted(session)) {
+      probeFailed = true;
+      unavailableReason =
+          'Could not check this host for ${provider.label}. Try again to '
+          'start native chat.';
+    }
   }
   for (final executable in candidates) {
     final status = await _checkAcpSupport(
@@ -217,9 +234,21 @@ resolveAcpRemoteProviderLaunch({
       if (!context.mounted ||
           !await _confirmAcpSupportInstall(context, provider) ||
           !context.mounted ||
-          !await _installAcpSupport(context, session, provider, executable)) {
+          !await _runAcpInstall(
+            context,
+            session,
+            provider,
+            command: buildAcpSupportRepairCommand(
+              provider.supportCheck!,
+              executable,
+              isWindows: session.remoteIsWindows,
+            ),
+            subject: '${provider.label} ACP support',
+            event: 'support_install',
+          )) {
         return null;
       }
+      (_acpSupportedExecutables[session] ??= <String>{}).add(executable);
     }
     if (!context.mounted) return null;
     final resolved = AcpLaunchCommand(
@@ -245,55 +274,285 @@ resolveAcpRemoteProviderLaunch({
     );
   }
 
-  final fallback = provider.adapterFallbackCommand;
-  final fallbackExecutable = fallback == null
+  // Install what Agent Management lists for this provider, with the command
+  // that screen runs: the adapter's own package, or the agent CLI when its
+  // ACP server ships inside it.
+  final runtime = probeFailed
       ? null
-      : found[fallback.executable];
-  final fallbackOverride = fallback == null || fallbackExecutable == null
+      : agentRuntimeDefinitions
+            .where((definition) => definition.tool == provider.tool)
+            .sorted(
+              (a, b) => (a.kind == AgentRuntimeKind.acpAdapter ? 0 : 1)
+                  .compareTo(b.kind == AgentRuntimeKind.acpAdapter ? 0 : 1),
+            )
+            .firstOrNull;
+  final installSummary = runtime == null
       ? null
-      : AcpLaunchCommand(
-          executable: fallbackExecutable,
-          arguments: fallback.arguments,
+      : _acpInstallSummary(runtime, windows: session.remoteIsWindows);
+  final missingNpm =
+      (installSummary?.startsWith('npm ') ?? false) &&
+      !found.containsKey('npm');
+  final installCommand = runtime == null || missingNpm
+      ? null
+      : buildAgentInstallCommand(
+          runtime,
+          windows: session.remoteIsWindows,
+          update: false,
         );
+  final isAdapter = runtime?.kind == AgentRuntimeKind.acpAdapter;
+  // What gets installed, as the dialogs name it.
+  final subject = isAdapter
+      ? '${provider.label} adapter'
+      : runtime?.label ?? provider.label;
+  final missing = isAdapter
+      ? 'Native chat talks to ${provider.label} through its ACP adapter, '
+            'which is not installed on this host.'
+      : unavailableReason ??
+            'Native chat needs $subject, which is not installed on this '
+                'host.';
   if (!context.mounted) return null;
-  final choice = await showDialog<String>(
+  final choice = await showDialog<_AcpUnavailableChoice>(
     context: context,
-    builder: (context) => AlertDialog(
-      title: Text(
-        fallback == null
-            ? '${provider.label} unavailable'
-            : '${provider.label} adapter required',
-      ),
-      content: Text(
-        fallbackOverride != null
-            ? 'The ACP adapter is not installed. MonkeySSH can run the pinned adapter with npx:\n\n${fallback!.argv.join(' ')}'
-            : fallback == null
-            ? unavailableReason ?? 'The native provider executable is not available in this host’s interactive shell.'
-            : 'The ACP adapter is not installed and npx is unavailable on this host.',
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context, 'cancel'),
-          child: const Text('Cancel'),
-        ),
-        if (canUseTerminalCli)
-          OutlinedButton(
-            onPressed: () => Navigator.pop(context, 'terminal'),
-            child: const Text('Use terminal CLI'),
-          ),
-        if (fallbackOverride != null)
-          FilledButton(
-            onPressed: () => Navigator.pop(context, 'adapter'),
-            child: const Text('Run adapter'),
-          ),
-      ],
+    builder: (context) => _AcpUnavailableDialog(
+      title: installCommand != null
+          ? isAdapter
+                ? 'Install the $subject?'
+                : unavailableReason == null
+                ? 'Install $subject?'
+                : 'Install or update $subject?'
+          : missingNpm
+          ? '$subject not installed'
+          : '${provider.label} unavailable',
+      message: installCommand != null
+          ? '$missing MonkeySSH can install it the way Agent Management '
+                'does, then start the chat.'
+          : missingNpm
+          ? '$missing Installing it needs npm, which this host’s shell does '
+                'not have.'
+          : unavailableReason ??
+                'The native provider executable is not available in this '
+                    'host’s interactive shell.',
+      command: installCommand == null ? null : installSummary,
+      canInstall: installCommand != null,
+      canUseTerminalCli: canUseTerminalCli,
     ),
   );
-  return switch (choice) {
-    'adapter' => (override: fallbackOverride, terminal: false),
-    'terminal' => (override: null, terminal: true),
-    _ => null,
-  };
+  switch (choice) {
+    case _AcpUnavailableChoice.terminal:
+      return (override: null, terminal: true);
+    case _AcpUnavailableChoice.install:
+      if (!await requireAgentManagementAccess()) {
+        // Back from the Pro screen without it: the terminal CLI is still a
+        // way forward, so ask again.
+        if (!context.mounted) return null;
+        return resolveAcpRemoteProviderLaunch(
+          monkeyMux: monkeyMux,
+          context: context,
+          session: session,
+          provider: provider,
+          canUseTerminalCli: canUseTerminalCli,
+          requireAgentManagementAccess: requireAgentManagementAccess,
+          startInYoloMode: startInYoloMode,
+          onProfileSelected: onProfileSelected,
+        );
+      }
+      if (!context.mounted ||
+          !await _runAcpInstall(
+            context,
+            session,
+            provider,
+            command: installCommand!,
+            subject: subject,
+            event: 'adapter_install',
+            verify: () async {
+              invalidateAcpRemoteExecutables(session);
+              if (provider.id == AcpBuiltinProviderIds.antigravity) {
+                try {
+                  await resolveAntigravityAcpExecutable(
+                    session,
+                    monkeyMux: monkeyMux,
+                  );
+                  return null;
+                } on AntigravityAcpUnavailable catch (error) {
+                  return error.probeFailed
+                      ? error.message
+                      : 'The install finished, but the Antigravity CLI on '
+                            'this host still has no built-in ACP server.';
+                }
+              }
+              final installed = await loadAcpRemoteExecutables(
+                session,
+                monkeyMux: monkeyMux,
+              );
+              final names = provider.executableProbe.candidateExecutableNames;
+              if (names.any(installed.containsKey)) return null;
+              return !acpRemoteExecutableProbeCompleted(session)
+                  ? 'The install finished, but this host could not be '
+                        'checked for ${names.first}. Start the chat again.'
+                  : 'The install finished, but ${names.first} is not on this '
+                        'host’s PATH. Add its install directory to your '
+                        'shell profile, then start the chat again.';
+            },
+          ) ||
+          !context.mounted) {
+        return null;
+      }
+      // The executable resolves now, so this does not ask again.
+      return resolveAcpRemoteProviderLaunch(
+        monkeyMux: monkeyMux,
+        context: context,
+        session: session,
+        provider: provider,
+        canUseTerminalCli: canUseTerminalCli,
+        requireAgentManagementAccess: requireAgentManagementAccess,
+        startInYoloMode: startInYoloMode,
+        onProfileSelected: onProfileSelected,
+      );
+    case _AcpUnavailableChoice.cancel:
+    case null:
+      return null;
+  }
+}
+
+/// What installing [runtime] runs, as the dialog shows it: the official
+/// installer's address when there is one, the package command otherwise.
+/// Mirrors the choice [buildAgentInstallCommand] makes for a new install.
+String? _acpInstallSummary(
+  AgentRuntimeDefinition runtime, {
+  required bool windows,
+}) =>
+    (windows ? runtime.windowsInstallerUrl : runtime.posixInstallerUrl) ??
+    switch (runtime.registry) {
+      AgentPackageRegistry.npm =>
+        'npm install -g ${runtime.packageName}@latest',
+      AgentPackageRegistry.pipx => 'pipx install ${runtime.installPackageSpec}',
+      null => null,
+    };
+
+enum _AcpUnavailableChoice { install, terminal, cancel }
+
+/// Says why a provider cannot start natively and offers the ways forward:
+/// install the missing adapter, open the terminal CLI, or cancel.
+///
+/// The actions stack full width so three of them fit a phone and stay in
+/// reach of a thumb, with the single filled button marking the way forward.
+class _AcpUnavailableDialog extends StatelessWidget {
+  const _AcpUnavailableDialog({
+    required this.title,
+    required this.message,
+    required this.command,
+    required this.canInstall,
+    required this.canUseTerminalCli,
+  });
+
+  final String title;
+  final String message;
+  final String? command;
+  final bool canInstall;
+  final bool canUseTerminalCli;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    void close(_AcpUnavailableChoice choice) => Navigator.pop(context, choice);
+    const terminalLabel = Text('Use terminal CLI');
+    return AlertDialog(
+      // The default 40 leaves a phone too little width for the command.
+      insetPadding: const EdgeInsets.all(24),
+      title: Text(title),
+      contentPadding: const EdgeInsets.fromLTRB(24, 12, 24, 12),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 360),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Only the explanation scrolls, so the actions stay on screen at
+            // any text size.
+            Flexible(
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      message,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                        height: 1.45,
+                      ),
+                    ),
+                    if (command case final command?) ...[
+                      const SizedBox(height: 16),
+                      _AcpMachineText(command),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 24),
+            if (canInstall)
+              FilledButton(
+                onPressed: () => close(_AcpUnavailableChoice.install),
+                child: const Text('Install and start'),
+              ),
+            if (canUseTerminalCli) ...[
+              if (canInstall) const SizedBox(height: 8),
+              if (canInstall)
+                OutlinedButton(
+                  onPressed: () => close(_AcpUnavailableChoice.terminal),
+                  child: terminalLabel,
+                )
+              else
+                FilledButton(
+                  onPressed: () => close(_AcpUnavailableChoice.terminal),
+                  child: terminalLabel,
+                ),
+            ],
+            const SizedBox(height: 4),
+            TextButton(
+              style: TextButton.styleFrom(
+                foregroundColor: scheme.onSurfaceVariant,
+                minimumSize: const Size.fromHeight(48),
+              ),
+              onPressed: () => close(_AcpUnavailableChoice.cancel),
+              child: const Text('Cancel'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// A command or its output, set apart as what the host runs or printed.
+class _AcpMachineText extends StatelessWidget {
+  const _AcpMachineText(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest,
+        border: Border.all(color: scheme.outlineVariant),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        child: SelectableText(
+          text,
+          style: FluttyTheme.monoStyle.copyWith(
+            fontSize: 12.5,
+            height: 1.5,
+            color: scheme.onSurface,
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 const _acpSupportInstallTimeout = Duration(minutes: 10);
@@ -383,17 +642,21 @@ Future<bool> _confirmAcpSupportInstall(
   return install ?? false;
 }
 
-/// Installs [provider]'s ACP support for [executable] behind a progress
-/// dialog, returning whether the support check passes afterwards.
+/// Runs the install [command] for [subject] behind a progress dialog and
+/// returns whether it succeeded. [verify] then checks the result, returning
+/// what is still wrong or `null`.
 ///
 /// A failure shows the end of the install output, which stays on screen and
 /// out of diagnostics.
-Future<bool> _installAcpSupport(
+Future<bool> _runAcpInstall(
   BuildContext context,
   SshSession session,
-  AcpBuiltinProvider provider,
-  String executable,
-) async {
+  AcpBuiltinProvider provider, {
+  required String command,
+  required String subject,
+  required String event,
+  Future<String?> Function()? verify,
+}) async {
   final navigator = Navigator.of(context);
   // Track the route itself: the install can finish before the dialog builds,
   // and an app lock can remove the dialog while the install runs.
@@ -406,9 +669,30 @@ Future<bool> _installAcpSupport(
       child: AlertDialog(
         content: Row(
           children: [
-            const CircularProgressIndicator(),
+            const SizedBox.square(
+              dimension: 24,
+              child: CircularProgressIndicator(strokeWidth: 2.5),
+            ),
             const SizedBox(width: 20),
-            Expanded(child: Text('Installing ${provider.label} ACP support…')),
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Installing $subject…',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    'This can take a minute.',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ],
         ),
       ),
@@ -417,19 +701,17 @@ Future<bool> _installAcpSupport(
   unawaited(navigator.push(progress));
   final startedAt = DateTime.now();
   String? failure;
+  // Install output reads as machine text; our own explanations do not.
+  var failureIsOutput = false;
   try {
     final result = await runAcpSupportCommand(
       session,
-      buildAcpSupportRepairCommand(
-        provider.supportCheck!,
-        executable,
-        isWindows: session.remoteIsWindows,
-      ),
+      command,
       _acpSupportInstallTimeout,
     );
     DiagnosticsLogService.instance.info(
       'acp.launch',
-      'support_install_complete',
+      '${event}_complete',
       fields: {
         'connectionId': session.connectionId,
         'provider': provider.telemetryCategory,
@@ -438,12 +720,13 @@ Future<bool> _installAcpSupport(
       },
     );
     if (result.exitCode == 0) {
-      (_acpSupportedExecutables[session] ??= <String>{}).add(executable);
+      failure = await verify?.call();
     } else {
       final lines = const LineSplitter().convert(result.output.trim());
       failure = lines
           .skip(lines.length > 12 ? lines.length - 12 : 0)
           .join('\n');
+      failureIsOutput = failure.isNotEmpty;
       if (failure.isEmpty) {
         failure = 'The install exited with ${result.exitCode}.';
       }
@@ -451,7 +734,7 @@ Future<bool> _installAcpSupport(
   } on Object catch (error) {
     DiagnosticsLogService.instance.warning(
       'acp.launch',
-      'support_install_failed',
+      '${event}_failed',
       fields: {
         'connectionId': session.connectionId,
         'provider': provider.telemetryCategory,
@@ -470,12 +753,9 @@ Future<bool> _installAcpSupport(
   await showDialog<void>(
     context: context,
     builder: (context) => AlertDialog(
-      title: Text('Could not install ${provider.label} ACP support'),
+      title: Text('Could not install $subject'),
       content: SingleChildScrollView(
-        child: SelectableText(
-          failure!,
-          style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
-        ),
+        child: failureIsOutput ? _AcpMachineText(failure!) : Text(failure!),
       ),
       actions: [
         TextButton(

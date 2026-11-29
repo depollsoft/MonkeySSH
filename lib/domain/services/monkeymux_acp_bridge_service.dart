@@ -306,6 +306,15 @@ const _windowsTerminalProgramPreamble =
 
 const _acpExecutableProbeSeparator = '\u001f';
 
+/// Printed last by the executable probe. Output without it came from a probe
+/// that did not finish, so a name missing from it is not known to be absent.
+const acpExecutableProbeCompleteMarker = '__monkeyssh_acp_probe_complete__';
+
+/// Whether executable-probe [output] ends a probe that ran to completion.
+bool acpExecutableProbeCompleted(String output) => output
+    .split(RegExp(r'[\r\n]+'))
+    .any((line) => line.trim() == acpExecutableProbeCompleteMarker);
+
 /// Builds a profile-aware POSIX probe for approved executable names.
 ///
 /// The user's interactive shell is required for npm/nvm/asdf/mise installs
@@ -332,7 +341,7 @@ String buildMonkeyMuxAcpExecutableProbeCommand(
       r'case "$p" in /*) printf "%s'
       '$_acpExecutableProbeSeparator'
       r'%s\n" "$c" "$p";; esac; '
-      'done';
+      'done; echo $acpExecutableProbeCompleteMarker';
   final quotedInner = shellEscapePosixArg(inner);
   return '$remoteProfileSourcingPrefix'
       r'SH="${SHELL:-/bin/sh}"; "$SH" -ic '
@@ -375,7 +384,8 @@ String buildMonkeyMuxAcpWindowsExecutableProbeScript(
     r'if([string]::IsNullOrWhiteSpace($__flPath)){continue};',
     r"$__flPath=$__flPath -replace '\\','/';",
     '[void]\$__flOut.Append(\$__flName).Append($separator).Append(\$__flPath).Append("`n");',
-    '}',
+    '};',
+    "[void]\$__flOut.Append('$acpExecutableProbeCompleteMarker').Append(\"`n\");",
   ].join();
   return powerShellUtf8OutputScript(body);
 }

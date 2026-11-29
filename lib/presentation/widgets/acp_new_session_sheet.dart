@@ -33,6 +33,7 @@ import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/acp_session_workspace.dart';
 import '../../domain/models/agent_launch_preset.dart';
+import '../../domain/models/monetization.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/services/acp_custom_provider_host_service.dart';
 import '../../domain/services/acp_launch_profile_service.dart';
@@ -53,6 +54,7 @@ import 'acp_connection_support.dart';
 import 'acp_custom_agent_launch.dart';
 import 'acp_session_presentation.dart';
 import 'acp_session_workspace_section.dart';
+import 'premium_access.dart';
 
 /// Opens the staged new-session sheet, returning the launched session key when
 /// a session starts (so the caller can open its chat), or `null` otherwise.
@@ -642,7 +644,14 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         session: sshSession,
         monkeyMux: ref.read(monkeyMuxServiceProvider),
         provider: builtinProvider,
-        canUseTerminalCli: builtinProvider.terminalAuthCommand != null,
+        // Opening the terminal needs no sign-in command; without Pro it is
+        // the only way on from a missing adapter.
+        canUseTerminalCli: true,
+        requireAgentManagementAccess: () => requireMonetizationFeatureAccess(
+          context: context,
+          ref: ref,
+          feature: MonetizationFeature.agentManagement,
+        ),
         startInYoloMode: launchPreferences.startInYoloMode,
         onProfileSelected: (profile) => selectedProfile = profile,
       );
