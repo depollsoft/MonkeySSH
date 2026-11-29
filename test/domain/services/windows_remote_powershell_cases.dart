@@ -112,7 +112,7 @@ void registerDomainServicesWindowsRemotePowershellTests() {
         expect(result.exitCode, 0, reason: '${result.stderr}');
         expect(
           (result.stdout as String).trim(),
-          r'C:\existing;C:\Local\agy\bin;C:\new tools',
+          r'C:\existing;C:\Local\agy\bin;C:\new tools;C:\Local\Programs\muse',
         );
       },
       skip: !Platform.isWindows,

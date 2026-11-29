@@ -105,8 +105,14 @@ import '../../support/fake_git_working_tree_service.dart';
 
 const _deleteDetectionMarker = '\u200B\u200B';
 const _fastSettleStep = Duration(milliseconds: 200);
-final ThemeData _defaultLightTheme = ThemeData.light();
-final ThemeData _defaultDarkTheme = ThemeData.dark();
+final Map<TargetPlatform, ThemeData> _defaultLightThemes = {};
+final Map<TargetPlatform, ThemeData> _defaultDarkThemes = {};
+
+ThemeData _defaultLightTheme() =>
+    _defaultLightThemes.putIfAbsent(defaultTargetPlatform, ThemeData.light);
+
+ThemeData _defaultDarkTheme() =>
+    _defaultDarkThemes.putIfAbsent(defaultTargetPlatform, ThemeData.dark);
 
 Future<int> _settle(WidgetTester tester) =>
     tester.pumpAndSettle(_fastSettleStep);
@@ -1884,7 +1890,7 @@ void registerTerminalScreenTests({required int partIndex}) {
       child:
           child ??
           MaterialApp(
-            theme: theme ?? _defaultLightTheme,
+            theme: theme ?? _defaultLightTheme(),
             builder: (context, child) => _withAppScopes(
               child!,
               appShortcuts: appShortcuts,
@@ -1998,8 +2004,8 @@ void registerTerminalScreenTests({required int partIndex}) {
               ),
           ],
           child: MaterialApp(
-            theme: theme ?? _defaultLightTheme,
-            darkTheme: theme ?? _defaultDarkTheme,
+            theme: theme ?? _defaultLightTheme(),
+            darkTheme: theme ?? _defaultDarkTheme(),
             themeMode: themeMode,
             builder: (context, child) => _withAppScopes(
               child!,

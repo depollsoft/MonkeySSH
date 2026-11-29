@@ -2,6 +2,7 @@
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart';
@@ -18,7 +19,10 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 
-final ThemeData _defaultLightTheme = ThemeData.light();
+final Map<TargetPlatform, ThemeData> _defaultLightThemes = {};
+
+ThemeData _defaultLightTheme() =>
+    _defaultLightThemes.putIfAbsent(defaultTargetPlatform, ThemeData.light);
 
 class TerminalScreenMuxFixture {
   TerminalScreenMuxFixture({
@@ -131,7 +135,7 @@ class TerminalScreenMuxFixture {
           ...overrides,
         ],
         child: MaterialApp(
-          theme: _defaultLightTheme,
+          theme: _defaultLightTheme(),
           home: TerminalScreen(
             hostId: host.id,
             connectionId: session.connectionId,
