@@ -143,6 +143,9 @@ class _AttachmentTile extends StatelessWidget {
                       else if (failed)
                         Text(
                           'Failed — tap retry',
+                          // One line, as the strip's height budgets for.
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.labelSmall?.copyWith(
                             color: scheme.error,
                           ),
@@ -150,6 +153,8 @@ class _AttachmentTile extends StatelessWidget {
                       else if (sizeLabel != null)
                         Text(
                           sizeLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.labelSmall?.copyWith(
                             color: scheme.onSurfaceVariant,
                           ),
