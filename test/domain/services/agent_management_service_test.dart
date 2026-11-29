@@ -1247,6 +1247,30 @@ void main() {
   });
 
   test(
+    'a probe that printed no records is a failure, not an empty host',
+    () async {
+      final client = MockSshClient();
+      var output =
+          '__monkeyssh_agent_runtime__=cli:claude\n'
+          '__monkeyssh_agent_path__=/bin/claude\n'
+          '__monkeyssh_agent_version__=1.0.0\n'
+          '__monkeyssh_agent_runtime_end__\n';
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async => _execOutput(output));
+      final service = _unlockedManagementService(_MockDiscovery());
+      final session = _remoteSession(client);
+      final found = await service.refreshAll(session);
+      output = 'mktemp: failed to create directory';
+      final failed = await service.refreshAll(session);
+      expect(
+        failed.every((runtime) => runtime.status == AgentRuntimeStatus.failed),
+        isTrue,
+      );
+      expect(service.cachedState(session)!.runtimes, found);
+    },
+  );
+
+  test(
     'failed usage checks retry immediately for every supported agent',
     () async {
       final client = MockSshClient();
@@ -3650,8 +3674,11 @@ exit "$result"
           '__monkeyssh_agent_path__=/usr/local/bin/openclaw\n'
           '__monkeyssh_agent_version__=OpenClaw $version\n'
           '__monkeyssh_agent_runtime_end__\n';
+      const nothingFound =
+          '__monkeyssh_agent_runtime__=cli:openclaw\n'
+          '__monkeyssh_agent_runtime_end__\n';
       // The background helper is replacing the launcher: nothing is found.
-      var probe = '';
+      var probe = nothingFound;
       var updates = 0;
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((invocation) async {
@@ -3721,7 +3748,7 @@ exit "$result"
         openClaw(await service.refreshAll(session)).installedVersion,
         '2026.10.9',
       );
-      probe = '';
+      probe = nothingFound;
       expect(
         openClaw(await service.refreshAll(session)).status,
         AgentRuntimeStatus.notInstalled,

@@ -1034,6 +1034,27 @@ class AgentManagementService {
     void Function(List<AgentRuntimeInfo>)? onDiscovered,
   }) async {
     final definitions = agentRuntimeDefinitions;
+    List<AgentRuntimeInfo> failure(String message) {
+      final failed = [
+        for (final definition in definitions)
+          AgentRuntimeInfo(
+            definition: definition,
+            status: AgentRuntimeStatus.failed,
+            message: message,
+          ),
+      ];
+      // One failed probe must not replace what an earlier one found: the
+      // manager and the update check keep that until it expires.
+      _pruneRuntimeCache();
+      final known = _runtimeCache[session.connectionId]?.runtimes;
+      return known != null &&
+              known.any(
+                (runtime) => runtime.status != AgentRuntimeStatus.failed,
+              )
+          ? failed
+          : _cacheRuntimes(session, failed);
+    }
+
     final AgentRuntimeActionResult batch;
     try {
       batch = await _run(
@@ -1052,26 +1073,14 @@ class AgentManagementService {
             ),
       );
     } on Object catch (error) {
-      final failed = [
-        for (final definition in definitions)
-          AgentRuntimeInfo(
-            definition: definition,
-            status: AgentRuntimeStatus.failed,
-            message: _probeFailureMessage(error),
-          ),
-      ];
-      // One failed probe must not replace what an earlier one found: the
-      // manager and the update check keep that until it expires.
-      _pruneRuntimeCache();
-      final known = _runtimeCache[session.connectionId]?.runtimes;
-      return known != null &&
-              known.any(
-                (runtime) => runtime.status != AgentRuntimeStatus.failed,
-              )
-          ? failed
-          : _cacheRuntimes(session, failed);
+      return failure(_probeFailureMessage(error));
     }
     final snapshots = parseAgentBatchProbeOutput(batch.output);
+    // Every agent prints a record, installed or not. A command that printed
+    // none did not run, which is not the same as finding nothing installed.
+    if (snapshots.isEmpty) {
+      return failure('The host did not run the check. Try again.');
+    }
     final installedDefinitions = definitions
         .where((definition) => snapshots[definition.id]?.executablePath != null)
         .toList(growable: false);
