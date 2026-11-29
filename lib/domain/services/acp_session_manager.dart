@@ -769,6 +769,20 @@ class AcpSessionManager {
   Future<void> cancelPermission(AcpSessionKey key, String requestKey) =>
       _requireController(key).cancelPermission(requestKey);
 
+  /// Current working directory of a child, including inherited parent patches.
+  String? childWorkingDirectory(AcpSessionKey key, String child) {
+    final controller = _controllers[key.value];
+    if (controller == null) return null;
+    var id = child;
+    while (id != key.acpSessionId) {
+      final parent = controller._childParents[id];
+      if (parent == null) return null;
+      if (controller._childCwds[id] case final cwd?) return cwd;
+      id = parent;
+    }
+    return controller.state.cwd;
+  }
+
   /// Live output of terminal [terminalId] that [key]'s agent runs through
   /// this client, for tool calls that embed it.
   ///

@@ -29,6 +29,13 @@ export 'acp_thread_projection.dart' show acpUserPromptSummary;
 
 const int _earlierTranscriptPageChildren = 8;
 
+/// Navigation callbacks bound to one ACP workspace.
+typedef AcpThreadNavigation = ({
+  MarkdownTapLinkCallback? onTapLink,
+  ValueChanged<AcpResourceRef>? onOpenResource,
+  ValueChanged<AcpToolLocation>? onOpenLocation,
+});
+
 /// Height of the pinned prompt summary that can cover the viewport top.
 const double _stickyPromptHeight = 44;
 
@@ -185,6 +192,8 @@ class AcpMessageThread extends StatefulWidget {
     this.unreadDivider,
     this.unreadJumpSerial = 0,
     this.onLastVisibleEntryChanged,
+    this.onCollapsedTranscriptsChanged,
+    this.childNavigation,
   });
 
   /// The ordered timeline entries to render.
@@ -238,6 +247,12 @@ class AcpMessageThread extends StatefulWidget {
 
   /// Called when a code block is copied.
   final ValueChanged<String>? onCopyCode;
+
+  /// Reports which subagent descendants are hidden from the reader.
+  final ValueChanged<Set<String>>? onCollapsedTranscriptsChanged;
+
+  /// Supplies file navigation relative to a nested session's working directory.
+  final AcpThreadNavigation Function(String sessionId)? childNavigation;
 
   /// Called when a tool-call file location is opened.
   final ValueChanged<AcpToolLocation>? onOpenLocation;
@@ -503,6 +518,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   }
 
   void _refreshTranscriptDisclosure() {
+    widget.onCollapsedTranscriptsChanged?.call(
+      Set.unmodifiable(_collapsedTranscripts),
+    );
     // Keep the current history window, including pages the reader opened.
     final firstKey = _threadChildren
         .elementAtOrNull(_renderStartChildIndex)
@@ -1080,6 +1098,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   Widget _buildEntry(
     BuildContext context,
     AcpTimelineEntry entry, {
+    required AcpThreadNavigation navigation,
     AcpSubagentTranscriptEntry? subagent,
   }) {
     final expanded = subagent == null
@@ -1091,14 +1110,14 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           entry: entry,
           imageResolver: widget.imageResolver,
           onTapImage: widget.onTapImage,
-          onOpenResource: widget.onOpenResource,
+          onOpenResource: navigation.onOpenResource,
           onCopyResource: widget.onCopyResource,
-          onTapPath: acpPathTapHandler(widget.onTapLink),
+          onTapPath: acpPathTapHandler(navigation.onTapLink),
         );
       case AcpAssistantMessageEntry():
         return _AssistantMessage(
           entry: entry,
-          onTapLink: widget.onTapLink,
+          onTapLink: navigation.onTapLink,
           imageResolver: widget.imageResolver,
           onTapImage: widget.onTapImage,
           onCopyCode: widget.onCopyCode,
@@ -1107,18 +1126,18 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         return AcpThoughtView(
           entry: entry,
           revealToken: _searchRevealToken(entry),
-          onTapLink: widget.onTapLink,
+          onTapLink: navigation.onTapLink,
           imageResolver: widget.imageResolver,
         );
       case AcpPlanEntry():
         return AcpPlanView(
           plan: entry.plan,
-          onTapLink: widget.onTapLink,
-          onOpenLocation: widget.onOpenLocation,
+          onTapLink: navigation.onTapLink,
+          onOpenLocation: navigation.onOpenLocation,
         );
       case AcpToolCallEntry():
         final tool = AcpResourceActions(
-          onOpen: widget.onOpenResource,
+          onOpen: navigation.onOpenResource,
           onCopy: widget.onCopyResource,
           child: AcpToolCallView(
             key: subagent == null
@@ -1132,8 +1151,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                 ? null
                 : () => _toggleTranscript(subagent.id),
             revealToken: _searchRevealToken(entry),
-            onOpenLocation: widget.onOpenLocation,
-            onTapLink: widget.onTapLink,
+            onOpenLocation: navigation.onOpenLocation,
+            onTapLink: navigation.onTapLink,
           ),
         );
         final sessionResolver = AcpTerminalOutputScope.maybeOf(context)
@@ -1218,6 +1237,16 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
     final threadChild = _threadChildren[absoluteIndex];
     final entry = threadChild.entry;
+    final childSession = threadChild.sessionId;
+    final navigation =
+        (childSession == null
+            ? null
+            : widget.childNavigation?.call(childSession)) ??
+        (
+          onTapLink: widget.onTapLink,
+          onOpenResource: widget.onOpenResource,
+          onOpenLocation: widget.onOpenLocation,
+        );
     Widget content;
     if (entry is AcpUserPromptEntry && threadChild.userParts != null) {
       content = AcpUserPromptView(
@@ -1227,9 +1256,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         segmentCount: threadChild.userPartCount,
         imageResolver: widget.imageResolver,
         onTapImage: widget.onTapImage,
-        onOpenResource: widget.onOpenResource,
+        onOpenResource: navigation.onOpenResource,
         onCopyResource: widget.onCopyResource,
-        onTapPath: acpPathTapHandler(widget.onTapLink),
+        onTapPath: acpPathTapHandler(navigation.onTapLink),
       );
     } else if (entry is AcpPlanEntry && threadChild.markdown != null) {
       content = AcpPlanView(
@@ -1238,8 +1267,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         first: threadChild.markdownPartIndex == 0,
         last:
             threadChild.markdownPartIndex == threadChild.markdownPartCount! - 1,
-        onTapLink: widget.onTapLink,
-        onOpenLocation: widget.onOpenLocation,
+        onTapLink: navigation.onTapLink,
+        onOpenLocation: navigation.onOpenLocation,
       );
     } else if (threadChild.markdown != null &&
         (entry is AcpAssistantMessageEntry || entry is AcpStatusEntry)) {
@@ -1250,13 +1279,18 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         markdown: threadChild.markdown,
         partIndex: threadChild.markdownPartIndex,
         partCount: threadChild.markdownPartCount,
-        onTapLink: widget.onTapLink,
+        onTapLink: navigation.onTapLink,
         imageResolver: widget.imageResolver,
         onTapImage: widget.onTapImage,
         onCopyCode: widget.onCopyCode,
       );
     } else {
-      content = _buildEntry(context, entry, subagent: threadChild.subagent);
+      content = _buildEntry(
+        context,
+        entry,
+        navigation: navigation,
+        subagent: threadChild.subagent,
+      );
     }
     // Always wrapped so moving the highlight never remounts a child's state.
     content = _SearchMatchHighlight(

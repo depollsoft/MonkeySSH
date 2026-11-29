@@ -847,6 +847,31 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
       );
 
       test(
+        'a queued write uses the workspace in effect when approved',
+        () async {
+          service
+            ..setSessionAllowedRoots('root', ['/workspace'])
+            ..setSessionAllowedRoots('child', [
+              '/workspace',
+            ], rootSessionId: 'root');
+          transport.sendRequest('pending', 'fs/write_text_file', {
+            'sessionId': 'child',
+            'path': '/workspace/a.txt',
+            'content': 'ok',
+          });
+          await _settle();
+          service.setSessionAllowedRoots('child', [
+            '/workspace/work',
+          ], rootSessionId: 'root');
+          await expectLater(
+            service.approveWrite('s:pending'),
+            throwsA(isA<AcpClientCapabilityException>()),
+          );
+          expect(files.writePaths, isEmpty);
+        },
+      );
+
+      test(
         'queues writes until explicit approval and enforces byte limits',
         () async {
           transport.sendRequest('write-1', 'fs/write_text_file', {

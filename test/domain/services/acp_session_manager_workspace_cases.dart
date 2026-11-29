@@ -251,7 +251,8 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
             terminalExecutor: _NoTerminals(),
           ),
         );
-        final key = await start(build(connector));
+        final manager = build(connector);
+        final key = await start(manager);
         final wire = connector.transports[key.bridgeId]!;
         void announce(
           String parent,
@@ -280,10 +281,12 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         });
         announce('child', 'nested', {});
         expect(await canRead('/repo/work/a'), isTrue);
+        expect(manager.childWorkingDirectory(key, 'nested'), '/repo/work');
         expect(await canRead('/repo/b'), isFalse);
         expect(await canRead('/outside/c'), isFalse);
         announce(key.acpSessionId, 'child', {'cwd': null});
         expect(await canRead('/repo/b'), isTrue);
+        expect(manager.childWorkingDirectory(key, 'nested'), '/repo');
         announce(key.acpSessionId, 'child', {
           'cwd': '/${'é' * 5000}',
           'additionalDirectories': null,

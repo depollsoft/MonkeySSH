@@ -418,6 +418,28 @@ void registerAcpUnreadTests() {
       });
     }
 
+    test('same-size and shorter activity replacements are unread', () {
+      final builder = d.AcpTimelineBuilder();
+      void update(String text) => builder.apply(
+        d.AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'compaction_update',
+          'compactionId': 'c',
+          'summary': [
+            {'type': 'text', 'text': text},
+          ],
+        }),
+      );
+      update('Notes');
+      final marker = AcpLastSeenMarker.of(builder.snapshot())!;
+      update('Notes');
+      expect(acpChangedSince(marker, builder.snapshot()), isFalse);
+      for (final text in ['Other', 'Tiny']) {
+        update(text);
+        expect(acpChangedSince(marker, builder.snapshot()), isTrue);
+        expect(_unread(marker, builder.snapshot())!.dividerEntryIndex, 0);
+      }
+    });
+
     test('a reply that kept streaming while away is unread', () {
       final marker = AcpLastSeenMarker.of(
         _timeline([...seen, _agent(2, 'Still')], source: source),
@@ -966,6 +988,19 @@ void registerAcpUnreadTests() {
       // The nested reply is on screen, the nested run below it is not.
       expect(seenUpTo(block.entries.first.id), 2);
       expect(seenUpTo(block.entries.last.id), 3);
+      for (final followingTail in [false, true]) {
+        expect(
+          acpSeenSnapshot(
+            session,
+            entries,
+            followingTail: followingTail,
+            lastVisibleEntryIndex: entries.length - 1,
+            lastVisibleRowId: entries.last.id,
+            collapsedTranscripts: {block.id},
+          )!.upToOrder,
+          1,
+        );
+      }
     });
 
     test('an entry with no row does not stop the read boundary', () {

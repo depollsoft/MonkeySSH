@@ -74,24 +74,29 @@ AcpSeenSnapshot? acpSeenSnapshot(
   required bool followingTail,
   int? lastVisibleEntryIndex,
   String? lastVisibleRowId,
+  Set<String> collapsedTranscripts = const {},
 }) {
   if (session == null) return null;
   int? upToOrder;
-  if (!followingTail &&
+  final lastIndex = followingTail && entries != null
+      ? entries.length - 1
+      : lastVisibleEntryIndex;
+  final lastRow = followingTail ? null : lastVisibleRowId;
+  if ((!followingTail || collapsedTranscripts.isNotEmpty) &&
       entries != null &&
-      lastVisibleEntryIndex != null &&
-      lastVisibleEntryIndex >= 0 &&
-      lastVisibleEntryIndex < entries.length) {
+      lastIndex != null &&
+      lastIndex >= 0 &&
+      lastIndex < entries.length) {
     final rendered = <String>{};
-    for (var index = 0; index < lastVisibleEntryIndex; index++) {
-      _collectIds(entries[index], rendered);
+    for (var index = 0; index < lastIndex; index++) {
+      _collectIds(entries[index], rendered, collapsedTranscripts);
     }
-    final last = entries[lastVisibleEntryIndex];
-    if (lastVisibleRowId == null) {
-      _collectIds(last, rendered);
+    final last = entries[lastIndex];
+    if (lastRow == null) {
+      _collectIds(last, rendered, collapsedTranscripts);
     } else {
       final reached = <String>{};
-      if (_collectIdsUpTo(last, reached, lastVisibleRowId)) {
+      if (_collectIdsUpTo(last, reached, lastRow, collapsedTranscripts)) {
         rendered.addAll(reached);
       }
     }
@@ -117,10 +122,18 @@ AcpSeenSnapshot? acpSeenSnapshot(
   );
 }
 
-void _collectIds(AcpTimelineEntry entry, Set<String> ids) {
+void _collectIds(
+  AcpTimelineEntry entry,
+  Set<String> ids, [
+  Set<String> collapsed = const {},
+]) {
   if (entry case AcpSubagentTranscriptEntry(allEntries: final entries)) {
+    if (collapsed.contains(entry.id)) {
+      if (entry.owner case final owner?) ids.add(owner.id);
+      return;
+    }
     for (final child in entries) {
-      _collectIds(child, ids);
+      _collectIds(child, ids, collapsed);
     }
     return;
   }
@@ -134,14 +147,19 @@ bool _collectIdsUpTo(
   AcpTimelineEntry entry,
   Set<String> ids,
   String lastRowId,
+  Set<String> collapsed,
 ) {
   if (entry case AcpSubagentTranscriptEntry(allEntries: final entries)) {
     if (entry.id == lastRowId) {
       if (entry.owner case final owner?) ids.add(owner.id);
       return true;
     }
+    if (collapsed.contains(entry.id)) {
+      if (entry.owner case final owner?) ids.add(owner.id);
+      return entry.owner?.id == lastRowId;
+    }
     for (final child in entries) {
-      if (_collectIdsUpTo(child, ids, lastRowId)) return true;
+      if (_collectIdsUpTo(child, ids, lastRowId, collapsed)) return true;
     }
     return false;
   }

@@ -72,6 +72,19 @@ void registerPresentationWidgetsAcpThreadProjectionTests() {
       },
     );
 
+    test('a short expanded activity keeps its header in the tail', () {
+      const summary = AcpStatusEntry(
+        id: 'summary',
+        message: 'Context compacted',
+        body: AcpAssistantMessageEntry(id: 'body', markdown: 'Short'),
+      );
+      final tail = projectAcpThreadWindow(
+        [summary],
+        expandedActivities: {'summary'},
+      );
+      expect(tail.initialVisibleChildren, 2);
+    });
+
     test('oversized assistant tail starts at its last virtual segment', () {
       final markdown = List.filled(1200, 'A paragraph of response.\n\n').join();
       final entry = AcpAssistantMessageEntry(id: 'large', markdown: markdown);

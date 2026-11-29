@@ -1,5 +1,6 @@
 // ignore_for_file: public_member_api_docs
 
+import '../../domain/models/acp_timeline.dart' show acpChildSessionId;
 import '../models/acp_timeline.dart';
 import 'acp_markdown_virtualization.dart';
 
@@ -111,6 +112,7 @@ final class AcpThreadChild {
     required this.entry,
     required this.entryIndex,
     this.depth = 0,
+    this.sessionId,
     this.subagent,
     this.markdown,
     this.markdownPartIndex,
@@ -129,6 +131,9 @@ final class AcpThreadChild {
 
   /// Number of enclosing subagents. Only descendants gain an indent.
   final int depth;
+
+  /// Child session whose workspace owns this row.
+  final String? sessionId;
 
   /// The group controlled by this header row.
   final AcpSubagentTranscriptEntry? subagent;
@@ -173,6 +178,7 @@ List<AcpThreadChild> buildAcpThreadChildren(
       entries[entryIndex],
       entryIndex,
       0,
+      null,
       collapsedTranscripts,
       expandedActivities,
     );
@@ -188,6 +194,7 @@ void _addEntryChildren(
   AcpTimelineEntry entry,
   int entryIndex,
   int depth,
+  String? sessionId,
   Set<String> collapsedTranscripts,
   Set<String>? expandedActivities,
 ) {
@@ -197,6 +204,7 @@ void _addEntryChildren(
         entry: entry.owner ?? entry,
         entryIndex: entryIndex,
         depth: depth,
+        sessionId: sessionId,
         subagent: entry,
       ),
     );
@@ -207,6 +215,7 @@ void _addEntryChildren(
         descendant,
         entryIndex,
         depth + 1,
+        acpChildSessionId(entry.launchToolCallId) ?? sessionId,
         collapsedTranscripts,
         expandedActivities,
       );
@@ -233,6 +242,7 @@ void _addEntryChildren(
           entry: entry,
           entryIndex: entryIndex,
           depth: depth,
+          sessionId: sessionId,
           userParts: segments[partIndex],
           userPartIndex: partIndex,
           userPartCount: segments.length,
@@ -244,7 +254,12 @@ void _addEntryChildren(
   final activity = entry is AcpStatusEntry && entry.body != null;
   if (activity) {
     children.add(
-      AcpThreadChild(entry: entry, entryIndex: entryIndex, depth: depth),
+      AcpThreadChild(
+        entry: entry,
+        entryIndex: entryIndex,
+        depth: depth,
+        sessionId: sessionId,
+      ),
     );
     if (expandedActivities != null && !expandedActivities.contains(entry.id)) {
       return;
@@ -263,6 +278,7 @@ void _addEntryChildren(
           entry: entry,
           entryIndex: entryIndex,
           depth: depth,
+          sessionId: sessionId,
           markdown: chunks[partIndex],
           markdownPartIndex: partIndex,
           markdownPartCount: chunks.length,
@@ -272,7 +288,12 @@ void _addEntryChildren(
     return;
   }
   children.add(
-    AcpThreadChild(entry: entry, entryIndex: entryIndex, depth: depth),
+    AcpThreadChild(
+      entry: entry,
+      entryIndex: entryIndex,
+      depth: depth,
+      sessionId: sessionId,
+    ),
   );
 }
 
@@ -327,7 +348,8 @@ projectAcpThreadWindow(
           body.markdown.length,
         _ => 128,
       };
-      if (unitEnd - unitStart > 1 ||
+      final last = entryChildren[unitEnd - 1];
+      if ((last.markdownPartCount ?? last.userPartCount ?? 1) > 1 ||
           unitSourceChars > _maxInitialTailSourceChars) {
         // For oversized content, mount only its final virtual segment plus any
         // already-selected lightweight rows after it. This is the critical

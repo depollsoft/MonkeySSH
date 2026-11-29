@@ -104,6 +104,44 @@ void main() {
     },
   );
 
+  testWidgets('child tool paths use the enclosing session navigation', (
+    tester,
+  ) async {
+    String? opened;
+    await tester.pumpWidget(
+      wrap(
+        AcpMessageThread(
+          entries: [
+            AcpSubagentTranscriptEntry(
+              id: 'worker',
+              launchToolCallId: 'child\u0000worker',
+              entries: [
+                AcpToolCallEntry(
+                  id: 'tool',
+                  toolCall: AcpToolCall(
+                    id: 'tool',
+                    title: 'Read source',
+                    status: AcpToolStatus.running,
+                    rawOutput: '`lib/main.dart`',
+                  ),
+                ),
+              ],
+            ),
+          ],
+          childNavigation: (session) => (
+            onOpenLocation: null,
+            onOpenResource: null,
+            onTapLink: (_, href, _) =>
+                opened = '$session/${resolveAcpMarkdownPath(href!)}',
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('lib/main.dart', findRichText: true).first);
+    expect(opened, 'worker/lib/main.dart');
+  });
+
   testWidgets('tool-result paths use the native thread link handler', (
     tester,
   ) async {

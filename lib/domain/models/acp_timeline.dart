@@ -488,6 +488,7 @@ final class AcpActivityRecord extends AcpTimelineEntry {
     required this.scope,
     required this.fields,
     required this.body,
+    this.contentRevision = 0,
   });
   @override
   final int order;
@@ -503,6 +504,9 @@ final class AcpActivityRecord extends AcpTimelineEntry {
 
   /// Retained display fields after applying replacement and clearing rules.
   final AcpJsonMap fields;
+
+  /// Fingerprint of the latest full activity-body replacement, between chunks.
+  final int contentRevision;
 
   /// Content assembled from snapshots and streamed chunks.
   final AcpMessageEntry body;
@@ -1269,6 +1273,7 @@ class AcpTimelineBuilder {
         previous?.body ??
         AcpMessageEntry(role: AcpMessageRole.agent, order: order);
     final fields = <String, Object?>{...?previous?.fields};
+    var revision = previous?.contentRevision ?? 0;
     if (plan != null) {
       fields.clear();
       fields['type'] = plan['type'];
@@ -1301,6 +1306,7 @@ class AcpTimelineBuilder {
           );
         }
       } else if (wire.containsKey(field)) {
+        revision = const DeepCollectionEquality().hash(wire[field]);
         body = AcpMessageEntry(
           role: body.role,
           order: order,
@@ -1319,6 +1325,7 @@ class AcpTimelineBuilder {
       scope: scope,
       fields: Map.unmodifiable(fields),
       body: _boundedMessageEntry(body),
+      contentRevision: revision,
     );
     if (previous == null) {
       _entries.add(record);

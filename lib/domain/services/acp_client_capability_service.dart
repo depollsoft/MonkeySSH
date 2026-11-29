@@ -780,14 +780,33 @@ final class AcpClientCapabilityService {
     return pending is AcpPendingFileWrite ? pending.content : null;
   }
 
+  final _approvingWrites = <AcpPendingFileWrite>{};
+
   /// Approves a pending write after explicit user confirmation.
   Future<void> approveWrite(String requestId) async {
     final pending = registry._requests[requestId];
     if (pending is! AcpPendingFileWrite || fileSystem == null) {
       throw StateError('No pending file write for request');
     }
+    if (!_approvingWrites.add(pending)) {
+      throw StateError('Write approval already in progress');
+    }
     try {
-      await pending.approve(() => _writeFile(pending.path, pending.content));
+      final path = await _validatedPath(
+        pending.path,
+        sessionId: pending.sessionId,
+        forWrite: true,
+      );
+      if (_closed ||
+          _closingSessions.containsKey(pending.sessionId) ||
+          pending.request.isAnswered ||
+          !identical(registry._requests[requestId], pending)) {
+        throw const AcpClientCapabilityException('Request was cancelled');
+      }
+      if (path != pending.path) {
+        throw const AcpClientCapabilityException('Write target changed');
+      }
+      await pending.approve(() => _writeFile(path, pending.content));
     } on TimeoutException {
       await _respondWriteFailure(pending, 'Remote operation timed out');
       rethrow;
@@ -803,7 +822,10 @@ final class AcpClientCapabilityService {
       await _respondWriteFailure(pending, 'Remote operation failed');
       rethrow;
     } finally {
-      registry.remove(requestId);
+      _approvingWrites.remove(pending);
+      if (identical(registry._requests[requestId], pending)) {
+        registry.remove(requestId);
+      }
     }
   }
 

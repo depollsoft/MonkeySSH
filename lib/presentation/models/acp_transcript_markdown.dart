@@ -271,6 +271,7 @@ final class _ExportWriter {
           nested._writeAgentEntry(child, topLevel: false);
         }
         nested._flushTools();
+        prompts += nested.prompts;
         replies += nested.replies;
         toolCalls += nested.toolCalls;
         omittedAttachments += nested.omittedAttachments;
@@ -285,7 +286,10 @@ final class _ExportWriter {
         );
         return;
       case AcpUserPromptEntry():
-        // Nested transcripts carry no user prompts.
+        _flushTools();
+        _block('**Subagent input**');
+        prompts++;
+        _writePrompt(entry);
         return;
       case AcpUsageEntry():
         return;
