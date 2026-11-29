@@ -1426,6 +1426,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                       : ViewportEndAnchoredScrollPhysics(
                           parent: widget.physics,
                           anchorsEnd: _anchorsViewportEnd,
+                          // The keyboard closing pulled the view back to the
+                          // content's end, moving the target down from the
+                          // top: the end is what to keep from then on.
+                          onStartDisplaced: () =>
+                              _setTargetAtViewportTop(false),
                         ),
                   semanticChildCount: visibleTranscriptChildCount,
                   slivers: [

@@ -16,7 +16,11 @@ import 'package:flutter/widgets.dart';
 /// range (overscrolled, or springing back).
 class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
   /// Creates physics that anchor the end of the viewport, on top of [parent].
-  const ViewportEndAnchoredScrollPhysics({super.parent, this.anchorsEnd});
+  const ViewportEndAnchoredScrollPhysics({
+    super.parent,
+    this.anchorsEnd,
+    this.onStartDisplaced,
+  });
 
   /// Whether to anchor the end of the viewport now. Null always anchors it.
   ///
@@ -24,11 +28,18 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
   /// own, such as a target placed at the top of the viewport.
   final ValueGetter<bool>? anchorsEnd;
 
+  /// Called when a resize that keeps the start (because [anchorsEnd] returned
+  /// false) cannot: the viewport grew past the content's end, so the offset
+  /// moves back and what was at the top moves down. The view then ends at the
+  /// content's end. It is called during layout.
+  final VoidCallback? onStartDisplaced;
+
   @override
   ViewportEndAnchoredScrollPhysics applyTo(ScrollPhysics? ancestor) =>
       ViewportEndAnchoredScrollPhysics(
         parent: buildParent(ancestor),
         anchorsEnd: anchorsEnd,
+        onStartDisplaced: onStartDisplaced,
       );
 
   @override
@@ -38,11 +49,11 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
     required bool isScrolling,
     required double velocity,
   }) {
-    if (_anchoredFor[oldPosition] ?? false) {
-      // A retry of the layout this resize was anchored in, which a lazy
+    if (_resolvedFor[oldPosition] ?? false) {
+      // A retry of the layout this resize was resolved in, which a lazy
       // list's new extent estimate or a sliver's offset correction causes.
-      // The offset already holds the lost height; adding it again would
-      // jump past the lines the anchor keeps.
+      // The offset already holds the lost height, or the start was
+      // displaced; adjusting again would jump past the lines kept.
       return clampDouble(
         newPosition.pixels,
         newPosition.minScrollExtent,
@@ -56,8 +67,7 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
         velocity != 0 ||
         lost.abs() <= precisionErrorTolerance ||
         oldPosition.outOfRange ||
-        oldPosition.axis != newPosition.axis ||
-        !(anchorsEnd?.call() ?? true)) {
+        oldPosition.axis != newPosition.axis) {
       return super.adjustPositionForNewDimensions(
         oldPosition: oldPosition,
         newPosition: newPosition,
@@ -65,7 +75,21 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
         velocity: velocity,
       );
     }
-    _anchoredFor[oldPosition] = true;
+    if (!(anchorsEnd?.call() ?? true)) {
+      if (lost < 0 &&
+          newPosition.pixels >
+              newPosition.maxScrollExtent + precisionErrorTolerance) {
+        _resolvedFor[oldPosition] = true;
+        onStartDisplaced?.call();
+      }
+      return super.adjustPositionForNewDimensions(
+        oldPosition: oldPosition,
+        newPosition: newPosition,
+        isScrolling: isScrolling,
+        velocity: velocity,
+      );
+    }
+    _resolvedFor[oldPosition] = true;
     // Relative to the current offset, which a jump since the last layout or
     // a sliver's correction earlier in this one may have moved.
     return clampDouble(
@@ -75,13 +99,14 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
     );
   }
 
-  /// The old metrics each resize has been anchored for.
+  /// The old metrics each resize has been resolved for: anchored at the end,
+  /// or found to displace the start.
   ///
   /// A scroll position reports the metrics of its last completed layout as
   /// the old position, the same object for every retry of a layout. A
-  /// completed layout that anchored a resize changes the metrics, since the
+  /// completed layout that resolved a resize changes the metrics, since the
   /// viewport's extent inside the content changed with its height, so the
-  /// position records a new object. A resize is thus anchored once however
-  /// often its layout runs, and the next resize is anchored again.
-  static final Expando<bool> _anchoredFor = Expando('anchoredFor');
+  /// position records a new object. A resize is thus resolved once however
+  /// often its layout runs, and the next resize is resolved again.
+  static final Expando<bool> _resolvedFor = Expando('resolvedFor');
 }

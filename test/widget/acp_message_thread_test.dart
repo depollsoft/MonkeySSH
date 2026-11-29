@@ -960,6 +960,70 @@ void main() {
     }
   });
 
+  testWidgets('a target the keyboard closing moved off the top gives the '
+      'end back', (tester) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    // The keyboard is up.
+    final height = ValueNotifier<double>(250);
+    addTearDown(height.dispose);
+    final entries = [
+      for (var index = 0; index < 60; index++)
+        AcpStatusEntry(id: 'close-status-$index', message: 'status $index'),
+    ];
+    Future<void> reveal(int index) async {
+      await tester.pumpWidget(
+        wrap(
+          ValueListenableBuilder<double>(
+            valueListenable: height,
+            builder: (_, value, _) => Align(
+              alignment: Alignment.topCenter,
+              child: SizedBox(
+                height: value,
+                child: AcpMessageThread(
+                  controller: controller,
+                  entries: entries,
+                  searchFocus: AcpThreadSearchFocus(
+                    entryIndex: index,
+                    childKey: 'close-status-$index',
+                    entryId: 'close-status-$index',
+                    serial: index,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    // A match that reaches the top with the keyboard up, but sits too near
+    // the end to stay there once the keyboard closes.
+    int? found;
+    for (var index = entries.length - 1; index > 0; index--) {
+      await reveal(index);
+      final position = controller.position;
+      final max = position.maxScrollExtent;
+      if (position.pixels < max - 1 && position.pixels > max - 349) {
+        found = index;
+        break;
+      }
+    }
+    expect(found, isNotNull);
+    final position = controller.position;
+
+    // Closing the keyboard pulls the view back to the content's end...
+    height.value = 600;
+    await tester.pump();
+    expect(position.pixels, closeTo(position.maxScrollExtent, 0.5));
+    // ...so reopening it keeps the end, rather than the offset that left the
+    // match below the shorter viewport.
+    height.value = 250;
+    await tester.pump();
+    expect(position.pixels, closeTo(position.maxScrollExtent, 0.5));
+  });
+
   testWidgets('a resize keeps an unread divider the jump put at the top', (
     tester,
   ) async {
