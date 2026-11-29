@@ -74,7 +74,11 @@ void registerWidgetAcpTerminalOutputTests() {
       expect(resolved, contains('term-1'));
       expect(find.text(r'$ npm test'), findsOneWidget);
       // A live command shows the terminal cursor rather than a status label.
-      expect(find.byType(CursorBlock), findsOneWidget);
+      final terminalCursor = find.descendant(
+        of: find.byType(AcpTerminalOutputView),
+        matching: find.byType(CursorBlock),
+      );
+      expect(terminalCursor, findsOneWidget);
       expect(find.textContaining('exit'), findsNothing);
       // The terminal replaces the generic pending-result placeholder.
       expect(find.textContaining('result: …'), findsNothing);
@@ -88,7 +92,7 @@ void registerWidgetAcpTerminalOutputTests() {
       expect(find.text('running\nFAIL one'), findsOneWidget);
       expect(find.text('exit 1'), findsOneWidget);
       expect(find.byIcon(Icons.error_outline), findsOneWidget);
-      expect(find.byType(CursorBlock), findsNothing);
+      expect(terminalCursor, findsNothing);
     });
 
     testWidgets('says how many terminals a tool call did not render', (

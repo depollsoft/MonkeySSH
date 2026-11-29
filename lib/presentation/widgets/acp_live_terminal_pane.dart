@@ -1,0 +1,700 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../app/theme.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
+import 'acp_ansi_text.dart';
+import 'acp_chat_typography.dart';
+import 'acp_diff.dart' show legibleDiffColor;
+import 'acp_path_text.dart';
+import 'cursor_block.dart';
+
+/// Exit status metadata rendered in the header of [AcpLiveTerminalPane].
+@immutable
+final class AcpTerminalExitBadge {
+  /// Creates an exit status badge descriptor.
+  const AcpTerminalExitBadge({
+    required this.icon,
+    required this.label,
+    required this.failed,
+  });
+
+  /// Resolves an exit badge from terminal/command completion metadata, or
+  /// `null` while the command is still running.
+  static AcpTerminalExitBadge? resolve({
+    required bool running,
+    int? exitCode,
+    String? signal,
+    bool released = false,
+    bool interrupted = false,
+  }) {
+    if (running) return null;
+    if (interrupted) {
+      return const AcpTerminalExitBadge(
+        icon: Icons.cancel_outlined,
+        label: 'interrupted',
+        failed: true,
+      );
+    }
+    if (signal != null && signal.isNotEmpty) {
+      return AcpTerminalExitBadge(
+        icon: Icons.cancel_outlined,
+        label: 'signal $signal',
+        failed: true,
+      );
+    }
+    if (exitCode != null) {
+      return exitCode == 0
+          ? const AcpTerminalExitBadge(
+              icon: Icons.check_rounded,
+              label: 'exit 0',
+              failed: false,
+            )
+          : AcpTerminalExitBadge(
+              icon: Icons.error_outline,
+              label: 'exit $exitCode',
+              failed: true,
+            );
+    }
+    if (released) {
+      return const AcpTerminalExitBadge(
+        icon: Icons.stop_circle_outlined,
+        label: 'stopped',
+        failed: false,
+      );
+    }
+    return null;
+  }
+
+  /// Leading status icon.
+  final IconData icon;
+
+  /// Monospace status text (e.g. `exit 0`, `exit 1`, `signal SIGKILL`).
+  final String label;
+
+  /// Whether this exit state represents a failure.
+  final bool failed;
+}
+
+/// Reusable, ANSI-aware, tail-following terminal viewport shared by client-run
+/// ACP terminals and agent-run shell tool calls.
+///
+/// When [embedded] is true, the pane renders as a recessed tonal well with no
+/// outer card border so it composes inside a tool card without nested cards.
+class AcpLiveTerminalPane extends StatefulWidget {
+  /// Creates a live terminal pane.
+  const AcpLiveTerminalPane({
+    super.key,
+    this.command,
+    this.cwd,
+    this.stdout = '',
+    this.stderr,
+    this.running = false,
+    this.truncated = false,
+    this.exitBadge,
+    this.embedded = false,
+    this.showCommandHeader = true,
+    this.maxHeight = 240,
+    this.onTapPath,
+  });
+
+  /// Shell command line shown with a `$` prefix when [showCommandHeader] is
+  /// true.
+  final String? command;
+
+  /// Optional working directory shown beneath the command.
+  final String? cwd;
+
+  /// Raw stdout / combined live terminal stream (may contain ANSI SGR escapes).
+  final String stdout;
+
+  /// Optional separate stderr stream (may contain ANSI SGR escapes).
+  final String? stderr;
+
+  /// Whether the command is currently executing and streaming output.
+  final bool running;
+
+  /// Whether earlier output was dropped to stay within bounded memory.
+  final bool truncated;
+
+  /// Optional exit-status badge rendered in the header.
+  final AcpTerminalExitBadge? exitBadge;
+
+  /// Whether this pane is embedded inside an enclosing card surface.
+  final bool embedded;
+
+  /// Whether to render the `$ command` header bar when [command] is present.
+  final bool showCommandHeader;
+
+  /// Maximum height of the scrollable output viewport.
+  final double maxHeight;
+
+  /// Optional callback when a detected remote path in the output is tapped.
+  final ValueChanged<String>? onTapPath;
+
+  @override
+  State<AcpLiveTerminalPane> createState() => _AcpLiveTerminalPaneState();
+}
+
+class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
+  final ScrollController _scroll = ScrollController();
+  bool _followTail = true;
+  bool _copied = false;
+  Timer? _copiedResetTimer;
+
+  String? _cachedStdoutRaw;
+  String? _cachedStderrRaw;
+  Brightness? _cachedBrightness;
+  Color? _cachedSurface;
+  Color? _cachedOnSurface;
+  Color? _cachedError;
+  TextStyle? _cachedOutputStyle;
+  List<TextSpan> _stdoutSpans = const <TextSpan>[];
+  String _stdoutPlain = '';
+  List<TextSpan> _stderrSpans = const <TextSpan>[];
+  String _stderrPlain = '';
+
+  @override
+  void didUpdateWidget(covariant AcpLiveTerminalPane oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final outputChanged =
+        oldWidget.stdout != widget.stdout || oldWidget.stderr != widget.stderr;
+    if (outputChanged && _followTail) {
+      _scrollToTailPostFrame();
+    }
+    if (!oldWidget.running && widget.running && _followTail) {
+      _scrollToTailPostFrame();
+    }
+  }
+
+  @override
+  void dispose() {
+    _copiedResetTimer?.cancel();
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  void _scrollToTailPostFrame() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients || !_followTail) return;
+      _scroll.jumpTo(_scroll.position.maxScrollExtent);
+    });
+  }
+
+  void _resumeFollow() {
+    if (!_followTail) {
+      setState(() => _followTail = true);
+    }
+    if (!_scroll.hasClients) return;
+    final reduceMotion =
+        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final target = _scroll.position.maxScrollExtent;
+    if (reduceMotion) {
+      _scroll.jumpTo(target);
+    } else {
+      unawaited(
+        _scroll.animateTo(
+          target,
+          duration: const Duration(milliseconds: 140),
+          curve: Curves.easeOut,
+        ),
+      );
+    }
+  }
+
+  bool _onScroll(ScrollNotification notification) {
+    if (notification.metrics.axis != Axis.vertical) return false;
+    final isUserDragUpdate =
+        notification is ScrollUpdateNotification &&
+        notification.dragDetails != null;
+    if (notification is UserScrollNotification ||
+        notification is ScrollEndNotification ||
+        isUserDragUpdate) {
+      final metrics = notification.metrics;
+      final nearBottom = metrics.pixels >= metrics.maxScrollExtent - 12;
+      if (nearBottom != _followTail) {
+        setState(() => _followTail = nearBottom);
+      }
+    }
+    return false;
+  }
+
+  void _ensureParsed({
+    required Brightness brightness,
+    required ColorScheme scheme,
+    required Color wellSurface,
+    required TextStyle outputStyle,
+  }) {
+    final themeChanged =
+        _cachedBrightness != brightness ||
+        _cachedSurface != wellSurface ||
+        _cachedOnSurface != scheme.onSurface ||
+        _cachedError != scheme.error ||
+        _cachedOutputStyle != outputStyle;
+    if (!themeChanged &&
+        _cachedStdoutRaw == widget.stdout &&
+        _cachedStderrRaw == widget.stderr) {
+      return;
+    }
+
+    final palette = AcpAnsiPalette.of(
+      scheme,
+      brightness: brightness,
+      surface: wellSurface,
+    );
+    if (themeChanged || _cachedStdoutRaw != widget.stdout) {
+      _stdoutSpans = acpStyledTerminalSpans(
+        widget.stdout,
+        baseStyle: outputStyle,
+        palette: palette,
+      );
+      _stdoutPlain = _spansPlainText(_stdoutSpans);
+      _cachedStdoutRaw = widget.stdout;
+    }
+    if (themeChanged || _cachedStderrRaw != widget.stderr) {
+      final rawErr = widget.stderr ?? '';
+      if (rawErr.isEmpty) {
+        _stderrSpans = const <TextSpan>[];
+        _stderrPlain = '';
+      } else {
+        final errColor = legibleDiffColor(
+          scheme.error,
+          background: wellSurface,
+          ink: scheme.onSurface,
+        );
+        _stderrSpans = acpStyledTerminalSpans(
+          rawErr,
+          baseStyle: outputStyle.copyWith(color: errColor),
+          palette: palette,
+        );
+        _stderrPlain = _spansPlainText(_stderrSpans);
+      }
+      _cachedStderrRaw = widget.stderr;
+    }
+    _cachedBrightness = brightness;
+    _cachedSurface = wellSurface;
+    _cachedOnSurface = scheme.onSurface;
+    _cachedError = scheme.error;
+    _cachedOutputStyle = outputStyle;
+  }
+
+  String _spansPlainText(List<TextSpan> spans) {
+    if (spans.isEmpty) return '';
+    if (spans.length == 1) return spans.first.text ?? '';
+    final buffer = StringBuffer();
+    for (final span in spans) {
+      if (span.text != null) buffer.write(span.text);
+    }
+    return buffer.toString();
+  }
+
+  Future<void> _copyText() async {
+    final parts = <String>[
+      if (_stdoutPlain.isNotEmpty) _stdoutPlain,
+      if (_stderrPlain.isNotEmpty) _stderrPlain,
+    ];
+    final payload = parts.isNotEmpty
+        ? parts.join('\n')
+        : (widget.command?.trim() ?? '');
+    if (payload.isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: payload));
+    if (!mounted) return;
+    setState(() => _copied = true);
+    _copiedResetTimer?.cancel();
+    _copiedResetTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final mono = AcpChatTypography.monoStyleOf(context);
+    final wellSurface = widget.embedded
+        ? Color.alphaBlend(
+            (isDark ? Colors.black : scheme.onSurface).withValues(
+              alpha: isDark ? 0.24 : 0.035,
+            ),
+            scheme.surface,
+          )
+        : scheme.surfaceContainerHighest;
+
+    final outputStyle = mono.copyWith(
+      fontSize: 11.5,
+      height: 1.4,
+      color: scheme.onSurface,
+    );
+
+    _ensureParsed(
+      brightness: theme.brightness,
+      scheme: scheme,
+      wellSurface: wellSurface,
+      outputStyle: outputStyle,
+    );
+
+    final hasStdout = _stdoutPlain.isNotEmpty;
+    final hasStderr = _stderrPlain.isNotEmpty;
+    final hasOutput = hasStdout || hasStderr;
+    final command = widget.command?.trim();
+    final hasCommand =
+        widget.showCommandHeader && command != null && command.isNotEmpty;
+    final cwd = widget.cwd?.trim();
+    final hasCwd = widget.showCommandHeader && cwd != null && cwd.isNotEmpty;
+    final exit = widget.exitBadge;
+    final canCopy = hasOutput || (command != null && command.isNotEmpty);
+    final showHeader = hasCommand || hasCwd || exit != null;
+
+    final exitColor = exit == null
+        ? scheme.onSurfaceVariant
+        : exit.failed
+        ? legibleDiffColor(
+            scheme.error,
+            background: wellSurface,
+            ink: scheme.onSurface,
+          )
+        : scheme.onSurfaceVariant;
+
+    final activeSignal = legibleColor(scheme.primary, background: wellSurface);
+    final body = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (showHeader)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 8, 6, 6),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (hasCommand)
+                        Text.rich(
+                          TextSpan(
+                            children: [
+                              TextSpan(
+                                text: r'$ ',
+                                style: outputStyle.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                  color: widget.running
+                                      ? activeSignal
+                                      : scheme.onSurfaceVariant,
+                                ),
+                              ),
+                              TextSpan(
+                                text: command,
+                                style: outputStyle.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                  color: scheme.onSurface,
+                                ),
+                              ),
+                            ],
+                          ),
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      if (hasCwd)
+                        Padding(
+                          padding: EdgeInsets.only(top: hasCommand ? 2 : 0),
+                          child: Text(
+                            cwd,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: mono.copyWith(
+                              fontSize: 10.5,
+                              height: 1.2,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                if (exit != null) ...[
+                  const SizedBox(width: FluttyTheme.spacingSm),
+                  _ExitPill(exit: exit, color: exitColor, scheme: scheme),
+                ],
+                if (canCopy) _CopyIconButton(copied: _copied, onTap: _copyText),
+              ],
+            ),
+          ),
+        if (showHeader && (hasOutput || widget.running))
+          Divider(height: 1, color: scheme.outlineVariant),
+        if (hasOutput || widget.running)
+          Stack(
+            children: [
+              ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: widget.maxHeight),
+                child: NotificationListener<ScrollNotification>(
+                  onNotification: _onScroll,
+                  child: SingleChildScrollView(
+                    controller: _scroll,
+                    padding: EdgeInsets.fromLTRB(
+                      10,
+                      showHeader ? 8 : 8,
+                      showHeader || !canCopy ? 10 : 38,
+                      8,
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (widget.truncated)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 4),
+                            child: Text(
+                              '… earlier output trimmed',
+                              style: mono.copyWith(
+                                fontSize: 10.5,
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        if (hasStdout)
+                          SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: _TerminalTextBlock(
+                              plainText: _stdoutPlain,
+                              spans: _stdoutSpans,
+                              style: outputStyle,
+                              onTapPath: widget.onTapPath,
+                            ),
+                          ),
+                        if (hasStderr) ...[
+                          if (hasStdout) ...[
+                            const SizedBox(height: 6),
+                            Text(
+                              'stderr',
+                              style: mono.copyWith(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w600,
+                                color: legibleDiffColor(
+                                  scheme.error,
+                                  background: wellSurface,
+                                  ink: scheme.onSurface,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                          ],
+                          SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: _TerminalTextBlock(
+                              plainText: _stderrPlain,
+                              spans: _stderrSpans,
+                              style: outputStyle,
+                              onTapPath: widget.onTapPath,
+                            ),
+                          ),
+                        ],
+                        if (widget.running)
+                          Padding(
+                            padding: EdgeInsets.only(top: hasOutput ? 3 : 0),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                CursorBlock(color: activeSignal, size: 11.5),
+                                if (!hasOutput) ...[
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    'Waiting for output…',
+                                    style: mono.copyWith(
+                                      fontSize: 11,
+                                      color: scheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              if (!showHeader && canCopy)
+                Positioned(
+                  top: 2,
+                  right: 2,
+                  child: _CopyIconButton(copied: _copied, onTap: _copyText),
+                ),
+              if (!_followTail && widget.running)
+                Positioned(
+                  right: 8,
+                  bottom: 8,
+                  child: _FollowTailPill(onTap: _resumeFollow),
+                ),
+            ],
+          ),
+      ],
+    );
+
+    if (widget.embedded) {
+      return ColoredBox(color: wellSurface, child: body);
+    }
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: wellSurface,
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+        border: Border.all(color: scheme.outlineVariant),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+        child: body,
+      ),
+    );
+  }
+}
+
+class _TerminalTextBlock extends StatelessWidget {
+  const _TerminalTextBlock({
+    required this.plainText,
+    required this.spans,
+    required this.style,
+    this.onTapPath,
+  });
+
+  final String plainText;
+  final List<TextSpan> spans;
+  final TextStyle style;
+  final ValueChanged<String>? onTapPath;
+
+  @override
+  Widget build(BuildContext context) {
+    if (onTapPath != null) {
+      return AcpPathText(
+        text: plainText,
+        spans: spans,
+        style: style,
+        onTapPath: onTapPath,
+      );
+    }
+    if (spans.length == 1 && spans.first.style == style) {
+      return SelectableText(plainText, style: style);
+    }
+    return SelectableText.rich(TextSpan(style: style, children: spans));
+  }
+}
+
+class _ExitPill extends StatelessWidget {
+  const _ExitPill({
+    required this.exit,
+    required this.color,
+    required this.scheme,
+  });
+
+  final AcpTerminalExitBadge exit;
+  final Color color;
+  final ColorScheme scheme;
+
+  @override
+  Widget build(BuildContext context) {
+    final mono = AcpChatTypography.monoStyleOf(context);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: exit.failed
+            ? scheme.error.withValues(alpha: 0.12)
+            : scheme.onSurface.withValues(alpha: 0.06),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(exit.icon, size: 12, color: color),
+            const SizedBox(width: 3),
+            Text(
+              exit.label,
+              style: mono.copyWith(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                color: color,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _CopyIconButton extends StatelessWidget {
+  const _CopyIconButton({required this.copied, required this.onTap});
+
+  final bool copied;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Tooltip(
+      message: copied ? 'Copied' : 'Copy output',
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(6),
+        child: Padding(
+          padding: const EdgeInsets.all(6),
+          child: Icon(
+            copied ? Icons.check_rounded : Icons.copy_rounded,
+            size: 14,
+            color: copied ? scheme.primary : scheme.onSurfaceVariant,
+            semanticLabel: copied ? 'Copied' : 'Copy output',
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _FollowTailPill extends StatelessWidget {
+  const _FollowTailPill({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final mono = AcpChatTypography.monoStyleOf(context);
+    return Material(
+      color: scheme.surfaceContainerHigh,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+        side: BorderSide(color: scheme.primary.withValues(alpha: 0.6)),
+      ),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.arrow_downward_rounded,
+                size: 13,
+                color: scheme.primary,
+              ),
+              const SizedBox(width: 4),
+              Text(
+                'Follow',
+                style: mono.copyWith(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: scheme.primary,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

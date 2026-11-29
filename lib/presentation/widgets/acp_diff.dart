@@ -6,6 +6,7 @@ import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show contrastRatio;
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
+import 'acp_tool_chrome.dart';
 
 /// Number of diff lines rendered before a show-more control is offered.
 ///
@@ -134,6 +135,10 @@ class AcpDiffView extends StatefulWidget {
     this.headerTrailing,
     this.semanticsLabel,
     this.bodyOnly = false,
+    this.embedded = false,
+    this.showHeader = true,
+    this.showStats = true,
+    this.onTapPath,
   });
 
   /// The diff to render.
@@ -158,6 +163,19 @@ class AcpDiffView extends StatefulWidget {
   /// deletion rather than a `---` file header.
   final bool bodyOnly;
 
+  /// Whether this diff sits inside an enclosing card surface, omitting the
+  /// outer card border to prevent nested cards.
+  final bool embedded;
+
+  /// Whether to render the path header bar above the diff lines.
+  final bool showHeader;
+
+  /// Whether to show `+N -M` line change statistics in the header bar.
+  final bool showStats;
+
+  /// Optional callback when the diff's file path header is tapped.
+  final ValueChanged<String>? onTapPath;
+
   @override
   State<AcpDiffView> createState() => _AcpDiffViewState();
 }
@@ -165,6 +183,8 @@ class AcpDiffView extends StatefulWidget {
 class _AcpDiffViewState extends State<AcpDiffView> {
   late List<String> _lines;
   late List<_DiffLineKind> _kinds;
+  late int _addedLines;
+  late int _removedLines;
   late int _visibleCount;
   late bool _sourceTruncated;
 
@@ -194,6 +214,17 @@ class _AcpDiffViewState extends State<AcpDiffView> {
     final bounded = _sourceTruncated ? source.substring(0, maxChars) : source;
     _lines = bounded.split('\n');
     _kinds = _classifyDiffLines(_lines, bodyOnly: widget.bodyOnly);
+    var added = 0;
+    var removed = 0;
+    for (final kind in _kinds) {
+      if (kind == _DiffLineKind.addition) {
+        added++;
+      } else if (kind == _DiffLineKind.deletion) {
+        removed++;
+      }
+    }
+    _addedLines = added;
+    _removedLines = removed;
     _visibleCount = _initialCount;
   }
 
@@ -282,83 +313,130 @@ class _AcpDiffViewState extends State<AcpDiffView> {
                   'first ${_lines.length} lines'
             : 'Diff for ${widget.diff.path}, ${_lines.length} lines');
     final headerTrailing = widget.headerTrailing;
+    final onTapPath = widget.onTapPath;
+    final headerBg = widget.embedded
+        ? Color.alphaBlend(
+            (isDark ? Colors.black : scheme.onSurface).withValues(
+              alpha: isDark ? 0.16 : 0.025,
+            ),
+            scheme.surface,
+          )
+        : scheme.surfaceContainerHighest;
     // A header that shares its row with an action, such as a hunk header
     // with its function name, may wrap rather than lose that context.
-    final headerText = Text(
+    final rawHeaderText = Text(
       widget.diff.path,
       maxLines: headerTrailing == null ? 1 : 2,
       overflow: TextOverflow.ellipsis,
       style: AcpChatTypography.monoStyleOf(context).copyWith(
         fontSize: 12,
         fontWeight: FontWeight.w600,
-        color: scheme.onSurface,
+        color: onTapPath != null ? scheme.primary : scheme.onSurface,
+        decoration: onTapPath != null ? TextDecoration.underline : null,
+        decorationColor: scheme.primary,
       ),
+    );
+    final headerText = onTapPath == null
+        ? rawHeaderText
+        : InkWell(
+            onTap: () => onTapPath(widget.diff.path),
+            borderRadius: BorderRadius.circular(4),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: rawHeaderText,
+            ),
+          );
+    final showStats =
+        widget.showStats && (_addedLines > 0 || _removedLines > 0);
+    final diffBodySurface = widget.embedded
+        ? Color.alphaBlend(
+            (isDark ? Colors.black : scheme.onSurface).withValues(
+              alpha: isDark ? 0.24 : 0.03,
+            ),
+            scheme.surface,
+          )
+        : null;
+
+    final contentColumn = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (widget.showHeader) ...[
+          Container(
+            width: double.infinity,
+            color: headerBg,
+            padding: EdgeInsets.symmetric(
+              horizontal: widget.embedded ? 10 : FluttyTheme.spacingSm,
+              vertical: headerTrailing == null ? 6 : 0,
+            ),
+            child: Row(
+              children: [
+                Expanded(child: headerText),
+                if (showStats) ...[
+                  const SizedBox(width: FluttyTheme.spacingSm),
+                  AcpDiffStatBadge(
+                    addedLines: _addedLines,
+                    removedLines: _removedLines,
+                    surface: headerBg,
+                  ),
+                ],
+                ?headerTrailing,
+              ],
+            ),
+          ),
+          if (widget.embedded) Divider(height: 1, color: scheme.outlineVariant),
+        ],
+        // Rows span at least the visible width so each line's tint
+        // reads as a full bar, and scroll sideways when a line is wider.
+        ColoredBox(
+          color: diffBodySurface ?? Colors.transparent,
+          child: LayoutBuilder(
+            builder: (context, constraints) => SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  minWidth: constraints.hasBoundedWidth
+                      ? constraints.maxWidth
+                      : 0,
+                ),
+                child: IntrinsicWidth(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    mainAxisSize: MainAxisSize.min,
+                    children: rows,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        if (_sourceTruncated) _DiffTruncationNotice(limit: _cappedChars),
+        if (truncated)
+          _DiffPagingFooter(
+            visible: visible,
+            total: _lines.length,
+            remaining: remaining,
+            onShowMore: remaining > 0 ? _showMore : null,
+            onShowLess: visible > _initialCount ? _showLess : null,
+          ),
+      ],
     );
 
     return Semantics(
       label: semanticsLabel,
       container: true,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-          border: Border.all(color: scheme.outline),
-        ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: double.infinity,
-                color: scheme.surfaceContainerHighest,
-                padding: EdgeInsets.symmetric(
-                  horizontal: FluttyTheme.spacingSm,
-                  vertical: headerTrailing == null ? 6 : 0,
-                ),
-                child: headerTrailing == null
-                    ? headerText
-                    : Row(
-                        children: [
-                          Expanded(child: headerText),
-                          headerTrailing,
-                        ],
-                      ),
+      child: widget.embedded
+          ? contentColumn
+          : DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+                border: Border.all(color: scheme.outline),
               ),
-              // Rows span at least the visible width so each line's tint
-              // reads as a full bar, and scroll sideways when a line is wider.
-              LayoutBuilder(
-                builder: (context, constraints) => SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(
-                      minWidth: constraints.hasBoundedWidth
-                          ? constraints.maxWidth
-                          : 0,
-                    ),
-                    child: IntrinsicWidth(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        mainAxisSize: MainAxisSize.min,
-                        children: rows,
-                      ),
-                    ),
-                  ),
-                ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+                child: contentColumn,
               ),
-              if (_sourceTruncated) _DiffTruncationNotice(limit: _cappedChars),
-              if (truncated)
-                _DiffPagingFooter(
-                  visible: visible,
-                  total: _lines.length,
-                  remaining: remaining,
-                  onShowMore: remaining > 0 ? _showMore : null,
-                  onShowLess: visible > _initialCount ? _showLess : null,
-                ),
-            ],
-          ),
-        ),
-      ),
+            ),
     );
   }
 }
