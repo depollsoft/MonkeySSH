@@ -2204,8 +2204,15 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         test('selectWindow redraw suppression handles $scenario', () async {
           final client = _MockSshClient();
           final session = _buildSession(client, connectionId: 1071);
-          const service = TmuxService(
-            windowSwitchActivityGracePeriod: Duration(milliseconds: 100),
+          // The grace period runs in real time from the moment the command
+          // completes. Only the scenario that waits for it to end uses a
+          // short one; in the others a stalled machine must not end it
+          // before the assertions run.
+          final service = TmuxService(
+            windowSwitchActivityGracePeriod:
+                scenario == 'first activity after grace period'
+                ? const Duration(milliseconds: 100)
+                : const Duration(hours: 1),
           );
           final selectOpened = Completer<void>();
           final selectResult = Completer<SSHSession>();

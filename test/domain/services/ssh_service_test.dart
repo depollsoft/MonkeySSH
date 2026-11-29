@@ -4477,10 +4477,13 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       final shell = await openShell();
       final session = shell.session;
       final terminal = session.terminal!;
-      // The hold assertions below run in real time; a 24ms quiet period can
-      // elapse between two event-loop turns on a loaded CI shard.
-      const quietPeriod = Duration(milliseconds: 400);
-      session.debugMonkeyMuxReplayCoalesceQuietPeriod = quietPeriod;
+      // The hold assertions run in real time. The replay flushes after the
+      // quiet period or the maximum hold, whichever comes first, so both are
+      // out of reach here: a loaded machine can stall longer than either
+      // default between two event-loop turns.
+      session
+        ..debugMonkeyMuxReplayCoalesceQuietPeriod = const Duration(hours: 1)
+        ..debugMonkeyMuxReplayCoalesceMaxHold = const Duration(hours: 1);
       final stdoutEvents = <String>[];
       final stdoutSubscription = session.shellStdoutStream.listen(
         stdoutEvents.add,
@@ -4490,9 +4493,8 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       var terminalNotifications = 0;
       terminal.addListener(() => terminalNotifications += 1);
 
-      // Writing only a partial replay marker must start coalescing and hold the
-      // output. pumpEventQueue drains the stream event; the lengthened quiet
-      // period keeps the coalesce timer from firing before the assertions.
+      // Writing only a partial replay marker must start coalescing and hold
+      // the output.
       shell.stdout.add(
         Uint8List.fromList(utf8.encode(monkeyMuxReplayMarker.substring(0, 12))),
       );
@@ -4506,21 +4508,21 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         ..add(
           Uint8List.fromList(utf8.encode(monkeyMuxReplayMarker.substring(12))),
         )
-        ..add(Uint8List.fromList(utf8.encode('coalesced replay')));
+        ..add(Uint8List.fromList(utf8.encode('coalesced ')));
       await pumpEventQueue();
 
       expect(firstLineText(terminal), isEmpty);
       expect(stdoutEvents, isEmpty);
       expect(terminalNotifications, 0);
 
-      // Wait comfortably past the coalesce quiet period so the buffered chunks
-      // flush as a single coalesced write.
-      await Future<void>.delayed(
-        quietPeriod + const Duration(milliseconds: 100),
+      // The next chunk re-arms the timer with a short quiet period, so the
+      // buffered chunks flush together as one coalesced write.
+      session.debugMonkeyMuxReplayCoalesceQuietPeriod = const Duration(
+        milliseconds: 10,
       );
-      await pumpEventQueue();
+      shell.stdout.add(Uint8List.fromList(utf8.encode('replay')));
+      await _waitUntil(() => firstLineText(terminal) == 'coalesced replay');
 
-      expect(firstLineText(terminal), 'coalesced replay');
       expect(stdoutEvents.join(), contains('coalesced replay'));
       expect(terminalNotifications, 1);
     });
