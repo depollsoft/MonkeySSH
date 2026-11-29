@@ -1697,6 +1697,7 @@ List<McpUiAttachment> _mergeToolCallAttachments({
           visibility: item.serverId != null
               ? item.visibility
               : candidate.visibility,
+          audience: candidate.audience ?? item.audience,
         ),
       );
     } else if (item.serverId != null) {
@@ -1744,6 +1745,7 @@ McpUiAttachment _mergeEventIntoAttachment(
   visibility: event.visibility.isNotEmpty
       ? event.visibility
       : existing.visibility,
+  audience: incoming?.audience ?? existing.audience,
 );
 
 List<McpUiAttachment> _mergeProxyAttachmentIntoList(
@@ -1765,6 +1767,7 @@ List<McpUiAttachment> _mergeProxyAttachmentIntoList(
       isCancelled: prev.isCancelled || incoming.isCancelled,
       isLegacyUiResource: incoming.isLegacyUiResource,
       visibility: incoming.visibility,
+      audience: incoming.audience ?? prev.audience,
     );
     return List<McpUiAttachment>.unmodifiable(result);
   }
@@ -1779,6 +1782,7 @@ List<McpUiAttachment> _mergeProxyAttachmentIntoList(
       toolResult: incoming.toolResult ?? prev.toolResult,
       inlineResource: incoming.inlineResource ?? prev.inlineResource,
       isCancelled: prev.isCancelled || incoming.isCancelled,
+      audience: incoming.audience ?? prev.audience,
     );
     return List<McpUiAttachment>.unmodifiable(result);
   }

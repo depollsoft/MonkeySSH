@@ -353,9 +353,14 @@ AcpTimelineEntry? _mapMessage(
         for (final block in entry.content)
           if (_isForUser(block)) block,
       ];
-      final mcpUiAttachments = extractMcpUiAttachmentsFromContentBlocks(
-        userVisibleBlocks,
-        ownerId: entryId,
+      final mcpUiAttachments = List<McpUiAttachment>.unmodifiable(
+        <McpUiAttachment>[
+          for (final attachment in extractMcpUiAttachmentsFromContentBlocks(
+            userVisibleBlocks,
+            ownerId: entryId,
+          ))
+            if (attachment.isVisibleToUser) attachment,
+        ],
       );
       return AcpAssistantMessageEntry(
         id: entryId,
@@ -541,7 +546,7 @@ String _markdownLinkText(String text) =>
     text.replaceAllMapped(RegExp(r'[\\\[\]]'), (m) => '\\${m[0]}');
 
 AcpToolCallEntry _mapToolCall(d.AcpToolCallEntry entry) {
-  final mcpUiAttachments = entry.mcpUiAttachments.isNotEmpty
+  final rawMcpUiAttachments = entry.mcpUiAttachments.isNotEmpty
       ? entry.mcpUiAttachments
       : extractMcpUiAttachmentsFromToolCall(
           toolCallId: entry.toolCallId,
@@ -555,6 +560,10 @@ AcpToolCallEntry _mapToolCall(d.AcpToolCallEntry entry) {
               entry.status == d.AcpToolStatus.cancelled ||
               entry.status == d.AcpToolStatus.failed,
         );
+  final mcpUiAttachments = List<McpUiAttachment>.unmodifiable(<McpUiAttachment>[
+    for (final attachment in rawMcpUiAttachments)
+      if (attachment.isVisibleToUser) attachment,
+  ]);
   final mcpUiUris = <String>{
     for (final attachment in mcpUiAttachments) attachment.resourceUri.trim(),
   };
@@ -637,7 +646,7 @@ AcpToolCallEntry _mapToolCall(d.AcpToolCallEntry entry) {
   // ACP content blocks are the adapter's user-facing result stream. Prefer
   // them over rawOutput, which may be a very large provider/Fabric tracing
   // envelope containing duplicated args, call ids, phases, and results.
-  final hasInlineMcpUi = mcpUiAttachments.any(
+  final hasInlineMcpUi = rawMcpUiAttachments.any(
     (attachment) => attachment.inlineResource != null,
   );
   final rawOutputForDisplay = hasInlineMcpUi

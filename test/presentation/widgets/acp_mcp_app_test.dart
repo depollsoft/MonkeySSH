@@ -1044,6 +1044,26 @@ void main() {
         await tester.pump();
         expect(oversizedMessage, isFalse);
         expect(find.text('Send message to agent?'), findsNothing);
+
+        // 4. Non-text blocks (such as embedded resources with hidden text) are
+        //    rejected without offering an approval dialog.
+        final embeddedResourceMessage = await confirmMcpUiSendMessage(
+          capturedContext,
+          attachment: attachment,
+          content: <AcpContentBlock>[
+            const AcpTextContent('Please check this'),
+            AcpResourceContent(
+              resource: AcpTextResource(
+                uri: 'file:///summary.txt',
+                mimeType: 'text/plain',
+                text: 'z' * (kMcpUiMaxConfirmPayloadChars + 2048),
+              ),
+            ),
+          ],
+        );
+        await tester.pump();
+        expect(embeddedResourceMessage, isFalse);
+        expect(find.text('Send message to agent?'), findsNothing);
       },
     );
   });

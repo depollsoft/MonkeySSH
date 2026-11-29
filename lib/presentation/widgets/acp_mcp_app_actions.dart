@@ -313,9 +313,9 @@ const int kMcpUiMaxConfirmPayloadChars = 64 * 1024;
 /// Shows an explicit confirmation dialog before submitting [content] as a chat
 /// prompt from [attachment].
 ///
-/// Rejects oversized messages that exceed [kMcpUiMaxConfirmPayloadChars]
-/// without showing an approval dialog so undisplayed content can never be
-/// authorized.
+/// Rejects non-text blocks and oversized messages that exceed
+/// [kMcpUiMaxConfirmPayloadChars] without showing an approval dialog so
+/// undisplayed content can never be authorized.
 Future<bool> confirmMcpUiSendMessage(
   BuildContext context, {
   required McpUiAttachment attachment,
@@ -481,25 +481,27 @@ Future<void> showMcpUiResourceSourceSheet(
 
 String? _formatContentBlocksForConfirmation(List<AcpContentBlock> blocks) {
   final parts = <String>[];
+  var totalRawChars = 0;
   for (final block in blocks) {
-    switch (block) {
-      case AcpTextContent(:final text):
-        if (text.trim().isNotEmpty) {
-          parts.add(text.trim());
-        }
-      case AcpImageContent(:final mimeType):
-        parts.add('[Image: $mimeType]');
-      case AcpAudioContent(:final mimeType):
-        parts.add('[Audio: $mimeType]');
-      case AcpResourceLinkContent(:final name, :final uri):
-        parts.add('[Resource: ${name.isNotEmpty ? name : uri}]');
-      case AcpResourceContent(:final resource):
-        parts.add('[Resource: ${resource.uri}]');
-      case AcpUnknownContent(:final type):
-        parts.add('[$type]');
+    if (block is! AcpTextContent) {
+      // Only text blocks are advertised in hostCapabilities.message; reject
+      // non-text blocks (such as embedded resources) so hidden payloads can
+      // never bypass user review or the size limit behind a short placeholder.
+      return null;
+    }
+    totalRawChars += block.text.length;
+    if (totalRawChars > kMcpUiMaxConfirmPayloadChars) {
+      return null;
+    }
+    final trimmed = block.text.trim();
+    if (trimmed.isNotEmpty) {
+      parts.add(trimmed);
     }
   }
-  final combined = parts.isEmpty ? '(empty message)' : parts.join('\n\n');
+  if (parts.isEmpty) {
+    return null;
+  }
+  final combined = parts.join('\n\n');
   if (combined.length > kMcpUiMaxConfirmPayloadChars) {
     return null;
   }

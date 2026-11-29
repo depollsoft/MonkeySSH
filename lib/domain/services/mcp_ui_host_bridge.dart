@@ -466,11 +466,16 @@ final class McpUiHostBridge {
       _sendError(id, -32601, 'Sending messages is not supported');
       return;
     }
-    final blocks = _parseContentBlocks(
+    final parsed = _parseTextMessageBlocks(
       params['content'],
       maxBlocks: kMcpUiMaxModelContextBlocks,
       maxBytes: kMcpUiMaxModelContextBytes,
     );
+    if (parsed.errorMessage != null) {
+      _sendError(id, -32602, parsed.errorMessage!);
+      return;
+    }
+    final blocks = parsed.blocks;
     if (blocks.isEmpty) {
       _sendError(id, -32602, 'Message content must be non-empty');
       return;
@@ -738,6 +743,66 @@ final class McpUiHostBridge {
     final value = raw.toDouble();
     if (!value.isFinite || value <= 0) return null;
     return value.clamp(min, max);
+  }
+
+  static ({List<AcpContentBlock> blocks, String? errorMessage})
+  _parseTextMessageBlocks(
+    Object? raw, {
+    required int maxBlocks,
+    required int maxBytes,
+  }) {
+    final rawItems = <Object?>[];
+    if (raw is List) {
+      rawItems.addAll(raw);
+    } else if (raw is Map) {
+      rawItems.add(raw);
+    } else if (raw is String && raw.trim().isNotEmpty) {
+      rawItems.add(<String, Object?>{'type': 'text', 'text': raw});
+    } else {
+      return (blocks: const <AcpContentBlock>[], errorMessage: null);
+    }
+    if (rawItems.length > maxBlocks) {
+      return (
+        blocks: const <AcpContentBlock>[],
+        errorMessage: 'Message contains too many content blocks',
+      );
+    }
+
+    final blocks = <AcpContentBlock>[];
+    var totalBytes = 0;
+    for (final item in rawItems) {
+      final map = AcpJson.object(item);
+      if (map == null) {
+        return (
+          blocks: const <AcpContentBlock>[],
+          errorMessage: 'Only text content blocks are supported for ui/message',
+        );
+      }
+      final block = AcpContentBlock.fromJson(map);
+      if (block is! AcpTextContent) {
+        return (
+          blocks: const <AcpContentBlock>[],
+          errorMessage: 'Only text content blocks are supported for ui/message',
+        );
+      }
+      if (block.text.trim().isEmpty) continue;
+      // Strip any unreviewed annotations/_meta/extensions so only the exact
+      // text shown in the confirmation dialog is forwarded to the agent.
+      final cleanBlock = AcpTextContent(block.text);
+      final encodedLength = utf8.encode(jsonEncode(cleanBlock.toJson())).length;
+      if (totalBytes + encodedLength > maxBytes) {
+        return (
+          blocks: const <AcpContentBlock>[],
+          errorMessage: 'Message content exceeds maximum allowed size',
+        );
+      }
+      totalBytes += encodedLength;
+      blocks.add(cleanBlock);
+    }
+    return (
+      blocks: List<AcpContentBlock>.unmodifiable(blocks),
+      errorMessage: null,
+    );
   }
 
   static List<AcpContentBlock> _parseContentBlocks(

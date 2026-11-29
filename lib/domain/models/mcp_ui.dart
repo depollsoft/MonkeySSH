@@ -1096,6 +1096,7 @@ final class McpUiAttachment {
     this.isCancelled = false,
     this.isLegacyUiResource = false,
     List<String> visibility = kMcpUiDefaultVisibility,
+    List<String>? audience,
   }) : toolInput = toolInput == null
            ? null
            : AcpJson.immutableObject(toolInput),
@@ -1104,7 +1105,10 @@ final class McpUiAttachment {
            : AcpJson.immutableObject(toolResult),
        hasProxyToolResult =
            hasProxyToolResult ?? (serverId != null && toolResult != null),
-       visibility = List<String>.unmodifiable(visibility);
+       visibility = List<String>.unmodifiable(visibility),
+       audience = audience == null || audience.isEmpty
+           ? null
+           : List<String>.unmodifiable(audience);
 
   /// Stable identifier for this attachment within the timeline.
   final String id;
@@ -1150,6 +1154,13 @@ final class McpUiAttachment {
   /// SEP-1865 visibility flags (`'model'`, `'app'`).
   final List<String> visibility;
 
+  /// Source content block `annotations.audience`, when explicitly specified.
+  ///
+  /// When non-empty and missing `'user'` (for example `['assistant']`), the
+  /// attachment is model-only context and must not render as a user-visible
+  /// MCP App card.
+  final List<String>? audience;
+
   /// Whether this attachment can lazy-load its resource via
   /// `monkeyssh/mcp_ui/resources_read`.
   bool get canFetchRemoteResource =>
@@ -1166,6 +1177,10 @@ final class McpUiAttachment {
   /// Whether the tool is visible to the app view.
   bool get isVisibleToApp => visibility.contains('app');
 
+  /// Whether this attachment is meant for the user to see.
+  bool get isVisibleToUser =>
+      audience == null || audience!.isEmpty || audience!.contains('user');
+
   /// Approximate retained byte footprint for timeline memory accounting.
   int get approximateBytes {
     var total =
@@ -1177,6 +1192,11 @@ final class McpUiAttachment {
         (toolName?.length ?? 0) +
         (inlineResource?.approximateBytes ?? 0) +
         128;
+    if (audience != null) {
+      for (final entry in audience!) {
+        total += entry.length;
+      }
+    }
     if (toolInput != null) {
       total += _safeJsonByteLength(toolInput!);
     }
@@ -1201,6 +1221,7 @@ final class McpUiAttachment {
     bool? isCancelled,
     bool? isLegacyUiResource,
     List<String>? visibility,
+    List<String>? audience,
   }) => McpUiAttachment(
     id: id ?? this.id,
     resourceUri: resourceUri ?? this.resourceUri,
@@ -1215,6 +1236,7 @@ final class McpUiAttachment {
     isCancelled: isCancelled ?? this.isCancelled,
     isLegacyUiResource: isLegacyUiResource ?? this.isLegacyUiResource,
     visibility: visibility ?? this.visibility,
+    audience: audience ?? this.audience,
   );
 
   @override
@@ -1232,6 +1254,7 @@ final class McpUiAttachment {
           isCancelled == other.isCancelled &&
           isLegacyUiResource == other.isLegacyUiResource &&
           const ListEquality<String>().equals(visibility, other.visibility) &&
+          const ListEquality<String>().equals(audience, other.audience) &&
           const DeepCollectionEquality().equals(toolInput, other.toolInput) &&
           const DeepCollectionEquality().equals(toolResult, other.toolResult);
 
@@ -1248,6 +1271,7 @@ final class McpUiAttachment {
     isCancelled,
     isLegacyUiResource,
     const ListEquality<String>().hash(visibility),
+    const ListEquality<String>().hash(audience),
     const DeepCollectionEquality().hash(toolInput),
     const DeepCollectionEquality().hash(toolResult),
   );
@@ -1394,13 +1418,25 @@ List<McpUiAttachment> extractMcpUiAttachmentsFromToolCall({
     resourceUri: toolMeta?.resourceUri,
   );
 
-  final inlinePayloads = <McpUiResourcePayload>[];
-  final seenUris = <String>{};
+  final inlinePayloads =
+      <({McpUiResourcePayload payload, List<String>? audience})>[];
+  final seenUriIndices = <String, int>{};
 
-  void addInline(McpUiResourcePayload? payload) {
+  void addInline(McpUiResourcePayload? payload, List<String>? audience) {
     if (payload == null) return;
-    if (seenUris.add(payload.uri)) {
-      inlinePayloads.add(payload);
+    final normalizedAudience = audience == null || audience.isEmpty
+        ? null
+        : audience;
+    final existingIndex = seenUriIndices[payload.uri];
+    if (existingIndex == null) {
+      seenUriIndices[payload.uri] = inlinePayloads.length;
+      inlinePayloads.add((payload: payload, audience: normalizedAudience));
+    } else if (inlinePayloads[existingIndex].audience == null &&
+        normalizedAudience != null) {
+      inlinePayloads[existingIndex] = (
+        payload: inlinePayloads[existingIndex].payload,
+        audience: normalizedAudience,
+      );
     }
   }
 
@@ -1408,18 +1444,22 @@ List<McpUiAttachment> extractMcpUiAttachmentsFromToolCall({
     if (item is AcpToolContentBlock) {
       final block = item.content;
       if (block is AcpResourceContent) {
-        addInline(McpUiResourcePayload.tryFromEmbeddedResource(block.resource));
+        addInline(
+          McpUiResourcePayload.tryFromEmbeddedResource(block.resource),
+          _extractResourceAudience(block),
+        );
       }
     }
   }
 
-  for (final payload in _extractInlineResourcesFromRawOutput(rawOutput)) {
-    addInline(payload);
+  for (final extracted in _extractInlineResourcesFromRawOutput(rawOutput)) {
+    addInline(extracted.payload, extracted.audience);
   }
 
   final attachments = <McpUiAttachment>[];
   for (var i = 0; i < inlinePayloads.length; i++) {
-    final payload = inlinePayloads[i];
+    final item = inlinePayloads[i];
+    final payload = item.payload;
     attachments.add(
       McpUiAttachment(
         id: '$toolCallId:inline:$i',
@@ -1436,12 +1476,15 @@ List<McpUiAttachment> extractMcpUiAttachmentsFromToolCall({
         isCancelled: isCancelled,
         isLegacyUiResource: payload.isLegacyUiResource,
         visibility: visibility,
+        audience: item.audience,
       ),
     );
   }
 
   final metaUri = toolMeta?.resourceUri;
-  if (metaUri != null && metaUri.isNotEmpty && !seenUris.contains(metaUri)) {
+  if (metaUri != null &&
+      metaUri.isNotEmpty &&
+      !seenUriIndices.containsKey(metaUri)) {
     attachments.add(
       McpUiAttachment(
         id: '$toolCallId:meta',
@@ -1481,6 +1524,7 @@ List<McpUiAttachment> extractMcpUiAttachmentsFromContentBlocks(
         title: _bestAttachmentTitle(title: title, resourceUri: payload.uri),
         inlineResource: payload,
         isLegacyUiResource: payload.isLegacyUiResource,
+        audience: _extractResourceAudience(block),
       ),
     );
   }
@@ -1491,7 +1535,8 @@ List<McpUiAttachment> extractMcpUiAttachmentsFromContentBlocks(
 /// MCP UI resource carried in [McpUiToolEvent.result].
 McpUiAttachment? attachmentFromMcpUiToolEvent(McpUiToolEvent event) {
   final inlineResources = _extractInlineResourcesFromRawOutput(event.result);
-  final inlineResource = inlineResources.firstOrNull;
+  final inlineEntry = inlineResources.firstOrNull;
+  final inlineResource = inlineEntry?.payload;
   final resourceUri = event.resourceUri ?? inlineResource?.uri;
   if (resourceUri == null || resourceUri.isEmpty) return null;
   return McpUiAttachment(
@@ -1516,6 +1561,7 @@ McpUiAttachment? attachmentFromMcpUiToolEvent(McpUiToolEvent event) {
         inlineResource.isLegacyUiResource &&
         event.resourceUri == null,
     visibility: event.visibility,
+    audience: event.resourceUri == null ? inlineEntry?.audience : null,
   );
 }
 
@@ -1525,10 +1571,24 @@ McpUiToolMeta? _tryToolMetaFromRawOutput(Object? rawOutput) {
   return McpUiToolMeta.tryFromMeta(AcpJson.meta(map));
 }
 
-List<McpUiResourcePayload> _extractInlineResourcesFromRawOutput(
-  Object? rawOutput,
-) {
-  final results = <McpUiResourcePayload>[];
+List<String>? _extractBlockAudience(Map<String, Object?> map) {
+  final annotations = AcpJson.objectField(map, 'annotations');
+  if (annotations == null || !annotations.containsKey('audience')) return null;
+  final audience = AcpJson.strings(annotations['audience']);
+  return audience.isEmpty ? null : audience;
+}
+
+List<String>? _extractResourceAudience(AcpResourceContent block) {
+  final blockAudience = block.annotations?.audience;
+  if (blockAudience != null && blockAudience.isNotEmpty) {
+    return blockAudience;
+  }
+  return _extractBlockAudience(block.resource.extensions);
+}
+
+List<({McpUiResourcePayload payload, List<String>? audience})>
+_extractInlineResourcesFromRawOutput(Object? rawOutput) {
+  final results = <({McpUiResourcePayload payload, List<String>? audience})>[];
   void inspectList(List<Object?> items) {
     for (final item in items) {
       final map = AcpJson.object(item);
@@ -1539,12 +1599,21 @@ List<McpUiResourcePayload> _extractInlineResourcesFromRawOutput(
           final payload = McpUiResourcePayload.tryFromResourceObject(
             resourceMap,
           );
-          if (payload != null) results.add(payload);
+          if (payload != null) {
+            results.add((
+              payload: payload,
+              audience:
+                  _extractBlockAudience(map) ??
+                  _extractBlockAudience(resourceMap),
+            ));
+          }
         }
       } else if (map.containsKey('uri') &&
           (map.containsKey('text') || map.containsKey('blob'))) {
         final payload = McpUiResourcePayload.tryFromResourceObject(map);
-        if (payload != null) results.add(payload);
+        if (payload != null) {
+          results.add((payload: payload, audience: _extractBlockAudience(map)));
+        }
       }
     }
   }
@@ -1563,7 +1632,14 @@ List<McpUiResourcePayload> _extractInlineResourcesFromRawOutput(
           final payload = McpUiResourcePayload.tryFromResourceObject(
             resourceMap,
           );
-          if (payload != null) results.add(payload);
+          if (payload != null) {
+            results.add((
+              payload: payload,
+              audience:
+                  _extractBlockAudience(map) ??
+                  _extractBlockAudience(resourceMap),
+            ));
+          }
         }
       }
     }
