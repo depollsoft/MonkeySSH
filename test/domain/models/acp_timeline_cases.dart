@@ -48,6 +48,74 @@ void registerDomainModelsAcpTimelineTests() {
       );
     });
 
+    test(
+      'compaction chunks, replacement and clearing keep the original position',
+      () {
+        final builder = AcpTimelineBuilder();
+        void apply(String kind, Map<String, Object?> patch) => builder.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': kind,
+            'compactionId': 'c',
+            ...patch,
+          }),
+        );
+        apply('compaction_update', {'status': 'in_progress'});
+        builder.apply(_chunk('user_message_chunk', 'Next request'));
+        apply('compaction_summary_chunk', {
+          'content': {'type': 'text', 'text': 'Draft'},
+        });
+        AcpActivityRecord record() =>
+            builder.snapshot().entries.first as AcpActivityRecord;
+        expect((record().body.content.single as AcpTextContent).text, 'Draft');
+        apply('compaction_update', {
+          'status': 'completed',
+          'summary': [
+            {'type': 'text', 'text': 'Final summary'},
+          ],
+        });
+        expect(record().fields['status'], 'completed');
+        expect(
+          (record().body.content.single as AcpTextContent).text,
+          'Final summary',
+        );
+        apply('compaction_update', {'summary': null});
+        expect(record().body.content, isEmpty);
+        expect(builder.snapshot().entries, hasLength(2));
+      },
+    );
+
+    test('identified plans replace and remove within their own session', () {
+      final builder = AcpTimelineBuilder();
+      void plan(String id, String text, {String? child}) => builder.apply(
+        AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'plan_update',
+          'plan': {'planId': id, 'type': 'markdown', 'content': text},
+        }),
+        childSessionId: child,
+      );
+      plan('a', 'First');
+      plan('b', 'Second');
+      plan('a', 'Child', child: 'scout');
+      plan('a', 'Updated');
+      final before = builder
+          .snapshot()
+          .entries
+          .whereType<AcpActivityRecord>()
+          .toList();
+      expect(
+        before.map((p) => (p.body.content.single as AcpTextContent).text),
+        ['Updated', 'Second', 'Child'],
+      );
+      builder.apply(
+        AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'plan_removed',
+          'planId': 'a',
+        }),
+      );
+      final after = builder.snapshot().entries.whereType<AcpActivityRecord>();
+      expect(after.map((p) => (p.scope, p.id)), [(null, 'b'), ('scout', 'a')]);
+    });
+
     group('AcpTimelineBuilder content grouping', () {
       test('groups chunks with the same message id into one entry', () {
         final timeline = _run(AcpTimelineBuilder(), [

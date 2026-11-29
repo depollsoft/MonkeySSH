@@ -456,12 +456,12 @@ String _segmentText(AcpThreadChild child) {
     ]),
     AcpToolCallEntry(:final toolCall) => _toolText(toolCall),
     AcpPlanEntry(:final plan) => _joinNonEmpty([
+      plan.markdown,
       for (final item in plan.items) item.title,
     ]),
-    AcpStatusEntry(:final message, :final detail) => _joinNonEmpty([
-      message,
-      detail,
-    ]),
+    AcpStatusEntry(:final message, :final detail, :final body) => _joinNonEmpty(
+      [body?.markdown, message, detail],
+    ),
     AcpSubagentTranscriptEntry() || AcpUsageEntry() => '',
   };
 }

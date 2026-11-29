@@ -814,9 +814,24 @@ func TestAcpAdaptiveAttachEchoesDirectForSafeShortReplay(t *testing.T) {
 	}
 }
 
+func TestAcpChildAssociationRetainsOnlyRoutingFields(t *testing.T) {
+	b := newTestAcpBridge()
+	raw := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent","update":{"sessionUpdate":"subagent_update","sessionId":"child","title":"private","state":{"state":"running"}}}}`)
+	b.publish("output", raw, "", nil)
+	b.publish("output", raw, "", nil)
+	if len(b.childAssociations) != 1 {
+		t.Fatalf("got %d child associations", len(b.childAssociations))
+	}
+	encoded, err := json.Marshal(b.childAssociations[0])
+	if err != nil || string(encoded) != `{"sessionId":"parent","update":{"sessionUpdate":"subagent_update","sessionId":"child"}}` {
+		t.Fatalf("unexpected routing snapshot %s, %v", encoded, err)
+	}
+}
+
 func TestAcpFreshAttachSkipsHistoricalReplayButKeepsPending(t *testing.T) {
 	t.Parallel()
 	bridge := newTestAcpBridge()
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent","update":{"sessionUpdate":"subagent_update","sessionId":"child","cwd":"/repo/work","title":"Old title"}}}`), "", nil)
 	bridge.publish(
 		"output",
 		json.RawMessage(`{"jsonrpc":"2.0","method":"historical"}`),
@@ -825,7 +840,7 @@ func TestAcpFreshAttachSkipsHistoricalReplayButKeepsPending(t *testing.T) {
 	)
 	bridge.publish(
 		"output",
-		json.RawMessage(`{"jsonrpc":"2.0","id":"permission-1","method":"session/request_permission"}`),
+		json.RawMessage(`{"jsonrpc":"2.0","id":"permission-1","method":"session/request_permission","params":{"sessionId":"child"}}`),
 		"",
 		nil,
 	)
@@ -863,12 +878,17 @@ func TestAcpFreshAttachSkipsHistoricalReplayButKeepsPending(t *testing.T) {
 
 	reader := bufio.NewReader(peer)
 	hello := readTestAcpFrame(t, reader, peer)
+	association := readTestAcpFrame(t, reader, peer)
 	pending := readTestAcpFrame(t, reader, peer)
 	replayEnd := readTestAcpFrame(t, reader, peer)
 	live := readTestAcpFrame(t, reader, peer)
 	if hello.Type != "hello" || hello.ReplayMode != "pending" ||
-		hello.Bridge == nil || hello.Bridge.NextSequence != 2 {
+		hello.Bridge == nil || hello.Bridge.NextSequence != 3 {
 		t.Fatalf("fresh attach hello = %#v", hello)
+	}
+	if association.Type != "output" || association.Sequence != 0 ||
+		!bytes.Contains(association.Data, []byte(`"cwd":"/repo/work"`)) || bytes.Contains(association.Data, []byte("Old title")) {
+		t.Fatalf("fresh attach child routing = %#v", association)
 	}
 	if pending.Type != "pending" || pending.Sequence != 0 ||
 		!bytes.Contains(pending.Data, []byte("session/request_permission")) {
@@ -877,7 +897,7 @@ func TestAcpFreshAttachSkipsHistoricalReplayButKeepsPending(t *testing.T) {
 	if replayEnd.Type != "replay_end" || replayEnd.ReplayMode != "pending" {
 		t.Fatalf("fresh attach replay end = %#v", replayEnd)
 	}
-	if live.Type != "output" || live.Sequence != 3 ||
+	if live.Type != "output" || live.Sequence != 4 ||
 		!bytes.Contains(live.Data, []byte("live")) {
 		t.Fatalf("fresh attach live frame = %#v", live)
 	}

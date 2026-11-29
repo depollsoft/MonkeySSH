@@ -35,6 +35,7 @@ import 'acp_provider_service.dart';
 import 'acp_recent_sessions_service.dart';
 import 'acp_telemetry.dart';
 import 'acp_telemetry_adapter.dart';
+import 'acp_workspace_instructions_store.dart';
 import 'diagnostics_log_service.dart';
 import 'monetization_service.dart';
 import 'monkeymux_acp_bridge_service.dart';
@@ -165,6 +166,7 @@ class AcpSessionManager {
     required AcpBridgeConnector connector,
     required AcpRecentSessionsService recentSessions,
     required bool Function() isProUnlocked,
+    AcpWorkspaceInstructionsStore? workspaceInstructions,
     AcpMcpServerService? mcpServerService,
     AcpCustomProviderLookup? customProviders,
     AcpConcurrencyPolicy concurrencyPolicy = const AcpConcurrencyPolicy(),
@@ -175,6 +177,7 @@ class AcpSessionManager {
   }) : _connector = connector,
        _recentSessions = recentSessions,
        _isProUnlocked = isProUnlocked,
+       _workspaceInstructions = workspaceInstructions,
        _mcpServerService = mcpServerService,
        _customProviders = customProviders,
        _policy = concurrencyPolicy,
@@ -186,6 +189,7 @@ class AcpSessionManager {
   final AcpBridgeConnector _connector;
   final AcpRecentSessionsService _recentSessions;
   final bool Function() _isProUnlocked;
+  final AcpWorkspaceInstructionsStore? _workspaceInstructions;
   final AcpMcpServerService? _mcpServerService;
   final AcpCustomProviderLookup? _customProviders;
   final AcpConcurrencyPolicy _policy;
@@ -772,11 +776,28 @@ class AcpSessionManager {
   /// ones from a previous app run replayed by `session/load`.
   ValueListenable<AcpTerminalDisplay?> terminalDisplay(
     AcpSessionKey key,
-    String terminalId,
-  ) {
-    final service = _controllers[key.value]?.attachment.capabilityService;
-    return service?.terminalDisplay(key.acpSessionId, terminalId) ??
+    String terminalId, {
+    String? childSessionId,
+  }) {
+    final controller = _controllers[key.value];
+    if (childSessionId != null &&
+        controller?._childParents.containsKey(childSessionId) != true) {
+      return _unknownTerminalDisplay;
+    }
+    final service = controller?.attachment.capabilityService;
+    return service?.terminalDisplay(
+          childSessionId ?? key.acpSessionId,
+          terminalId,
+        ) ??
         _unknownTerminalDisplay;
+  }
+
+  /// Dismisses the notice the user saw, even if another arrives during a tap.
+  void dismissNotice(AcpSessionKey key, AcpNoticeUpdate notice) {
+    final controller = _controllers[key.value];
+    if (controller != null && identical(controller.state.notice, notice)) {
+      controller._update((s) => s.copyWith(clearNotice: true));
+    }
   }
 
   /// Returns a pending write body for explicit in-memory review only.
@@ -1577,6 +1598,9 @@ class AcpSessionManager {
         // Cancel only this session's own pending permission/write requests
         // before releasing its lease. A sibling fork keeps its own requests
         // and terminals through the shared capability service.
+        for (final child in controller._childParents.keys) {
+          await controller.attachment.capabilityService?.closeSession(child);
+        }
         await controller.attachment.capabilityService?.closeSession(
           key.acpSessionId,
         );
@@ -1700,6 +1724,17 @@ class AcpSessionManager {
     }
   }
 
+  /// Loads the saved instructions for the folder chosen in the launch sheet.
+  Future<String?> loadWorkspaceInstructions(int hostId, String cwd) async {
+    final folder = await _resolveWorkingDirectory(
+      hostId,
+      cwd,
+      trustAbsolute: true,
+    );
+    if (folder.value == null) throw const AcpWorkingDirectoryException();
+    return _workspaceInstructions?.read(hostId, folder.value!);
+  }
+
   /// Resolves requested workspace options into the concrete MCP server
   /// definitions and absolute additional directories for one session.
   ///
@@ -1784,9 +1819,34 @@ class AcpSessionManager {
       directories.add(value);
       if (directories.length >= kAcpMaxAdditionalDirectories) break;
     }
+    String? instructions;
+    try {
+      final edited = options?.instructions;
+      if (edited != null) {
+        if (edited.length > kAcpWorkspaceInstructionsMaxLength) {
+          throw const FormatException(
+            'Workspace instructions exceed the limit',
+          );
+        }
+        instructions = edited.trim().isEmpty ? null : edited.trim();
+        await _workspaceInstructions?.write(hostId, cwd, instructions);
+      } else {
+        instructions = await _workspaceInstructions?.read(hostId, cwd);
+      }
+    } on Object {
+      return (
+        error: const AcpSessionError(
+          kind: AcpSessionErrorKind.protocol,
+          message:
+              'Could not read or save workspace instructions on this device.',
+        ),
+        value: null,
+      );
+    }
     return (
       error: null,
       value: _ResolvedWorkspace(
+        instructions: instructions,
         mcpServerIds: selectedIds,
         mcpServers: selectedServers,
         additionalDirectories: directories,
@@ -2212,6 +2272,14 @@ class _SessionController {
   final List<String> _launchArgv;
   String _cwd;
   _ResolvedWorkspace _workspace;
+  // A child is registered synchronously on receipt, ahead of any capability
+  // requests that follow it in the same read from the shared bridge.
+  final _childParents = <String, String>{};
+  final _childCwds = <String, String>{};
+  final _childDirectories = <String, List<String>>{};
+  bool _ownsSession(String? id) =>
+      id != null && (id == _key.acpSessionId || _childParents.containsKey(id));
+  String? _childScope(String id) => id == _key.acpSessionId ? null : id;
   String? _workspaceNotice;
   final DateTime Function() _clock;
   final DiagnosticsLogger _diagnostics;
@@ -2311,16 +2379,37 @@ class _SessionController {
             .session
             .additionalDirectories ??
         false;
-    attachment.capabilityService?.setSessionAllowedRoots(_key.acpSessionId, [
-      _cwd,
-      if (shared) ..._workspace.additionalDirectories,
-    ]);
+    final root = _key.acpSessionId;
+    if (root.isEmpty) return;
+    final service = attachment.capabilityService;
+    if (service == null) return;
+    final rootDirectories = shared
+        ? _workspace.additionalDirectories
+        : const <String>[];
+    service.setSessionAllowedRoots(root, [_cwd, ...rootDirectories]);
+    final workingDirectories = {root: _cwd};
+    final additionalDirectories = {root: rootDirectories};
+    // An announcement always follows its parent's. Explicit null restores
+    // inheritance, including subsequent changes to any ancestor's workspace.
+    for (final entry in _childParents.entries) {
+      final child = entry.key;
+      final cwd = _childCwds[child] ?? workingDirectories[entry.value]!;
+      final dirs =
+          _childDirectories[child] ?? additionalDirectories[entry.value]!;
+      workingDirectories[child] = cwd;
+      additionalDirectories[child] = dirs;
+      service.setSessionAllowedRoots(child, [
+        cwd,
+        ...dirs,
+      ], rootSessionId: root);
+    }
   }
 
   /// Filters this session's workspace by the agent's advertised capabilities
   /// and surfaces a non-blocking notice for anything that could not be sent.
   AcpSessionWorkspaceSetup _workspaceSetup(AcpInitializeResult? init) {
     final setup = planAcpSessionWorkspaceSetup(
+      instructions: _workspace.instructions,
       mcpServers: _workspace.mcpServers,
       additionalDirectories: _workspace.additionalDirectories,
       capabilities:
@@ -2467,6 +2556,27 @@ class _SessionController {
       _subscribeSessionStreams();
     }
 
+    // A provider can announce a child or a plan in the same transport read as
+    // the session/new response, before its Future publishes the new root ID.
+    final earlyUpdates = <AcpJsonMap>[];
+    var earlyBytes = 0;
+    final earlySubscription = existingSessionId != null
+        ? null
+        : attachment.client.connection.notifications.listen((event) {
+            if (event.method != 'session/update' ||
+                earlyBytes > acpJsonRpcDefaultMaxFrameBytes) {
+              return;
+            }
+            final params = AcpJson.object(event.params);
+            if (params == null) return;
+            earlyBytes += utf8.encode(jsonEncode(params)).length;
+            if (earlyUpdates.length >= 256) {
+              earlyBytes = acpJsonRpcDefaultMaxFrameBytes + 1;
+            }
+            if (earlyBytes <= acpJsonRpcDefaultMaxFrameBytes) {
+              earlyUpdates.add(params);
+            }
+          });
     late final String resolvedSessionId;
     try {
       resolvedSessionId = reattachingActiveTurn
@@ -2480,7 +2590,13 @@ class _SessionController {
         await _drainHistoryReplayNotifications();
         _applyHistoryUnavailableWarningIfNeeded();
       }
+      if (earlyBytes > acpJsonRpcDefaultMaxFrameBytes) {
+        throw const AcpProtocolException(
+          'Too much session activity during setup',
+        );
+      }
     } finally {
+      unawaited(earlySubscription?.cancel());
       if (holdHistoryReplay) _finishHistoryReplayPublication();
     }
     _freshBridge = false;
@@ -2509,6 +2625,10 @@ class _SessionController {
     // A brand-new session's id was unknown until session/new returned, so its
     // update subscription is established here.
     if (existingSessionId == null) {
+      for (final params in earlyUpdates) {
+        final event = AcpSessionNotification.fromJson(params);
+        if (_ownsSession(event.sessionId)) _onSessionUpdate(event);
+      }
       _subscribeSessionStreams();
     }
     if (reattachingActiveTurn) _startDetachedTurnMonitor();
@@ -2738,6 +2858,7 @@ class _SessionController {
         final result = await attachment.client.newSession(
           cwd: _cwd,
           mcpServers: workspace.mcpServers,
+          instructions: workspace.instructions,
           additionalDirectories: workspace.additionalDirectories,
         );
         _applySetupResult(result);
@@ -2785,6 +2906,7 @@ class _SessionController {
                 sessionId: existingSessionId,
                 cwd: _cwd,
                 mcpServers: workspace.mcpServers,
+                instructions: workspace.instructions,
                 additionalDirectories: workspace.additionalDirectories,
               );
               _applySetupResult(resumed);
@@ -2807,6 +2929,7 @@ class _SessionController {
           sessionId: existingSessionId,
           cwd: _cwd,
           mcpServers: workspace.mcpServers,
+          instructions: workspace.instructions,
           additionalDirectories: workspace.additionalDirectories,
         );
         _applySetupResult(result);
@@ -2897,10 +3020,21 @@ class _SessionController {
       loadingTimeline = AcpTimelineBuilder(
         toolCallDefaults: {
           for (final request in _pendingPermissionRequests)
-            request.permission.toolCall.toolCallId:
-                previousTools[request.permission.toolCall.toolCallId] ??
+            acpScopedToolId(
+              _childScope(request.sessionId),
+              request.permission.toolCall.toolCallId,
+            ): previousTools[acpScopedToolId(
+                  _childScope(request.sessionId),
+                  request.permission.toolCall.toolCallId,
+                )] ??
                 AcpToolCallEntry(
-                  toolCallId: request.permission.toolCall.toolCallId,
+                  toolCallId: acpScopedToolId(
+                    _childScope(request.sessionId),
+                    request.permission.toolCall.toolCallId,
+                  ),
+                  parentToolCallId: _childScope(request.sessionId) == null
+                      ? null
+                      : acpChildGroup(request.sessionId),
                   order: 0,
                 ).merge(request.permission.toolCall),
         },
@@ -2910,6 +3044,7 @@ class _SessionController {
         sessionId: sessionId,
         cwd: _cwd,
         mcpServers: workspace.mcpServers,
+        instructions: workspace.instructions,
         additionalDirectories: workspace.additionalDirectories,
       );
       loaded = true;
@@ -2928,7 +3063,10 @@ class _SessionController {
       if (loaded) {
         loadingTimeline!.retainPendingToolCalls({
           for (final request in _pendingPermissionRequests)
-            request.permission.toolCall.toolCallId,
+            acpScopedToolId(
+              _childScope(request.sessionId),
+              request.permission.toolCall.toolCallId,
+            ),
         });
         // Local prompts continue to use the original builder while loading,
         // so input queued during the replay also keeps its ID and dispatches.
@@ -2963,7 +3101,7 @@ class _SessionController {
       (attachment.capabilityService?.registry.requests ??
               const <cap.AcpPendingClientRequest>[])
           .whereType<cap.AcpPendingPermission>()
-          .where((request) => request.sessionId == _key.acpSessionId);
+          .where((request) => _ownsSession(request.sessionId));
 
   void _applyHistoryUnavailableWarningIfNeeded() {
     if (!_historyRestoreUnavailable ||
@@ -3006,7 +3144,7 @@ class _SessionController {
     _updatesSub?.cancel();
     _mcpUiToolEventsSub?.cancel();
     _updatesSub = attachment.notifications
-        .where((notification) => notification.sessionId == _key.acpSessionId)
+        .where((notification) => _ownsSession(notification.sessionId))
         .listen(_onSessionUpdate);
     _mcpUiToolEventsSub = attachment.mcpUiToolEvents.listen(_onMcpUiToolEvent);
   }
@@ -3172,6 +3310,59 @@ class _SessionController {
   }
 
   void _onSessionUpdate(AcpSessionNotification notification) {
+    if (notification.update case AcpActivityUpdate(
+      kind: 'subagent_update',
+      :final fields,
+    )) {
+      final child = AcpJson.identifier(fields, 'sessionId');
+      if (child == null ||
+          child.isEmpty ||
+          child == _key.acpSessionId ||
+          child == notification.sessionId) {
+        return;
+      }
+      final parent = _childParents[child];
+      if (parent == null) {
+        final claimed = _manager._controllers.values.any(
+          (other) =>
+              !identical(other, this) &&
+              identical(other.attachment, attachment) &&
+              other._ownsSession(child),
+        );
+        if (_childParents.length >= 256 || claimed) return;
+        _childParents[child] = notification.sessionId;
+        attachment.capabilityService?.setSessionAutoApprovePermissions(
+          child,
+          enabled: _autoApprovePermissions,
+        );
+        final registry = attachment.capabilityService?.registry;
+        if (registry != null && registry.requests.isNotEmpty) {
+          scheduleMicrotask(() {
+            if (!_disposed) _onCapabilityRequestsChanged(registry.requests);
+          });
+        }
+      } else if (parent != notification.sessionId) {
+        return;
+      }
+      if (fields.containsKey('cwd')) {
+        _childCwds.remove(child);
+        if (fields['cwd'] case final String cwd) _childCwds[child] = cwd;
+      }
+      if (fields.containsKey('additionalDirectories')) {
+        _childDirectories.remove(child);
+        if (fields['additionalDirectories'] case final List<Object?> paths) {
+          _childDirectories[child] = paths
+              .whereType<String>()
+              .take(kAcpMaxAdditionalDirectories)
+              .toList();
+        }
+      }
+      if (parent == null ||
+          fields.containsKey('cwd') ||
+          fields.containsKey('additionalDirectories')) {
+        _syncAllowedRoots();
+      }
+    }
     _pendingSessionUpdates.addLast(notification);
     _sessionUpdatesEnqueued += 1;
     _scheduleSessionUpdatePump();
@@ -3298,11 +3489,23 @@ class _SessionController {
     final update = notification.update;
     (_loadingTimelineBuilder ?? _timelineBuilder).apply(
       update,
+      childSessionId: _childScope(notification.sessionId),
       createSnapshot: false,
     );
     _update((s) {
       var next = s.copyWith(lastActivityAt: _clock());
+      if (update is AcpNoticeUpdate) {
+        if (update.title.trim().isNotEmpty && _loadingTimelineBuilder == null) {
+          next = next.copyWith(notice: update);
+        }
+        return next;
+      }
+      // Child config, usage and lifecycle updates never change root controls.
+      if (notification.sessionId != _key.acpSessionId) return next;
       switch (update) {
+        case AcpNoticeUpdate():
+        case AcpActivityUpdate():
+          break;
         case AcpPlanUpdate(:final entries):
           next = next.copyWith(plan: _bounded(entries, _maxSessionListEntries));
         case AcpAvailableCommandsUpdate(:final commands):
@@ -3374,7 +3577,7 @@ class _SessionController {
     final writes = <AcpPendingWrite>[];
     final pendingPermissionKeys = <String>{};
     for (final request in requests) {
-      if (request.sessionId != _key.acpSessionId) continue;
+      if (!_ownsSession(request.sessionId)) continue;
       switch (request) {
         case cap.AcpPendingPermission(:final permission):
           final toolCall = permission.toolCall;
@@ -3384,7 +3587,10 @@ class _SessionController {
             AcpPendingPermission(
               requestKey: request.id,
               sessionId: request.sessionId,
-              toolCallId: toolCall.toolCallId,
+              toolCallId: acpScopedToolId(
+                _childScope(request.sessionId),
+                toolCall.toolCallId,
+              ),
               options: permission.options,
               requestedAt: request.requestedAt,
               title: toolCall.title,
@@ -3463,7 +3669,7 @@ class _SessionController {
   ) => [
     for (final request in requests)
       if (request is cap.AcpPendingElicitation &&
-          (request.isRequestScoped || request.sessionId == _key.acpSessionId))
+          (request.isRequestScoped || _ownsSession(request.sessionId)))
         AcpSessionElicitation(
           requestKey: request.id,
           request: request.elicitation,
@@ -3475,7 +3681,7 @@ class _SessionController {
     for (final awaiting
         in attachment.capabilityService?.registry.awaitingElicitations ??
             const <AcpAwaitingElicitation>[])
-      if (awaiting.sessionId == null || awaiting.sessionId == _key.acpSessionId)
+      if (awaiting.sessionId == null || _ownsSession(awaiting.sessionId))
         awaiting,
   ];
 
@@ -3772,6 +3978,12 @@ class _SessionController {
       _key.acpSessionId,
       enabled: enabled,
     );
+    for (final child in _childParents.keys) {
+      attachment.capabilityService?.setSessionAutoApprovePermissions(
+        child,
+        enabled: enabled,
+      );
+    }
     _update((state) => state.copyWith(autoApprovePermissions: enabled));
   }
 
@@ -4046,11 +4258,11 @@ class _SessionController {
     );
     try {
       _subscribeTransport();
+      _subscribeSessionNotifications();
       final init = await attachment.ensureInitialized();
       _update((s) => s.copyWith(initialization: init));
       _syncAllowedRoots();
-      // Subscribe before any replay so detached notifications are retained.
-      _subscribeSessionStreams();
+      _subscribeCapabilityRequests();
       final detachedTurnRunning =
           wasDetached && remoteBridge.inFlightTurnCount > 0;
       _historyRestoreUnavailable = false;
@@ -4629,12 +4841,14 @@ class _LaunchException implements Exception {
 /// resolved absolute additional directories. Held only in memory.
 final class _ResolvedWorkspace {
   const _ResolvedWorkspace({
+    this.instructions,
     this.mcpServerIds = const <String>[],
     this.mcpServers = const <AcpMcpServerConfig>[],
     this.additionalDirectories = const <String>[],
   });
 
   /// Selected server ids to persist, or `null` when defaults are unresolved.
+  final String? instructions;
   final List<String>? mcpServerIds;
   final List<AcpMcpServerConfig> mcpServers;
   final List<String> additionalDirectories;
@@ -4666,6 +4880,7 @@ final acpSessionManagerProvider = Provider<AcpSessionManager>((ref) {
   final manager = AcpSessionManager(
     connector: ref.watch(acpBridgeConnectorProvider),
     recentSessions: ref.watch(acpRecentSessionsServiceProvider),
+    workspaceInstructions: ref.watch(acpWorkspaceInstructionsProvider),
     mcpServerService: ref.watch(acpMcpServerServiceProvider),
     customProviders: ref.watch(acpCustomProviderServiceProvider),
     isProUnlocked: () =>

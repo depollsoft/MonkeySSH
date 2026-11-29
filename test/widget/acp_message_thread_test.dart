@@ -51,6 +51,54 @@ void main() {
   setUp(() => FluttyTheme.debugUseSystemFonts = true);
   tearDown(() => FluttyTheme.debugUseSystemFonts = false);
 
+  testWidgets(
+    'opens the reported plan file and reveals the compaction summary',
+    (tester) async {
+      String? opened;
+      await tester.pumpWidget(
+        wrap(
+          AcpMessageThread(
+            onOpenLocation: (location) => opened = location.path,
+            entries: [
+              AcpPlanEntry(
+                id: 'plan',
+                plan: AcpPlan(
+                  markdown: 'Review the changes.',
+                  path: '/repo/plan.md',
+                ),
+              ),
+              const AcpStatusEntry(
+                id: 'summary',
+                message: 'Context compacted',
+                body: AcpAssistantMessageEntry(
+                  id: 'body',
+                  markdown: 'Retained decisions',
+                ),
+              ),
+              const AcpUsageEntry(
+                id: 'usage',
+                usage: AcpUsage(
+                  contextUsedTokens: 50,
+                  contextWindow: 100,
+                  costAmount: 0.001,
+                  currency: 'USD',
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('<USD 0.01'), findsOneWidget);
+      await tester.tap(find.text('Open plan file'));
+      expect(opened, '/repo/plan.md');
+      expect(find.text('Retained decisions', findRichText: true), findsNothing);
+      await tester.tap(find.text('Context compacted'));
+      await tester.pumpAndSettle();
+      expect(find.text('Retained decisions', findRichText: true), findsWidgets);
+    },
+  );
+
   testWidgets('tool-result paths use the native thread link handler', (
     tester,
   ) async {

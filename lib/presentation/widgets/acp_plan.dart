@@ -1,7 +1,10 @@
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
+
 import '../../app/theme.dart';
 import '../../framework_material.dart';
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
+import 'acp_markdown.dart';
 
 /// Presentation helpers for [AcpPlanItemStatus].
 extension AcpPlanItemStatusPresentation on AcpPlanItemStatus {
@@ -19,7 +22,18 @@ extension AcpPlanItemStatusPresentation on AcpPlanItemStatus {
 /// Status is conveyed with an icon and text, never colour alone.
 class AcpPlanView extends StatelessWidget {
   /// Creates a plan view.
-  const AcpPlanView({required this.plan, super.key});
+  const AcpPlanView({
+    required this.plan,
+    this.onTapLink,
+    this.onOpenLocation,
+    super.key,
+  });
+
+  /// Opens links in the plan using the chat navigation policy.
+  final MarkdownTapLinkCallback? onTapLink;
+
+  /// Opens the plan file on the session host.
+  final ValueChanged<AcpToolLocation>? onOpenLocation;
 
   /// The plan to render.
   final AcpPlan plan;
@@ -33,7 +47,9 @@ class AcpPlanView extends StatelessWidget {
 
     return Semantics(
       container: true,
-      label: 'Plan, $completed of $total complete',
+      label: plan.markdown == null
+          ? 'Plan, $completed of $total complete'
+          : 'Plan',
       child: DecoratedBox(
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
@@ -62,11 +78,13 @@ class AcpPlanView extends StatelessWidget {
                       ),
                     ),
                   ),
-                  Text(
-                    '$completed/$total',
-                    style: AcpChatTypography.monoStyleOf(context)
-                        .copyWith(fontSize: 12, color: scheme.onSurfaceVariant),
-                  ),
+                  if (plan.markdown == null)
+                    Text(
+                      '$completed/$total',
+                      style: AcpChatTypography.monoStyleOf(
+                        context,
+                      ).copyWith(fontSize: 12, color: scheme.onSurfaceVariant),
+                    ),
                 ],
               ),
               if (total > 0) ...[
@@ -82,6 +100,18 @@ class AcpPlanView extends StatelessWidget {
                 ),
               ],
               const SizedBox(height: FluttyTheme.spacingSm),
+              if (plan.markdown case final markdown?)
+                AcpMarkdown(data: markdown, onTapLink: onTapLink),
+              if (plan.path case final path? when onOpenLocation != null)
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: TextButton.icon(
+                    onPressed: () =>
+                        onOpenLocation!(AcpToolLocation(path: path)),
+                    icon: const Icon(Icons.description_outlined, size: 16),
+                    label: const Text('Open plan file'),
+                  ),
+                ),
               for (final item in plan.items) _PlanItemRow(item: item),
             ],
           ),

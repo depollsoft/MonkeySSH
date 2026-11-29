@@ -305,6 +305,7 @@ final class AcpSessionState {
     List<AcpAvailableCommand> availableCommands = const <AcpAvailableCommand>[],
     List<AcpPlanEntry> plan = const <AcpPlanEntry>[],
     this.usage,
+    this.notice,
     this.lastStopReason,
     this.promptStatus = AcpPromptStatus.idle,
     List<AcpPendingPermission> pendingPermissions =
@@ -389,6 +390,9 @@ final class AcpSessionState {
 
   /// Latest execution plan entries.
   final List<AcpPlanEntry> plan;
+
+  /// Most recent undismissed live advisory.
+  final AcpNoticeUpdate? notice;
 
   /// Latest usage/context update.
   final AcpUsageUpdate? usage;
@@ -512,6 +516,8 @@ final class AcpSessionState {
     List<AcpAvailableCommand>? availableCommands,
     List<AcpPlanEntry>? plan,
     AcpUsageUpdate? usage,
+    AcpNoticeUpdate? notice,
+    bool clearNotice = false,
     AcpStopReason? lastStopReason,
     bool clearLastStopReason = false,
     AcpPromptStatus? promptStatus,
@@ -546,6 +552,7 @@ final class AcpSessionState {
     availableCommands: availableCommands ?? this.availableCommands,
     plan: plan ?? this.plan,
     usage: usage ?? this.usage,
+    notice: clearNotice ? null : notice ?? this.notice,
     lastStopReason: clearLastStopReason
         ? null
         : (lastStopReason ?? this.lastStopReason),
@@ -578,6 +585,7 @@ final class AcpSessionState {
           modeState == other.modeState &&
           modelState == other.modelState &&
           autoApprovePermissions == other.autoApprovePermissions &&
+          notice == other.notice &&
           usage == other.usage &&
           lastStopReason == other.lastStopReason &&
           promptStatus == other.promptStatus &&
@@ -640,6 +648,7 @@ final class AcpSessionState {
     warning,
     timeline,
     Object.hash(
+      notice,
       const ListEquality<AcpAuthMethod>().hash(authMethods),
       const ListEquality<AcpSessionConfigOption>().hash(configOptions),
       const ListEquality<AcpAvailableCommand>().hash(availableCommands),

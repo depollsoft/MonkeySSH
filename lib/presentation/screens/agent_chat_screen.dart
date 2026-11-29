@@ -74,6 +74,7 @@ import '../widgets/acp_permission_surface.dart';
 import '../widgets/acp_resource_text_sheet.dart';
 import '../widgets/acp_session_presentation.dart';
 import '../widgets/acp_session_switcher.dart';
+import '../widgets/acp_status_entry.dart';
 import '../widgets/acp_terminal_output.dart';
 import '../widgets/acp_transcript_export_sheet.dart';
 import '../widgets/acp_transcript_search_bar.dart';
@@ -916,6 +917,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     };
   }
 
+  String? _childLabel(AcpSessionState session, String id) {
+    if (id == session.key.acpSessionId) return null;
+    final child = session.timeline.entries
+        .whereType<domain.AcpActivityRecord>()
+        .where((record) => record.kind == 'child' && record.id == id)
+        .firstOrNull;
+    final title = child?.fields['title'];
+    return acpPermissionTitleText(title is String ? title : null) ?? 'Subagent';
+  }
+
   List<AcpPermissionPrompt> _prompts(
     AcpSessionState session,
     Map<String, String> toolTitles,
@@ -928,11 +939,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           onSelect: (optionId) =>
               manager.respondToPermission(_key, pending.requestKey, optionId),
           onCancel: () => manager.cancelPermission(_key, pending.requestKey),
+          owner: _childLabel(session, pending.sessionId),
           toolTitle: toolTitles[pending.toolCallId],
         ),
       for (final write in session.pendingWrites)
         AcpWritePermissionPrompt(
           stableKey: 'write:${write.sessionId}:${write.requestKey}',
+          owner: _childLabel(session, write.sessionId),
           fileName: _basename(write.path),
           contentBytes: write.contentByteLength,
           onApprove: () => manager.approveWrite(_key, write.requestKey),
@@ -950,6 +963,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     final manager = ref.read(acpSessionManagerProvider);
     return AcpElicitationSurface(
       agentLabel: session.providerLabel,
+      labelForSession: (id) => _childLabel(session, id),
+      titleForScopedTool: (id, tool) =>
+          toolTitles[domain.acpScopedToolId(
+            id == _key.acpSessionId ? null : id,
+            tool,
+          )],
       elicitations: session.pendingElicitations,
       awaiting: session.awaitingElicitations,
       toolTitles: toolTitles,
@@ -1296,6 +1315,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           ),
           child: AcpTerminalOutputScope(
             resolver: _terminalDisplay,
+            forSession: (child) =>
+                (id) => ref
+                    .read(acpSessionManagerProvider)
+                    .terminalDisplay(_key, id, childSessionId: child),
             child: child,
           ),
         ),
@@ -1516,6 +1539,50 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                       return Column(
                         children: [
                           ?_buildBanner(session, activity, gutter: gutter),
+                          if (session.notice case final notice?)
+                            Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: gutter + FluttyTheme.spacingMd,
+                              ),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: ConstrainedBox(
+                                      constraints: BoxConstraints(
+                                        maxHeight: constraints.maxHeight * 0.22,
+                                      ),
+                                      child: SingleChildScrollView(
+                                        child: Semantics(
+                                          liveRegion: true,
+                                          child: AcpStatusEntryView(
+                                            entry: ui.AcpStatusEntry(
+                                              id: 'live-notice',
+                                              message: notice.title,
+                                              detail: notice.description,
+                                              severity: switch (notice
+                                                  .severity) {
+                                                'error' =>
+                                                  ui.AcpStatusSeverity.error,
+                                                'warning' =>
+                                                  ui.AcpStatusSeverity.warning,
+                                                _ => ui.AcpStatusSeverity.info,
+                                              },
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  IconButton(
+                                    tooltip: 'Dismiss notice',
+                                    icon: const Icon(Icons.close),
+                                    onPressed: () => ref
+                                        .read(acpSessionManagerProvider)
+                                        .dismissNotice(_key, notice),
+                                  ),
+                                ],
+                              ),
+                            ),
                           Expanded(
                             child: _buildTranscript(
                               session,

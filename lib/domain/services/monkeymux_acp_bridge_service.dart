@@ -1748,7 +1748,17 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     if (!_sequenceIsAcceptable(sequence)) return;
     _commitSequence(sequence);
     _forgetAnsweredPrompt(data);
-    _deliverOutput(output!);
+    final replayedNotice =
+        sequence <= (_handshakeHighWaterSequence ?? 0) &&
+        (switch (data) {
+          {
+            'method': 'session/update',
+            'params': {'update': {'sessionUpdate': 'notice'}},
+          } =>
+            true,
+          _ => false,
+        });
+    if (!replayedNotice) _deliverOutput(output!);
     _pendingAckSequence = sequence;
     // Flush immediately on JSON-RPC responses (turn/load completions) so
     // request-response boundaries acknowledge promptly, while coalescing

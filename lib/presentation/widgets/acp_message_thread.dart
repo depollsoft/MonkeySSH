@@ -18,6 +18,7 @@ import 'acp_mcp_app_card.dart';
 import 'acp_plan.dart';
 import 'acp_resource_chip.dart';
 import 'acp_status_entry.dart';
+import 'acp_terminal_output.dart';
 import 'acp_thought.dart';
 import 'acp_thread_projection.dart';
 import 'acp_tool_call.dart';
@@ -1033,7 +1034,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           imageResolver: widget.imageResolver,
         );
       case AcpPlanEntry():
-        return AcpPlanView(plan: entry.plan);
+        return AcpPlanView(
+          plan: entry.plan,
+          onTapLink: widget.onTapLink,
+          onOpenLocation: widget.onOpenLocation,
+        );
       case AcpToolCallEntry():
         final tool = AcpResourceActions(
           onOpen: widget.onOpenResource,
@@ -1045,6 +1050,14 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             onTapLink: widget.onTapLink,
           ),
         );
+        final sessionResolver = AcpTerminalOutputScope.maybeOf(context)
+            ?.forSession;
+        if (entry.sessionId case final child? when sessionResolver != null) {
+          return AcpTerminalOutputScope(
+            resolver: sessionResolver(child),
+            child: tool,
+          );
+        }
         return entry.isSubagent ? _SubagentLaunchSurface(child: tool) : tool;
       case AcpSubagentTranscriptEntry():
         // Its descendants are separate thread children; see [_SubagentRails].
@@ -1052,7 +1065,30 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       case AcpUsageEntry():
         return AcpUsageView(usage: entry.usage);
       case AcpStatusEntry():
-        return AcpStatusEntryView(entry: entry);
+        final body = entry.body;
+        if (body == null) return AcpStatusEntryView(entry: entry);
+        final reveal = _searchRevealToken(entry);
+        return ExpansionTile(
+          key: PageStorageKey((entry.id, reveal)),
+          initiallyExpanded: reveal != null,
+          tilePadding: const EdgeInsets.symmetric(
+            horizontal: FluttyTheme.spacingSm,
+          ),
+          childrenPadding: const EdgeInsets.all(FluttyTheme.spacingSm),
+          leading: const Icon(Icons.subject_outlined),
+          title: Text(
+            entry.message,
+            style: Theme.of(context).textTheme.labelLarge,
+          ),
+          children: [
+            // Selectable Markdown owns scroll positions. Keep their offsets
+            // separate from the expansion tile's persisted boolean state.
+            KeyedSubtree(
+              key: const PageStorageKey('activity-body'),
+              child: _buildEntry(context, body),
+            ),
+          ],
+        );
     }
   }
 
@@ -1730,8 +1766,10 @@ class _SubagentTranscriptHeader extends StatelessWidget {
           const SizedBox(width: FluttyTheme.spacingXs),
           Text(
             'Subagent transcript',
-            style: Theme.of(context).textTheme.labelSmall
-                ?.copyWith(color: scheme.primary, fontWeight: FontWeight.w700),
+            style: Theme.of(context).textTheme.labelSmall?.copyWith(
+              color: scheme.onSurfaceVariant,
+              fontWeight: FontWeight.w700,
+            ),
           ),
         ],
       ),

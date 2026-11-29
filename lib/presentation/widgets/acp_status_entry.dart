@@ -17,7 +17,9 @@ class AcpStatusEntryView extends StatelessWidget {
   ({IconData icon, Color color}) _visual(ColorScheme scheme) =>
       switch (entry.severity) {
         AcpStatusSeverity.info => (
-          icon: Icons.info_outline,
+          icon: entry.groupId == null
+              ? Icons.info_outline
+              : Icons.account_tree_outlined,
           color: scheme.onSurfaceVariant,
         ),
         AcpStatusSeverity.warning => (

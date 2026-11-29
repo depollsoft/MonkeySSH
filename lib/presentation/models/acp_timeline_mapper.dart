@@ -155,7 +155,9 @@ String? buildAcpConversationPreview(
           '${entry.isSubagent ? 'Subagent' : 'Tool'}: '
               '${entry.toolCall.title} · ${entry.toolCall.status.name}',
         AcpPlanEntry() =>
-          'Plan: ${entry.plan.completedCount}/${entry.plan.totalCount}',
+          entry.plan.markdown == null
+              ? 'Plan: ${entry.plan.completedCount}/${entry.plan.totalCount}'
+              : 'Plan: ${clean(entry.plan.markdown!)}',
         AcpUsageEntry() || AcpThoughtEntry() => '',
         AcpStatusEntry() => clean(entry.message),
         AcpSubagentTranscriptEntry() => '',
@@ -174,6 +176,7 @@ String? buildAcpConversationPreview(
 /// The [AcpTimelineEntry.id] the mapper gives the presentation entry for
 /// domain [entry], so callers can relate rendered rows to domain entries.
 String acpPresentationEntryId(d.AcpTimelineEntry entry) => switch (entry) {
+  d.AcpActivityRecord(:final order) => 'activity-$order',
   d.AcpMessageEntry(:final order) => 'msg-$order',
   d.AcpToolCallEntry(:final toolCallId) => 'tool-$toolCallId',
 };
@@ -189,11 +192,31 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
   final domainEntries = state.timeline.entries;
   final streamingTailOrder = _streamingTailOrder(state, domainEntries);
 
+  final participants = {
+    state.key.acpSessionId: 'Main agent',
+    for (final child in domainEntries.whereType<d.AcpActivityRecord>())
+      if (child.kind == 'child')
+        child.id: switch (child.fields['title']) {
+          final String title when title.trim().isNotEmpty => title.trim(),
+          _ => 'Subagent',
+        },
+  };
   for (final entry in domainEntries) {
-    final mapped = _mapTimelineEntryCached(
-      entry,
-      streaming: entry.order == streamingTailOrder,
-    );
+    final mapped = switch (entry) {
+      d.AcpActivityRecord(kind: 'message') => _mapActivity(
+        entry,
+        participants: participants,
+      ),
+      d.AcpToolCallEntry()
+          when entry.content.any(
+            (item) => item is d.AcpUnknownToolContent && item.type == 'session',
+          ) =>
+        _mapToolCall(entry, participants: participants),
+      _ => _mapTimelineEntryCached(
+        entry,
+        streaming: entry.order == streamingTailOrder,
+      ),
+    };
     if (mapped != null) entries.add(mapped);
   }
 
@@ -228,12 +251,92 @@ AcpTimelineEntry? _mapTimelineEntryCached(
   if (cached != null) return cached.value;
 
   final mapped = switch (entry) {
+    d.AcpActivityRecord() => _mapActivity(entry),
     d.AcpMessageEntry() => _mapMessage(entry, streaming: streaming),
     d.AcpToolCallEntry() => _mapToolCall(entry),
   };
   mappings[entry] = _CachedMappedEntry(mapped);
   return mapped;
 }
+
+AcpTimelineEntry? _mapActivity(
+  d.AcpActivityRecord record, {
+  Map<String, String> participants = const {},
+}) {
+  final id = acpPresentationEntryId(record);
+  final parent = record.scope == null ? null : d.acpChildGroup(record.scope!);
+  final fields = record.fields;
+  if (record.kind == 'plan') {
+    final plan = switch (fields['type']) {
+      'items' => _mapPlan(d.AcpPlanUpdate.fromJson(fields).entries),
+      'markdown' => AcpPlan(
+        markdown: _markdownFromContent(record.body.content),
+        path: fields['path'] as String?,
+      ),
+      _ => null,
+    };
+    return plan == null
+        ? null
+        : AcpPlanEntry(id: id, parentToolCallId: parent, plan: plan);
+  }
+  if (record.kind == 'child') {
+    final title = fields['title'];
+    final state = fields['state'];
+    final status = state is Map ? state['state'] : null;
+    return AcpStatusEntry(
+      id: id,
+      parentToolCallId: parent,
+      groupId: d.acpChildGroup(record.id),
+      message: title is String && title.trim().isNotEmpty ? title : 'Subagent',
+      detail: [
+        switch (status) {
+          'running' => 'Working',
+          'idle' => 'Idle',
+          'requires_action' => 'Needs input',
+          'unknown' => 'Activity unknown',
+          _ => null,
+        },
+        if (fields['description'] case final String description) description,
+      ].nonNulls.join(' · '),
+    );
+  }
+  final label = record.kind == 'message'
+      ? switch ((
+          participants[fields['senderSessionId']],
+          participants[fields['recipientSessionId']],
+        )) {
+          (final String sender, final String recipient) =>
+            '$sender → $recipient',
+          (final String sender, null) => 'Message from $sender',
+          (null, final String recipient) => 'Message to $recipient',
+          _ => 'Inter-session message',
+        }
+      : switch (fields['status']) {
+          'completed' => 'Context compacted',
+          'failed' => 'Compaction failed',
+          'cancelled' => 'Compaction cancelled',
+          null || 'in_progress' => 'Compacting context',
+          _ => 'Context compaction',
+        };
+  return AcpStatusEntry(
+    id: id,
+    parentToolCallId: parent,
+    message: label,
+    severity: fields['status'] == 'failed'
+        ? AcpStatusSeverity.warning
+        : AcpStatusSeverity.info,
+    body: record.body.content.isEmpty
+        ? null
+        : _mapMessage(record.body, streaming: false)
+              as AcpAssistantMessageEntry?,
+  );
+}
+
+String? _groupId(AcpTimelineEntry entry) => switch (entry) {
+  AcpToolCallEntry(:final toolCall) => toolCall.id,
+  AcpStatusEntry(:final groupId) => groupId,
+  _ => null,
+};
 
 List<AcpTimelineEntry> _nestSubagentEntries(List<AcpTimelineEntry> source) {
   final childrenByParent = <String, List<AcpTimelineEntry>>{};
@@ -258,13 +361,13 @@ List<AcpTimelineEntry> _nestSubagentEntries(List<AcpTimelineEntry> source) {
     final nested = <AcpTimelineEntry>[];
     for (final child in children) {
       nested.add(child);
-      if (child case AcpToolCallEntry(:final toolCall)) {
-        final descendants = takeChildren(toolCall.id, depth + 1);
+      if (_groupId(child) case final group?) {
+        final descendants = takeChildren(group, depth + 1);
         if (descendants.isNotEmpty) {
           nested.add(
             AcpSubagentTranscriptEntry(
-              id: 'subagent-${toolCall.id}',
-              launchToolCallId: toolCall.id,
+              id: 'subagent-$group',
+              launchToolCallId: group,
               entries: descendants,
             ),
           );
@@ -277,13 +380,13 @@ List<AcpTimelineEntry> _nestSubagentEntries(List<AcpTimelineEntry> source) {
   final result = <AcpTimelineEntry>[];
   for (final entry in topLevel) {
     result.add(entry);
-    if (entry case AcpToolCallEntry(:final toolCall)) {
-      final children = takeChildren(toolCall.id, 0);
+    if (_groupId(entry) case final group?) {
+      final children = takeChildren(group, 0);
       if (children.isNotEmpty) {
         result.add(
           AcpSubagentTranscriptEntry(
-            id: 'subagent-${toolCall.id}',
-            launchToolCallId: toolCall.id,
+            id: 'subagent-$group',
+            launchToolCallId: group,
             entries: children,
           ),
         );
@@ -345,6 +448,7 @@ AcpTimelineEntry? _mapMessage(
       return AcpUserPromptEntry(
         id: acpPresentationEntryId(entry),
         parts: parts,
+        parentToolCallId: entry.parentToolCallId,
         queued: entry.queued,
       );
     case d.AcpMessageRole.agent:
@@ -545,7 +649,10 @@ String _backtickFence(String text, {required int minimum}) {
 String _markdownLinkText(String text) =>
     text.replaceAllMapped(RegExp(r'[\\\[\]]'), (m) => '\\${m[0]}');
 
-AcpToolCallEntry _mapToolCall(d.AcpToolCallEntry entry) {
+AcpToolCallEntry _mapToolCall(
+  d.AcpToolCallEntry entry, {
+  Map<String, String> participants = const {},
+}) {
   final rawMcpUiAttachments = entry.mcpUiAttachments.isNotEmpty
       ? entry.mcpUiAttachments
       : extractMcpUiAttachmentsFromToolCall(
@@ -619,7 +726,11 @@ AcpToolCallEntry _mapToolCall(d.AcpToolCallEntry entry) {
         } else {
           omittedTerminalIds.add(terminalId);
         }
-      case d.AcpUnknownToolContent():
+      case d.AcpUnknownToolContent(:final type, :final raw):
+        if (type == 'session' && raw['sessionId'] is String) {
+          final target = participants[raw['sessionId']] ?? raw['sessionId'];
+          outputBlocks.add('Session: $target');
+        }
         break;
     }
   }
@@ -674,6 +785,7 @@ AcpToolCallEntry _mapToolCall(d.AcpToolCallEntry entry) {
     id: acpPresentationEntryId(entry),
     parentToolCallId: entry.parentToolCallId,
     isSubagent: entry.isSubagent,
+    sessionId: d.acpChildSessionId(entry.parentToolCallId),
     toolCall: AcpToolCall(
       id: entry.toolCallId,
       title: (entry.title?.isNotEmpty ?? false)
@@ -1527,10 +1639,24 @@ AcpUsage? _mapUsage(d.AcpUsageUpdate? usage) {
   }
   final window = usage.size >= 0 ? usage.size : null;
   final used = usage.used >= 0 ? usage.used : null;
-  if (window == null && used == null) {
+  final cost = usage.extensions['cost'];
+  final amount = cost is Map ? cost['amount'] : null;
+  final currency = cost is Map ? cost['currency'] : null;
+  final validCost =
+      amount is num &&
+      amount.isFinite &&
+      amount >= 0 &&
+      currency is String &&
+      RegExp(r'^[A-Z]{3}$').hasMatch(currency);
+  if (window == null && used == null && !validCost) {
     return null;
   }
-  return AcpUsage(contextWindow: window, contextUsedTokens: used);
+  return AcpUsage(
+    contextWindow: window,
+    contextUsedTokens: used,
+    costAmount: validCost ? amount : null,
+    currency: validCost ? currency : null,
+  );
 }
 
 AcpStatusEntry? _mapFatalStatus(d.AcpSessionState state) {

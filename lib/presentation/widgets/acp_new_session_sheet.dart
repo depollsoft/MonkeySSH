@@ -495,7 +495,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       _selectedAgentSession = null;
       _loadingDefaults = hostId != null;
     });
-    _workspace.clearRecent();
+    _workspace
+      ..clearRecent()
+      ..resetInstructions();
     final host = hosts.where((candidate) => candidate.id == hostId).firstOrNull;
     if (host == null) {
       setState(() => _loadingDefaults = false);
@@ -756,6 +758,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     AcpSessionWorkspaceOptions options,
     AcpSessionInfo session,
   ) => AcpSessionWorkspaceOptions(
+    instructions: options.instructions,
     mcpServerIds: options.mcpServerIds,
     additionalDirectories: <String>{
       ...options.additionalDirectories,
@@ -1091,6 +1094,20 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
               _buildPresetOptions(context, disabled: controlsDisabled),
               AcpSessionWorkspaceSection(
                 controller: _workspace,
+                loadInstructions: _hostId == null || _startsInWorktree
+                    ? null
+                    : () {
+                        final selected =
+                            _selectedAgentSession?.cwd ??
+                            _selectedRecent?.cwd ??
+                            (_providerStartsInHome ? '~' : _cwd.text.trim());
+                        return ref
+                            .read(acpSessionManagerProvider)
+                            .loadWorkspaceInstructions(
+                              _hostId!,
+                              selected.isEmpty ? '~' : selected,
+                            );
+                      },
                 enabled: !controlsDisabled,
               ),
               _buildRecentSessions(),
@@ -1106,6 +1123,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                       _selectedAgentSession = session;
                       if (session != null) _selectedRecent = null;
                     });
+                    _workspace.resetInstructions();
                     if (session != null) _workspace.clearRecent();
                   },
                   loadSessions: () => _listAgentSessions(selectedCustom.id),
@@ -1187,7 +1205,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
           autocorrect: false,
           enableSuggestions: false,
           style: FluttyTheme.monoStyle,
-          onChanged: (_) => _cwdEdited = true,
+          onChanged: (_) {
+            _cwdEdited = true;
+            _workspace.resetInstructions();
+          },
           decoration: const InputDecoration(hintText: '~'),
         ),
       ];
@@ -1253,7 +1274,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
             value: _useWorktree && !worktreeUnavailable,
             onChanged: disabled || worktreeUnavailable
                 ? null
-                : (value) => setState(() => _useWorktree = value),
+                : (value) {
+                    setState(() => _useWorktree = value);
+                    _workspace.resetInstructions();
+                  },
           ),
         if (prompt.isNotEmpty)
           SwitchListTile(
@@ -1307,7 +1331,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                     _selectedRecent = null;
                     _selectedAgentSession = null;
                   });
-                  _workspace.clearRecent();
+                  _workspace
+                    ..clearRecent()
+                    ..resetInstructions();
                 },
         ),
     ],

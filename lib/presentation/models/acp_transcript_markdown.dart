@@ -320,12 +320,21 @@ final class _ExportWriter {
           ),
         );
       case AcpPlanEntry(:final plan):
+        if (plan.markdown case final markdown?) {
+          _block('**Plan**\n\n${_sanitizeMarkdown(markdown)}');
+          break;
+        }
         final items = [for (final item in plan.items) _planItem(item)];
         _block(
           '**Plan** · ${plan.completedCount} of ${plan.totalCount} done'
           '${items.isEmpty ? '' : '\n\n${items.join('\n')}'}',
         );
-      case AcpStatusEntry(:final message, :final severity, :final detail):
+      case AcpStatusEntry(
+        :final message,
+        :final severity,
+        :final detail,
+        :final body,
+      ):
         final label = switch (severity) {
           AcpStatusSeverity.error => '**Error:** ',
           AcpStatusSeverity.warning => '**Note:** ',
@@ -336,6 +345,7 @@ final class _ExportWriter {
           '${_oneLine(message)}${extra.isEmpty ? '' : ' $extra'}',
         );
         _block('_$label${line}_');
+        if (body != null) _block(_sanitizeMarkdown(body.markdown));
       case AcpToolCallEntry():
       case AcpSubagentTranscriptEntry():
       case AcpUserPromptEntry():

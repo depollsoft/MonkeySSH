@@ -41,6 +41,7 @@ final class AcpLastSeenMarker {
     required Set<String> pendingRequestIds,
     required Set<String> runningToolIds,
     required Map<int, int> messageSizes,
+    this.activityId,
     this.toolCallId,
     this.role,
     this.messageId,
@@ -104,6 +105,17 @@ final class AcpLastSeenMarker {
     }
     final newestOrder = entries.last.order;
     return switch (seen) {
+      d.AcpActivityRecord() => AcpLastSeenMarker._(
+        order: seen.order,
+        newestOrder: newestOrder,
+        source: timeline.source,
+        ordinal: ordinal,
+        sessionErrorFingerprint: sessionErrorFingerprint,
+        pendingRequestIds: pendingRequestIds,
+        runningToolIds: tracked.toSet(),
+        messageSizes: messageSizes,
+        activityId: _activityKey(seen),
+      ),
       d.AcpToolCallEntry(:final order, :final toolCallId) =>
         AcpLastSeenMarker._(
           order: order,
@@ -175,6 +187,9 @@ final class AcpLastSeenMarker {
   /// never the text.
   final Map<int, int> messageSizes;
 
+  /// Scoped identity of the last seen activity across history replay.
+  final String? activityId;
+
   /// The last seen tool call, when the last entry was one.
   final String? toolCallId;
 
@@ -206,6 +221,13 @@ final class AcpLastSeenMarker {
   /// nearest the remembered position wins, and the earlier on a tie, which
   /// errs towards showing more as unread rather than hiding it.
   int? relocateIn(List<d.AcpTimelineEntry> entries) {
+    if (activityId != null) {
+      return entries
+          .whereType<d.AcpActivityRecord>()
+          .where((entry) => _activityKey(entry) == activityId)
+          .firstOrNull
+          ?.order;
+    }
     final kind = toolCallId != null ? _toolKind : role!.name;
     final byId = <(int, int)>[];
     final byPrefix = <(int, int)>[];
@@ -217,6 +239,8 @@ final class AcpLastSeenMarker {
       ordinals[entryKind] = entryOrdinal + 1;
       if (entryKind != kind) continue;
       switch (entry) {
+        case d.AcpActivityRecord():
+          break;
         case d.AcpToolCallEntry(:final toolCallId):
           if (toolCallId == this.toolCallId) {
             byId.add((entry.order, entryOrdinal));
@@ -639,7 +663,11 @@ final class _DigestCounter {
 
 const String _toolKind = 'tool';
 
+String _activityKey(d.AcpActivityRecord entry) =>
+    '${entry.kind}:${entry.scope?.length ?? -1}:${entry.scope ?? ''}${entry.id}';
+
 String _kindOf(d.AcpTimelineEntry entry) => switch (entry) {
+  d.AcpActivityRecord() => 'activity',
   d.AcpToolCallEntry() => _toolKind,
   d.AcpMessageEntry(:final role) => role.name,
 };

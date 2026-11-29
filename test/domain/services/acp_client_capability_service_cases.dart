@@ -237,7 +237,11 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
               },
             },
             'terminal': false,
+            'plan': {},
+            'subagents': {},
             'session': {
+              'notices': {},
+              'compaction': {},
               'configOptions': {'boolean': {}},
             },
             'auth': {'terminal': true},

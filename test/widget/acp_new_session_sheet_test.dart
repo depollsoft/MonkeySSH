@@ -560,7 +560,9 @@ void main() {
     expect(find.text('Alpha'), findsOneWidget);
     expect(find.text('Copilot CLI'), findsOneWidget);
     expect(find.text('OpenCode'), findsNothing);
-    final cwd = tester.widget<TextField>(find.byType(TextField));
+    final cwd = tester.widget<TextField>(
+      find.byKey(const Key('acp-new-session-cwd-field')),
+    );
     expect(cwd.controller?.text, '/home/dev/current-worktree');
 
     await tester.tap(find.widgetWithText(FilledButton, 'Start session'));
@@ -717,7 +719,12 @@ void main() {
       );
       expect(openCodeChip.selected, isTrue);
       expect(
-        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        tester
+            .widget<TextField>(
+              find.byKey(const Key('acp-new-session-cwd-field')),
+            )
+            .controller!
+            .text,
         '/saved-agent-worktree',
       );
     },
@@ -1120,11 +1127,19 @@ void main() {
         ..startNewSessionResult = AcpSessionLaunchStarted(key);
       await _pumpAndLaunch(tester, manager, startSession: false);
 
+      final instructions = find.byKey(
+        const ValueKey('acp-workspace-instructions'),
+      );
+      await tester.ensureVisible(instructions);
+      await tester.enterText(instructions, 'Use the existing test helpers.');
       expect(chip(tester, 'mcp-a').selected, isTrue);
       expect(chip(tester, 'mcp-b').selected, isFalse);
       expect(find.text('1 of 2'), findsOneWidget);
       // No directory fields until the user asks for one.
-      expect(find.byType(TextField), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('acp-workspace-directory-0')),
+        findsNothing,
+      );
 
       await tapVisible(
         tester,
@@ -1153,6 +1168,7 @@ void main() {
 
       final workspace = manager.startWorkspaces.single!;
       expect(workspace.mcpServerIds, ['mcp-b']);
+      expect(workspace.instructions, 'Use the existing test helpers.');
       // The blank second draft is ignored.
       expect(workspace.additionalDirectories, ['~/shared-lib']);
     });

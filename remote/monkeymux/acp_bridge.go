@@ -246,6 +246,7 @@ type acpBridge struct {
 	startedAt            time.Time
 	lastActivity         time.Time
 	nextSequence         uint64
+	childAssociations    []acpChildAssociation
 	replay               []acpReplayEvent
 	replayBytes          int
 	pendingReplayEvents  int
@@ -1098,6 +1099,62 @@ func (b *acpBridge) waitForProviderOutput() {
 	<-b.providerOutputDone
 }
 
+// Keep just the association, in announcement order, so an evicted transcript
+// cannot orphan a live child request during a pending-only reattachment.
+type acpChildAssociation struct {
+	Parent string `json:"sessionId"`
+	Update struct {
+		Kind        string          `json:"sessionUpdate"`
+		Child       string          `json:"sessionId"`
+		Cwd         json.RawMessage `json:"cwd,omitempty"`
+		Directories json.RawMessage `json:"additionalDirectories,omitempty"`
+	} `json:"update"`
+}
+
+func announcedChild(envelope acpEnvelope) *acpChildAssociation {
+	if envelope.method != "session/update" || len(envelope.ID) != 0 {
+		return nil
+	}
+	var association acpChildAssociation
+	if json.Unmarshal(envelope.Params, &association) != nil ||
+		association.Update.Kind != "subagent_update" ||
+		!validAcpSessionID(association.Parent) || !validAcpSessionID(association.Update.Child) ||
+		association.Update.Child == association.Parent {
+		return nil
+	}
+	// A malformed or excessive workspace must not widen access on replay.
+	if len(association.Update.Cwd) > 8192 {
+		association.Update.Cwd = json.RawMessage(`""`)
+	}
+	if len(association.Update.Directories) > 32768 {
+		association.Update.Directories = json.RawMessage(`[]`)
+	}
+	return &association
+}
+
+func (b *acpBridge) retainChildLocked(child *acpChildAssociation) {
+	if child == nil {
+		return
+	}
+	for i := range b.childAssociations {
+		known := &b.childAssociations[i]
+		if known.Update.Child == child.Update.Child {
+			if known.Parent == child.Parent {
+				if child.Update.Cwd != nil {
+					known.Update.Cwd = child.Update.Cwd
+				}
+				if child.Update.Directories != nil {
+					known.Update.Directories = child.Update.Directories
+				}
+			}
+			return
+		}
+	}
+	if len(b.childAssociations) < 256 {
+		b.childAssociations = append(b.childAssociations, *child)
+	}
+}
+
 type acpEnvelope struct {
 	ID     json.RawMessage `json:"id"`
 	Method json.RawMessage `json:"method"`
@@ -1139,6 +1196,9 @@ func parseAcpProviderOutput(raw json.RawMessage) (acpEnvelope, string) {
 		_ = json.Unmarshal(envelope.Method, &envelope.method)
 	}
 	if len(envelope.ID) > 0 && string(envelope.ID) != "null" {
+		return envelope, ""
+	}
+	if envelope.method == "session/update" {
 		return envelope, ""
 	}
 	if envelope.method != acpCancelRequestMethod {
@@ -1426,8 +1486,10 @@ func (b *acpBridge) publish(
 	}) {
 		return false
 	}
+	child := announcedChild(envelope)
 	messageBytes := len(data) + acpReplayEventOverheadBytes
 	b.mu.Lock()
+	b.retainChildLocked(child)
 	if pendingID != "" &&
 		(b.pendingReplayEvents >= acpPendingReplayMaxEvents ||
 			b.pendingReplayBytes+messageBytes > b.maxPendingReplayBytes()) {
@@ -1790,6 +1852,19 @@ func (b *acpBridge) handleAttach(
 		// process's old connection.
 		PreviousAcceptedInputs: b.previousAcceptedInputsLocked(lease),
 	}}
+	if pendingOnly || replayIncomplete {
+		// Unsequenced association snapshots precede the pending RPCs and live
+		// output. Repeating an association does not reset its title or state.
+		for _, child := range b.childAssociations {
+			data, _ := json.Marshal(struct {
+				Version string              `json:"jsonrpc"`
+				Method  string              `json:"method"`
+				Params  acpChildAssociation `json:"params"`
+			}{"2.0", "session/update", child})
+			primed = append(primed, acpWireMessage{Version: acpBridgeProtocolVersion,
+				Type: "output", BridgeID: b.id, Data: data})
+		}
+	}
 	if pendingOnly {
 		// A fresh native view rebuilds transcript history with session/load.
 		// Replaying up to 40 MiB of superseded responses first delays that

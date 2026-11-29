@@ -512,11 +512,25 @@ final class AcpClientCapabilityService {
   /// Sets the roots one ACP session sharing this bridge may access, so a
   /// fork or another session with different directories neither loses its
   /// own access nor gains the other's.
-  void setSessionAllowedRoots(String sessionId, List<String> roots) {
+  void setSessionAllowedRoots(
+    String sessionId,
+    List<String> roots, {
+    String? rootSessionId,
+  }) {
     if (sessionId.isEmpty) return;
+    if (rootSessionId != null) _rootSessionIds[sessionId] = rootSessionId;
+    if (const ListEquality<String>().equals(
+      _sessionAllowedRoots[sessionId],
+      roots,
+    )) {
+      return;
+    }
     _sessionAllowedRoots[sessionId] = List<String>.unmodifiable(roots);
     _canonicalRoots.remove(sessionId);
   }
+
+  // A reported child workspace can narrow the host folders the user shared.
+  final _rootSessionIds = <String, String>{};
 
   List<String> _allowedRootsForSession(String sessionId) =>
       _sessionAllowedRoots[sessionId] ?? allowedRoots;
@@ -530,8 +544,9 @@ final class AcpClientCapabilityService {
     if (cached != null) return cached;
     // Resolve each root independently: one missing additional directory
     // must not make every other root (including the cwd) unusable.
+    final requested = _allowedRootsForSession(sessionId);
     final resolved = await Future.wait(
-      _allowedRootsForSession(sessionId).map((root) async {
+      requested.map((root) async {
         final normalizedRoot = normalizeSftpAbsolutePath(root);
         if (normalizedRoot == null) return null;
         try {
@@ -544,6 +559,9 @@ final class AcpClientCapabilityService {
       }),
     );
     final roots = List<String>.unmodifiable(resolved.nonNulls);
+    if (!identical(requested, _allowedRootsForSession(sessionId))) {
+      throw const AcpClientCapabilityException('Workspace changed');
+    }
     if (roots.length == resolved.length) _canonicalRoots[sessionId] = roots;
     return roots;
   }
@@ -602,6 +620,7 @@ final class AcpClientCapabilityService {
   /// interactive SSH terminal. The legacy `_meta['terminal-auth']` flag stays
   /// for adapters that predate the stable capability.
   AcpClientCapabilities get capabilities => AcpClientCapabilities(
+    sessionActivity: true,
     terminalAuth: true,
     meta: const <String, Object?>{
       'subagent-transcript': true,
@@ -732,6 +751,7 @@ final class AcpClientCapabilityService {
       _activeRequests.removeWhere((_, owner) => owner == sessionId);
       _sessionAutoApprovePermissions.remove(sessionId);
       _sessionAllowedRoots.remove(sessionId);
+      _rootSessionIds.remove(sessionId);
       _canonicalRoots.remove(sessionId);
       final owned = _terminals.entries
           .where((entry) => entry.value.sessionId == sessionId)
@@ -1262,7 +1282,9 @@ final class AcpClientCapabilityService {
       throw const AcpLimitExceededException('Too many environment variables');
     }
     final requestedCwd = params['cwd'] == null
-        ? null
+        ? (_rootSessionIds.containsKey(sessionId)
+              ? _allowedRootsForSession(sessionId).first
+              : null)
         : _requiredString(params, 'cwd');
     final inputCharacters =
         command.length +
@@ -1421,14 +1443,17 @@ final class AcpClientCapabilityService {
       final resolved = forWrite
           ? await fileSystem!.canonicalizeWritePath(normalized)
           : await fileSystem!.canonicalizeExistingPath(normalized);
-      final canonicalRoots = await _canonicalRootsForSession(sessionId);
-      final allowed = canonicalRoots.any(
-        (root) =>
-            resolved == root ||
-            resolved.startsWith(root.endsWith('/') ? root : '$root/'),
-      );
-      if (!allowed) {
-        throw const AcpClientCapabilityException('Path is not allowed');
+      final rootSession = _rootSessionIds[sessionId];
+      for (final owner in [sessionId, ?rootSession]) {
+        final canonicalRoots = await _canonicalRootsForSession(owner);
+        final allowed = canonicalRoots.any(
+          (root) =>
+              resolved == root ||
+              resolved.startsWith(root.endsWith('/') ? root : '$root/'),
+        );
+        if (!allowed) {
+          throw const AcpClientCapabilityException('Path is not allowed');
+        }
       }
       return resolved;
     } on AcpClientCapabilityException {

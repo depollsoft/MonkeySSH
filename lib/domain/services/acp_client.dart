@@ -173,9 +173,24 @@ final class AcpClient {
     );
   }
 
+  AcpJsonMap? _appendInstructions(String? instructions) {
+    if (instructions == null || instructions.trim().isEmpty) return null;
+    _requireCapability(
+      'systemPrompt',
+      _initialization?.agentCapabilities.session.systemPrompt ?? true,
+    );
+    return {
+      'mode': 'append',
+      'content': [
+        {'type': 'text', 'text': instructions},
+      ],
+    };
+  }
+
   /// Creates a new ACP session.
   Future<AcpSessionSetupResult> newSession({
     required String cwd,
+    String? instructions,
     List<String> additionalDirectories = const <String>[],
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
     AcpJsonMap meta = const <String, Object?>{},
@@ -183,6 +198,7 @@ final class AcpClient {
   }) => _sessionSetupRequest('session/new', <String, Object?>{
     'cwd': cwd,
     'mcpServers': mcpServers,
+    'systemPrompt': ?_appendInstructions(instructions),
     if (additionalDirectories.isNotEmpty)
       'additionalDirectories': additionalDirectories,
     if (meta.isNotEmpty) '_meta': meta,
@@ -215,6 +231,7 @@ final class AcpClient {
   Future<AcpSessionSetupResult> loadSession({
     required String sessionId,
     required String cwd,
+    String? instructions,
     List<String> additionalDirectories = const <String>[],
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
     AcpJsonMap meta = const <String, Object?>{},
@@ -230,6 +247,7 @@ final class AcpClient {
         'sessionId': sessionId,
         'cwd': cwd,
         'mcpServers': mcpServers,
+        'systemPrompt': ?_appendInstructions(instructions),
         if (additionalDirectories.isNotEmpty)
           'additionalDirectories': additionalDirectories,
         if (meta.isNotEmpty) '_meta': meta,
@@ -243,6 +261,7 @@ final class AcpClient {
   Future<AcpSessionSetupResult> resumeSession({
     required String sessionId,
     required String cwd,
+    String? instructions,
     List<String> additionalDirectories = const <String>[],
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
     AcpJsonMap meta = const <String, Object?>{},
@@ -258,6 +277,7 @@ final class AcpClient {
         'sessionId': sessionId,
         'cwd': cwd,
         'mcpServers': mcpServers,
+        'systemPrompt': ?_appendInstructions(instructions),
         if (additionalDirectories.isNotEmpty)
           'additionalDirectories': additionalDirectories,
         if (meta.isNotEmpty) '_meta': meta,
