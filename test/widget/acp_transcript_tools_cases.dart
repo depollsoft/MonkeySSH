@@ -466,7 +466,10 @@ void registerAcpTranscriptToolsTests() {
             rawOutput: 'needle in the output',
           ),
         ),
-        const AcpThoughtEntry(id: 'thought', markdown: 'needle in reasoning'),
+        const AcpThoughtEntry(
+          id: 'thought',
+          markdown: 'Checking reasoning details\n\nneedle in reasoning',
+        ),
       ];
       Widget thread(AcpThreadSearchFocus? focus) =>
           _app(AcpMessageThread(entries: entries, searchFocus: focus));
