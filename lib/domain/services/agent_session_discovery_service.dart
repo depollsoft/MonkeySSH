@@ -41,19 +41,156 @@ const _cursorPromptLabelMissTtl = Duration(minutes: 2);
 const _remoteFileSnapshotBatchSize = 40;
 
 /// Line-limited snapshot reads also stop at a byte ceiling, because one JSONL
-/// record can carry a whole image or tool result. A batch returns at most
-/// [_snapshotBatchMaxBytes], and one file at most [_snapshotFileMaxBytes],
-/// split between its head and tail.
-const _snapshotBatchMaxBytes = 8 * 1024 * 1024;
+/// record can carry a whole image or tool result. A Windows batch returns at
+/// most [_snapshotBatchMaxBytes] before base64, and one file at most
+/// [_snapshotFileMaxBytes], split between its head and tail. Base64 adds a
+/// third, which keeps the batch under the 8 MiB a MonkeyMux `run_command`
+/// may return.
+const _snapshotBatchMaxBytes = 5 * 1024 * 1024;
 const _snapshotFileMaxBytes = 512 * 1024;
 
-/// Byte ceiling for each line-limited segment of a [fileCount]-file batch.
+/// Byte ceiling for each line-limited segment of a [fileCount]-file Windows
+/// batch.
 @visibleForTesting
 int snapshotSegmentMaxBytes(int fileCount, {required bool withTail}) =>
     math.min(_snapshotFileMaxBytes, _snapshotBatchMaxBytes ~/ fileCount) ~/
     (withTail ? 2 : 1);
+
+/// The most file content one POSIX snapshot command returns before base64,
+/// which keeps its output near 1 MB on a phone network. Files are split into
+/// as many commands as that takes.
+const _posixSnapshotBatchMaxBytes = 720 * 1024;
+
+/// Byte ceiling for a line-limited POSIX segment whose caller names none.
+/// These reads fetch headers and small metadata files.
+const _posixSnapshotSegmentMaxBytes = 16 * 1024;
+
+/// Byte ceiling for a whole-file POSIX snapshot read; these are small
+/// metadata documents.
+const _posixSnapshotWholeFileMaxBytes = 16 * 1024;
+
+/// How a POSIX snapshot read of [fileCount] files is split and bounded.
+///
+/// [perFileBytes] is the most one file can return across its segments. A
+/// batch holds as many files as fit [_posixSnapshotBatchMaxBytes], and at most
+/// [_remoteFileSnapshotBatchSize].
+@visibleForTesting
+({int batchSize, int batchCount}) posixSnapshotBatches(
+  int fileCount, {
+  required int perFileBytes,
+}) {
+  final batchSize = (_posixSnapshotBatchMaxBytes ~/ math.max(1, perFileBytes))
+      .clamp(1, _remoteFileSnapshotBatchSize);
+  return (
+    batchSize: batchSize,
+    batchCount: (fileCount + batchSize - 1) ~/ batchSize,
+  );
+}
+
+/// Decodes the JSON object at the start of [text] when a byte limit cut the
+/// record short.
+///
+/// The cut value is dropped, except a string value, which keeps the text read
+/// so far. Returns null when [text] does not start an object or nothing in it
+/// can be kept.
+@visibleForTesting
+Map<String, dynamic>? decodeTruncatedJsonObject(String text) {
+  final source = text.trimLeft();
+  if (!source.startsWith('{')) return null;
+
+  // Closers for the containers still open, innermost last.
+  final closers = <String>[];
+  // Whether the innermost open container is an object waiting for a key.
+  final awaitingKey = <bool>[];
+  var inString = false;
+  var stringIsKey = false;
+  // Start of an escape sequence that is not finished yet, or -1.
+  var escapeStart = -1;
+  var unicodeDigitsLeft = 0;
+  var inScalar = false;
+  // The last point where closing every open container yields valid JSON.
+  var safeEnd = -1;
+  var safeClosers = '';
+
+  void markSafe(int end) {
+    safeEnd = end;
+    safeClosers = closers.reversed.join();
+  }
+
+  for (var index = 0; index < source.length; index++) {
+    final char = source[index];
+    if (inString) {
+      if (unicodeDigitsLeft > 0) {
+        if (--unicodeDigitsLeft == 0) escapeStart = -1;
+      } else if (escapeStart >= 0) {
+        if (char == 'u') {
+          unicodeDigitsLeft = 4;
+        } else {
+          escapeStart = -1;
+        }
+      } else if (char == r'\') {
+        escapeStart = index;
+      } else if (char == '"') {
+        inString = false;
+        if (!stringIsKey) markSafe(index + 1);
+      }
+      continue;
+    }
+    if (inScalar) {
+      if (char != ',' && char != '}' && char != ']' && char.trim().isNotEmpty) {
+        continue;
+      }
+      inScalar = false;
+      markSafe(index);
+    }
+    switch (char) {
+      case '"':
+        inString = true;
+        stringIsKey = awaitingKey.isNotEmpty && awaitingKey.last;
+        if (stringIsKey) awaitingKey[awaitingKey.length - 1] = false;
+      case '{' || '[':
+        closers.add(char == '{' ? '}' : ']');
+        awaitingKey.add(char == '{');
+        markSafe(index + 1);
+      case '}' || ']':
+        if (closers.isEmpty || closers.last != char) return null;
+        closers.removeLast();
+        awaitingKey.removeLast();
+        if (closers.isEmpty) {
+          return _tryDecodeJsonObject(source.substring(0, index + 1));
+        }
+        markSafe(index + 1);
+      case ',':
+        if (awaitingKey.isNotEmpty && closers.last == '}') {
+          awaitingKey[awaitingKey.length - 1] = true;
+        }
+      case ':':
+        break;
+      default:
+        if (char.trim().isNotEmpty) inScalar = true;
+    }
+  }
+
+  if (inString && !stringIsKey) {
+    // Keep the text read so far, without a half-written escape or character.
+    var end = escapeStart >= 0 ? escapeStart : source.length;
+    while (end > 0 && source.codeUnitAt(end - 1) == 0xFFFD) {
+      end--;
+    }
+    final repaired = _tryDecodeJsonObject(
+      '${source.substring(0, end)}"${closers.reversed.join()}',
+    );
+    if (repaired != null) return repaired;
+  }
+  if (safeEnd < 0) return null;
+  return _tryDecodeJsonObject('${source.substring(0, safeEnd)}$safeClosers');
+}
+
 const _grokSessionMetadataMaxBytes = 64 * 1024;
 const _piLabelCacheMaxEntries = 512;
+
+/// The most transcript metadata records kept between discoveries.
+const _transcriptMetadataCacheMaxEntries = 1024;
 const _openCodeStorageSessionMetadataMaxBytes = 64 * 1024;
 const _piSessionLabelExtractorScript = r'''
 const fs = require("fs");
@@ -124,10 +261,157 @@ async function emitLabel(path) {
 })();
 ''';
 const _sessionDiscoveryCacheFreshTtl = Duration(seconds: 15);
-const _sessionDiscoveryCacheRetentionTtl = Duration(minutes: 2);
+
+/// How long a finished discovery stays available as the list a reopened
+/// picker shows at once. Past [_sessionDiscoveryCacheFreshTtl] a new
+/// discovery always runs behind it.
+const _sessionDiscoveryCacheRetentionTtl = Duration(minutes: 30);
 const _relatedWorkingDirectoriesCacheTtl = Duration(minutes: 1);
+
+/// How long a captured login environment is reused, and when a use of it
+/// starts a background refresh. A failed capture is retried after
+/// [_profileEnvironmentRetryAfter].
+const _profileEnvironmentMaxAge = Duration(hours: 1);
+const _profileEnvironmentRefreshAfter = Duration(minutes: 10);
+const _profileEnvironmentRetryAfter = Duration(minutes: 1);
+
+/// The variables discovery commands read from the login environment: `PATH`
+/// for the tools and agent CLIs they start (`sqlite3`, `node`, `opencode`),
+/// the store locations they expand themselves, and the XDG base directories
+/// those CLIs resolve their own stores from. Nothing else is read from the
+/// remote environment, so no credential kept there reaches the app.
+const _profileEnvironmentVariables = <String>[
+  'PATH',
+  'XDG_DATA_HOME',
+  'XDG_CONFIG_HOME',
+  'XDG_STATE_HOME',
+  'XDG_CACHE_HOME',
+  'OPENCODE_DB',
+  'HERMES_HOME',
+  'GROK_HOME',
+];
+const _profileEnvironmentMarker = '__flutty_agent_discovery_env__';
+
+/// Prints each set variable of [_profileEnvironmentVariables] as
+/// `<marker>:<name>=<base64 value>`, then `<marker>:done`.
+final String _profileEnvironmentCaptureCommand =
+    r'BASE64_BIN=/usr/bin/base64; [ -x "$BASE64_BIN" ] || BASE64_BIN=base64; '
+    r'TR_BIN=/usr/bin/tr; [ -x "$TR_BIN" ] || TR_BIN=tr; '
+    'for __fl_name in ${_profileEnvironmentVariables.join(' ')}; do '
+    r'eval "__fl_set=\${$__fl_name+1}"; [ -n "$__fl_set" ] || continue; '
+    r'eval "__fl_value=\$$__fl_name"; '
+    "printf '$_profileEnvironmentMarker:%s=' "
+    r'"$__fl_name"; '
+    r"""printf '%s' "$__fl_value" | $BASE64_BIN | $TR_BIN -d '\n'; """
+    r"printf '\n'; done; "
+    "printf '$_profileEnvironmentMarker:done\\n'";
+
+/// Builds the `export` prefix for a completed capture of
+/// [_profileEnvironmentCaptureCommand], or null when [output] is cut short
+/// or carries no `PATH`.
+@visibleForTesting
+String? parseProfileEnvironmentCapture(String output) {
+  const prefix = '$_profileEnvironmentMarker:';
+  final values = <String, String>{};
+  var done = false;
+  for (final line in const LineSplitter().convert(output)) {
+    if (!line.startsWith(prefix)) continue;
+    final record = line.substring(prefix.length).trim();
+    if (record == 'done') {
+      done = true;
+      continue;
+    }
+    final separator = record.indexOf('=');
+    if (separator <= 0) continue;
+    final name = record.substring(0, separator);
+    if (!_profileEnvironmentVariables.contains(name)) continue;
+    try {
+      final value = utf8.decode(base64Decode(record.substring(separator + 1)));
+      // A NUL cannot be exported; no shell variable holds one.
+      if (!value.contains('\x00')) values[name] = value;
+    } on FormatException {
+      continue;
+    }
+  }
+  if (!done || (values['PATH'] ?? '').isEmpty) return null;
+  return [
+    for (final name in _profileEnvironmentVariables)
+      if (values[name] case final value?)
+        'export $name=${shellEscapePosix(value)}; ',
+  ].join();
+}
+
+/// How much of a Claude transcript's start and end is searched for title
+/// records. Claude appends a session's titles again at the end as it grows,
+/// so that its own picker finds them in the same window.
+const _claudeTranscriptSnapshotLines = 120;
+const _claudeTranscriptScanBytes = 64 * 1024;
+
+/// The text that marks a Claude transcript record carrying a title: a
+/// rename, an agent name, the last prompt, or a typed user message (a tool
+/// result is a user message whose content is a list).
+const _claudeTranscriptTitleMarkers = <String>[
+  '"customTitle"',
+  '"agentName"',
+  '"lastPrompt"',
+  '"role":"user","content":"',
+];
+
+/// Where a transcript record is cut on the remote. The fields discovery
+/// reads sit at the start of a record; the rest is a prompt or tool payload
+/// of which a label needs only the opening.
+const _transcriptSnapshotMaxLineBytes = 2048;
+
+/// The text that marks a Codex rollout record discovery reads besides the
+/// session header: a turn's context, which repeats the working directory,
+/// and a prompt in either of the forms Codex has logged.
+const _codexRolloutMetadataMarkers = <String>[
+  '"type":"turn_context"',
+  '"role":"user"',
+  '"type":"user_message"',
+];
+
+/// What [parseCodexRolloutMetadata] reads from a rollout head.
+typedef _CodexRolloutMetadata = ({
+  String? sessionId,
+  String? summary,
+  String? workingDirectory,
+  DateTime? updatedAt,
+  bool parsedAny,
+});
+
+/// What discovery knows of a rollout, and whether its prompts were searched
+/// or only its header read.
+typedef _CodexRolloutRead = ({_CodexRolloutMetadata metadata, bool searched});
+
+/// How much of a rollout's start holds the ids of its session header.
+const _codexRolloutHeaderBytes = 4096;
+
+/// How much of a rollout's start is searched for the first prompt. It
+/// follows the header, the tool list and the instructions Codex injects,
+/// which already come to some 200 KB and grow with the tools configured.
+const _codexRolloutSearchLines = 80;
+const _codexRolloutSearchBytes = 1024 * 1024;
+
+/// A Claude session as its history index lists it.
+typedef _ClaudeHistoryRow = ({
+  String sessionId,
+  String? workingDirectory,
+  DateTime? lastActive,
+  String? summary,
+});
+
+/// Zone key of the [_ToolDiscoveryRun] a tool's discovery commands report to.
+final Object _toolDiscoveryRunZoneKey = Object();
+
+/// What one tool's discovery commands observed beyond their output.
+class _ToolDiscoveryRun {
+  /// Whether a command's output stalled and was read only in part.
+  bool outputTimedOut = false;
+}
+
 const _acpResponseTimeout = Duration(seconds: 2);
-const _execOutputTimeout = Duration(seconds: 10);
+const _defaultExecOutputTimeout = Duration(seconds: 10);
 const _execDoneMarker = '__flutty_agent_discovery_exec_done__';
 final RegExp _execDoneMarkerLinePattern = RegExp(
   '(?:^|\\n)${RegExp.escape(_execDoneMarker)}:([0-9]+)\\n',
@@ -222,6 +506,7 @@ class DiscoveredSessionsResult {
     required Iterable<ToolSessionInfo> sessions,
     Iterable<String> failedTools = const <String>[],
     Iterable<String> attemptedTools = const <String>[],
+    Iterable<String> incompleteTools = const <String>[],
   }) {
     final sessionList = List<ToolSessionInfo>.unmodifiable(sessions);
     return DiscoveredSessionsResult._(
@@ -229,6 +514,7 @@ class DiscoveredSessionsResult {
       sessionTools: sessionList.map((session) => session.toolName).toSet(),
       failedTools: Set<String>.unmodifiable(failedTools),
       attemptedTools: Set<String>.unmodifiable(attemptedTools),
+      incompleteTools: Set<String>.unmodifiable(incompleteTools),
     );
   }
 
@@ -237,6 +523,7 @@ class DiscoveredSessionsResult {
     required Set<String> sessionTools,
     required this.failedTools,
     required this.attemptedTools,
+    required this.incompleteTools,
   }) : sessionTools = Set<String>.unmodifiable(sessionTools);
 
   /// The sessions that were discovered successfully.
@@ -256,8 +543,15 @@ class DiscoveredSessionsResult {
   /// glance which providers were checked.
   final Set<String> attemptedTools;
 
+  /// Tool names whose history was read only in part because the host stopped
+  /// answering in time. Their [sessions] are real, but more may exist.
+  final Set<String> incompleteTools;
+
   /// Whether any tool histories failed to load.
   bool get hasFailures => failedTools.isNotEmpty;
+
+  /// Whether a listed tool may have more sessions than [sessions] shows.
+  bool get isIncomplete => incompleteTools.isNotEmpty;
 
   /// A human-readable failure message for the UI.
   String? get failureMessage {
@@ -716,7 +1010,9 @@ parseCodexRolloutMetadata(String raw) {
   var parsedAny = false;
 
   for (final line in const LineSplitter().convert(raw)) {
-    final decoded = _tryDecodeJsonObject(line);
+    // A record the snapshot read cut short still names its leading fields.
+    final decoded =
+        _tryDecodeJsonObject(line) ?? decodeTruncatedJsonObject(line);
     if (decoded == null) continue;
     parsedAny = true;
 
@@ -813,7 +1109,10 @@ parseClaudeSessionMetadata(String raw) {
   var parsedAny = false;
 
   for (final line in const LineSplitter().convert(raw)) {
-    final decoded = _tryDecodeJsonObject(line);
+    var decoded = _tryDecodeJsonObject(line);
+    // A record the snapshot read cut short still names its leading fields.
+    final cut = decoded == null;
+    decoded ??= decodeTruncatedJsonObject(line);
     if (decoded == null) continue;
     parsedAny = true;
 
@@ -821,7 +1120,10 @@ parseClaudeSessionMetadata(String raw) {
     agentName = _readStringField(decoded, 'agentName') ?? agentName;
     lastPrompt = _readStringField(decoded, 'lastPrompt') ?? lastPrompt;
 
+    // `isMeta` can follow the message, so a cut record may be one of
+    // Claude's own injected messages.
     if (userSummary != null ||
+        cut ||
         _readStringField(decoded, 'type') != 'user' ||
         decoded['isMeta'] == true) {
       continue;
@@ -1578,16 +1880,6 @@ bool matchesDiscoveredSessionWorkingDirectory(
 String? readClaudeHistoryWorkingDirectory(Map<String, dynamic> entry) =>
     _readStringField(entry, 'directory') ?? _readStringField(entry, 'project');
 
-/// Limits how many Claude session files should be snapshot-read for metadata.
-@visibleForTesting
-int calculateClaudeMetadataSnapshotLimit(int maxPerTool) =>
-    _calculateDiscoveryScanLimit(
-      maxPerTool,
-      multiplier: 4,
-      minimum: 40,
-      maximum: 80,
-    );
-
 /// Limits how many recent session files should be metadata-read after the
 /// provider has already listed candidates in descending update order.
 @visibleForTesting
@@ -1664,15 +1956,21 @@ List<ToolSessionInfo> scopeDiscoveredSessionsToWorkingDirectory(
 /// [ToolSessionInfo] entries.
 class AgentSessionDiscoveryService {
   /// Creates a new [AgentSessionDiscoveryService].
+  ///
+  /// [execOutputTimeout] is how long a command's output may stall before the
+  /// read ends with what arrived.
   AgentSessionDiscoveryService({
     DateTime Function()? now,
     TerminalConnectionBackendService? terminalBackendService,
+    @visibleForTesting Duration execOutputTimeout = _defaultExecOutputTimeout,
   }) : _now = now ?? DateTime.now,
-       _terminalBackendService = terminalBackendService;
+       _terminalBackendService = terminalBackendService,
+       _execOutputTimeout = execOutputTimeout;
 
   static const _antigravityFirstPromptCacheLimit = 256;
 
   final DateTime Function() _now;
+  final Duration _execOutputTimeout;
   final TerminalConnectionBackendService? _terminalBackendService;
   final Map<_AgentSessionDiscoveryKey, _CachedDiscoveryResult> _discoveryCache =
       <_AgentSessionDiscoveryKey, _CachedDiscoveryResult>{};
@@ -1688,6 +1986,26 @@ class AgentSessionDiscoveryService {
   final Map<_AgentSessionDiscoveryScopeKey, Future<List<String>>>
   _inFlightRelatedWorkingDirectories =
       <_AgentSessionDiscoveryScopeKey, Future<List<String>>>{};
+
+  /// Login environment prefixes by remote identity (no working directory).
+  /// An entry that is not `captured` records a failed capture and holds the
+  /// profile-sourcing prefix.
+  final Map<
+    _AgentSessionDiscoveryScopeKey,
+    ({String prefix, bool captured, DateTime capturedAt})
+  >
+  _profileEnvironmentCache = {};
+  final Map<_AgentSessionDiscoveryScopeKey, Future<String>>
+  _inFlightProfileEnvironments = {};
+
+  /// What discovery read from a Claude or Codex transcript, by remote
+  /// identity and path, valid while the transcript keeps its mtime and size.
+  /// A reopened picker and "load more" then read only what changed.
+  final Map<
+    (_AgentSessionDiscoveryScopeKey, String),
+    ({DateTime modifiedAt, int size, Object? metadata})
+  >
+  _transcriptMetadataCache = {};
 
   /// Pi labels by remote identity and path, valid while the transcript keeps
   /// its mtime and size. A null label records a bounded miss.
@@ -1723,7 +2041,10 @@ class AgentSessionDiscoveryService {
     _inFlightDiscoverySnapshots.removeWhere((key, _) => matches(key.scopeKey));
     _relatedWorkingDirectoriesCache.removeWhere((key, _) => matches(key));
     _inFlightRelatedWorkingDirectories.removeWhere((key, _) => matches(key));
+    _profileEnvironmentCache.removeWhere((key, _) => matches(key));
+    _inFlightProfileEnvironments.removeWhere((key, _) => matches(key));
     _piLabelCache.removeWhere((key, _) => matches(key.$1));
+    _transcriptMetadataCache.removeWhere((key, _) => matches(key.$1));
     _cursorPromptLabelCache.removeWhere((key, _) => matches(key.$1));
     _antigravityFirstPromptCache.removeWhere((key, _) => matches(key.$1));
   }
@@ -1785,51 +2106,27 @@ class AgentSessionDiscoveryService {
       return;
     }
 
-    final scopedFreshCachedResult = _lookupScopedCachedDiscoveryResult(
-      key.scopeKey,
-    );
-    if (scopedFreshCachedResult != null) {
-      yield scopedFreshCachedResult;
-    }
-
+    // One list to show while the discovery runs: the newest this scope has,
+    // which after "load more" is the shorter list of the same scope.
     final inFlightStream = _inFlightDiscoveries[key];
-    if (inFlightStream != null) {
-      final inFlightSnapshot = _inFlightDiscoverySnapshots[key];
-      if (inFlightSnapshot != null) {
-        yield inFlightSnapshot;
-      } else {
-        final staleCachedResult =
-            _lookupCachedDiscoveryResult(key, allowStale: true) ??
-            _lookupScopedCachedDiscoveryResult(key.scopeKey, allowStale: true);
-        if (staleCachedResult != null) {
-          yield staleCachedResult;
-        }
-      }
-      yield* inFlightStream;
-      return;
-    }
-
-    final scopedInFlightSnapshot = _lookupScopedInFlightDiscoverySnapshot(
-      key.scopeKey,
-    );
-    if (scopedInFlightSnapshot != null) {
-      yield scopedInFlightSnapshot;
-    }
-
-    final staleCachedResult =
+    final shown =
+        (inFlightStream == null ? null : _inFlightDiscoverySnapshots[key]) ??
+        _lookupScopedCachedDiscoveryResult(key.scopeKey) ??
+        (inFlightStream == null
+            ? _lookupScopedInFlightDiscoverySnapshot(key.scopeKey)
+            : null) ??
         _lookupCachedDiscoveryResult(key, allowStale: true) ??
         _lookupScopedCachedDiscoveryResult(key.scopeKey, allowStale: true);
-    if (staleCachedResult != null) {
-      yield staleCachedResult;
-    }
+    if (shown != null) yield shown;
 
-    yield* _startSharedDiscovery(
-      key,
-      session,
-      workingDirectory: workingDirectory,
-      maxPerTool: maxPerTool,
-      toolName: toolName,
-    );
+    yield* inFlightStream ??
+        _startSharedDiscovery(
+          key,
+          session,
+          workingDirectory: workingDirectory,
+          maxPerTool: maxPerTool,
+          toolName: toolName,
+        );
   }
 
   Stream<DiscoveredSessionsResult> _startSharedDiscovery(
@@ -1881,12 +2178,21 @@ class AgentSessionDiscoveryService {
               (result) => _IndexedToolDiscoveryResult(completed.index, result),
             );
             // Publish the rows already known; the enriched ones replace them.
+            // A row listed before keeps the label it had, so a reopened
+            // picker does not swap a title for a prompt and back.
             if (toolName != null) {
-              final partial = _buildDiscoveredSessionsResult(
-                completedResults.whereType<_ToolDiscoveryResult>(),
-                workingDirectory: resolvedWorkingDirectory,
-                relatedWorkingDirectories: relatedWorkingDirectories,
-                maxPerTool: maxPerTool,
+              final partial = _keepingKnownSummaries(
+                _buildDiscoveredSessionsResult(
+                  completedResults.whereType<_ToolDiscoveryResult>(),
+                  workingDirectory: resolvedWorkingDirectory,
+                  relatedWorkingDirectories: relatedWorkingDirectories,
+                  maxPerTool: maxPerTool,
+                ),
+                _lookupCachedDiscoveryResult(key, allowStale: true) ??
+                    _lookupScopedCachedDiscoveryResult(
+                      key.scopeKey,
+                      allowStale: true,
+                    ),
               );
               if (identical(_inFlightDiscoveries[key], stream)) {
                 _inFlightDiscoverySnapshots[key] = partial;
@@ -1944,6 +2250,39 @@ class AgentSessionDiscoveryService {
     }());
 
     return stream;
+  }
+
+  /// [partial] with the summaries [previous] had for the same sessions.
+  DiscoveredSessionsResult _keepingKnownSummaries(
+    DiscoveredSessionsResult partial,
+    DiscoveredSessionsResult? previous,
+  ) {
+    if (previous == null || previous.sessions.isEmpty) return partial;
+    final known = <(String, String), String>{
+      for (final session in previous.sessions)
+        (session.toolName, session.sessionId): ?session.summary,
+    };
+    return DiscoveredSessionsResult(
+      sessions: [
+        for (final session in partial.sessions)
+          if (known[(session.toolName, session.sessionId)] case final summary?
+              when summary != session.summary)
+            ToolSessionInfo(
+              toolName: session.toolName,
+              sessionId: session.sessionId,
+              workingDirectory: session.workingDirectory,
+              originWorkingDirectory: session.originWorkingDirectory,
+              lastActive: session.lastActive,
+              summary: summary,
+              additionalDirectories: session.additionalDirectories,
+            )
+          else
+            session,
+      ],
+      failedTools: partial.failedTools,
+      attemptedTools: partial.attemptedTools,
+      incompleteTools: partial.incompleteTools,
+    );
   }
 
   DiscoveredSessionsResult? _lookupCachedDiscoveryResult(
@@ -2067,16 +2406,32 @@ class AgentSessionDiscoveryService {
         : [_agentLaunchToolForSessionToolName(toolName)];
     return [
       for (final tool in tools)
-        handlers[tool]?.call(
+        if (handlers[tool] case final handler?)
+          _reportingToolDiscovery(
+            () => handler(
               session,
               workingDirectory,
               relatedWorkingDirectories,
               previewOnly ? 1 : maxPerTool,
               previewOnly: toolName == null && previewOnly,
-            ) ??
-            // A provider this service never probes still counts as attempted.
-            Future.value(_ToolDiscoveryResult.empty(toolName!)),
+            ),
+          )
+        else
+          // A provider this service never probes still counts as attempted.
+          Future.value(_ToolDiscoveryResult.empty(toolName!)),
     ];
+  }
+
+  /// Runs one tool's [discovery] so its commands can report a stalled read
+  /// (see [_ToolDiscoveryRun]), which the handlers do not thread through.
+  Future<_ToolDiscoveryResult> _reportingToolDiscovery(
+    Future<_ToolDiscoveryResult> Function() discovery,
+  ) {
+    final run = _ToolDiscoveryRun();
+    return runZoned(
+      () => discovery().then((result) => result.reportedBy(run)),
+      zoneValues: {_toolDiscoveryRunZoneKey: run},
+    );
   }
 
   DiscoveredSessionsResult _buildToolDiscoveryPreviewResult(
@@ -2095,12 +2450,15 @@ class AgentSessionDiscoveryService {
           : <ToolSessionInfo>[previewSession],
       failedTools:
           shouldSurfaceDiscoveryFailure(
-            hadError: result.hadError,
+            hadError: result.hadError || result.outputTimedOut,
             loadedSessionCount: result.sessions.length,
           )
           ? <String>[result.toolName]
           : const <String>[],
       attemptedTools: <String>[result.toolName],
+      incompleteTools: result.outputTimedOut && result.sessions.isNotEmpty
+          ? <String>[result.toolName]
+          : const <String>[],
     );
   }
 
@@ -2154,6 +2512,10 @@ class AgentSessionDiscoveryService {
         ...current.attemptedTools,
         ...next.attemptedTools,
       },
+      incompleteTools: <String>{
+        ...current.incompleteTools,
+        ...next.incompleteTools,
+      },
     );
   }
 
@@ -2173,15 +2535,21 @@ class AgentSessionDiscoveryService {
         )
         .whereType<ToolSessionInfo>()
         .toList(growable: false);
+    // A stalled listing that produced nothing is a failure, not an empty
+    // history; one that produced rows keeps them and says more may exist.
     final failedTools = results
         .where(
           (result) => shouldSurfaceDiscoveryFailure(
-            hadError: result.hadError,
+            hadError: result.hadError || result.outputTimedOut,
             loadedSessionCount: result.sessions.length,
           ),
         )
         .map((result) => result.toolName);
     final attemptedTools = results.map((result) => result.toolName);
+    final incompleteTools = results
+        .where((result) => result.outputTimedOut && result.sessions.isNotEmpty)
+        .map((result) => result.toolName)
+        .toList(growable: false);
 
     if (workingDirectory != null && workingDirectory.isNotEmpty) {
       return DiscoveredSessionsResult(
@@ -2195,6 +2563,7 @@ class AgentSessionDiscoveryService {
         ),
         failedTools: failedTools,
         attemptedTools: attemptedTools,
+        incompleteTools: incompleteTools,
       );
     }
 
@@ -2202,6 +2571,7 @@ class AgentSessionDiscoveryService {
       sessions: _limitDiscoveredSessionsPerTool(all, maxPerTool),
       failedTools: failedTools,
       attemptedTools: attemptedTools,
+      incompleteTools: incompleteTools,
     );
   }
 
@@ -2271,6 +2641,7 @@ class AgentSessionDiscoveryService {
           : await _exec(
               session,
               'tail -n $tailCount ~/.claude/history.jsonl 2>/dev/null',
+              sourceProfile: false,
             );
       if (output.trim().isEmpty) {
         return _ToolDiscoveryResult.success(AgentLaunchTool.claudeCode, []);
@@ -2307,33 +2678,12 @@ class AgentSessionDiscoveryService {
       final relevantHistoryEntries = scopedHistoryEntries.isNotEmpty
           ? scopedHistoryEntries
           : historyEntries;
-      final snapshotHistoryEntries = relevantHistoryEntries
-          .take(
-            previewOnly
-                ? _calculateDiscoveryScanLimit(
-                    max,
-                    multiplier: 4,
-                    minimum: 6,
-                    maximum: 12,
-                  )
-                : calculateClaudeMetadataSnapshotLimit(max),
-          )
-          .toList(growable: false);
-      final sessionFilesById = await _findClaudeSessionFiles(
-        session,
-        snapshotHistoryEntries.map(
-          (entry) => _readStringField(entry, 'sessionId') ?? '',
-        ),
-      );
-      final snapshotLines = previewOnly ? 40 : 120;
-      final sessionFileSnapshots = await _readRemoteFileSnapshots(
-        session,
-        sessionFilesById.values.map((file) => file.path),
-        maxLines: snapshotLines,
-        tailLines: snapshotLines,
-      );
-      final sessions = <ToolSessionInfo>[];
+
+      // The history index names every session, with its latest prompt as a
+      // label. Those rows are published first; the transcripts of the ones
+      // shown then supply the titles Claude itself displays.
       var hadError = false;
+      final rows = <_ClaudeHistoryRow>[];
       for (final decoded in relevantHistoryEntries) {
         try {
           final sessionId = _readStringField(decoded, 'sessionId') ?? '';
@@ -2348,57 +2698,144 @@ class AgentSessionDiscoveryService {
             lastActive = DateTime.tryParse(rawTs);
           }
 
-          String? summary;
-          final sessionFile = sessionFilesById[sessionId];
-          if (sessionFile != null) {
-            lastActive ??= sessionFile.modifiedAt;
-            final snapshot = sessionFileSnapshots[sessionFile.path];
-            final head = snapshot?.content ?? '';
-            final tail = snapshot?.tailContent;
-            final combinedContent = tail == null || tail == head
-                ? head
-                : '$head\n$tail';
-            final metadata = parseClaudeSessionMetadata(combinedContent);
-            if (combinedContent.trim().isNotEmpty && !metadata.parsedAny) {
-              hadError = true;
-            }
-            summary = _firstNonEmpty([
-              metadata.customTitle,
-              metadata.agentName,
-              metadata.lastPrompt,
-              metadata.userSummary,
-            ]);
-          }
-
-          // Fall back to history index fields.
           final display = _readStringField(decoded, 'display');
-          summary ??=
-              _readStringField(decoded, 'title') ??
-              _readStringField(decoded, 'query') ??
-              (display != null && !display.startsWith('/') ? display : null);
-
-          sessions.add(
-            ToolSessionInfo(
-              toolName: 'Claude Code',
-              sessionId: sessionId,
-              workingDirectory: readClaudeHistoryWorkingDirectory(decoded),
-              lastActive: lastActive,
-              summary: summary,
-            ),
-          );
+          rows.add((
+            sessionId: sessionId,
+            workingDirectory: readClaudeHistoryWorkingDirectory(decoded),
+            lastActive: lastActive,
+            summary:
+                _readStringField(decoded, 'title') ??
+                _readStringField(decoded, 'query') ??
+                (display != null && !display.startsWith('/') ? display : null),
+          ));
         } on Object {
           hadError = true;
           continue;
         }
       }
-      return _ToolDiscoveryResult.success(
+
+      _ToolDiscoveryResult listed(
+        Map<String, ({String? title, DateTime? modifiedAt})> transcripts, {
+        required bool hadError,
+        Future<_ToolDiscoveryResult>? enrichment,
+      }) => _ToolDiscoveryResult.success(
         AgentLaunchTool.claudeCode,
-        sortAndLimitDiscoveredSessions(sessions, max),
+        sortAndLimitDiscoveredSessions([
+          for (final row in rows)
+            ToolSessionInfo(
+              toolName: 'Claude Code',
+              sessionId: row.sessionId,
+              workingDirectory: row.workingDirectory,
+              lastActive:
+                  row.lastActive ?? transcripts[row.sessionId]?.modifiedAt,
+              summary: transcripts[row.sessionId]?.title ?? row.summary,
+            ),
+        ], max),
         hadError: hadError,
+        enrichment: enrichment,
+      );
+
+      final indexHadError = hadError;
+      final indexed = listed(const {}, hadError: indexHadError);
+      if (indexed.sessions.isEmpty) return indexed;
+      // The rows on screen, plus the ones without a timestamp, whose
+      // transcript mtime may still rank them among those.
+      final titledSessionIds = {
+        ...indexed.sessions.map((info) => info.sessionId),
+        ...rows
+            .where((row) => row.lastActive == null)
+            .take(max)
+            .map((row) => row.sessionId),
+      };
+      return listed(
+        const {},
+        hadError: indexHadError,
+        enrichment: _readClaudeTranscriptTitles(session, titledSessionIds).then(
+          (transcripts) => listed(
+            transcripts.titles,
+            hadError: indexHadError || transcripts.hadError,
+          ),
+        ),
       );
     } on Object {
       return _ToolDiscoveryResult.failure(AgentLaunchTool.claudeCode);
     }
+  }
+
+  /// Reads the title and mtime of each listed Claude transcript.
+  ///
+  /// Only the records that carry a title leave the remote: the renames and
+  /// the last prompt Claude appends at the end, and the typed prompts at the
+  /// start. Tool output and attachments stay behind, and a long prompt is cut.
+  Future<
+    ({
+      Map<String, ({String? title, DateTime? modifiedAt})> titles,
+      bool hadError,
+    })
+  >
+  _readClaudeTranscriptTitles(
+    SshSession session,
+    Iterable<String> sessionIds,
+  ) async {
+    final titles = <String, ({String? title, DateTime? modifiedAt})>{};
+    var hadError = false;
+    try {
+      final sessionFilesById = await _findClaudeSessionFiles(
+        session,
+        sessionIds,
+      );
+      final identity = _AgentSessionDiscoveryScopeKey.fromSession(
+        session,
+        workingDirectory: null,
+      );
+      final unread = <String, _ListedFile>{};
+      for (final MapEntry(key: sessionId, value: file)
+          in sessionFilesById.entries) {
+        final cached = _cachedTranscriptMetadata<String?>(identity, file);
+        if (cached == null) {
+          unread[sessionId] = file;
+        } else {
+          titles[sessionId] = (
+            title: cached.metadata,
+            modifiedAt: file.modifiedAt,
+          );
+        }
+      }
+      final snapshots = await _readRemoteFileSnapshots(
+        session,
+        unread.values.map((file) => file.path),
+        maxLines: _claudeTranscriptSnapshotLines,
+        tailLines: _claudeTranscriptSnapshotLines,
+        scanBytes: _claudeTranscriptScanBytes,
+        lineFilter: _claudeTranscriptTitleMarkers,
+        maxLineBytes: _transcriptSnapshotMaxLineBytes,
+      );
+      for (final MapEntry(key: sessionId, value: file) in unread.entries) {
+        final snapshot = snapshots[file.path];
+        final head = snapshot?.content ?? '';
+        final tail = snapshot?.tailContent;
+        final combinedContent = tail == null || tail == head
+            ? head
+            : '$head\n$tail';
+        final metadata = parseClaudeSessionMetadata(combinedContent);
+        if (combinedContent.trim().isNotEmpty && !metadata.parsedAny) {
+          hadError = true;
+        }
+        final title = _firstNonEmpty([
+          metadata.customTitle,
+          metadata.agentName,
+          metadata.lastPrompt,
+          metadata.userSummary,
+        ]);
+        titles[sessionId] = (title: title, modifiedAt: file.modifiedAt);
+        // A transcript that could not be read is read again next time.
+        if (snapshot != null) _cacheTranscriptMetadata(identity, file, title);
+      }
+    } on Object {
+      // The rows keep the labels from the history index.
+      hadError = true;
+    }
+    return (titles: titles, hadError: hadError);
   }
 
   // ── Codex CLI ──────────────────────────────────────────────────────────
@@ -2431,7 +2868,9 @@ class AgentSessionDiscoveryService {
               posixListNewestFilesCommand(
                 'find ~/.codex/sessions -name "rollout-*.jsonl" -type f',
                 scanLimit,
+                withSize: true,
               ),
+              sourceProfile: false,
             );
       if (output.trim().isEmpty) {
         return _ToolDiscoveryResult.success(AgentLaunchTool.codex, []);
@@ -2440,69 +2879,178 @@ class AgentSessionDiscoveryService {
       final rollouts = _parseListedFiles(output)
           .take(metadataReadLimit)
           .toList(growable: false);
-      final sessionIndex = await _readCodexSessionIndex(
+      // The thread names and the rollout headers are independent reads.
+      final sessionIndexRead = _readCodexSessionIndex(
         session,
         metadataReadLimit,
       );
-      final rolloutSnapshots = await _readRemoteFileSnapshots(
+      final identity = _AgentSessionDiscoveryScopeKey.fromSession(
         session,
-        rollouts.map((file) => file.path),
-        maxLines: previewOnly ? 40 : 80,
+        workingDirectory: null,
       );
-      final sessions = <ToolSessionInfo>[];
-      var hadError = sessionIndex.hadError;
+      final rolloutMetadata = <String, _CodexRolloutRead>{
+        for (final file in rollouts)
+          if (_cachedTranscriptMetadata<_CodexRolloutRead>(identity, file)
+              case (:final metadata)?)
+            file.path: metadata,
+      };
+      var hadError = false;
 
-      for (final file in rollouts) {
-        final fileName = file.path.split('/').last.replaceAll('.jsonl', '');
-        final threadId = _extractCodexThreadId(fileName);
-        final threadInfo = threadId != null
-            ? sessionIndex.entries[threadId]
-            : null;
-
-        var summary = threadInfo?.threadName;
-        var sessionId = threadId;
-        String? sessionWorkingDirectory;
-        // The rollout head records creation, so a resumed session's mtime is
-        // the better recency signal when the index has no update time.
-        var lastActive = threadInfo?.updatedAt ?? file.modifiedAt;
-
-        final snapshot = rolloutSnapshots[file.path];
-        if (snapshot == null) {
-          hadError = true;
-        } else {
+      // Parses what a read returned for [files] and remembers it. [searched]
+      // says the read covered the prompts, not only the header.
+      void record(
+        Iterable<_ListedFile> files,
+        Map<String, _RemoteFileSnapshot> snapshots, {
+        required bool searched,
+      }) {
+        for (final file in files) {
+          final snapshot = snapshots[file.path];
+          if (snapshot == null) {
+            hadError = true;
+            continue;
+          }
           try {
-            final metadata = parseCodexRolloutMetadata(snapshot.content);
-            if (snapshot.content.trim().isNotEmpty && !metadata.parsedAny) {
+            final read = parseCodexRolloutMetadata(snapshot.content);
+            if (snapshot.content.trim().isNotEmpty && !read.parsedAny) {
               hadError = true;
+              continue;
             }
-            sessionId ??= metadata.sessionId;
-            summary ??= metadata.summary;
-            sessionWorkingDirectory = metadata.workingDirectory;
-            lastActive ??= metadata.updatedAt;
+            final header = rolloutMetadata[file.path]?.metadata;
+            final metadata = (
+              sessionId: header?.sessionId ?? read.sessionId,
+              summary: header?.summary ?? read.summary,
+              workingDirectory:
+                  header?.workingDirectory ?? read.workingDirectory,
+              updatedAt: header?.updatedAt ?? read.updatedAt,
+              parsedAny: true,
+            );
+            final value = (
+              metadata: metadata,
+              searched: searched || metadata.summary != null,
+            );
+            rolloutMetadata[file.path] = value;
+            _cacheTranscriptMetadata(identity, file, value);
           } on Object {
             hadError = true;
           }
         }
+      }
 
-        sessions.add(
-          ToolSessionInfo(
-            toolName: 'Codex',
-            sessionId: sessionId ?? fileName,
-            workingDirectory: sessionWorkingDirectory,
-            lastActive: lastActive,
-            summary: summary,
+      // A rollout opens with its session header, whose ids come before the
+      // base prompt it also carries, so the first few KB identify a session.
+      final unread = rollouts
+          .where((file) => !rolloutMetadata.containsKey(file.path))
+          .toList(growable: false);
+      record(
+        unread,
+        await _readRemoteFileSnapshots(
+          session,
+          unread.map((file) => file.path),
+          maxBytes: _codexRolloutHeaderBytes,
+        ),
+        searched: false,
+      );
+      final sessionIndex = await sessionIndexRead;
+      hadError = hadError || sessionIndex.hadError;
+
+      // The prompts, and the working directory each turn repeats, lie past
+      // the header among instructions, tool output and reasoning that stay
+      // on the remote.
+      Future<void> search(Iterable<_ListedFile> files) async {
+        final unsearched = files
+            .where((file) => !(rolloutMetadata[file.path]?.searched ?? false))
+            .toList(growable: false);
+        if (unsearched.isEmpty) return;
+        record(
+          unsearched,
+          await _readRemoteFileSnapshots(
+            session,
+            unsearched.map((file) => file.path),
+            maxLines: _codexRolloutSearchLines,
+            scanBytes: _codexRolloutSearchBytes,
+            lineFilter: _codexRolloutMetadataMarkers,
+            maxLineBytes: _transcriptSnapshotMaxLineBytes,
           ),
+          searched: true,
         );
       }
-      return _ToolDiscoveryResult.success(
-        AgentLaunchTool.codex,
-        _scopeSessions(
-          sessions,
-          workingDirectory,
-          relatedWorkingDirectories,
-          max,
+
+      // A header without a working directory cannot be scoped, so those
+      // rollouts are searched before anything is listed.
+      await search(
+        rollouts.where((file) {
+          final read = rolloutMetadata[file.path];
+          return read != null && read.metadata.workingDirectory == null;
+        }),
+      );
+
+      final filesBySessionId = <String, _ListedFile>{};
+      final unnamed = <String>{};
+      _ToolDiscoveryResult listed({Future<_ToolDiscoveryResult>? enrichment}) {
+        final sessions = <ToolSessionInfo>[];
+        filesBySessionId.clear();
+        unnamed.clear();
+        for (final file in rollouts) {
+          final fileName = file.path.split('/').last.replaceAll('.jsonl', '');
+          final threadId = _extractCodexThreadId(fileName);
+          final threadInfo = threadId != null
+              ? sessionIndex.entries[threadId]
+              : null;
+          final metadata = rolloutMetadata[file.path]?.metadata;
+          final sessionId = threadId ?? metadata?.sessionId ?? fileName;
+          final summary = threadInfo?.threadName ?? metadata?.summary;
+          filesBySessionId[sessionId] = file;
+          if (summary == null) unnamed.add(sessionId);
+          sessions.add(
+            ToolSessionInfo(
+              toolName: 'Codex',
+              sessionId: sessionId,
+              workingDirectory: metadata?.workingDirectory,
+              // The rollout head records creation, so a resumed session's
+              // mtime is the better recency signal when the index has no
+              // update time.
+              lastActive:
+                  threadInfo?.updatedAt ??
+                  file.modifiedAt ??
+                  metadata?.updatedAt,
+              summary: summary,
+            ),
+          );
+        }
+        return _ToolDiscoveryResult.success(
+          AgentLaunchTool.codex,
+          _scopeSessions(
+            sessions,
+            workingDirectory,
+            relatedWorkingDirectories,
+            max,
+          ),
+          hadError: hadError,
+          enrichment: enrichment,
+        );
+      }
+
+      // The rows are complete once each has a name. Only the listed ones
+      // that lack one have their prompts searched, after the list is out.
+      final identified = listed();
+      final unnamedListed = [
+        for (final info in identified.sessions)
+          if (unnamed.contains(info.sessionId) &&
+              !(rolloutMetadata[filesBySessionId[info.sessionId]?.path]
+                      ?.searched ??
+                  true))
+            filesBySessionId[info.sessionId]!,
+      ];
+      if (unnamedListed.isEmpty) return identified;
+      return listed(
+        enrichment: search(unnamedListed).then(
+          (_) => listed(),
+          // The rows keep the names they have.
+          onError: (Object _) {
+            hadError = true;
+            return listed();
+          },
         ),
-        hadError: hadError,
       );
     } on Object {
       return _ToolDiscoveryResult.failure(AgentLaunchTool.codex);
@@ -2526,6 +3074,7 @@ class AgentSessionDiscoveryService {
               session,
               'tail -n ${scanLimit * 5} ~/.codex/session_index.jsonl '
               '2>/dev/null',
+              sourceProfile: false,
             );
       if (output.trim().isEmpty) {
         return const _CodexSessionIndexResult(entries: {});
@@ -2742,6 +3291,7 @@ class AgentSessionDiscoveryService {
                 "~/.antigravitycli ~/.agycli -maxdepth 1 -name '*.json' -type f",
                 scanLimit,
               ),
+              sourceProfile: false,
             );
       final jsonFiles = _parseListedFiles(jsonPathOutput)
           .take(metadataReadLimit)
@@ -2798,6 +3348,7 @@ class AgentSessionDiscoveryService {
                 "~/.gemini/antigravity-cli/implicit -maxdepth 1 -name '*.pb' -type f",
                 scanLimit,
               ),
+              sourceProfile: false,
             );
       final conversationFiles = _parseListedFiles(conversationPathOutput)
           .take(metadataReadLimit)
@@ -2815,6 +3366,7 @@ class AgentSessionDiscoveryService {
                 session,
                 'tail -n ${scanLimit * 5} '
                 '~/.gemini/antigravity-cli/history.jsonl 2>/dev/null',
+                sourceProfile: false,
               );
         final historyById = _parseAntigravityHistoryJsonl(historyOutput);
         final annotationPaths = conversationFiles
@@ -2956,6 +3508,7 @@ class AgentSessionDiscoveryService {
                 'find ~/.cursor/chats -name meta.json -type f',
                 scanLimit,
               ),
+              sourceProfile: false,
             );
       if (output.trim().isEmpty) {
         return _ToolDiscoveryResult.success(AgentLaunchTool.cursorAgent, []);
@@ -3100,6 +3653,8 @@ class AgentSessionDiscoveryService {
         misses.map((chat) => promptHistoryPath(chat.metaFile.path)),
         maxLines: 1,
         tailLines: 8,
+        // A prompt can be long, and the label is the last usable one.
+        segmentMaxBytes: 2 * _posixSnapshotSegmentMaxBytes,
       );
     } on Object {
       // The chats keep their fallback names until a later load.
@@ -3516,6 +4071,7 @@ class AgentSessionDiscoveryService {
               scanLimit,
               withSize: true,
             ),
+            sourceProfile: false,
           );
     return _parseListedFiles(output).take(scanLimit).toList(growable: false);
   }
@@ -4079,46 +4635,140 @@ class AgentSessionDiscoveryService {
 
   // ── Helpers ────────────────────────────────────────────────────────────
 
+  /// Runs a POSIX discovery [command] and returns its stdout.
+  ///
+  /// With [sourceProfile], the command sees the login environment: a CLI on
+  /// the user's `PATH`, or a variable that moves an agent's store. The
+  /// profile is sourced once per remote and its result reused (see
+  /// [_profileEnvironmentPrefix]). Without it, the command gets only the
+  /// stock tool directories, which is all a read of a fixed path under
+  /// `$HOME` needs.
   Future<String> _exec(
     SshSession session,
     String command, {
     bool sourceProfile = true,
-  }) {
+  }) async {
     final prefix = sourceProfile
-        ? remoteProfileSourcingPrefix
+        ? await _profileEnvironmentPrefix(session)
         : remoteFastPathPrefix;
+    final result = await _execPrefixed(session, '$prefix$command');
+    if (result.timedOut) {
+      // The rows parsed from a cut listing are real, but more may exist.
+      (Zone.current[_toolDiscoveryRunZoneKey] as _ToolDiscoveryRun?)
+              ?.outputTimedOut =
+          true;
+    }
+    return result.output;
+  }
+
+  /// Runs [command] as given, through the control channel when the backend
+  /// has one.
+  Future<({String output, bool timedOut})> _execPrefixed(
+    SshSession session,
+    String command,
+  ) async {
     final controlChannelBackend = _controlChannelCommandBackend(session);
     if (controlChannelBackend != null) {
-      return _execThroughControlChannel(
-        controlChannelBackend,
-        command,
-        prefix: prefix,
+      // A control command that runs out of time throws instead.
+      final result = await controlChannelBackend.runClientCommand(
+        _markCommandDone(command),
+        priority: SshExecPriority.low,
       );
+      return (output: _stripDoneMarker(result.output), timedOut: false);
     }
     return session.runQueuedExec(() async {
       final execSession = await openSshExec(
-        session.execute(_markCommandDone('$prefix$command')),
+        session.execute(_markCommandDone(command)),
         _execOutputTimeout,
       );
       try {
         execSession.stderr.drain<void>().ignore();
-        return await _readStdoutUntilDoneMarker(execSession);
+        var timedOut = false;
+        final output = await _readStdoutUntilDoneMarker(
+          execSession,
+          onTimeout: () => timedOut = true,
+        );
+        return (output: output, timedOut: timedOut);
       } finally {
         execSession.close();
       }
     }, priority: SshExecPriority.low);
   }
 
-  Future<String> _execThroughControlChannel(
-    TerminalConnectionBackend backend,
-    String command, {
-    String prefix = remoteProfileSourcingPrefix,
-  }) async {
-    final result = await backend.runClientCommand(
-      _markCommandDone('$prefix$command'),
-      priority: SshExecPriority.low,
+  /// The prefix that gives a POSIX command the login environment.
+  ///
+  /// Sourcing the profile costs seconds on a host with a heavy shell setup,
+  /// and a discovery runs many commands. The first one that needs the profile
+  /// sources it once and records the variables discovery reads
+  /// ([_profileEnvironmentVariables]); later commands export those instead.
+  /// A capture is reused for [_profileEnvironmentMaxAge] and refreshed in the
+  /// background after [_profileEnvironmentRefreshAfter]. When the capture
+  /// fails, commands source the profile themselves, as they did before.
+  Future<String> _profileEnvironmentPrefix(SshSession session) async {
+    if (session.remoteIsWindows) return remoteProfileSourcingPrefix;
+    final key = _AgentSessionDiscoveryScopeKey.fromSession(
+      session,
+      workingDirectory: null,
     );
-    return _stripDoneMarker(result.output);
+    final cached = _profileEnvironmentCache[key];
+    if (cached != null) {
+      final age = _now().difference(cached.capturedAt);
+      if (age <
+          (cached.captured
+              ? _profileEnvironmentMaxAge
+              : _profileEnvironmentRetryAfter)) {
+        if (cached.captured && age >= _profileEnvironmentRefreshAfter) {
+          unawaited(_captureProfileEnvironment(session, key));
+        }
+        return cached.prefix;
+      }
+    }
+    return _captureProfileEnvironment(session, key);
+  }
+
+  Future<String> _captureProfileEnvironment(
+    SshSession session,
+    _AgentSessionDiscoveryScopeKey key,
+  ) {
+    final inFlight = _inFlightProfileEnvironments[key];
+    if (inFlight != null) return inFlight;
+
+    late final Future<String> future;
+    future =
+        () async {
+          String? prefix;
+          try {
+            final result = await _execPrefixed(
+              session,
+              '$remoteProfileSourcingPrefix$_profileEnvironmentCaptureCommand',
+            );
+            prefix = parseProfileEnvironmentCapture(result.output);
+          } on Object {
+            // Commands source the profile themselves until the next attempt.
+          }
+          if (identical(_inFlightProfileEnvironments[key], future)) {
+            // A failed refresh keeps the environment already captured, and
+            // waits a full refresh interval before the next attempt.
+            final previous = _profileEnvironmentCache[key];
+            final kept = prefix == null && (previous?.captured ?? false);
+            _profileEnvironmentCache[key] = (
+              prefix: kept
+                  ? previous!.prefix
+                  : prefix ?? remoteProfileSourcingPrefix,
+              captured: kept || prefix != null,
+              capturedAt: _now(),
+            );
+          }
+          return prefix ??
+              _profileEnvironmentCache[key]?.prefix ??
+              remoteProfileSourcingPrefix;
+        }().whenComplete(() {
+          if (identical(_inFlightProfileEnvironments[key], future)) {
+            _inFlightProfileEnvironments.remove(key);
+          }
+        });
+    _inFlightProfileEnvironments[key] = future;
+    return future;
   }
 
   /// Runs a PowerShell [script] on a Windows remote and returns its stdout.
@@ -4138,6 +4788,7 @@ class AgentSessionDiscoveryService {
           .runClientCommand(command, priority: SshExecPriority.low)
           .then((result) => result.output);
     }
+    final run = Zone.current[_toolDiscoveryRunZoneKey] as _ToolDiscoveryRun?;
     return session.runQueuedExec(() async {
       final execSession = await openSshExec(
         session.execute(command),
@@ -4145,7 +4796,10 @@ class AgentSessionDiscoveryService {
       );
       try {
         execSession.stderr.drain<void>().ignore();
-        return await _readStdoutUntilDoneMarker(execSession);
+        return await _readStdoutUntilDoneMarker(
+          execSession,
+          onTimeout: () => run?.outputTimedOut = true,
+        );
       } finally {
         execSession.close();
       }
@@ -4175,13 +4829,24 @@ class AgentSessionDiscoveryService {
         : output.substring(0, markerMatch.start);
   }
 
-  static Future<String> _readStdoutUntilDoneMarker(
-    SSHSession execSession,
-  ) async => (await readCommandOutputUntilMarker(
+  /// Reads stdout up to the done marker. Output that stalls for
+  /// [_execOutputTimeout] ends the read with what arrived, after [onTimeout].
+  Future<String> _readStdoutUntilDoneMarker(
+    SSHSession execSession, {
+    void Function()? onTimeout,
+  }) async => (await readCommandOutputUntilMarker(
     execSession.stdout
         .cast<List<int>>()
         .transform(utf8.decoder)
-        .timeout(_execOutputTimeout),
+        .timeout(_execOutputTimeout)
+        .transform(
+          StreamTransformer<String, String>.fromHandlers(
+            handleError: (error, stackTrace, sink) {
+              if (error is TimeoutException) onTimeout?.call();
+              sink.addError(error, stackTrace);
+            },
+          ),
+        ),
     _execDoneMarker,
     allowPartialOnTimeout: true,
   )).output;
@@ -4370,14 +5035,35 @@ class AgentSessionDiscoveryService {
 
   /// Reads bounded file contents in batches: the first [maxBytes] bytes, the
   /// first [maxLines] lines, or the whole file, plus the last [tailLines]
-  /// lines in the same round trip when requested. Line reads also stop at
-  /// [snapshotSegmentMaxBytes] and keep only complete records.
+  /// lines in the same round trip when requested. Line reads keep only
+  /// complete records within a byte ceiling.
+  ///
+  /// On a POSIX remote, one command returns at most
+  /// [_posixSnapshotBatchMaxBytes] of content, so the files are split across
+  /// as many concurrent commands as that takes. Each line-limited segment
+  /// stops at [segmentMaxBytes]. Three options keep a transcript's bulk on
+  /// the remote and the work there small; a Windows remote ignores them and
+  /// reads whole lines within [snapshotSegmentMaxBytes]:
+  ///
+  /// * [scanBytes] looks only at the first and last N bytes of each file, so
+  ///   a record of megabytes costs nothing. The line the window splits
+  ///   arrives cut.
+  /// * [lineFilter] keeps only the lines that contain one of these strings,
+  ///   plus the file's first line, where formats put their header.
+  /// * [maxLineBytes] cuts longer lines.
+  ///
+  /// A parser of cut lines must accept a cut record (see
+  /// [decodeTruncatedJsonObject]).
   Future<Map<String, _RemoteFileSnapshot>> _readRemoteFileSnapshots(
     SshSession session,
     Iterable<String> paths, {
     int? maxLines,
     int? maxBytes,
     int? tailLines,
+    int? scanBytes,
+    List<String> lineFilter = const <String>[],
+    int? maxLineBytes,
+    int segmentMaxBytes = _posixSnapshotSegmentMaxBytes,
   }) async {
     final uniquePaths = paths
         .where((path) => path.isNotEmpty)
@@ -4391,10 +5077,16 @@ class AgentSessionDiscoveryService {
       tailLines == null || (maxLines != null && maxBytes == null),
       'A tail read pairs with a head line read',
     );
-    int? lineCeiling(int fileCount) => maxBytes == null && maxLines != null
-        ? snapshotSegmentMaxBytes(fileCount, withTail: tailLines != null)
-        : null;
+    final lineRead = maxBytes == null && maxLines != null;
+    assert(
+      lineRead ||
+          (lineFilter.isEmpty && maxLineBytes == null && scanBytes == null),
+      'Only line reads window, filter or cut lines',
+    );
     if (session.remoteIsWindows) {
+      int? lineCeiling(int fileCount) => lineRead
+          ? snapshotSegmentMaxBytes(fileCount, withTail: tailLines != null)
+          : null;
       for (final batchPaths in windowsSnapshotPathBatches(
         uniquePaths,
         maxLines: maxLines,
@@ -4411,73 +5103,92 @@ class AgentSessionDiscoveryService {
             tailLines: tailLines,
           ),
         );
-        snapshots.addAll(await _parseRemoteFileSnapshotOutput(output, ceiling));
+        snapshots.addAll(
+          await _parseRemoteFileSnapshotOutput(
+            output,
+            ceiling,
+            // A byte limit can fall inside a multi-byte character.
+            allowMalformed: maxBytes != null,
+          ),
+        );
       }
       return snapshots;
     }
-    for (
-      var start = 0;
-      start < uniquePaths.length;
-      start += _remoteFileSnapshotBatchSize
-    ) {
-      final batchPaths = uniquePaths
-          .skip(start)
-          .take(_remoteFileSnapshotBatchSize)
-          .toList(growable: false);
-      final ceiling = lineCeiling(batchPaths.length);
-      final command = StringBuffer()
-        ..write(r'SEP=$(printf "\037"); ')
-        ..write(
-          r'HEAD_BIN=/usr/bin/head; [ -x "$HEAD_BIN" ] || HEAD_BIN=head; ',
-        )
-        ..write(
-          r'BASE64_BIN=/usr/bin/base64; [ -x "$BASE64_BIN" ] || BASE64_BIN=base64; ',
-        )
-        ..write(r'TR_BIN=/usr/bin/tr; [ -x "$TR_BIN" ] || TR_BIN=tr; ')
-        ..write(r'CAT_BIN=/bin/cat; [ -x "$CAT_BIN" ] || CAT_BIN=cat; ')
-        ..write(
-          r'TAIL_BIN=/usr/bin/tail; [ -x "$TAIL_BIN" ] || TAIL_BIN=tail; ',
-        )
-        ..write('for path in ')
-        ..write(batchPaths.map(shellEscapePosix).join(' '))
-        ..write(r'; do [ -f "$path" ] || continue; ')
-        ..write(r'printf "%s%s" "$path" "$SEP"; ');
 
-      if (maxBytes != null) {
-        command.write(
-          r'$HEAD_BIN -c '
-          '$maxBytes'
-          r' "$path" 2>/dev/null | $BASE64_BIN | $TR_BIN -d "\n"; ',
-        );
-      } else if (maxLines == null) {
-        command.write(
-          r'$CAT_BIN "$path" 2>/dev/null | $BASE64_BIN | $TR_BIN -d "\n"; ',
-        );
-      } else {
-        // `head -n` quits at the last line instead of scanning to EOF.
-        command.write(
-          '\$HEAD_BIN -n $maxLines "\$path" 2>/dev/null | \$HEAD_BIN -c $ceiling'
-          r' | $BASE64_BIN | $TR_BIN -d "\n"; ',
-        );
-      }
-      if (tailLines != null) {
-        command.write(
-          'printf "%s" "\$SEP"; \$TAIL_BIN -n $tailLines "\$path" 2>/dev/null'
-          ' | \$TAIL_BIN -c $ceiling'
-          r' | $BASE64_BIN | $TR_BIN -d "\n"; ',
-        );
-      }
-
-      command.write(r'''printf "\n"; done''');
-
-      final output = await _exec(
-        session,
-        command.toString(),
-        sourceProfile: false,
-      );
-      snapshots.addAll(await _parseRemoteFileSnapshotOutput(output, ceiling));
-    }
+    // A byte read fetches a metadata document that is mostly far below its
+    // cap, so a batch is sized for half-full files; all of them at the cap
+    // still stay under 2 MB.
+    final perFileBytes = lineRead
+        ? segmentMaxBytes * (tailLines == null ? 1 : 2)
+        : maxBytes == null
+        ? _posixSnapshotWholeFileMaxBytes
+        : maxBytes ~/ 2;
+    final batchSize = posixSnapshotBatches(
+      uniquePaths.length,
+      perFileBytes: perFileBytes,
+    ).batchSize;
+    final batches = await Future.wait([
+      for (var start = 0; start < uniquePaths.length; start += batchSize)
+        _exec(
+          session,
+          posixFileSnapshotCommand(
+            uniquePaths.skip(start).take(batchSize).toList(growable: false),
+            maxLines: maxLines,
+            maxBytes: maxBytes,
+            tailLines: tailLines,
+            scanBytes: scanBytes,
+            lineFilter: lineFilter,
+            maxLineBytes: maxLineBytes,
+            segmentMaxBytes: segmentMaxBytes,
+          ),
+          sourceProfile: false,
+        ).then(
+          (output) => _parseRemoteFileSnapshotOutput(
+            output,
+            lineRead ? segmentMaxBytes : null,
+            // A byte limit can fall inside a multi-byte character.
+            allowMalformed:
+                maxBytes != null || maxLineBytes != null || scanBytes != null,
+          ),
+        ),
+    ]);
+    batches.forEach(snapshots.addAll);
     return snapshots;
+  }
+
+  /// The metadata cached for [file], when the file is unchanged since.
+  ({T metadata})? _cachedTranscriptMetadata<T>(
+    _AgentSessionDiscoveryScopeKey identity,
+    _ListedFile file,
+  ) {
+    final cached = _transcriptMetadataCache[(identity, file.path)];
+    if (cached == null ||
+        cached.modifiedAt != file.modifiedAt ||
+        cached.size != file.size) {
+      return null;
+    }
+    final metadata = cached.metadata;
+    return metadata is T ? (metadata: metadata) : null;
+  }
+
+  /// Remembers [metadata] for [file]. A listing without the file's mtime and
+  /// size (a Windows remote) cannot tell a later change, so nothing is kept.
+  void _cacheTranscriptMetadata(
+    _AgentSessionDiscoveryScopeKey identity,
+    _ListedFile file,
+    Object? metadata,
+  ) {
+    final (:modifiedAt, :size, :path) = file;
+    if (modifiedAt == null || size == null) return;
+    _transcriptMetadataCache.remove((identity, path));
+    if (_transcriptMetadataCache.length >= _transcriptMetadataCacheMaxEntries) {
+      _transcriptMetadataCache.remove(_transcriptMetadataCache.keys.first);
+    }
+    _transcriptMetadataCache[(identity, path)] = (
+      modifiedAt: modifiedAt,
+      size: size,
+      metadata: metadata,
+    );
   }
 
   /// Locates `projects/<encoded-cwd>/<sessionId>.jsonl` transcripts. The depth
@@ -4515,6 +5226,7 @@ class AgentSessionDiscoveryService {
               '${names.map((name) => '-name ${shellEscapePosix(name)}').join(' -o ')}'
               r' \)',
               names.length,
+              withSize: true,
             ),
             sourceProfile: false,
           );
@@ -4635,6 +5347,9 @@ class AgentSessionDiscoveryService {
         'git -C '
         '${shellEscapePosix(trimmedWorkingDirectory)}'
         ' worktree list --porcelain 2>/dev/null',
+        // Git sits in a stock tool directory; the login environment, which
+        // is slow to source, would only delay every tool behind this probe.
+        sourceProfile: false,
       );
       if (gitOutput.trim().isEmpty) {
         return buildRelatedWorkingDirectories(trimmedWorkingDirectory);
@@ -4803,25 +5518,50 @@ class _ToolDiscoveryResult {
     this.sessions, {
     this.hadError = false,
     this.enrichment,
-  }) : toolName = tool.discoveredSessionToolName!;
+  }) : toolName = tool.discoveredSessionToolName!,
+       outputTimedOut = false;
 
   _ToolDiscoveryResult.failure(AgentLaunchTool tool)
     : toolName = tool.discoveredSessionToolName!,
       sessions = const <ToolSessionInfo>[],
       hadError = true,
+      outputTimedOut = false,
       enrichment = null;
 
   const _ToolDiscoveryResult.empty(this.toolName)
     : sessions = const <ToolSessionInfo>[],
       hadError = false,
+      outputTimedOut = false,
       enrichment = null;
+
+  const _ToolDiscoveryResult._({
+    required this.toolName,
+    required this.sessions,
+    required this.hadError,
+    required this.outputTimedOut,
+    required this.enrichment,
+  });
 
   final String toolName;
   final List<ToolSessionInfo> sessions;
   final bool hadError;
 
+  /// Whether a command behind these rows stalled and was read only in part,
+  /// so sessions may be missing.
+  final bool outputTimedOut;
+
   /// A more complete result whose rows replace these once it settles.
   final Future<_ToolDiscoveryResult>? enrichment;
+
+  /// These rows as reported by [run], along with every enrichment of them.
+  _ToolDiscoveryResult reportedBy(_ToolDiscoveryRun run) =>
+      _ToolDiscoveryResult._(
+        toolName: toolName,
+        sessions: sessions,
+        hadError: hadError,
+        outputTimedOut: outputTimedOut || run.outputTimedOut,
+        enrichment: enrichment?.then((result) => result.reportedBy(run)),
+      );
 }
 
 class _IndexedToolDiscoveryResult {
@@ -4882,14 +5622,16 @@ class _RemoteFileSnapshot {
 /// read stopped at, if any.
 Future<Map<String, _RemoteFileSnapshot>> _parseRemoteFileSnapshotOutput(
   String output,
-  int? lineCeiling,
-) {
+  int? lineCeiling, {
+  bool allowMalformed = false,
+}) {
+  final input = (output, lineCeiling, allowMalformed);
   if (output.length < 8192) {
     return Future<Map<String, _RemoteFileSnapshot>>.value(
-      _parseRemoteFileSnapshotOutputSync((output, lineCeiling)),
+      _parseRemoteFileSnapshotOutputSync(input),
     );
   }
-  return compute(_parseRemoteFileSnapshotOutputSync, (output, lineCeiling));
+  return compute(_parseRemoteFileSnapshotOutputSync, input);
 }
 
 /// Drops the JSONL record a byte ceiling cut: the trailing fragment of a head
@@ -4907,9 +5649,9 @@ Uint8List _completeRecords(Uint8List bytes, int? ceiling, {bool tail = false}) {
 }
 
 Map<String, _RemoteFileSnapshot> _parseRemoteFileSnapshotOutputSync(
-  (String, int?) input,
+  (String, int?, bool) input,
 ) {
-  final (output, ceiling) = input;
+  final (output, ceiling, allowMalformed) = input;
   final snapshots = <String, _RemoteFileSnapshot>{};
   for (final line in output.split('\n')) {
     if (line.trim().isEmpty) continue;
@@ -4923,6 +5665,7 @@ Map<String, _RemoteFileSnapshot> _parseRemoteFileSnapshotOutputSync(
       snapshots[path] = _RemoteFileSnapshot(
         content: utf8.decode(
           _completeRecords(base64Decode(parts[1].trim()), ceiling),
+          allowMalformed: allowMalformed,
         ),
         tailContent: parts.length < 3
             ? null
@@ -4932,6 +5675,7 @@ Map<String, _RemoteFileSnapshot> _parseRemoteFileSnapshotOutputSync(
                   ceiling,
                   tail: true,
                 ),
+                allowMalformed: allowMalformed,
               ),
       );
     } on FormatException {
@@ -5354,6 +6098,113 @@ String buildOpenCodeSessionListCommand(int limit, {String? workingDirectory}) =>
     '${workingDirectory == null || workingDirectory.isEmpty ? '' : 'cd ${shellEscapePosix(workingDirectory)} && '}'
     r'"$__fl_opencode" session list --format json -n '
     '$limit 2>/dev/null; fi';
+
+/// Builds the POSIX command that emits `path\x1f base64[\x1f base64]`
+/// snapshot lines for [paths], as [_parseRemoteFileSnapshotOutputSync] reads
+/// them.
+///
+/// [maxBytes] reads the first N bytes; a null [maxLines] and [maxBytes] reads
+/// the whole file up to [_posixSnapshotWholeFileMaxBytes]; otherwise the
+/// first [maxLines] lines are read, with the last [tailLines] lines as a
+/// second field. A line read looks only at the first and last [scanBytes] of
+/// the file when given, keeps the lines that contain one of [lineFilter]
+/// (and the first line it reads from the start of the file), cuts each to
+/// [maxLineBytes], and stops at [segmentMaxBytes].
+@visibleForTesting
+String posixFileSnapshotCommand(
+  List<String> paths, {
+  int? maxLines,
+  int? maxBytes,
+  int? tailLines,
+  int? scanBytes,
+  List<String> lineFilter = const <String>[],
+  int? maxLineBytes,
+  int segmentMaxBytes = _posixSnapshotSegmentMaxBytes,
+}) {
+  const encode = r' | $BASE64_BIN | $TR_BIN -d "\n"; ';
+  const source = r'"$path" 2>/dev/null';
+  final selectsLines = lineFilter.isNotEmpty || maxLineBytes != null;
+
+  // One awk pass keeps the wanted lines and cuts them. It works on bytes: a
+  // transcript is not always valid in the locale. [lineLimit] stops the pass
+  // itself; [keepFirstLine] keeps a file's header whatever it holds.
+  String select({int? lineLimit, bool keepFirstLine = false}) {
+    final matches = [
+      if (keepFirstLine) 'NR==1',
+      for (final text in lineFilter)
+        'index(\$0,"${text.replaceAll(r'\', r'\\').replaceAll('"', r'\"')}")',
+    ].join('||');
+    final program =
+        '${lineLimit == null ? '' : 'NR>$lineLimit{exit}'}'
+        '${lineFilter.isEmpty ? '' : matches}'
+        '{print ${maxLineBytes == null ? r'$0' : 'substr(\$0,1,$maxLineBytes)'}}';
+    return '${r'LC_ALL=C $AWK_BIN '}${shellEscapePosix(program)}';
+  }
+
+  final command = StringBuffer()
+    ..write(r'SEP=$(printf "\037"); ')
+    ..write(r'HEAD_BIN=/usr/bin/head; [ -x "$HEAD_BIN" ] || HEAD_BIN=head; ')
+    ..write(
+      r'BASE64_BIN=/usr/bin/base64; [ -x "$BASE64_BIN" ] || BASE64_BIN=base64; ',
+    )
+    ..write(r'TR_BIN=/usr/bin/tr; [ -x "$TR_BIN" ] || TR_BIN=tr; ')
+    ..write(r'CAT_BIN=/bin/cat; [ -x "$CAT_BIN" ] || CAT_BIN=cat; ')
+    ..write(r'TAIL_BIN=/usr/bin/tail; [ -x "$TAIL_BIN" ] || TAIL_BIN=tail; ');
+  if (selectsLines) {
+    command.write(r'AWK_BIN=/usr/bin/awk; [ -x "$AWK_BIN" ] || AWK_BIN=awk; ');
+  }
+  command
+    ..write('for path in ')
+    ..write(paths.map(shellEscapePosix).join(' '))
+    ..write(r'; do [ -f "$path" ] || continue; ')
+    ..write(r'printf "%s%s" "$path" "$SEP"; ');
+
+  if (maxBytes != null) {
+    command
+      ..write(r'$HEAD_BIN -c ')
+      ..write('$maxBytes $source$encode');
+  } else if (maxLines == null) {
+    command
+      ..write(r'$CAT_BIN ')
+      ..write(source)
+      ..write(r' | $HEAD_BIN -c ')
+      ..write('$_posixSnapshotWholeFileMaxBytes$encode');
+  } else {
+    // `head -n` and the awk pass quit at the last line instead of scanning
+    // to EOF.
+    final window = scanBytes == null
+        ? null
+        : '${r'$HEAD_BIN -c '}$scanBytes $source';
+    if (selectsLines) {
+      final pass = select(lineLimit: maxLines, keepFirstLine: true);
+      command.write(window == null ? '$pass $source' : '$window | $pass');
+    } else {
+      command
+        ..write(window == null ? '' : '$window | ')
+        ..write(r'$HEAD_BIN -n ')
+        ..write(window == null ? '$maxLines $source' : '$maxLines');
+    }
+    command
+      ..write(r' | $HEAD_BIN -c ')
+      ..write('$segmentMaxBytes$encode');
+  }
+  if (tailLines != null) {
+    command
+      ..write(r'printf "%s" "$SEP"; ')
+      ..write(
+        scanBytes == null
+            ? '${r'$TAIL_BIN -n '}$tailLines $source'
+            : '${r'$TAIL_BIN -c '}$scanBytes $source'
+                  '${r' | $TAIL_BIN -n '}$tailLines',
+      )
+      ..write(selectsLines ? ' | ${select()}' : '')
+      ..write(r' | $TAIL_BIN -c ')
+      ..write('$segmentMaxBytes$encode');
+  }
+
+  command.write(r'printf "\n"; done');
+  return command.toString();
+}
 
 /// Splits [paths] into snapshot batches whose [windowsFileSnapshotScript],
 /// with the same options, stays within [windowsCommandMaxLength] once wrapped

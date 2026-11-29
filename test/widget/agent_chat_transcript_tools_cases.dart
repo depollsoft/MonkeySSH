@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
@@ -122,6 +123,38 @@ void registerAgentChatTranscriptToolsTests() {
   group('native chat transcript tools', () {
     setUp(() => FluttyTheme.debugUseSystemFonts = true);
     tearDown(() => FluttyTheme.debugUseSystemFonts = false);
+
+    testWidgets('the shell opens the resume picker for an embedded chat', (
+      tester,
+    ) async {
+      final manager =
+          FakeAcpSessionManager(
+              sessions: [
+                fakeAcpSession(
+                  capabilities: const AcpAgentCapabilities(loadSession: true),
+                ),
+              ],
+            )
+            ..storedSessions = const [
+              AcpSessionInfo(
+                sessionId: 'stored-1',
+                cwd: '/home/dev/project',
+                title: 'Earlier work',
+              ),
+            ];
+      final actions = AcpChatActionsController();
+      await tester.pumpWidget(
+        _chat(manager, embedded: true, chatActions: actions),
+      );
+      await tester.pumpAndSettle();
+
+      actions.resumeSession();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Earlier work'));
+      await tester.pumpAndSettle();
+
+      expect(manager.resumesInPlace.single.acpSessionId, 'stored-1');
+    });
 
     testWidgets('search finds tool output and reveals the tool call', (
       tester,

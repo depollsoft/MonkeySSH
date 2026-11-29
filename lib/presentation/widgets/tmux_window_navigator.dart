@@ -2452,9 +2452,20 @@ class _MuxRecentSessionsSectionState
       );
     }
     ToolSessionInfo? heldSession;
+    final tool = AgentLaunchTool.values
+        .where((candidate) => candidate.label == provider.toolName)
+        .firstOrNull;
+    // Holding a row only offers a choice where a native window can open.
+    final canChooseMode =
+        tool != null &&
+        builtinNativeAcpProvidersByTool()[tool] != null &&
+        widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux;
     final selected = await showAiSessionPickerDialog(
       context: context,
       toolName: provider.toolName,
+      longPressHint: canChooseMode
+          ? 'Hold a session to choose terminal or native chat.'
+          : null,
       initialMaxSessions: widget.inBar ? 12 : 16,
       sessionFetchStep: widget.inBar ? 12 : 16,
       loadSessions: (maxSessions) => _discovery

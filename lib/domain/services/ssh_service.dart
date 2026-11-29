@@ -4169,7 +4169,8 @@ class SshSession {
       _runtime.debugTerminalOutputFlushInterval = value;
 
   /// Quiet period that debounces a coalesced MonkeyMux replay; tests lengthen
-  /// it so hold assertions cannot race wall-clock time on a loaded machine.
+  /// it, with [debugMonkeyMuxReplayCoalesceMaxHold], so hold assertions cannot
+  /// race wall-clock time on a loaded machine.
   @visibleForTesting
   Duration get debugMonkeyMuxReplayCoalesceQuietPeriod =>
       _runtime.debugMonkeyMuxReplayCoalesceQuietPeriod;
@@ -4177,6 +4178,16 @@ class SshSession {
   @visibleForTesting
   set debugMonkeyMuxReplayCoalesceQuietPeriod(Duration value) =>
       _runtime.debugMonkeyMuxReplayCoalesceQuietPeriod = value;
+
+  /// Longest a coalesced MonkeyMux replay is held however often chunks keep
+  /// arriving. It bounds the hold even when the quiet period is longer.
+  @visibleForTesting
+  Duration get debugMonkeyMuxReplayCoalesceMaxHold =>
+      _runtime.debugMonkeyMuxReplayCoalesceMaxHold;
+
+  @visibleForTesting
+  set debugMonkeyMuxReplayCoalesceMaxHold(Duration value) =>
+      _runtime.debugMonkeyMuxReplayCoalesceMaxHold = value;
 
   /// Synchronously flushes buffered terminal/stdout output. Exposed so tests can
   /// trigger a coalesced flush without waiting on the real coalescing timer.

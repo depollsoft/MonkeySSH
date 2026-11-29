@@ -201,14 +201,54 @@ def classify(paths):
     return result
 
 
+def merge_first_parent(head):
+    """Return the first parent of `head` if it is a merge commit, else None."""
+    proc = subprocess.run(['git', 'rev-list', '--parents', '-n', '1', head],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    commits = proc.stdout.split() if proc.returncode == 0 else []
+    return commits[1] if len(commits) == 3 else None
+
+
+def has_commit(sha):
+    return subprocess.run(['git', 'cat-file', '-e', f'{sha}^{{commit}}'],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def ensure_commit(sha):
+    """Fetch `sha` on its own when the shallow checkout does not contain it.
+
+    `git diff` between two commits needs only their trees, so a depth-1 fetch
+    is enough for a push that moved main by more commits than the checkout's
+    depth. Any failure leaves the caller on its run-everything fallback.
+    """
+    if has_commit(sha):
+        return True
+    try:
+        subprocess.run(['git', 'fetch', '--quiet', '--no-tags', '--depth=1', 'origin', sha],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=120,
+                       env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'})
+    except subprocess.TimeoutExpired:
+        return False
+    return has_commit(sha)
+
+
 def changed_paths(env):
+    event = env.get('EVENT_NAME')
     base = {
         'pull_request': env.get('PR_BASE_SHA'),
         'merge_group': env.get('MG_BASE_SHA'),
         'push': env.get('PUSH_BEFORE_SHA'),
-    }.get(env.get('EVENT_NAME'))
+    }.get(event)
     head = env.get('HEAD_SHA')
-    if not base or base == '0' * 40 or not head:
+    if event == 'pull_request' and head:
+        # A pull_request run checks out refs/pull/N/merge, the PR head merged
+        # onto the current base branch. Its first parent is that base.
+        # pull_request.base.sha lags behind once main moves: diffing against it
+        # would count main's newer changes as the PR's, and the depth-2
+        # checkout usually lacks it, which fell back to every Apple build.
+        base = merge_first_parent(head) or base
+    if not base or base == '0' * 40 or not head or not ensure_commit(base):
         return None
     # Disabling rename detection includes both old and new paths. A move out
     # of a platform directory must still validate the platform losing a file.

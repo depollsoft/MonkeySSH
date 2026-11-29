@@ -88,7 +88,11 @@ class _SshSessionRuntime {
   // active; the replay stream alone is enough). Cap the hold so the batch
   // always flushes promptly; the budgeted parse keeps the catch-up smooth and
   // any replay still streaming after the cap renders progressively.
-  static const _monkeyMuxReplayCoalesceMaxHold = Duration(milliseconds: 64);
+  static const _defaultMonkeyMuxReplayCoalesceMaxHold = Duration(
+    milliseconds: 64,
+  );
+  Duration _monkeyMuxReplayCoalesceMaxHold =
+      _defaultMonkeyMuxReplayCoalesceMaxHold;
   static const _maxTerminalOutputFlushChars = 64 * 1024;
   // A window switch with lots of content/images replays hundreds of KB (or MB)
   // at once. Parsing it all synchronously — the adapt pass, the xterm parser,
@@ -1298,6 +1302,14 @@ if(!$__flResolved){$__flResolved='cmd'}
   @visibleForTesting
   set debugMonkeyMuxReplayCoalesceQuietPeriod(Duration value) =>
       _monkeyMuxReplayCoalesceQuietPeriod = value;
+
+  @visibleForTesting
+  Duration get debugMonkeyMuxReplayCoalesceMaxHold =>
+      _monkeyMuxReplayCoalesceMaxHold;
+
+  @visibleForTesting
+  set debugMonkeyMuxReplayCoalesceMaxHold(Duration value) =>
+      _monkeyMuxReplayCoalesceMaxHold = value;
 
   @visibleForTesting
   void debugFlushPendingTerminalOutput() =>
