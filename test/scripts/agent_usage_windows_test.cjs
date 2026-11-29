@@ -58,8 +58,14 @@ for (const extension of ['cmd', 'ps1']) {
       fs.writeFileSync(launcher, extension === 'cmd'
         ? '@echo off\r\n"%~dp0node.exe" "%~dp0fake-agy.cjs" %*\r\n'
         : '& "$PSScriptRoot/node.exe" "$PSScriptRoot/fake-agy.cjs" @args; exit $LASTEXITCODE');
+      // This checks the launcher's exit code, not how fast it starts. A cold
+      // PowerShell start can take longer than the 3 s the probe gives
+      // --version, and a version call that times out falls back to the port
+      // scan this test forbids.
       assert.deepEqual(await antigravity(launcher, {
         ports: () => { throw new Error('should not scan local ports on notReported'); },
+        timeoutMs: 60000,
+        versionTimeoutMs: 30000,
       }), {windows: [], status: 'notReported'});
     } finally {
       await fs.promises.rm(dir, {recursive:true,force:true,maxRetries:10,retryDelay:100});
