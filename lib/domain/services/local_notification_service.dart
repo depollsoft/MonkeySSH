@@ -506,6 +506,48 @@ class WindowNotificationSlots {
   }
 }
 
+/// A notification in the system's list, as
+/// [LocalNotificationService.deliveredNotifications] found it.
+@immutable
+class DeliveredNotification {
+  const DeliveredNotification._({
+    int? id,
+    String? tag,
+    String? remoteId,
+    this.payload,
+    this.pushPayload,
+  }) : _id = id,
+       _tag = tag,
+       _remoteId = remoteId;
+
+  /// A notification the app posted, for tests.
+  @visibleForTesting
+  const DeliveredNotification.local(int id, {this.payload, this.pushPayload})
+    : _id = id,
+      _tag = null,
+      _remoteId = null;
+
+  /// A push iOS showed, for tests.
+  @visibleForTesting
+  const DeliveredNotification.remote(String id, String this.pushPayload)
+    : _id = null,
+      _tag = null,
+      _remoteId = id,
+      payload = null;
+
+  final int? _id;
+  final String? _tag;
+  final String? _remoteId;
+
+  /// The tap payload of a notification the app raised itself (a
+  /// [TmuxAlertNotificationPayload], [TerminalNotificationPayload] or
+  /// [AcpNotificationPayload]); null for a push.
+  final String? payload;
+
+  /// The encrypted payload of a push; null for anything else.
+  final String? pushPayload;
+}
+
 /// The app-wide owners of window notification slots.
 final windowNotificationSlots = WindowNotificationSlots();
 
@@ -974,8 +1016,10 @@ class LocalNotificationService {
 
   /// Clears what the app showed in a window's notification slot (see
   /// [buildWindowNotificationId]). On Android a push for the window lands in
-  /// the same slot, and the app leaves one there: what its terminal shows
-  /// says nothing about whether the user has seen the push.
+  /// the same slot, and this leaves one there: a window bar calls it when the
+  /// host says the window went active, which says nothing about whether the
+  /// user has seen the push. [removeDeliveredNotifications] takes a push away
+  /// once the window is on screen.
   Future<void> clearWindowNotification(int notificationId) =>
       _enqueueNotification(notificationId, () async {
         if (!await initialize()) return;
@@ -998,6 +1042,102 @@ class LocalNotificationService {
           // smaller harm than a removed approval.
         }
       });
+
+  static const _deliveredPushChannel = MethodChannel(
+    'xyz.depollsoft.monkeyssh/delivered_push_notifications',
+  );
+
+  /// The notifications now in the system's list that carry a payload: the
+  /// app's own and, on Android and iOS, pushes. Empty when the platform
+  /// cannot list them.
+  Future<List<DeliveredNotification>> deliveredNotifications() async {
+    final listsDelivered = switch (defaultTargetPlatform) {
+      TargetPlatform.android ||
+      TargetPlatform.iOS ||
+      TargetPlatform.macOS => true,
+      _ => false,
+    };
+    if (!listsDelivered || !await initialize()) return const [];
+    final delivered = <DeliveredNotification>[];
+    try {
+      for (final active in await _plugin.getActiveNotifications()) {
+        final id = active.id;
+        final payload = active.payload;
+        if (id == null || payload == null || payload.isEmpty) continue;
+        final push = decodePushTapPayload(payload);
+        delivered.add(
+          DeliveredNotification._(
+            id: id,
+            tag: active.tag,
+            payload: push == null ? payload : null,
+            pushPayload: push,
+          ),
+        );
+      }
+      // iOS shows a push itself, under its collapse id, so the plugin cannot
+      // name it.
+      if (defaultTargetPlatform == TargetPlatform.iOS) {
+        final pushes = await _deliveredPushChannel.invokeListMethod<Object?>(
+          'list',
+        );
+        for (final push in pushes ?? const <Object?>[]) {
+          if (push case {'id': final String id, 'p': final String payload}
+              when id.isNotEmpty && payload.isNotEmpty) {
+            delivered.add(
+              DeliveredNotification._(remoteId: id, pushPayload: payload),
+            );
+          }
+        }
+      }
+    } on MissingPluginException {
+      // Widget and unit tests don't register platform notification plugins.
+    } on PlatformException {
+      // What could not be listed stays.
+    }
+    return delivered;
+  }
+
+  /// Removes [notifications] from the system's list. Only for what the user
+  /// is looking at in the app: unlike [clearWindowNotification] this removes
+  /// pushes too.
+  Future<void> removeDeliveredNotifications(
+    Iterable<DeliveredNotification> notifications,
+  ) async {
+    final remoteIds = <String>[];
+    final removals = <Future<void>>[];
+    for (final notification in notifications) {
+      final id = notification._id;
+      if (notification._remoteId case final String remoteId) {
+        remoteIds.add(remoteId);
+      } else if (id != null) {
+        removals.add(
+          _enqueueNotification(id, () async {
+            try {
+              await _plugin.cancel(id: id, tag: notification._tag);
+            } on MissingPluginException {
+              // Widget and unit tests don't register notification plugins.
+            } on PlatformException {
+              // It stays until the user clears it.
+            }
+          }),
+        );
+      }
+    }
+    if (remoteIds.isNotEmpty) {
+      removals.add(() async {
+        try {
+          await _deliveredPushChannel.invokeMethod<void>('remove', {
+            'ids': remoteIds,
+          });
+        } on MissingPluginException {
+          // Widget and unit tests don't register the channel.
+        } on PlatformException {
+          // They stay until the user clears them.
+        }
+      }());
+    }
+    await Future.wait(removals);
+  }
 
   final _notificationOperations = <int, Future<void>>{};
 

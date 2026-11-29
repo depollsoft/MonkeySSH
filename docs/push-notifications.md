@@ -790,12 +790,28 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   newer notification for the window in the other slot replaces the older
   one. A slot has one owner across every connection's window bar: a later
   bell or notification takes it, so an older notification's close, one that
-  never showed, or a bell's flag clearing does not remove what shows, and the
-  app never removes a push from a slot. Viewing the window clears what the
-  app showed for it; closing or reconnecting the bar clears it too, except in
-  a request slot, where it may stand in for the request's push it replaced;
-  a later bar clears that once the request is resolved or the window is
-  viewed.
+  never showed, or a bell's flag clearing does not remove what shows, and a
+  window bar never removes a push from a slot: the host marking a window
+  active says nothing about whether the user has seen it. The window going
+  active clears what the app showed for it; closing or reconnecting the bar
+  clears it too, except in a request slot, where it may stand in for the
+  request's push it replaced; a later bar clears that once the request is
+  resolved or the window is viewed.
+- **Opening it without tapping:** when the app is in the foreground and the
+  page on screen reports a MonkeyMux window or a native chat
+  (`pushPageFocusProvider`), `PushNotificationBridge` lists the delivered
+  notifications and removes the ones for exactly that window or chat: pushes
+  and the app's own bells, program notifications and native chat
+  notifications. It runs when the page's focus changes and when the app
+  comes back to the foreground. A push is matched by opening its encrypted
+  payload, which Android keeps in the notification's tap payload and iOS in
+  `userInfo["p"]`; iOS lists and removes delivered pushes over the
+  `xyz.depollsoft.monkeyssh/delivered_push_notifications` channel, because
+  it shows a push under its collapse id, which only the host can derive. A
+  push the phone cannot open, a test push, an alert for another window of
+  the session, and anything for a tmux window (its page does not report
+  which window shows; the window bar clears its bells) stay. The app's own
+  notifications are removed this way in builds without push too.
   Known limits: iOS notifications from pushes and from the app have
   different identifiers, so in the seconds before iOS suspends a
   backgrounded app, a bell can show beside the push for a window the app was
@@ -815,9 +831,10 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   when the terminal on screen shows that window, or when it is an `alert` from
   the session on screen, whose window bar raises its own alert. Anything else
   shows a snackbar with an Open action. A finished-turn snackbar expires
-  after a few seconds. A native chat consumes events that match its host, bridge and ACP session reference.
-  Opening the finished window or chat dismisses its snackbar, including when
-  another snackbar was ahead of it in the queue.
+  after a few seconds; the others stay until dismissed. A native chat
+  consumes events that match its host, bridge and ACP session reference.
+  Opening the window or chat a snackbar is about dismisses it, whatever its
+  kind, including when another snackbar was ahead of it in the queue.
 - **Android channels:** "Agent attention" (`agent-attention`, high importance,
   pops up) for approvals and questions, and "Agent updates"
   (`agent-updates-v2`, default importance: sound and the status bar, no pop-up)

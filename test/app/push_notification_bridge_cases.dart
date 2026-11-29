@@ -36,6 +36,25 @@ class _ActivityNotifications extends LocalNotificationService {
 
   @override
   Future<String?> currentActivityPushPayload() async => activityPayload;
+
+  /// What the system's notification list holds.
+  List<DeliveredNotification> delivered = [];
+  final removed = <DeliveredNotification>[];
+  int listings = 0;
+
+  @override
+  Future<List<DeliveredNotification>> deliveredNotifications() async {
+    listings++;
+    return [...delivered];
+  }
+
+  @override
+  Future<void> removeDeliveredNotifications(
+    Iterable<DeliveredNotification> notifications,
+  ) async {
+    removed.addAll(notifications);
+    delivered.removeWhere(notifications.contains);
+  }
 }
 
 class _UnlockedAuth extends AuthStateNotifier {
@@ -91,7 +110,13 @@ class _Gateway implements PushMessagingGateway {
 
 class _Controller extends PushNotificationController {
   PushNavigationTarget? target;
+
+  /// What each delivered push names, by its payload.
+  final delivered = <String, PushNavigationTarget>{};
   bool suppress = false;
+
+  /// When set, the only targets on screen.
+  Set<PushNavigationTarget>? suppressed;
   final visibility = <(bool, int?)>[];
 
   @override
@@ -100,10 +125,11 @@ class _Controller extends PushNotificationController {
 
   @override
   Future<PushNavigationTarget?> resolve(PushRemoteMessage message) async =>
-      target;
+      delivered[message.encryptedPayload] ?? target;
 
   @override
-  bool shouldSuppressInForeground(PushNavigationTarget target) => suppress;
+  bool shouldSuppressInForeground(PushNavigationTarget target) =>
+      suppressed?.contains(target) ?? suppress;
 
   @override
   void reportVisibility({
@@ -558,18 +584,299 @@ void registerAppPushNotificationBridgeTests() {
       gateway.messages.add(_message);
       await tester.pumpAndSettle();
 
-      controller.suppress = true;
+      controller.suppressed = {finished};
       unawaited(router.push<void>('/terminal/4?connectionId=21'));
       await tester.pumpAndSettle();
       expect(find.text(pushForegroundMessage(target.kind)), findsOneWidget);
 
       router.pop();
-      controller.suppress = false;
+      controller.suppressed = {};
       await tester.pumpAndSettle();
       ScaffoldMessenger.of(tester.element(find.byType(Scaffold)))
           .hideCurrentSnackBar();
       await tester.pumpAndSettle();
       expect(find.byType(SnackBar), findsNothing);
+    });
+
+    testWidgets('opening a window dismisses the request waiting in it', (
+      tester,
+    ) async {
+      final (gateway, _, router) = await _pump(tester, target: target);
+      gateway.messages.add(_message);
+      await tester.pumpAndSettle();
+      // A request does not expire on its own.
+      await tester.pump(const Duration(seconds: 30));
+      expect(find.text(pushForegroundMessage(target.kind)), findsOneWidget);
+
+      unawaited(router.push<void>('/terminal/4'));
+      await tester.pumpAndSettle();
+      final focus = ProviderScope.containerOf(
+        tester.element(find.byType(PushNotificationBridge)),
+      ).read(pushPageFocusProvider(router.state.pageKey).notifier);
+      for (final window in ['@2', '@3']) {
+        expect(find.byType(SnackBar), findsOneWidget);
+        focus.report((
+          bridgeId: null,
+          acpSessionId: null,
+          hostId: 4,
+          connectionId: 21,
+          sessionName: 'main',
+          windowId: window,
+        ));
+        await tester.pumpAndSettle();
+      }
+      expect(find.byType(SnackBar), findsNothing);
+    });
+
+    group('delivered notifications', () {
+      const bridge = '0123456789abcdef0123456789abcdef';
+      final bell = DeliveredNotification.local(
+        1,
+        payload: const TmuxAlertNotificationPayload(
+          hostId: 4,
+          connectionId: 21,
+          tmuxSessionName: 'main',
+          windowIndex: 2,
+          windowId: '@3',
+        ).encode(),
+      );
+      final otherBell = DeliveredNotification.local(
+        2,
+        payload: const TmuxAlertNotificationPayload(
+          hostId: 4,
+          connectionId: 21,
+          tmuxSessionName: 'main',
+          windowIndex: 1,
+          windowId: '@2',
+        ).encode(),
+      );
+      final chat = DeliveredNotification.local(
+        3,
+        payload: const AcpNotificationPayload(
+          kind: AcpNotificationKind.completion,
+          hostId: 4,
+          providerId: 'claude',
+          bridgeId: bridge,
+          acpSessionId: 'chat-a',
+        ).encode(),
+      );
+      const push = DeliveredNotification.remote('collapse-a', 'sealed-a');
+      const otherPush = DeliveredNotification.local(5, pushPayload: 'sealed-b');
+      const unreadable = DeliveredNotification.remote('collapse-c', 'sealed-c');
+      const otherWindow = PushNavigationTarget(
+        hostId: 4,
+        kind: PushEventKind.finished,
+        sessionName: 'main',
+        windowId: '@2',
+      );
+
+      Future<(_ActivityNotifications, PushPageFocusNotifier)> open(
+        WidgetTester tester, {
+        bool available = true,
+      }) async {
+        final notifications = _ActivityNotifications()
+          ..delivered = [bell, otherBell, chat, push, otherPush, unreadable];
+        addTearDown(notifications.dispose);
+        final (_, controller, router) = await _pump(
+          tester,
+          available: available,
+          notifications: notifications,
+        );
+        controller.delivered.addAll({
+          'sealed-a': target,
+          'sealed-b': otherWindow,
+        });
+        unawaited(router.push<void>('/terminal/4'));
+        await tester.pumpAndSettle();
+        return (
+          notifications,
+          ProviderScope.containerOf(
+            tester.element(find.byType(PushNotificationBridge)),
+          ).read(pushPageFocusProvider(router.state.pageKey).notifier),
+        );
+      }
+
+      PushPageFocus viewing(String window, {String? chat}) => (
+        hostId: 4,
+        connectionId: 21,
+        sessionName: 'main',
+        windowId: window,
+        bridgeId: chat == null ? null : bridge,
+        acpSessionId: chat,
+      );
+
+      testWidgets('opening a window removes what was delivered for it', (
+        tester,
+      ) async {
+        final (notifications, focus) = await open(tester);
+        // No page has said what it shows yet.
+        expect(notifications.removed, isEmpty);
+
+        focus.report(viewing('@3'));
+        await tester.pumpAndSettle();
+        expect(notifications.removed, [bell, push]);
+
+        // A rebuild of the same page lists nothing again.
+        final listings = notifications.listings;
+        focus.report(viewing('@3'));
+        await tester.pumpAndSettle();
+        expect(notifications.listings, listings);
+
+        focus.report(viewing('@2'));
+        await tester.pumpAndSettle();
+        expect(notifications.removed, [bell, push, otherBell, otherPush]);
+
+        // The chat's own notification goes when that chat is on screen.
+        focus.report(viewing('@2', chat: 'chat-b'));
+        await tester.pumpAndSettle();
+        expect(notifications.removed, hasLength(4));
+        focus.report(viewing('@2', chat: 'chat-a'));
+        await tester.pumpAndSettle();
+        expect(notifications.removed.last, chat);
+        expect(notifications.delivered, [unreadable]);
+      });
+
+      testWidgets('coming back to the app removes what arrived meanwhile', (
+        tester,
+      ) async {
+        final (notifications, focus) = await open(tester);
+        notifications.delivered = [];
+        focus.report(viewing('@3'));
+        await tester.pumpAndSettle();
+        for (final state in [
+          AppLifecycleState.inactive,
+          AppLifecycleState.hidden,
+          AppLifecycleState.paused,
+        ]) {
+          tester.binding.handleAppLifecycleStateChanged(state);
+        }
+        await tester.pumpAndSettle();
+        // Nothing is removed while the window is not on screen.
+        notifications.delivered = [bell, push, otherPush];
+        focus.report(viewing('@2'));
+        await tester.pumpAndSettle();
+        expect(notifications.removed, isEmpty);
+        focus.report(viewing('@3'));
+        await tester.pumpAndSettle();
+
+        for (final state in [
+          AppLifecycleState.hidden,
+          AppLifecycleState.inactive,
+          AppLifecycleState.resumed,
+        ]) {
+          tester.binding.handleAppLifecycleStateChanged(state);
+        }
+        await tester.pumpAndSettle();
+        expect(notifications.removed, [bell, push]);
+      });
+
+      testWidgets('leaving the terminal removes nothing', (tester) async {
+        final (notifications, focus) = await open(tester);
+        focus.report(viewing('@2'));
+        await tester.pumpAndSettle();
+        notifications.removed.clear();
+        final router = ProviderScope.containerOf(
+          tester.element(find.byType(PushNotificationBridge)),
+        ).read(routerProvider)..pop();
+        await tester.pumpAndSettle();
+        expect(router.state.uri.path, '/');
+        expect(notifications.removed, isEmpty);
+      });
+
+      testWidgets('a build without push removes the app\'s own', (
+        tester,
+      ) async {
+        final (notifications, focus) = await open(tester, available: false);
+        focus.report(viewing('@3'));
+        await tester.pumpAndSettle();
+        expect(notifications.removed, [bell]);
+      });
+    });
+
+    test('a page shows only its own notifications', () {
+      const PushPageFocus window = (
+        hostId: 4,
+        connectionId: 21,
+        sessionName: 'main',
+        windowId: '@3',
+        bridgeId: null,
+        acpSessionId: null,
+      );
+      const PushPageFocus shell = (
+        hostId: 4,
+        connectionId: 21,
+        sessionName: null,
+        windowId: null,
+        bridgeId: null,
+        acpSessionId: null,
+      );
+      String notice({
+        int connection = 21,
+        String? session = 'main',
+        String? id = '@3',
+      }) => TerminalNotificationPayload(
+        hostId: 4,
+        connectionId: connection,
+        tmuxSessionName: session,
+        tmuxWindowIndex: session == null ? null : 2,
+        tmuxWindowId: id,
+      ).encode();
+
+      expect(pushFocusShowsLocalNotification(window, notice()), isTrue);
+      expect(
+        pushFocusShowsLocalNotification(window, notice(id: '@2')),
+        isFalse,
+      );
+      expect(
+        pushFocusShowsLocalNotification(window, notice(connection: 22)),
+        isFalse,
+      );
+      expect(
+        pushFocusShowsLocalNotification(window, notice(session: 'other')),
+        isFalse,
+      );
+      // A plain shell shows its connection's notifications; a tmux page does
+      // not say which window it shows.
+      expect(
+        pushFocusShowsLocalNotification(shell, notice(session: null, id: null)),
+        isTrue,
+      );
+      expect(pushFocusShowsLocalNotification(shell, notice()), isFalse);
+      expect(pushFocusShowsLocalNotification(shell, notice(id: null)), isFalse);
+      expect(
+        pushFocusShowsLocalNotification(
+          shell,
+          const TmuxAlertNotificationPayload(
+            hostId: 4,
+            connectionId: 21,
+            tmuxSessionName: 'main',
+            windowIndex: 2,
+          ).encode(),
+        ),
+        isFalse,
+      );
+      expect(pushFocusShowsLocalNotification(window, 'not json'), isFalse);
+
+      // A session alert from another window is not what the page shows.
+      expect(
+        pushFocusShowsTarget(
+          window,
+          const PushNavigationTarget(
+            hostId: 4,
+            kind: PushEventKind.alert,
+            sessionName: 'main',
+            windowId: '@2',
+          ),
+        ),
+        isFalse,
+      );
+      expect(
+        pushFocusShowsTarget(
+          window,
+          const PushNavigationTarget(hostId: 4, kind: PushEventKind.test),
+        ),
+        isFalse,
+      );
     });
 
     testWidgets('switching during a host preference read drops the push', (

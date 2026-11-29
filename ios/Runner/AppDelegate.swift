@@ -17,6 +17,8 @@ import UserNotifications
   private let pushNotificationContextChannelName =
     "xyz.depollsoft.monkeyssh/push_notification_context"
   private let clipboardChannelName = "xyz.depollsoft.monkeyssh/clipboard"
+  private let deliveredPushChannelName =
+    "xyz.depollsoft.monkeyssh/delivered_push_notifications"
   private let maxTransferPayloadBytes = 10 * 1024 * 1024
   private var backgroundSshChannel: FlutterMethodChannel?
   private var transferChannel: FlutterMethodChannel?
@@ -25,6 +27,7 @@ import UserNotifications
   private var socksBrowserProxyChannel: SocksBrowserProxyChannel?
   private var pushNotificationContextChannel: FlutterMethodChannel?
   private var clipboardChannel: FlutterMethodChannel?
+  private var deliveredPushChannel: FlutterMethodChannel?
   /// Serial, so a delete and a later write reach the keychain in call order.
   private let pushNotificationContextQueue = DispatchQueue(
     label: "xyz.depollsoft.monkeyssh.push-notification-context",
@@ -118,6 +121,7 @@ import UserNotifications
     setupClipboardChannel(with: registrar)
     socksBrowserProxyChannel = SocksBrowserProxyChannel.register(with: registrar)
     setupPushNotificationContextChannel(with: registrar)
+    setupDeliveredPushChannel(with: registrar)
     registrar.addSceneDelegate(self)
   }
 
@@ -221,6 +225,55 @@ import UserNotifications
       }
     }
     pushNotificationContextChannel = channel
+  }
+
+  // Lists and removes the pushes in Notification Center, so the app can take
+  // away one whose window or chat the user has opened without tapping it.
+  // iOS shows a push itself under its collapse id; `userInfo["p"]` is the
+  // encrypted payload, which Dart opens to learn what the push was about.
+  private func setupDeliveredPushChannel(with registrar: FlutterPluginRegistrar) {
+    let channel = FlutterMethodChannel(
+      name: deliveredPushChannelName,
+      binaryMessenger: registrar.messenger()
+    )
+    channel.setMethodCallHandler { call, result in
+      let center = UNUserNotificationCenter.current()
+      switch call.method {
+      case "list":
+        center.getDeliveredNotifications { notifications in
+          let pushes: [[String: String]] = notifications.compactMap { notification in
+            let request = notification.request
+            guard
+              request.trigger is UNPushNotificationTrigger,
+              let payload = request.content.userInfo["p"] as? String
+            else {
+              return nil
+            }
+            return ["id": request.identifier, "p": payload]
+          }
+          DispatchQueue.main.async { result(pushes) }
+        }
+      case "remove":
+        guard
+          let arguments = call.arguments as? [String: Any],
+          let ids = arguments["ids"] as? [String]
+        else {
+          result(
+            FlutterError(
+              code: "invalid_args",
+              message: "Missing notification identifiers",
+              details: nil
+            )
+          )
+          return
+        }
+        center.removeDeliveredNotifications(withIdentifiers: ids)
+        result(nil)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    deliveredPushChannel = channel
   }
 
   @objc private func keyboardWillShow(_ notification: Notification) {
