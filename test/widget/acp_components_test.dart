@@ -13,6 +13,7 @@ import 'package:monkeyssh/domain/models/acp_attachment.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/terminal_theme.dart' show contrastRatio;
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 import 'package:monkeyssh/presentation/widgets/acp_auth_method_sheet.dart';
@@ -638,20 +639,178 @@ void main() {}
         expect(find.text('secret reasoning here'), findsOneWidget);
       });
 
-      testWidgets('shows streaming label while streaming', (tester) async {
-        await tester.pumpWidget(
-          wrap(
-            const AcpThoughtView(
-              entry: AcpThoughtEntry(
-                id: 'th1',
-                markdown: 'x',
-                status: AcpStreamStatus.streaming,
+      testWidgets(
+        'falls back to Thinking… while streaming with empty content and '
+        'Thought when complete',
+        (tester) async {
+          await tester.pumpWidget(
+            wrap(
+              const AcpThoughtView(
+                entry: AcpThoughtEntry(
+                  id: 'th1',
+                  markdown: '   \n---',
+                  status: AcpStreamStatus.streaming,
+                ),
               ),
             ),
+          );
+          await tester.pump();
+          expect(find.text('Thinking…'), findsOneWidget);
+
+          await tester.pumpWidget(
+            wrap(
+              const AcpThoughtView(
+                entry: AcpThoughtEntry(id: 'th1', markdown: ''),
+              ),
+            ),
+          );
+          await tester.pump();
+          expect(find.text('Thought'), findsOneWidget);
+        },
+      );
+
+      testWidgets(
+        'streams live single-line summary beside brain icon without Thinking '
+        'prefix and settles on opening summary when complete',
+        (tester) async {
+          await tester.pumpWidget(
+            wrap(
+              const AcpThoughtView(
+                entry: AcpThoughtEntry(
+                  id: 'th1',
+                  markdown: '**Inspecting `acp_thought.dart`**',
+                  status: AcpStreamStatus.streaming,
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          expect(find.byIcon(Icons.psychology_outlined), findsOneWidget);
+          expect(find.text('Inspecting acp_thought.dart'), findsOneWidget);
+          expect(find.textContaining('Thinking'), findsNothing);
+
+          await tester.pumpWidget(
+            wrap(
+              const AcpThoughtView(
+                entry: AcpThoughtEntry(
+                  id: 'th1',
+                  markdown:
+                      '**Inspecting `acp_thought.dart`**\n\n'
+                      'Checking contrast in `theme.dart`.',
+                  status: AcpStreamStatus.streaming,
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          expect(find.text('Checking contrast in theme.dart.'), findsOneWidget);
+
+          await tester.pumpWidget(
+            wrap(
+              const AcpThoughtView(
+                entry: AcpThoughtEntry(
+                  id: 'th1',
+                  markdown:
+                      '**Inspecting `acp_thought.dart`**\n\n'
+                      'Checking contrast in `theme.dart`.',
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          expect(find.text('Inspecting acp_thought.dart'), findsOneWidget);
+        },
+      );
+
+      testWidgets(
+        'styles summary as single-line italicized lower-contrast text',
+        (tester) async {
+          for (final theme in [FluttyTheme.dark, FluttyTheme.light]) {
+            await tester.pumpWidget(
+              MaterialApp(
+                key: ValueKey(theme.brightness),
+                theme: theme,
+                home: const MediaQuery(
+                  data: MediaQueryData(disableAnimations: true),
+                  child: Scaffold(
+                    body: AcpThoughtView(
+                      entry: AcpThoughtEntry(
+                        id: 'th1',
+                        markdown: 'Checking the header styling and contrast',
+                        status: AcpStreamStatus.streaming,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            );
+            await tester.pump();
+
+            final textWidget = tester.widget<Text>(
+              find.text('Checking the header styling and contrast'),
+            );
+            expect(textWidget.maxLines, 1);
+            expect(textWidget.overflow, TextOverflow.ellipsis);
+            expect(textWidget.style?.fontStyle, FontStyle.italic);
+
+            final bg = theme.colorScheme.surfaceContainerHighest;
+            final fullInk = Color.alphaBlend(theme.colorScheme.onSurface, bg);
+            final headerColor = textWidget.style!.color!;
+            expect(
+              contrastRatio(headerColor, bg),
+              lessThan(contrastRatio(fullInk, bg)),
+            );
+            expect(contrastRatio(headerColor, bg), greaterThanOrEqualTo(4.5));
+          }
+        },
+      );
+
+      test('acpThoughtSummary cleans markdown and tracks live progress', () {
+        expect(acpThoughtSummary(''), isNull);
+        expect(acpThoughtSummary('  \n---\n***\n'), isNull);
+        expect(
+          acpThoughtSummary(
+            '### [Checking `acp_thought.dart`](lib/acp_thought.dart) ###',
           ),
+          'Checking acp_thought.dart',
         );
-        await tester.pump();
-        expect(find.text('Thinking…'), findsOneWidget);
+        expect(
+          acpThoughtSummary('> - [x] _Inspecting_ **layout** and `2 * 3`'),
+          'Inspecting layout and 2 * 3',
+        );
+        expect(
+          acpThoughtSummary(
+            '![](data:image/png;base64,AAAA\nReviewing screenshot',
+            streaming: true,
+          ),
+          'Reviewing screenshot',
+        );
+        expect(
+          acpThoughtSummary(
+            'Let me inspect the style:\n\n```dart\nfinal x = 1;\n```',
+            streaming: true,
+          ),
+          'Let me inspect the style:',
+        );
+        expect(
+          acpThoughtSummary('```dart\nfinal x = 1;\n```', streaming: true),
+          'final x = 1;',
+        );
+        expect(
+          acpThoughtSummary(
+            'Let me inspect lib/presentation/widgets/acp_thought.dart first. '
+            'Now checking theme contrast in lib/app/theme.dart.',
+            streaming: true,
+          ),
+          'Now checking theme contrast in lib/app/theme.dart.',
+        );
+        expect(
+          acpThoughtSummary(
+            'Let me inspect lib/presentation/widgets/acp_thought.dart first. I',
+            streaming: true,
+          ),
+          'Let me inspect lib/presentation/widgets/acp_thought.dart first.',
+        );
       });
     });
 
