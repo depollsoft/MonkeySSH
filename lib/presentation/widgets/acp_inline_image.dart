@@ -3,10 +3,10 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show compute, visibleForTesting;
+import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_attachment.dart';
-import '../../framework_material.dart';
 import '../models/acp_timeline.dart';
 
 /// Maximum number of decoded bytes [AcpInlineImage] will accept for inline

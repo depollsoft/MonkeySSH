@@ -14,6 +14,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:image_picker_platform_interface/image_picker_platform_interface.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:pasteboard/pasteboard.dart';
 import 'package:path/path.dart' as path;
 import 'package:url_launcher/url_launcher.dart';
@@ -90,7 +91,6 @@ import '../../domain/services/terminal_notification.dart';
 import '../../domain/services/terminal_theme_service.dart';
 import '../../domain/services/terminal_wake_lock_service.dart';
 import '../../domain/services/tmux_service.dart';
-import '../../framework_material.dart';
 import '../controllers/acp_chat_actions_controller.dart';
 import '../controllers/system_keyboard_visibility_controller.dart';
 import '../controllers/terminal_session_controller.dart';
@@ -161,8 +161,10 @@ part 'terminal/terminal_screen_path_links.dart';
 part 'terminal/terminal_screen_shortcuts.dart';
 part 'terminal/terminal_screen_theme.dart';
 
-/// Lets the pop transition back to home finish before the rating sheet.
-const _appReviewAfterLeavingDelay = Duration(milliseconds: 700);
+/// Lets the pop transition back to home finish before the rating sheet. The
+/// delay starts with the pop, and the longest transition (Android's) runs for
+/// 800 ms.
+const _appReviewAfterLeavingDelay = Duration(seconds: 1);
 
 /// Whether home is the only route on the root navigator, so no other screen,
 /// dialog or sheet sits on top of it.
@@ -11325,6 +11327,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required List<Widget> railOverflowMenuItems,
   }) => MenuAnchor(
     key: _terminalOverflowMenuButtonKey,
+    childFocusNode: TerminalMenuStyles.anchorFocusNode,
     style: _terminalOverflowMenuStyle(
       context: context,
       isMobilePlatform: isMobile,

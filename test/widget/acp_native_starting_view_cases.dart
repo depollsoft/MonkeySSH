@@ -1,8 +1,8 @@
 // ignore_for_file: public_member_api_docs
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/widgets/acp_native_starting_view.dart';
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';

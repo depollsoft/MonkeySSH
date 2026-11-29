@@ -1,4 +1,4 @@
-import '../../framework_material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Shows a dialog that prompts for a new snippet folder name.
 Future<String?> showCreateSnippetFolderDialog(BuildContext context) =>

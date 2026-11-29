@@ -2,10 +2,10 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
-import '../../framework_material.dart';
 import 'adaptive_button_row.dart';
 import 'brand_empty_state.dart';
 import 'public_key_share_sheet.dart';

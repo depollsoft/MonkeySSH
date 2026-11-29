@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
@@ -8,7 +9,6 @@ import '../../domain/models/monetization.dart';
 import '../../domain/services/host_agent_forwarding_service.dart';
 import '../../domain/services/monetization_service.dart';
 import '../../domain/services/ssh_service.dart';
-import '../../framework_material.dart';
 import '../providers/entity_list_providers.dart';
 import 'premium_access.dart';
 import 'premium_badge.dart';

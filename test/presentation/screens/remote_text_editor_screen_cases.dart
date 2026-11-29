@@ -5,8 +5,10 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:monkeyssh/framework_material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
+
+import '../../helpers/tooltip_finder.dart';
 
 Widget _buildRemoteEditorWithKeyboardInset({
   required ValueNotifier<double> keyboardInset,
@@ -226,7 +228,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
           find.text('Could not save changes. Check permissions and try again.'),
           findsOneWidget,
         );
-        await tester.tap(find.byTooltip('Close editor'));
+        await tester.tap(findTooltip('Close editor'));
         await tester.pumpAndSettle();
         expect(find.text('Discard changes?'), findsOneWidget);
         await tester.tap(find.text('Keep editing'));
@@ -522,7 +524,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.byTooltip('Close editor'), findsOneWidget);
+        expect(findTooltip('Close editor'), findsOneWidget);
         expect(find.byIcon(Icons.close), findsOneWidget);
       });
 
@@ -578,7 +580,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         await tester.pumpAndSettle();
         await tester.enterText(find.byType(TextField), 'beta');
         await tester.pump();
-        await tester.tap(find.byTooltip('Close editor'));
+        await tester.tap(findTooltip('Close editor'));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
 
@@ -820,15 +822,15 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         expect(find.text('Line 2, Column 2'), findsOneWidget);
         expect(find.text('Wrap off'), findsOneWidget);
         expect(find.text('14 pt'), findsOneWidget);
-        expect(find.byTooltip('Enable line wrap'), findsOneWidget);
-        expect(find.byTooltip('Zoom out'), findsOneWidget);
-        expect(find.byTooltip('Zoom in'), findsOneWidget);
+        expect(findTooltip('Enable line wrap'), findsOneWidget);
+        expect(findTooltip('Zoom out'), findsOneWidget);
+        expect(findTooltip('Zoom in'), findsOneWidget);
 
-        await tester.tap(find.byTooltip('Enable line wrap'));
+        await tester.tap(findTooltip('Enable line wrap'));
         await tester.pumpAndSettle();
 
         expect(find.text('Wrap on'), findsOneWidget);
-        expect(find.byTooltip('Disable line wrap'), findsOneWidget);
+        expect(findTooltip('Disable line wrap'), findsOneWidget);
       });
 
       testWidgets('hides zoom buttons on touch-first platforms', (
@@ -849,8 +851,8 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.byTooltip('Zoom out'), findsNothing);
-        expect(find.byTooltip('Zoom in'), findsNothing);
+        expect(findTooltip('Zoom out'), findsNothing);
+        expect(findTooltip('Zoom in'), findsNothing);
       });
 
       testWidgets(

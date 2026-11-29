@@ -2,7 +2,7 @@
 
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:monkeyssh/framework_material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/widgets/adaptive_button_row.dart';
 
 Future<void> _pump(WidgetTester tester, double width) => tester.pumpWidget(

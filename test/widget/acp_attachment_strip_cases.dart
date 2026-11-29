@@ -3,10 +3,12 @@
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
-import 'package:monkeyssh/framework_material.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/widgets/acp_attachment_strip.dart';
+
+import '../helpers/tooltip_finder.dart';
 
 Uint8List _png() => Uint8List.fromList(<int>[
   0x89,
@@ -121,7 +123,7 @@ void registerAcpAttachmentStripTests() {
         onRetry: retried.add,
       );
       expect(find.text('Failed — tap retry'), findsOneWidget);
-      await tester.tap(find.byTooltip('Retry x.bin'));
+      await tester.tap(findTooltip('Retry x.bin'));
       await tester.pump();
       expect(retried, ['a']);
     });

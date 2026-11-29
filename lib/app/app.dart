@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../data/database/database.dart';
 import '../data/repositories/host_repository.dart';
@@ -17,7 +18,6 @@ import '../domain/services/settings_service.dart';
 import '../domain/services/ssh_service.dart';
 import '../domain/services/telemetry_service.dart';
 import '../domain/services/terminal_theme_service.dart';
-import '../framework_material.dart';
 import '../presentation/shortcuts/app_shortcut_scope.dart';
 import '../presentation/widgets/display_fold.dart';
 import '../presentation/widgets/system_bottom_inset.dart';

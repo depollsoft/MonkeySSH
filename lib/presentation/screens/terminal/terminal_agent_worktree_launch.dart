@@ -10,6 +10,7 @@ library;
 import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../app/theme.dart';
 import '../../../domain/models/agent_launch_preset.dart';
@@ -19,7 +20,6 @@ import '../../../domain/services/diagnostics_log_service.dart';
 import '../../../domain/services/remote_file_service.dart'
     show shellEscapePosix;
 import '../../../domain/services/ssh_service.dart';
-import '../../../framework_material.dart';
 import '../../widgets/cursor_block.dart';
 
 /// A preset launch, with the worktree created for it when it needed one.

@@ -1,4 +1,4 @@
-import '../../framework_material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../shortcuts/app_shortcuts.dart';
 

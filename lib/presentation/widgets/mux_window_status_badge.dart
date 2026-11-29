@@ -1,4 +1,4 @@
-import '../../framework_material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Minimum contrast for a pill's label against its fill: the WCAG AA level
 /// for small text, which every status pill label is.

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
@@ -9,7 +10,6 @@ import '../../data/repositories/host_repository.dart';
 import '../../domain/models/port_forward_type.dart';
 import '../../domain/services/socks_browser_proxy_service.dart';
 import '../../domain/services/ssh_service.dart';
-import '../../framework_material.dart';
 import '../providers/entity_list_providers.dart';
 import '../screens/port_forward_browser_screen.dart';
 import 'brand_empty_state.dart';

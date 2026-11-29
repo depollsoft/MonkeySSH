@@ -1,12 +1,12 @@
 // ignore_for_file: public_member_api_docs
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app/app_metadata.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/services/auth_service.dart';
 import '../../domain/services/telemetry_service.dart';
-import '../../framework_material.dart';
 
 String settingsThemeModeLabel(ThemeMode mode) => switch (mode) {
   ThemeMode.light => 'Light',
