@@ -167,11 +167,14 @@ func nativePiSessionPath(bridgeID string) string {
 }
 
 // readAgentSessionTitle returns the label of a window's agent session.
-// MonkeyMux reads Pi's label from its session store in every window. A
-// terminal window of another agent is titled by its terminal title or the
-// client's metadata probe, but a native window has neither, so MonkeyMux reads
-// the session store of the agents that keep a title there.
-func (w *muxWindow) readAgentSessionTitle(tool, sessionPath, bridgeID string, now time.Time) string {
+// MonkeyMux reads Pi's label from its session store in every window, and
+// Antigravity's for every conversation it has bound, because the client's
+// metadata probe cannot replace the exact conversation MonkeyMux reports. A
+// terminal window of another agent is titled
+// by its terminal title or the client's metadata probe, but a native window
+// has neither, so MonkeyMux reads the session store of the agents that keep a
+// title there.
+func (w *muxWindow) readAgentSessionTitle(tool, sessionID, sessionPath, bridgeID string, now time.Time) string {
 	if bridgeID != "" {
 		// A native window is named after its provider's label, which the
 		// command-name detection may not recognize. The provider id is set
@@ -184,6 +187,15 @@ func (w *muxWindow) readAgentSessionTitle(tool, sessionPath, bridgeID string, no
 		return w.piSessionTitle(sessionPath, bridgeID, now)
 	}
 	if bridgeID == "" {
+		if tool == "antigravity" {
+			w.piTitleMu.Lock()
+			defer w.piTitleMu.Unlock()
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return ""
+			}
+			return w.antigravityTitle.title(home, sessionID)
+		}
 		return ""
 	}
 	return w.nativeAgentTitle.title(tool, bridgeID, now)

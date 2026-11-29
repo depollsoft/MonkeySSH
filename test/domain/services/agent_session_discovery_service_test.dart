@@ -2165,6 +2165,7 @@ branch refs/heads/main
           '$root/implicit/annotation.pb',
           '$root/conversations/fallback.pb',
           '$root/conversations/contextless.pb',
+          '$root/conversations/prompted.pb',
         ];
         final contents = {
           jsonPaths[0]: jsonEncode({
@@ -2224,6 +2225,15 @@ branch refs/heads/main
                   'display': 'Ignored history',
                 }),
                 jsonEncode({'conversationId': 'fallback', 'workspace': cwd}),
+                jsonEncode({'conversationId': 'prompted', 'display': '/model'}),
+                jsonEncode({
+                  'conversationId': 'prompted',
+                  'display': 'First prompt',
+                }),
+                jsonEncode({
+                  'conversationId': 'prompted',
+                  'display': 'Continue',
+                }),
               ].join('\n'),
             );
           }
@@ -2255,6 +2265,7 @@ branch refs/heads/main
             'history',
             'annotation',
             'fallback',
+            'prompted',
           ]),
         );
         expect(byId['encoded']!.workingDirectory, cwd);
@@ -2263,7 +2274,10 @@ branch refs/heads/main
           byId['encoded']!.lastActive,
           DateTime.parse('2026-07-05T20:15:00Z'),
         );
-        expect(byId['history']!.summary, 'Newest history');
+        // Antigravity's own title wins over prompts, and without one the
+        // first prompt names the conversation rather than the latest.
+        expect(byId['history']!.summary, 'Old annotation');
+        expect(byId['prompted']!.summary, 'First prompt');
         expect(
           byId['history']!.lastActive,
           DateTime.fromMillisecondsSinceEpoch(1780000000000),

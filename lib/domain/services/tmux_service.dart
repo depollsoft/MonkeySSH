@@ -4841,18 +4841,22 @@ flutty_codex_recent_session_match() {
     break
   done
 }
+# Antigravity's own title (generated after the first turn, or set by a
+# rename) lives in the conversation's annotation; until it exists, use the
+# first prompt so the label does not follow every later prompt.
 flutty_antigravity_session_title() {
   session_id=\$1
   [ -n "\$session_id" ] || return 0
   title=
-  if [ -r "\$home/.gemini/antigravity-cli/history.jsonl" ]; then
-    title=\$(grep -F "\$session_id" "\$home/.gemini/antigravity-cli/history.jsonl" 2>/dev/null |
-      grep '"display"' | tail -n 1 | flutty_json_string_field_from_stdin display)
-  fi
   annotation_file="\$home/.gemini/antigravity-cli/annotations/\${session_id}.pbtxt"
-  if [ -z "\$title" ] && [ -r "\$annotation_file" ]; then
-    title=\$(grep -E '^[[:space:]]*title[[:space:]]*:[[:space:]]*' "\$annotation_file" 2>/dev/null |
-      sed -E 's/^[[:space:]]*title[[:space:]]*:[[:space:]]*"([^"]*)".*/\\1/' | head -n 1)
+  if [ -r "\$annotation_file" ]; then
+    title=\$(grep -E '^[[:space:]]*title[[:space:]]*:[[:space:]]*"' "\$annotation_file" 2>/dev/null |
+      head -n 1 |
+      sed -E 's/^[[:space:]]*title[[:space:]]*:[[:space:]]*"(([^"\\\\]|\\\\.)*)".*/\\1/; s/\\\\(.)/\\1/g')
+  fi
+  if [ -z "\$title" ] && [ -r "\$home/.gemini/antigravity-cli/history.jsonl" ]; then
+    title=\$(grep -F "\\"conversationId\\":\\"\$session_id\\"" "\$home/.gemini/antigravity-cli/history.jsonl" 2>/dev/null |
+      grep '"display"' | grep -v '"display":"/' | head -n 1 | flutty_json_string_field_from_stdin display)
   fi
   if [ -z "\$title" ]; then
     title="\$session_id"
@@ -4866,14 +4870,11 @@ flutty_antigravity_recent_session_match() {
   case "\$process_start_epoch" in ''|*[!0-9]*) return 0 ;; esac
   history_file="\$home/.gemini/antigravity-cli/history.jsonl"
   [ -r "\$history_file" ] || return 0
+  # Never guess a conversation from another workspace.
   session_id=\$(tail -n 100 "\$history_file" 2>/dev/null |
-    grep -F "\$process_cwd" |
+    grep -F "\\"workspace\\":\\"\$process_cwd\\"" |
     tail -n 1 |
     flutty_json_string_field_from_stdin conversationId)
-  if [ -z "\$session_id" ]; then
-    session_id=\$(tail -n 1 "\$history_file" 2>/dev/null |
-      flutty_json_string_field_from_stdin conversationId)
-  fi
   if [ -n "\$session_id" ]; then
     title=\$(flutty_antigravity_session_title "\$session_id")
     flutty_emit_lsof_match "\$session_id" "\$title"
@@ -4909,6 +4910,13 @@ flutty_lsof_session_match() {
           session_id=\$file
         fi
         flutty_emit_lsof_match "\$session_id" "\$(flutty_codex_session_title "\$path" "\$session_id")"
+        break
+        ;;
+      antigravity:*/.gemini/antigravity-cli/presence/*.lock)
+        # agy holds its conversation's presence lock open while it runs.
+        file=\${path##*/}
+        session_id=\${file%.lock}
+        flutty_emit_lsof_match "\$session_id" "\$(flutty_antigravity_session_title "\$session_id")"
         break
         ;;
       copilot:*/.copilot/session-state/*/workspace.yaml)
@@ -5005,7 +5013,7 @@ $_agentSessionMetadataAwkToolMatchers
         if [ -n "\$lsof_match" ]; then
           session_id=\$(printf '%s' "\$lsof_match" | awk -F "\$sep" '{ print \$1; exit }')
           title=\$(printf '%s' "\$lsof_match" | awk -F "\$sep" '{ print \$2; exit }')
-          if [ "\$tool" = codex ]; then confidence=high; fi
+          case "\$tool" in codex|antigravity) confidence=high ;; esac
         fi
       fi
       if [ -z "\$session_id" ]; then
@@ -5030,7 +5038,16 @@ $_agentSessionMetadataAwkToolMatchers
               fi
             fi
             ;;
-          antigravity) recent_match=\$(flutty_antigravity_recent_session_match "\$process_cwd" "\$process_start_epoch" || true) ;;
+          antigravity)
+            # --conversation names the conversation agy opened; only guess
+            # from the workspace history when it is absent.
+            session_id=\$(flutty_arg_value --conversation "\$command_text")
+            if [ -z "\$session_id" ]; then
+              recent_match=\$(flutty_antigravity_recent_session_match "\$process_cwd" "\$process_start_epoch" || true)
+            else
+              recent_match=
+            fi
+            ;;
           *) recent_match= ;;
         esac
         if [ -n "\$recent_match" ]; then

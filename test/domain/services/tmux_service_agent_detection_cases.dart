@@ -488,23 +488,88 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
         expect(command, contains('.gemini/antigravity-cli/annotations'));
       });
 
-      test(
-        'command prefers Antigravity history title before annotation title',
-        () {
-          final command = buildAgentActiveSessionMetadataCommand(const {42});
+      test('identifies Antigravity by its presence lock and keeps its title', () async {
+        final home = await Directory.systemTemp.createTemp(
+          'monkeyssh-antigravity-probe-test-',
+        );
+        addTearDown(() => home.delete(recursive: true));
+        const conversation = '44444444-4444-4444-8444-444444444444';
+        final root = '${home.path}/.gemini/antigravity-cli';
+        await Directory('$root/annotations').create(recursive: true);
+        final fakeBin = await Directory('${home.path}/bin')
+            .create(recursive: true);
+        final fakePs = File('${fakeBin.path}/ps');
+        await fakePs.writeAsString(
+          [
+            '#!/bin/sh',
+            r'case "$*" in',
+            '  "-eo pid=,ppid=,comm=,args=")',
+            r"    printf '%s\n' '42 1 zsh zsh' '501 42 agy agy --dangerously-skip-permissions'",
+            '    ;;',
+            'esac',
+            '',
+          ].join('\n'),
+        );
+        final fakeLsof = File('${fakeBin.path}/lsof');
+        await fakeLsof.writeAsString(
+          [
+            '#!/bin/sh',
+            r"printf 'p501\n'",
+            "printf 'n%s\\n' \"\$HOME/.gemini/antigravity-cli/presence/$conversation.lock\"",
+            '',
+          ].join('\n'),
+        );
+        final chmod = await Process.run('chmod', [
+          '+x',
+          fakePs.path,
+          fakeLsof.path,
+        ]);
+        expect(chmod.exitCode, 0, reason: chmod.stderr as String?);
+        await File('$root/history.jsonl').writeAsString(
+          '{"display":"/model","conversationId":"$conversation"}\n'
+          '{"display":"Fix the flaky CI job","conversationId":"$conversation"}\n'
+          '{"display":"Continue","conversationId":"$conversation"}\n',
+        );
 
-          expect(
-            command.indexOf(
-              r'title=$(grep -F "$session_id" "$home/.gemini/antigravity-cli/history.jsonl"',
-            ),
-            lessThan(
-              command.indexOf(
-                r'annotation_file="$home/.gemini/antigravity-cli/annotations/${session_id}.pbtxt"',
-              ),
-            ),
+        final command = buildAgentActiveSessionMetadataCommand(const {42});
+        Future<
+          ({
+            AgentLaunchTool tool,
+            String sessionId,
+            String? title,
+            AgentSessionConfidence confidence,
+          })?
+        >
+        probe() async {
+          final result = await Process.run(
+            '/bin/sh',
+            ['-c', command],
+            environment: {
+              'HOME': home.path,
+              'PATH': '${fakeBin.path}:/usr/bin:/bin',
+            },
+            includeParentEnvironment: false,
           );
-        },
-      );
+          expect(result.exitCode, 0, reason: result.stderr as String?);
+          return parseAgentActiveSessionMetadataOutput(
+            result.stdout as String,
+            const {42},
+          )[42];
+        }
+
+        // Before agy titles the conversation, its first prompt names it
+        // rather than whatever was typed last.
+        var metadata = await probe();
+        expect(metadata?.tool, AgentLaunchTool.antigravity);
+        expect(metadata?.sessionId, conversation);
+        expect(metadata?.confidence, AgentSessionConfidence.high);
+        expect(metadata?.title, 'Fix the flaky CI job');
+
+        await File('$root/annotations/$conversation.pbtxt')
+            .writeAsString(r'title:"Stabilize \"CI\""  plan_execute:true');
+        metadata = await probe();
+        expect(metadata?.title, 'Stabilize "CI"');
+      }, skip: Platform.isWindows ? 'Requires a POSIX shell.' : false);
 
       test('parses live session titles by matched pane PID', () {
         const sep = tmuxWindowFieldSeparator;

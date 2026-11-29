@@ -2843,7 +2843,7 @@ class AgentSessionDiscoveryService {
               sessionId: sessionId,
               workingDirectory: history?.workingDirectory,
               lastActive: history?.updatedAt ?? file.modifiedAt,
-              summary: history?.summary ?? annotationTitle,
+              summary: annotationTitle ?? history?.summary,
             ),
           );
         }
@@ -4896,8 +4896,14 @@ Map<String, _AntigravityHistoryEntry> _parseAntigravityHistoryJsonl(
     if (decoded == null) continue;
     final conversationId = _readStringField(decoded, 'conversationId');
     if (conversationId == null || conversationId.isEmpty) continue;
+    final display = _readStringField(decoded, 'display')?.trim();
+    // Until Antigravity titles a conversation, its first prompt names it;
+    // later prompts such as "Continue" and slash commands do not.
+    final prompt = display == null || display.isEmpty || display.startsWith('/')
+        ? null
+        : display;
     entries[conversationId] = _AntigravityHistoryEntry(
-      summary: _readStringField(decoded, 'display'),
+      summary: entries[conversationId]?.summary ?? prompt,
       workingDirectory: _readStringField(decoded, 'workspace'),
       updatedAt: _parseDateTimeValue(decoded['timestamp']),
     );

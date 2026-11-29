@@ -263,7 +263,7 @@ func TestQuietTitleRefreshTitlesNativeClaudeCodexAndCopilotWindows(t *testing.T)
 
 	// A terminal window of the same agent is left to its own title sources.
 	terminal := &muxWindow{id: "@4", name: "claude", foregroundCommand: "claude", agentTool: "claude", agentToolConfirmed: true}
-	if got := terminal.readAgentSessionTitle("claude", "", "", time.Now()); got != "" {
+	if got := terminal.readAgentSessionTitle("claude", "", "", "", time.Now()); got != "" {
 		t.Fatalf("terminal window title = %q, want empty", got)
 	}
 }
@@ -308,5 +308,96 @@ func TestNativeAgentSessionTitleFollowsTheBridgeToAnotherSession(t *testing.T) {
 	}
 	if got := lookup.title("claude", "not-a-bridge", now); got != "" {
 		t.Fatalf("invalid bridge title = %q", got)
+	}
+}
+
+func TestAntigravityConversationTitlePrefersAnnotationOverFirstPrompt(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	root := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(filepath.Join(root, "annotations"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	session := "44444444-4444-4444-8444-444444444444"
+	other := "55555555-5555-4555-8555-555555555555"
+	appendPiTitleTestRecords(t, filepath.Join(root, "history.jsonl"),
+		`{"display":"Other work","conversationId":"`+other+`"}`+"\n"+
+			`{"display":"/model","conversationId":"`+session+`"}`+"\n"+
+			`{"display":"Fix the flaky   CI job","conversationId":"`+session+`"}`+"\n"+
+			`{"display":"Continue","conversationId":"`+session+`"}`+"\n")
+	var state antigravityConversationTitle
+	if got := state.title(home, session); got != "Fix the flaky CI job" {
+		t.Fatalf("untitled conversation = %q, want its first prompt", got)
+	}
+
+	annotation := filepath.Join(root, "annotations", session+".pbtxt")
+	if err := os.WriteFile(annotation, []byte(`title:"Stabilize \"CI\""  plan_execute:true`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := state.title(home, session); got != `Stabilize "CI"` {
+		t.Fatalf("annotated conversation = %q", got)
+	}
+	appendPiTitleTestRecords(t, filepath.Join(root, "history.jsonl"),
+		`{"display":"do both","conversationId":"`+session+`"}`+"\n")
+	if got := state.title(home, session); got != `Stabilize "CI"` {
+		t.Fatalf("a later prompt changed the title to %q", got)
+	}
+
+	// agy rewrites the annotation in place when the conversation is renamed.
+	if err := os.WriteFile(annotation, []byte(`title:"Renamed"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(time.Minute)
+	if err := os.Chtimes(annotation, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if got := state.title(home, session); got != "Renamed" {
+		t.Fatalf("renamed conversation = %q", got)
+	}
+	if got := state.title(home, "../escape"); got != "" {
+		t.Fatalf("unsafe session id title = %q", got)
+	}
+}
+
+func TestQuietTitleRefreshTitlesTerminalAndNativeAntigravityWindows(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	annotations := filepath.Join(home, ".gemini", "antigravity-cli", "annotations")
+	if err := os.MkdirAll(annotations, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	terminalSession := "66666666-6666-4666-8666-666666666666"
+	nativeSession := "77777777-7777-4777-8777-777777777777"
+	for session, title := range map[string]string{
+		terminalSession: "Terminal agy title",
+		nativeSession:   "Native agy title",
+	} {
+		if err := os.WriteFile(filepath.Join(annotations, session+".pbtxt"), []byte(`title:"`+title+`"`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stubPiTitleBridgeStatus(t, func(id string) (acpBridgeInfo, error) {
+		if id != "77777777777777777777777777777777" {
+			return acpBridgeInfo{}, errors.New("unknown bridge")
+		}
+		return acpBridgeInfo{ID: id, SessionID: nativeSession, Cwd: "/work"}, nil
+	})
+	terminal := &muxWindow{
+		id: "@1", name: "agy", foregroundCommand: "agy",
+		agentTool: "antigravity", agentToolConfirmed: true,
+		agentSessionID: terminalSession, agentSessionIdentityExact: true,
+	}
+	native := &muxWindow{
+		id: "@2", name: "Antigravity", command: "monkeymux acp wait 77777777777777777777777777777777",
+		nativeAcpBridgeID: "77777777777777777777777777777777", nativeAcpProviderID: "builtin:antigravity-acp",
+	}
+	server, control := newPiTitleTestServer(terminal)
+	server.windows = []*muxWindow{terminal, native}
+
+	server.refreshQuietAgentSessionTitles()
+	for _, want := range []string{"Terminal agy title", "Native agy title"} {
+		if !strings.Contains(control.String(), `"agentSessionTitle":"`+want+`"`) {
+			t.Fatalf("%q was not broadcast: %s", want, control.String())
+		}
 	}
 }
