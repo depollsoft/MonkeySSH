@@ -1203,6 +1203,8 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
                       as Map)['terminalId']
                   as String;
           final display = service.terminalDisplay('session-1', terminalId);
+          expect(service.runningTerminals.single.terminalId, terminalId);
+          expect(service.runningTerminals.single.sessionId, 'session-1');
           expect(display.value?.command, "npm run 'test suite'");
           expect(display.value?.output, isEmpty);
 
@@ -1217,6 +1219,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
           await _settle();
           expect(display.value?.exited, isTrue);
           expect(display.value?.exitCode, 3);
+          expect(service.runningTerminals, isEmpty);
 
           transport.sendRequest('release-display', 'terminal/release', {
             'sessionId': 'session-1',

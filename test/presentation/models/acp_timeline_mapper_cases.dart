@@ -10,6 +10,7 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/presentation/models/acp_ongoing_activity.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart' as p;
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
 
@@ -69,6 +70,58 @@ p.AcpImageContent _mapUserImage(AcpImageContent block) {
 
 void registerAcpTimelineMapperTests() {
   group('acp_timeline_mapper', () {
+    test(
+      'one live terminal represents its tool and plan progress stays separate',
+      () {
+        final state = _state(
+          timeline: AcpTimeline(
+            entries: [
+              AcpToolCallEntry(
+                toolCallId: 'run',
+                order: 1,
+                title: 'Watch tests',
+                content: const [AcpToolTerminal(terminalId: 'term')],
+              ),
+            ],
+          ),
+          plan: [
+            AcpPlanEntry.fromJson({
+              'content': 'Review results',
+              'priority': 'medium',
+              'status': 'pending',
+            }),
+          ],
+        ).copyWith(liveTools: {'run': 'in_progress'});
+        final entries = mapAcpSessionTimeline(state);
+        const terminal = (
+          sessionId: 'session',
+          terminalId: 'term',
+          command: 'flutter test',
+        );
+        final items = acpOngoingActivity(state, entries, [terminal]);
+        expect(items.map((i) => i.kind), [
+          AcpActivityKind.terminal,
+          AcpActivityKind.checklist,
+        ]);
+        expect(acpActivitySummary(items), '1 running');
+        expect(
+          (items.first.target as AcpActivityTerminalTarget).terminal,
+          terminal,
+        );
+        final finished = state.copyWith(liveTools: {});
+        expect(
+          acpActivitySummary(acpOngoingActivity(finished, entries, [])),
+          'Plan · 0 of 1 complete',
+        );
+        expect(
+          acpOngoingActivity(state.copyWith(attached: false), entries, [
+            terminal,
+          ]),
+          isEmpty,
+        );
+      },
+    );
+
     test(
       'builds previews from only the newest lines in chronological order',
       () {

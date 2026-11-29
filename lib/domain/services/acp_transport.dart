@@ -42,7 +42,14 @@ abstract interface class AcpDecodedTransport implements AcpTransport {
 /// A decoded ACP frame. The transport must provide a deeply immutable message.
 final class AcpDecodedFrame {
   /// Creates a frame with its UTF-8 size, excluding the NDJSON newline.
-  const AcpDecodedFrame({required this.message, required this.byteLength});
+  const AcpDecodedFrame({
+    required this.message,
+    required this.byteLength,
+    this.isReplay = false,
+  });
+
+  /// Whether this frame was replayed from a previous connection.
+  final bool isReplay;
 
   /// Deeply immutable JSON object.
   final AcpJsonMap message;

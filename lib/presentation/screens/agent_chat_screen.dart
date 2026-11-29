@@ -54,6 +54,7 @@ import '../controllers/acp_transcript_search_controller.dart';
 import '../controllers/acp_unread_tracker.dart';
 import '../controllers/system_keyboard_visibility_controller.dart';
 import '../models/acp_attachment_picker_adapters.dart';
+import '../models/acp_ongoing_activity.dart';
 import '../models/acp_timeline.dart' as ui;
 import '../models/acp_timeline_mapper.dart';
 import '../models/acp_transcript_markdown.dart';
@@ -72,6 +73,7 @@ import '../widgets/acp_markdown_paths.dart';
 import '../widgets/acp_mcp_app_actions.dart';
 import '../widgets/acp_mcp_app_card.dart';
 import '../widgets/acp_message_thread.dart';
+import '../widgets/acp_ongoing_activity_bar.dart';
 import '../widgets/acp_permission_surface.dart';
 import '../widgets/acp_resource_text_sheet.dart';
 import '../widgets/acp_session_presentation.dart';
@@ -256,6 +258,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   final AcpSftpClientCache _sftpCache = AcpSftpClientCache();
   // Standalone chats own a focus controller for the focus-composer shortcut.
   final _ownComposerFocusController = AcpComposerFocusController();
+  final _requestAnchor = GlobalKey();
+  String? _selectedRequest;
+  AcpThreadSearchFocus? _activityFocus;
+  AcpSessionKey? _activitySession;
+  int _activitySerial = 0;
+
+  Key? _activityRequestKey(String id) =>
+      id == _selectedRequest ? _requestAnchor : null;
+
   final AcpTranscriptSearchController _search = AcpTranscriptSearchController();
   var _composerFocused = false;
   Timer? _previewPublishTimer;
@@ -359,6 +370,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       _showSnack('Nothing to search yet.');
       return;
     }
+    _activityFocus = null;
     _search.open();
   }
 
@@ -982,6 +994,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     final manager = ref.read(acpSessionManagerProvider);
     return AcpElicitationSurface(
       agentLabel: session.providerLabel,
+      anchorKey: _activityRequestKey,
       labelForSession: (id) => _childLabel(session, id),
       titleForScopedTool: (id, tool) =>
           toolTitles[domain.acpScopedToolId(
@@ -1712,6 +1725,19 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                                   )
                                 : const SizedBox.shrink(),
                           ),
+                          if (!_search.isOpen &&
+                              composerVisible &&
+                              constraints.maxHeight >= 220)
+                            Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: gutter + FluttyTheme.spacingSm,
+                              ),
+                              child: _buildOngoingActivity(
+                                session,
+                                entries,
+                                constraints.maxHeight * .24,
+                              ),
+                            ),
                           Visibility(
                             key: const ValueKey('acp-chat-composer-slot'),
                             visible: composerVisible,
@@ -1881,7 +1907,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               controller: _scroll,
               maxContentWidth: measure,
               followTail: _autoScroll,
-              searchFocus: _search.focus,
+              searchFocus: _search.isOpen
+                  ? _search.focus
+                  : (_activitySession == _key ? _activityFocus : null),
               onStickyPromptTap: _handleStickyPromptTap,
               footer: session.promptStatus == AcpPromptStatus.idle
                   ? null
@@ -1951,6 +1979,73 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     ],
   );
 
+  Widget _buildOngoingActivity(
+    AcpSessionState session,
+    List<ui.AcpTimelineEntry> entries,
+    double height,
+  ) {
+    final manager = ref.read(acpSessionManagerProvider);
+    Widget buildBar() => AcpOngoingActivityBar(
+      key: ValueKey(session.key),
+      items: acpOngoingActivity(
+        session,
+        entries,
+        manager.runningTerminals(session.key),
+      ),
+      maxDetailHeight: height,
+      onSelect: _selectActivity,
+    );
+    final changes = manager.terminalActivity(session.key);
+    return changes == null
+        ? buildBar()
+        : ListenableBuilder(listenable: changes, builder: (_, _) => buildBar());
+  }
+
+  void _selectActivity(AcpActivityTarget target) {
+    switch (target) {
+      case AcpActivityEntryTarget(:final index, :final id):
+        setState(() {
+          _activitySession = _key;
+          _activityFocus = AcpThreadSearchFocus(
+            serial: --_activitySerial,
+            entryId: id,
+            childKey: id,
+            entryIndex: index,
+          );
+        });
+      case AcpActivityRequestTarget(:final key):
+        setState(() => _selectedRequest = key);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          final anchor = _requestAnchor.currentContext;
+          if (mounted && anchor != null) {
+            unawaited(Scrollable.ensureVisible(anchor));
+          }
+        });
+      case AcpActivityTerminalTarget(:final terminal):
+        final display = ref
+            .read(acpSessionManagerProvider)
+            .terminalDisplay(
+              _key,
+              terminal.terminalId,
+              childSessionId: terminal.sessionId == _key.acpSessionId
+                  ? null
+                  : terminal.sessionId,
+            );
+        unawaited(
+          showModalBottomSheet<void>(
+            context: context,
+            showDragHandle: true,
+            builder: (_) => SafeArea(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(FluttyTheme.spacingMd),
+                child: AcpTerminalOutputView(display: display),
+              ),
+            ),
+          ),
+        );
+    }
+  }
+
   Widget _buildPendingPanel(
     AcpSessionState session,
     List<AcpPermissionPrompt> prompts,
@@ -1967,7 +2062,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           _elicitationSurface(session, toolTitles),
-          AcpPermissionSurface(prompts: prompts),
+          AcpPermissionSurface(
+            prompts: prompts,
+            anchorKey: _activityRequestKey,
+          ),
         ],
       ),
     ),
@@ -2832,7 +2930,7 @@ class _AcpEmptyConversation extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(FluttyTheme.spacingLg),
         child: Column(
           mainAxisSize: MainAxisSize.min,

@@ -135,7 +135,11 @@ final class AcpJsonRpcNotification {
     required this.method,
     required this.params,
     required this.raw,
+    this.isReplay = false,
   });
+
+  /// Whether the transport replayed this notification.
+  final bool isReplay;
 
   /// Notification method.
   final String method;
@@ -503,7 +507,12 @@ final class AcpJsonRpcConnection {
   void _handleDecodedFrame(AcpDecodedFrame frame) {
     if (_closed) return;
     if (!_validateIncomingFrameSize(frame.byteLength)) return;
-    _handleMessage(frame.message, frame.byteLength, immutable: true);
+    _handleMessage(
+      frame.message,
+      frame.byteLength,
+      immutable: true,
+      isReplay: frame.isReplay,
+    );
   }
 
   bool _validateIncomingFrameSize(int byteLength) {
@@ -520,6 +529,7 @@ final class AcpJsonRpcConnection {
     AcpJsonMap? message,
     int byteLength, {
     bool immutable = false,
+    bool isReplay = false,
   }) {
     if (message == null || message['jsonrpc'] != '2.0') {
       _protocolFailure(
@@ -538,6 +548,7 @@ final class AcpJsonRpcConnection {
         }
         _notifications.add(
           AcpJsonRpcNotification(
+            isReplay: isReplay,
             method: method,
             params: message['params'],
             raw: immutable ? message : AcpJson.immutableObject(message),

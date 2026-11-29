@@ -567,7 +567,17 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
             'title': 'Partial history',
             'severity': 'warning',
           });
+          update({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'old-monitor',
+            'status': 'in_progress',
+          });
           transport.reply(id, {});
+          update({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'watch',
+            'status': 'in_progress',
+          });
           update({
             'sessionUpdate': 'subagent_update',
             'sessionId': 'current',
@@ -587,6 +597,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       );
       final key = (result as AcpSessionLaunchStarted).key;
       final state = manager.state.byKeyValue(key.value)!;
+      expect(state.liveTools, {'watch': 'in_progress'});
       expect(state.childStates, {'current': 'idle'});
       expect(state.notice?.title, 'Partial history');
       connector.transports[key.bridgeId]!.sendServerRequest('terminal/create', {
@@ -597,6 +608,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       expect(terminals.lastCommand, contains('/repo'));
       await manager.detachSession(key);
       expect(manager.state.byKeyValue(key.value)!.childStates, isEmpty);
+      expect(manager.state.byKeyValue(key.value)!.liveTools, isEmpty);
     });
 
     test('resuming a discovered session through session/load sends the '

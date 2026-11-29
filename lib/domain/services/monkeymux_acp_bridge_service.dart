@@ -1788,6 +1788,15 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
               }),
             }),
             byteLength: frame.byteLength,
+            isReplay: replayed,
+          ),
+        );
+      } else if (replayed) {
+        _deliverOutput(
+          AcpDecodedFrame(
+            message: output!.message,
+            byteLength: output.byteLength,
+            isReplay: true,
           ),
         );
       } else {

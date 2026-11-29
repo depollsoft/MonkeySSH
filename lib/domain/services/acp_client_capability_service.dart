@@ -593,6 +593,25 @@ final class AcpClientCapabilityService {
   final AcpClientCapabilityLimits limits;
 
   final DiagnosticsLogger _diagnostics;
+  final _terminalActivity = ValueNotifier<int>(0);
+
+  /// Signals terminal starts, exits and releases, independently of output chunks.
+  Listenable get terminalActivity => _terminalActivity;
+
+  /// Live terminal commands on this attachment, scoped to their owning session.
+  Iterable<AcpRunningTerminal> get runningTerminals sync* {
+    for (final terminal in _terminals.values) {
+      final display = terminal.display.value;
+      if (display != null && !display.exited && !display.released) {
+        yield (
+          sessionId: terminal.sessionId,
+          terminalId: display.terminalId,
+          command: display.command,
+        );
+      }
+    }
+  }
+
   final _terminals = <String, _ManagedAcpTerminal>{};
   // Insertion-ordered so the least recently requested display is evicted
   // first. Displays outlive `terminal/release`: the chat keeps showing output.
@@ -729,6 +748,7 @@ final class AcpClientCapabilityService {
       _terminals.values.map((terminal) => terminal.release()),
     );
     _terminals.clear();
+    _terminalActivity.value++;
     _terminalDisplays.clear();
     _sessionAutoApprovePermissions.clear();
     await registry.close();
@@ -766,6 +786,7 @@ final class AcpClientCapabilityService {
       for (final entry in owned) {
         _terminals.remove(entry.key);
       }
+      if (owned.isNotEmpty && !_closed) _terminalActivity.value++;
       await Future.wait<void>(owned.map((entry) => entry.value.release()));
       _terminalDisplays.removeWhere(
         (key, _) => key.startsWith('$sessionId\u0000'),
@@ -1388,9 +1409,11 @@ final class AcpClientCapabilityService {
       display: display,
     );
     _terminals[id] = terminal;
+    _terminalActivity.value++;
     terminal
       ..start(
         onExit: () {
+          if (!_closed) _terminalActivity.value++;
           _diagnostics.info(
             'acp.capability',
             'terminal_exited',
@@ -1430,6 +1453,7 @@ final class AcpClientCapabilityService {
       throw const AcpClientCapabilityException('Unknown terminal');
     }
     _terminals.remove(id);
+    _terminalActivity.value++;
     await terminal.release();
     await request.respond();
   }

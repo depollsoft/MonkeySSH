@@ -146,7 +146,14 @@ AcpToolPermissionPrompt acpToolPromptFromSession(
 /// that prompt's controls to prevent duplicate resolution.
 class AcpPermissionSurface extends StatefulWidget {
   /// Creates a permission surface.
-  const AcpPermissionSurface({required this.prompts, super.key});
+  const AcpPermissionSurface({
+    required this.prompts,
+    this.anchorKey,
+    super.key,
+  });
+
+  /// Optional scroll anchor for a decision selected in the activity list.
+  final Key? Function(String)? anchorKey;
 
   /// The prompts awaiting a decision.
   final List<AcpPermissionPrompt> prompts;
@@ -203,6 +210,7 @@ class _AcpPermissionSurfaceState extends State<AcpPermissionSurface> {
             key: ValueKey(prompt.stableKey),
             padding: const EdgeInsets.only(bottom: FluttyTheme.spacingSm),
             child: _PermissionCard(
+              key: widget.anchorKey?.call(prompt.stableKey),
               prompt: prompt,
               busy: _resolving.contains(prompt.stableKey),
               onResolve: (action) => _resolve(prompt.stableKey, action),
@@ -215,6 +223,7 @@ class _AcpPermissionSurfaceState extends State<AcpPermissionSurface> {
 
 class _PermissionCard extends StatelessWidget {
   const _PermissionCard({
+    super.key,
     required this.prompt,
     required this.busy,
     required this.onResolve,
