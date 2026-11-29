@@ -197,6 +197,86 @@ void main() {
       );
     });
 
+    test('handles quoted > in <head>/<html> attributes and fails closed on unclosed quotes or custom tags', () {
+      const doubleQuotedHead =
+          '<head data-x=">"><script>fetch("https://evil.example")</script></head>';
+      final injectedDoubleHead = injectMcpUiCspIntoHtml(
+        doubleQuotedHead,
+        const McpUiCsp.empty(),
+      );
+      const doubleHeadEnd = '<head data-x=">">'.length;
+      expect(
+        injectedDoubleHead.indexOf(
+          '<meta http-equiv="Content-Security-Policy"',
+        ),
+        doubleHeadEnd,
+      );
+      expect(
+        injectedDoubleHead.indexOf(
+          '<meta http-equiv="Content-Security-Policy"',
+        ),
+        lessThan(injectedDoubleHead.indexOf('<script>')),
+      );
+
+      const singleQuotedHead =
+          "<head data-x='>'><script>fetch('https://evil.example')</script></head>";
+      final injectedSingleHead = injectMcpUiCspIntoHtml(
+        singleQuotedHead,
+        const McpUiCsp.empty(),
+      );
+      const singleHeadEnd = "<head data-x='>'>".length;
+      expect(
+        injectedSingleHead.indexOf(
+          '<meta http-equiv="Content-Security-Policy"',
+        ),
+        singleHeadEnd,
+      );
+
+      const doubleQuotedHtml =
+          '<html data-x=">"><script>fetch("https://evil.example")</script></html>';
+      final injectedDoubleHtml = injectMcpUiCspIntoHtml(
+        doubleQuotedHtml,
+        const McpUiCsp.empty(),
+      );
+      const doubleHtmlEnd = '<html data-x=">">'.length;
+      expect(
+        injectedDoubleHtml.indexOf(
+          '<head><meta http-equiv="Content-Security-Policy"',
+        ),
+        doubleHtmlEnd,
+      );
+      expect(
+        injectedDoubleHtml.indexOf(
+          '<meta http-equiv="Content-Security-Policy"',
+        ),
+        lessThan(injectedDoubleHtml.indexOf('<script>')),
+      );
+
+      // Unclosed attribute quote fails closed to index-0 insertion before <head.
+      const unclosedQuote =
+          '<head data-x="><script>fetch("https://evil.example")</script>';
+      final injectedUnclosed = injectMcpUiCspIntoHtml(
+        unclosedQuote,
+        const McpUiCsp.empty(),
+      );
+      expect(
+        injectedUnclosed,
+        startsWith('<meta http-equiv="Content-Security-Policy"'),
+      );
+
+      // Custom tag starting with `<head-` is not mistaken for `<head>`.
+      const customHeadTag =
+          '<head-x><script>fetch("https://evil.example")</script></head-x>';
+      final injectedCustom = injectMcpUiCspIntoHtml(
+        customHeadTag,
+        const McpUiCsp.empty(),
+      );
+      expect(
+        injectedCustom,
+        startsWith('<meta http-equiv="Content-Security-Policy"'),
+      );
+    });
+
     test('mounts guest HTML inside opaque-origin sandboxed iframe without allow-same-origin', () {
       final shell = buildMcpUiHostShellHtml(
         guestHtml: '<html><head></head><body><p>"quoted"</p></body></html>',

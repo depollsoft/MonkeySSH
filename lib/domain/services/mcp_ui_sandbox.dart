@@ -20,15 +20,15 @@ final RegExp _ipv4LiteralPattern = RegExp(r'^\d{1,3}(?:\.\d{1,3}){3}$');
 final RegExp _leadingBomAndSpacePattern = RegExp(r'^\uFEFF?\s*');
 final RegExp _leadingSpacePattern = RegExp(r'\s*');
 final RegExp _headOpenTagPattern = RegExp(
-  r'<head\b[^>]*>',
+  r'''<head(?=[\s/>])(?:"[^"]*"|'[^']*'|[^>"'])*>''',
   caseSensitive: false,
 );
 final RegExp _htmlOpenTagPattern = RegExp(
-  r'<html\b[^>]*>',
+  r'''<html(?=[\s/>])(?:"[^"]*"|'[^']*'|[^>"'])*>''',
   caseSensitive: false,
 );
 final RegExp _doctypePattern = RegExp(
-  r'<!doctype\b[^>]*>',
+  r'''<!doctype(?=\s)(?:"[^>"]*"|'[^>']*'|[^>"'])*>''',
   caseSensitive: false,
 );
 
