@@ -2013,6 +2013,72 @@ void main() {
     );
   });
 
+  testWidgets('running cursor stays beside the final usage detail', (
+    tester,
+  ) async {
+    const size = Size(320, 640);
+    await tester.binding.setSurfaceSize(size);
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final session = fakeAcpSession(
+      promptStatus: AcpPromptStatus.streaming,
+      timeline: fakeAcpTimeline('Working response'),
+    );
+    final manager = FakeAcpSessionManager(sessions: [session]);
+    await tester.pumpWidget(_wrap(manager, embedded: true, size: size));
+    await tester.pump();
+
+    final cursor = find.byKey(const ValueKey('acp-running-cursor'));
+    final footer = find.byKey(const ValueKey('acp-message-thread-footer'));
+    expect(footer, findsOneWidget);
+
+    for (final (usage, lastDetail) in [
+      (const AcpUsageUpdate(used: 400, size: 1000), '40%'),
+      (
+        const AcpUsageUpdate(
+          used: 400,
+          size: 1000,
+          extensions: {
+            'cost': {'amount': 10, 'currency': 'session credits'},
+          },
+        ),
+        '10 session credits',
+      ),
+    ]) {
+      manager.emit(
+        AcpSessionManagerState(sessions: [session.copyWith(usage: usage)]),
+      );
+      await tester.pump();
+      final label = find.descendant(
+        of: find.byType(AcpUsageView),
+        matching: find.text(lastDetail),
+      );
+      expect(footer, findsNothing);
+      expect(cursor, findsOneWidget);
+      expect(
+        tester.getCenter(cursor).dy,
+        closeTo(tester.getCenter(label).dy, 1),
+      );
+      expect(
+        tester.getTopLeft(cursor).dx,
+        greaterThan(tester.getTopRight(label).dx),
+      );
+    }
+
+    manager.emit(
+      AcpSessionManagerState(
+        sessions: [
+          session.copyWith(
+            promptStatus: AcpPromptStatus.idle,
+            usage: const AcpUsageUpdate(used: 400, size: 1000),
+          ),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(AcpUsageView), findsOneWidget);
+    expect(cursor, findsNothing);
+  });
+
   testWidgets('sticky prompt tap escapes live auto-scroll', (tester) async {
     final entries = <AcpTimelineEntry>[
       AcpMessageEntry(
