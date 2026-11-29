@@ -337,13 +337,16 @@ func TestRedrawFallbackSurvivesIncrementalHistoryEviction(t *testing.T) {
 	}
 }
 
-// holdOutputForRedraw begins a redraw pause for window, as a resize does.
-// selectWindow begins one too, but it ends on a timer that a loaded run can
-// reach while a test builds the output the pause should hold.
+// holdOutputForRedraw begins a redraw pause for window, as a resize does, that
+// lasts until the test resumes it. selectWindow begins one too, but it ends on
+// a timer that a loaded run can reach before the output the pause should hold
+// has been handled, which then reaches the client verbatim.
 func holdOutputForRedraw(t *testing.T, server *muxServer, window *muxWindow) {
 	t.Helper()
 	server.mu.Lock()
 	server.pauseAttachForwardingForRedrawLocked(window, server.width, server.height)
+	// The pause's timer resumes only the generation it began.
+	window.redrawForwardingGeneration++
 	paused := window.redrawForwardingPaused
 	server.mu.Unlock()
 	if !paused {
