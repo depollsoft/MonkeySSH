@@ -576,6 +576,9 @@ class _FakeConnector implements AcpBridgeConnector {
       <String, List<int>>{};
   final List<bool> connectTakeOvers = <bool>[];
 
+  /// Background-ingest switches per bridge, in order.
+  final Map<String, List<bool>> backgroundIngest = <String, List<bool>>{};
+
   @override
   Future<MonkeyMuxAcpBridgeStartResult> startBridge({
     required int hostId,
@@ -693,6 +696,9 @@ class _FakeConnector implements AcpBridgeConnector {
       skippedHistoricalReplay: () => skippedHistoricalReplay,
       lastDeliveredSequence: () => lastDeliveredSequences[bridgeId] ?? 0,
       waitForReplay: () async => waitForReplay?.call(server),
+      setBackgroundIngest: ({required background}) => backgroundIngest
+          .putIfAbsent(bridgeId, () => <bool>[])
+          .add(background),
       onClose: () async {
         await client.close();
         await states.close();
@@ -2998,6 +3004,50 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(await background, isA<AcpSessionLaunchStarted>());
           expect(await starting, isA<AcpSessionLaunchStarted>());
           expect(restored.state.byKeyValue(first.value)!.isLive, isTrue);
+        });
+
+        test('a background load is paced until it finishes', () async {
+          isPro = true;
+          final (restored, custom, first) = await restoredWithHeldLoad(
+            Completer<void>()..complete(),
+          );
+          expect(
+            await reconnect(restored, first, background: true),
+            isA<AcpSessionLaunchStarted>(),
+          );
+          // Paced while it loads, full speed once the session is live.
+          expect(custom.backgroundIngest[first.bridgeId], [true, false]);
+        });
+
+        test('opening a window mid-load lifts the pacing at once', () async {
+          isPro = true;
+          final loadGate = Completer<void>();
+          addTearDown(() {
+            if (!loadGate.isCompleted) loadGate.complete();
+          });
+          final (restored, custom, first) = await restoredWithHeldLoad(
+            loadGate,
+          );
+          final background = reconnect(restored, first, background: true);
+          await _pump();
+          expect(custom.backgroundIngest[first.bridgeId], [true]);
+
+          await restored.selectSession(first);
+          expect(custom.backgroundIngest[first.bridgeId], [true, false]);
+          loadGate.complete();
+          expect(await background, isA<AcpSessionLaunchStarted>());
+        });
+
+        test('a foreground open is not paced', () async {
+          isPro = true;
+          final (restored, custom, first) = await restoredWithHeldLoad(
+            Completer<void>()..complete(),
+          );
+          expect(
+            await reconnect(restored, first),
+            isA<AcpSessionLaunchStarted>(),
+          );
+          expect(custom.backgroundIngest[first.bridgeId], isNull);
         });
 
         test('a background attach enters recents only once opened', () async {

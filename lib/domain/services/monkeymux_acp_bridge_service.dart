@@ -33,6 +33,13 @@ const _maxBridgeListEntries = 1024;
 const _helperTimeout = Duration(seconds: 15);
 const _wireInputByteBudget = 32 * 1024;
 const _wireInputTimeBudget = Duration(milliseconds: 4);
+
+/// Work per turn while output is taken in as background work.
+const _backgroundWireInputTimeBudget = Duration(milliseconds: 2);
+
+/// Pause after each background turn, which leaves most of every frame free
+/// for the UI.
+const _backgroundWireInputPause = Duration(milliseconds: 8);
 final _commandHashPattern = RegExp(r'^[a-f0-9]{64}$');
 final _environmentNamePattern = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$');
 
@@ -1173,6 +1180,12 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
   Uint8List? _activeWireInputChunk;
   var _activeWireInputOffset = 0;
   var _wireInputPumpActive = false;
+
+  /// Whether output is taken in as background work: in short turns with a
+  /// pause after each, so a history load for a window nobody is looking at
+  /// leaves each frame room to draw. Flow control keeps the server from
+  /// sending far ahead, so decryption and control-line parsing slow with it.
+  bool backgroundIngest = false;
   var _wireInputPumpYieldCount = 0;
   var _wireInputPumpByteCount = 0;
   Stopwatch? _wireInputPumpStopwatch;
@@ -1466,6 +1479,9 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     try {
       while (!_closed && !_terminalFailure) {
         final turn = Stopwatch()..start();
+        final timeBudget = backgroundIngest
+            ? _backgroundWireInputTimeBudget
+            : _wireInputTimeBudget;
         var processedBytes = 0;
         while (processedBytes < _wireInputByteBudget) {
           var chunk = _activeWireInputChunk;
@@ -1523,12 +1539,14 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
             if (frame.isNotEmpty) await _handleWireFrame(frame);
             if (_closed || _terminalFailure) return;
           }
-          if (turn.elapsed >= _wireInputTimeBudget) break;
+          if (turn.elapsed >= timeBudget) break;
         }
         if (_wireInputQueuedBytes <= _wireInputResumeBytes) _resumeWireInput();
         _flushPendingAck();
         _wireInputPumpYieldCount += 1;
-        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(
+          backgroundIngest ? _backgroundWireInputPause : Duration.zero,
+        );
       }
     } finally {
       _wireInputPumpActive = false;

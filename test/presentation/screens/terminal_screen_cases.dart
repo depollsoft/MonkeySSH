@@ -5473,6 +5473,40 @@ void registerTerminalScreenTests({required int partIndex}) {
     }
 
     if (partIndex == 1) {
+      testWidgets(
+        'expanding the bar shows windows that changed while it was collapsed',
+        (tester) async {
+          final events = StreamController<TmuxWindowChangeEvent>.broadcast();
+          addTearDown(events.close);
+          final tmuxService = _MockTmuxService();
+          await pumpTmuxScreen(
+            tester,
+            tmuxService,
+            windowEvents: events.stream,
+          );
+          await _settle(tester);
+
+          // The collapsed bar keeps its unseen list; a rename lands meanwhile.
+          const renamed = [
+            TmuxWindow(index: 0, name: 'shell', isActive: true),
+            TmuxWindow(index: 1, name: 'renamed-agent', isActive: false),
+          ];
+          when(() => tmuxService.listWindows(session, 'work'))
+              .thenAnswer((_) async => renamed);
+          events.add(const TmuxWindowListEvent(renamed));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 50));
+
+          await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 350));
+          expect(find.textContaining('renamed-agent'), findsWidgets);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
       testWidgets('a snippet key sequence stops when the mux window changes', (
         tester,
       ) async {

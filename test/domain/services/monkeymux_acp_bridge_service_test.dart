@@ -2963,6 +2963,85 @@ touch "$HOME/installed"
     expect(transport.lastDeliveredSequence, outputCount);
   });
 
+  test('background ingest pauses between turns', () async {
+    const outputCount = 600;
+    // About 250 KiB, so at least eight 32 KiB turns and seven pauses.
+    final padding = 'x' * 400;
+    late _TestChannel channel;
+    channel = _TestChannel(
+      onWrite: (value) {
+        final message = jsonDecode(value) as Map<String, dynamic>;
+        if (message['type'] != 'hello') return;
+        final replay = StringBuffer()
+          ..write(
+            _frame({
+              'version': 1,
+              'type': 'hello',
+              'bridgeId': _bridgeId,
+              'clientId': _otherBridgeId,
+              'canSend': true,
+              'bridge': _metadata(nextSequence: outputCount),
+            }),
+          )
+          ..write(
+            _frame({
+              'version': 1,
+              'type': 'overflow',
+              'bridgeId': _bridgeId,
+              'retainedFrom': 1,
+            }),
+          );
+        for (var sequence = 1; sequence <= outputCount; sequence++) {
+          replay.write(
+            _frame({
+              'version': 1,
+              'type': 'output',
+              'bridgeId': _bridgeId,
+              'sequence': sequence,
+              'data': {
+                'jsonrpc': '2.0',
+                'method': 'event/$sequence',
+                'params': {'padding': padding},
+              },
+            }),
+          );
+        }
+        channel.addText(replay.toString());
+      },
+    );
+    final client = MockSshClient();
+    when(() => client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((_) async => channel.session);
+    final transport = _bridgeService().connect(
+      sessionProvider: () async => _sshSession(client),
+      bridgeId: _bridgeId,
+      providerId: 'copilot',
+    )..backgroundIngest = true;
+    addTearDown(transport.close);
+
+    final arrivals = <Duration>[];
+    final replayComplete = Completer<void>();
+    final clock = Stopwatch()..start();
+    final subscription = transport.incoming.listen((_) {
+      arrivals.add(clock.elapsed);
+      if (arrivals.length == outputCount) replayComplete.complete();
+    });
+    addTearDown(subscription.cancel);
+
+    await replayComplete.future;
+
+    // Each turn ends with a pause, and a timer never fires early.
+    var pauses = 0;
+    for (var index = 1; index < arrivals.length; index++) {
+      if (arrivals[index] - arrivals[index - 1] >=
+          const Duration(milliseconds: 8)) {
+        pauses += 1;
+      }
+    }
+    expect(pauses, greaterThanOrEqualTo(6));
+    expect(transport.lastDeliveredSequence, outputCount);
+  });
+
   test(
     'accepts interior replay gaps through the hello high-water mark',
     () async {

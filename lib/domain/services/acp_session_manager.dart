@@ -1729,6 +1729,14 @@ class AcpSessionManager {
           )
           .._acquireLease(attachment)
           ..openedByUser = selectOnSuccess;
+    if (background != null && sharedAttachment == null) {
+      // Load this window's history in the background, at a pace that leaves
+      // the UI room, until the user opens it.
+      controller.setBackgroundIngest(background: true);
+      background.onAdopt(
+        () => controller.setBackgroundIngest(background: false),
+      );
+    }
 
     final selectedKeyBeforeProvisional = _selectedKeyValue;
     String? provisionalKeyValue;
@@ -1844,6 +1852,9 @@ class AcpSessionManager {
       // The session is live and published; a later request must not close
       // its transport.
       background?.clearAbort();
+      if (controller._backgroundIngest) {
+        controller.setBackgroundIngest(background: false);
+      }
       if (replacing != null) await replacing.disposeLocal(permanent: false);
       if (selectOnSuccess || (background?.adopted ?? false)) {
         controller.openedByUser = true;
@@ -2566,7 +2577,25 @@ final class _BackgroundReconnect {
   /// it alone.
   bool get adopted => _adopted;
 
-  void adopt() => _adopted = true;
+  final _onAdopt = <void Function()>[];
+
+  /// Runs [callback] once the user opens the window, at once if they have.
+  void onAdopt(void Function() callback) {
+    if (_adopted) {
+      callback();
+    } else {
+      _onAdopt.add(callback);
+    }
+  }
+
+  void adopt() {
+    if (_adopted) return;
+    _adopted = true;
+    for (final callback in _onAdopt) {
+      callback();
+    }
+    _onAdopt.clear();
+  }
 
   /// Whether the transport was closed under the attach. A reply that came
   /// before the close can still let it finish, so success checks this too.
@@ -2709,6 +2738,10 @@ class _BridgeAttachment {
     await _close(permanent: true);
   }
 
+  /// Takes in this attachment's output as background work, or at full speed.
+  void setBackgroundIngest({required bool background}) =>
+      _session.setBackgroundIngest(background: background);
+
   /// Closes the transport under a preempted background open so its
   /// in-flight requests fail and the open unwinds. Leases are released as
   /// usual afterwards; the remote bridge and its pending requests survive.
@@ -2809,6 +2842,12 @@ const _maxSessionListEntries = 200;
 const _sessionUpdateTurnMaxCount = 16;
 const _sessionUpdateTurnTimeBudget = Duration(milliseconds: 4);
 
+/// Work per turn while a background attach applies its history.
+const _backgroundSessionUpdateTurnTimeBudget = Duration(milliseconds: 2);
+
+/// Pause after each background turn, leaving most of each frame to the UI.
+const _backgroundSessionUpdatePause = Duration(milliseconds: 8);
+
 /// Owns the normalized state and streaming lifecycle for one ACP session.
 class _SessionController {
   _SessionController({
@@ -2903,6 +2942,17 @@ class _SessionController {
   /// Whether the user opened this session here. Only those are recorded as
   /// recent; a background attach is not, until the user opens it.
   bool openedByUser = true;
+
+  var _backgroundIngest = false;
+
+  /// Takes in and applies this session's output as background work while a
+  /// background attach loads it, or at full speed. See
+  /// [AcpBridgeSession.setBackgroundIngest].
+  void setBackgroundIngest({required bool background}) {
+    _backgroundIngest = background;
+    attachment.setBackgroundIngest(background: background);
+  }
+
   var _disposed = false;
 
   /// Current immutable working state.
@@ -4166,7 +4216,10 @@ class _SessionController {
         } while (_sessionUpdatesApplied < targetAppliedCount &&
             _pendingSessionUpdates.isNotEmpty &&
             turnCount < _sessionUpdateTurnMaxCount &&
-            turn.elapsed < _sessionUpdateTurnTimeBudget);
+            turn.elapsed <
+                (_backgroundIngest
+                    ? _backgroundSessionUpdateTurnTimeBudget
+                    : _sessionUpdateTurnTimeBudget));
         if (_sessionUpdatesApplied < targetAppliedCount) {
           if (!_historyReplayPublicationHeld &&
               !_disposed &&
@@ -4177,7 +4230,9 @@ class _SessionController {
             _manager._onControllerChanged(this);
           }
           yieldCount += 1;
-          await Future<void>.delayed(Duration.zero);
+          await Future<void>.delayed(
+            _backgroundIngest ? _backgroundSessionUpdatePause : Duration.zero,
+          );
         }
       }
       // Apply replay chronologically off-screen for protocol correctness, then
@@ -4973,6 +5028,7 @@ class _SessionController {
   /// Leaves a session whose first attach a request for its window
   /// superseded parked as detached for [reason], without its transport.
   Future<void> parkAfterSupersededOpen(AcpDetachReason reason) async {
+    _backgroundIngest = false;
     _stopDetachedTurnMonitor();
     await _cancelSubscriptions();
     await _releaseLease();
@@ -5067,6 +5123,12 @@ class _SessionController {
       background?.onAbort(target.closeForPreemption);
     }
     _acquireLease(target);
+    // Only a transport this reattach opened is paced; a shared one carries
+    // sessions the user may be watching.
+    setBackgroundIngest(
+      background: background != null && !identical(existing, target),
+    );
+    background?.onAdopt(() => setBackgroundIngest(background: false));
 
     _update(
       (s) => s.copyWith(
@@ -5115,6 +5177,7 @@ class _SessionController {
       );
       // The session is live now; a later request must not close it.
       background?.clearAbort();
+      if (_backgroundIngest) setBackgroundIngest(background: false);
       if (detachedTurnRunning) {
         _startDetachedTurnMonitor();
       } else {
