@@ -144,35 +144,34 @@ class NativeAcpWindowPreloader {
 
   bool _isCurrent(int generation) => !_disposed && generation == _generation;
 
-  /// Native windows not tried yet that need an attach.
-  List<TmuxWindow> _candidates() {
+  /// Whether this device has no session for the window, or one the lost
+  /// connection detached.
+  bool _needsAttach(String bridgeId, String providerId) {
     final hostId = _hostId;
-    if (hostId == null) return const <TmuxWindow>[];
-    final sessions = _manager.state.sessions;
-    bool needsAttach(String bridgeId, String providerId) {
-      final tracked = sessions.where(
-        (session) =>
-            session.key.hostId == hostId &&
-            session.key.bridgeId == bridgeId &&
-            session.key.providerId == providerId,
-      );
-      if (tracked.isEmpty) return true;
-      if (tracked.any((session) => session.isLive)) return false;
-      final session = tracked.first;
-      return session.status == AcpConnectionStatus.detached &&
-          session.remoteWriter == null &&
-          session.detachReason == AcpDetachReason.connectionLost;
-    }
-
-    return [
-      for (final window in _windows)
-        if (window.nativeAcpBridgeId case final bridgeId?)
-          if (window.nativeAcpProviderId case final providerId?)
-            if (!_handled.contains((bridgeId, providerId)) &&
-                needsAttach(bridgeId, providerId))
-              window,
-    ];
+    if (hostId == null) return false;
+    final tracked = _manager.state.sessions.where(
+      (session) =>
+          session.key.hostId == hostId &&
+          session.key.bridgeId == bridgeId &&
+          session.key.providerId == providerId,
+    );
+    if (tracked.isEmpty) return true;
+    if (tracked.any((session) => session.isLive)) return false;
+    final session = tracked.first;
+    return session.status == AcpConnectionStatus.detached &&
+        session.remoteWriter == null &&
+        session.detachReason == AcpDetachReason.connectionLost;
   }
+
+  /// Native windows not tried yet that need an attach.
+  List<TmuxWindow> _candidates() => [
+    for (final window in _windows)
+      if (window.nativeAcpBridgeId case final bridgeId?)
+        if (window.nativeAcpProviderId case final providerId?)
+          if (!_handled.contains((bridgeId, providerId)) &&
+              _needsAttach(bridgeId, providerId))
+            window,
+  ];
 
   Future<void> _run(int generation) async {
     try {
@@ -281,8 +280,13 @@ class NativeAcpWindowPreloader {
     final acpSessionId = (bridgeSessionId?.isNotEmpty ?? false)
         ? bridgeSessionId!
         : tracked?.key.acpSessionId ?? recent?.acpSessionId;
-    // The app may have locked or gone to the background during the lookups.
+    // The app may have locked or gone to the background during the lookups,
+    // and the user may have opened or detached this window meanwhile.
     if (!_canPreload(_connectionId!)) return false;
+    if (!_needsAttach(bridgeId, providerId)) {
+      _handled.add(identity);
+      return true;
+    }
     _handled.add(identity);
     if (acpSessionId == null || acpSessionId.isEmpty) return true;
 

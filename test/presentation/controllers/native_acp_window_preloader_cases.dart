@@ -79,6 +79,18 @@ AcpSessionState _session(
   lastActivityAt: DateTime(2026, 11, 29),
 );
 
+class _GatedBridgesManager extends FakeAcpSessionManager {
+  _GatedBridgesManager() : super(isProUnlocked: true);
+
+  final bridgesGate = Completer<void>();
+
+  @override
+  Future<List<MonkeyMuxAcpBridgeMetadata>> listRemoteBridges(int hostId) async {
+    await bridgesGate.future;
+    return remoteBridges;
+  }
+}
+
 /// Registers tests for [NativeAcpWindowPreloader].
 void registerPresentationControllersNativeAcpWindowPreloaderTests() {
   group('native_acp_window_preloader', () {
@@ -351,6 +363,46 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
       ]);
       await pumpEventQueue();
       expect(manager.reconnects, isEmpty);
+    });
+
+    test('checks the window again after looking up its bridge', () async {
+      final gated = _GatedBridgesManager()..remoteBridges = [_bridge('a')];
+      addTearDown(gated.dispose);
+      final checked = NativeAcpWindowPreloader(
+        manager: gated,
+        canPreload: (_) => true,
+        autoApprovePermissions: () => true,
+        foregroundOpen: () => null,
+        waitForFrame: () async {},
+        pause: Duration.zero,
+        deviceLabel: () => 'iPhone',
+        diagnostics: const NoopDiagnosticsLogger(),
+      );
+      addTearDown(checked.dispose);
+      checked.update(
+        hostId: _hostId,
+        connectionId: 1,
+        windows: [_nativeWindow(1, 'a')],
+        fallbackWorkingDirectory: '/fallback',
+      );
+      await pumpEventQueue();
+
+      // While the lookup runs, the user opens the window and detaches it.
+      gated.emit(
+        AcpSessionManagerState(
+          sessions: [
+            _session(
+              'a',
+              status: AcpConnectionStatus.detached,
+              attached: false,
+              detachReason: AcpDetachReason.user,
+            ),
+          ],
+        ),
+      );
+      gated.bridgesGate.complete();
+      await pumpEventQueue();
+      expect(gated.reconnects, isEmpty);
     });
 
     test('starts nothing until it may, then resumes', () async {

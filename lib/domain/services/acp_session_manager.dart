@@ -500,6 +500,15 @@ class AcpSessionManager {
     AcpSessionLaunchFailed preemptedResult() =>
         AcpSessionLaunchFailed(key, background!.error);
     if (preempted()) return preemptedResult();
+    // Never undo a detach the user or the app lock asked for, even one that
+    // ran while this reconnect waited in the lane.
+    final detachReason = existing?.state.detachReason;
+    if (background != null &&
+        existing?.state.status == AcpConnectionStatus.detached &&
+        detachReason != null &&
+        detachReason != AcpDetachReason.connectionLost) {
+      return AcpSessionLaunchFailed(key, acpBackgroundReconnectSuperseded);
+    }
 
     final launch = await _resolveLaunch(
       providerId,
@@ -1285,7 +1294,7 @@ class AcpSessionManager {
     if (controller == null) return;
     await controller.closeRemoteSession();
     await _stopAll([key]);
-  }, supersedes: key.bridge);
+  }, adopts: key.bridge);
 
   /// Deletes the stored ACP session (when supported), stops the bridge, and
   /// removes the recent-session reference.
@@ -1296,7 +1305,7 @@ class AcpSessionManager {
     }
     await _stopAll([key]);
     await _recentSessions.remove(key);
-  }, supersedes: key.bridge);
+  }, adopts: key.bridge);
 
   /// Forks [key] into a new ACP session on the same bridge, when supported.
   ///
@@ -1530,7 +1539,7 @@ class AcpSessionManager {
       );
     }
     return result;
-  }, supersedes: key.bridge);
+  }, adopts: key.bridge);
 
   /// Loads persisted recent sessions.
   Future<List<AcpRecentSessionRef>> loadRecentSessions() =>
@@ -2444,13 +2453,17 @@ class AcpSessionManager {
   /// A foreground action first preempts every background reconnect, queued
   /// or running and not adopted, so a user's request never waits behind a
   /// speculative history load. A reconnect of the bridge it [supersedes]
-  /// (a detach, stop or close) is stopped even when adopted, and not tried
-  /// again. A [background] action preempts nothing.
+  /// (a detach or stop, which work on a parked session) is stopped even when
+  /// adopted, and not tried again. One of the bridge it [adopts] (a close,
+  /// delete or resume, which need the session's own connection) finishes
+  /// first. A [background] action preempts nothing.
   Future<T> _serialize<T>(
     Future<T> Function() action, {
     bool background = false,
     AcpBridgeKey? supersedes,
+    AcpBridgeKey? adopts,
   }) {
+    if (adopts != null) _adoptBackgroundReconnects(adopts);
     if (!background) {
       for (final reconnect in _backgroundReconnects.toList()) {
         reconnect.preempt(

@@ -2811,7 +2811,10 @@ void registerDomainServicesAcpSessionManagerTests() {
             final target = buildManagerWith(custom);
             final first = await start(target);
             final second = await start(target);
-            await target.detachSession(first);
+            await target.detachSession(
+              first,
+              reason: AcpDetachReason.connectionLost,
+            );
             // The bridge cannot replay what this view missed, so the reattach
             // loads the history again.
             custom.skippedHistoricalReplay = true;
@@ -2846,7 +2849,10 @@ void registerDomainServicesAcpSessionManagerTests() {
             isPro = true;
             final first = await startCopilot();
             final other = await startCopilot();
-            await manager.detachSession(first);
+            await manager.detachSession(
+              first,
+              reason: AcpDetachReason.connectionLost,
+            );
             final connectsBefore = connector.connectTakeOvers.length;
             final startGate = Completer<void>();
             connector.startGate = startGate.future;
@@ -2913,7 +2919,10 @@ void registerDomainServicesAcpSessionManagerTests() {
           );
           final target = buildManagerWith(custom);
           final first = await start(target);
-          await target.detachSession(first);
+          await target.detachSession(
+            first,
+            reason: AcpDetachReason.connectionLost,
+          );
           custom.skippedHistoricalReplay = true;
 
           final background = reconnect(target, first, background: true);
@@ -2980,6 +2989,60 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(parked.detachReason, AcpDetachReason.user);
           expect(parked.isLive, isFalse);
           expect(custom.stoppedBridges, isEmpty);
+        });
+
+        test('closing a window during its first background load waits for '
+            'it and closes the session', () async {
+          isPro = true;
+          final loadGate = Completer<void>();
+          addTearDown(() {
+            if (!loadGate.isCompleted) loadGate.complete();
+          });
+          final (restored, custom, first) = await restoredWithHeldLoad(
+            loadGate,
+          );
+          final background = reconnect(restored, first, background: true);
+          await _pump();
+
+          // Closing needs the session's own connection, so the load finishes.
+          final closing = restored.closeSession(first);
+          loadGate.complete();
+          expect(await background, isA<AcpSessionLaunchStarted>());
+          await closing;
+          expect(custom.servers[first.bridgeId]!.closedSessions, [
+            first.acpSessionId,
+          ]);
+          expect(custom.stoppedBridges, [first.bridgeId]);
+          expect(restored.state.byKeyValue(first.value), isNull);
+        });
+
+        test('a background reconnect leaves a session the user detached '
+            'alone', () async {
+          isPro = true;
+          final first = await startCopilot();
+          await manager.detachSession(first);
+          final connectsBefore = connector.connectTakeOvers.length;
+
+          expect(
+            await reconnect(manager, first, background: true),
+            isSuperseded(),
+          );
+          final parked = manager.state.byKeyValue(first.value)!;
+          expect(parked.status, AcpConnectionStatus.detached);
+          expect(parked.detachReason, AcpDetachReason.user);
+          expect(connector.connectTakeOvers.length, connectsBefore);
+
+          // A lost connection is the one a background reconnect undoes.
+          final second = await startCopilot();
+          await manager.detachSession(
+            second,
+            reason: AcpDetachReason.connectionLost,
+          );
+          expect(
+            await reconnect(manager, second, background: true),
+            isA<AcpSessionLaunchStarted>(),
+          );
+          expect(manager.state.byKeyValue(second.value)!.isLive, isTrue);
         });
 
         test('a window the user opened keeps loading when another window is '
@@ -3085,19 +3148,28 @@ void registerDomainServicesAcpSessionManagerTests() {
           );
           final target = buildManagerWith(custom);
           final first = await start(target);
-          await target.detachSession(first);
+          await target.detachSession(
+            first,
+            reason: AcpDetachReason.connectionLost,
+          );
           custom.skippedHistoricalReplay = true;
 
           final background = reconnect(target, first, background: true);
           await _pump();
           target.cancelBackgroundReconnects();
           expect(await background, isSuperseded());
-          expect(target.state.byKeyValue(first.value)!.isLive, isFalse);
+          final parked = target.state.byKeyValue(first.value)!;
+          expect(parked.isLive, isFalse);
+          expect(parked.detachReason, AcpDetachReason.authLock);
 
-          // A reconnect started afterwards is unaffected.
+          // Only the user reopens it after the lock.
           loadGate.complete();
           expect(
             await reconnect(target, first, background: true),
+            isSuperseded(),
+          );
+          expect(
+            await reconnect(target, first),
             isA<AcpSessionLaunchStarted>(),
           );
         });
@@ -3106,8 +3178,14 @@ void registerDomainServicesAcpSessionManagerTests() {
           isPro = true;
           final first = await startCopilot();
           final second = await startCopilot();
-          await manager.detachSession(first);
-          await manager.detachSession(second);
+          await manager.detachSession(
+            first,
+            reason: AcpDetachReason.connectionLost,
+          );
+          await manager.detachSession(
+            second,
+            reason: AcpDetachReason.connectionLost,
+          );
 
           final results = await Future.wait([
             reconnect(manager, first, background: true),
