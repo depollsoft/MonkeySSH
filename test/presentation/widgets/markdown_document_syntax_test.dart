@@ -82,6 +82,31 @@ void main() {
       ]);
     });
 
+    test('leaves Markdown between a leading rule and a divider alone', () {
+      const data =
+          '---\n\n# Introduction\n\n![Diagram](diagram.png)\n\n---\n\n'
+          '# Details';
+      expect(_blocks(data), [
+        'hr',
+        'h1["Introduction"]',
+        'p[img{src=diagram.png alt=Diagram}]',
+        'hr',
+        'h1["Details"]',
+      ]);
+      expect(parseMarkdownDocumentOutline(data).headings.map((h) => h.text), [
+        'Introduction',
+        'Details',
+      ]);
+    });
+
+    test('leaves a block that is not a YAML mapping alone', () {
+      expect(_blocks('---\nJust a sentence.\n---'), [
+        'hr',
+        'h2["Just a sentence."]',
+      ]);
+      expect(_blocks('---\n---\nBody'), ['hr', 'hr', 'p["Body"]']);
+    });
+
     test('leaves an unclosed leading rule alone', () {
       expect(_blocks('---\nJust text'), ['hr', 'p["Just text"]']);
     });
