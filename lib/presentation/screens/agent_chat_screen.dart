@@ -574,12 +574,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               title: 'couldn’t start ${failure.providerLabel}',
               message: switch (failure.returnedPromptCount) {
                 0 => failure.error.message,
+                // This view has no composer; starting again shows them in
+                // it.
                 1 =>
-                  '${failure.error.message} Your message is back in the '
-                      'composer to send once it starts.',
+                  '${failure.error.message} Your message wasn’t sent. It '
+                      'will be in the composer when you start again.',
                 _ =>
-                  '${failure.error.message} Your messages are back in the '
-                      'composer to send once it starts.',
+                  '${failure.error.message} Your messages weren’t sent. '
+                      'They will be in the composer when you start again.',
               },
               onRetry: _retryingSetup || signIn != null ? null : _retrySetup,
             ),

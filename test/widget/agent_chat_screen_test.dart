@@ -507,8 +507,8 @@ void main() {
       expect(find.text('couldn’t start Copilot CLI'), findsOneWidget);
       expect(
         find.text(
-          'The native agent process exited. Your message is back in the '
-          'composer to send once it starts.',
+          'The native agent process exited. Your message wasn’t sent. It '
+          'will be in the composer when you start again.',
         ),
         findsOneWidget,
       );
