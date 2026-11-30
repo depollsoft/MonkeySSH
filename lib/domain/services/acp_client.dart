@@ -51,6 +51,9 @@ final class AcpClient {
   final _mcpUiToolEvents = StreamController<McpUiToolEvent>.broadcast(
     sync: true,
   );
+  final _authStatusUpdates = StreamController<AcpAuthStatus>.broadcast(
+    sync: true,
+  );
   // Exactly one capability router answers provider-to-client requests. Keep a
   // small, bridge-bounded pre-listener queue because pending replay can arrive
   // as soon as the transport attaches, before that router has rebound. The
@@ -124,6 +127,9 @@ final class AcpClient {
 
   /// Opaque ids from `elicitation/complete` notifications.
   Stream<String> get elicitationCompletions => _elicitationCompletions.stream;
+
+  /// Unsolicited `auth/status_update` notifications (unstable).
+  Stream<AcpAuthStatus> get authStatusUpdates => _authStatusUpdates.stream;
 
   /// Proxied MCP UI tool lifecycle notifications (`monkeyssh/mcp_ui/tool_event`).
   Stream<McpUiToolEvent> get mcpUiToolEvents => _mcpUiToolEvents.stream;
@@ -212,6 +218,82 @@ final class AcpClient {
     );
   }
 
+  /// Reads the agent's sign-in state without changing it (unstable
+  /// `auth/status`, advertised as `auth.status`).
+  Future<AcpAuthStatus> authStatus({Duration? timeout}) async {
+    _requireCapability(
+      'auth/status',
+      _initialization?.agentCapabilities.auth.status ?? false,
+    );
+    final result = await connection.request(
+      'auth/status',
+      params: const <String, Object?>{},
+      timeout: timeout,
+    );
+    return AcpAuthStatus.fromJson(_requireObject(result));
+  }
+
+  /// Lists configurable LLM providers (unstable `providers/list`).
+  Future<List<AcpProviderInfo>> listProviders({Duration? timeout}) async {
+    _requireCapability(
+      'providers',
+      _initialization?.agentCapabilities.providers ?? false,
+    );
+    final result = _requireObject(
+      await connection.request(
+        'providers/list',
+        params: const <String, Object?>{},
+        timeout: timeout,
+      ),
+    );
+    return List<AcpProviderInfo>.unmodifiable([
+      for (final provider in AcpJson.objectList(
+        result['providers'],
+        AcpProviderInfo.fromJson,
+      ))
+        if (provider.providerId.isNotEmpty) provider,
+    ]);
+  }
+
+  /// Routes one provider through [baseUrl] (unstable `providers/set`).
+  ///
+  /// [headers] usually carry credentials; callers must never log them.
+  Future<void> setProvider({
+    required String providerId,
+    required String apiType,
+    required String baseUrl,
+    Map<String, String> headers = const <String, String>{},
+    Duration? timeout,
+  }) async {
+    _requireCapability(
+      'providers',
+      _initialization?.agentCapabilities.providers ?? false,
+    );
+    await connection.request(
+      'providers/set',
+      params: <String, Object?>{
+        'providerId': providerId,
+        'apiType': apiType,
+        'baseUrl': baseUrl,
+        if (headers.isNotEmpty) 'headers': headers,
+      },
+      timeout: timeout,
+    );
+  }
+
+  /// Turns one provider off (unstable `providers/disable`).
+  Future<void> disableProvider(String providerId, {Duration? timeout}) async {
+    _requireCapability(
+      'providers',
+      _initialization?.agentCapabilities.providers ?? false,
+    );
+    await connection.request(
+      'providers/disable',
+      params: <String, Object?>{'providerId': providerId},
+      timeout: timeout,
+    );
+  }
+
   AcpJsonMap? _appendInstructions(String? instructions) {
     if (instructions == null || instructions.trim().isEmpty) return null;
     _requireCapability(
@@ -226,10 +308,28 @@ final class AcpClient {
     };
   }
 
+  List<AcpJsonMap>? _initialConfigOptions(Map<String, Object> values) {
+    if (values.isEmpty) return null;
+    _requireCapability(
+      'session/options',
+      _initialization?.agentCapabilities.session.options ?? false,
+    );
+    return [
+      for (final MapEntry(:key, :value) in values.entries)
+        if (value is String || value is bool)
+          {
+            'configId': key,
+            if (value is bool) 'type': 'boolean',
+            'value': value,
+          },
+    ];
+  }
+
   /// Creates a new ACP session.
   Future<AcpSessionSetupResult> newSession({
     required String cwd,
     String? instructions,
+    Map<String, Object> initialConfigOptions = const <String, Object>{},
     List<String> additionalDirectories = const <String>[],
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
     AcpJsonMap meta = const <String, Object?>{},
@@ -238,6 +338,7 @@ final class AcpClient {
     'cwd': cwd,
     'mcpServers': mcpServers,
     'systemPrompt': ?_appendInstructions(instructions),
+    'configOptions': ?_initialConfigOptions(initialConfigOptions),
     if (additionalDirectories.isNotEmpty)
       'additionalDirectories': additionalDirectories,
     if (meta.isNotEmpty) '_meta': meta,
@@ -271,6 +372,7 @@ final class AcpClient {
     required String sessionId,
     required String cwd,
     String? instructions,
+    Map<String, Object> initialConfigOptions = const <String, Object>{},
     List<String> additionalDirectories = const <String>[],
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
     AcpJsonMap meta = const <String, Object?>{},
@@ -287,6 +389,7 @@ final class AcpClient {
         'cwd': cwd,
         'mcpServers': mcpServers,
         'systemPrompt': ?_appendInstructions(instructions),
+        'configOptions': ?_initialConfigOptions(initialConfigOptions),
         if (additionalDirectories.isNotEmpty)
           'additionalDirectories': additionalDirectories,
         if (meta.isNotEmpty) '_meta': meta,
@@ -301,6 +404,7 @@ final class AcpClient {
     required String sessionId,
     required String cwd,
     String? instructions,
+    Map<String, Object> initialConfigOptions = const <String, Object>{},
     List<String> additionalDirectories = const <String>[],
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
     AcpJsonMap meta = const <String, Object?>{},
@@ -317,6 +421,7 @@ final class AcpClient {
         'cwd': cwd,
         'mcpServers': mcpServers,
         'systemPrompt': ?_appendInstructions(instructions),
+        'configOptions': ?_initialConfigOptions(initialConfigOptions),
         if (additionalDirectories.isNotEmpty)
           'additionalDirectories': additionalDirectories,
         if (meta.isNotEmpty) '_meta': meta,
@@ -327,9 +432,14 @@ final class AcpClient {
   }
 
   /// Forks a session using the unstable ACP v1 extension.
+  ///
+  /// [cursorId] forks at an agent-reported cursor instead of the end of the
+  /// session; send only one whose latest `cursor_update` granted `fork`.
   Future<AcpSessionSetupResult> forkSession({
     required String sessionId,
     required String cwd,
+    String? cursorId,
+    Map<String, Object> initialConfigOptions = const <String, Object>{},
     List<String> additionalDirectories = const <String>[],
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
     AcpJsonMap meta = const <String, Object?>{},
@@ -342,6 +452,8 @@ final class AcpClient {
     return _sessionSetupRequest('session/fork', <String, Object?>{
       'sessionId': sessionId,
       'cwd': cwd,
+      'cursorId': ?cursorId,
+      'configOptions': ?_initialConfigOptions(initialConfigOptions),
       if (mcpServers.isNotEmpty) 'mcpServers': mcpServers,
       if (additionalDirectories.isNotEmpty)
         'additionalDirectories': additionalDirectories,
@@ -373,6 +485,77 @@ final class AcpClient {
       params: <String, Object?>{'sessionId': sessionId},
       timeout: timeout,
     );
+  }
+
+  /// Retitles a stored or active session (unstable `session/set_title`).
+  ///
+  /// Returns the title the agent stored, which may be normalized; show that
+  /// instead of [title].
+  Future<String> setSessionTitle(
+    String sessionId,
+    String title, {
+    Duration? timeout,
+  }) async {
+    _requireCapability(
+      'session/set_title',
+      _initialization?.agentCapabilities.session.title ?? false,
+    );
+    final result = _requireObject(
+      await connection.request(
+        'session/set_title',
+        params: <String, Object?>{'sessionId': sessionId, 'title': title},
+        timeout: timeout,
+      ),
+    );
+    return AcpJson.string(result, 'title') ?? title;
+  }
+
+  /// Reports whether the agent holds [sessionId] in memory, without side
+  /// effects (unstable `session/status`).
+  Future<AcpSessionStatus> sessionStatus(
+    String sessionId, {
+    Duration? timeout,
+  }) async {
+    _requireCapability(
+      'session/status',
+      _initialization?.agentCapabilities.session.status ?? false,
+    );
+    final result = _requireObject(
+      await connection.request(
+        'session/status',
+        params: <String, Object?>{'sessionId': sessionId},
+        timeout: timeout,
+      ),
+    );
+    return AcpSessionStatus.fromWire(AcpJson.string(result, 'status'));
+  }
+
+  /// Reads the options a session would start with, without creating or
+  /// resuming one (unstable `session/options`).
+  ///
+  /// Pass [sessionId] for a stored session's options, or neither id for a
+  /// new session in [cwd].
+  Future<AcpSessionOptions> sessionOptions({
+    required String cwd,
+    String? sessionId,
+    List<String> additionalDirectories = const <String>[],
+    Duration? timeout,
+  }) async {
+    _requireCapability(
+      'session/options',
+      _initialization?.agentCapabilities.session.options ?? false,
+    );
+    final result = await connection.request(
+      'session/options',
+      params: <String, Object?>{
+        'cwd': cwd,
+        'sessionId': ?sessionId,
+        if (additionalDirectories.isNotEmpty)
+          'additionalDirectories': additionalDirectories,
+      },
+      timeout: timeout,
+    );
+    return AcpSessionOptions.fromJson(_requireObject(result));
   }
 
   /// Sends a prompt turn. [onSent] runs once the transport has taken the
@@ -571,6 +754,7 @@ final class AcpClient {
     await _serverRequestCancellations.close();
     await _elicitationCompletions.close();
     await _mcpUiToolEvents.close();
+    await _authStatusUpdates.close();
   }
 
   Future<AcpSessionSetupResult> _sessionSetupRequest(
@@ -603,6 +787,12 @@ final class AcpClient {
             : AcpJson.identifier(params, 'elicitationId');
         if (elicitationId != null && elicitationId.isNotEmpty) {
           _emitRouterEvent(_ElicitationCompleted(elicitationId));
+        }
+        return;
+      case 'auth/status_update':
+        final params = AcpJson.object(notification.params);
+        if (params != null && params['state'] is String) {
+          _authStatusUpdates.add(AcpAuthStatus.fromJson(params));
         }
         return;
       case kMcpUiToolEventMethod:

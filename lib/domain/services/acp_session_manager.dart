@@ -4055,6 +4055,8 @@ class _SessionController {
                 : next.copyWith(title: title);
             _scheduleRecentPersistence();
           }
+        case AcpPromptSuggestionsUpdate():
+        case AcpCursorUpdate():
         case AcpContentChunkUpdate():
         case AcpToolCallUpdate():
         case AcpUnknownSessionUpdate():

@@ -14,6 +14,7 @@ final class _ServerTransport implements AcpTransport {
   bool closed = false;
   bool advertiseLoad = false;
   bool advertiseLogout = false;
+  bool advertiseExtras = false;
   bool holdLoad = false;
   Object? heldLoadRequestId;
 
@@ -52,13 +53,23 @@ final class _ServerTransport implements AcpTransport {
             'protocolVersion': 1,
             'agentCapabilities': {
               'loadSession': advertiseLoad,
-              if (advertiseLogout) 'auth': {'logout': <String, Object?>{}},
+              if (advertiseLogout || advertiseExtras)
+                'auth': {
+                  if (advertiseLogout) 'logout': <String, Object?>{},
+                  if (advertiseExtras) 'status': <String, Object?>{},
+                },
+              if (advertiseExtras) 'providers': <String, Object?>{},
               'sessionCapabilities': {
                 'list': <String, Object?>{},
                 'fork': <String, Object?>{},
                 'resume': <String, Object?>{},
                 'close': <String, Object?>{},
                 'delete': <String, Object?>{},
+                if (advertiseExtras) ...{
+                  'title': <String, Object?>{},
+                  'options': <String, Object?>{},
+                  'status': <String, Object?>{},
+                },
               },
             },
           },
@@ -99,6 +110,73 @@ final class _ServerTransport implements AcpTransport {
                     },
                   ],
                 },
+        });
+      case 'session/set_title':
+        final title = ((request['params'] as Map)['title'] as String).trim();
+        send({
+          'jsonrpc': '2.0',
+          'id': id,
+          'result': {'title': title},
+        });
+      case 'session/status':
+        send({
+          'jsonrpc': '2.0',
+          'id': id,
+          'result': {'status': 'evicted_later'},
+        });
+      case 'session/options':
+        send({
+          'jsonrpc': '2.0',
+          'id': id,
+          'result': {
+            'configOptions': [
+              {
+                'id': 'model',
+                'name': 'Model',
+                'type': 'select',
+                'currentValue': 'm1',
+                'options': [
+                  {'value': 'm1', 'name': 'M1'},
+                ],
+              },
+            ],
+          },
+        });
+      case 'auth/status':
+        send({
+          'jsonrpc': '2.0',
+          'id': id,
+          'result': {
+            'state': 'authenticated',
+            'accounts': [
+              {'label': 'Claude', 'active': true, 'email': 'a@example.com'},
+              {'label': ''},
+            ],
+          },
+        });
+      case 'providers/list':
+        send({
+          'jsonrpc': '2.0',
+          'id': id,
+          'result': {
+            'providers': [
+              {
+                'providerId': 'main',
+                'supported': ['anthropic', 'future_api'],
+                'required': true,
+                'current': {
+                  'apiType': 'anthropic',
+                  'baseUrl': 'https://api.example.com',
+                },
+              },
+              {
+                'providerId': 'backup',
+                'supported': ['openai'],
+                'required': false,
+                'current': null,
+              },
+            ],
+          },
         });
       default:
         send({'jsonrpc': '2.0', 'id': id, 'result': <String, Object?>{}});
@@ -385,5 +463,139 @@ void registerAcpClientTests() {
         await client.close();
       },
     );
+
+    test('gates unstable session and auth methods on capabilities', () async {
+      final transport = _ServerTransport();
+      final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+      await client.initialize();
+
+      await expectLater(
+        client.setSessionTitle('session-1', 'x'),
+        throwsA(isA<AcpUnsupportedCapabilityException>()),
+      );
+      await expectLater(
+        client.sessionStatus('session-1'),
+        throwsA(isA<AcpUnsupportedCapabilityException>()),
+      );
+      await expectLater(
+        client.sessionOptions(cwd: '/repo'),
+        throwsA(isA<AcpUnsupportedCapabilityException>()),
+      );
+      await expectLater(
+        client.authStatus(),
+        throwsA(isA<AcpUnsupportedCapabilityException>()),
+      );
+      await expectLater(
+        client.listProviders(),
+        throwsA(isA<AcpUnsupportedCapabilityException>()),
+      );
+      // Session setup checks capabilities synchronously, like session/load.
+      expect(
+        () => client.newSession(
+          cwd: '/repo',
+          initialConfigOptions: const {'model': 'm1'},
+        ),
+        throwsA(isA<AcpUnsupportedCapabilityException>()),
+      );
+      expect(transport.requests.map((request) => request['method']), [
+        'initialize',
+      ]);
+      await client.close();
+    });
+
+    test('sends unstable session, auth and provider requests', () async {
+      final transport = _ServerTransport()..advertiseExtras = true;
+      final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+      final initialization = await client.initialize();
+      final capabilities = initialization.agentCapabilities;
+      expect(capabilities.session.title, isTrue);
+      expect(capabilities.session.options, isTrue);
+      expect(capabilities.session.status, isTrue);
+      expect(capabilities.auth.status, isTrue);
+      expect(capabilities.providers, isTrue);
+
+      expect(
+        await client.setSessionTitle('session-1', '  Renamed  '),
+        'Renamed',
+      );
+      expect(await client.sessionStatus('session-1'), AcpSessionStatus.saved);
+      final options = await client.sessionOptions(
+        cwd: '/repo',
+        sessionId: 'session-1',
+      );
+      expect(options.configOptions.single.id, 'model');
+      final auth = await client.authStatus();
+      expect(auth.state, AcpAuthState.authenticated);
+      expect(auth.accounts.single.label, 'Claude');
+      expect(auth.accounts.single.active, isTrue);
+      final providers = await client.listProviders();
+      expect(providers.map((p) => p.providerId), ['main', 'backup']);
+      expect(providers.first.current?.baseUrl, 'https://api.example.com');
+      expect(providers.first.required, isTrue);
+      expect(providers.last.disabled, isTrue);
+      await client.setProvider(
+        providerId: 'main',
+        apiType: 'anthropic',
+        baseUrl: 'https://gateway.example.com',
+        headers: const {'Authorization': 'Bearer t'},
+      );
+      await client.disableProvider('backup');
+      await client.newSession(
+        cwd: '/repo',
+        initialConfigOptions: const {'model': 'm1', 'fast': true},
+      );
+      await client.forkSession(
+        sessionId: 'session-1',
+        cwd: '/repo',
+        cursorId: 'cursor-7',
+      );
+
+      Map<String, Object?> paramsOf(String method) =>
+          transport.requests.lastWhere(
+                (request) => request['method'] == method,
+              )['params']!
+              as Map<String, Object?>;
+      expect(paramsOf('session/set_title'), {
+        'sessionId': 'session-1',
+        'title': '  Renamed  ',
+      });
+      expect(paramsOf('session/options'), {
+        'cwd': '/repo',
+        'sessionId': 'session-1',
+      });
+      expect(paramsOf('providers/set'), {
+        'providerId': 'main',
+        'apiType': 'anthropic',
+        'baseUrl': 'https://gateway.example.com',
+        'headers': {'Authorization': 'Bearer t'},
+      });
+      expect(paramsOf('providers/disable'), {'providerId': 'backup'});
+      expect(paramsOf('session/new')['configOptions'], [
+        {'configId': 'model', 'value': 'm1'},
+        {'configId': 'fast', 'type': 'boolean', 'value': true},
+      ]);
+      expect(paramsOf('session/fork')['cursorId'], 'cursor-7');
+      expect(paramsOf('session/fork').containsKey('configOptions'), isFalse);
+      await client.close();
+    });
+
+    test('surfaces auth/status_update notifications', () async {
+      final transport = _ServerTransport();
+      final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+      final update = client.authStatusUpdates.first;
+      transport
+        ..send({
+          'jsonrpc': '2.0',
+          'method': 'auth/status_update',
+          'params': {'accounts': <Object?>[]},
+        })
+        ..send({
+          'jsonrpc': '2.0',
+          'method': 'auth/status_update',
+          'params': {'state': 'something_new'},
+        });
+      expect((await update).state, AcpAuthState.unknown);
+      await client.close();
+    });
   });
 }

@@ -1247,6 +1247,8 @@ class AcpTimelineBuilder {
       case AcpConfigOptionsUpdate():
       case AcpSessionInfoUpdate():
       case AcpUsageUpdate():
+      case AcpPromptSuggestionsUpdate():
+      case AcpCursorUpdate():
       case AcpUnknownSessionUpdate():
         return null;
     }
