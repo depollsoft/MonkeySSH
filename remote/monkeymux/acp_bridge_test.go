@@ -614,9 +614,11 @@ func TestAcpAdaptiveReplayPolicy(t *testing.T) {
 		replayBytes           int
 		replayIncomplete      bool
 		containsClientRequest bool
+		transcriptTail        bool
 		want                  string
 	}{
 		{name: "short complete replay stays direct", mode: "adaptive", replayBytes: acpAdaptiveReplayMaxBytes, want: "direct"},
+		{name: "transcript tail client takes the tail", mode: "adaptive", transcriptTail: true, want: "pending"},
 		{name: "large replay becomes pending-only", mode: "adaptive", replayBytes: acpAdaptiveReplayMaxBytes + 1, want: "pending"},
 		{name: "incomplete replay becomes pending-only", mode: "adaptive", replayIncomplete: true, want: "pending"},
 		{name: "historical client request becomes pending-only", mode: "adaptive", containsClientRequest: true, want: "pending"},
@@ -627,6 +629,9 @@ func TestAcpAdaptiveReplayPolicy(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			hello := acpWireMessage{ReplayMode: test.mode, LastAck: test.lastAck}
+			if test.transcriptTail {
+				hello.Capabilities = []string{"transcript_tail"}
+			}
 			got := replayModeForAttach(
 				hello,
 				test.replayBytes,
