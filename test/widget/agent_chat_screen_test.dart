@@ -493,13 +493,26 @@ void main() {
           message: 'The native agent process exited.',
         ),
         providerLabel: 'Copilot CLI',
+        returnedPromptCount: 1,
       );
+      // What was queued during setup comes back to the composer.
+      manager.returnedPrompts[setupKey.value] = [
+        const [AcpTextContent('sent during setup')],
+      ];
       manager.emit(AcpSessionManagerState());
+      manager.returnedRevision.value++;
       await pumpSetup(tester);
 
       expect(exits, 0);
       expect(find.text('couldn’t start Copilot CLI'), findsOneWidget);
-      expect(find.text('The native agent process exited.'), findsOneWidget);
+      expect(
+        find.text(
+          'The native agent process exited. Your message is back in the '
+          'composer to send once it starts.',
+        ),
+        findsOneWidget,
+      );
+      expect(manager.returnedPrompts, isEmpty);
 
       await tester.tap(find.text('Retry'));
       await pumpSetup(tester);
@@ -507,7 +520,7 @@ void main() {
       expect(manager.retriedSetups, [setupKey]);
       expect(rekeyed, [(setupKey, retryKey)]);
       expect(find.text('couldn’t start Copilot CLI'), findsNothing);
-      expect(find.text('keep this'), findsOneWidget);
+      expect(find.text('sent during setup\n\nkeep this'), findsOneWidget);
     });
 
     testWidgets('returns to the terminal when setup ends without a session', (

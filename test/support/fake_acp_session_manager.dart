@@ -98,6 +98,26 @@ class FakeAcpSessionManager extends AcpSessionManager {
   final List<String> selected = <String>[];
   final List<({int hostId, String providerId, String cwd})> starts = [];
 
+  /// Handed out by [takeReturnedPrompts], by session key value.
+  final Map<String, List<List<AcpContentBlock>>> returnedPrompts =
+      <String, List<List<AcpContentBlock>>>{};
+
+  /// Bump after changing [returnedPrompts].
+  final ValueNotifier<int> returnedRevision = ValueNotifier<int>(0);
+
+  @override
+  ValueListenable<int> get returnedPromptsRevision => returnedRevision;
+
+  @override
+  List<List<AcpContentBlock>> takeReturnedPrompts(AcpSessionKey key) =>
+      returnedPrompts.remove(key.value) ?? const <List<AcpContentBlock>>[];
+
+  @override
+  void restoreReturnedPrompts(
+    AcpSessionKey key,
+    List<List<AcpContentBlock>> prompts,
+  ) => returnedPrompts.putIfAbsent(key.value, () => []).insertAll(0, prompts);
+
   /// Answered by [setupFailure], by session key value.
   final Map<String, AcpSetupFailure> setupFailures =
       <String, AcpSetupFailure>{};

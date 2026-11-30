@@ -853,9 +853,9 @@ class AcpComposerController extends ChangeNotifier {
     } on Object catch (error) {
       // A prompt that reached the agent keeps running after another device
       // takes the chat; restoring it would invite sending it twice. One
-      // queued during a setup that failed is kept for the setup's retry.
+      // queued during a setup that failed comes back through the chat.
       if (_disposed ||
-          error is AcpPromptHeldForRetryException ||
+          error is AcpPromptReturnedException ||
           (error is AcpInputHeldElsewhereException && error.delivered)) {
         return;
       }

@@ -359,6 +359,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       controller: _composer,
       store: ref.read(acpComposerDraftStoreProvider),
     )..start();
+    // Messages handed back by a failed setup go into the composer as soon
+    // as it can take them: now, after a send it is preparing, or later.
+    _composer.addListener(_takeReturnedPrompts);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _takeReturnedPrompts());
     if (_key.acpSessionId.isEmpty) {
       final named = _sessionIn(manager.state);
       if (named == null) {
@@ -464,19 +468,22 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   /// Puts prompts the session could not run back in the composer, as text,
   /// so nothing typed is lost.
   void _takeReturnedPrompts() {
-    final returned = ref
-        .read(acpSessionManagerProvider)
-        .takeReturnedPrompts(_key);
+    if (!mounted || !_composer.isEditable) return;
+    final manager = ref.read(acpSessionManagerProvider);
+    final key = _key;
+    final returned = manager.takeReturnedPrompts(key);
     if (returned.isEmpty) return;
     final text = [
       for (final content in returned)
         content.whereType<AcpTextContent>().map((block) => block.text).join(),
     ].where((prompt) => prompt.trim().isNotEmpty).join('\n\n');
     if (text.isEmpty) return;
-    _composer.restoreDraft(
+    final restored = _composer.restoreDraft(
       AcpComposerDraftSnapshot(text: text, caret: text.length),
       notice: const AcpRestoredDraftNotice(fromEarlierRun: false),
     );
+    // A send being prepared locks the draft; try again once it is done.
+    if (!restored) manager.restoreReturnedPrompts(key, returned);
   }
 
   /// Shows [next] in this view from now on, carrying the draft over.
@@ -549,14 +556,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           children: [
             BrandErrorState(
               title: 'couldn’t start ${failure.providerLabel}',
-              message: switch (failure.heldPromptCount) {
+              message: switch (failure.returnedPromptCount) {
                 0 => failure.error.message,
                 1 =>
-                  '${failure.error.message} Your queued message runs once '
-                      'it starts.',
+                  '${failure.error.message} Your message is back in the '
+                      'composer to send once it starts.',
                 _ =>
-                  '${failure.error.message} Your queued messages run once '
-                      'it starts.',
+                  '${failure.error.message} Your messages are back in the '
+                      'composer to send once it starts.',
               },
               onRetry: _retryingSetup || signIn != null ? null : _retrySetup,
             ),
@@ -655,6 +662,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   void dispose() {
     _openChats.remove(_key, _isOnScreen);
     _returnedPrompts.removeListener(_takeReturnedPrompts);
+    _composer.removeListener(_takeReturnedPrompts);
     // A server-driven window switch can remove this chat underneath its routes.
     // The navigator can be torn down in the same frame.
     if (_subagentRoutes.isNotEmpty) {

@@ -948,8 +948,8 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(gatedConnector.stoppedBridges, [key.bridgeId]);
       });
 
-      test('keeps a queued prompt when setup fails and runs it after a '
-          'retry', () async {
+      test('hands a queued prompt back to the chat when setup fails, and '
+          'retries without sending it', () async {
         var servers = 0;
         newSessionGates = <String, Completer<void>>{};
         gatedConnector = _FakeConnector(
@@ -963,23 +963,29 @@ void registerDomainServicesAcpSessionManagerTests() {
         published = <AcpSessionKey>[];
         final launching = await launchUntilPublished();
         final provisional = published.single;
-        final held = expectLater(
+        final returned = expectLater(
           gatedManager.prompt(provisional, const [
-            AcpTextContent('run me later'),
+            AcpTextContent('send me again'),
           ]),
-          throwsA(isA<AcpPromptHeldForRetryException>()),
+          throwsA(isA<AcpPromptReturnedException>()),
         );
 
         answerNewSession(provisional);
         expect(await launching, isA<AcpSessionLaunchFailed>());
-        await held;
+        await returned;
         expect(gatedManager.state.sessions, isEmpty);
         expect(gatedConnector.stoppedBridges, [provisional.bridgeId]);
         expect(
           gatedConnector.servers[provisional.bridgeId]!.methods,
           isNot(contains('session/prompt')),
         );
-        expect(gatedManager.setupFailure(provisional)!.heldPromptCount, 1);
+        expect(gatedManager.setupFailure(provisional)!.returnedPromptCount, 1);
+        final handedBack = gatedManager.takeReturnedPrompts(provisional);
+        expect(
+          (handedBack.single.single as AcpTextContent).text,
+          'send me again',
+        );
+        expect(gatedManager.takeReturnedPrompts(provisional), isEmpty);
 
         final retrying = gatedManager.retrySetup(
           provisional,
@@ -988,9 +994,10 @@ void registerDomainServicesAcpSessionManagerTests() {
         await waitFor(() => published.length == 2);
         answerNewSession(published.last);
         final key = ((await retrying) as AcpSessionLaunchStarted).key;
-        final server = gatedConnector.servers[key.bridgeId]!;
-        await waitFor(() => server.promptSessionIds.isNotEmpty);
-        expect(server.promptSessionIds, [key.acpSessionId]);
+        await _pump();
+        // The user sends it again from the composer; nothing is replayed.
+        expect(gatedConnector.servers[key.bridgeId]!.promptSessionIds, isEmpty);
+        expect(gatedManager.setupFailure(provisional), isNull);
       });
 
       test('does not remember the setup key as the last selection', () async {
@@ -1322,8 +1329,8 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(reopened.bridgeId, isNot(detached.bridgeId));
         });
 
-        test('a prompt held for a failed reopen runs once the session '
-            'reopens another way', () async {
+        test('a failed reopen hands its prompt back and clears once the '
+            'session reopens another way', () async {
           var rejectNext = false;
           final shared = _FakeConnector(
             serverFactory: (_, _) {
@@ -1348,12 +1355,13 @@ void registerDomainServicesAcpSessionManagerTests() {
               target.prompt(published, const [
                 AcpTextContent('after the reopen'),
               ]),
-              throwsA(isA<AcpPromptHeldForRetryException>()),
+              throwsA(isA<AcpPromptReturnedException>()),
             ),
           );
           expect(failed, isA<AcpSessionLaunchFailed>());
           await held;
-          expect(target.setupFailure(key)!.heldPromptCount, 1);
+          expect(target.setupFailure(key)!.returnedPromptCount, 1);
+          expect(target.takeReturnedPrompts(key), hasLength(1));
 
           final reopened = await target.reconnectSession(
             hostId: 1,
@@ -1364,9 +1372,8 @@ void registerDomainServicesAcpSessionManagerTests() {
           );
           expect(reopened, isA<AcpSessionLaunchStarted>());
           expect(target.setupFailure(key), isNull);
-          final server = shared.servers[key.bridgeId]!;
-          await waitFor(() => server.promptSessionIds.isNotEmpty);
-          expect(server.promptSessionIds, [key.acpSessionId]);
+          await _pump();
+          expect(shared.servers[key.bridgeId]!.promptSessionIds, isEmpty);
         });
 
         test('a reconnect queued behind a stop of its bridge looks the '

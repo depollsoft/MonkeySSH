@@ -111,14 +111,15 @@ final class AcpSetupFailure {
     required this.error,
     required this.providerLabel,
     this.terminalAuthentication,
-    this.heldPromptCount = 0,
+    this.returnedPromptCount = 0,
   });
 
   /// Safe failure description.
   final AcpSessionError error;
 
-  /// Prompts sent while it was set up, kept to run once it starts again.
-  final int heldPromptCount;
+  /// Prompts sent while it was set up. They were never sent to the agent,
+  /// and are handed back to the chat's composer ([takeReturnedPrompts]).
+  final int returnedPromptCount;
 
   /// Label of the agent that failed to start.
   final String providerLabel;
@@ -850,7 +851,7 @@ class AcpSessionManager {
           } else {
             _emit();
           }
-          if (!existing.isHeldElsewhere) _resolveSetupFailure(key.value, key);
+          if (!existing.isHeldElsewhere) _resolveSetupFailure(key.value);
           if (selectOnSuccess && !existing.isHeldElsewhere) {
             await _recordRecent(existing.state);
           }
@@ -978,15 +979,13 @@ class AcpSessionManager {
         chooseAuthentication: chooseAuthentication,
         replace: replace,
         onSessionPublished: (next) {
-          _resolveSetupFailure(key.value, next);
+          _resolveSetupFailure(key.value);
           _notifyPublished(onSessionPublished, next);
         },
       );
       // A start that was never published, such as reattaching a session
       // still running, ends the failure too.
-      if (result case AcpSessionLaunchStarted(key: final startedKey)) {
-        _resolveSetupFailure(key.value, startedKey);
-      }
+      if (result is AcpSessionLaunchStarted) _resolveSetupFailure(key.value);
       return result;
     } finally {
       failed.retrying = false;
@@ -994,40 +993,27 @@ class AcpSessionManager {
   }
 
   /// The session whose setup failed under [failedKeyValue] has a session
-  /// again under [key]: the prompts queued for it run there, and the failure
-  /// is gone.
-  void _resolveSetupFailure(String failedKeyValue, AcpSessionKey key) {
-    final failed = _setupFailures.remove(failedKeyValue);
-    if (failed == null) return;
-    final held = failed.heldPrompts;
-    failed.heldPrompts = const <List<AcpContentBlock>>[];
-    for (final content in held) {
-      unawaited(
-        prompt(key, content).then<void>(
-          (_) {},
-          onError: (Object error) {
-            // Never run after all, for instance because another device took
-            // the session: hand it back to the chat to send again.
-            final notRun =
-                error is AcpPromptNotSentException ||
-                error is AcpPromptHeldForRetryException ||
-                (error is AcpInputHeldElsewhereException && !error.delivered);
-            if (!notRun || _disposed) return;
-            _returnedPrompts.putIfAbsent(key.value, () => []).add(content);
-            _returnedPromptsRevision.value++;
-          },
-        ),
-      );
-    }
-  }
+  /// again: the failure is gone.
+  void _resolveSetupFailure(String failedKeyValue) =>
+      _setupFailures.remove(failedKeyValue);
 
-  /// Changes when a prompt is handed back for [takeReturnedPrompts].
+  /// Changes when prompts are handed back for [takeReturnedPrompts].
   ValueListenable<int> get returnedPromptsRevision => _returnedPromptsRevision;
 
-  /// Prompts queued for a session that will not run them, for its chat to
-  /// put back in the composer. Each is returned once.
+  /// Prompts queued while the session under [key] was being set up, whose
+  /// setup then failed. None of them reached the agent; its chat puts them
+  /// back in the composer. Each is returned once.
   List<List<AcpContentBlock>> takeReturnedPrompts(AcpSessionKey key) =>
       _returnedPrompts.remove(key.value) ?? const <List<AcpContentBlock>>[];
+
+  /// Gives back prompts a chat took but could not put in its composer yet.
+  void restoreReturnedPrompts(
+    AcpSessionKey key,
+    List<List<AcpContentBlock>> prompts,
+  ) {
+    if (prompts.isEmpty || _disposed) return;
+    _returnedPrompts.putIfAbsent(key.value, () => []).insertAll(0, prompts);
+  }
 
   /// Sends a prompt turn on [key], snapshotting [content] atomically.
   Future<AcpPromptResult> prompt(
@@ -1776,7 +1762,7 @@ class AcpSessionManager {
     // go through the lifecycle queue, so one sent during the awaits below
     // would start a turn the handoff then cuts off.
     current._replacementSessionId = acpSessionId;
-    final selectionBaseline = _selectedKeyValue;
+    final selectionBaseline = (value: _selectedKeyValue);
     // The load runs outside the queue; operations on this bridge wait for it.
     final pending = () async {
       AcpSessionLaunchResult result;
@@ -2056,7 +2042,7 @@ class AcpSessionManager {
     bool loadStoredSession = false,
     ValueChanged<AcpSessionKey>? onSessionPublished,
     _SlotReservation? reservation,
-    String? selectionBaseline,
+    ({String? value})? selectionBaseline,
   }) async {
     final bridgeKey = AcpBridgeKey(
       host: AcpHostKey(hostId),
@@ -2099,7 +2085,9 @@ class AcpSessionManager {
 
     final selectedKeyBeforeProvisional = _selectedKeyValue;
     // What was selected when the operation began; a later choice stands.
-    final selectedAtStart = selectionBaseline ?? selectedKeyBeforeProvisional;
+    final selectedAtStart = selectionBaseline == null
+        ? selectedKeyBeforeProvisional
+        : selectionBaseline.value;
     final replacedKeyValue = replacing?.state.key.value;
     String? provisionalKeyValue;
 
@@ -2203,7 +2191,18 @@ class AcpSessionManager {
               (onSessionPublished != null && reattachedId != null))) {
         return;
       }
-      final held = controller._takeQueuedPromptsForRetry();
+      // Nothing queued during setup reached the agent: it goes back to the
+      // chat's composer, to send again once the session starts.
+      final returned = controller._takeQueuedPromptsBack();
+      if (returned.isNotEmpty) {
+        _returnedPrompts
+          ..remove(value)
+          ..[value] = returned;
+        while (_returnedPrompts.length > _maxSetupFailures) {
+          _returnedPrompts.remove(_returnedPrompts.keys.first);
+        }
+        _returnedPromptsRevision.value++;
+      }
       _setupFailures
         ..remove(value)
         ..[value] = _FailedSetup(
@@ -2211,7 +2210,7 @@ class AcpSessionManager {
             error: error,
             providerLabel: launch.label,
             terminalAuthentication: terminalAuthentication,
-            heldPromptCount: held.length,
+            returnedPromptCount: returned.length,
           ),
           restart: startedBridge
               ? ({
@@ -2248,7 +2247,6 @@ class AcpSessionManager {
                   onSessionPublished: onSessionPublished,
                 ),
           existingSessionId: existingSessionId,
-          heldPrompts: held,
         );
       while (_setupFailures.length > _maxSetupFailures) {
         _setupFailures.remove(_setupFailures.keys.first);
@@ -2289,7 +2287,7 @@ class AcpSessionManager {
         }
         // It has a session again: what was queued for a failed setup of it
         // runs now.
-        _resolveSetupFailure(previousPublishedKey ?? key.value, key);
+        _resolveSetupFailure(previousPublishedKey ?? key.value);
         if (selectOnSuccess) await _recordRecent(controller.state);
         _diagnostics.info(
           'acp.manager',
@@ -3064,21 +3062,17 @@ typedef _SetupRestart = Future<AcpSessionLaunchResult> Function({
   required ValueChanged<AcpSessionKey>? onSessionPublished,
 });
 
-/// A failed setup, how to start it again, and the prompts queued for it.
+/// A failed setup and how to start it again.
 final class _FailedSetup {
   _FailedSetup({
     required this.failure,
     required this.restart,
     required this.existingSessionId,
-    required this.heldPrompts,
   });
 
   final AcpSetupFailure failure;
   final _SetupRestart restart;
   final String? existingSessionId;
-
-  /// Prompts sent while it was set up; they run once it starts again.
-  List<List<AcpContentBlock>> heldPrompts;
   bool retrying = false;
 }
 
@@ -3276,14 +3270,14 @@ class AcpPromptNotSentException implements Exception {
 }
 
 /// Raised for a prompt queued while its session was being set up, when that
-/// setup failed. The prompt is kept, and runs if the setup is tried again
-/// with [AcpSessionManager.retrySetup].
-class AcpPromptHeldForRetryException implements Exception {
-  /// Creates a held-for-retry outcome.
-  const AcpPromptHeldForRetryException();
+/// setup failed. It never reached the agent, and its chat puts it back in
+/// the composer ([AcpSessionManager.takeReturnedPrompts]).
+class AcpPromptReturnedException implements Exception {
+  /// Creates a returned-prompt outcome.
+  const AcpPromptReturnedException();
 
   @override
-  String toString() => 'The prompt waits for its session to start again.';
+  String toString() => 'The prompt went back to the composer.';
 }
 
 /// Raised when the agent fails a prompt after it had started on it: tool
@@ -5982,16 +5976,16 @@ class _SessionController {
     );
   }
 
-  /// Takes the prompts still queued, for a setup tried again later, and
-  /// tells their senders they are kept.
-  List<List<AcpContentBlock>> _takeQueuedPromptsForRetry() {
+  /// Takes the prompts still queued, none of which reached the agent, and
+  /// tells their senders they went back to the composer.
+  List<List<AcpContentBlock>> _takeQueuedPromptsBack() {
     final held = <List<AcpContentBlock>>[];
     while (_promptQueue.isNotEmpty) {
       final queued = _promptQueue.removeFirst();
       _queuedPromptBytes -= queued.encodedBytes;
       held.add(queued.content);
       if (!queued.completer.isCompleted) {
-        queued.completer.completeError(const AcpPromptHeldForRetryException());
+        queued.completer.completeError(const AcpPromptReturnedException());
       }
     }
     return held;
