@@ -3,6 +3,8 @@ import 'package:html/parser.dart' as html_parser;
 import 'package:markdown/markdown.dart' as md;
 import 'package:material_ui/material_ui.dart';
 
+import 'markdown_front_matter_syntax.dart';
+
 /// Tag of the block that holds what one HTML block converted to.
 ///
 /// The document view registers a block builder for it, so its children lay
@@ -137,6 +139,7 @@ createMarkdownDocumentSyntaxes({VoidCallback? onParseStart}) {
   return (
     block: [
       if (onParseStart != null) _ParseStartSyntax(onParseStart),
+      const MarkdownFrontMatterSyntax(),
       const _MarkdownDocumentHtmlBlockSyntax(converter),
       const _MarkdownDocumentAlertSyntax(),
     ],

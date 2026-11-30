@@ -410,6 +410,53 @@ void main() {
     expect(find.byType(AcpInlineImage), findsOneWidget);
   });
 
+  double? fontSizeOf(WidgetTester tester, String text) {
+    final widget = tester.widget<SelectableText>(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is SelectableText &&
+            (widget.textSpan?.toPlainText().contains(text) ?? false),
+      ),
+    );
+    return leafSpans(widget.textSpan!)
+        .firstWhere((span) => span.text!.contains(text))
+        .style
+        ?.fontSize;
+  }
+
+  testWidgets('reads --- under a paragraph as a divider, not a heading', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      wrap(const AcpMarkdown(data: 'Keep it short.\n---\nNext part.')),
+    );
+    await tester.pump();
+
+    final styleSheet = tester
+        .widget<MarkdownBody>(find.byType(MarkdownBody))
+        .styleSheet!;
+    expect(fontSizeOf(tester, 'Keep it short.'), styleSheet.p!.fontSize);
+    expect(fontSizeOf(tester, 'Next part.'), styleSheet.p!.fontSize);
+    expect(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is Container &&
+            widget.decoration == styleSheet.horizontalRuleDecoration,
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('keeps === setext headings', (tester) async {
+    await tester.pumpWidget(wrap(const AcpMarkdown(data: 'Title\n===')));
+    await tester.pump();
+
+    final styleSheet = tester
+        .widget<MarkdownBody>(find.byType(MarkdownBody))
+        .styleSheet!;
+    expect(fontSizeOf(tester, 'Title'), styleSheet.h1!.fontSize);
+  });
+
   test('buildAcpHighlightSpans is resilient to bad input', () {
     final spans = buildAcpHighlightSpans(
       'plain text',

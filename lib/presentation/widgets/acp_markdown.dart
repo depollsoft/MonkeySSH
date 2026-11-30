@@ -208,6 +208,12 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
       selectable: true,
       styleSheet: styleSheet,
       softLineBreak: true,
+      // CommonMark makes a paragraph followed by `---` a setext heading, so
+      // agent prose that closes a section with a divider rendered as a large
+      // bold heading. Agents mean a divider there; custom syntaxes run before
+      // the stock ones, so the rule ends the paragraph before the setext rule
+      // sees the line. `===` headings are unchanged.
+      blockSyntaxes: const [md.HorizontalRuleSyntax()],
       inlineSyntaxes: [if (widget.onTapLink != null) AcpMarkdownPathSyntax()],
       onTapLink: _onTapLink,
       imageBuilder: _buildImage,
