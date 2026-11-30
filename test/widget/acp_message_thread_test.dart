@@ -23,7 +23,6 @@ import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
 import 'package:monkeyssh/presentation/widgets/viewport_end_anchored_scroll_physics.dart';
 
 import '../helpers/tap_selectable_text.dart';
-import '../helpers/tooltip_finder.dart';
 
 // A tiny valid 1x1 PNG.
 final _pngBytes = Uint8List.fromList([
@@ -1808,7 +1807,7 @@ void main() {
     await tester.pump();
 
     expect(find.text('queued'), findsOneWidget);
-    expect(findTooltip('Steer now'), findsNothing);
+    expect(find.text('Steer now'), findsNothing);
     final semantics = tester.getSemantics(find.byType(AcpUserPromptView));
     expect(semantics.label, contains('Your message, queued'));
   });
@@ -1834,14 +1833,21 @@ void main() {
         ),
       ),
     );
-    final button = findTooltip('Steer now');
-    expect(find.text('Steer now'), findsNothing);
+    final button = find.widgetWithText(TextButton, 'Steer now');
     expect(button, findsOneWidget);
-    expect(tester.getSize(button), const Size.square(44));
-    await tester.longPress(button);
-    await tester.pumpAndSettle();
-    expect(find.text('Steer now'), findsOneWidget);
-    expect(steered, isNull);
+    expect(tester.getSize(button).height, greaterThanOrEqualTo(44));
+    final prompt = find.widgetWithText(AcpUserPromptView, 'Steer now');
+    final header = find.descendant(
+      of: prompt,
+      matching: find.byType(OverflowBar),
+    );
+    final card = tester.getRect(prompt);
+    final inset = tester.getRect(header).left - card.left;
+    expect(tester.getRect(button).right, card.right - inset);
+    expect(
+      tester.getCenter(find.text('queued')).dy,
+      tester.getCenter(button).dy,
+    );
     await tester.tap(button);
     expect(steered, 'local-2');
     await tester.pumpWidget(
