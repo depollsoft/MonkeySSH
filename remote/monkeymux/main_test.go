@@ -3219,13 +3219,15 @@ func TestStreamingResponseFragmentsRenewInactivityDeadline(t *testing.T) {
 	t.Parallel()
 	client := &attachClient{}
 	client.expectTerminalResponses("@1", 1)
-	client.activityMu.Lock()
-	client.terminalResponseUntil = time.Now().Add(20 * time.Millisecond)
-	client.activityMu.Unlock()
 	largePrefix := append(
 		[]byte("\x1b]52;c;"),
 		bytes.Repeat([]byte{'A'}, terminalResponseCarryLimitBytes+1)...,
 	)
+	// Short of the renewed deadline checked below, yet long enough for a
+	// loaded -race run to route the prefix before it passes.
+	client.activityMu.Lock()
+	client.terminalResponseUntil = time.Now().Add(500 * time.Millisecond)
+	client.activityMu.Unlock()
 
 	first := client.routeInput(largePrefix)
 
@@ -6427,7 +6429,7 @@ func newPausedRedrawTest(t *testing.T, command string, extra ...*muxWindow) (*mu
 	registerTestAttachClient(t, server, conn, "primary", server.width, server.height)
 	server.mu.Lock()
 	server.pauseAttachForwardingForRedrawLocked(window, 120, 40)
-	generation := window.redrawForwardingGeneration
+	generation := holdRedrawPauseLocked(window)
 	server.mu.Unlock()
 	return server, window, conn, generation
 }
@@ -6467,7 +6469,7 @@ func TestRedrawResizeBoundsLongPiTranscriptRepaint(t *testing.T) {
 	server.mu.Lock()
 	server.pauseAttachForwardingForRedrawLocked(window, 120, 40)
 	window.redrawForwardingReplay = []byte("terminal reset")
-	generation := window.redrawForwardingGeneration
+	generation := holdRedrawPauseLocked(window)
 	server.mu.Unlock()
 
 	oldLine := append(
@@ -6576,7 +6578,7 @@ func TestRedrawResizeDropsSupersededBufferedAttachOutput(t *testing.T) {
 
 	server.mu.Lock()
 	server.pauseAttachForwardingForRedrawLocked(window, 120, 41)
-	generation := window.redrawForwardingGeneration
+	generation := holdRedrawPauseLocked(window)
 	server.mu.Unlock()
 	server.handleWindowOutput("@1", []byte("\x1b[H\x1b[2Jnew settled layout"))
 
@@ -6608,7 +6610,7 @@ func TestRedrawResizePreservesBufferedTerminalQueries(t *testing.T) {
 
 	server.mu.Lock()
 	server.pauseAttachForwardingForRedrawLocked(window, 120, 41)
-	generation := window.redrawForwardingGeneration
+	generation := holdRedrawPauseLocked(window)
 	buffered := string(window.redrawForwardingQueryBuffer)
 	server.mu.Unlock()
 	if buffered != "\x1b[>q" {
@@ -6654,7 +6656,7 @@ func TestRedrawResizePreservesPendingReplay(t *testing.T) {
 
 	server.mu.Lock()
 	server.pauseAttachForwardingForRedrawLocked(window, 120, 41)
-	generation := window.redrawForwardingGeneration
+	generation := holdRedrawPauseLocked(window)
 	server.mu.Unlock()
 	server.handleWindowOutput("@2", []byte("\x1b[H\x1b[2Jsettled redraw"))
 

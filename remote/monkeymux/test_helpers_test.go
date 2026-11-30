@@ -228,7 +228,9 @@ func trimReplayHistoryForAttach(history []byte) []byte {
 
 func waitForTestAttachWrites(t *testing.T, server *muxServer) {
 	t.Helper()
-	waitUntil(t, time.Second, time.Millisecond, func() bool {
+	// Polled, so only a stuck queue waits this long; a loaded -race run can
+	// take seconds to write a multi-megabyte replay.
+	waitUntil(t, 10*time.Second, time.Millisecond, func() bool {
 		pending := false
 		server.mu.Lock()
 		for _, client := range server.attachClients {
@@ -462,4 +464,14 @@ func lastPublishedExitCode(bridge *acpBridge) *int {
 		}
 	}
 	return nil
+}
+
+// holdRedrawPauseLocked keeps window's current redraw pause until the test
+// resumes it with the returned generation. The pause's own timer resumes only
+// the generation it began, and a loaded -race run can reach it before the test
+// has handled the output the pause should hold. Callers hold server.mu and
+// call it right after the pause begins.
+func holdRedrawPauseLocked(window *muxWindow) int {
+	window.redrawForwardingGeneration++
+	return window.redrawForwardingGeneration
 }

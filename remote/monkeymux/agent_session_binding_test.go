@@ -873,7 +873,13 @@ func TestAgentSessionBindingAntigravityConversations(t *testing.T) {
 				if mode == "subagent" {
 					parent, depth = bindingTestIDs[1], 1
 				}
-				workspaces := fmt.Sprintf(`["file://%s"]`, filepath.ToSlash(cwd))
+				// A Windows path has its drive after the URI's root slash:
+				// file:///C:/Users/me.
+				uriPath := filepath.ToSlash(cwd)
+				if !strings.HasPrefix(uriPath, "/") {
+					uriPath = "/" + uriPath
+				}
+				workspaces := fmt.Sprintf(`["file://%s"]`, uriPath)
 				quote := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "''") + "'" }
 				query := fmt.Sprintf("PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER); INSERT INTO conversation_summaries VALUES (%s, %s, %s, %d);", quote(bindingTestIDs[0]), quote(workspaces), quote(parent), depth)
 				if out, err := exec.Command(sqlite, filepath.Join(root, "conversation_summaries.db"), query).CombinedOutput(); err != nil {
@@ -1490,7 +1496,13 @@ func TestRestoreAntigravityExactOwnershipBeforeHistory(t *testing.T) {
 					t.Skip("sqlite3 unavailable")
 				}
 				quote := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "''") + "'" }
-				workspaces := fmt.Sprintf(`["file://%s"]`, filepath.ToSlash(cwd))
+				// A Windows path has its drive after the URI's root slash:
+				// file:///C:/Users/me.
+				uriPath := filepath.ToSlash(cwd)
+				if !strings.HasPrefix(uriPath, "/") {
+					uriPath = "/" + uriPath
+				}
+				workspaces := fmt.Sprintf(`["file://%s"]`, uriPath)
 				query := fmt.Sprintf("PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER); INSERT INTO conversation_summaries VALUES (%s, %s, '', 0);", quote(id), quote(workspaces))
 				if out, err := exec.Command(sqlite, filepath.Join(root, "conversation_summaries.db"), query).CombinedOutput(); err != nil {
 					t.Fatalf("create summary: %v: %s", err, out)
@@ -1526,5 +1538,19 @@ func TestProtectExactAgentSessionBindingsPrefersCapturedOwner(t *testing.T) {
 	}
 	if got := restore.Windows[0]; got.AgentSessionID != "" || got.AgentSessionDir != "" || got.AgentSessionPath != "" || got.AgentSessionIdentityExact {
 		t.Fatalf("inferred collision kept its binding: %#v", got)
+	}
+}
+
+func TestWindowsFileURIPathDropsTheSlashBeforeTheDrive(t *testing.T) {
+	t.Parallel()
+	for path, want := range map[string]string{
+		"/C:/Users/me": "C:/Users/me",
+		"/c:/":         "c:/",
+		"/Users/me":    "/Users/me",
+		"/1:/x":        "/1:/x",
+	} {
+		if got := windowsFileURIPath(path); got != filepath.FromSlash(want) {
+			t.Errorf("windowsFileURIPath(%q) = %q, want %q", path, got, filepath.FromSlash(want))
+		}
 	}
 }
