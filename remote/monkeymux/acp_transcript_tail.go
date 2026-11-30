@@ -306,7 +306,8 @@ func (b *acpBridge) addTranscriptEntryLocked(entry *acpTranscriptEntry) {
 }
 
 // trimTranscriptLocked drops the oldest conversation entries over budget.
-// Session state stays: it is small and current however old it is.
+// Session state goes last: it is small and current however old it is, but
+// many sessions' state can still outgrow the budget on its own.
 //
 // While a load is replaying, its entries are not yet the conversation: if it
 // fails they are dropped, so they must not evict the history they would
@@ -339,6 +340,12 @@ func (b *acpBridge) trimTranscriptLocked() {
 		newest = len(b.transcript.entries) - 1
 	}
 	evict(false)
+	if b.transcript.bytes > budget {
+		newest = len(b.transcript.entries) - 1
+		b.removeTranscriptEntriesLocked(func(index int, _ *acpTranscriptEntry) bool {
+			return b.transcript.bytes > budget && index < newest
+		})
+	}
 }
 
 // finish encodes a merged entry, after which it no longer merges.

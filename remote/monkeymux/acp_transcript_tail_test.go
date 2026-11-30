@@ -532,3 +532,21 @@ func TestAcpTranscriptKeepsConsecutiveInputsApart(t *testing.T) {
 		t.Fatalf("message IDs = %q, want one per input shared by its blocks", ids)
 	}
 }
+
+func TestAcpTranscriptBoundsSessionState(t *testing.T) {
+	bridge := newTestAcpBridge()
+	const size = 512 * 1024
+	for index := range 40 {
+		publishTranscriptTest(t, bridge, fmt.Sprintf(
+			`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s%d","update":{"sessionUpdate":"session_info_update","title":%q}}}`,
+			index,
+			strings.Repeat("t", size),
+		))
+	}
+	bridge.mu.Lock()
+	total := bridge.transcript.bytes
+	bridge.mu.Unlock()
+	if total > acpTranscriptTailMaxBytes {
+		t.Fatalf("session state holds %d bytes, over the %d budget", total, acpTranscriptTailMaxBytes)
+	}
+}
