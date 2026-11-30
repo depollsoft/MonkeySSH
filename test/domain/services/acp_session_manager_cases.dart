@@ -1088,6 +1088,100 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(gatedConnector.stoppedBridges, isEmpty);
       });
 
+      test('a prompt queued before a stop asked for during setup is never '
+          'sent, and comes back', () async {
+        build();
+        final launching = await launchUntilPublished();
+        final provisional = published.single;
+        final notSent = expectLater(
+          gatedManager.prompt(provisional, const [AcpTextContent('not now')]),
+          throwsA(isA<AcpPromptNotSentException>()),
+        );
+        await _pump();
+        final stopping = gatedManager.stopSession(provisional);
+
+        answerNewSession(provisional);
+        final key = ((await launching) as AcpSessionLaunchStarted).key;
+        await stopping;
+        await notSent;
+        expect(gatedConnector.servers[key.bridgeId]!.promptSessionIds, isEmpty);
+        expect(gatedConnector.stoppedBridges, [key.bridgeId]);
+      });
+
+      test('a prompt queued before a detach asked for during setup waits for '
+          'the session to be opened again', () async {
+        build();
+        final launching = await launchUntilPublished();
+        final provisional = published.single;
+        var settled = false;
+        final prompt = gatedManager
+            .prompt(provisional, const [AcpTextContent('later')])
+            .whenComplete(() => settled = true);
+        await _pump();
+        final detaching = gatedManager.detachSession(provisional);
+
+        answerNewSession(provisional);
+        final key = ((await launching) as AcpSessionLaunchStarted).key;
+        await detaching;
+        await _pump();
+        final server = gatedConnector.servers[key.bridgeId]!;
+        expect(server.promptSessionIds, isEmpty);
+        expect(settled, isFalse);
+        expect(
+          gatedManager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.detached,
+        );
+
+        final reopened = await gatedManager.reconnectSession(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          cwd: '/repo',
+        );
+        expect(reopened, isA<AcpSessionLaunchStarted>());
+        expect((await prompt).stopReason, AcpStopReason.endTurn);
+        // Sent once, by the reattached connection.
+        expect(server.promptSessionIds, isEmpty);
+        expect(gatedConnector.servers[key.bridgeId]!.promptSessionIds, [
+          key.acpSessionId,
+        ]);
+      });
+
+      test('keeps a session the user chose again during setup '
+          'selected', () async {
+        isPro = true; // Two live sessions need more than the free limit.
+        build();
+        final first = await launchUntilPublished();
+        answerNewSession(published.first);
+        final firstKey = ((await first) as AcpSessionLaunchStarted).key;
+
+        final second = await launchUntilPublished();
+        expect(gatedManager.state.selectedKey, published.last.value);
+        await gatedManager.selectSession(firstKey);
+
+        answerNewSession(published.last);
+        final secondKey = ((await second) as AcpSessionLaunchStarted).key;
+        expect(gatedManager.state.selectedKey, firstKey.value);
+        expect(
+          gatedManager.state.byKeyValue(secondKey.value)!.status,
+          AcpConnectionStatus.ready,
+        );
+      });
+
+      test('reports the setup key moving to the named session', () async {
+        build();
+        final rekeys = <AcpSessionRekey>[];
+        final subscription = gatedManager.sessionRekeys.listen(rekeys.add);
+        addTearDown(subscription.cancel);
+        final launching = await launchUntilPublished();
+        answerNewSession(published.single);
+        final key = ((await launching) as AcpSessionLaunchStarted).key;
+        await _pump();
+
+        expect(rekeys, [(from: published.single, to: key)]);
+      });
+
       test('a transport recovery during setup keeps a queued prompt waiting '
           'for session/new', () async {
         build();

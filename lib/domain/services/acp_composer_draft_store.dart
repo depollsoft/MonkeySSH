@@ -11,6 +11,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/acp_attachment.dart';
 import '../models/acp_composer_draft.dart';
+import 'acp_session_manager.dart';
 import 'diagnostics_log_service.dart';
 import 'serial_task_queue.dart';
 import 'settings_service.dart';
@@ -240,6 +241,29 @@ class AcpComposerDraftStore {
     }
     final saved = save(to, draft);
     return Future.wait(<Future<void>>[saved, clear(from)]);
+  }
+
+  /// Moves the draft of [from], a new session that was being set up, to
+  /// [to], the id its setup gave it, whether or not a composer still shows
+  /// it. A read of [from] still in flight is waited for, so edits merged
+  /// into it come along; a draft already typed under [to] stays first.
+  Future<void> follow(
+    AcpComposerDraftIdentity from,
+    AcpComposerDraftIdentity to,
+  ) async {
+    if (from == to) return;
+    final loading = _loads[from.value];
+    if (loading != null) await loading;
+    final moved = peek(from);
+    if (moved == null || !moved.writable || moved.draft.isEmpty) return;
+    final current = peek(to)?.draft;
+    await move(
+      from,
+      to,
+      current == null || current.isEmpty
+          ? moved.draft
+          : current.followedBy(moved.draft),
+    );
   }
 
   /// Adds [typed], from a composer that closed before [identity]'s saved
@@ -775,3 +799,22 @@ final acpComposerDraftStoreProvider = Provider<AcpComposerDraftStore>(
     diagnostics: ref.watch(diagnosticsLoggerProvider),
   ),
 );
+
+/// Moves a draft typed while a new session was set up to the id its setup
+/// gives it, even when its chat has closed by then. Read by every chat;
+/// once read it lasts as long as the app.
+final acpSetupDraftFollowerProvider = Provider<void>((ref) {
+  final store = ref.watch(acpComposerDraftStoreProvider);
+  final rekeys = ref
+      .watch(acpSessionManagerProvider)
+      .sessionRekeys
+      .listen(
+        (rekey) => unawaited(
+          store.follow(
+            AcpComposerDraftIdentity.of(rekey.from),
+            AcpComposerDraftIdentity.of(rekey.to),
+          ),
+        ),
+      );
+  ref.onDispose(rekeys.cancel);
+});

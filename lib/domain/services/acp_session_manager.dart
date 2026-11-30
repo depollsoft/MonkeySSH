@@ -278,6 +278,12 @@ class AcpSessionManager {
   );
   final StreamController<AcpSessionManagerState> _stateController =
       StreamController<AcpSessionManagerState>.broadcast();
+  final StreamController<AcpSessionRekey> _rekeys =
+      StreamController<AcpSessionRekey>.broadcast();
+
+  /// Sessions shown before their setup named them, as each continues under
+  /// the key its setup gave it.
+  Stream<AcpSessionRekey> get sessionRekeys => _rekeys.stream;
 
   // Serializes lifecycle mutations so concurrency decisions always observe a
   // consistent live-session set.
@@ -643,7 +649,11 @@ class AcpSessionManager {
 
     // Look the bridge up once work already running on it has ended, and
     // decide again if anything touches it before this gets a turn.
-    await _awaitBridgeWork({key.bridge.value});
+    // Sampled only while nothing runs on the bridge: work that started
+    // after the wait, such as a stop, would otherwise pass for its state.
+    while (_hasBridgeWork({key.bridge.value})) {
+      await _awaitBridgeWork({key.bridge.value});
+    }
     final epoch = _bridgeEpoch(key.bridge);
     final trustsKnownBridge = !bridgeWasBusy && epoch == callerEpoch;
     MonkeyMuxAcpBridgeMetadata? remoteBridge;
@@ -1110,8 +1120,10 @@ class AcpSessionManager {
   String? childWorkingDirectory(AcpSessionKey key, String child) {
     final controller = _controllerFor(key);
     if (controller == null) return null;
+    // A key from the session's setup has no id; the session has one now.
+    final root = controller.state.key.acpSessionId;
     var id = child;
-    while (id != key.acpSessionId) {
+    while (id != root) {
       final parent = controller._childParents[id];
       if (parent == null) return null;
       if (controller._childCwds[id] case final cwd?) return cwd;
@@ -1151,11 +1163,12 @@ class AcpSessionManager {
       return _unknownTerminalDisplay;
     }
     final service = controller?.attachment.capabilityService;
-    return service?.terminalDisplay(
-          childSessionId ?? key.acpSessionId,
-          terminalId,
-        ) ??
-        _unknownTerminalDisplay;
+    if (controller == null || service == null) return _unknownTerminalDisplay;
+    // Under the session's current id: a key from its setup has none.
+    return service.terminalDisplay(
+      childSessionId ?? controller.state.key.acpSessionId,
+      terminalId,
+    );
   }
 
   /// Dismisses the notice the user saw, even if another arrives during a tap.
@@ -1496,11 +1509,33 @@ class AcpSessionManager {
   }
 
   /// Detaches locally from [key] while leaving the remote bridge running.
-  Future<void> detachSession(AcpSessionKey key) =>
-      _runOnBridges<void>([key.bridge], () async {
-        await _requireController(key).detach();
-        return const _Done(null);
-      });
+  Future<void> detachSession(AcpSessionKey key) {
+    // Nothing queued is sent once a detach is asked for, even when the
+    // session's setup finishes first; reopening it sends the rest.
+    final held = _holdDispatch([key]);
+    return _runOnBridges<void>([key.bridge], () async {
+      await _requireController(key).detach();
+      return const _Done(null);
+    }).whenComplete(() => _releaseDispatch(held));
+  }
+
+  /// Stops [keys]' sessions sending queued prompts until a stop or detach
+  /// asked for now is done.
+  List<_SessionController> _holdDispatch(Iterable<AcpSessionKey> keys) {
+    final held = [for (final key in keys) _controllerFor(key)].nonNulls
+        .toList(growable: false);
+    for (final controller in held) {
+      controller._dispatchHolds++;
+    }
+    return held;
+  }
+
+  void _releaseDispatch(List<_SessionController> held) {
+    for (final controller in held) {
+      controller._dispatchHolds--;
+      unawaited(controller._drainPromptQueue());
+    }
+  }
 
   /// Explicitly stops the remote bridge for [key] and releases resources.
   Future<void> stopSession(AcpSessionKey key) => _stopSessions([key]);
@@ -1529,35 +1564,41 @@ class AcpSessionManager {
   );
 
   /// Closes the ACP session on the agent (when supported) and stops the bridge.
-  Future<void> closeSession(AcpSessionKey key) =>
-      _runOnBridges<void>([key.bridge], () async {
-        final controller = _controllerFor(key);
-        if (controller == null) return const _Done(null);
-        // The agent's answer, and the stop after it, run outside the queue
-        // as work on this bridge, which other operations on it wait for.
-        final current = controller.state.key;
-        final closing = () async {
-          await controller.closeRemoteSession();
-          await _stopAll([current]);
-        }();
-        _trackBridgeWork(current.bridge, closing);
-        return _Continue(closing);
-      });
+  Future<void> closeSession(AcpSessionKey key) {
+    // Nothing queued is sent once a close is asked for.
+    final held = _holdDispatch([key]);
+    return _runOnBridges<void>([key.bridge], () async {
+      final controller = _controllerFor(key);
+      if (controller == null) return const _Done(null);
+      // The agent's answer, and the stop after it, run outside the queue
+      // as work on this bridge, which other operations on it wait for.
+      final current = controller.state.key;
+      final closing = () async {
+        await controller.closeRemoteSession();
+        await _stopAll([current]);
+      }();
+      _trackBridgeWork(current.bridge, closing);
+      return _Continue(closing);
+    }).whenComplete(() => _releaseDispatch(held));
+  }
 
   /// Deletes the stored ACP session (when supported), stops the bridge, and
   /// removes the recent-session reference.
-  Future<void> deleteSession(AcpSessionKey key) =>
-      _runOnBridges<void>([key.bridge], () async {
-        final current = _currentKey(key);
-        final controller = _controllers[current.value];
-        final deleting = () async {
-          await controller?.deleteRemoteSession();
-          await _stopAll([current]);
-          await _recentSessions.remove(current);
-        }();
-        _trackBridgeWork(current.bridge, deleting);
-        return _Continue(deleting);
-      });
+  Future<void> deleteSession(AcpSessionKey key) {
+    // Nothing queued is sent once a delete is asked for.
+    final held = _holdDispatch([key]);
+    return _runOnBridges<void>([key.bridge], () async {
+      final current = _currentKey(key);
+      final controller = _controllers[current.value];
+      final deleting = () async {
+        await controller?.deleteRemoteSession();
+        await _stopAll([current]);
+        await _recentSessions.remove(current);
+      }();
+      _trackBridgeWork(current.bridge, deleting);
+      return _Continue(deleting);
+    }).whenComplete(() => _releaseDispatch(held));
+  }
 
   /// Forks [key] into a new ACP session on the same bridge, when supported.
   ///
@@ -1712,6 +1753,23 @@ class AcpSessionManager {
               other.state.key.acpSessionId == acpSessionId,
         )
         .firstOrNull;
+    if (alreadyOpen != null &&
+        alreadyOpen._replacementSessionId != null &&
+        _hasBridgeWork({alreadyOpen.bridgeKey.value})) {
+      // Its chat is loading another session in its place, after which this
+      // one is gone: decide again once that load ends.
+      return _Continue(
+        _awaitBridgeWork({alreadyOpen.bridgeKey.value}).then(
+          (_) => resumeSessionInPlace(
+            key,
+            acpSessionId: acpSessionId,
+            cwd: cwd,
+            additionalDirectories: additionalDirectories,
+            title: title,
+          ),
+        ),
+      );
+    }
     if (alreadyOpen != null) {
       _select(alreadyOpen.state.key.value);
       return _Done(AcpSessionLaunchStarted(alreadyOpen.state.key));
@@ -1905,6 +1963,7 @@ class AcpSessionManager {
     // gone, and clean up on their own: one can be waiting on a sign-in
     // choice that nothing here can answer.
     await _stateController.close();
+    await _rekeys.close();
   }
 
   // ---- internal lifecycle ------------------------------------------------
@@ -2106,6 +2165,19 @@ class AcpSessionManager {
         : selectionBaseline.value;
     final replacedKeyValue = replacing?.state.key.value;
     String? provisionalKeyValue;
+    AcpSessionKey? publishedKey;
+
+    // Setup runs outside the queue, so the user may have chosen another
+    // session meanwhile; that choice stands. A session shown early takes the
+    // selection along only while it still has it.
+    bool keepsSelection(String? published) {
+      if (!selectOnSuccess) return false;
+      final selected = _selectedKeyValue;
+      if (published != null) return selected == published;
+      return selected == null ||
+          selected == selectedAtStart ||
+          selected == replacedKeyValue;
+    }
 
     void discardProvisionalController() {
       final value = provisionalKeyValue;
@@ -2137,7 +2209,7 @@ class AcpSessionManager {
             stale: false,
           ),
         );
-        if (selectOnSuccess) {
+        if (keepsSelection(null)) {
           _select(replacing.state.key.value);
         } else {
           _emit();
@@ -2151,7 +2223,7 @@ class AcpSessionManager {
         return null;
       }
       controller._commitPublishedState();
-      if (selectOnSuccess) {
+      if (keepsSelection(value)) {
         _select(value);
       } else {
         _emit();
@@ -2181,7 +2253,8 @@ class AcpSessionManager {
       // under a key without a session id until session/new names it; its
       // composer queues prompts meanwhile. A frozen view being replaced
       // keeps showing its transcript until the attach is ready.
-      provisionalKeyValue = controller.state.key.value;
+      publishedKey = controller.state.key;
+      provisionalKeyValue = publishedKey.value;
       controller._commitPublishedState();
       _controllers[provisionalKeyValue] = controller;
       if (selectOnSuccess) {
@@ -2234,6 +2307,11 @@ class AcpSessionManager {
         }
         _returnedPromptsRevision.value++;
       }
+      // A custom agent starts again only with the command its definition
+      // approves now, from a folder it allows, as a new launch would.
+      final builtin = acpBuiltinProviders.any(
+        (provider) => provider.id == launch.providerId,
+      );
       _setupFailures
         ..remove(value)
         ..[value] = _FailedSetup(
@@ -2248,18 +2326,30 @@ class AcpSessionManager {
                   required chooseAuthentication,
                   required replace,
                   required onSessionPublished,
-                }) => _launchResolved(
-                  hostId: hostId,
-                  launch: launch,
-                  cwd: cwd,
-                  workspace: workspace,
-                  existingSessionId: existingSessionId,
-                  autoApprovePermissions: autoApprovePermissions,
-                  confirmInstall: null,
-                  chooseAuthentication: chooseAuthentication,
-                  replace: replace,
-                  onSessionPublished: onSessionPublished,
-                )
+                }) => builtin
+                    ? _launchResolved(
+                        hostId: hostId,
+                        launch: launch,
+                        cwd: cwd,
+                        workspace: workspace,
+                        existingSessionId: existingSessionId,
+                        autoApprovePermissions: autoApprovePermissions,
+                        confirmInstall: null,
+                        chooseAuthentication: chooseAuthentication,
+                        replace: replace,
+                        onSessionPublished: onSessionPublished,
+                      )
+                    : _launchProviderSession(
+                        hostId: hostId,
+                        providerId: launch.providerId,
+                        cwd: cwd,
+                        autoApprovePermissions: autoApprovePermissions,
+                        replace: replace,
+                        chooseAuthentication: chooseAuthentication,
+                        existingSessionId: existingSessionId,
+                        workspace: workspace.options,
+                        onSessionPublished: onSessionPublished,
+                      )
               : ({
                   required chooseAuthentication,
                   required replace,
@@ -2291,6 +2381,9 @@ class AcpSessionManager {
         final previousPublishedKey = provisionalKeyValue;
         if (previousPublishedKey != null && previousPublishedKey != key.value) {
           _recordSuccessor(previousPublishedKey, key.value);
+          if (publishedKey != null) {
+            _rekeys.add((from: publishedKey, to: key));
+          }
           if (identical(_controllers[previousPublishedKey], controller)) {
             _controllers.remove(previousPublishedKey);
           }
@@ -2304,14 +2397,7 @@ class AcpSessionManager {
         }
         _controllers[key.value] = controller;
         provisionalKeyValue = key.value;
-        // Setup runs outside the queue, so another session may have been
-        // selected meanwhile; that selection stands.
-        final selected = _selectedKeyValue;
-        if (selectOnSuccess &&
-            (selected == null ||
-                selected == selectedAtStart ||
-                selected == previousPublishedKey ||
-                selected == replacedKeyValue)) {
+        if (keepsSelection(previousPublishedKey)) {
           _select(key.value);
         } else {
           _emit();
@@ -2977,6 +3063,9 @@ class AcpSessionManager {
   }) {
     final requested = keys.toList(growable: false);
     if (requested.isEmpty) return Future<void>.value();
+    // Nothing queued is sent once a stop is asked for, even when a setup
+    // finishes first; the stop hands it back to the composer.
+    final held = _holdDispatch(requested);
     return _runOnBridges<void>([for (final key in requested) key.bridge], () {
       final current = [for (final key in requested) _currentKey(key)];
       final stopping = _stopAll(current, stopRemoteBridges: stopRemoteBridges);
@@ -2984,7 +3073,7 @@ class AcpSessionManager {
         _trackBridgeWork(key.bridge, stopping);
       }
       return Future.value(_Continue(stopping));
-    });
+    }).whenComplete(() => _releaseDispatch(held));
   }
 
   /// Whether [decision] is held up by a launch still starting, which nobody
@@ -3300,6 +3389,10 @@ class AcpPromptNotSentException implements Exception {
   String toString() => 'The prompt was not sent.';
 }
 
+/// A session shown before its setup named it, and the key it continues
+/// under now that it has an id.
+typedef AcpSessionRekey = ({AcpSessionKey from, AcpSessionKey to});
+
 /// Raised for a prompt queued while its session was being set up, when that
 /// setup failed. It never reached the agent.
 ///
@@ -3478,6 +3571,10 @@ class _SessionController {
   /// requests the loading session raises: the load cannot finish until the
   /// user answers them, and this is the chat on screen.
   String? _replacementSessionId;
+
+  /// Stops and detaches asked for and not done yet. Queued prompts wait
+  /// while there are any.
+  int _dispatchHolds = 0;
 
   void _endReplacement() {
     if (_replacementSessionId == null) return;
@@ -5225,6 +5322,7 @@ class _SessionController {
   Future<void> _drainPromptQueue() async {
     // A new session takes prompts only once session/new has named it.
     if (_key.acpSessionId.isEmpty ||
+        _dispatchHolds > 0 ||
         _promptActive ||
         _detachedTurnInFlight ||
         _disposed ||
@@ -5235,6 +5333,7 @@ class _SessionController {
     _promptActive = true;
     try {
       while (_promptQueue.isNotEmpty &&
+          _dispatchHolds == 0 &&
           _state.steeringMessageId == null &&
           !_disposed &&
           !_detachedTurnInFlight &&

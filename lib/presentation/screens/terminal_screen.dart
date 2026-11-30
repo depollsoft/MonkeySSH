@@ -27,7 +27,6 @@ import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
 import '../../data/repositories/port_forward_repository.dart';
 import '../../data/repositories/snippet_repository.dart';
-import '../../domain/models/acp_composer_draft.dart';
 import '../../domain/models/acp_native_preview.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_recent_session.dart';
@@ -52,7 +51,6 @@ import '../../domain/models/terminal_progress.dart';
 import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/models/tmux_state.dart';
-import '../../domain/services/acp_composer_draft_store.dart';
 import '../../domain/services/acp_launch_profile_service.dart';
 import '../../domain/services/acp_notification_target.dart';
 import '../../domain/services/acp_session_manager.dart';
@@ -8869,20 +8867,29 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               )
               .map((nativeSession) => nativeSession.key)
               .toList(growable: false);
-          if (closingKeys.any((key) => key.acpSessionId.isEmpty)) {
-            _nativeAcpBridgesClosedDuringSetup.add(bridgeId);
-          }
+          final closedDuringSetup =
+              closingKeys.any((key) => key.acpSessionId.isEmpty) &&
+              _nativeAcpBridgesClosedDuringSetup.add(bridgeId);
 
           // The mux close owns remote bridge termination. Keep every local
           // controller and concurrency lease until that close is confirmed so
           // a transport/control failure leaves a retryable, still-accounted
           // native window instead of an untracked provider.
-          await _closeTmuxWindow(
-            session,
-            windowIndex,
-            windowId: windowId,
-            beforeSessionEnds: offerBeforeSessionEnds,
-          );
+          try {
+            await _closeTmuxWindow(
+              session,
+              windowIndex,
+              windowId: windowId,
+              beforeSessionEnds: offerBeforeSessionEnds,
+            );
+          } on Object {
+            // The window is still open: if its setup fails now, the user
+            // didn't end it and should hear why.
+            if (closedDuringSetup) {
+              _nativeAcpBridgesClosedDuringSetup.remove(bridgeId);
+            }
+            rethrow;
+          }
           if (_activeNativeAcpSessionKey?.bridgeId == bridgeId) {
             _showTerminalViewport();
           }
@@ -9317,25 +9324,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (scroll != null) {
       _nativeAcpScrollStates.putIfAbsent(to.value, () => scroll);
     }
-    // A mounted chat moved its own draft when it followed the new key.
-    if (viewKey?.currentState == null) _moveNativeAcpSetupDraft(from, to);
     if (_activeNativeAcpSessionKey == from) {
       setState(() => _activeNativeAcpSessionKey = to);
       _persistNativeAcpFocus(to);
     }
-  }
-
-  /// Carries an unsent draft typed into a chat during its session's setup
-  /// over to the key that session continues under.
-  void _moveNativeAcpSetupDraft(AcpSessionKey from, AcpSessionKey to) {
-    if (!mounted) return;
-    final store = ref.read(acpComposerDraftStoreProvider);
-    final fromIdentity = AcpComposerDraftIdentity.of(from);
-    final toIdentity = AcpComposerDraftIdentity.of(to);
-    if (fromIdentity == toIdentity) return;
-    final known = store.peek(fromIdentity);
-    if (known == null || !known.writable || known.draft.isEmpty) return;
-    unawaited(store.move(fromIdentity, toIdentity, known.draft));
   }
 
   /// Settles a launch whose chat already opened under the key it was

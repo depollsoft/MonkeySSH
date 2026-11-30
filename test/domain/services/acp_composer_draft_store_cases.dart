@@ -813,6 +813,60 @@ void registerDomainServicesAcpComposerDraftStoreTests() {
         );
       });
 
+      group('a draft typed while its session was set up', () {
+        const setup = AcpComposerDraftIdentity(
+          hostId: 1,
+          providerId: 'builtin:copilot-cli',
+          acpSessionId: 'pending-bridge:bridge-1',
+        );
+
+        test('follows the session to its id after its chat closed', () async {
+          final draftStore = store();
+          await draftStore.save(
+            setup,
+            AcpComposerDraftSnapshot(text: 'typed during setup'),
+          );
+
+          await draftStore.follow(setup, _identity);
+          await draftStore.pruneExpired();
+
+          expect(
+            (await store().open(_identity)).draft.text,
+            'typed during setup',
+          );
+          expect((await store().open(setup)).draft.isEmpty, isTrue);
+        });
+
+        test('waits for a read in flight, and brings text typed '
+            'meanwhile', () async {
+          await store().save(setup, AcpComposerDraftSnapshot(text: 'saved'));
+          final gate = settings.readGate = Completer<void>();
+          final draftStore = store();
+          unawaited(draftStore.open(setup));
+          draftStore.appendWhenOpened(
+            setup,
+            AcpComposerDraftSnapshot(text: 'typed'),
+          );
+
+          final following = draftStore.follow(setup, _identity);
+          gate.complete();
+          await following;
+
+          expect(draftStore.peek(_identity)!.draft.text, 'saved\n\ntyped');
+          expect(draftStore.peek(setup)!.draft.isEmpty, isTrue);
+        });
+
+        test('keeps a draft already typed under the id first', () async {
+          final draftStore = store();
+          await draftStore.save(setup, AcpComposerDraftSnapshot(text: 'old'));
+          draftStore.remember(_identity, AcpComposerDraftSnapshot(text: 'new'));
+
+          await draftStore.follow(setup, _identity);
+
+          expect(draftStore.peek(_identity)!.draft.text, 'new\n\nold');
+        });
+      });
+
       test('moving an unreadable draft to a new session id leaves its rows '
           'alone and keeps typed text in memory', () async {
         await store().save(

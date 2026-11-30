@@ -265,6 +265,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   AgentWorktreeLaunch? _pendingWorktree;
   String? _error;
   var _authChooserShown = false;
+  // The chat has the launch from here, so this sheet no longer handles how
+  // it ends.
+  var _handedOff = false;
   var _providerCommandRequested = false;
   ({
     int hostId,
@@ -600,8 +603,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     if (host == null) return Future<AcpAuthenticationChoice?>.value();
     return acpAuthenticationChooser(
       host,
+      // Once the chat has the launch, nothing here acts on the provider's
+      // own sign-in command; the chat's failure view offers it instead.
       offerProviderCommand:
-          acpTerminalAuthCommandFor(request.providerId) != null,
+          !_handedOff && acpTerminalAuthCommandFor(request.providerId) != null,
       onProviderCommand: () => _providerCommandRequested = true,
     )(request);
   }
@@ -860,13 +865,13 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     final manager = ref.read(acpSessionManagerProvider);
     final prompt = _initialPrompt;
     final outcome = Completer<AcpSessionLaunchResult?>();
-    var handedOff = false;
+    _handedOff = false;
     // The chat opens as soon as the session is tracked, as from anywhere
     // else: the sheet closes, the first prompt waits in the session's queue,
     // and the chat shows how its setup ends.
     void handOff(AcpSessionKey key) {
-      if (handedOff) return;
-      handedOff = true;
+      if (_handedOff) return;
+      _handedOff = true;
       _settleStarted(key, manager: manager, prompt: prompt);
       if (mounted) {
         Navigator.of(context)
@@ -900,7 +905,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       );
       outcome.complete(result);
       // Its chat has it from here.
-      if (handedOff || !mounted) {
+      if (_handedOff || !mounted) {
         return;
       }
       switch (result) {
@@ -948,7 +953,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       }
     } on Object {
       if (!outcome.isCompleted) outcome.complete(null);
-      if (mounted && !handedOff) {
+      if (mounted && !_handedOff) {
         setState(() {
           _busy = false;
           _error = 'Could not start the session. Try again.';

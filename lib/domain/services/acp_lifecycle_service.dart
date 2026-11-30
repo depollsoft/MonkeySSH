@@ -128,9 +128,12 @@ class AcpLifecycleService {
     final live = _sessionManager.state.sessions
         .where((session) => session.isLive)
         .toList(growable: false);
-    for (final session in live) {
-      await _detachSafely(session.key, reason: 'auth_locked');
-    }
+    // Each detach waits for its own session's setup, if any; none waits for
+    // another's.
+    await Future.wait([
+      for (final session in live)
+        _detachSafely(session.key, reason: 'auth_locked'),
+    ]);
   }
 
   /// Call whenever the set of currently connected SSH hosts may have
@@ -142,12 +145,11 @@ class AcpLifecycleService {
     final live = _sessionManager.state.sessions
         .where((session) => session.isLive)
         .toList(growable: false);
-    for (final session in live) {
-      if (_hasActiveSshSession(session.key.hostId)) {
-        continue;
-      }
-      await _detachSafely(session.key, reason: 'ssh_disconnected');
-    }
+    await Future.wait([
+      for (final session in live)
+        if (!_hasActiveSshSession(session.key.hostId))
+          _detachSafely(session.key, reason: 'ssh_disconnected'),
+    ]);
   }
 
   Future<bool> _detachSafely(

@@ -359,6 +359,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       controller: _composer,
       store: ref.read(acpComposerDraftStoreProvider),
     )..start();
+    // A draft typed during setup reaches the named session even if this chat
+    // closes first.
+    ref.read(acpSetupDraftFollowerProvider);
     // Messages handed back by a failed setup go into the composer as soon
     // as it can take them: now, after a send it is preparing, or later.
     _composer.addListener(_takeReturnedPrompts);
@@ -548,7 +551,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   /// Runs the sign-in the failed setup asked for, then starts it again.
   Future<void> _signInAndRetry(AcpTerminalAuthLaunch launch) async {
     final signedIn = await runAcpTerminalSignIn(context, ref, launch);
-    if (signedIn && mounted) await _retrySetup();
+    if (!signedIn || !mounted) return;
+    // The login ran outside the agent connection, and an agent left running
+    // by a failed reopen may keep its old credentials: stop its bridge, if
+    // no other session uses it, so the retry starts a fresh one.
+    await ref.read(acpSessionManagerProvider).stopUnusedBridge(_key);
+    if (mounted) await _retrySetup();
   }
 
   Widget _buildSetupFailure(AcpSetupFailure failure) {
