@@ -1901,7 +1901,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             onNotification: _handleTranscriptScroll,
             child: AcpMessageThread(
               entries: entries,
-              onSteerQueuedPrompt: session.canSteerQueuedPrompt
+              // Kept while a steer is in flight, so queued headers keep their
+              // layout; Steer is disabled instead.
+              onSteerQueuedPrompt:
+                  session.initialization?.supportsSteering ?? false
                   ? (id) async {
                       final outcome = await ref
                           .read(acpSessionManagerProvider)
@@ -1915,6 +1918,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                       }
                     }
                   : null,
+              canSteerQueuedPrompt: session.canSteerQueuedPrompt,
               steeringMessageId: session.steeringMessageId,
               controller: _scroll,
               maxContentWidth: measure,
@@ -3286,7 +3290,7 @@ class _SessionStatusBanner extends StatelessWidget {
                   value: indeterminateProgress ? null : progressFraction,
                   minHeight: 2,
                   color: statusColor,
-                  backgroundColor: scheme.surfaceContainerHighest,
+                  backgroundColor: scheme.outlineVariant,
                 ),
               ],
             ],
