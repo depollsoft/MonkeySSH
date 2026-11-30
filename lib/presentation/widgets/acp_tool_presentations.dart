@@ -98,17 +98,26 @@ class AcpToolPresentationBody extends StatelessWidget {
   };
 }
 
-/// Recessed tonal well color inside a tool card (no nested card border).
-Color _wellSurface(BuildContext context) {
-  final theme = Theme.of(context);
-  final scheme = theme.colorScheme;
-  final isDark = theme.brightness == Brightness.dark;
-  return Color.alphaBlend(
-    (isDark ? Colors.black : scheme.onSurface).withValues(
-      alpha: isDark ? 0.24 : 0.035,
-    ),
-    scheme.surface,
-  );
+/// Returns a syntax highlight palette whose token colors all meet WCAG AA
+/// (>= 4.5:1) against [background].
+Map<String, TextStyle> _legibleSyntaxTheme(
+  Brightness brightness, {
+  required Color background,
+  required Color ink,
+}) {
+  final base = defaultAcpSyntaxTheme(brightness);
+  return <String, TextStyle>{
+    for (final entry in base.entries)
+      entry.key: entry.value.color == null
+          ? entry.value
+          : entry.value.copyWith(
+              color: legibleDiffColor(
+                entry.value.color!,
+                background: background,
+                ink: ink,
+              ),
+            ),
+  };
 }
 
 class _CommandToolBody extends StatelessWidget {
@@ -129,7 +138,7 @@ class _CommandToolBody extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final description = presentation.description?.trim();
     final showDescription =
         description != null &&
@@ -142,12 +151,15 @@ class _CommandToolBody extends StatelessWidget {
         (presentation.primaryOutput?.isEmpty ?? true) &&
         (presentation.stderr?.isEmpty ?? true)) {
       if (!showDescription) return const SizedBox.shrink();
-      return Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        child: Text(
-          description,
-          style: theme.textTheme.bodySmall?.copyWith(
-            color: scheme.onSurfaceVariant,
+      return ColoredBox(
+        color: surfaces.subHeader,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          child: Text(
+            description,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: surfaces.mutedText,
+            ),
           ),
         ),
       );
@@ -171,16 +183,19 @@ class _CommandToolBody extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
-          child: Text(
-            description,
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: scheme.onSurfaceVariant,
+        ColoredBox(
+          color: surfaces.subHeader,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+            child: Text(
+              description,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: surfaces.mutedText,
+              ),
             ),
           ),
         ),
-        Divider(height: 1, color: scheme.outlineVariant),
+        Divider(height: 1, color: surfaces.divider),
         pane,
       ],
     );
@@ -211,6 +226,7 @@ class _EditToolBody extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final canOpen = onOpenLocation != null || onTapLink != null;
     if (presentation.diffs.isEmpty) {
       if (active) {
@@ -221,28 +237,31 @@ class _EditToolBody extends StatelessWidget {
       }
       final path = presentation.filePath;
       if (path == null || path.isEmpty) return const SizedBox.shrink();
-      return Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-        child: Row(
-          children: [
-            Icon(
-              Icons.description_outlined,
-              size: 14,
-              color: scheme.onSurfaceVariant,
-            ),
-            const SizedBox(width: 6),
-            Expanded(
-              child: Text(
-                path,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: AcpChatTypography.monoStyleOf(context)
-                    .copyWith(fontSize: 11.5, color: scheme.onSurface),
+      return ColoredBox(
+        color: surfaces.body,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          child: Row(
+            children: [
+              Icon(
+                Icons.description_outlined,
+                size: 14,
+                color: surfaces.mutedText,
               ),
-            ),
-            if (presentation.isNewFile)
-              const AcpToolMetaPill(label: 'new file'),
-          ],
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  path,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: AcpChatTypography.monoStyleOf(context)
+                      .copyWith(fontSize: 11.5, color: scheme.onSurface),
+                ),
+              ),
+              if (presentation.isNewFile)
+                const AcpToolMetaPill(label: 'new file'),
+            ],
+          ),
         ),
       );
     }
@@ -252,7 +271,7 @@ class _EditToolBody extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         for (var i = 0; i < presentation.diffs.length; i++) ...[
-          if (i > 0) Divider(height: 1, color: scheme.outlineVariant),
+          if (i > 0) Divider(height: 1, color: surfaces.divider),
           AcpDiffView(
             diff: presentation.diffs[i],
             embedded: true,
@@ -295,6 +314,8 @@ class _ReadToolBodyState extends State<_ReadToolBody> {
   bool _copied = false;
   Timer? _copiedTimer;
   Brightness? _brightness;
+  Color? _cachedBackground;
+  Color? _cachedInk;
   String? _cachedCode;
   String? _cachedLanguage;
   List<TextSpan> _spans = const <TextSpan>[];
@@ -305,18 +326,27 @@ class _ReadToolBodyState extends State<_ReadToolBody> {
     super.dispose();
   }
 
-  void _ensureHighlighted(String code, Brightness brightness) {
+  void _ensureHighlighted(
+    String code,
+    Brightness brightness, {
+    required Color background,
+    required Color ink,
+  }) {
     if (_brightness == brightness &&
+        _cachedBackground == background &&
+        _cachedInk == ink &&
         _cachedCode == code &&
         _cachedLanguage == widget.presentation.language) {
       return;
     }
     _brightness = brightness;
+    _cachedBackground = background;
+    _cachedInk = ink;
     _cachedCode = code;
     _cachedLanguage = widget.presentation.language;
     _spans = buildAcpHighlightSpans(
       code,
-      theme: defaultAcpSyntaxTheme(brightness),
+      theme: _legibleSyntaxTheme(brightness, background: background, ink: ink),
       language: widget.presentation.language,
     );
   }
@@ -348,6 +378,7 @@ class _ReadToolBodyState extends State<_ReadToolBody> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final mono = AcpChatTypography.monoStyleOf(context);
     final p = widget.presentation;
     final content = p.content;
@@ -363,7 +394,12 @@ class _ReadToolBodyState extends State<_ReadToolBody> {
         (widget.onOpenLocation != null || widget.onTapLink != null);
     final rangeLabel = _lineRangeLabel();
     final language = p.language;
-    final well = _wellSurface(context);
+    final well = surfaces.body;
+    final linkColor = legibleDiffColor(
+      scheme.primary,
+      background: surfaces.subHeader,
+      ink: scheme.onSurface,
+    );
 
     final lines = content?.split('\n') ?? const <String>[];
     final hasOverflowLines = lines.length > _collapsedMaxLines;
@@ -373,7 +409,12 @@ class _ReadToolBodyState extends State<_ReadToolBody> {
               ? lines.take(_collapsedMaxLines).join('\n')
               : content);
     if (displayedCode.isNotEmpty) {
-      _ensureHighlighted(displayedCode, theme.brightness);
+      _ensureHighlighted(
+        displayedCode,
+        theme.brightness,
+        background: well,
+        ink: scheme.onSurface,
+      );
     }
 
     return Column(
@@ -384,91 +425,94 @@ class _ReadToolBodyState extends State<_ReadToolBody> {
             rangeLabel != null ||
             language != null ||
             displayedCode.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
-            child: Row(
-              children: [
-                if (filePath != null && filePath.isNotEmpty)
-                  Expanded(
-                    child: canOpen
-                        ? InkWell(
-                            onTap: () {
-                              if (widget.onOpenLocation != null) {
-                                widget.onOpenLocation!(
-                                  AcpToolLocation(
-                                    path: filePath,
-                                    line: p.startLine,
+          ColoredBox(
+            color: surfaces.subHeader,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
+              child: Row(
+                children: [
+                  if (filePath != null && filePath.isNotEmpty)
+                    Expanded(
+                      child: canOpen
+                          ? InkWell(
+                              onTap: () {
+                                if (widget.onOpenLocation != null) {
+                                  widget.onOpenLocation!(
+                                    AcpToolLocation(
+                                      path: filePath,
+                                      line: p.startLine,
+                                    ),
+                                  );
+                                } else {
+                                  acpPathTapHandler(widget.onTapLink)
+                                      ?.call(filePath);
+                                }
+                              },
+                              borderRadius: BorderRadius.circular(4),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 2,
+                                ),
+                                child: Text(
+                                  filePath,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: mono.copyWith(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: linkColor,
+                                    decoration: TextDecoration.underline,
+                                    decorationColor: linkColor,
                                   ),
-                                );
-                              } else {
-                                acpPathTapHandler(widget.onTapLink)
-                                    ?.call(filePath);
-                              }
-                            },
-                            borderRadius: BorderRadius.circular(4),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 2),
-                              child: Text(
-                                filePath,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: mono.copyWith(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: scheme.primary,
-                                  decoration: TextDecoration.underline,
-                                  decorationColor: scheme.primary,
                                 ),
                               ),
+                            )
+                          : Text(
+                              filePath,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: mono.copyWith(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: scheme.onSurface,
+                              ),
                             ),
-                          )
-                        : Text(
-                            filePath,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: mono.copyWith(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                              color: scheme.onSurface,
-                            ),
+                    )
+                  else
+                    const Spacer(),
+                  if (rangeLabel != null) ...[
+                    const SizedBox(width: 6),
+                    AcpToolMetaPill(label: rangeLabel),
+                  ],
+                  if (language != null && language.isNotEmpty) ...[
+                    const SizedBox(width: 6),
+                    AcpToolMetaPill(label: language),
+                  ],
+                  if (content != null && content.isNotEmpty) ...[
+                    const SizedBox(width: 2),
+                    Tooltip(
+                      message: _copied ? 'Copied' : 'Copy code',
+                      child: InkWell(
+                        onTap: () => unawaited(_copy(content)),
+                        borderRadius: BorderRadius.circular(6),
+                        child: Padding(
+                          padding: const EdgeInsets.all(6),
+                          child: Icon(
+                            _copied ? Icons.check_rounded : Icons.copy_rounded,
+                            size: 14,
+                            color: _copied ? linkColor : surfaces.mutedText,
+                            semanticLabel: _copied ? 'Copied' : 'Copy code',
                           ),
-                  )
-                else
-                  const Spacer(),
-                if (rangeLabel != null) ...[
-                  const SizedBox(width: 6),
-                  AcpToolMetaPill(label: rangeLabel),
-                ],
-                if (language != null && language.isNotEmpty) ...[
-                  const SizedBox(width: 6),
-                  AcpToolMetaPill(label: language),
-                ],
-                if (content != null && content.isNotEmpty) ...[
-                  const SizedBox(width: 2),
-                  Tooltip(
-                    message: _copied ? 'Copied' : 'Copy code',
-                    child: InkWell(
-                      onTap: () => unawaited(_copy(content)),
-                      borderRadius: BorderRadius.circular(6),
-                      child: Padding(
-                        padding: const EdgeInsets.all(6),
-                        child: Icon(
-                          _copied ? Icons.check_rounded : Icons.copy_rounded,
-                          size: 14,
-                          color: _copied
-                              ? scheme.primary
-                              : scheme.onSurfaceVariant,
-                          semanticLabel: _copied ? 'Copied' : 'Copy code',
                         ),
                       ),
                     ),
-                  ),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
         if (displayedCode.isNotEmpty) ...[
-          Divider(height: 1, color: scheme.outlineVariant),
+          Divider(height: 1, color: surfaces.divider),
           ColoredBox(
             color: well,
             child: ConstrainedBox(
@@ -495,40 +539,46 @@ class _ReadToolBodyState extends State<_ReadToolBody> {
             ),
           ),
           if (hasOverflowLines || p.truncated) ...[
-            Divider(height: 1, color: scheme.outlineVariant),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      p.truncated
-                          ? 'Preview truncated'
-                          : 'Showing ${math.min(_expandedAll ? lines.length : _collapsedMaxLines, lines.length)} of ${lines.length} lines',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                  if (hasOverflowLines)
-                    TextButton(
-                      style: TextButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 4,
-                        ),
-                        minimumSize: const Size(0, 32),
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      ),
-                      onPressed: () =>
-                          setState(() => _expandedAll = !_expandedAll),
+            Divider(height: 1, color: surfaces.divider),
+            ColoredBox(
+              color: surfaces.subHeader,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 4,
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
                       child: Text(
-                        _expandedAll
-                            ? 'Show less'
-                            : 'Show all (${lines.length} lines)',
+                        p.truncated
+                            ? 'Preview truncated'
+                            : 'Showing ${math.min(_expandedAll ? lines.length : _collapsedMaxLines, lines.length)} of ${lines.length} lines',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: surfaces.mutedText,
+                        ),
                       ),
                     ),
-                ],
+                    if (hasOverflowLines)
+                      TextButton(
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          minimumSize: const Size(0, 32),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        onPressed: () =>
+                            setState(() => _expandedAll = !_expandedAll),
+                        child: Text(
+                          _expandedAll
+                              ? 'Show less'
+                              : 'Show all (${lines.length} lines)',
+                        ),
+                      ),
+                  ],
+                ),
               ),
             ),
           ],
@@ -561,6 +611,7 @@ class _SearchToolBodyState extends State<_SearchToolBody> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final mono = AcpChatTypography.monoStyleOf(context);
     final p = widget.presentation;
 
@@ -580,60 +631,59 @@ class _SearchToolBodyState extends State<_SearchToolBody> {
       mainAxisSize: MainAxisSize.min,
       children: [
         if (hasQueryBar)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(10, 7, 10, 7),
-            child: Wrap(
-              spacing: 6,
-              runSpacing: 4,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                if (p.pattern case final pattern? when pattern.isNotEmpty)
-                  AcpToolMetaPill(
-                    icon: Icons.search,
-                    label: pattern,
-                    foreground: scheme.onSurface,
-                  ),
-                if (p.scopePath case final scope? when scope.isNotEmpty)
-                  AcpToolMetaPill(icon: Icons.folder_outlined, label: scope),
-                if (p.glob case final glob? when glob.isNotEmpty)
-                  AcpToolMetaPill(label: glob),
-                if (!widget.active || count > 0)
-                  AcpToolMetaPill(
-                    label:
-                        '$count ${count == 1 ? 'match' : 'matches'}${p.truncated ? '+' : ''}',
-                  ),
-              ],
+          ColoredBox(
+            color: surfaces.subHeader,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(10, 7, 10, 7),
+              child: Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (p.pattern case final pattern? when pattern.isNotEmpty)
+                    AcpToolMetaPill(
+                      icon: Icons.search,
+                      label: pattern,
+                      foreground: scheme.onSurface,
+                    ),
+                  if (p.scopePath case final scope? when scope.isNotEmpty)
+                    AcpToolMetaPill(icon: Icons.folder_outlined, label: scope),
+                  if (p.glob case final glob? when glob.isNotEmpty)
+                    AcpToolMetaPill(label: glob),
+                  if (!widget.active || count > 0)
+                    AcpToolMetaPill(
+                      label:
+                          '$count ${count == 1 ? 'match' : 'matches'}${p.truncated ? '+' : ''}',
+                    ),
+                ],
+              ),
             ),
           ),
         if (p.matches.isEmpty && widget.active) ...[
-          if (hasQueryBar) Divider(height: 1, color: scheme.outlineVariant),
+          if (hasQueryBar) Divider(height: 1, color: surfaces.divider),
           AcpToolLiveActivityRow(label: 'Searching…', detail: p.pattern),
         ] else if (p.matches.isEmpty) ...[
-          if (hasQueryBar) Divider(height: 1, color: scheme.outlineVariant),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-            child: Text(
-              'No matches found',
-              style: mono.copyWith(
-                fontSize: 11.5,
-                color: scheme.onSurfaceVariant,
+          if (hasQueryBar) Divider(height: 1, color: surfaces.divider),
+          ColoredBox(
+            color: surfaces.body,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              child: Text(
+                'No matches found',
+                style: mono.copyWith(fontSize: 11.5, color: surfaces.mutedText),
               ),
             ),
           ),
         ] else ...[
-          if (hasQueryBar) Divider(height: 1, color: scheme.outlineVariant),
+          if (hasQueryBar) Divider(height: 1, color: surfaces.divider),
           ColoredBox(
-            color: _wellSurface(context),
+            color: surfaces.body,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               mainAxisSize: MainAxisSize.min,
               children: [
                 for (var i = 0; i < visibleCount; i++) ...[
-                  if (i > 0)
-                    Divider(
-                      height: 1,
-                      color: scheme.outlineVariant.withValues(alpha: 0.6),
-                    ),
+                  if (i > 0) Divider(height: 1, color: surfaces.rowDivider),
                   _SearchMatchRow(
                     match: p.matches[i],
                     onOpenLocation: widget.onOpenLocation,
@@ -644,34 +694,40 @@ class _SearchToolBodyState extends State<_SearchToolBody> {
           ),
           if (remaining > 0 ||
               (_showAll && p.matches.length > _initialLimit)) ...[
-            Divider(height: 1, color: scheme.outlineVariant),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      'Showing $visibleCount of ${p.matches.length} matches',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
+            Divider(height: 1, color: surfaces.divider),
+            ColoredBox(
+              color: surfaces.subHeader,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 4,
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Showing $visibleCount of ${p.matches.length} matches',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: surfaces.mutedText,
+                        ),
                       ),
                     ),
-                  ),
-                  TextButton(
-                    style: TextButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 4,
+                    TextButton(
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        minimumSize: const Size(0, 32),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       ),
-                      minimumSize: const Size(0, 32),
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      onPressed: () => setState(() => _showAll = !_showAll),
+                      child: Text(
+                        _showAll ? 'Show less' : 'Show $remaining more',
+                      ),
                     ),
-                    onPressed: () => setState(() => _showAll = !_showAll),
-                    child: Text(
-                      _showAll ? 'Show less' : 'Show $remaining more',
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ],
@@ -690,7 +746,13 @@ class _SearchMatchRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final mono = AcpChatTypography.monoStyleOf(context);
+    final linkColor = legibleDiffColor(
+      scheme.primary,
+      background: surfaces.body,
+      ink: scheme.onSurface,
+    );
     final locationLabel = match.line != null
         ? '${match.path}:${match.line}'
         : match.path;
@@ -708,7 +770,7 @@ class _SearchMatchRow extends StatelessWidget {
                 Icon(
                   Icons.description_outlined,
                   size: 13,
-                  color: scheme.onSurfaceVariant,
+                  color: surfaces.mutedText,
                 ),
                 const SizedBox(width: 6),
                 Expanded(
@@ -720,7 +782,7 @@ class _SearchMatchRow extends StatelessWidget {
                       fontSize: 11.5,
                       fontWeight: FontWeight.w500,
                       color: onOpenLocation != null
-                          ? scheme.primary
+                          ? linkColor
                           : scheme.onSurface,
                     ),
                   ),
@@ -734,10 +796,7 @@ class _SearchMatchRow extends StatelessWidget {
                   preview,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: mono.copyWith(
-                    fontSize: 11,
-                    color: scheme.onSurfaceVariant,
-                  ),
+                  style: mono.copyWith(fontSize: 11, color: surfaces.mutedText),
                 ),
               ),
           ],
@@ -773,7 +832,13 @@ class _FetchToolBody extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final mono = AcpChatTypography.monoStyleOf(context);
+    final linkColor = legibleDiffColor(
+      scheme.primary,
+      background: surfaces.subHeader,
+      ink: scheme.onSurface,
+    );
     final p = presentation;
     final url = p.url?.trim();
     final query = p.query?.trim();
@@ -788,90 +853,93 @@ class _FetchToolBody extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         if (hasTarget || (prompt != null && prompt.isNotEmpty))
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (url != null && url.isNotEmpty)
-                  InkWell(
-                    onTap: onTapLink == null
-                        ? null
-                        : () => onTapLink!(p.host ?? url, url, ''),
-                    borderRadius: BorderRadius.circular(4),
-                    child: Row(
+          ColoredBox(
+            color: surfaces.subHeader,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (url != null && url.isNotEmpty)
+                    InkWell(
+                      onTap: onTapLink == null
+                          ? null
+                          : () => onTapLink!(p.host ?? url, url, ''),
+                      borderRadius: BorderRadius.circular(4),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.public_rounded,
+                            size: 14,
+                            color: surfaces.mutedText,
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              url,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: mono.copyWith(
+                                fontSize: 11.5,
+                                color: onTapLink != null
+                                    ? linkColor
+                                    : scheme.onSurface,
+                                decoration: onTapLink != null
+                                    ? TextDecoration.underline
+                                    : null,
+                                decorationColor: linkColor,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    )
+                  else if (query != null && query.isNotEmpty)
+                    Row(
                       children: [
                         Icon(
-                          Icons.public_rounded,
+                          Icons.travel_explore_rounded,
                           size: 14,
-                          color: scheme.onSurfaceVariant,
+                          color: surfaces.mutedText,
                         ),
                         const SizedBox(width: 6),
                         Expanded(
                           child: Text(
-                            url,
-                            maxLines: 1,
+                            query,
+                            maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: mono.copyWith(
                               fontSize: 11.5,
-                              color: onTapLink != null
-                                  ? scheme.primary
-                                  : scheme.onSurface,
-                              decoration: onTapLink != null
-                                  ? TextDecoration.underline
-                                  : null,
-                              decorationColor: scheme.primary,
+                              color: scheme.onSurface,
                             ),
                           ),
                         ),
                       ],
                     ),
-                  )
-                else if (query != null && query.isNotEmpty)
-                  Row(
-                    children: [
-                      Icon(
-                        Icons.travel_explore_rounded,
-                        size: 14,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          query,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: mono.copyWith(
-                            fontSize: 11.5,
-                            color: scheme.onSurface,
-                          ),
+                  if (prompt != null && prompt.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        prompt,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: surfaces.mutedText,
                         ),
                       ),
-                    ],
-                  ),
-                if (prompt != null && prompt.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: Text(
-                      prompt,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                      ),
                     ),
-                  ),
-              ],
+                ],
+              ),
             ),
           ),
         if ((content == null || content.isEmpty) && active) ...[
-          if (hasTarget) Divider(height: 1, color: scheme.outlineVariant),
+          if (hasTarget) Divider(height: 1, color: surfaces.divider),
           AcpToolLiveActivityRow(label: 'Fetching…', detail: p.host ?? query),
         ] else if (content != null && content.isNotEmpty) ...[
-          if (hasTarget) Divider(height: 1, color: scheme.outlineVariant),
+          if (hasTarget) Divider(height: 1, color: surfaces.divider),
           ColoredBox(
-            color: _wellSurface(context),
+            color: surfaces.body,
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxHeight: 260),
               child: SingleChildScrollView(
@@ -880,12 +948,19 @@ class _FetchToolBody extends StatelessWidget {
                   vertical: 8,
                 ),
                 child: p.isMarkdown
-                    ? AcpMarkdown(
-                        data: content,
-                        onTapLink: onTapLink,
-                        machineContent: true,
-                        imageResolver: imageActions?.resolver,
-                        onTapImage: imageActions?.onTap,
+                    ? Theme(
+                        data: theme.copyWith(
+                          colorScheme: scheme.copyWith(
+                            surfaceContainerHighest: surfaces.header,
+                          ),
+                        ),
+                        child: AcpMarkdown(
+                          data: content,
+                          onTapLink: onTapLink,
+                          machineContent: true,
+                          imageResolver: imageActions?.resolver,
+                          onTapImage: imageActions?.onTap,
+                        ),
                       )
                     : AcpPathText(
                         text: content,
@@ -920,62 +995,65 @@ class _BatchToolBody extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final mono = AcpChatTypography.monoStyleOf(context);
     final items = presentation.items;
     final total = items.length;
     final completed = presentation.completedCount;
     final progress = total == 0 ? 0.0 : completed / total;
+    final errorSignal = legibleDiffColor(
+      scheme.error,
+      background: surfaces.subHeader,
+      ink: scheme.onSurface,
+    );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
         if (total > 0) ...[
-          Padding(
-            padding: const EdgeInsets.fromLTRB(10, 7, 10, 6),
-            child: Row(
-              children: [
-                Expanded(
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(2),
-                    child: LinearProgressIndicator(
-                      value: progress,
-                      minHeight: 3,
-                      backgroundColor: scheme.outlineVariant.withValues(
-                        alpha: 0.45,
-                      ),
-                      valueColor: AlwaysStoppedAnimation<Color>(
-                        active ? scheme.primary : scheme.onSurfaceVariant,
+          ColoredBox(
+            color: surfaces.subHeader,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(10, 7, 10, 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(2),
+                      child: LinearProgressIndicator(
+                        value: progress,
+                        minHeight: 3,
+                        backgroundColor: surfaces.divider,
+                        valueColor: AlwaysStoppedAnimation<Color>(
+                          active ? scheme.primary : surfaces.mutedText,
+                        ),
                       ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  '$completed/$total complete',
-                  style: mono.copyWith(
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w500,
-                    color: scheme.onSurfaceVariant,
-                    fontFeatures: const [FontFeature.tabularFigures()],
+                  const SizedBox(width: 8),
+                  Text(
+                    '$completed/$total complete',
+                    style: mono.copyWith(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w500,
+                      color: surfaces.mutedText,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
-          Divider(height: 1, color: scheme.outlineVariant),
+          Divider(height: 1, color: surfaces.divider),
           ColoredBox(
-            color: _wellSurface(context),
+            color: surfaces.body,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               mainAxisSize: MainAxisSize.min,
               children: [
                 for (var i = 0; i < items.length; i++) ...[
-                  if (i > 0)
-                    Divider(
-                      height: 1,
-                      color: scheme.outlineVariant.withValues(alpha: 0.5),
-                    ),
+                  if (i > 0) Divider(height: 1, color: surfaces.rowDivider),
                   _BatchItemRow(item: items[i], onTapLink: onTapLink),
                 ],
               ],
@@ -985,40 +1063,46 @@ class _BatchToolBody extends StatelessWidget {
           const AcpToolLiveActivityRow(label: 'Running batch…'),
         if (presentation.summary case final summary?
             when summary.trim().isNotEmpty) ...[
-          Divider(height: 1, color: scheme.outlineVariant),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            child: Text(
-              summary.trim(),
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: scheme.onSurfaceVariant,
+          Divider(height: 1, color: surfaces.divider),
+          ColoredBox(
+            color: surfaces.subHeader,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              child: Text(
+                summary.trim(),
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: surfaces.mutedText,
+                ),
               ),
             ),
           ),
         ],
         if (presentation.error case final err? when err.trim().isNotEmpty) ...[
-          Divider(height: 1, color: scheme.outlineVariant),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.only(top: 1),
-                  child: Icon(
-                    Icons.error_outline,
-                    size: 14,
-                    color: scheme.error,
+          Divider(height: 1, color: surfaces.divider),
+          ColoredBox(
+            color: surfaces.subHeader,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 1),
+                    child: Icon(
+                      Icons.error_outline,
+                      size: 14,
+                      color: errorSignal,
+                    ),
                   ),
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    err.trim(),
-                    style: mono.copyWith(fontSize: 11.5, color: scheme.error),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      err.trim(),
+                      style: mono.copyWith(fontSize: 11.5, color: errorSignal),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ],
@@ -1036,10 +1120,11 @@ class _BatchItemRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final mono = AcpChatTypography.monoStyleOf(context);
     final isRunning = item.status == AcpToolStatus.running;
     final isFailed = item.status == AcpToolStatus.failed;
-    final well = _wellSurface(context);
+    final well = surfaces.body;
     final activeSignal = legibleColor(scheme.primary, background: well);
     final errorSignal = legibleDiffColor(
       scheme.error,
@@ -1054,7 +1139,7 @@ class _BatchItemRow extends StatelessWidget {
       AcpToolStatus.completed => Icon(
         Icons.check_rounded,
         size: 14,
-        color: scheme.onSurfaceVariant,
+        color: surfaces.mutedText,
       ),
       AcpToolStatus.failed => Icon(
         Icons.error_outline,
@@ -1064,12 +1149,12 @@ class _BatchItemRow extends StatelessWidget {
       AcpToolStatus.cancelled => Icon(
         Icons.cancel_outlined,
         size: 14,
-        color: scheme.onSurfaceVariant,
+        color: surfaces.mutedText,
       ),
       AcpToolStatus.pending => Icon(
         Icons.schedule,
         size: 14,
-        color: scheme.onSurfaceVariant,
+        color: surfaces.mutedText,
       ),
     };
 
@@ -1116,9 +1201,7 @@ class _BatchItemRow extends StatelessWidget {
                           textAlign: TextAlign.right,
                           style: mono.copyWith(
                             fontSize: 10.5,
-                            color: isFailed
-                                ? scheme.error
-                                : scheme.onSurfaceVariant,
+                            color: isFailed ? errorSignal : surfaces.mutedText,
                           ),
                         ),
                       ),
@@ -1134,7 +1217,7 @@ class _BatchItemRow extends StatelessWidget {
                       style: mono.copyWith(
                         fontSize: 11,
                         height: 1.3,
-                        color: scheme.onSurfaceVariant,
+                        color: surfaces.mutedText,
                       ),
                     ),
                   ),
@@ -1149,9 +1232,7 @@ class _BatchItemRow extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                       style: mono.copyWith(
                         fontSize: 11,
-                        color: isFailed
-                            ? scheme.error
-                            : scheme.onSurfaceVariant,
+                        color: isFailed ? errorSignal : surfaces.mutedText,
                       ),
                     ),
                   ),
@@ -1184,6 +1265,8 @@ class _StructuredToolBody extends StatefulWidget {
 class _StructuredToolBodyState extends State<_StructuredToolBody> {
   String? _cachedOutputText;
   Brightness? _cachedBrightness;
+  Color? _cachedBackground;
+  Color? _cachedInk;
   String? _cachedLanguage;
   List<TextSpan>? _cachedSpans;
 
@@ -1202,12 +1285,16 @@ class _StructuredToolBodyState extends State<_StructuredToolBody> {
   List<TextSpan>? _resolveSpans(
     AcpStructuredToolPresentation presentation,
     String outputText,
-    Brightness brightness,
-  ) {
+    Brightness brightness, {
+    required Color background,
+    required Color ink,
+  }) {
     final language = _structuredLanguage(presentation, outputText);
     if (language == null) {
       _cachedOutputText = null;
       _cachedBrightness = null;
+      _cachedBackground = null;
+      _cachedInk = null;
       _cachedLanguage = null;
       _cachedSpans = null;
       return null;
@@ -1215,15 +1302,19 @@ class _StructuredToolBodyState extends State<_StructuredToolBody> {
     if (_cachedSpans != null &&
         _cachedOutputText == outputText &&
         _cachedBrightness == brightness &&
+        _cachedBackground == background &&
+        _cachedInk == ink &&
         _cachedLanguage == language) {
       return _cachedSpans;
     }
     _cachedOutputText = outputText;
     _cachedBrightness = brightness;
+    _cachedBackground = background;
+    _cachedInk = ink;
     _cachedLanguage = language;
     return _cachedSpans = buildAcpHighlightSpans(
       outputText,
-      theme: defaultAcpSyntaxTheme(brightness),
+      theme: _legibleSyntaxTheme(brightness, background: background, ink: ink),
       language: language,
     );
   }
@@ -1232,6 +1323,7 @@ class _StructuredToolBodyState extends State<_StructuredToolBody> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final mono = AcpChatTypography.monoStyleOf(context);
     final p = widget.presentation;
     final hasInputs = p.inputs.isNotEmpty;
@@ -1240,20 +1332,25 @@ class _StructuredToolBodyState extends State<_StructuredToolBody> {
     final hasOutputText = outputText != null && outputText.isNotEmpty;
     final hasOutput = hasOutputFields || hasOutputText;
     final imageActions = AcpImageActions.maybeOf(context);
-    final well = _wellSurface(context);
+    final well = surfaces.body;
+    final activeSignal = legibleColor(scheme.primary, background: well);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
         if (hasInputs)
-          _KeyValueSection(
-            fields: p.inputs,
-            onOpenLocation: widget.onOpenLocation,
-            onTapLink: widget.onTapLink,
+          ColoredBox(
+            color: surfaces.subHeader,
+            child: _KeyValueSection(
+              fields: p.inputs,
+              surface: surfaces.subHeader,
+              onOpenLocation: widget.onOpenLocation,
+              onTapLink: widget.onTapLink,
+            ),
           ),
         if (hasInputs && (hasOutput || widget.active))
-          Divider(height: 1, color: scheme.outlineVariant),
+          Divider(height: 1, color: surfaces.divider),
         if (!hasOutput && widget.active)
           const AcpToolLiveActivityRow(label: 'Running…')
         else if (hasOutputFields)
@@ -1261,6 +1358,7 @@ class _StructuredToolBodyState extends State<_StructuredToolBody> {
             color: well,
             child: _KeyValueSection(
               fields: p.outputFields,
+              surface: well,
               onOpenLocation: widget.onOpenLocation,
               onTapLink: widget.onTapLink,
             ),
@@ -1280,19 +1378,32 @@ class _StructuredToolBodyState extends State<_StructuredToolBody> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     if (p.outputIsMarkdown)
-                      AcpMarkdown(
-                        data: outputText,
-                        onTapLink: widget.onTapLink,
-                        machineContent: true,
-                        imageResolver: imageActions?.resolver,
-                        onTapImage: imageActions?.onTap,
+                      Theme(
+                        data: theme.copyWith(
+                          colorScheme: scheme.copyWith(
+                            surfaceContainerHighest: surfaces.header,
+                          ),
+                        ),
+                        child: AcpMarkdown(
+                          data: outputText,
+                          onTapLink: widget.onTapLink,
+                          machineContent: true,
+                          imageResolver: imageActions?.resolver,
+                          onTapImage: imageActions?.onTap,
+                        ),
                       )
                     else
                       SingleChildScrollView(
                         scrollDirection: Axis.horizontal,
                         child: AcpPathText(
                           text: outputText,
-                          spans: _resolveSpans(p, outputText, theme.brightness),
+                          spans: _resolveSpans(
+                            p,
+                            outputText,
+                            theme.brightness,
+                            background: well,
+                            ink: scheme.onSurface,
+                          ),
                           onTapPath: acpPathTapHandler(widget.onTapLink),
                           style: mono.copyWith(
                             fontSize: 11.5,
@@ -1304,7 +1415,7 @@ class _StructuredToolBodyState extends State<_StructuredToolBody> {
                     if (widget.active)
                       Padding(
                         padding: const EdgeInsets.only(top: 4),
-                        child: CursorBlock(color: scheme.primary, size: 11.5),
+                        child: CursorBlock(color: activeSignal, size: 11.5),
                       ),
                   ],
                 ),
@@ -1319,17 +1430,20 @@ class _StructuredToolBodyState extends State<_StructuredToolBody> {
 class _KeyValueSection extends StatelessWidget {
   const _KeyValueSection({
     required this.fields,
+    required this.surface,
     this.onOpenLocation,
     this.onTapLink,
   });
 
   final List<AcpToolField> fields;
+  final Color surface;
   final ValueChanged<AcpToolLocation>? onOpenLocation;
   final MarkdownTapLinkCallback? onTapLink;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final mono = AcpChatTypography.monoStyleOf(context);
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
@@ -1343,6 +1457,8 @@ class _KeyValueSection extends StatelessWidget {
               field: fields[i],
               mono: mono,
               scheme: scheme,
+              surfaces: surfaces,
+              surface: surface,
               onOpenLocation: onOpenLocation,
               onTapLink: onTapLink,
             ),
@@ -1358,6 +1474,8 @@ class _KeyValueFieldRow extends StatelessWidget {
     required this.field,
     required this.mono,
     required this.scheme,
+    required this.surfaces,
+    required this.surface,
     this.onOpenLocation,
     this.onTapLink,
   });
@@ -1365,11 +1483,18 @@ class _KeyValueFieldRow extends StatelessWidget {
   final AcpToolField field;
   final TextStyle mono;
   final ColorScheme scheme;
+  final AcpToolSurfaces surfaces;
+  final Color surface;
   final ValueChanged<AcpToolLocation>? onOpenLocation;
   final MarkdownTapLinkCallback? onTapLink;
 
   @override
   Widget build(BuildContext context) {
+    final linkColor = legibleDiffColor(
+      scheme.primary,
+      background: surface,
+      ink: scheme.onSurface,
+    );
     final keyText = Text(
       field.key,
       maxLines: 1,
@@ -1377,7 +1502,7 @@ class _KeyValueFieldRow extends StatelessWidget {
       style: mono.copyWith(
         fontSize: 11,
         fontWeight: FontWeight.w500,
-        color: scheme.onSurfaceVariant,
+        color: surfaces.mutedText,
       ),
     );
     final canOpenPath =
@@ -1398,9 +1523,9 @@ class _KeyValueFieldRow extends StatelessWidget {
               overflow: TextOverflow.ellipsis,
               style: mono.copyWith(
                 fontSize: 11.5,
-                color: scheme.primary,
+                color: linkColor,
                 decoration: TextDecoration.underline,
-                decorationColor: scheme.primary,
+                decorationColor: linkColor,
               ),
             ),
           )

@@ -214,7 +214,7 @@ void main() {
           (settledBox.decoration as BoxDecoration).border! as Border;
       expect(
         settledBorder.top.color,
-        FluttyTheme.dark.colorScheme.error.withValues(alpha: 0.45),
+        FluttyTheme.dark.colorScheme.error.withValues(alpha: 0.65),
       );
 
       // While still active with failures, the group header retains CursorBlock

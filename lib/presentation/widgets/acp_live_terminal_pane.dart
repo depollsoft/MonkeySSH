@@ -9,6 +9,7 @@ import 'acp_ansi_text.dart';
 import 'acp_chat_typography.dart';
 import 'acp_diff.dart' show legibleDiffColor;
 import 'acp_path_text.dart';
+import 'acp_tool_chrome.dart' show AcpToolSurfaces;
 import 'cursor_block.dart';
 
 /// Exit status metadata rendered in the header of [AcpLiveTerminalPane].
@@ -312,16 +313,12 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
+    final surfaces = AcpToolSurfaces.of(context);
     final mono = AcpChatTypography.monoStyleOf(context);
-    final wellSurface = widget.embedded
-        ? Color.alphaBlend(
-            (isDark ? Colors.black : scheme.onSurface).withValues(
-              alpha: isDark ? 0.24 : 0.035,
-            ),
-            scheme.surface,
-          )
-        : scheme.surfaceContainerHighest;
+    final wellSurface = surfaces.body;
+    final headerSurface = widget.embedded
+        ? surfaces.subHeader
+        : surfaces.header;
 
     final outputStyle = mono.copyWith(
       fontSize: 11.5,
@@ -349,83 +346,91 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
     final showHeader = hasCommand || hasCwd || exit != null;
 
     final exitColor = exit == null
-        ? scheme.onSurfaceVariant
+        ? surfaces.mutedText
         : exit.failed
         ? legibleDiffColor(
             scheme.error,
-            background: wellSurface,
+            background: headerSurface,
             ink: scheme.onSurface,
           )
-        : scheme.onSurfaceVariant;
+        : surfaces.mutedText;
 
+    final headerSignal = legibleColor(
+      scheme.primary,
+      background: headerSurface,
+    );
     final activeSignal = legibleColor(scheme.primary, background: wellSurface);
     final body = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
         if (showHeader)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(10, 8, 6, 6),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (hasCommand)
-                        Text.rich(
-                          TextSpan(
-                            children: [
-                              TextSpan(
-                                text: r'$ ',
-                                style: outputStyle.copyWith(
-                                  fontWeight: FontWeight.w700,
-                                  color: widget.running
-                                      ? activeSignal
-                                      : scheme.onSurfaceVariant,
+          ColoredBox(
+            color: headerSurface,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(10, 8, 6, 6),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (hasCommand)
+                          Text.rich(
+                            TextSpan(
+                              children: [
+                                TextSpan(
+                                  text: r'$ ',
+                                  style: outputStyle.copyWith(
+                                    fontWeight: FontWeight.w700,
+                                    color: widget.running
+                                        ? headerSignal
+                                        : surfaces.mutedText,
+                                  ),
                                 ),
-                              ),
-                              TextSpan(
-                                text: command,
-                                style: outputStyle.copyWith(
-                                  fontWeight: FontWeight.w600,
-                                  color: scheme.onSurface,
+                                TextSpan(
+                                  text: command,
+                                  style: outputStyle.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                    color: scheme.onSurface,
+                                  ),
                                 ),
-                              ),
-                            ],
-                          ),
-                          maxLines: 3,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      if (hasCwd)
-                        Padding(
-                          padding: EdgeInsets.only(top: hasCommand ? 2 : 0),
-                          child: Text(
-                            cwd,
-                            maxLines: 1,
+                              ],
+                            ),
+                            maxLines: 3,
                             overflow: TextOverflow.ellipsis,
-                            style: mono.copyWith(
-                              fontSize: 10.5,
-                              height: 1.2,
-                              color: scheme.onSurfaceVariant,
+                          ),
+                        if (hasCwd)
+                          Padding(
+                            padding: EdgeInsets.only(top: hasCommand ? 2 : 0),
+                            child: Text(
+                              cwd,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: mono.copyWith(
+                                fontSize: 10.5,
+                                height: 1.2,
+                                color: surfaces.mutedText,
+                              ),
                             ),
                           ),
-                        ),
-                    ],
+                      ],
+                    ),
                   ),
-                ),
-                if (exit != null) ...[
-                  const SizedBox(width: FluttyTheme.spacingSm),
-                  _ExitPill(exit: exit, color: exitColor, scheme: scheme),
+                  if (exit != null) ...[
+                    const SizedBox(width: FluttyTheme.spacingSm),
+                    _ExitPill(exit: exit, color: exitColor, scheme: scheme),
+                  ],
+                  if (canCopy)
+                    _CopyIconButton(copied: _copied, onTap: _copyText),
                 ],
-                if (canCopy) _CopyIconButton(copied: _copied, onTap: _copyText),
-              ],
+              ),
             ),
           ),
         if (showHeader && (hasOutput || widget.running))
-          Divider(height: 1, color: scheme.outlineVariant),
+          Divider(height: 1, color: surfaces.divider),
         if (hasOutput || widget.running)
           Stack(
             children: [
@@ -437,12 +442,12 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
                     controller: _scroll,
                     padding: EdgeInsets.fromLTRB(
                       10,
-                      showHeader ? 8 : 8,
+                      8,
                       showHeader || !canCopy ? 10 : 38,
                       8,
                     ),
                     child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         if (widget.truncated)
@@ -452,19 +457,16 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
                               '… earlier output trimmed',
                               style: mono.copyWith(
                                 fontSize: 10.5,
-                                color: scheme.onSurfaceVariant,
+                                color: surfaces.mutedText,
                               ),
                             ),
                           ),
                         if (hasStdout)
-                          SingleChildScrollView(
-                            scrollDirection: Axis.horizontal,
-                            child: _TerminalTextBlock(
-                              plainText: _stdoutPlain,
-                              spans: _stdoutSpans,
-                              style: outputStyle,
-                              onTapPath: widget.onTapPath,
-                            ),
+                          _TerminalTextBlock(
+                            plainText: _stdoutPlain,
+                            spans: _stdoutSpans,
+                            style: outputStyle,
+                            onTapPath: widget.onTapPath,
                           ),
                         if (hasStderr) ...[
                           if (hasStdout) ...[
@@ -483,14 +485,11 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
                             ),
                             const SizedBox(height: 2),
                           ],
-                          SingleChildScrollView(
-                            scrollDirection: Axis.horizontal,
-                            child: _TerminalTextBlock(
-                              plainText: _stderrPlain,
-                              spans: _stderrSpans,
-                              style: outputStyle,
-                              onTapPath: widget.onTapPath,
-                            ),
+                          _TerminalTextBlock(
+                            plainText: _stderrPlain,
+                            spans: _stderrSpans,
+                            style: outputStyle,
+                            onTapPath: widget.onTapPath,
                           ),
                         ],
                         if (widget.running)
@@ -506,7 +505,7 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
                                     'Waiting for output…',
                                     style: mono.copyWith(
                                       fontSize: 11,
-                                      color: scheme.onSurfaceVariant,
+                                      color: surfaces.mutedText,
                                     ),
                                   ),
                                 ],
@@ -543,10 +542,10 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
       decoration: BoxDecoration(
         color: wellSurface,
         borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-        border: Border.all(color: scheme.outlineVariant),
+        border: Border.all(color: surfaces.border),
       ),
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm - 1),
         child: body,
       ),
     );
@@ -596,12 +595,13 @@ class _ExitPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final surfaces = AcpToolSurfaces.of(context);
     final mono = AcpChatTypography.monoStyleOf(context);
     return DecoratedBox(
       decoration: BoxDecoration(
         color: exit.failed
-            ? scheme.error.withValues(alpha: 0.12)
-            : scheme.onSurface.withValues(alpha: 0.06),
+            ? scheme.error.withValues(alpha: 0.14)
+            : surfaces.pillBackground,
         borderRadius: BorderRadius.circular(6),
       ),
       child: Padding(
@@ -635,6 +635,11 @@ class _CopyIconButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
+    final copiedColor = legibleColor(
+      scheme.primary,
+      background: surfaces.subHeader,
+    );
     return Tooltip(
       message: copied ? 'Copied' : 'Copy output',
       child: InkWell(
@@ -645,7 +650,7 @@ class _CopyIconButton extends StatelessWidget {
           child: Icon(
             copied ? Icons.check_rounded : Icons.copy_rounded,
             size: 14,
-            color: copied ? scheme.primary : scheme.onSurfaceVariant,
+            color: copied ? copiedColor : surfaces.mutedText,
             semanticLabel: copied ? 'Copied' : 'Copy output',
           ),
         ),
@@ -662,12 +667,17 @@ class _FollowTailPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final mono = AcpChatTypography.monoStyleOf(context);
+    final labelColor = legibleColor(
+      scheme.primary,
+      background: surfaces.header,
+    );
     return Material(
-      color: scheme.surfaceContainerHigh,
+      color: surfaces.header,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-        side: BorderSide(color: scheme.primary.withValues(alpha: 0.6)),
+        side: BorderSide(color: scheme.primary.withValues(alpha: 0.65)),
       ),
       child: InkWell(
         onTap: onTap,
@@ -677,18 +687,14 @@ class _FollowTailPill extends StatelessWidget {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(
-                Icons.arrow_downward_rounded,
-                size: 13,
-                color: scheme.primary,
-              ),
+              Icon(Icons.arrow_downward_rounded, size: 13, color: labelColor),
               const SizedBox(width: 4),
               Text(
                 'Follow',
                 style: mono.copyWith(
                   fontSize: 11,
                   fontWeight: FontWeight.w600,
-                  color: scheme.primary,
+                  color: labelColor,
                 ),
               ),
             ],

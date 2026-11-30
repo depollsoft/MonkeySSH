@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../domain/models/acp_terminal_display.dart';
 import 'acp_chat_typography.dart';
 import 'acp_live_terminal_pane.dart';
+import 'acp_tool_chrome.dart' show AcpToolSurfaces;
 
 /// Resolves the live display of a client-run terminal by its ACP id.
 typedef AcpTerminalDisplayResolver =
@@ -164,36 +165,32 @@ class _AcpTerminalOutputViewState extends State<AcpTerminalOutputView> {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final mono = AcpChatTypography.monoStyleOf(context);
     final display = widget.display.value;
     if (display == null) {
       // A terminal from before the app reconnected: say so instead of
       // expanding onto nothing.
-      return Padding(
+      final notice = Padding(
         padding: widget.embedded
             ? const EdgeInsets.symmetric(horizontal: 10, vertical: 8)
             : EdgeInsets.zero,
         child: Row(
           children: [
-            Icon(
-              Icons.terminal_rounded,
-              size: 14,
-              color: scheme.onSurfaceVariant,
-            ),
+            Icon(Icons.terminal_rounded, size: 14, color: surfaces.mutedText),
             const SizedBox(width: 6),
             Expanded(
               child: Text(
                 'Terminal output is no longer available',
-                style: mono.copyWith(
-                  fontSize: 11.5,
-                  color: scheme.onSurfaceVariant,
-                ),
+                style: mono.copyWith(fontSize: 11.5, color: surfaces.mutedText),
               ),
             ),
           ],
         ),
       );
+      return widget.embedded
+          ? ColoredBox(color: surfaces.body, child: notice)
+          : notice;
     }
     final running = !display.exited && !display.released;
     final exit = AcpTerminalExitBadge.resolve(

@@ -279,5 +279,44 @@ void main() {
       await tester.pump();
       expect(find.text('2.3s'), findsOneWidget);
     });
+
+    testWidgets(
+      'AcpToolSurfaces separates header, body, and borders from chat canvas in dark and light themes',
+      (tester) async {
+        for (final theme in [FluttyTheme.dark, FluttyTheme.light]) {
+          late AcpToolSurfaces resolved;
+          await tester.pumpWidget(
+            _wrap(
+              Builder(
+                builder: (context) {
+                  resolved = AcpToolSurfaces.of(context);
+                  return const SizedBox.shrink();
+                },
+              ),
+              theme: theme,
+            ),
+          );
+          final canvas = theme.scaffoldBackgroundColor;
+          expect(resolved.body, isNot(equals(canvas)));
+          expect(resolved.header, isNot(equals(resolved.body)));
+          expect(
+            contrastRatio(resolved.body, canvas),
+            greaterThanOrEqualTo(1.10),
+          );
+          expect(
+            contrastRatio(resolved.border, canvas),
+            greaterThanOrEqualTo(1.40),
+          );
+          expect(
+            contrastRatio(resolved.mutedText, resolved.header),
+            greaterThanOrEqualTo(4.5),
+          );
+          expect(
+            contrastRatio(resolved.mutedText, resolved.body),
+            greaterThanOrEqualTo(4.5),
+          );
+        }
+      },
+    );
   });
 }

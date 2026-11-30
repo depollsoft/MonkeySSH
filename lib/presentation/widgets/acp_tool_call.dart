@@ -268,6 +268,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
   Widget _buildStatusIndicator(
     BuildContext context,
     ColorScheme scheme,
+    AcpToolSurfaces surfaces,
     Color primaryText,
     Color errorText,
     TextStyle monoStyle,
@@ -276,11 +277,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
   }) {
     switch (call.status) {
       case AcpToolStatus.completed:
-        return Icon(
-          Icons.check_rounded,
-          size: 15,
-          color: scheme.onSurfaceVariant,
-        );
+        return Icon(Icons.check_rounded, size: 15, color: surfaces.mutedText);
       case AcpToolStatus.running:
         final showsBodyCursor =
             expanded && _bodyShowsCursorBlock(context, call);
@@ -288,7 +285,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
           mainAxisSize: MainAxisSize.min,
           children: [
             if (!widget.grouped && !showsBodyCursor) ...[
-              CursorBlock(size: 10, color: scheme.primary),
+              CursorBlock(size: 10, color: primaryText),
               const SizedBox(width: 5),
             ] else ...[
               Icon(Icons.sync, size: 13, color: primaryText),
@@ -308,7 +305,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
         return Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.schedule, size: 13, color: scheme.onSurfaceVariant),
+            Icon(Icons.schedule, size: 13, color: surfaces.mutedText),
             const SizedBox(width: 3),
             Flexible(
               child: Text(
@@ -317,7 +314,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
                 overflow: TextOverflow.ellipsis,
                 style: monoStyle.copyWith(
                   fontSize: 11,
-                  color: scheme.onSurfaceVariant,
+                  color: surfaces.mutedText,
                 ),
               ),
             ),
@@ -347,11 +344,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
         return Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(
-              Icons.cancel_outlined,
-              size: 13,
-              color: scheme.onSurfaceVariant,
-            ),
+            Icon(Icons.cancel_outlined, size: 13, color: surfaces.mutedText),
             const SizedBox(width: 3),
             Flexible(
               child: Text(
@@ -360,7 +353,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
                 overflow: TextOverflow.ellipsis,
                 style: monoStyle.copyWith(
                   fontSize: 11,
-                  color: scheme.onSurfaceVariant,
+                  color: surfaces.mutedText,
                 ),
               ),
             ),
@@ -371,6 +364,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
 
   Widget? _buildPresentationMeta(
     ColorScheme scheme,
+    AcpToolSurfaces surfaces,
     Color primaryText,
     Color errorText,
     AcpToolCall call,
@@ -384,8 +378,8 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
         final isError = exitCode != 0;
         return AcpToolMetaPill(
           label: 'exit $exitCode',
-          foreground: isError ? errorText : scheme.onSurfaceVariant,
-          background: isError ? scheme.error.withValues(alpha: 0.12) : null,
+          foreground: isError ? errorText : surfaces.mutedText,
+          background: isError ? scheme.error.withValues(alpha: 0.14) : null,
         );
       case final AcpReadToolPresentation p:
         final start = p.startLine;
@@ -405,8 +399,8 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
         final active = _isActive(call);
         return AcpToolMetaPill(
           label: '${p.completedCount}/${p.items.length}',
-          foreground: active ? primaryText : scheme.onSurfaceVariant,
-          background: active ? scheme.primary.withValues(alpha: 0.12) : null,
+          foreground: active ? primaryText : surfaces.mutedText,
+          background: active ? scheme.primary.withValues(alpha: 0.14) : null,
         );
       case AcpEditToolPresentation():
       case AcpFetchToolPresentation():
@@ -465,15 +459,12 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final monoStyle = AcpChatTypography.monoStyleOf(context);
     final call = widget.toolCall;
     final status = call.status;
     final active = _isActive(call);
-    final surfaceBackground = Color.lerp(
-      scheme.surface,
-      scheme.surfaceContainerHighest,
-      0.35,
-    )!;
+    final surfaceBackground = surfaces.header;
     final primaryText = legibleDiffColor(
       scheme.primary,
       background: surfaceBackground,
@@ -487,7 +478,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
     final kindColor = switch (status) {
       AcpToolStatus.failed => errorText,
       AcpToolStatus.running => primaryText,
-      _ => scheme.onSurfaceVariant,
+      _ => surfaces.mutedText,
     };
 
     final diffStats = !active
@@ -499,7 +490,13 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
     );
     final presentationMeta = widget.subagentExpanded == false
         ? null
-        : _buildPresentationMeta(scheme, primaryText, errorText, call);
+        : _buildPresentationMeta(
+            scheme,
+            surfaces,
+            primaryText,
+            errorText,
+            call,
+          );
 
     final expanded = widget.subagentExpanded ?? _expanded;
     final hasDisclosure = widget.subagentExpanded != null || _hasDetails;
@@ -561,7 +558,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: monoStyle.copyWith(
-                                  color: scheme.onSurfaceVariant,
+                                  color: surfaces.mutedText,
                                   fontSize: 11.5,
                                   fontWeight: FontWeight.w400,
                                 ),
@@ -605,7 +602,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
                                   fontWeight: FontWeight.w500,
                                   color: active
                                       ? primaryText
-                                      : scheme.onSurfaceVariant,
+                                      : surfaces.mutedText,
                                   fontFeatures: const [
                                     FontFeature.tabularFigures(),
                                   ],
@@ -616,6 +613,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
                             _buildStatusIndicator(
                               context,
                               scheme,
+                              surfaces,
                               primaryText,
                               errorText,
                               monoStyle,
@@ -629,7 +627,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
                                     ? Icons.expand_less
                                     : Icons.expand_more,
                                 size: 18,
-                                color: scheme.onSurfaceVariant,
+                                color: surfaces.mutedText,
                               ),
                             ],
                           ],
@@ -725,36 +723,36 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
           ),
         AcpToolExpandTransition(
           expanded: expanded && _hasDetails,
-          child: hasPresentation
-              ? Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Divider(
-                      height: 1,
-                      thickness: 1,
-                      color: scheme.outlineVariant,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Divider(height: 1, thickness: 1, color: surfaces.divider),
+              if (hasPresentation)
+                _ToolCallDetails(
+                  toolCall: call,
+                  onOpenLocation: widget.onOpenLocation,
+                  onTapLink: widget.onTapLink,
+                )
+              else
+                ColoredBox(
+                  color: surfaces.body,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                      FluttyTheme.spacingSm,
+                      FluttyTheme.spacingSm,
+                      FluttyTheme.spacingSm,
+                      FluttyTheme.spacingSm,
                     ),
-                    _ToolCallDetails(
+                    child: _ToolCallDetails(
                       toolCall: call,
                       onOpenLocation: widget.onOpenLocation,
                       onTapLink: widget.onTapLink,
                     ),
-                  ],
-                )
-              : Padding(
-                  padding: const EdgeInsets.fromLTRB(
-                    FluttyTheme.spacingSm,
-                    0,
-                    FluttyTheme.spacingSm,
-                    6,
-                  ),
-                  child: _ToolCallDetails(
-                    toolCall: call,
-                    onOpenLocation: widget.onOpenLocation,
-                    onTapLink: widget.onTapLink,
                   ),
                 ),
+            ],
+          ),
         ),
       ],
     );
@@ -767,11 +765,11 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
               borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
               border: Border.all(
                 color: switch (status) {
-                  AcpToolStatus.failed => scheme.error.withValues(alpha: 0.45),
+                  AcpToolStatus.failed => scheme.error.withValues(alpha: 0.65),
                   AcpToolStatus.running => scheme.primary.withValues(
-                    alpha: 0.35,
+                    alpha: 0.55,
                   ),
-                  _ => scheme.outlineVariant,
+                  _ => surfaces.border,
                 },
               ),
             ),
@@ -847,6 +845,7 @@ class _ToolCallDetails extends StatelessWidget {
     required AcpTerminalOutputScope? terminals,
     required bool showsTerminals,
   }) {
+    final surfaces = AcpToolSurfaces.of(context);
     final presentationHandlesLocations =
         presentation is AcpEditToolPresentation ||
         presentation is AcpReadToolPresentation ||
@@ -875,12 +874,15 @@ class _ToolCallDetails extends StatelessWidget {
       if (toolCall.omittedTerminalCount > 0) {
         final count = toolCall.omittedTerminalCount;
         sections.add(
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            child: Text(
-              '$count more ${count == 1 ? 'terminal' : 'terminals'} not shown',
-              style: AcpChatTypography.monoStyleOf(context)
-                  .copyWith(fontSize: 11.5, color: scheme.onSurfaceVariant),
+          ColoredBox(
+            color: surfaces.subHeader,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              child: Text(
+                '$count more ${count == 1 ? 'terminal' : 'terminals'} not shown',
+                style: AcpChatTypography.monoStyleOf(context)
+                    .copyWith(fontSize: 11.5, color: surfaces.mutedText),
+              ),
             ),
           ),
         );
@@ -889,11 +891,14 @@ class _ToolCallDetails extends StatelessWidget {
 
     if (!presentationHandlesLocations && toolCall.locations.isNotEmpty) {
       sections.add(
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          child: _LocationsSection(
-            locations: toolCall.locations,
-            onOpenLocation: onOpenLocation,
+        ColoredBox(
+          color: surfaces.subHeader,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: _LocationsSection(
+              locations: toolCall.locations,
+              onOpenLocation: onOpenLocation,
+            ),
           ),
         ),
       );
@@ -902,19 +907,22 @@ class _ToolCallDetails extends StatelessWidget {
     if (toolCall.resources.isNotEmpty) {
       final actions = AcpResourceActions.maybeOf(context);
       sections.add(
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          child: Wrap(
-            spacing: FluttyTheme.spacingXs,
-            runSpacing: FluttyTheme.spacingXs,
-            children: [
-              for (final resource in toolCall.resources)
-                AcpResourceChip(
-                  resource: resource,
-                  onOpen: actions?.onOpen,
-                  onCopy: actions?.onCopy,
-                ),
-            ],
+        ColoredBox(
+          color: surfaces.subHeader,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            child: Wrap(
+              spacing: FluttyTheme.spacingXs,
+              runSpacing: FluttyTheme.spacingXs,
+              children: [
+                for (final resource in toolCall.resources)
+                  AcpResourceChip(
+                    resource: resource,
+                    onOpen: actions?.onOpen,
+                    onCopy: actions?.onCopy,
+                  ),
+              ],
+            ),
           ),
         ),
       );
@@ -925,8 +933,7 @@ class _ToolCallDetails extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         for (var i = 0; i < sections.length; i++) ...[
-          if (i > 0)
-            Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
+          if (i > 0) Divider(height: 1, thickness: 1, color: surfaces.divider),
           sections[i],
         ],
       ],
@@ -1061,6 +1068,7 @@ class _RichToolResult extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final surfaces = AcpToolSurfaces.of(context);
     final imageActions = AcpImageActions.maybeOf(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1069,7 +1077,7 @@ class _RichToolResult extends StatelessWidget {
         Text(
           'result',
           style: Theme.of(context).textTheme.labelSmall
-              ?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
+              ?.copyWith(color: surfaces.mutedText),
         ),
         const SizedBox(height: 2),
         AcpMarkdown(
@@ -1173,22 +1181,15 @@ class _ToolPayloadStreamState extends State<_ToolPayloadStream> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: scheme.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(6),
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: AcpPathText(
-            text: _text,
-            onTapPath: acpPathTapHandler(widget.onTapLink),
-            style: AcpChatTypography.monoStyleOf(
-              context,
-            ).copyWith(fontSize: 11.5, color: scheme.onSurface, height: 1.35),
-          ),
+    return Padding(
+      padding: const EdgeInsets.all(2),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: AcpPathText(
+          text: _text,
+          onTapPath: acpPathTapHandler(widget.onTapLink),
+          style: AcpChatTypography.monoStyleOf(context)
+              .copyWith(fontSize: 11.5, color: scheme.onSurface, height: 1.35),
         ),
       ),
     );
@@ -1204,7 +1205,7 @@ class _LocationsSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
@@ -1212,7 +1213,7 @@ class _LocationsSection extends StatelessWidget {
         Text(
           locations.length == 1 ? 'Location' : 'Locations',
           style: theme.textTheme.labelSmall?.copyWith(
-            color: scheme.onSurfaceVariant,
+            color: surfaces.mutedText,
           ),
         ),
         const SizedBox(height: FluttyTheme.spacingXs),
@@ -1232,6 +1233,12 @@ class _LocationRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
+    final linkColor = legibleDiffColor(
+      scheme.primary,
+      background: surfaces.subHeader,
+      ink: scheme.onSurface,
+    );
     final label = location.line == null
         ? location.path
         : '${location.path}:${location.line}';
@@ -1242,7 +1249,7 @@ class _LocationRow extends StatelessWidget {
         padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
         child: Row(
           children: [
-            Icon(Icons.description_outlined, size: 14, color: scheme.primary),
+            Icon(Icons.description_outlined, size: 14, color: linkColor),
             const SizedBox(width: 6),
             Expanded(
               child: Text(
@@ -1251,8 +1258,9 @@ class _LocationRow extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
                 style: AcpChatTypography.monoStyleOf(context).copyWith(
                   fontSize: 12,
-                  color: onOpen == null ? scheme.onSurface : scheme.primary,
+                  color: onOpen == null ? scheme.onSurface : linkColor,
                   decoration: onOpen == null ? null : TextDecoration.underline,
+                  decorationColor: linkColor,
                 ),
               ),
             ),

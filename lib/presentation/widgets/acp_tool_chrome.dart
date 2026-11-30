@@ -2,10 +2,131 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
-import '../../domain/models/terminal_theme.dart' show legibleColor;
+import '../../domain/models/terminal_theme.dart'
+    show contrastRatio, legibleColor;
 import 'acp_chat_typography.dart';
 import 'acp_diff.dart' show legibleDiffColor;
 import 'cursor_block.dart';
+
+/// Resolved tonal ladder for ACP tool cards and their expanded detail bodies.
+///
+/// Guarantees crisp separation from the chat canvas (`scaffoldBackgroundColor`)
+/// and a clear header-to-body hierarchy across MonkeySSH's dark theme, light
+/// theme, and terminal-driven palettes without nested card borders or dark
+/// drop shadows.
+@immutable
+final class AcpToolSurfaces {
+  /// Creates a resolved tool surface palette.
+  const AcpToolSurfaces({
+    required this.header,
+    required this.subHeader,
+    required this.body,
+    required this.border,
+    required this.divider,
+    required this.rowDivider,
+    required this.pillBackground,
+    required this.mutedText,
+  });
+
+  /// Resolves the tool surface ladder from the ambient [Theme].
+  factory AcpToolSurfaces.of(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final canvas = theme.scaffoldBackgroundColor;
+    final card = scheme.surfaceContainerHighest;
+    final outline = scheme.outline;
+    final onSurface = scheme.onSurface;
+
+    final Color header;
+    final Color subHeader;
+    final Color body;
+    final Color border;
+    final Color divider;
+    final Color rowDivider;
+    final Color pillBackground;
+
+    if (isDark) {
+      // Keep the theme's cool-slate hue by stepping along card -> outline so
+      // both the expanded body and card header sit cleanly above the canvas.
+      body = contrastRatio(card, canvas) >= 1.12
+          ? card
+          : Color.lerp(canvas, outline, 0.55)!;
+      header = Color.lerp(body, outline, 0.52)!;
+      subHeader = Color.lerp(body, outline, 0.26)!;
+      border = Color.lerp(outline, onSurface, 0.11)!;
+      divider = Color.lerp(outline, onSurface, 0.04)!;
+      rowDivider = divider.withValues(alpha: 0.72);
+      pillBackground = onSurface.withValues(alpha: 0.09);
+    } else {
+      // Crisp elevated card header over the pale canvas, paired with a clearly
+      // shaded cool-slate expanded body well so expanded boxes never blend into
+      // the chat canvas.
+      header = card;
+      var shadedBody = Color.lerp(canvas, outline, 0.78)!;
+      if (contrastRatio(shadedBody, canvas) < 1.10) {
+        shadedBody = Color.lerp(shadedBody, onSurface, 0.035)!;
+      }
+      body = shadedBody;
+      subHeader = Color.lerp(header, body, 0.42)!;
+      border = Color.lerp(outline, onSurface, 0.17)!;
+      divider = Color.lerp(outline, onSurface, 0.09)!;
+      rowDivider = divider.withValues(alpha: 0.8);
+      pillBackground = onSurface.withValues(alpha: 0.075);
+    }
+
+    final rawMuted =
+        theme.textTheme.bodySmall?.color ?? scheme.onSurfaceVariant;
+    final mutedOnHeader = legibleDiffColor(
+      rawMuted,
+      background: header,
+      ink: onSurface,
+    );
+    final mutedText = legibleDiffColor(
+      mutedOnHeader,
+      background: body,
+      ink: onSurface,
+    );
+
+    return AcpToolSurfaces(
+      header: header,
+      subHeader: subHeader,
+      body: body,
+      border: border,
+      divider: divider,
+      rowDivider: rowDivider,
+      pillBackground: pillBackground,
+      mutedText: mutedText,
+    );
+  }
+
+  /// Outer card container, collapsed row, and top header surface.
+  final Color header;
+
+  /// Secondary chrome bar inside an expanded card (file bar, command bar,
+  /// search query bar, progress bar, structured inputs, footers).
+  final Color subHeader;
+
+  /// Expanded detail body surface (terminal output, diff lines, syntax code,
+  /// search matches, fetch preview, batch rows, structured output).
+  final Color body;
+
+  /// Crisp 1px outer card hairline border.
+  final Color border;
+
+  /// Crisp 1px internal hairline divider between card sections.
+  final Color divider;
+
+  /// Subtle 1px divider between repeated rows inside [body].
+  final Color rowDivider;
+
+  /// Default subtle neutral fill for metadata pills.
+  final Color pillBackground;
+
+  /// Secondary label color guaranteed WCAG AA (>= 4.5:1) on both [header] and
+  /// [body].
+  final Color mutedText;
+}
 
 /// Formats a tool-call duration in a compact, terminal-native mono string.
 ///
@@ -112,9 +233,10 @@ class _AcpToolElapsedLabelState extends State<AcpToolElapsedLabel> {
     final clamped = elapsed.isNegative ? Duration.zero : elapsed;
     final mono = AcpChatTypography.monoStyleOf(context);
     final scheme = Theme.of(context).colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final activeColor = legibleColor(
       scheme.primary,
-      background: scheme.surfaceContainerHighest,
+      background: surfaces.header,
     );
     return Text(
       formatAcpToolDuration(clamped),
@@ -123,7 +245,7 @@ class _AcpToolElapsedLabelState extends State<AcpToolElapsedLabel> {
           mono.copyWith(
             fontSize: 10.5,
             fontWeight: FontWeight.w500,
-            color: widget.active ? activeColor : scheme.onSurfaceVariant,
+            color: widget.active ? activeColor : surfaces.mutedText,
             fontFeatures: const [FontFeature.tabularFigures()],
           ),
     );
@@ -148,7 +270,7 @@ class AcpToolMetaPill extends StatelessWidget {
   /// Optional leading icon.
   final IconData? icon;
 
-  /// Foreground color for icon and label. Defaults to `onSurfaceVariant`.
+  /// Foreground color for icon and label. Defaults to the tool muted text tone.
   final Color? foreground;
 
   /// Optional subtle tonal fill.
@@ -156,9 +278,9 @@ class AcpToolMetaPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final fg = foreground ?? scheme.onSurfaceVariant;
-    final bg = background ?? scheme.onSurface.withValues(alpha: 0.06);
+    final surfaces = AcpToolSurfaces.of(context);
+    final fg = foreground ?? surfaces.mutedText;
+    final bg = background ?? surfaces.pillBackground;
     final mono = AcpChatTypography.monoStyleOf(context);
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -223,8 +345,9 @@ class AcpDiffStatBadge extends StatelessWidget {
     }
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final isDark = theme.brightness == Brightness.dark;
-    final bg = surface ?? scheme.surfaceContainerHigh;
+    final bg = surface ?? surfaces.header;
     final rawAdd = isDark ? const Color(0xFF3FB950) : const Color(0xFF1A7F37);
     final addColor = legibleDiffColor(
       rawAdd,
@@ -275,39 +398,44 @@ class AcpToolLiveActivityRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final mono = AcpChatTypography.monoStyleOf(context);
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-      child: Row(
-        children: [
-          CursorBlock(color: scheme.primary, size: 11.5),
-          const SizedBox(width: 8),
-          Flexible(
-            child: Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: scheme.onSurfaceVariant,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ),
-          if (detail != null && detail!.isNotEmpty) ...[
-            const SizedBox(width: 6),
+    final activeSignal = legibleColor(
+      scheme.primary,
+      background: surfaces.body,
+    );
+    return ColoredBox(
+      color: surfaces.body,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        child: Row(
+          children: [
+            CursorBlock(color: activeSignal, size: 11.5),
+            const SizedBox(width: 8),
             Flexible(
               child: Text(
-                detail!,
+                label,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: mono.copyWith(
-                  fontSize: 11,
-                  color: scheme.onSurfaceVariant,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: surfaces.mutedText,
+                  fontWeight: FontWeight.w500,
                 ),
               ),
             ),
+            if (detail != null && detail!.isNotEmpty) ...[
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  detail!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: mono.copyWith(fontSize: 11, color: surfaces.mutedText),
+                ),
+              ),
+            ],
           ],
-        ],
+        ),
       ),
     );
   }
