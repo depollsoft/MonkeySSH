@@ -3323,7 +3323,7 @@ class _SessionStatusBanner extends StatelessWidget {
                   value: indeterminateProgress ? null : progressFraction,
                   minHeight: 2,
                   color: statusColor,
-                  backgroundColor: scheme.surfaceContainerHighest,
+                  backgroundColor: scheme.outlineVariant,
                 ),
               ],
             ],

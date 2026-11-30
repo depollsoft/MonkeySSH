@@ -740,7 +740,7 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
     final foreground = isError ? scheme.error : scheme.onSurfaceVariant;
     if (showProgress) {
       return ColoredBox(
-        color: scheme.surfaceContainerHighest,
+        color: scheme.outlineVariant,
         child: SizedBox(
           width: widget.maxWidth,
           height: 120,
@@ -757,7 +757,7 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
       );
     }
     return ColoredBox(
-      color: scheme.surfaceContainerHighest,
+      color: scheme.outlineVariant,
       child: Padding(
         padding: const EdgeInsets.symmetric(
           horizontal: FluttyTheme.spacingMd,
