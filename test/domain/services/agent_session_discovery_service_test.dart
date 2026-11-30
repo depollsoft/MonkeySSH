@@ -25,6 +25,13 @@ class _MockTerminalConnectionBackendService extends Mock
 class _MockTerminalConnectionBackend extends Mock
     implements TerminalConnectionBackend {}
 
+/// A discovery service for tests whose stubbed exec runs the real command in a
+/// local process. That process's run time counts against the exec deadline,
+/// which is sized for a remote round trip, and a loaded CI runner can spend
+/// more than the 10 s default starting bash and Node.
+AgentSessionDiscoveryService _realProcessDiscovery() =>
+    AgentSessionDiscoveryService(execOutputTimeout: const Duration(minutes: 2));
+
 SshSession _buildDiscoverySession(SSHClient client) => SshSession(
   connectionId: 1,
   hostId: 1,
@@ -3259,7 +3266,7 @@ branch refs/heads/main
           return _buildExecSession(stdout: result.stdout as String);
         });
 
-        final result = await AgentSessionDiscoveryService()
+        final result = await _realProcessDiscovery()
             .discoverSessionsStream(
               _buildDiscoverySession(client),
               toolName: 'Codex',
@@ -3329,7 +3336,7 @@ branch refs/heads/main
         return _buildExecSession(stdout: stdout);
       });
 
-      final results = await AgentSessionDiscoveryService()
+      final results = await _realProcessDiscovery()
           .discoverSessionsStream(
             _buildDiscoverySession(client),
             toolName: 'Claude Code',
@@ -3635,7 +3642,7 @@ branch refs/heads/main
           return _buildExecSession(stdout: result.stdout as String);
         });
 
-        final result = await AgentSessionDiscoveryService()
+        final result = await _realProcessDiscovery()
             .discoverSessionsStream(
               _buildDiscoverySession(client),
               toolName: 'Cursor Agent',
@@ -4638,7 +4645,7 @@ HEAD b
         return _buildExecSession(stdout: result.stdout as String);
       });
 
-      final result = await AgentSessionDiscoveryService()
+      final result = await _realProcessDiscovery()
           .discoverSessionsStream(
             _buildDiscoverySession(client),
             workingDirectory: '/Users/depoll/Code/flutty',
@@ -4919,13 +4926,12 @@ HEAD b
           );
           return _buildExecSession(stdout: result.stdout as String);
         });
-        Future<DiscoveredSessionsResult> discover() =>
-            AgentSessionDiscoveryService()
-                .discoverSessionsStream(
-                  _buildDiscoverySession(client),
-                  toolName: 'Hermes',
-                )
-                .last;
+        Future<DiscoveredSessionsResult> discover() => _realProcessDiscovery()
+            .discoverSessionsStream(
+              _buildDiscoverySession(client),
+              toolName: 'Hermes',
+            )
+            .last;
 
         final result = await discover();
         expect(hermesHome.listSync(), isEmpty);

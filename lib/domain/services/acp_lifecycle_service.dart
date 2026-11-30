@@ -4,7 +4,9 @@ import 'package:collection/collection.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/repositories/host_repository.dart';
+import '../models/acp_protocol.dart';
 import '../models/acp_provider.dart';
+import '../models/acp_session_activity.dart';
 import '../models/acp_session_keys.dart';
 import '../models/acp_session_state.dart';
 import '../models/host_notifications.dart';
@@ -250,12 +252,20 @@ class AcpLifecycleService {
     AcpSessionState session,
     _AcpNotificationSnapshot? previous,
   ) {
-    final wasStreaming = switch (previous?.promptStatus) {
+    final wasWorking = switch (previous?.promptStatus) {
       AcpPromptStatus.sending || AcpPromptStatus.streaming => true,
+      // The turn ended while its subagents worked; it finishes when they
+      // report they stopped, not when the connection drops and forgets
+      // them, and not after the user cancelled it.
+      AcpPromptStatus.idle =>
+        previous!.activeWork &&
+            session.attached &&
+            session.status == AcpConnectionStatus.ready &&
+            session.lastStopReason != AcpStopReason.cancelled,
       _ => false,
     };
-    if (!wasStreaming) return;
-    if (session.promptStatus != AcpPromptStatus.idle) return;
+    if (!wasWorking) return;
+    if (session.hasActiveWork) return;
     if (session.lastStopReason == null) return;
     if (!_canNotify(session.key.hostId)) return;
     unawaited(
@@ -357,6 +367,7 @@ final class _AcpNotificationSnapshot {
     required this.pendingWriteCount,
     required this.pendingElicitationCount,
     required this.promptStatus,
+    required this.activeWork,
   });
 
   factory _AcpNotificationSnapshot.fromSession(AcpSessionState session) =>
@@ -365,12 +376,14 @@ final class _AcpNotificationSnapshot {
         pendingWriteCount: session.pendingWrites.length,
         pendingElicitationCount: session.pendingElicitations.length,
         promptStatus: session.promptStatus,
+        activeWork: session.hasActiveWork,
       );
 
   final int pendingPermissionCount;
   final int pendingWriteCount;
   final int pendingElicitationCount;
   final AcpPromptStatus promptStatus;
+  final bool activeWork;
 }
 
 /// Provider for [AcpLifecycleService].

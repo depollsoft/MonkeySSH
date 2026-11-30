@@ -26,13 +26,15 @@ AcpTimeline _run(AcpTimelineBuilder builder, List<AcpSessionUpdate> updates) {
 void registerDomainModelsAcpTimelineTests() {
   group('acp_timeline', () {
     test('snapshots carry their builder as a source outside equality', () {
-      final builder = AcpTimelineBuilder()
+      // Prompts are timed when sent, so both builders share one clock.
+      DateTime clock() => DateTime(2026);
+      final builder = AcpTimelineBuilder(clock: clock)
         ..appendLocalUserPrompt(const [AcpTextContent('hi')]);
       final first = builder.snapshot();
       final second = builder.snapshot();
       expect(first.source, isNotNull);
       expect(identical(first.source, second.source), isTrue);
-      final other = AcpTimelineBuilder()
+      final other = AcpTimelineBuilder(clock: clock)
         ..appendLocalUserPrompt(const [AcpTextContent('hi')]);
       expect(identical(other.snapshot().source, first.source), isFalse);
       expect(other.snapshot(), first);

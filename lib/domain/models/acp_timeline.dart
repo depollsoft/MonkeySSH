@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'acp_attachment.dart';
 import 'acp_content.dart';
 import 'acp_json.dart';
+import 'acp_session_cursors.dart';
 import 'acp_updates.dart';
 import 'mcp_ui.dart';
 
@@ -145,6 +146,7 @@ final class AcpMessageEntry extends AcpTimelineEntry {
     this.parentToolCallId,
     this.queued = false,
     this.droppedSize = 0,
+    this.startedAt,
     List<AcpContentBlock> content = const <AcpContentBlock>[],
   }) : content = List<AcpContentBlock>.unmodifiable(content);
 
@@ -162,6 +164,10 @@ final class AcpMessageEntry extends AcpTimelineEntry {
 
   /// Whether this local user prompt is waiting behind an active turn.
   final bool queued;
+
+  /// When this client sent the prompt, or saw the message's first chunk
+  /// arrive live. Null for replayed or loaded history, which carries no time.
+  final DateTime? startedAt;
 
   /// Ordered content blocks accumulated for this message.
   final List<AcpContentBlock> content;
@@ -231,6 +237,7 @@ final class AcpMessageEntry extends AcpTimelineEntry {
       parentToolCallId: parentToolCallId,
       queued: queued,
       droppedSize: droppedSize,
+      startedAt: startedAt,
       content: merged == null
           ? [...content, block]
           : [...content.sublist(0, content.length - 1), merged],
@@ -261,6 +268,7 @@ final class AcpMessageEntry extends AcpTimelineEntry {
           parentToolCallId == other.parentToolCallId &&
           queued == other.queued &&
           droppedSize == other.droppedSize &&
+          startedAt == other.startedAt &&
           const ListEquality<AcpContentBlock>().equals(content, other.content);
 
   @override
@@ -271,6 +279,7 @@ final class AcpMessageEntry extends AcpTimelineEntry {
     parentToolCallId,
     queued,
     droppedSize,
+    startedAt,
     const ListEquality<AcpContentBlock>().hash(content),
   );
 }
@@ -687,6 +696,7 @@ final class AcpTimeline {
     Iterable<AcpMessageEntry> queuedPrompts = const [],
     this.overflowed = false,
     this.source,
+    this.cursors = const AcpSessionCursors.empty(),
   }) : entries = List<AcpTimelineEntry>.unmodifiable(entries),
        queuedPrompts = List.unmodifiable(queuedPrompts);
 
@@ -695,7 +705,8 @@ final class AcpTimeline {
     : entries = const <AcpTimelineEntry>[],
       queuedPrompts = const [],
       overflowed = false,
-      source = null;
+      source = null,
+      cursors = const AcpSessionCursors.empty();
 
   /// Conversation history in delivery order.
   final List<AcpTimelineEntry> entries;
@@ -715,6 +726,10 @@ final class AcpTimeline {
   /// its entries afresh. Not part of equality.
   final Object? source;
 
+  /// The root session's cursors, anchored to [entries]. A replay that
+  /// rebuilds the timeline rebuilds them too.
+  final AcpSessionCursors cursors;
+
   /// Whether the timeline currently holds no entries.
   bool get isEmpty => entries.isEmpty && queuedPrompts.isEmpty;
 
@@ -726,6 +741,7 @@ final class AcpTimeline {
       identical(this, other) ||
       other is AcpTimeline &&
           overflowed == other.overflowed &&
+          cursors == other.cursors &&
           const ListEquality<AcpTimelineEntry>().equals(
             entries,
             other.entries,
@@ -738,6 +754,7 @@ final class AcpTimeline {
   @override
   int get hashCode => Object.hash(
     overflowed,
+    cursors,
     const ListEquality<AcpTimelineEntry>().hash(entries),
     const ListEquality<AcpMessageEntry>().hash(queuedPrompts),
   );
@@ -880,6 +897,7 @@ int _approximateToolContentBytes(AcpToolContent content) =>
             _utf8ByteLength(oldText ?? '') +
             _utf8ByteLength(newText),
       AcpToolTerminal(:final terminalId) => terminalId.length + 16,
+      AcpToolSessionReference(:final sessionId) => sessionId.length + 16,
       AcpUnknownToolContent(:final raw) => _approximateJsonBytes(raw),
     };
 
@@ -1077,6 +1095,7 @@ class AcpTimelineBuilder {
   final _ambiguousEchoes = <String, _PromptEcho>{};
   bool _suppressingUserEcho = false;
   String? _suppressedUserEchoMessageId;
+  final _cursors = AcpSessionCursorTracker();
 
   /// Whether any transcript entries have been collected.
   bool get isEmpty => _entries.isEmpty;
@@ -1097,6 +1116,8 @@ class AcpTimelineBuilder {
         order: queued ? -1 : _nextOrder++,
         messageId: messageId,
         queued: queued,
+        // A prompt this client sends is always live.
+        startedAt: _clock(),
         content: content,
       ),
     );
@@ -1130,6 +1151,16 @@ class AcpTimelineBuilder {
     _rememberPromptEcho(messageId, content);
     _pendingLocalUserMessageId = messageId;
     return markLocalUserPromptSent(messageId);
+  }
+
+  /// Ends the root conversation's open message at a prompt's response.
+  ///
+  /// An agent can start a turn on its own later, for example to answer an
+  /// event from background work. Its chunks may carry no message id, and must
+  /// start a new message rather than extend the finished reply.
+  AcpTimeline closeOpenMessage() {
+    _openMessages.remove(null);
+    return snapshot();
   }
 
   /// Allows the provider to echo a steer between chunks of the active reply.
@@ -1167,6 +1198,7 @@ class AcpTimelineBuilder {
         order: _nextOrder++,
         messageId: messageId,
         droppedSize: queued.droppedSize,
+        startedAt: queued.startedAt,
         content: queued.content,
       );
       _entries.add(sent);
@@ -1214,7 +1246,11 @@ class AcpTimelineBuilder {
   }) {
     switch (update) {
       case AcpContentChunkUpdate():
-        _applyContentChunk(update, childSessionId);
+        _applyContentChunk(
+          update,
+          childSessionId,
+          live: recordTimestamps ?? _recordTimestamps,
+        );
         _enforceLimits();
         return createSnapshot ? snapshot() : null;
       case AcpToolCallUpdate():
@@ -1249,6 +1285,11 @@ class AcpTimelineBuilder {
         );
         _enforceLimits();
         return createSnapshot ? snapshot() : null;
+      // Cursors belong to the session that announced them; a child's ids
+      // mean nothing on the root timeline.
+      case final AcpCursorUpdate cursor when childSessionId == null:
+        if (!_cursors.apply(cursor)) return null;
+        return createSnapshot ? snapshot() : null;
       case AcpNoticeUpdate():
       // Session-scoped updates are normalized on the session state, not here.
       case AcpPlanUpdate():
@@ -1258,6 +1299,8 @@ class AcpTimelineBuilder {
       case AcpConfigOptionsUpdate():
       case AcpSessionInfoUpdate():
       case AcpUsageUpdate():
+      case AcpPromptSuggestionsUpdate():
+      case AcpCursorUpdate():
       case AcpUnknownSessionUpdate():
         return null;
     }
@@ -1370,6 +1413,7 @@ class AcpTimelineBuilder {
     queuedPrompts: _queuedPrompts.values,
     overflowed: _overflowed,
     source: _source,
+    cursors: _cursors.snapshot(),
   );
 
   /// Carries unsent local prompts into a replacement history after a reload.
@@ -1434,7 +1478,11 @@ class AcpTimelineBuilder {
     );
   }
 
-  void _applyContentChunk(AcpContentChunkUpdate update, String? child) {
+  void _applyContentChunk(
+    AcpContentChunkUpdate update,
+    String? child, {
+    required bool live,
+  }) {
     final role = _roleFor(update.kind);
     if (role == null) return;
     final messageId = update.messageId;
@@ -1524,6 +1572,7 @@ class AcpTimelineBuilder {
         order: _nextOrder++,
         messageId: messageId,
         parentToolCallId: parentToolCallId,
+        startedAt: live ? _clock() : null,
         content: [block],
       ),
     );
@@ -1887,6 +1936,7 @@ class AcpTimelineBuilder {
       droppedSize:
           entry.droppedSize +
           math.max(0, acpContentSize(entry.content) - acpContentSize(content)),
+      startedAt: entry.startedAt,
       content: content,
     );
   }
@@ -2143,7 +2193,7 @@ class AcpTimelineBuilder {
   }
 
   static int _toolContentRank(AcpToolContent content) => switch (content) {
-    AcpToolTerminal() => 0,
+    AcpToolTerminal() || AcpToolSessionReference() => 0,
     AcpToolDiff() => 1,
     AcpToolContentBlock() => 2,
     AcpUnknownToolContent() => 3,

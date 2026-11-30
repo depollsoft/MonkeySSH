@@ -16,6 +16,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/database/database.dart';
 import '../../domain/models/acp_provider.dart';
+import '../../domain/models/acp_session_activity.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/agent_launch_preset.dart';
@@ -96,6 +97,7 @@ final class HostBridges {
     bridge.pendingPermissionCount,
     bridge.pendingInputCount,
     bridge.inFlightTurnCount,
+    bridge.activeSubagentCount,
     bridge.lastActivity,
   );
 
@@ -674,6 +676,7 @@ final class AcpSessionsDigest {
     session.status,
     session.attached,
     session.promptStatus,
+    session.hasActiveWork,
     session.title,
     session.providerLabel,
     session.cwd,

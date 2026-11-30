@@ -1,0 +1,599 @@
+// ignore_for_file: public_member_api_docs
+
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/data/security/secret_encryption_service.dart';
+import 'package:monkeyssh/domain/models/acp_mcp_server.dart';
+import 'package:monkeyssh/domain/models/acp_model_provider_override.dart';
+import 'package:monkeyssh/domain/models/acp_protocol.dart';
+import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
+import 'package:monkeyssh/domain/services/acp_client.dart';
+import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
+import 'package:monkeyssh/domain/services/acp_model_provider_store.dart';
+import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/acp_transport.dart';
+import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
+
+import '../../helpers/acp_test_fakes.dart';
+
+const _agentId = AcpBuiltinProviderIds.copilotCli;
+
+/// A scripted agent: what it advertises and how it answers `auth/*` and
+/// `providers/*`.
+class _Agent {
+  _Agent({this.authStatus = true, this.providers = true, this.logout = false});
+
+  final bool authStatus;
+  final bool providers;
+  final bool logout;
+
+  Map<String, Object?> status = {
+    'state': 'authenticated',
+    'accounts': [
+      {
+        'label': 'Claude Max',
+        'email': 'dev@example.com',
+        'organization': 'Example Inc.',
+        'active': true,
+      },
+    ],
+  };
+
+  /// Sent right after the `auth/status` answer, in the same read.
+  Map<String, Object?>? updateAfterStatus;
+
+  /// `providers/set` answers this error code when set.
+  int? setErrorCode;
+
+  Map<String, Object?> get capabilities => <String, Object?>{
+    'loadSession': true,
+    'sessionCapabilities': <String, Object?>{'resume': <String, Object?>{}},
+    'auth': <String, Object?>{
+      if (authStatus) 'status': <String, Object?>{},
+      if (logout) 'logout': <String, Object?>{},
+    },
+    if (providers) 'providers': <String, Object?>{},
+  };
+
+  FakeAcpBridgeConnector connector() => FakeAcpBridgeConnector(
+    transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+      agentCapabilities: capabilities,
+      onRequest: (transport, id, method, params) {
+        switch (method) {
+          case 'initialize':
+            transport.reply(id, <String, Object?>{
+              'protocolVersion': 1,
+              'agentCapabilities': capabilities,
+              'authMethods': [
+                {'id': 'login', 'name': 'Login'},
+              ],
+            });
+            return true;
+          case 'auth/status':
+            transport.reply(id, status);
+            final update = updateAfterStatus;
+            if (update != null) transport.notify('auth/status_update', update);
+            return true;
+          case 'providers/list':
+            transport.reply(id, <String, Object?>{
+              'providers': [
+                {
+                  'providerId': 'main',
+                  'supported': ['anthropic', 'bedrock'],
+                  'required': false,
+                  'current': {
+                    'apiType': 'anthropic',
+                    'baseUrl': 'https://api.anthropic.com',
+                  },
+                },
+              ],
+            });
+            return true;
+          case 'providers/set':
+            final code = setErrorCode;
+            if (code == null) return false;
+            transport.replyError(id, code, 'Unsupported apiType');
+            return true;
+        }
+        return false;
+      },
+    ),
+  );
+}
+
+/// Delivers frames the way a MonkeyMux bridge does, with replay marked.
+final class _DecodedTransport implements AcpDecodedTransport {
+  final frames = StreamController<AcpDecodedFrame>();
+  final written = <Map<String, Object?>>[];
+
+  @override
+  Stream<List<int>> get incoming => throw StateError('decoded only');
+
+  @override
+  Stream<AcpDecodedFrame> get incomingFrames => frames.stream;
+
+  @override
+  Future<void> write(List<int> bytes) async {
+    written.add(
+      (jsonDecode(utf8.decode(bytes).trim()) as Map).cast<String, Object?>(),
+    );
+  }
+
+  void send(Map<String, Object?> message, {bool isReplay = false}) =>
+      frames.add(
+        AcpDecodedFrame(message: message, byteLength: 64, isReplay: isReplay),
+      );
+
+  @override
+  Future<void> close() => frames.close();
+}
+
+const _gateway = AcpModelProviderOverride.route(
+  providerId: 'main',
+  apiType: 'anthropic',
+  baseUrl: 'https://gateway.example.com/v1',
+  headers: [AcpMcpNameValue(name: 'Authorization', value: 'Bearer s3cret')],
+);
+
+/// Registers tests for sign-in state and model provider settings.
+void registerDomainServicesAcpAuthProvidersManagerTests() {
+  group('acp auth status and model providers', () {
+    late AppDatabase database;
+    late SettingsService settings;
+    late AcpModelProviderStore store;
+
+    setUp(() {
+      database = AppDatabase.forTesting(NativeDatabase.memory());
+      settings = SettingsService(database);
+      store = AcpModelProviderStore(
+        settings,
+        SecretEncryptionService.forTesting(),
+      );
+    });
+
+    tearDown(() => database.close());
+
+    AcpSessionManager build(FakeAcpBridgeConnector connector) {
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: AcpRecentSessionsService(settings),
+        modelProviders: store,
+        isProUnlocked: () => true,
+        diagnostics: const NoopDiagnosticsLogger(),
+      );
+      addTearDown(manager.dispose);
+      return manager;
+    }
+
+    Future<AcpSessionKey> start(AcpSessionManager manager) async {
+      final result = await manager.startNewSession(
+        hostId: 1,
+        providerId: _agentId,
+        cwd: '/repo',
+      );
+      expect(result, isA<AcpSessionLaunchStarted>());
+      return (result as AcpSessionLaunchStarted).key;
+    }
+
+    AcpAuthStatus? authOf(AcpSessionManager manager, AcpSessionKey key) =>
+        manager.state.byKeyValue(key.value)?.authStatus;
+
+    group('sign-in state', () {
+      test('is read after initialize when the agent advertises it', () async {
+        final agent = _Agent();
+        final connector = agent.connector();
+        final manager = build(connector);
+        final key = await start(manager);
+        await pumpAcpEventLoop();
+
+        final status = authOf(manager, key)!;
+        expect(status.state, AcpAuthState.authenticated);
+        expect(status.accounts.single.email, 'dev@example.com');
+        expect(status.accounts.single.organization, 'Example Inc.');
+        expect(status.accounts.single.active, isTrue);
+        expect(connector.transports[key.bridgeId]!.methods, [
+          'initialize',
+          'auth/status',
+          'session/new',
+        ]);
+      });
+
+      test('is never asked for without the capability', () async {
+        final agent = _Agent(authStatus: false);
+        final connector = agent.connector();
+        final manager = build(connector);
+        final key = await start(manager);
+        await pumpAcpEventLoop();
+
+        expect(authOf(manager, key), isNull);
+        expect(
+          connector.transports[key.bridgeId]!.methods,
+          isNot(contains('auth/status')),
+        );
+      });
+
+      test('follows auth/status_update pushes', () async {
+        final agent = _Agent();
+        final connector = agent.connector();
+        final manager = build(connector);
+        final key = await start(manager);
+        await pumpAcpEventLoop();
+
+        connector.transports[key.bridgeId]!.notify('auth/status_update', {
+          'state': 'unauthenticated',
+        });
+        await pumpAcpEventLoop();
+        expect(authOf(manager, key)!.state, AcpAuthState.unauthenticated);
+        expect(authOf(manager, key)!.accounts, isEmpty);
+
+        connector.transports[key.bridgeId]!.notify('auth/status_update', {
+          'state': 'authenticated',
+          'accounts': [
+            {'label': 'Custom model gateway', 'active': true},
+          ],
+        });
+        await pumpAcpEventLoop();
+        expect(
+          authOf(manager, key)!.accounts.single.label,
+          'Custom model gateway',
+        );
+      });
+
+      test('an update in the same read as the answer wins', () async {
+        final agent = _Agent()
+          ..updateAfterStatus = {'state': 'unauthenticated'};
+        final manager = build(agent.connector());
+        final key = await start(manager);
+        await pumpAcpEventLoop();
+
+        expect(authOf(manager, key)!.state, AcpAuthState.unauthenticated);
+      });
+
+      test('is read again after sign-in and sign-out', () async {
+        final agent = _Agent(logout: true)
+          ..status = {'state': 'unauthenticated'};
+        final connector = agent.connector();
+        final manager = build(connector);
+        final key = await start(manager);
+        await pumpAcpEventLoop();
+        final wire = connector.transports[key.bridgeId]!;
+        expect(authOf(manager, key)!.state, AcpAuthState.unauthenticated);
+
+        agent.status = {
+          'state': 'authenticated',
+          'accounts': [
+            {'label': 'ChatGPT Plus', 'name': 'Dev'},
+          ],
+        };
+        final login = manager.state.byKeyValue(key.value)!.authMethods.single;
+        expect(await manager.authenticateSession(key, login), isNull);
+        await pumpAcpEventLoop();
+        expect(authOf(manager, key)!.accounts.single.name, 'Dev');
+
+        agent.status = {'state': 'unauthenticated'};
+        expect(await manager.logout(key), isNull);
+        await pumpAcpEventLoop();
+        expect(authOf(manager, key)!.state, AcpAuthState.unauthenticated);
+        expect(
+          wire.methods.where((method) => method == 'auth/status'),
+          hasLength(3),
+        );
+      });
+
+      test('is read again once the transport recovers', () async {
+        final agent = _Agent();
+        final connector = agent.connector();
+        final manager = build(connector);
+        final key = await start(manager);
+        await pumpAcpEventLoop();
+        final wire = connector.transports[key.bridgeId]!;
+
+        agent.status = {'state': 'unauthenticated'};
+        MonkeyMuxAcpTransportState transport(
+          MonkeyMuxAcpTransportStatus status,
+        ) => MonkeyMuxAcpTransportState(
+          status: status,
+          bridgeId: key.bridgeId,
+          lastDeliveredSequence: 0,
+        );
+        connector.stateControllers.last
+          ..add(transport(MonkeyMuxAcpTransportStatus.reconnecting))
+          ..add(transport(MonkeyMuxAcpTransportStatus.connected));
+        await pumpAcpEventLoop();
+
+        expect(
+          wire.methods.where((method) => method == 'auth/status'),
+          hasLength(2),
+        );
+        expect(authOf(manager, key)!.state, AcpAuthState.unauthenticated);
+      });
+
+      test('a fork starts from what the connection already knows', () async {
+        final agent = _Agent();
+        final transport = FakeAcpTransport(
+          agentCapabilities: {
+            ...agent.capabilities,
+            'sessionCapabilities': {
+              'resume': <String, Object?>{},
+              'fork': <String, Object?>{},
+            },
+          },
+          onRequest: (transport, id, method, params) {
+            if (method != 'auth/status') return false;
+            transport.reply(id, agent.status);
+            return true;
+          },
+        );
+        final manager = build(
+          FakeAcpBridgeConnector(
+            transportFactory: (_, _, _, {required takeOver}) => transport,
+          ),
+        );
+        final key = await start(manager);
+        await pumpAcpEventLoop();
+
+        final fork = await manager.forkSession(key);
+        final forkKey = (fork as AcpSessionLaunchStarted).key;
+        expect(authOf(manager, forkKey)!.state, AcpAuthState.authenticated);
+        expect(
+          transport.methods.where((method) => method == 'auth/status'),
+          hasLength(1),
+        );
+      });
+
+      test('the client drops replayed updates and keeps live ones', () async {
+        final transport = _DecodedTransport();
+        final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+        addTearDown(client.close);
+        final received = <AcpAuthStatus>[];
+        client.authStatusUpdates.listen(received.add);
+
+        Map<String, Object?> update(String state) => {
+          'jsonrpc': '2.0',
+          'method': 'auth/status_update',
+          'params': {'state': state},
+        };
+        transport
+          ..send(update('authenticated'), isReplay: true)
+          ..send(update('unauthenticated'));
+        await pumpAcpEventLoop();
+
+        expect(received.map((status) => status.state), [
+          AcpAuthState.unauthenticated,
+        ]);
+      });
+
+      test('parses an account description', () {
+        final status = AcpAuthStatus.fromJson({
+          'state': 'authenticated',
+          'accounts': [
+            {'label': 'Anthropic API key', 'description': 'API key helper'},
+          ],
+        });
+        expect(status.accounts.single.description, 'API key helper');
+      });
+    });
+
+    group('model providers', () {
+      test('saving sends providers/set and stores it encrypted', () async {
+        final agent = _Agent();
+        final connector = agent.connector();
+        final manager = build(connector);
+        final key = await start(manager);
+
+        expect(await manager.listModelProviders(key), hasLength(1));
+        await manager.saveModelProvider(key, _gateway);
+
+        final set = connector.transports[key.bridgeId]!
+            .paramsFor('providers/set')
+            .single;
+        expect(set, {
+          'providerId': 'main',
+          'apiType': 'anthropic',
+          'baseUrl': 'https://gateway.example.com/v1',
+          'headers': {'Authorization': 'Bearer s3cret'},
+        });
+        final raw = await settings.getString(
+          '${SettingKeys.acpModelProvidersPrefix}[1,"$_agentId"]',
+        );
+        expect(raw, isNot(contains('s3cret')));
+        expect(await manager.savedModelProviders(key), [_gateway]);
+      });
+
+      test('turning a provider off sends providers/disable', () async {
+        final agent = _Agent();
+        final connector = agent.connector();
+        final manager = build(connector);
+        final key = await start(manager);
+
+        await manager.saveModelProvider(
+          key,
+          const AcpModelProviderOverride.disabled('main'),
+        );
+        expect(
+          connector.transports[key.bridgeId]!.paramsFor('providers/disable'),
+          [
+            {'providerId': 'main'},
+          ],
+        );
+        expect(await manager.savedModelProviders(key), [
+          const AcpModelProviderOverride.disabled('main'),
+        ]);
+      });
+
+      test('a refused setting is not saved', () async {
+        final agent = _Agent()..setErrorCode = -32602;
+        final manager = build(agent.connector());
+        final key = await start(manager);
+
+        await expectLater(
+          manager.saveModelProvider(key, _gateway),
+          throwsA(
+            isA<AcpModelProviderException>().having(
+              (error) => error.message,
+              'message',
+              contains('Unsupported apiType'),
+            ),
+          ),
+        );
+        expect(await manager.savedModelProviders(key), isEmpty);
+      });
+
+      test('saved settings reach a new agent before session/new', () async {
+        await store.save(1, _agentId, _gateway);
+        await store.save(
+          1,
+          _agentId,
+          const AcpModelProviderOverride.disabled('openai'),
+        );
+        final agent = _Agent(authStatus: false);
+        final connector = agent.connector();
+        final manager = build(connector);
+        final key = await start(manager);
+
+        final wire = connector.transports[key.bridgeId]!;
+        expect(wire.methods, [
+          'initialize',
+          'providers/set',
+          'providers/disable',
+          'session/new',
+        ]);
+        expect(wire.paramsFor('providers/set').single['headers'], {
+          'Authorization': 'Bearer s3cret',
+        });
+        expect(manager.state.byKeyValue(key.value)!.warning, isNull);
+      });
+
+      test('saved settings are not sent without the capability', () async {
+        await store.save(1, _agentId, _gateway);
+        final agent = _Agent(providers: false);
+        final connector = agent.connector();
+        final manager = build(connector);
+        final key = await start(manager);
+
+        final wire = connector.transports[key.bridgeId]!;
+        expect(wire.methods, isNot(contains('providers/set')));
+        await expectLater(
+          manager.listModelProviders(key),
+          throwsA(isA<AcpModelProviderException>()),
+        );
+        await expectLater(
+          manager.saveModelProvider(
+            key,
+            const AcpModelProviderOverride.disabled('main'),
+          ),
+          throwsA(isA<AcpModelProviderException>()),
+        );
+        expect(wire.methods, isNot(contains('providers/disable')));
+        expect(await manager.savedModelProviders(key), [_gateway]);
+      });
+
+      test('reattaching to a running agent does not send them again', () async {
+        final agent = _Agent(authStatus: false);
+        final connector = agent.connector();
+        final first = build(connector);
+        final key = await start(first);
+        await first.saveModelProvider(key, _gateway);
+        await first.detachSession(key);
+
+        // Same app run: the initialization is restored.
+        expect(
+          await first.reconnectSession(
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            cwd: '/repo',
+          ),
+          isA<AcpSessionLaunchStarted>(),
+        );
+        expect(
+          connector.transports[key.bridgeId]!.methods,
+          isNot(contains('providers/set')),
+        );
+        await first.detachSession(key);
+
+        // After an app restart the live process already holds it.
+        final second = build(connector);
+        expect(
+          await second.reconnectSession(
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            cwd: '/repo',
+          ),
+          isA<AcpSessionLaunchStarted>(),
+        );
+        expect(connector.transports[key.bridgeId]!.methods, [
+          'initialize',
+          'session/load',
+        ]);
+      });
+
+      test('a refused or unreadable saved setting warns the chat', () async {
+        await store.save(1, _agentId, _gateway);
+        final agent = _Agent(authStatus: false)..setErrorCode = -32603;
+        final manager = build(agent.connector());
+        final key = await start(manager);
+
+        final warning = manager.state.byKeyValue(key.value)!.warning;
+        expect(warning?.message, contains('saved model provider'));
+        expect(warning?.message, isNot(contains('gateway.example.com')));
+      });
+
+      test('an unreadable saved setting is skipped', () async {
+        await store.save(1, _agentId, _gateway);
+        final otherDevice = AcpModelProviderStore(
+          settings,
+          SecretEncryptionService.forTesting(),
+        );
+        final agent = _Agent(authStatus: false);
+        final connector = agent.connector();
+        final manager = AcpSessionManager(
+          connector: connector,
+          recentSessions: AcpRecentSessionsService(settings),
+          modelProviders: otherDevice,
+          isProUnlocked: () => true,
+          diagnostics: const NoopDiagnosticsLogger(),
+        );
+        addTearDown(manager.dispose);
+        final key = await start(manager);
+
+        expect(
+          connector.transports[key.bridgeId]!.methods,
+          isNot(contains('providers/set')),
+        );
+        expect(
+          manager.state.byKeyValue(key.value)!.warning?.kind,
+          AcpSessionErrorKind.unknown,
+        );
+      });
+
+      test('forgetting stops sending it to new agents', () async {
+        final agent = _Agent(authStatus: false);
+        final connector = agent.connector();
+        final manager = build(connector);
+        final key = await start(manager);
+        await manager.saveModelProvider(key, _gateway);
+        await manager.forgetModelProvider(key, 'main');
+        expect(await manager.savedModelProviders(key), isEmpty);
+
+        final next = await start(manager);
+        expect(
+          connector.transports[next.bridgeId]!.methods,
+          isNot(contains('providers/set')),
+        );
+      });
+    });
+  });
+}

@@ -9,6 +9,7 @@ import '../../app/theme.dart';
 import '../../domain/models/mcp_ui.dart';
 import '../models/acp_timeline.dart';
 import 'acp_audio_player.dart';
+import 'acp_entry_actions.dart';
 import 'acp_inline_image.dart';
 import 'acp_markdown.dart';
 import 'acp_markdown_paths.dart';
@@ -23,6 +24,7 @@ import 'acp_thought.dart';
 import 'acp_thread_projection.dart';
 import 'acp_tool_call.dart';
 import 'acp_tool_call_group.dart';
+import 'acp_trailing_corner.dart';
 import 'acp_usage.dart';
 import 'acp_user_prompt.dart';
 import 'scroll_anchoring_sliver_list.dart';
@@ -223,6 +225,7 @@ class AcpMessageThread extends StatefulWidget {
     this.onOpenSubagent,
     this.initialTargetAtTop = false,
     this.onTargetAtTopChanged,
+    this.entryActions,
   });
 
   /// The ordered timeline entries to render.
@@ -326,6 +329,9 @@ class AcpMessageThread extends StatefulWidget {
   /// [initialTargetAtTop]. It can be called during a build.
   final ValueChanged<bool>? onTargetAtTopChanged;
 
+  /// The actions menu under top-level entries: copy, time and fork points.
+  final AcpEntryActions? entryActions;
+
   @override
   State<AcpMessageThread> createState() => _AcpMessageThreadState();
 }
@@ -346,6 +352,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   bool _earlierTranscriptLoadScheduled = false;
   int _earlierTranscriptAnchorGeneration = 0;
   int? _stickyPromptIndex;
+
+  /// The entry whose corner shows its actions; at most one at a time.
+  String? _expandedCorner;
   int? _firstVisibleEntryIndex;
   Timer? _promptNavigationHideTimer;
   bool _promptNavigationVisible = false;
@@ -990,6 +999,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             notification.dragDetails != null ||
         notification is UserScrollNotification &&
             notification.direction != ScrollDirection.idle;
+    // Scrolling by hand closes an open corner, like a tap elsewhere.
+    if (userInitiated && _expandedCorner != null) {
+      setState(() => _expandedCorner = null);
+    }
     if (userInitiated) {
       // The user's own scroll wins over a search reveal still seeking.
       _searchRevealGeneration++;
@@ -1397,6 +1410,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     BuildContext context,
     AcpTimelineEntry entry, {
     Widget? usageTrailing,
+    ({Widget toggle, Widget? icons})? corner,
   }) {
     switch (entry) {
       case AcpUserPromptEntry():
@@ -1412,6 +1426,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           onOpenResource: widget.onOpenResource,
           onCopyResource: widget.onCopyResource,
           onTapPath: acpPathTapHandler(widget.onTapLink),
+          trailing: corner?.toggle,
+          trailingActions: corner?.icons,
         );
       case AcpAssistantMessageEntry():
         return _AssistantMessage(
@@ -1427,6 +1443,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           revealToken: _searchRevealToken(entry),
           onTapLink: widget.onTapLink,
           imageResolver: widget.imageResolver,
+          trailing: corner?.toggle,
+          trailingActions: corner?.icons,
         );
       case AcpPlanEntry():
         return AcpPlanView(
@@ -1520,6 +1538,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     final threadChild = _threadChildren[absoluteIndex];
     final entry = threadChild.entry;
     final focus = widget.searchFocus;
+    final corner = _entryCorner(absoluteIndex, threadChild);
     Widget content;
     if (threadChild.isToolGroup) {
       final groupEntries = threadChild.toolGroupEntries!;
@@ -1569,6 +1588,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         onOpenResource: widget.onOpenResource,
         onCopyResource: widget.onCopyResource,
         onTapPath: acpPathTapHandler(widget.onTapLink),
+        trailing: corner?.toggle,
+        trailingActions: corner?.icons,
       );
     } else if (entry is AcpPlanEntry && threadChild.markdown != null) {
       content = AcpPlanView(
@@ -1602,6 +1623,20 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             absoluteIndex == _queueStartChildIndex - 1 && _historyEndsWithUsage
             ? widget.footer
             : null,
+        corner: corner,
+      );
+    }
+    // Prompts and thoughts place their corner inside their own box. Every
+    // other top-level row keeps the wrapper, so a corner appearing never
+    // remounts it.
+    if (widget.entryActions != null &&
+        entry is! AcpUserPromptEntry &&
+        entry is! AcpThoughtEntry &&
+        entry is! AcpSubagentTranscriptEntry) {
+      content = AcpTrailingCorner(
+        corner: corner?.toggle,
+        actions: corner?.icons,
+        child: content,
       );
     }
     // Always wrapped so moving the highlight never remounts a child's state.
@@ -1622,6 +1657,51 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       key: ValueKey(threadChild.keyValue),
       padding: EdgeInsets.only(top: gap),
       child: _withUnreadDivider(absoluteIndex, content),
+    );
+  }
+
+  /// The time, or marker, for the corner of a top-level entry's last row,
+  /// and the actions it shows while open; null when there is nothing to show.
+  ({Widget toggle, Widget? icons})? _entryCorner(
+    int absoluteIndex,
+    AcpThreadChild row,
+  ) {
+    final entryActions = widget.entryActions;
+    if (entryActions == null || row.entry is AcpSubagentTranscriptEntry) {
+      return null;
+    }
+    final next = absoluteIndex + 1 < _threadChildren.length
+        ? _threadChildren[absoluteIndex + 1]
+        : null;
+    if (next != null && next.entryIndex <= row.lastEntryIndex) return null;
+    final corner = entryActions.cornerFor(row.toolGroupEntries ?? [row.entry]);
+    if (corner.isEmpty) return null;
+    final id = row.entry.id;
+    final group = ('acp-entry-corner', id);
+    final expanded = corner.hasActions && _expandedCorner == id;
+    void dismiss() {
+      if (mounted && _expandedCorner == id) {
+        setState(() => _expandedCorner = null);
+      }
+    }
+
+    return (
+      toggle: AcpEntryCornerToggle(
+        corner: corner,
+        actions: entryActions,
+        expanded: expanded,
+        group: group,
+        onToggle: () => setState(() => _expandedCorner = expanded ? null : id),
+        onDismiss: dismiss,
+      ),
+      icons: expanded
+          ? AcpEntryCornerIcons(
+              corner: corner,
+              actions: entryActions,
+              group: group,
+              onDone: dismiss,
+            )
+          : null,
     );
   }
 

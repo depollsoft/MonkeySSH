@@ -4,6 +4,7 @@ import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_ongoing_activity.dart';
 import '../models/acp_timeline.dart';
+import 'acp_subagent_controls.dart';
 import 'acp_subagent_row.dart';
 
 /// Thumb-reachable overview of the work still visible to this ACP client.
@@ -15,6 +16,7 @@ class AcpOngoingActivityBar extends StatefulWidget {
     required this.onOpenAgent,
     required this.onSelect,
     required this.maxDetailHeight,
+    this.onStop,
     super.key,
   });
 
@@ -32,6 +34,9 @@ class AcpOngoingActivityBar extends StatefulWidget {
 
   /// Available vertical space for the scrollable list.
   final double maxDetailHeight;
+
+  /// Stops the subagent with this child session ID; null hides Stop.
+  final ValueChanged<String>? onStop;
 
   @override
   State<AcpOngoingActivityBar> createState() => _AcpOngoingActivityBarState();
@@ -144,12 +149,18 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                       padding: const EdgeInsets.symmetric(
                         horizontal: FluttyTheme.spacingSm,
                       ),
-                      child: AcpSubagentRow(
-                        agent: agent,
-                        onTap: () {
-                          setState(() => _expanded = false);
-                          widget.onOpenAgent(agent);
-                        },
+                      // The bar's Stop reaches a listed agent's row the same
+                      // way the transcript's does.
+                      child: AcpSubagentActions(
+                        onStop: widget.onStop,
+                        onOpen: AcpSubagentActions.maybeOf(context)?.onOpen,
+                        child: AcpSubagentRow(
+                          agent: agent,
+                          onTap: () {
+                            setState(() => _expanded = false);
+                            widget.onOpenAgent(agent);
+                          },
+                        ),
                       ),
                     );
                   }
@@ -163,6 +174,8 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                     AcpActivityKind.tool => Icons.build_outlined,
                     AcpActivityKind.decision => Icons.front_hand_outlined,
                     AcpActivityKind.checklist => Icons.checklist_rounded,
+                    AcpActivityKind.background => Icons.terminal,
+                    AcpActivityKind.watch => Icons.visibility_outlined,
                   };
                   return InkWell(
                     onTap: () {
@@ -201,7 +214,9 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                                 Text(
                                   item.kind == AcpActivityKind.checklist
                                       ? 'Plan · ${item.detail}'
-                                      : item.detail,
+                                      : _detailWithEnd(context, item),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
                                   style: theme.textTheme.bodySmall?.copyWith(
                                     color: secondary,
                                   ),
@@ -209,6 +224,15 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                               ],
                             ),
                           ),
+                          if ((item.sessionId, widget.onStop) case (
+                            final child?,
+                            final onStop?,
+                          ))
+                            AcpSubagentStopButton(
+                              name: item.title,
+                              stop: item.stop,
+                              onStop: () => onStop(child),
+                            ),
                           Icon(
                             Icons.chevron_right,
                             size: 16,
@@ -225,4 +249,13 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
       ),
     );
   }
+}
+
+/// Appends the latest time an activity with no reported end can still run.
+String _detailWithEnd(BuildContext context, AcpOngoingItem item) {
+  final until = item.until;
+  if (until == null) return item.detail;
+  final time = MaterialLocalizations.of(context)
+      .formatTimeOfDay(TimeOfDay.fromDateTime(until.toLocal()));
+  return '${item.detail} · Ends by $time';
 }

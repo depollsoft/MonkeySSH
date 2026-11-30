@@ -40,6 +40,7 @@ import '../../domain/services/acp_custom_provider_host_service.dart';
 import '../../domain/services/acp_launch_profile_service.dart';
 import '../../domain/services/acp_provider_service.dart';
 import '../../domain/services/acp_session_manager.dart';
+import '../../domain/services/acp_session_status_lookup.dart';
 import '../../domain/services/agent_launch_preset_service.dart';
 import '../../domain/services/agent_worktree_launcher.dart';
 import '../../domain/services/agent_worktree_service.dart';
@@ -53,7 +54,9 @@ import '../providers/entity_list_providers.dart';
 import 'acp_auth_method_sheet.dart';
 import 'acp_connection_support.dart';
 import 'acp_custom_agent_launch.dart';
+import 'acp_new_session_options_section.dart';
 import 'acp_session_presentation.dart';
+import 'acp_session_status_badge.dart';
 import 'acp_session_workspace_section.dart';
 import 'premium_access.dart';
 
@@ -279,6 +282,26 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   late final Future<List<AcpRecentSessionRef>> _recents;
   late final AcpSessionWorkspaceController _workspace;
 
+  /// Settings each agent would start a new session with, read at most once
+  /// per host and provider while the sheet is open.
+  final _sessionOptions = <(int, String), AcpNewSessionOptionsController>{};
+
+  /// Recent sessions shown here, by key value, for [_recentStatus].
+  final _recentRefs = <String, AcpRecentSessionRef>{};
+
+  /// Which recent sessions their agent holds open, asked once per sheet.
+  late final _recentStatus = AcpSessionStatusLookup((keyValue) {
+    final recent = _recentRefs[keyValue];
+    if (recent == null) return Future<AcpSessionStatus?>.value();
+    return ref
+        .read(acpSessionManagerProvider)
+        .sessionStatus(
+          hostId: recent.hostId,
+          bridgeId: recent.bridgeId,
+          acpSessionId: recent.acpSessionId,
+        );
+  });
+
   @override
   void initState() {
     super.initState();
@@ -304,7 +327,60 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     // never removed under a session that goes on to start.
     _cwd.dispose();
     _workspace.dispose();
+    _recentStatus.dispose();
+    for (final options in _sessionOptions.values) {
+      options.dispose();
+    }
     super.dispose();
+  }
+
+  /// The selected agent's new-session settings, asked for the first time
+  /// they are needed. `null` while resuming, since they only apply to a new
+  /// session.
+  AcpNewSessionOptionsController? _selectedSessionOptions() {
+    final hostId = _hostId;
+    final providerId = _providerId;
+    if (hostId == null || providerId == null || _loadingDefaults || _resuming) {
+      return null;
+    }
+    return _sessionOptions.putIfAbsent((hostId, providerId), () {
+      final preset = _selectedPreset;
+      final typed = _cwd.text.trim();
+      final cwd = _providerStartsInHome
+          ? '~'
+          : (_startsInWorktree
+                    ? preset?.worktree?.resolveRepositoryPath(
+                        preset.workingDirectory,
+                      )
+                    : null) ??
+                (typed.isEmpty ? '~' : typed);
+      final manager = ref.read(acpSessionManagerProvider);
+      return AcpNewSessionOptionsController(
+        () => manager.newSessionOptions(
+          hostId: hostId,
+          providerId: providerId,
+          cwd: cwd,
+        ),
+      )..start();
+    });
+  }
+
+  /// The workspace for a new session, with the settings picked here.
+  AcpSessionWorkspaceOptions _newSessionWorkspace(
+    int hostId,
+    String providerId,
+  ) {
+    final options = _workspace.options;
+    final picks =
+        _sessionOptions[(hostId, providerId)]?.initialConfigOptions ??
+        const <String, Object>{};
+    if (picks.isEmpty) return options;
+    return AcpSessionWorkspaceOptions(
+      instructions: options.instructions,
+      mcpServerIds: options.mcpServerIds,
+      additionalDirectories: options.additionalDirectories,
+      initialConfigOptions: picks,
+    );
   }
 
   AgentLaunchPreset? get _selectedPreset =>
@@ -793,7 +869,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       providerLabelOverride: providerLabelOverride,
       autoApprovePermissions: launchPreferences.startInYoloMode,
       replace: replace,
-      workspace: _workspace.options,
+      workspace: _newSessionWorkspace(hostId, providerId),
       onSessionPublished: onSessionPublished,
     );
   }
@@ -1054,6 +1130,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     final selectedCustom = providers
         ?.whereType<AcpCustomProviderDefinition>()
         .firstWhereOrNull((provider) => provider.id == _providerId);
+    final sessionOptions = _selectedSessionOptions();
 
     return PopScope(
       // Block dismissal (back gesture / predictive pop) while a launch is in
@@ -1175,6 +1252,14 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                       },
                 enabled: !controlsDisabled,
               ),
+              if (sessionOptions != null)
+                AcpNewSessionOptionsSection(
+                  key: ValueKey(
+                    'acp-new-session-options-$_hostId-$_providerId',
+                  ),
+                  controller: sessionOptions,
+                  enabled: !controlsDisabled,
+                ),
               _buildRecentSessions(),
               if (selectedCustom != null && _hostId != null)
                 AcpCustomAgentSessions(
@@ -1442,6 +1527,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         if (recents.isEmpty) {
           return const SizedBox.shrink();
         }
+        for (final recent in recents) {
+          _recentRefs[recent.key.value] = recent;
+        }
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -1479,18 +1567,30 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                     contentPadding: EdgeInsets.zero,
                   ),
                   for (final recent in recents)
-                    RadioListTile<Object?>(
-                      value: recent,
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(
-                        recent.title?.trim().isNotEmpty ?? false
-                            ? recent.title!
-                            : 'Resume ${acpCwdSummary(recent.cwd)}',
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      subtitle: Text(
-                        'last active ${acpRelativeTime(recent.lastActivityAt)}',
-                        style: FluttyTheme.monoStyle,
+                    AcpSessionStatusRequest(
+                      key: ValueKey('recent-session-${recent.key.value}'),
+                      lookup: _recentStatus,
+                      sessionId: recent.key.value,
+                      builder: (context, open) => RadioListTile<Object?>(
+                        value: recent,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                          recent.title?.trim().isNotEmpty ?? false
+                              ? recent.title!
+                              : 'Resume ${acpCwdSummary(recent.cwd)}',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        subtitle: AcpSessionOpenPrefixed(
+                          open: open,
+                          style: FluttyTheme.monoStyle,
+                          child: Text(
+                            'last active '
+                            '${acpRelativeTime(recent.lastActivityAt)}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: FluttyTheme.monoStyle,
+                          ),
+                        ),
                       ),
                     ),
                 ],

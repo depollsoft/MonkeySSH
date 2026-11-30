@@ -7,11 +7,14 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/acp_authentication.dart';
+import '../models/acp_background_work.dart';
 import '../models/acp_client_capabilities.dart' as cap;
 import '../models/acp_content.dart';
 import '../models/acp_elicitation.dart';
+import '../models/acp_initial_config_options.dart';
 import '../models/acp_json.dart';
 import '../models/acp_mcp_server.dart';
+import '../models/acp_model_provider_override.dart';
 import '../models/acp_protocol.dart';
 import '../models/acp_provider.dart';
 import '../models/acp_recent_session.dart';
@@ -25,6 +28,8 @@ import '../models/acp_updates.dart';
 import '../models/acp_writer_lease.dart';
 import '../models/mcp_ui.dart';
 import '../models/monkeymux_acp_bridge.dart';
+import 'acp_auth_status_tracker.dart';
+import 'acp_background_work_tracker.dart';
 import 'acp_bridge_connector.dart';
 import 'acp_client.dart';
 import 'acp_client_capability_service.dart';
@@ -32,6 +37,7 @@ import 'acp_concurrency_policy.dart';
 import 'acp_executable_probe.dart';
 import 'acp_json_rpc_connection.dart';
 import 'acp_mcp_server_service.dart';
+import 'acp_model_provider_store.dart';
 import 'acp_provider_service.dart';
 import 'acp_recent_sessions_service.dart';
 import 'acp_telemetry.dart';
@@ -200,6 +206,7 @@ class AcpSessionManager {
     AcpWorkspaceInstructionsStore? workspaceInstructions,
     AcpMcpServerService? mcpServerService,
     AcpCustomProviderLookup? customProviders,
+    AcpModelProviderStore? modelProviders,
     AcpConcurrencyPolicy concurrencyPolicy = const AcpConcurrencyPolicy(),
     DiagnosticsLogger? diagnostics,
     AcpTelemetrySink telemetry = const NoopAcpTelemetrySink(),
@@ -211,6 +218,7 @@ class AcpSessionManager {
        _workspaceInstructions = workspaceInstructions,
        _mcpServerService = mcpServerService,
        _customProviders = customProviders,
+       _modelProviders = modelProviders,
        _policy = concurrencyPolicy,
        _diagnostics = diagnostics ?? DiagnosticsLogService.instance,
        _telemetry = telemetry,
@@ -223,6 +231,7 @@ class AcpSessionManager {
   final AcpWorkspaceInstructionsStore? _workspaceInstructions;
   final AcpMcpServerService? _mcpServerService;
   final AcpCustomProviderLookup? _customProviders;
+  final AcpModelProviderStore? _modelProviders;
   final AcpConcurrencyPolicy _policy;
   final DiagnosticsLogger _diagnostics;
   final AcpTelemetrySink _telemetry;
@@ -1083,6 +1092,11 @@ class AcpSessionManager {
   Future<void> cancelPrompt(AcpSessionKey key) =>
       _requireController(key).cancelPrompt();
 
+  /// Stops the current work of [key]'s subagent [childSessionId], when that
+  /// child is working and advertises `cancel`. Its parents keep running.
+  Future<void> cancelSubagent(AcpSessionKey key, String childSessionId) =>
+      _requireController(key).cancelSubagent(childSessionId);
+
   /// Sets a generic session configuration option.
   Future<void> setConfigOption(
     AcpSessionKey key, {
@@ -1508,6 +1522,79 @@ class AcpSessionManager {
     return controller.logout();
   }
 
+  /// Retitles [key]'s session through unstable `session/set_title`, when the
+  /// agent advertises `sessionCapabilities.title`.
+  ///
+  /// The title the agent stored (it may normalize it) becomes the session's
+  /// title and is saved with its recent-session record, as a
+  /// `session_info_update` title is. Returns a safe error instead of
+  /// throwing.
+  Future<AcpSessionError?> renameSession(AcpSessionKey key, String title) {
+    final controller = _controllers[key.value];
+    if (controller == null) return Future.value(_untrackedSessionError);
+    return controller.rename(title);
+  }
+
+  /// Lists the model providers [key]'s agent can route through (unstable
+  /// `providers/list`). Throws [AcpModelProviderException].
+  Future<List<AcpProviderInfo>> listModelProviders(AcpSessionKey key) =>
+      _modelProviderController(key).listModelProviders();
+
+  /// The model provider settings saved for [key]'s agent on its host.
+  Future<List<AcpModelProviderOverride>> savedModelProviders(
+    AcpSessionKey key,
+  ) async =>
+      await _modelProviders?.read(key.hostId, key.providerId) ??
+      const <AcpModelProviderOverride>[];
+
+  /// Sends [override] to [key]'s agent (`providers/set`, or
+  /// `providers/disable` for a disabled one) and, once the agent accepts
+  /// it, saves it so each new process of this agent on this host gets it
+  /// before its first session. Running sessions may keep their routing.
+  /// Throws [AcpModelProviderException].
+  Future<void> saveModelProvider(
+    AcpSessionKey key,
+    AcpModelProviderOverride override,
+  ) async {
+    final error = AcpModelProviderValidation.override(override);
+    if (error != null) throw AcpModelProviderException(error);
+    await _modelProviderController(key).applyModelProvider(override);
+    await _modelProviders?.save(key.hostId, key.providerId, override);
+    _diagnostics.info(
+      'acp.providers',
+      'provider_saved',
+      fields: {
+        'disabled': override.disabled,
+        'headerCount': override.headers.length,
+      },
+    );
+  }
+
+  /// Stops sending the saved setting for [providerId] to new processes of
+  /// [key]'s agent. The running agent keeps its current routing.
+  Future<void> forgetModelProvider(AcpSessionKey key, String providerId) =>
+      _modelProviders?.remove(key.hostId, key.providerId, providerId) ??
+      Future<void>.value();
+
+  _SessionController _modelProviderController(AcpSessionKey key) =>
+      _controllers[key.value] ??
+      (throw const AcpModelProviderException('This chat is no longer open.'));
+
+  Future<int> Function(AcpClient client)? _savedModelProviderApplier(
+    int hostId,
+    String agentId,
+  ) {
+    final store = _modelProviders;
+    if (store == null) return null;
+    return (client) => applySavedAcpModelProviders(
+      store: store,
+      client: client,
+      hostId: hostId,
+      agentId: agentId,
+      diagnostics: _diagnostics,
+    );
+  }
+
   /// Detaches locally from [key] while leaving the remote bridge running.
   Future<void> detachSession(AcpSessionKey key) {
     // Nothing queued is sent once a detach is asked for, even when the
@@ -1605,10 +1692,24 @@ class AcpSessionManager {
   /// Returns the new session's launch result. The original session is not
   /// disturbed. Forking counts as a new live session for concurrency; the
   /// sessions in [replace] are stopped first to free a slot.
+  ///
+  /// With [cursorId], the fork keeps only the history before that session
+  /// cursor. It must be one the agent announced on [key] that currently
+  /// grants `fork`; any other id fails without asking the agent.
   Future<AcpSessionLaunchResult> forkSession(
     AcpSessionKey key, {
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
+    String? cursorId,
   }) async {
+    // A fork from a point the agent no longer offers fails before anything
+    // is stopped for it.
+    bool staleCursor(_SessionController controller) =>
+        cursorId != null &&
+        !controller.state.timeline.cursors.canFork(cursorId);
+    if (_controllerFor(key) case final controller?
+        when staleCursor(controller)) {
+      return AcpSessionLaunchFailed(key, _staleForkCursorError);
+    }
     try {
       await _stopSessions(replace);
     } on Object catch (error) {
@@ -1628,9 +1729,16 @@ class AcpSessionManager {
           ),
         );
       }
+      if (staleCursor(controller)) {
+        return _Done(AcpSessionLaunchFailed(key, _staleForkCursorError));
+      }
       final decision = _evaluate('\u0000fork');
       if (_blockedByStartingLaunch(decision)) {
-        return _Continue(_reservationsChanged().then((_) => forkSession(key)));
+        return _Continue(
+          _reservationsChanged().then(
+            (_) => forkSession(key, cursorId: cursorId),
+          ),
+        );
       }
       if (decision is AcpConcurrencyRequiresChoice) {
         return _Done(AcpSessionLaunchBlocked(decision));
@@ -1640,7 +1748,7 @@ class AcpSessionManager {
       final reservation = _reserveSlot();
       final pending = () async {
         try {
-          return await controller.fork();
+          return await controller.fork(cursorId: cursorId);
         } finally {
           reservation.release();
         }
@@ -1649,6 +1757,11 @@ class AcpSessionManager {
       return _Continue(pending);
     });
   }
+
+  static const _staleForkCursorError = AcpSessionError(
+    kind: AcpSessionErrorKind.protocol,
+    message: 'The agent can no longer fork from this point.',
+  );
 
   /// Lists stored sessions that [key]'s running agent reports, newest first.
   ///
@@ -1698,6 +1811,109 @@ class AcpSessionManager {
   }
 
   static const _maxStoredSessionPages = 8;
+
+  /// A live, ready session matching [matches] whose agent advertises the
+  /// session capability [advertises], for read-only requests on its client.
+  _SessionController? _readyController(
+    bool Function(AcpSessionKey key) matches,
+    bool Function(AcpSessionCapabilities capabilities) advertises,
+  ) {
+    for (final candidate in _controllers.values) {
+      final state = candidate.state;
+      final capabilities =
+          candidate.attachment.initialization?.agentCapabilities.session;
+      if (matches(state.key) &&
+          state.isLive &&
+          state.status == AcpConnectionStatus.ready &&
+          !candidate.isHeldElsewhere &&
+          !candidate.attachment.isTerminated &&
+          capabilities != null &&
+          advertises(capabilities)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  /// Asks the agent on [bridgeId] whether it holds [acpSessionId] in memory
+  /// (unstable `session/status`, which has no side effects).
+  ///
+  /// Only an agent this app is attached to and that advertises
+  /// `sessionCapabilities.status` is asked. `null` means it could not be
+  /// asked or did not answer, including `-32002` for a session it does not
+  /// know; none of those reads as open.
+  Future<AcpSessionStatus?> sessionStatus({
+    required int hostId,
+    required String bridgeId,
+    required String acpSessionId,
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    final controller = _readyController(
+      (key) => key.hostId == hostId && key.bridgeId == bridgeId,
+      (session) => session.status,
+    );
+    if (controller == null || acpSessionId.isEmpty) return null;
+    try {
+      return await controller.attachment.client.sessionStatus(
+        acpSessionId,
+        timeout: timeout,
+      );
+    } on Object catch (error) {
+      _diagnostics.info(
+        'acp.manager',
+        'session_status_failed',
+        fields: {
+          'errorType': error.runtimeType,
+          if (error is AcpRemoteException) 'errorCode': error.code,
+        },
+      );
+      return null;
+    }
+  }
+
+  /// Reads the config options a new [providerId] session in [cwd] would
+  /// start with (unstable `session/options`), from an agent of that provider
+  /// this app already runs on [hostId].
+  ///
+  /// Returns `null` without a request when no such agent is attached and
+  /// ready, or it does not advertise `sessionCapabilities.options`. A new
+  /// session starts its own agent, which can answer differently; compare its
+  /// setup response with what was sent. Some agents start a runtime to
+  /// answer, so call this once per new-session screen, never on a timer.
+  ///
+  /// Throws when the agent fails or does not answer in time.
+  Future<AcpSessionOptions?> newSessionOptions({
+    required int hostId,
+    required String providerId,
+    required String cwd,
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    final controller = _readyController(
+      (key) => key.hostId == hostId && key.providerId == providerId,
+      (session) => session.options,
+    );
+    if (controller == null) return null;
+    final workingDirectory = await _resolveWorkingDirectory(hostId, cwd);
+    final resolved = workingDirectory.value;
+    if (resolved == null) {
+      throw const AcpWorkingDirectoryException();
+    }
+    final startedAt = _clock();
+    final options = await controller.attachment.client.sessionOptions(
+      cwd: resolved,
+      timeout: timeout,
+    );
+    _diagnostics.info(
+      'acp.manager',
+      'session_options_read',
+      fields: {
+        'hostId': hostId,
+        'optionCount': options.configOptions.length,
+        'durationMs': _clock().difference(startedAt).inMilliseconds,
+      },
+    );
+    return options;
+  }
 
   /// Replaces [key]'s conversation with stored session [acpSessionId], on the
   /// same bridge and agent process.
@@ -2139,6 +2355,11 @@ class AcpSessionManager {
             cwd: cwd,
             autoApprovePermissions: autoApprovePermissions,
           ),
+          diagnostics: _diagnostics,
+          // Only a process this launch started lacks the saved settings.
+          afterFreshInitialize: startedBridge
+              ? _savedModelProviderApplier(hostId, launch.providerId)
+              : null,
         );
     _attachments[bridgeKey.value] = attachment;
 
@@ -2839,6 +3060,8 @@ class AcpSessionManager {
         mcpServerIds: selectedIds,
         mcpServers: selectedServers,
         additionalDirectories: directories,
+        initialConfigOptions:
+            options?.initialConfigOptions ?? const <String, Object>{},
       ),
     );
   }
@@ -3245,10 +3468,18 @@ class _BridgeAttachment {
     capabilityServiceFactory,
     AcpInitializeResult? initialization,
     AcpClientCapabilityService? capabilityService,
+    DiagnosticsLogger? diagnostics,
+    Future<int> Function(AcpClient client)? afterFreshInitialize,
   }) : _session = session,
        _capabilityServiceFactory = capabilityServiceFactory,
        _initialization = initialization,
-       _capabilityService = capabilityService;
+       _capabilityService = capabilityService,
+       _afterFreshInitialize = afterFreshInitialize,
+       authStatus = AcpAuthStatusTracker(
+         session.client,
+         transportStates: session.transportStates,
+         diagnostics: diagnostics,
+       );
 
   static const int _maxMcpUiEventOwners = 512;
 
@@ -3256,6 +3487,16 @@ class _BridgeAttachment {
   final String providerId;
   final AcpBridgeSession _session;
   final Future<AcpClientCapabilityService> Function() _capabilityServiceFactory;
+
+  /// The connection's sign-in state, shared by every session on it.
+  final AcpAuthStatusTracker authStatus;
+
+  /// Sends saved model provider settings to a process initialized here for
+  /// the first time, returning how many it refused.
+  final Future<int> Function(AcpClient client)? _afterFreshInitialize;
+
+  /// Saved model provider settings the agent process did not take.
+  int failedModelProviderCount = 0;
   final LinkedHashMap<String, String> _mcpUiEventOwners =
       LinkedHashMap<String, String>();
   int _refCount = 0;
@@ -3343,6 +3584,7 @@ class _BridgeAttachment {
       // rebind and replay them without duplicating or auto-answering them.
       await _capabilityService?.detach();
     }
+    await authStatus.close();
     await _session.close();
   }
 
@@ -3359,6 +3601,9 @@ class _BridgeAttachment {
     }
     final result = await service.initialize(client);
     _initialization = result;
+    // Provider settings must reach the agent before session/new or load.
+    final applySaved = _afterFreshInitialize;
+    if (applySaved != null) failedModelProviderCount = await applySaved(client);
     return result;
   }
 }
@@ -3510,9 +3755,23 @@ class _SessionController {
   final Duration _detachedTurnPollInterval;
 
   late AcpTimelineBuilder _timelineBuilder = AcpTimelineBuilder(clock: _clock);
+  late final AcpBackgroundWorkTracker _backgroundWork =
+      AcpBackgroundWorkTracker(
+        clock: _clock,
+        onExpired: () {
+          if (!_disposed) {
+            _update((s) => s.copyWith(backgroundWork: _backgroundWork.state));
+          }
+        },
+      );
   AcpTimelineBuilder? _loadingTimelineBuilder;
+  // The attachment whose notifications currently confirm live activity.
+  _BridgeAttachment? _liveActivityAttachment;
   final Queue<AcpSessionNotification> _pendingSessionUpdates =
       Queue<AcpSessionNotification>();
+  // Notifications that were history when they arrived: bridge replay or a
+  // session/load in flight. They get no live time.
+  final _historicalNotifications = Expando<bool>('historical ACP update');
   Future<void>? _sessionUpdatePumpFuture;
   var _sessionUpdatesEnqueued = 0;
   var _sessionUpdatesApplied = 0;
@@ -3538,6 +3797,7 @@ class _SessionController {
   StreamSubscription<List<cap.AcpPendingClientRequest>>? _capabilityRequestsSub;
   StreamSubscription<MonkeyMuxAcpTransportState>? _transportSub;
   StreamSubscription<MonkeyMuxAcpBridgeException>? _transportErrorSub;
+  StreamSubscription<AcpAuthStatus>? _authStatusSub;
   final LinkedHashMap<String, McpUiModelContext> _mcpUiModelContexts =
       LinkedHashMap<String, McpUiModelContext>();
 
@@ -3714,7 +3974,27 @@ class _SessionController {
   }
 
   /// Acquires a lease on [target], making it this controller's attachment.
+  ///
+  /// A different attachment starts with fresh liveness. Resetting here, before
+  /// any of its notifications (including the bridge's attach snapshot of
+  /// children that are still running, or updates read with `session/new`),
+  /// means session setup never has to clear what it just confirmed.
   void _acquireLease(_BridgeAttachment target) {
+    if (!identical(_liveActivityAttachment, target)) {
+      // The first lease is taken before any state exists.
+      final previous = _liveActivityAttachment;
+      _liveActivityAttachment = target;
+      if (previous != null &&
+          (_state.childStates.isNotEmpty ||
+              _state.liveTools.isNotEmpty ||
+              _state.promptSuggestions.isNotEmpty)) {
+        _state = _state.copyWith(
+          childStates: const {},
+          liveTools: const {},
+          promptSuggestions: const <AcpPromptSuggestion>[],
+        );
+      }
+    }
     attachment = target;
     target.retain();
     _holdsAttachment = true;
@@ -3803,6 +4083,7 @@ class _SessionController {
     _update(
       (s) => s.copyWith(initialization: init, authMethods: init.authMethods),
     );
+    _noteAuthAndModelProviders();
     _syncAllowedRoots();
     if (reattachingLiveBridge) _subscribeCapabilityRequests();
 
@@ -3926,11 +4207,14 @@ class _SessionController {
     AcpInitializeResult init,
     AcpAuthenticationChooser? chooseAuthentication,
   ) async {
-    // Start a new attachment with fresh liveness. A setup refresh after a
-    // detached turn uses the same attachment and keeps its confirmed work.
-    if (existingSessionId != null &&
-        (_state.childStates.isNotEmpty || _state.liveTools.isNotEmpty)) {
-      _update((s) => s.copyWith(childStates: const {}, liveTools: const {}));
+    // A new attachment's liveness was reset when it was acquired (see
+    // _acquireLease), so the bridge's attach
+    // snapshot of still-running children survives this setup. Suggestions
+    // describe the conversation before the reload; the agent sends fresh ones.
+    if (existingSessionId != null && _state.promptSuggestions.isNotEmpty) {
+      _update(
+        (s) => s.copyWith(promptSuggestions: const <AcpPromptSuggestion>[]),
+      );
     }
     try {
       return await _establishSession(existingSessionId, init);
@@ -4028,6 +4312,7 @@ class _SessionController {
         'authenticate_complete',
         fields: {'durationMs': elapsed.elapsedMilliseconds},
       );
+      unawaited(attachment.authStatus.refresh());
       return null;
     } on Object catch (error) {
       _diagnostics.warning(
@@ -4114,6 +4399,7 @@ class _SessionController {
     try {
       await attachment.client.logout();
       _diagnostics.info('acp.session', 'logout_complete');
+      unawaited(attachment.authStatus.refresh());
       return null;
     } on Object catch (error) {
       _diagnostics.warning(
@@ -4128,6 +4414,153 @@ class _SessionController {
     }
   }
 
+  /// Sends `session/set_title` when the agent advertised
+  /// `sessionCapabilities.title`, then shows and saves the stored title.
+  Future<AcpSessionError?> rename(String title) async {
+    if (!(_knownInitialization?.agentCapabilities.session.title ?? false)) {
+      return const AcpSessionError(
+        kind: AcpSessionErrorKind.unsupportedCapability,
+        message: 'This agent does not support renaming sessions.',
+      );
+    }
+    final requested = title.trim();
+    if (requested.isEmpty) {
+      return const AcpSessionError(
+        kind: AcpSessionErrorKind.unknown,
+        message: 'Enter a name for this session.',
+      );
+    }
+    if (_disposed || !_holdsAttachment) {
+      return const AcpSessionError(
+        kind: AcpSessionErrorKind.transport,
+        message: 'The agent connection closed.',
+        retryable: true,
+      );
+    }
+    try {
+      final stored = await attachment.client.setSessionTitle(
+        _key.acpSessionId,
+        requested,
+      );
+      if (_disposed) return null;
+      final shown = stored.trim().isEmpty ? requested : stored;
+      _update((s) => s.copyWith(title: shown));
+      _diagnostics.info('acp.session', 'title_set');
+      await _manager._recordRecent(_state);
+      return null;
+    } on Object catch (error) {
+      _diagnostics.warning(
+        'acp.session',
+        'title_set_failed',
+        fields: {
+          'errorType': error.runtimeType,
+          if (error is AcpRemoteException) 'errorCode': error.code,
+        },
+      );
+      return _mapClientError(error);
+    }
+  }
+
+  /// Tells the user which of the [sent] picks the new session did not take,
+  /// by comparing them with its setup [result].
+  void _noteIgnoredInitialConfigOptions(
+    Map<String, Object> sent,
+    AcpSessionSetupResult result,
+  ) {
+    if (sent.isEmpty) return;
+    final ignored = acpIgnoredInitialConfigOptions(sent, result.configOptions);
+    _diagnostics.info(
+      'acp.session',
+      'initial_config_options_applied',
+      fields: {'sentCount': sent.length, 'ignoredCount': ignored.length},
+    );
+    final notice = acpIgnoredInitialConfigNotice(ignored, result.configOptions);
+    if (notice == null) return;
+    _applyWorkspaceNotice([?_workspaceNotice, notice].join(' '));
+  }
+
+  /// Follows the attachment's sign-in state, starting from what it knows.
+  void _subscribeAuthStatus() {
+    unawaited(_authStatusSub?.cancel());
+    final tracker = attachment.authStatus;
+    _authStatusSub = tracker.changes.listen(_onAuthStatus);
+    final known = tracker.current;
+    if (known != null && !identical(known, _state.authStatus)) {
+      _onAuthStatus(known);
+    }
+  }
+
+  void _onAuthStatus(AcpAuthStatus status) {
+    if (_disposed) return;
+    _update((s) => s.copyWith(authStatus: status));
+  }
+
+  /// After initialize: asks for the sign-in state without delaying session
+  /// setup, and warns when a saved model provider was refused.
+  void _noteAuthAndModelProviders() {
+    unawaited(attachment.authStatus.refresh());
+    if (attachment.failedModelProviderCount == 0 || _state.warning != null) {
+      return;
+    }
+    _update(
+      (s) => s.copyWith(
+        warning: const AcpSessionError(
+          kind: AcpSessionErrorKind.unknown,
+          message:
+              'A saved model provider wasn’t applied, so this chat uses the '
+              'agent’s own setting.',
+        ),
+      ),
+    );
+  }
+
+  Future<List<AcpProviderInfo>> listModelProviders() => _modelProviderRequest(
+    () => attachment.client.listProviders(
+      timeout: acpModelProviderRequestTimeout,
+    ),
+  );
+
+  Future<void> applyModelProvider(AcpModelProviderOverride override) =>
+      _modelProviderRequest(
+        () => override.disabled
+            ? attachment.client.disableProvider(
+                override.providerId,
+                timeout: acpModelProviderRequestTimeout,
+              )
+            : attachment.client.setProvider(
+                providerId: override.providerId,
+                apiType: override.apiType,
+                baseUrl: override.baseUrl,
+                headers: override.headerMap,
+                timeout: acpModelProviderRequestTimeout,
+              ),
+      );
+
+  /// Runs one `providers/*` request, mapping failures to a safe message.
+  Future<T> _modelProviderRequest<T>(Future<T> Function() request) async {
+    if (!(_knownInitialization?.agentCapabilities.providers ?? false)) {
+      throw const AcpModelProviderException(
+        'This agent doesn’t support model providers.',
+      );
+    }
+    if (_disposed || !_holdsAttachment) {
+      throw const AcpModelProviderException('The agent connection closed.');
+    }
+    try {
+      return await request();
+    } on Object catch (error) {
+      _diagnostics.warning(
+        'acp.providers',
+        'request_failed',
+        fields: {
+          'errorType': error.runtimeType,
+          if (error is AcpRemoteException) 'errorCode': error.code,
+        },
+      );
+      throw AcpModelProviderException(_mapClientError(error).message);
+    }
+  }
+
   Future<String> _establishSession(
     String? existingSessionId,
     AcpInitializeResult init,
@@ -4137,13 +4570,18 @@ class _SessionController {
     try {
       if (existingSessionId == null) {
         final sessionNew = Stopwatch()..start();
+        final picks = _workspace.initialConfigOptions;
         final result = await attachment.client.newSession(
           cwd: _cwd,
           mcpServers: workspace.mcpServers,
           instructions: workspace.instructions,
           additionalDirectories: workspace.additionalDirectories,
+          initialConfigOptions: caps.session.options
+              ? picks
+              : const <String, Object>{},
         );
         _applySetupResult(result);
+        _noteIgnoredInitialConfigOptions(picks, result);
         _diagnostics.info(
           'acp.session',
           'new_session_complete',
@@ -4418,6 +4856,7 @@ class _SessionController {
   void _subscribeTransport() {
     _transportSub = attachment.transportStates.listen(_onTransportState);
     _transportErrorSub = attachment.transportErrors.listen(_onTransportError);
+    _subscribeAuthStatus();
   }
 
   void _subscribeSessionStreams() {
@@ -4656,9 +5095,15 @@ class _SessionController {
       final historical = attachment.client.connection.isLoadingSession(
         _key.acpSessionId,
       );
+      // Replayed and loaded state and capabilities are history: only a live
+      // update (including the bridge's unsequenced association snapshot) can
+      // confirm work or permit a cancel.
       if (!historical &&
           !notification.isReplay &&
-          (fields.containsKey('state') || fields.containsKey('title'))) {
+          (fields.containsKey('state') ||
+              fields.containsKey('title') ||
+              fields.containsKey('description') ||
+              fields.containsKey('capabilities'))) {
         final previous = _state.childStates[child];
         final reported = AcpJson.objectField(fields, 'state');
         final state = reported?['state'];
@@ -4669,6 +5114,14 @@ class _SessionController {
           );
           unawaited(attachment.capabilityService?.cancelSessionRequests(child));
         }
+        final status = !fields.containsKey('state')
+            ? previous?.status ?? 'unknown'
+            : switch (state) {
+                'running' => 'running',
+                'idle' => 'idle',
+                'requires_action' => 'requires_action',
+                _ => 'unknown',
+              };
         _state = _state.copyWith(
           childStates: {
             ..._state.childStates,
@@ -4676,14 +5129,17 @@ class _SessionController {
               title: fields.containsKey('title')
                   ? _activityTitle(fields['title'])
                   : previous?.title,
-              status: !fields.containsKey('state')
-                  ? previous?.status ?? 'unknown'
-                  : switch (state) {
-                      'running' => 'running',
-                      'idle' => 'idle',
-                      'requires_action' => 'requires_action',
-                      _ => 'unknown',
-                    },
+              description: fields.containsKey('description')
+                  ? _activityTitle(fields['description'])
+                  : previous?.description,
+              status: status,
+              // Replaced as a whole; only an object `cancel` permits it.
+              canCancel: fields.containsKey('capabilities')
+                  ? (AcpJson.objectField(fields, 'capabilities')?['cancel']
+                        is Map)
+                  : previous?.canCancel ?? false,
+              stopping:
+                  (previous?.stopping ?? false) && _isChildWorking(status),
             ),
           },
         );
@@ -4713,8 +5169,35 @@ class _SessionController {
             !attachment.client.connection.isLoadingSession(_key.acpSessionId)) {
       _recordLiveTool(notification.sessionId, update);
     }
+    if (!notification.isReplay &&
+        !attachment.client.connection.isLoadingSession(_key.acpSessionId) &&
+        _backgroundWork.observe(
+          scope: _childScope(notification.sessionId),
+          sessionId: notification.sessionId,
+          update: notification.update,
+          promptOpen:
+              _promptActive ||
+              _detachedTurnInFlight ||
+              _state.promptStatus != AcpPromptStatus.idle,
+        )) {
+      _state = _state.copyWith(backgroundWork: _backgroundWork.state);
+    }
+    // Classify a suggestion list on arrival: the update pump can apply it
+    // after the load response has already ended the load, and a replayed or
+    // loaded list describes an earlier state of the conversation.
+    if (notification.update is AcpPromptSuggestionsUpdate &&
+        (notification.isReplay ||
+            attachment.client.connection.isLoadingSession(
+              notification.sessionId,
+            ) ||
+            attachment.client.connection.isLoadingSession(_key.acpSessionId))) {
+      return;
+    }
     _enqueueTimelineUpdate(notification);
   }
+
+  static bool _isChildWorking(String status) =>
+      status == 'running' || status == 'requires_action';
 
   static String? _activityTitle(Object? value) {
     if (value is! String || value.trim().isEmpty) return null;
@@ -4767,6 +5250,13 @@ class _SessionController {
   }
 
   void _enqueueTimelineUpdate(AcpSessionNotification notification) {
+    // Judged on arrival: publication may be held for other reasons, such as
+    // reattaching to a running turn, while its new output is still live.
+    if (notification.isReplay ||
+        _loadingTimelineBuilder != null ||
+        attachment.client.connection.isLoadingSession(_key.acpSessionId)) {
+      _historicalNotifications[notification] = true;
+    }
     _pendingSessionUpdates.addLast(notification);
     _sessionUpdatesEnqueued += 1;
     _scheduleSessionUpdatePump();
@@ -4916,8 +5406,8 @@ class _SessionController {
       update,
       childSessionId: _childScope(notification.sessionId),
       createSnapshot: false,
-      recordTimestamps:
-          !_historyReplayPublicationHeld && _loadingTimelineBuilder == null,
+      // Only live output gets a time; replayed history carries none.
+      recordTimestamps: _historicalNotifications[notification] != true,
     );
     _update((s) {
       var next = s.copyWith(lastActivityAt: _clock());
@@ -4976,6 +5466,19 @@ class _SessionController {
                 : next.copyWith(title: title);
             _scheduleRecentPersistence();
           }
+        // A replayed or reloaded list is stale: a loaded session starts with
+        // none, and the agent sends a fresh list for it.
+        // History was dropped on arrival (_onSessionUpdate).
+        case AcpPromptSuggestionsUpdate(:final suggestions)
+            when !notification.isReplay:
+          next = next.copyWith(
+            promptSuggestions: suggestions.length <= _maxPromptSuggestions
+                ? suggestions
+                : suggestions.sublist(0, _maxPromptSuggestions),
+          );
+        case AcpPromptSuggestionsUpdate():
+        // Cursors are tracked by the timeline, which owns their anchors.
+        case AcpCursorUpdate():
         case AcpContentChunkUpdate():
         case AcpToolCallUpdate():
         case AcpUnknownSessionUpdate():
@@ -4984,6 +5487,8 @@ class _SessionController {
       return next;
     }, notifyManager: false);
   }
+
+  static const _maxPromptSuggestions = 8;
 
   static List<T> _bounded<T>(List<T> values, int maxLength) =>
       values.length <= maxLength
@@ -5234,6 +5739,8 @@ class _SessionController {
         clearLastStopReason: true,
         lastActivityAt: _clock(),
         timeline: _timelineBuilder.snapshot(),
+        // The prompt makes them out of date; the agent sends a new list.
+        promptSuggestions: const <AcpPromptSuggestion>[],
       ),
     );
     unawaited(_drainPromptQueue());
@@ -5319,6 +5826,14 @@ class _SessionController {
     }
   }
 
+  /// Applies the turn's output, then closes its reply: anything the agent
+  /// sends after the response is a turn it started on its own.
+  AcpTimeline _endPromptTurn() {
+    _applyReceivedSessionUpdates();
+    _backgroundWork.endAgentTurn();
+    return _timelineBuilder.closeOpenMessage();
+  }
+
   Future<void> _drainPromptQueue() async {
     // A new session takes prompts only once session/new has named it.
     if (_key.acpSessionId.isEmpty ||
@@ -5351,8 +5866,10 @@ class _SessionController {
               queued.content,
             );
         final outputAtDispatch = _rootOutputRevision;
+        _backgroundWork.endAgentTurn();
         _update(
           (s) => s.copyWith(
+            backgroundWork: _backgroundWork.state,
             promptStatus: AcpPromptStatus.streaming,
             clearLastStopReason: true,
             clearError: true,
@@ -5368,8 +5885,11 @@ class _SessionController {
             content: queued.content,
             onSent: () => sent = true,
           );
+          final endedTimeline = _endPromptTurn();
           _update(
             (s) => s.copyWith(
+              backgroundWork: _backgroundWork.state,
+              timeline: endedTimeline,
               promptStatus: AcpPromptStatus.idle,
               lastStopReason: result.stopReason,
               lastActivityAt: _clock(),
@@ -5413,8 +5933,11 @@ class _SessionController {
             // The prompt reached the agent and its turn was cancelled: end it
             // like a `cancelled` stop instead of rolling back as a failure.
             const result = AcpPromptResult(stopReason: AcpStopReason.cancelled);
+            final endedTimeline = _endPromptTurn();
             _update(
               (s) => s.copyWith(
+                backgroundWork: _backgroundWork.state,
+                timeline: endedTimeline,
                 promptStatus: AcpPromptStatus.idle,
                 lastStopReason: result.stopReason,
                 lastActivityAt: _clock(),
@@ -5470,6 +5993,48 @@ class _SessionController {
   Future<void> cancelPrompt() async {
     _update((s) => s.copyWith(promptStatus: AcpPromptStatus.cancelling));
     await attachment.client.cancel(_key.acpSessionId);
+  }
+
+  /// Sends `session/cancel` for one working child that advertises `cancel`.
+  /// The child stays marked stopping until it reports that its work stopped.
+  Future<void> cancelSubagent(String child) async {
+    final activity = _state.childStates[child];
+    if (activity == null ||
+        !activity.canCancel ||
+        activity.stopping ||
+        !_isChildWorking(activity.status) ||
+        !_childParents.containsKey(child)) {
+      return;
+    }
+    void mark({required bool stopping}) => _update((s) {
+      final current = s.childStates[child];
+      if (current == null) return s;
+      return s.copyWith(
+        childStates: {
+          ...s.childStates,
+          child: (
+            status: current.status,
+            title: current.title,
+            description: current.description,
+            canCancel: current.canCancel,
+            stopping: stopping && _isChildWorking(current.status),
+          ),
+        },
+      );
+    });
+    mark(stopping: true);
+    try {
+      await attachment.client.cancel(child);
+    } on Object {
+      mark(stopping: false);
+      rethrow;
+    }
+    // Cancelling a session's work answers its pending decisions.
+    attachment.client.cancelBufferedSessionRequests(
+      child,
+      through: attachment.client.receivedRequestCount,
+    );
+    unawaited(attachment.capabilityService?.cancelSessionRequests(child));
   }
 
   Future<void> setAutoApprovePermissions({required bool enabled}) async {
@@ -5570,7 +6135,7 @@ class _SessionController {
     }
   }
 
-  Future<AcpSessionLaunchResult> fork() async {
+  Future<AcpSessionLaunchResult> fork({String? cursorId}) async {
     // The fork runs outside the lifecycle queue: a session selected while it
     // ran stays selected.
     final selectedBefore = _manager._selectedKeyValue;
@@ -5579,6 +6144,7 @@ class _SessionController {
       final result = await attachment.client.forkSession(
         sessionId: _key.acpSessionId,
         cwd: _cwd,
+        cursorId: cursorId,
         mcpServers: workspace.mcpServers,
         additionalDirectories: workspace.additionalDirectories,
       );
@@ -5630,6 +6196,19 @@ class _SessionController {
           kind: AcpSessionErrorKind.unsupportedCapability,
           message: 'This agent does not support forking sessions.',
         ),
+      );
+    } on AcpRemoteException catch (error) {
+      if (cursorId == null || error.code != -32602) {
+        return AcpSessionLaunchFailed(_key, _mapClientError(error));
+      }
+      // The agent no longer accepts the cursor: stop offering it.
+      _timelineBuilder.apply(
+        AcpCursorUpdate(cursorId: cursorId, hasCapabilities: true),
+      );
+      _update((s) => s.copyWith(timeline: _timelineBuilder.snapshot()));
+      return AcpSessionLaunchFailed(
+        _key,
+        AcpSessionManager._staleForkCursorError,
       );
     } on Object catch (error) {
       return AcpSessionLaunchFailed(_key, _mapClientError(error));
@@ -5784,6 +6363,7 @@ class _SessionController {
       _subscribeSessionNotifications();
       final init = await attachment.ensureInitialized();
       _update((s) => s.copyWith(initialization: init));
+      unawaited(attachment.authStatus.refresh());
       _syncAllowedRoots();
       _subscribeCapabilityRequests();
       final detachedTurnRunning =
@@ -6139,6 +6719,7 @@ class _SessionController {
     _disposed = true;
     _recentPersistTimer?.cancel();
     _recentPersistTimer = null;
+    _backgroundWork.dispose();
     _stopDetachedTurnMonitor();
     while (_promptQueue.isNotEmpty) {
       final queued = _promptQueue.removeFirst();
@@ -6172,6 +6753,8 @@ class _SessionController {
     await _capabilityRequestsSub?.cancel();
     await _transportSub?.cancel();
     await _transportErrorSub?.cancel();
+    await _authStatusSub?.cancel();
+    _authStatusSub = null;
     _updatesSub = null;
     _mcpUiToolEventsSub = null;
     _capabilityRequestsSub = null;
@@ -6186,12 +6769,23 @@ class _SessionController {
   }) {
     final previousStatus = _state.status;
     _state = transform(_state);
-    if ((_state.childStates.isNotEmpty || _state.liveTools.isNotEmpty) &&
+    if ((_state.childStates.isNotEmpty ||
+            _state.liveTools.isNotEmpty ||
+            _state.promptSuggestions.isNotEmpty) &&
         (!_state.attached ||
             _state.status == AcpConnectionStatus.reconnecting ||
             _state.status == AcpConnectionStatus.closed ||
             _state.status == AcpConnectionStatus.failed)) {
-      _state = _state.copyWith(childStates: const {}, liveTools: const {});
+      _state = _state.copyWith(
+        childStates: const {},
+        liveTools: const {},
+        promptSuggestions: const <AcpPromptSuggestion>[],
+      );
+    }
+    // Only a ready, attached connection confirms background work.
+    if ((!_state.attached || _state.status != AcpConnectionStatus.ready) &&
+        _backgroundWork.reset()) {
+      _state = _state.copyWith(backgroundWork: AcpBackgroundWork.none);
     }
     // Rebuild under a new identity through the single copyWith path so no
     // field can ever be silently dropped when the key changes.
@@ -6390,6 +6984,7 @@ final class _ResolvedWorkspace {
     this.mcpServerIds = const <String>[],
     this.mcpServers = const <AcpMcpServerConfig>[],
     this.additionalDirectories = const <String>[],
+    this.initialConfigOptions = const <String, Object>{},
   });
 
   /// Selected server ids to persist, or `null` when defaults are unresolved.
@@ -6397,6 +6992,9 @@ final class _ResolvedWorkspace {
   final List<String>? mcpServerIds;
   final List<AcpMcpServerConfig> mcpServers;
   final List<String> additionalDirectories;
+
+  /// Picks sent only on `session/new`, never persisted or re-sent.
+  final Map<String, Object> initialConfigOptions;
 
   AcpSessionWorkspaceOptions get options => AcpSessionWorkspaceOptions(
     mcpServerIds: mcpServerIds,
@@ -6429,6 +7027,7 @@ final acpSessionManagerProvider = Provider<AcpSessionManager>((ref) {
     workspaceInstructions: ref.watch(acpWorkspaceInstructionsProvider),
     mcpServerService: ref.watch(acpMcpServerServiceProvider),
     customProviders: ref.watch(acpCustomProviderServiceProvider),
+    modelProviders: ref.watch(acpModelProviderStoreProvider),
     isProUnlocked: () =>
         ref.read(monetizationServiceProvider).currentState.isProUnlocked,
     telemetry: AcpTelemetryAdapter(ref.watch(telemetryServiceProvider)),
