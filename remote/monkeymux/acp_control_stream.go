@@ -266,13 +266,13 @@ func (s *acpControlStream) readLoop(conn net.Conn) {
 	}
 }
 
-// fail ends a stream the client did not close and tells the client.
+// fail ends a stream the client did not close and tells the client. Both
+// relay loops can fail at once, and either may close the stream first, so the
+// one call that removes it is the one that reports it.
 func (s *acpControlStream) fail(err error) {
-	if !s.client.removeAcpControlStream(s) {
-		s.close()
-		return
-	}
-	if !s.close() {
+	removed := s.client.removeAcpControlStream(s)
+	s.close()
+	if !removed {
 		return
 	}
 	response := controlResponse{Type: "acp_stream_closed", Stream: s.id}

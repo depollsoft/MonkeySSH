@@ -3638,6 +3638,33 @@ touch "$HOME/installed"
       },
     );
 
+    test(
+      'keeps the channel for a chat, then releases it when the chat closes',
+      () async {
+        final h = harness(connectionId: 1804);
+        final windows = h.mux
+            .watchWindowChanges(h.session, 'work')
+            .listen((_) {});
+        await _waitUntil(() => h.controls.isNotEmpty);
+        final transport = h.bridge.connect(
+          sessionProvider: () async => h.session,
+          bridgeId: _bridgeId,
+          providerId: 'copilot',
+        );
+        await _waitUntil(() => transport.isConnected);
+
+        // The window list's last listener leaves while the chat is attached.
+        await windows.cancel();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(h.controls.single.localCloseCount, 0);
+        expect(transport.isConnected, isTrue);
+
+        await transport.close();
+        await _waitUntil(() => h.controls.single.localCloseCount == 1);
+        expect(h.controls, hasLength(1));
+      },
+    );
+
     test('falls back to an SSH attach on a server without the relay', () async {
       final h = harness(relay: false, connectionId: 1803);
       final transport = h.bridge.connect(

@@ -2088,11 +2088,18 @@ class _MonkeyMuxWindowChangeObserver {
     this.controlResponseTimeoutOverride,
   }) : _controller = StreamController<TmuxWindowChangeEvent>.broadcast() {
     _controller
-      ..onListen = _ensureStarted
+      ..onListen = () {
+        _disposeWhenAcpStreamsEnd = false;
+        unawaited(_ensureStarted());
+      }
       ..onCancel = () {
         // Native chats keep using the channel after the window list's last
-        // listener leaves.
-        if (_acpStreams.isEmpty) unawaited(dispose());
+        // listener leaves; the last of them to close disposes it.
+        if (_acpStreams.isEmpty) {
+          unawaited(dispose());
+        } else {
+          _disposeWhenAcpStreamsEnd = true;
+        }
       };
   }
 
@@ -2113,6 +2120,8 @@ class _MonkeyMuxWindowChangeObserver {
   final _pendingCommands = <String, _MonkeyMuxControlRequest>{};
   final _acpStreams = <String, _MonkeyMuxAcpControlStream>{};
   var _nextAcpStreamId = 0;
+  var _disposeWhenAcpStreamsEnd = false;
+  var _endingAcpStreams = false;
 
   SSHSession? _controlSession;
   Timer? _reconnectTimer;
@@ -2322,15 +2331,32 @@ class _MonkeyMuxWindowChangeObserver {
   }
 
   void _removeAcpStream(_MonkeyMuxAcpControlStream stream) {
-    if (identical(_acpStreams[stream.id], stream)) {
-      _acpStreams.remove(stream.id);
+    if (!identical(_acpStreams[stream.id], stream)) return;
+    _acpStreams.remove(stream.id);
+    // Streams ended by a lost control connection reconnect through this same
+    // observer, so only a chat that closed for good may release it.
+    if (_acpStreams.isEmpty &&
+        _disposeWhenAcpStreamsEnd &&
+        !_endingAcpStreams) {
+      scheduleMicrotask(() {
+        if (_acpStreams.isEmpty &&
+            _disposeWhenAcpStreamsEnd &&
+            !_controller.hasListener) {
+          unawaited(dispose());
+        }
+      });
     }
   }
 
   /// Ends every stream of a control connection that is going away.
   void _endAcpStreams() {
-    for (final stream in _acpStreams.values.toList()) {
-      stream._end();
+    _endingAcpStreams = true;
+    try {
+      for (final stream in _acpStreams.values.toList()) {
+        stream._end();
+      }
+    } finally {
+      _endingAcpStreams = false;
     }
   }
 

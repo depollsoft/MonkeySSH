@@ -330,3 +330,32 @@ func TestAcpControlStreamDataSkipsHTMLEscaping(t *testing.T) {
 		t.Fatalf("encoded frame = %q", frame.data)
 	}
 }
+
+// Both relay loops fail when a bridge disconnects mid-write. If one loop's
+// close lands before the other loop, which removed the stream, closes it,
+// the remover must still report the stream closed.
+func TestAcpControlStreamReportsCloseWhenTheOtherLoopClosedFirst(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() { _ = serverConn.Close(); _ = clientConn.Close() })
+	client := newControlClient(serverConn)
+	stream := &acpControlStream{id: "s1", client: client}
+	stream.cond = sync.NewCond(&stream.mu)
+	client.acpStreams = map[string]*acpControlStream{"s1": stream}
+
+	stream.close()
+	stream.fail(errors.New("write failed"))
+
+	if err := clientConn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var response controlResponse
+	if err := json.NewDecoder(clientConn).Decode(&response); err != nil {
+		t.Fatalf("no closed frame: %v", err)
+	}
+	if response.Type != "acp_stream_closed" || response.Stream != "s1" {
+		t.Fatalf("frame = %#v", response)
+	}
+	if client.acpControlStream("s1") != nil {
+		t.Fatal("the failed stream stayed registered")
+	}
+}
