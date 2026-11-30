@@ -32,6 +32,7 @@ MonkeyMuxAcpBridgeMetadata _bridge(
   String? sessionId,
   int pending = 0,
   int inFlight = 0,
+  int activeSubagents = 0,
 }) => MonkeyMuxAcpBridgeMetadata(
   id: id,
   providerId: 'builtin:copilot-cli',
@@ -42,6 +43,7 @@ MonkeyMuxAcpBridgeMetadata _bridge(
   clientCount: 0,
   pendingRequestCount: pending,
   inFlightTurnCount: inFlight,
+  activeSubagentCount: activeSubagents,
   lastActivity: _now,
   startedAt: DateTime(2026),
   nextSequence: 1,
@@ -368,6 +370,22 @@ void registerWidgetConnectionWindowStatusTests() {
         );
         expect(find.text('idle'), findsOneWidget);
 
+        // The prompt returned, but the host reports a subagent still works.
+        await _pumpChip(
+          tester,
+          _single(
+            const TmuxWindow(
+              index: 0,
+              name: 'agent',
+              isActive: false,
+              nativeAcpBridgeId: 'b1',
+              nativeAcpProviderId: 'builtin:copilot-cli',
+            ),
+            bridges: {'b1': _bridge('b1', activeSubagents: 1)},
+          ),
+        );
+        expect(find.text('running'), findsOneWidget);
+
         await _pumpChip(
           tester,
           _single(
@@ -541,6 +559,43 @@ void registerWidgetConnectionWindowStatusTests() {
         await tester.pump(const Duration(seconds: 10));
         expect(find.text('quiet'), findsOneWidget);
       });
+    });
+
+    testWidgets('an attached agent runs on while its subagents work', (
+      tester,
+    ) async {
+      AcpSessionState withChild(String status) => fakeAcpSession(
+        key: fakeAcpKey(bridgeId: 'b1'),
+      ).copyWith(childStates: {'child-1': (status: status, title: 'Explore')});
+      Future<void> pumpBoth(AcpSessionState session) => tester.pumpWidget(
+        MaterialApp(
+          theme: FluttyTheme.dark,
+          home: Scaffold(
+            body: Column(
+              children: [
+                AcpMuxWindowStatusBadge(session: session),
+                ConnectionWindowStatusChip(
+                  entry: buildConnectionWindowEntries(
+                    windows: const [],
+                    sessions: [session],
+                    now: _now,
+                  ).single,
+                  now: () => _now,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      await pumpBoth(withChild('running'));
+      expect(find.text('running'), findsNWidgets(2));
+      expect(find.text('waiting'), findsNothing);
+
+      await pumpBoth(withChild('idle'));
+      expect(find.text('running'), findsNothing);
+      expect(find.text('waiting'), findsOneWidget);
+      expect(find.text('idle'), findsOneWidget);
     });
 
     group('one colour rule', () {

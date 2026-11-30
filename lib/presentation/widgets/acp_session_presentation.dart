@@ -7,6 +7,7 @@ library;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../../domain/models/acp_session_activity.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/acp_updates.dart';
 import '../../domain/models/terminal_progress.dart';
@@ -58,6 +59,7 @@ final class AcpActivitySnapshot {
   const AcpActivitySnapshot({
     required this.status,
     required this.promptStatus,
+    required this.activeWork,
     required this.needsInput,
     required this.planItemCount,
     required this.completedPlanItemCount,
@@ -68,6 +70,7 @@ final class AcpActivitySnapshot {
       AcpActivitySnapshot(
         status: session.status,
         promptStatus: session.promptStatus,
+        activeWork: session.hasActiveWork,
         needsInput:
             session.pendingPermissions.isNotEmpty ||
             session.pendingWrites.isNotEmpty ||
@@ -84,6 +87,10 @@ final class AcpActivitySnapshot {
   /// Current turn state.
   final AcpPromptStatus promptStatus;
 
+  /// Whether the agent still works, which it can do after its prompt turn
+  /// ended (see [AcpSessionActiveWork.hasActiveWork]).
+  final bool activeWork;
+
   /// Whether a local decision blocks the agent.
   final bool needsInput;
 
@@ -99,6 +106,7 @@ final class AcpActivitySnapshot {
       other is AcpActivitySnapshot &&
           status == other.status &&
           promptStatus == other.promptStatus &&
+          activeWork == other.activeWork &&
           needsInput == other.needsInput &&
           planItemCount == other.planItemCount &&
           completedPlanItemCount == other.completedPlanItemCount;
@@ -107,6 +115,7 @@ final class AcpActivitySnapshot {
   int get hashCode => Object.hash(
     status,
     promptStatus,
+    activeWork,
     needsInput,
     planItemCount,
     completedPlanItemCount,
@@ -227,7 +236,7 @@ AcpStatusDisplay acpActivitySnapshotDisplay(AcpActivitySnapshot snapshot) {
   }
 
   switch (snapshot.promptStatus) {
-    case AcpPromptStatus.idle:
+    case AcpPromptStatus.idle when !snapshot.activeWork:
       return acpStatusDisplay(AcpConnectionStatus.ready);
     case AcpPromptStatus.sending:
       return const AcpStatusDisplay(
@@ -236,7 +245,8 @@ AcpStatusDisplay acpActivitySnapshotDisplay(AcpActivitySnapshot snapshot) {
         tone: AcpStatusTone.active,
         indeterminate: true,
       );
-    case AcpPromptStatus.streaming:
+    // A streaming turn, or one that ended while its subagents still work.
+    case AcpPromptStatus.idle || AcpPromptStatus.streaming:
       final progress = snapshot.planItemCount == 0
           ? null
           : snapshot.completedPlanItemCount / snapshot.planItemCount;
@@ -279,12 +289,13 @@ AcpStatusDisplay _muxStatusSnapshotDisplay(AcpActivitySnapshot snapshot) {
     );
   }
   return switch (snapshot.promptStatus) {
-    AcpPromptStatus.idle => const AcpStatusDisplay(
+    AcpPromptStatus.idle when !snapshot.activeWork => const AcpStatusDisplay(
       label: 'waiting',
       icon: Icons.hourglass_bottom,
       tone: AcpStatusTone.warning,
       isReady: true,
     ),
+    AcpPromptStatus.idle ||
     AcpPromptStatus.sending ||
     AcpPromptStatus.streaming ||
     AcpPromptStatus.cancelling => const AcpStatusDisplay(

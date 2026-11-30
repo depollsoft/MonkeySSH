@@ -110,6 +110,7 @@ MonkeyMuxAcpBridgeMetadata _bridge({
   String? sessionId = 'session-1',
   int pending = 0,
   int inFlight = 0,
+  int activeSubagents = 0,
   int clients = 0,
   DateTime? lastActivity,
 }) => MonkeyMuxAcpBridgeMetadata(
@@ -123,6 +124,7 @@ MonkeyMuxAcpBridgeMetadata _bridge({
   clientCount: clients,
   pendingRequestCount: pending,
   inFlightTurnCount: inFlight,
+  activeSubagentCount: activeSubagents,
   lastActivity: lastActivity ?? DateTime(2026, 1, 1, 12),
   startedAt: DateTime(2026),
   nextSequence: 1,
@@ -460,6 +462,23 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
       );
       expect(host(0), host(0));
       expect(host(0), isNot(host(1)));
+    });
+
+    test('a subagent stopping changes the bridge snapshot and the digest', () {
+      HostBridges host(int subagents) => HostBridges(
+        connectionId: 10,
+        bridges: [_bridge(activeSubagents: subagents)],
+      );
+      expect(host(1), isNot(host(0)));
+
+      // The prompt already returned; only the subagent's state changes.
+      AcpSessionState session(String status) => fakeAcpSession().copyWith(
+        childStates: {'child-1': (status: status, title: null)},
+      );
+      expect(
+        AcpSessionsDigest.forWaitingOnYou([session('running')]),
+        isNot(AcpSessionsDigest.forWaitingOnYou([session('idle')])),
+      );
     });
 
     group('connectionBridgeMetadataProvider', () {

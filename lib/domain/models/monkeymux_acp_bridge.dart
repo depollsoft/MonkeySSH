@@ -64,6 +64,7 @@ final class MonkeyMuxAcpBridgeMetadata {
     this.cwd,
     this.pendingPermissionCount,
     this.pendingInputCount,
+    this.activeSubagentCount = 0,
     this.writer,
   });
 
@@ -107,6 +108,11 @@ final class MonkeyMuxAcpBridgeMetadata {
 
   /// Number of in-flight client-to-provider requests.
   final int inFlightTurnCount;
+
+  /// Number of child sessions the agent last reported `running` or
+  /// `requires_action` in a `subagent_update`, which keep working after the
+  /// prompt that started them returned. Zero from a helper that predates it.
+  final int activeSubagentCount;
 
   /// Last safe bridge activity timestamp.
   final DateTime lastActivity;
