@@ -4196,8 +4196,11 @@ class SshSession {
   void debugFlushPendingTerminalOutput() =>
       _runtime.debugFlushPendingTerminalOutput();
 
-  /// Pauses hidden terminal parsing while a native ACP viewport is active.
-  void setTerminalParsingPaused({required bool paused}) =>
+  /// Pauses hidden terminal parsing while a native ACP viewport is active, or
+  /// resumes it. Output that arrives while paused is dropped; resuming returns
+  /// whether any was, so the terminal still shows the screen from before the
+  /// pause.
+  bool setTerminalParsingPaused({required bool paused}) =>
       _runtime.setTerminalParsingPaused(paused: paused);
 
   /// The latest terminal window title emitted by the remote session.

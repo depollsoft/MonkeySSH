@@ -4600,7 +4600,8 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
         await pumpEventQueue();
         expect(firstLineText(terminal), isEmpty);
 
-        session.setTerminalParsingPaused(paused: false);
+        // The dropped output had no replay after it, so the terminal is stale.
+        expect(session.setTerminalParsingPaused(paused: false), isTrue);
         shell.stdout.add(
           Uint8List.fromList(utf8.encode('visible after restore')),
         );
@@ -4611,6 +4612,24 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
         expect(firstLineText(terminal), 'visible after restore');
       },
     );
+
+    test('resuming reports output only when some was dropped', () async {
+      final shell = await openShell();
+      final session = shell.session
+        ..debugTerminalOutputFlushInterval = const Duration(minutes: 5)
+        ..setTerminalParsingPaused(paused: true);
+      expect(session.setTerminalParsingPaused(paused: false), isFalse);
+
+      session.setTerminalParsingPaused(paused: true);
+      shell.stdout.add(Uint8List.fromList(utf8.encode('dropped')));
+      await pumpEventQueue();
+      session.debugFlushPendingTerminalOutput();
+      expect(session.setTerminalParsingPaused(paused: false), isTrue);
+      // Each pause starts clean, and resuming twice reports nothing.
+      expect(session.setTerminalParsingPaused(paused: false), isFalse);
+      session.setTerminalParsingPaused(paused: true);
+      expect(session.setTerminalParsingPaused(paused: false), isFalse);
+    });
 
     test('coalesces split MonkeyMux active-window replay chunks', () async {
       final shell = await openShell();
