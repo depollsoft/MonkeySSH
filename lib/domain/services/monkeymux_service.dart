@@ -2339,9 +2339,15 @@ class _MonkeyMuxWindowChangeObserver {
         _disposeWhenAcpStreamsEnd &&
         !_endingAcpStreams) {
       scheduleMicrotask(() {
+        // Disposal fails queued and in-flight commands, such as a bridge
+        // list sent over this channel. With any left, it stays like an
+        // observer created just to run commands.
         if (_acpStreams.isEmpty &&
             _disposeWhenAcpStreamsEnd &&
-            !_controller.hasListener) {
+            !_controller.hasListener &&
+            _pendingCommands.isEmpty &&
+            _normalCommandQueue.isEmpty &&
+            _lowCommandQueue.isEmpty) {
           unawaited(dispose());
         }
       });

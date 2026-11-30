@@ -2610,6 +2610,37 @@ touch "$HOME/installed"
     },
   );
 
+  test(
+    'a burst of output pauses the channel until the pump catches up',
+    () async {
+      final (:transport, :channel) = await _openHistoryTransport(
+        _DecodeDiagnostics(),
+      );
+      var received = 0;
+      final frames = transport.incomingFrames.listen((_) => received += 1);
+      addTearDown(frames.cancel);
+      const count = 2048;
+      final burst = StringBuffer();
+      for (var sequence = 1; sequence <= count; sequence++) {
+        burst.write(
+          _historyOutput(sequence, {
+            'jsonrpc': '2.0',
+            'method': 'tail',
+            'params': {'pad': 'p' * 960},
+          }),
+        );
+      }
+      channel.addText(burst.toString());
+      await _waitUntil(() => channel.stdout.isPaused);
+
+      await _waitUntil(
+        () => received == count,
+        timeout: const Duration(seconds: 10),
+      );
+      expect(channel.stdout.isPaused, isFalse);
+    },
+  );
+
   test('15 MB history decodes off-isolate and reaches RPC in order', () async {
     final diagnostics = _DecodeDiagnostics();
     final (:transport, :channel) = await _openHistoryTransport(diagnostics);
@@ -2748,7 +2779,9 @@ touch "$HOME/installed"
     );
     final frames = await received;
     expect(pausedDuringDecode, isTrue);
-    expect(resumeCount, 1);
+    // Once when the pump has scanned most of the 4 MiB burst, once after the
+    // worker decoded the frame.
+    expect(resumeCount, 2);
     expect(channel.stdout.isPaused, isFalse);
     expect(frames.map((frame) => frame.message['method']), [
       'first',

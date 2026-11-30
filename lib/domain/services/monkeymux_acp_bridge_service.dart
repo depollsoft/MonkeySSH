@@ -1165,6 +1165,14 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
   var _wireInputPumpYieldCount = 0;
   var _wireInputPumpByteCount = 0;
   Stopwatch? _wireInputPumpStopwatch;
+  // Bytes received but not yet scanned by the pump. Past the pause mark the
+  // channel's subscription is paused: an SSH channel then stops reading and a
+  // MonkeyMux stream withholds its acknowledgements, so the bridge waits.
+  var _wireInputQueuedBytes = 0;
+  // Identifies the subscription this pump paused, which a reconnect replaces.
+  Object? _wireInputPausedSubscription;
+  static const _wireInputPauseBytes = 1024 * 1024;
+  static const _wireInputResumeBytes = 256 * 1024;
 
   /// Typed connection lifecycle updates.
   Stream<MonkeyMuxAcpTransportState> get states => _states.stream;
@@ -1419,6 +1427,14 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
   void _handleWireBytes(Uint8List bytes, int generation) {
     if (generation != _generation || _closed || _terminalFailure) return;
     _wireInputChunks.add((generation: generation, bytes: bytes));
+    _wireInputQueuedBytes += bytes.length;
+    final subscription = _stdoutSubscription;
+    if (_wireInputQueuedBytes > _wireInputPauseBytes &&
+        _wireInputPausedSubscription == null &&
+        subscription != null) {
+      subscription.pause();
+      _wireInputPausedSubscription = subscription;
+    }
     _wireInputPumpStopwatch ??= Stopwatch()..start();
     _wireInputPumpByteCount += bytes.length;
     if (_wireInputPumpActive) return;
@@ -1437,12 +1453,16 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
             _activeWireInputChunk = null;
             _activeWireInputOffset = 0;
             if (_wireInputChunks.isEmpty) {
+              _resumeWireInput();
               _flushPendingAck();
               _logWireInputBurst();
               return;
             }
             final pending = _wireInputChunks.removeFirst();
-            if (pending.generation != _generation) continue;
+            if (pending.generation != _generation) {
+              _wireInputQueuedBytes -= pending.bytes.length;
+              continue;
+            }
             chunk = pending.bytes;
             _activeWireInputChunk = chunk;
           }
@@ -1460,6 +1480,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
           }
           _wireFrame.add(Uint8List.sublistView(chunk, start, cursor));
           processedBytes += cursor - start;
+          _wireInputQueuedBytes -= cursor - start;
           _activeWireInputOffset = cursor;
           if (_wireFrame.length > monkeyMuxAcpBridgeMaxFrameBytes) {
             _wireFrame.clear();
@@ -1474,6 +1495,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
           if (cursor < end) {
             _activeWireInputOffset += 1;
             processedBytes += 1;
+            _wireInputQueuedBytes -= 1;
             var frame = _wireFrame.takeBytes();
             if (frame.isNotEmpty && frame.last == 0x0d) {
               frame = Uint8List.sublistView(frame, 0, frame.length - 1);
@@ -1483,6 +1505,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
           }
           if (turn.elapsed >= _wireInputTimeBudget) break;
         }
+        if (_wireInputQueuedBytes <= _wireInputResumeBytes) _resumeWireInput();
         _flushPendingAck();
         _wireInputPumpYieldCount += 1;
         await Future<void>.delayed(Duration.zero);
@@ -1517,9 +1540,21 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     _pendingAckSequence = null;
   }
 
+  void _resumeWireInput() {
+    final paused = _wireInputPausedSubscription;
+    _wireInputPausedSubscription = null;
+    // A replaced channel's subscription is already cancelled.
+    final subscription = _stdoutSubscription;
+    if (paused != null && identical(paused, subscription)) {
+      subscription!.resume();
+    }
+  }
+
   void _discardWireInput() {
     _wireFrame.clear();
     _wireInputChunks.clear();
+    _wireInputQueuedBytes = 0;
+    _wireInputPausedSubscription = null;
     _pendingReplayFrames.clear();
     _activeWireInputChunk = null;
     _activeWireInputOffset = 0;
