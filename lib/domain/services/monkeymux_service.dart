@@ -1236,12 +1236,10 @@ class MonkeyMuxService implements RemoteMultiplexerService {
         exitCode: 0,
       );
     }
-    final response = await _runControlCommand(
-      session,
-      sessionName,
-      {'type': 'run_command', 'command': command},
-      priority: priority,
-    );
+    final response = await _runControlCommand(session, sessionName, {
+      'type': 'run_command',
+      'command': command,
+    }, priority: priority);
     return TerminalClientCommandResult(
       output: response.data ?? '',
       // The server omits a zero exit code (`omitempty`), so a reply without
@@ -1269,18 +1267,13 @@ class MonkeyMuxService implements RemoteMultiplexerService {
         exitCode: 0,
       );
     }
-    final response = await _runControlCommand(
-      session,
-      sessionName,
-      {
-        'type': 'start_acp_bridge',
-        'providerId': providerId,
-        'provider': provider,
-        'command': command,
-        'cwd': cwd,
-      },
-      priority: priority,
-    );
+    final response = await _runControlCommand(session, sessionName, {
+      'type': 'start_acp_bridge',
+      'providerId': providerId,
+      'provider': provider,
+      'command': command,
+      'cwd': cwd,
+    }, priority: priority);
     return TerminalClientCommandResult(
       output: response.data ?? '',
       // The server omits a zero exit code (`omitempty`), so a reply without
