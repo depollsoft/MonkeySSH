@@ -1034,6 +1034,56 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(gatedConnector.stoppedBridges, isEmpty);
       });
 
+      test('a transport recovery during setup keeps a queued prompt waiting '
+          'for session/new', () async {
+        build();
+        final launching = await launchUntilPublished();
+        final provisional = published.single;
+        final prompt = gatedManager.prompt(provisional, const [
+          AcpTextContent('wait for it'),
+        ]);
+        await _pump();
+        MonkeyMuxAcpTransportState transport(
+          MonkeyMuxAcpTransportStatus status,
+        ) => MonkeyMuxAcpTransportState(
+          status: status,
+          bridgeId: provisional.bridgeId,
+          lastDeliveredSequence: 0,
+        );
+        gatedConnector.statesFor(provisional.bridgeId)
+          ..add(transport(MonkeyMuxAcpTransportStatus.reconnecting))
+          ..add(transport(MonkeyMuxAcpTransportStatus.connected));
+        await _pump();
+
+        final server = gatedConnector.servers[provisional.bridgeId]!;
+        expect(server.methods, isNot(contains('session/prompt')));
+        expect(
+          gatedManager.state.byKeyValue(provisional.value)!.status,
+          AcpConnectionStatus.initializing,
+        );
+
+        answerNewSession(provisional);
+        final key = ((await launching) as AcpSessionLaunchStarted).key;
+        await prompt;
+        expect(server.promptSessionIds, [key.acpSessionId]);
+      });
+
+      test('a fork asked for during setup waits and forks the named '
+          'session', () async {
+        isPro = true; // The fork is a second live session.
+        build();
+        final launching = await launchUntilPublished();
+        final provisional = published.single;
+        final forking = gatedManager.forkSession(provisional);
+
+        answerNewSession(provisional);
+        final key = ((await launching) as AcpSessionLaunchStarted).key;
+        final fork = await forking;
+        expect(fork, isA<AcpSessionLaunchStarted>());
+        expect((fork as AcpSessionLaunchStarted).key.bridgeId, key.bridgeId);
+        expect(fork.key.acpSessionId, isNot(key.acpSessionId));
+      });
+
       test('disposing during setup fails the launch and stops its fresh '
           'bridge', () async {
         build();

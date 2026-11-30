@@ -432,6 +432,8 @@ class AcpSessionManager {
     AcpSessionWorkspaceOptions? workspace,
     bool takeOver = false,
   }) => _serialize(() async {
+    // A new session still being set up on this bridge shares its attachment.
+    await _awaitBridgeSetups(hostId, bridgeId);
     if (selectOnSuccess) _telemetry.featureOpened();
     final key = AcpSessionKey.of(
       hostId: hostId,
@@ -1121,57 +1123,60 @@ class AcpSessionManager {
   Future<AcpSessionLaunchResult> restartAfterSignIn(AcpSessionKey key) =>
       _serialize(() async {
         await _awaitSetups([key]);
-        final controller = _controllers[key.value];
-        if (controller == null) {
-          return AcpSessionLaunchFailed(key, _untrackedSessionError);
-        }
-        final shared = _controllers.values.any(
-          (other) =>
-              !identical(other, controller) && other.bridgeKey == key.bridge,
-        );
-        _ResolvedLaunch? launch = _ResolvedLaunch(
-          providerId: key.providerId,
-          label: controller._providerLabel,
-          argv: controller._launchArgv,
-        );
-        if (!acpBuiltinProviders.any((p) => p.id == key.providerId)) {
-          // A custom agent restarts only with the name and command approved
-          // now; if its definition changed or went away, it is just marked
-          // signed in.
-          final current = await _resolveLaunch(key.providerId);
-          launch = current is _ResolvedLaunch ? current : null;
-        }
-        if (shared || launch == null || launch.argv.isEmpty) {
-          controller.clearAuthenticationRequired();
-          return AcpSessionLaunchStarted(key);
-        }
-        final cwd = controller._cwd;
-        final workspace = controller._workspace;
-        final autoApprove = controller._autoApprovePermissions;
-        try {
-          await _stopAll([key]);
-        } on Object catch (error) {
-          return AcpSessionLaunchFailed(key, _mapBridgeError(error));
-        }
-        _diagnostics.info(
-          'acp.manager',
-          'restart_after_sign_in',
-          fields: {'hostId': key.hostId},
-        );
-        final restarted = await _startBridgeAndSession(
-          hostId: key.hostId,
-          launch: launch,
-          cwd: cwd,
-          confirmInstall: null,
-          existingSessionId: key.acpSessionId,
-          autoApprovePermissions: autoApprove,
-          workspace: workspace,
-        );
-        if (restarted is AcpSessionLaunchStarted) {
-          await _recentSessions.remove(key);
-        }
-        return restarted;
+        return _restartAfterSignIn(_currentKey(key));
       });
+
+  Future<AcpSessionLaunchResult> _restartAfterSignIn(AcpSessionKey key) async {
+    final controller = _controllers[key.value];
+    if (controller == null) {
+      return AcpSessionLaunchFailed(key, _untrackedSessionError);
+    }
+    final shared = _controllers.values.any(
+      (other) => !identical(other, controller) && other.bridgeKey == key.bridge,
+    );
+    _ResolvedLaunch? launch = _ResolvedLaunch(
+      providerId: key.providerId,
+      label: controller._providerLabel,
+      argv: controller._launchArgv,
+    );
+    if (!acpBuiltinProviders.any((p) => p.id == key.providerId)) {
+      // A custom agent restarts only with the name and command approved
+      // now; if its definition changed or went away, it is just marked
+      // signed in.
+      final current = await _resolveLaunch(key.providerId);
+      launch = current is _ResolvedLaunch ? current : null;
+    }
+    if (shared || launch == null || launch.argv.isEmpty) {
+      controller.clearAuthenticationRequired();
+      return AcpSessionLaunchStarted(key);
+    }
+    final cwd = controller._cwd;
+    final workspace = controller._workspace;
+    final autoApprove = controller._autoApprovePermissions;
+    try {
+      await _stopAll([key]);
+    } on Object catch (error) {
+      return AcpSessionLaunchFailed(key, _mapBridgeError(error));
+    }
+    _diagnostics.info(
+      'acp.manager',
+      'restart_after_sign_in',
+      fields: {'hostId': key.hostId},
+    );
+    final restarted = await _startBridgeAndSession(
+      hostId: key.hostId,
+      launch: launch,
+      cwd: cwd,
+      confirmInstall: null,
+      existingSessionId: key.acpSessionId,
+      autoApprovePermissions: autoApprove,
+      workspace: workspace,
+    );
+    if (restarted is AcpSessionLaunchStarted) {
+      await _recentSessions.remove(key);
+    }
+    return restarted;
+  }
 
   /// Ends the agent's signed-in state through [key] when the agent advertises
   /// `auth.logout`.
@@ -1247,7 +1252,8 @@ class AcpSessionManager {
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
   }) => _serialize(() async {
     await _awaitSetups([key]);
-    final controller = _controllers[key.value];
+    // The session may have been named while its setup was awaited.
+    final controller = _controllerFor(key);
     if (controller == null) {
       return AcpSessionLaunchFailed(
         key,
@@ -1334,6 +1340,23 @@ class AcpSessionManager {
     String? title,
   }) => _serialize(() async {
     await _awaitSetups([key]);
+    // The session may have been named while its setup was awaited.
+    return _resumeSessionInPlace(
+      _currentKey(key),
+      acpSessionId: acpSessionId,
+      cwd: cwd,
+      additionalDirectories: additionalDirectories,
+      title: title,
+    );
+  });
+
+  Future<AcpSessionLaunchResult> _resumeSessionInPlace(
+    AcpSessionKey key, {
+    required String acpSessionId,
+    String? cwd,
+    List<String>? additionalDirectories,
+    String? title,
+  }) async {
     final current = _controllers[key.value];
     if (current == null) {
       return AcpSessionLaunchFailed(key, _untrackedSessionError);
@@ -1471,7 +1494,7 @@ class AcpSessionManager {
       );
     }
     return result;
-  });
+  }
 
   /// Loads persisted recent sessions.
   Future<List<AcpRecentSessionRef>> loadRecentSessions() =>
@@ -1504,8 +1527,8 @@ class AcpSessionManager {
       await attachment.forceClose();
     }
     // Setups running outside the queue fail now that their sessions are
-    // gone; let them clean up first.
-    await Future.wait(_setups.values.toList(growable: false));
+    // gone, and clean up on their own: one can be waiting on a sign-in
+    // choice that nothing here can answer.
     await _stateController.close();
   }
 
@@ -4546,7 +4569,9 @@ class _SessionController {
   }
 
   Future<void> _drainPromptQueue() async {
-    if (_promptActive ||
+    // A new session takes prompts only once session/new has named it.
+    if (_key.acpSessionId.isEmpty ||
+        _promptActive ||
         _detachedTurnInFlight ||
         _disposed ||
         _historyReplayPublicationHeld ||
@@ -4697,10 +4722,13 @@ class _SessionController {
   Future<void> setAutoApprovePermissions({required bool enabled}) async {
     if (_autoApprovePermissions == enabled) return;
     _autoApprovePermissions = enabled;
-    attachment.capabilityService?.setSessionAutoApprovePermissions(
-      _key.acpSessionId,
-      enabled: enabled,
-    );
+    // A new session still being set up gets the choice once it is named.
+    if (_key.acpSessionId.isNotEmpty) {
+      attachment.capabilityService?.setSessionAutoApprovePermissions(
+        _key.acpSessionId,
+        enabled: enabled,
+      );
+    }
     for (final child in _childParents.keys) {
       attachment.capabilityService?.setSessionAutoApprovePermissions(
         child,
@@ -5150,10 +5178,13 @@ class _SessionController {
         case MonkeyMuxAcpTransportStatus.connected:
           if (s.status == AcpConnectionStatus.reconnecting) {
             // Transport recovery does not authenticate the agent. Preserve
-            // the sign-in requirement before retrying any queued input.
+            // the sign-in requirement before retrying any queued input. A
+            // new session whose setup is still running goes back to it.
             next = next.copyWith(
               status: s.pendingAuthentication
                   ? AcpConnectionStatus.authenticationRequired
+                  : _key.acpSessionId.isEmpty
+                  ? AcpConnectionStatus.initializing
                   : AcpConnectionStatus.ready,
             );
           }
