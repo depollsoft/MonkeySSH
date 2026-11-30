@@ -600,33 +600,44 @@ class _AcpComposerState extends State<AcpComposer>
       unawaited(_controller.send());
       return KeyEventResult.handled;
     }
+    final slashKey = switch (event.logicalKey) {
+      LogicalKeyboardKey.arrowDown => _SlashKey.next,
+      LogicalKeyboardKey.arrowUp => _SlashKey.previous,
+      LogicalKeyboardKey.tab ||
+      LogicalKeyboardKey.enter ||
+      LogicalKeyboardKey.numpadEnter => _SlashKey.accept,
+      LogicalKeyboardKey.escape => _SlashKey.dismiss,
+      _ => null,
+    };
+    return slashKey != null && _handleSlashKey(slashKey)
+        ? KeyEventResult.handled
+        : KeyEventResult.ignored;
+  }
+
+  /// Moves through, accepts or closes the open slash picker, and reports
+  /// whether the picker took the key. The hardware keyboard and the terminal
+  /// toolbar's keys both come through here.
+  bool _handleSlashKey(_SlashKey key) {
     if (!_controller.isSlashActive) {
-      return KeyEventResult.ignored;
+      return false;
     }
     final commands = _controller.slashCommands;
-    switch (event.logicalKey) {
-      case LogicalKeyboardKey.arrowDown:
+    switch (key) {
+      case _SlashKey.next:
         setState(
           () => _highlightedSlash = (_highlightedSlash + 1) % commands.length,
         );
-        return KeyEventResult.handled;
-      case LogicalKeyboardKey.arrowUp:
+      case _SlashKey.previous:
         setState(
           () => _highlightedSlash =
               (_highlightedSlash - 1 + commands.length) % commands.length,
         );
-        return KeyEventResult.handled;
-      case LogicalKeyboardKey.tab:
-      case LogicalKeyboardKey.enter:
-      case LogicalKeyboardKey.numpadEnter:
+      case _SlashKey.accept:
         _selectSlash(commands[_highlightedSlash.clamp(0, commands.length - 1)]);
-        return KeyEventResult.handled;
-      case LogicalKeyboardKey.escape:
+      case _SlashKey.dismiss:
         _controller.dismissSlash();
-        return KeyEventResult.handled;
-      default:
-        return KeyEventResult.ignored;
     }
+    return true;
   }
 
   void _selectSlash(AcpAvailableCommand command) {
@@ -686,6 +697,20 @@ class _AcpComposerState extends State<AcpComposer>
   }
 
   void _handleExternalKey(TerminalKey key) {
+    final sendArmed =
+        widget.focusController?.isSendModifierArmed?.call() ?? false;
+    final slashKey = switch (key) {
+      TerminalKey.arrowDown => _SlashKey.next,
+      TerminalKey.arrowUp => _SlashKey.previous,
+      TerminalKey.tab => _SlashKey.accept,
+      // The toolbar's Enter with its Ctrl armed still sends.
+      TerminalKey.enter when !sendArmed => _SlashKey.accept,
+      _ => null,
+    };
+    if (slashKey != null && _handleSlashKey(slashKey)) {
+      _focusNode.requestFocus();
+      return;
+    }
     final caret = _controller.caret.clamp(0, _controller.text.length);
     switch (key) {
       case TerminalKey.escape:
@@ -696,7 +721,7 @@ class _AcpComposerState extends State<AcpComposer>
       case TerminalKey.enter:
         // The toolbar's Enter with its Ctrl armed sends; the toolbar
         // consumes the one-shot modifier after this returns.
-        if (widget.focusController?.isSendModifierArmed?.call() ?? false) {
+        if (sendArmed) {
           if (_controller.canSend) unawaited(_controller.send());
           return;
         }
@@ -1818,3 +1843,6 @@ class _ErrorBanner extends StatelessWidget {
     );
   }
 }
+
+/// A key the open slash-command picker acts on.
+enum _SlashKey { next, previous, accept, dismiss }
