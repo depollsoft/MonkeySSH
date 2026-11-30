@@ -88,6 +88,11 @@ class TmuxWindowLoader {
   Timer? _retryTimer;
   List<TmuxWindowSnapshotEvent>? _snapshotsDuringFetch;
 
+  /// Whether the result most recently passed to `onChanged` is a list the
+  /// server returned, rather than earlier rows kept over an empty reply.
+  bool get lastResultAuthoritative => _lastResultAuthoritative;
+  bool _lastResultAuthoritative = false;
+
   void _resetRecovery() {
     _retryTimer?.cancel();
     _retryTimer = null;
@@ -139,7 +144,10 @@ class TmuxWindowLoader {
       }
       _snapshotsDuringFetch = null;
       if (_disposed || generation != _generation) return;
-      if (snapshots.isNotEmpty && windows != null) {
+      // Decided on the reply itself: a snapshot replayed onto an empty reply
+      // would make a partial list look like a complete one.
+      final isEmpty = windows?.isEmpty ?? false;
+      if (snapshots.isNotEmpty && windows != null && !isEmpty) {
         // The query decides membership; the snapshots carry newer fields for
         // the windows it kept. A failed query still goes through recovery
         // below, because only a structural reload can drop closed windows.
@@ -148,7 +156,6 @@ class TmuxWindowLoader {
           applyTmuxWindowChangeEvent,
         );
       }
-      final isEmpty = windows?.isEmpty ?? false;
       if (error == null) {
         if (isEmpty) {
           _emptyReloads++;
@@ -182,6 +189,7 @@ class TmuxWindowLoader {
       }
       final shouldRecover =
           !(_currentWindows()?.isNotEmpty ?? false) && _retryAttempts >= 1;
+      _lastResultAuthoritative = error == null && (!isEmpty || acceptEmpty);
       _onChanged(windows, error, shouldRecover: shouldRecover);
       if (_disposed || generation != _generation || acceptEmpty) return;
       if ((isEmpty || error != null) && !(_retryTimer?.isActive ?? false)) {
@@ -333,6 +341,7 @@ Future<TmuxNavigatorAction?> showTmuxNavigator({
   String? tmuxExtraFlags,
   String? scopeWorkingDirectory,
   AcpSessionKey? activeNativeAcpSessionKey,
+  List<TmuxWindow>? initialWindows,
 }) {
   final focusActiveWindow = hardwareKeyboardOverlaysTakeFocus;
   return showModalBottomSheet<TmuxNavigatorAction>(
@@ -352,6 +361,7 @@ Future<TmuxNavigatorAction?> showTmuxNavigator({
         scopeWorkingDirectory: scopeWorkingDirectory,
         focusActiveWindow: focusActiveWindow,
         activeNativeAcpSessionKey: activeNativeAcpSessionKey,
+        initialWindows: initialWindows,
       ),
     ),
   );
@@ -848,10 +858,15 @@ class TmuxOpenAcpWindowAction extends TmuxNavigatorAction {
     required this.bridgeId,
     required this.providerId,
     this.workingDirectory,
+    this.windowId,
   });
 
   /// Real MonkeyMux window index to select before opening the native viewport.
   final int windowIndex;
+
+  /// Stable MonkeyMux window id. Selected in preference to [windowIndex],
+  /// which shifts when another client closes an earlier window.
+  final String? windowId;
 
   /// Persistent remote bridge owned by the window.
   final String bridgeId;
@@ -966,6 +981,7 @@ class _TmuxNavigatorSheet extends ConsumerStatefulWidget {
     this.scopeWorkingDirectory,
     this.focusActiveWindow = false,
     this.activeNativeAcpSessionKey,
+    this.initialWindows,
   });
 
   final SshSession session;
@@ -984,6 +1000,10 @@ class _TmuxNavigatorSheet extends ConsumerStatefulWidget {
   /// The native session that fills the viewport, if any.
   final AcpSessionKey? activeNativeAcpSessionKey;
 
+  /// The window list the terminal already shows. The sheet renders it on its
+  /// first frame and refreshes behind it instead of opening on a spinner.
+  final List<TmuxWindow>? initialWindows;
+
   @override
   ConsumerState<_TmuxNavigatorSheet> createState() =>
       _TmuxNavigatorSheetState();
@@ -995,6 +1015,13 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
   StreamSubscription<TmuxWindowChangeEvent>? _windowChangeSubscription;
   bool _isLoadingWindows = true;
   String? _error;
+
+  /// The rows came from the terminal's snapshot and no live list has
+  /// confirmed them yet.
+  bool _showingUnconfirmedSeed = false;
+
+  /// A refresh failed while the rows were still the unconfirmed snapshot.
+  bool _seedRefreshFailed = false;
   int _windowEventGeneration = 0;
 
   late final _windowLoader = TmuxWindowLoader(
@@ -1018,15 +1045,37 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
 
   late MuxWindowProjection _projection;
 
-  AcpSessionManagerState get _watchedAcpManagerState {
+  /// This host's open native mux windows. Only a change to one of them
+  /// rebuilds the sheet: the manager republishes untouched sessions as the
+  /// same objects, so another host's chat streaming leaves the list equal.
+  List<AcpSessionState> _watchHostMuxSessions() {
+    final hostId = widget.session.hostId;
     final manager = ref.watch(acpSessionManagerProvider);
-    return ref.watch(acpSessionManagerStateProvider).asData?.value ??
-        manager.state;
+    return ref
+        .watch(
+          acpSessionManagerStateProvider.select(
+            (state) => _IdenticalItems(
+              (state.asData?.value ?? manager.state).sessions
+                  .where(
+                    (session) =>
+                        session.key.hostId == hostId && session.isOpenMuxWindow,
+                  )
+                  .toList(growable: false),
+            ),
+          ),
+        )
+        .items;
   }
 
   @override
   void initState() {
     super.initState();
+    final initialWindows = widget.initialWindows;
+    if (initialWindows != null && initialWindows.isNotEmpty) {
+      _windows = initialWindows;
+      _isLoadingWindows = false;
+      _showingUnconfirmedSeed = true;
+    }
     unawaited(_loadPreferredLaunchTool());
     _subscribeToWindowChanges();
     _windowLoader.load();
@@ -1087,6 +1136,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     }
     setState(() {
       if (error != null) {
+        _seedRefreshFailed = _showingUnconfirmedSeed;
         _error = _windows?.isEmpty ?? true
             ? shouldRecover
                   ? 'Could not refresh $_muxLabel windows yet. Retrying...'
@@ -1094,6 +1144,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
             : null;
         _isLoadingWindows = false;
       } else {
+        if (_windowLoader.lastResultAuthoritative) _markSeedConfirmed();
         _windows = windows;
         _error = windows == null && shouldRecover
             ? '$_muxLabel did not return any windows yet. Retrying...'
@@ -1101,6 +1152,11 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
         _isLoadingWindows = windows == null && !shouldRecover;
       }
     });
+  }
+
+  void _markSeedConfirmed() {
+    _showingUnconfirmedSeed = false;
+    _seedRefreshFailed = false;
   }
 
   void _handleWindowChangeEvent(TmuxWindowChangeEvent event, int generation) {
@@ -1124,11 +1180,16 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       final windows = currentWindows == null
           ? event.windows
           : applyTmuxWindowChangeEvent(currentWindows, event);
-      if (identical(windows, currentWindows) && !_isLoadingWindows) return;
+      if (identical(windows, currentWindows) &&
+          !_isLoadingWindows &&
+          !_showingUnconfirmedSeed) {
+        return;
+      }
       setState(() {
         _windows = windows;
         _error = null;
         _isLoadingWindows = false;
+        _markSeedConfirmed();
       });
       return;
     }
@@ -1159,6 +1220,31 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       },
     );
   }
+
+  Widget _buildStaleWindowsNotice(ThemeData theme) => Padding(
+    padding: const EdgeInsets.fromLTRB(
+      FluttyTheme.spacingMd,
+      FluttyTheme.spacingSm,
+      FluttyTheme.spacingSm,
+      0,
+    ),
+    child: Row(
+      children: [
+        Expanded(
+          child: Text(
+            'Could not refresh $_muxLabel windows. Showing the last list.',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.error,
+            ),
+          ),
+        ),
+        TextButton(
+          onPressed: () => unawaited(_windowLoader.load()),
+          child: const Text('Retry'),
+        ),
+      ],
+    ),
+  );
 
   void _switchToWindow(TmuxWindow window) {
     unawaited(HapticFeedback.selectionClick());
@@ -1239,13 +1325,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     _projection = MuxWindowProjection(
       _windows ?? const [],
       widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux
-          ? _watchedAcpManagerState.sessions
-                .where(
-                  (session) =>
-                      session.key.hostId == widget.session.hostId &&
-                      session.isOpenMuxWindow,
-                )
-                .toList()
+          ? _watchHostMuxSessions()
           : const [],
       liveOrphansOnly: true,
     );
@@ -1329,8 +1409,10 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                           ],
                         ),
                       )
-                    else if (_windows != null && _windows!.isNotEmpty)
+                    else if (_windows != null && _windows!.isNotEmpty) ...[
+                      if (_seedRefreshFailed) _buildStaleWindowsNotice(theme),
                       ..._windows!.map(_buildWindowTile),
+                    ],
                     if (widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
                         (_windows?.isNotEmpty ?? false))
                       _buildMonkeyMuxShortcutHint(theme),
@@ -1485,6 +1567,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
               context,
               TmuxOpenAcpWindowAction(
                 windowIndex: window.index,
+                windowId: window.id,
                 bridgeId: window.nativeAcpBridgeId!,
                 providerId: window.nativeAcpProviderId!,
                 workingDirectory: nativeSession?.cwd ?? window.currentPath,
@@ -1804,6 +1887,28 @@ class _TmuxNewWindowMenuItem extends StatelessWidget {
       Flexible(child: Text(label)),
     ],
   );
+}
+
+/// A list that equals another holding the same objects in the same order.
+@immutable
+class _IdenticalItems<T> {
+  const _IdenticalItems(this.items);
+
+  final List<T> items;
+
+  @override
+  bool operator ==(Object other) {
+    if (other is! _IdenticalItems<T> || other.items.length != items.length) {
+      return false;
+    }
+    for (var i = 0; i < items.length; i++) {
+      if (!identical(items[i], other.items[i])) return false;
+    }
+    return true;
+  }
+
+  @override
+  int get hashCode => Object.hashAll(items.map(identityHashCode));
 }
 
 /// Projects tracked sessions once, keeping synthetic window numbers stable.

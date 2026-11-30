@@ -840,6 +840,7 @@ void registerTmuxWindowNavigatorTests() {
         FakeAcpSessionManager? acpManager,
         bool fromKeyboardShortcut = false,
         AcpSessionKey? activeNativeAcpSessionKey,
+        List<TmuxWindow>? initialWindows,
       }) async {
         final resolvedAcpManager = acpManager ?? FakeAcpSessionManager();
         addTearDown(resolvedAcpManager.dispose);
@@ -876,6 +877,7 @@ void registerTmuxWindowNavigatorTests() {
                         isProUser: isProUser,
                         startClisInYoloMode: startClisInYoloMode,
                         activeNativeAcpSessionKey: activeNativeAcpSessionKey,
+                        initialWindows: initialWindows,
                       );
                       unawaited(
                         (fromKeyboardShortcut
@@ -2320,6 +2322,171 @@ void registerTmuxWindowNavigatorTests() {
       });
 
       testWidgets(
+        'renders the terminal window snapshot before its refresh returns',
+        (tester) async {
+          const tmuxSessionName = 'main';
+          const cached = <TmuxWindow>[
+            TmuxWindow(index: 0, name: 'cached-shell', isActive: true),
+            TmuxWindow(index: 1, name: 'cached-editor', isActive: false),
+          ];
+          final refresh = Completer<List<TmuxWindow>>();
+
+          when(() => tmuxService.detectInstalledAgentTools(session))
+              .thenAnswer((_) async => const <AgentLaunchTool>{});
+          when(() => tmuxService.listWindows(session, tmuxSessionName))
+              .thenAnswer((_) => refresh.future);
+          when(
+            () => discoveryService.discoverSessionsStream(
+              session,
+              workingDirectory: any(named: 'workingDirectory'),
+              maxPerTool: any(named: 'maxPerTool'),
+              toolName: any(named: 'toolName'),
+            ),
+          ).thenAnswer(
+            (_) => Stream<DiscoveredSessionsResult>.value(
+              DiscoveredSessionsResult(sessions: const <ToolSessionInfo>[]),
+            ),
+          );
+
+          await pumpNavigatorHost(
+            tester,
+            tmuxSessionName: tmuxSessionName,
+            initialWindows: cached,
+          );
+          await tester.tap(find.text('Open'));
+          await tester.pump();
+
+          expect(find.textContaining('cached-shell'), findsWidgets);
+          expect(find.textContaining('cached-editor'), findsWidgets);
+          expect(find.byType(CircularProgressIndicator), findsNothing);
+
+          refresh.complete(const <TmuxWindow>[
+            TmuxWindow(index: 0, name: 'cached-shell', isActive: true),
+            TmuxWindow(index: 1, name: 'fresh-editor', isActive: false),
+          ]);
+          await tester.pumpAndSettle();
+
+          expect(find.textContaining('fresh-editor'), findsWidgets);
+          expect(find.textContaining('cached-editor'), findsNothing);
+        },
+      );
+
+      testWidgets('says when the snapshot it shows could not be refreshed', (
+        tester,
+      ) async {
+        const tmuxSessionName = 'main';
+        const cached = <TmuxWindow>[
+          TmuxWindow(index: 0, name: 'cached-shell', isActive: true),
+        ];
+        var fail = true;
+        when(() => tmuxService.detectInstalledAgentTools(session))
+            .thenAnswer((_) async => const <AgentLaunchTool>{});
+        when(() => tmuxService.listWindows(session, tmuxSessionName))
+            .thenAnswer((_) async {
+              if (fail) throw Exception('connection lost');
+              return const <TmuxWindow>[
+                TmuxWindow(index: 0, name: 'live-shell', isActive: true),
+              ];
+            });
+        when(
+          () => discoveryService.discoverSessionsStream(
+            session,
+            workingDirectory: any(named: 'workingDirectory'),
+            maxPerTool: any(named: 'maxPerTool'),
+            toolName: any(named: 'toolName'),
+          ),
+        ).thenAnswer(
+          (_) => Stream<DiscoveredSessionsResult>.value(
+            DiscoveredSessionsResult(sessions: const <ToolSessionInfo>[]),
+          ),
+        );
+
+        await pumpNavigatorHost(
+          tester,
+          tmuxSessionName: tmuxSessionName,
+          initialWindows: cached,
+        );
+        await tester.tap(find.text('Open'));
+        await tester.pump();
+        await tester.pump();
+
+        expect(find.textContaining('cached-shell'), findsWidgets);
+        expect(
+          find.text('Could not refresh tmux windows. Showing the last list.'),
+          findsOneWidget,
+        );
+
+        fail = false;
+        // Let the sheet finish sliding in before tapping inside it.
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.tap(find.text('Retry'));
+        await tester.pumpAndSettle();
+
+        expect(find.textContaining('live-shell'), findsWidgets);
+        expect(
+          find.text('Could not refresh tmux windows. Showing the last list.'),
+          findsNothing,
+        );
+      });
+
+      testWidgets('an empty reply does not confirm the snapshot it shows', (
+        tester,
+      ) async {
+        const tmuxSessionName = 'main';
+        const cached = <TmuxWindow>[
+          TmuxWindow(index: 0, name: 'cached-shell', isActive: true),
+        ];
+        var calls = 0;
+        when(() => tmuxService.detectInstalledAgentTools(session))
+            .thenAnswer((_) async => const <AgentLaunchTool>{});
+        when(() => tmuxService.listWindows(session, tmuxSessionName))
+            .thenAnswer((_) async {
+              // An empty reply keeps the snapshot; the retry then fails.
+              if (calls++ == 0) return const <TmuxWindow>[];
+              throw Exception('connection lost');
+            });
+        when(
+          () => discoveryService.discoverSessionsStream(
+            session,
+            workingDirectory: any(named: 'workingDirectory'),
+            maxPerTool: any(named: 'maxPerTool'),
+            toolName: any(named: 'toolName'),
+          ),
+        ).thenAnswer(
+          (_) => Stream<DiscoveredSessionsResult>.value(
+            DiscoveredSessionsResult(sessions: const <ToolSessionInfo>[]),
+          ),
+        );
+
+        await pumpNavigatorHost(
+          tester,
+          tmuxSessionName: tmuxSessionName,
+          initialWindows: cached,
+        );
+        await tester.tap(find.text('Open'));
+        await tester.pump();
+        await tester.pump();
+        expect(calls, 1);
+        expect(find.textContaining('cached-shell'), findsWidgets);
+        expect(
+          find.text('Could not refresh tmux windows. Showing the last list.'),
+          findsNothing,
+        );
+
+        for (var i = 0; i < 10 && calls < 2; i++) {
+          await tester.pump(const Duration(seconds: 1));
+        }
+        await tester.pump();
+        expect(calls, 2);
+        expect(find.textContaining('cached-shell'), findsWidgets);
+        expect(
+          find.text('Could not refresh tmux windows. Showing the last list.'),
+          findsOneWidget,
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+
+      testWidgets(
         'stops showing an indefinite spinner after repeated empties',
         (tester) async {
           const tmuxSessionName = 'main';
@@ -3069,6 +3236,8 @@ void registerTmuxWindowNavigatorTests() {
           expect(selected, isA<TmuxOpenAcpWindowAction>());
           final action = selected! as TmuxOpenAcpWindowAction;
           expect(action.windowIndex, 3);
+          // The id survives another client renumbering earlier windows.
+          expect(action.windowId, '@4');
           expect(action.bridgeId, key.bridgeId);
           expect(action.providerId, key.providerId);
         },

@@ -906,6 +906,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   // mux window switch, create or close (see [_terminalInputTarget]).
   int _snippetSequenceRun = 0;
   int _muxWindowChangeGeneration = 0;
+
+  /// Counts MonkeyMux `active_window_changed` events handled, so a local
+  /// switch whose event arrived before its acknowledgement does not prepare
+  /// and refresh the terminal a second time.
+  int _monkeyMuxActiveWindowChangeEvents = 0;
   void Function(int, int, int, int)? _terminalResizeHandler;
   void Function(int, int)? _terminalHostResizeHandler;
   bool _suppressMonkeyMuxResizeSyncFromTerminalRefresh = false;
@@ -2196,6 +2201,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _markMonkeyMuxReconnectEstablished(session, sessionName);
       _syncTerminalModesFromActiveMuxWindow();
       if (activeWindowChanged) {
+        _monkeyMuxActiveWindowChangeEvents++;
         _prepareTerminalForMuxWindowChange(clearTerminalProgress: false);
         _refreshTerminalAfterMonkeyMuxWindowChange(session);
         _scheduleTmuxTerminalThemeRefreshAfterWindowStateChange(
@@ -8513,6 +8519,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _openServerOwnedNativeAcpWindow(
         session,
         windowIndex: active.index,
+        windowId: active.id,
         bridgeId: bridgeId,
         providerId: providerId,
         workingDirectory: active.currentPath,
@@ -8655,6 +8662,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           sessionWorkingDirectory: session.workingDirectory,
         ),
         activeNativeAcpSessionKey: _activeNativeAcpSessionKey,
+        initialWindows: _currentTmuxWindowsSnapshot?.toList(growable: false),
       );
 
       if (!mounted || action == null) return;
@@ -8755,6 +8763,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           _openNativeAcpSession(key);
         case TmuxOpenAcpWindowAction(
           :final windowIndex,
+          :final windowId,
           :final bridgeId,
           :final providerId,
           :final workingDirectory,
@@ -8762,6 +8771,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           await _openServerOwnedNativeAcpWindow(
             session,
             windowIndex: windowIndex,
+            windowId: windowId,
             bridgeId: bridgeId,
             providerId: providerId,
             workingDirectory: workingDirectory,
@@ -9228,6 +9238,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required int windowIndex,
     required String bridgeId,
     required String providerId,
+    String? windowId,
     String? workingDirectory,
     String? requestedSessionId,
     int? requestGeneration,
@@ -9264,6 +9275,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         (_) => _openServerOwnedNativeAcpWindow(
           sshSession,
           windowIndex: windowIndex,
+          windowId: windowId,
           bridgeId: bridgeId,
           providerId: providerId,
           workingDirectory: workingDirectory,
@@ -9301,6 +9313,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         await _performOpenServerOwnedNativeAcpWindow(
           sshSession,
           windowIndex: windowIndex,
+          windowId: windowId,
           bridgeId: bridgeId,
           providerId: providerId,
           workingDirectory: workingDirectory,
@@ -9341,6 +9354,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required String providerId,
     required int requestGeneration,
     required Future<void> cancellation,
+    String? windowId,
     String? workingDirectory,
     String? requestedSessionId,
   }) async {
@@ -9362,6 +9376,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       await _switchTmuxWindow(
         sshSession,
         windowIndex,
+        windowId: windowId,
         suppressTerminalReplay: true,
       );
       if (!mounted || requestGeneration != _nativeAcpWindowRequestGeneration) {
@@ -9453,6 +9468,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     await _switchTmuxWindow(
       sshSession,
       windowIndex,
+      windowId: windowId,
       suppressTerminalReplay: true,
     );
     if (!mounted || requestGeneration != _nativeAcpWindowRequestGeneration) {
@@ -10001,6 +10017,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ..clearTerminalProgress()
         ..synchronizeProgramStatus(null);
     }
+    final activeWindowEventsBeforeSelect = _monkeyMuxActiveWindowChangeEvents;
     if (targetWindowId == null) {
       await backend.selectWindow(
         windowIndex,
@@ -10029,18 +10046,28 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
     }
     if (backend.remoteMuxBackend == RemoteMuxBackend.monkeyMux) {
-      _prepareTerminalForMuxWindowChange(clearTerminalProgress: false);
-      _refreshTerminalAfterMonkeyMuxWindowChange(session);
-      _scheduleTmuxTerminalThemeRefreshAfterWindowStateChange(
-        session: session,
-        sessionName: sessionName,
-        reason: 'monkeymux_window_switched',
-      );
-      _refreshMuxPaneContextAfterWindowStateChange(
-        session,
-        sessionName,
-        force: true,
-      );
+      // The server broadcasts active_window_changed before it acknowledges the
+      // select, and that event already prepared the terminal, refreshed its
+      // theme and queried the pane context for this window. Repeating it here
+      // restarts the settle timers and sends another context request.
+      final activeWindowEventHandled =
+          _monkeyMuxActiveWindowChangeEvents !=
+              activeWindowEventsBeforeSelect &&
+          _activeTmuxWindowMatches(windowIndex, windowId: targetWindowId);
+      if (!activeWindowEventHandled) {
+        _prepareTerminalForMuxWindowChange(clearTerminalProgress: false);
+        _refreshTerminalAfterMonkeyMuxWindowChange(session);
+        _scheduleTmuxTerminalThemeRefreshAfterWindowStateChange(
+          session: session,
+          sessionName: sessionName,
+          reason: 'monkeymux_window_switched',
+        );
+        _refreshMuxPaneContextAfterWindowStateChange(
+          session,
+          sessionName,
+          force: true,
+        );
+      }
       unawaited(
         _reattachTmuxAfterWindowChangeInBackground(
           session,
@@ -10135,6 +10162,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 window.currentPath,
             ],
     );
+  }
+
+  bool _activeTmuxWindowMatches(int windowIndex, {String? windowId}) {
+    final active = _currentTmuxWindowsSnapshot
+        ?.where((window) => window.isActive)
+        .firstOrNull;
+    if (active == null) return false;
+    return windowId != null
+        ? active.id == windowId
+        : active.index == windowIndex;
   }
 
   TmuxWindow? _resolveTmuxWindowByTarget(int windowIndex, {String? windowId}) {

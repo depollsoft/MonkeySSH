@@ -614,9 +614,11 @@ func TestAcpAdaptiveReplayPolicy(t *testing.T) {
 		replayBytes           int
 		replayIncomplete      bool
 		containsClientRequest bool
+		transcriptTail        bool
 		want                  string
 	}{
 		{name: "short complete replay stays direct", mode: "adaptive", replayBytes: acpAdaptiveReplayMaxBytes, want: "direct"},
+		{name: "transcript tail client takes the tail", mode: "adaptive", transcriptTail: true, want: "pending"},
 		{name: "large replay becomes pending-only", mode: "adaptive", replayBytes: acpAdaptiveReplayMaxBytes + 1, want: "pending"},
 		{name: "incomplete replay becomes pending-only", mode: "adaptive", replayIncomplete: true, want: "pending"},
 		{name: "historical client request becomes pending-only", mode: "adaptive", containsClientRequest: true, want: "pending"},
@@ -627,6 +629,9 @@ func TestAcpAdaptiveReplayPolicy(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			hello := acpWireMessage{ReplayMode: test.mode, LastAck: test.lastAck}
+			if test.transcriptTail {
+				hello.Capabilities = []string{"transcript_tail"}
+			}
 			got := replayModeForAttach(
 				hello,
 				test.replayBytes,
@@ -993,7 +998,9 @@ func TestAcpCompactReplayRetainsOnlyTranscriptAndOutstandingRequests(t *testing.
 	chunk := func(kind, text string) string {
 		return fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":%q,"content":{"type":"text","text":%q}}}}`, kind, text)
 	}
-	publish(chunk("agent_message_chunk", strings.Repeat("x", acpAdaptiveReplayMaxBytes)))
+	// A transcript client gets the transcript, which includes it.
+	early := chunk("agent_message_chunk", strings.Repeat("x", acpAdaptiveReplayMaxBytes/2))
+	publish(early)
 	first, second := chunk("user_message_chunk", "question"), chunk("agent_message_chunk", "answer")
 	publish(first)
 	publish(chunk("notice", "old notice"))
@@ -1006,7 +1013,7 @@ func TestAcpCompactReplayRetainsOnlyTranscriptAndOutstandingRequests(t *testing.
 	if hello.ReplayMode != "pending" {
 		t.Fatalf("replay mode = %q", hello.ReplayMode)
 	}
-	for _, want := range []string{first, second, permission} {
+	for _, want := range []string{early, first, second, permission} {
 		got := readTestAcpFrame(t, reader, peer)
 		if got.Type != "pending" || got.Sequence != 0 || string(got.Data) != want {
 			t.Fatalf("unexpected compact replay frame: %s", got.Type)

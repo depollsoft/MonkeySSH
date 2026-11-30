@@ -254,7 +254,15 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
       addGeneric(option.name.isEmpty ? option.id : option.name, option);
     }
   }
-  return selectors;
+  // A selector whose only choice is the current value has nothing to offer.
+  return [
+    for (final selector in selectors)
+      if ([
+        ...selector.choices,
+        ...selector.hiddenChoices,
+      ].any((choice) => choice.value != selector.currentValue))
+        selector,
+  ];
 }
 
 /// The model id Copilot CLI gives Copilot Fusion.
