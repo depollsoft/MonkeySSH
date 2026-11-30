@@ -333,7 +333,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       bridgeId: widget.bridgeId,
       acpSessionId: widget.acpSessionId,
     );
-    _openChats = ref.read(acpOpenChatsProvider)..add(_key);
+    _openChats = ref.read(acpOpenChatsProvider)..add(_key, _isOnScreen);
     final retainedScroll = widget.initialScrollState;
     _autoScroll = retainedScroll?.autoScroll ?? true;
     _showJumpToLatest = !_autoScroll;
@@ -443,11 +443,22 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     if (widget.embedded) widget.onSessionRekeyed?.call(setupKey, session.key);
   }
 
+  // The route this chat is in; a route pushed over it hides it.
+  ModalRoute<Object?>? _route;
+
+  bool _isOnScreen() => mounted && (_route?.isCurrent ?? true);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route = ModalRoute.of(context);
+  }
+
   /// Shows [next] in this view from now on, carrying the draft over.
   void _moveTo(AcpSessionKey next, AcpSessionState? session) {
     _openChats
-      ..remove(_key)
-      ..add(next);
+      ..remove(_key, _isOnScreen)
+      ..add(next, _isOnScreen);
     _key = next;
     _composer.rebindSession(next, session: session);
   }
@@ -513,7 +524,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           children: [
             BrandErrorState(
               title: 'couldn’t start ${failure.providerLabel}',
-              message: failure.error.message,
+              message: switch (failure.heldPromptCount) {
+                0 => failure.error.message,
+                1 =>
+                  '${failure.error.message} Your queued message runs once '
+                      'it starts.',
+                _ =>
+                  '${failure.error.message} Your queued messages run once '
+                      'it starts.',
+              },
               onRetry: _retryingSetup || signIn != null ? null : _retrySetup,
             ),
             if (_retryingSetup) ...[
@@ -609,7 +628,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   @override
   void dispose() {
-    _openChats.remove(_key);
+    _openChats.remove(_key, _isOnScreen);
     // A server-driven window switch can remove this chat underneath its routes.
     // The navigator can be torn down in the same frame.
     if (_subagentRoutes.isNotEmpty) {

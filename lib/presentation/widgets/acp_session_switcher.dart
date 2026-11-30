@@ -225,20 +225,34 @@ class _SessionEntriesListState extends ConsumerState<_SessionEntriesList> {
       ref.read(acpSessionManagerProvider).loadRecentSessions();
 
   Future<void> _newSession() async {
+    final router = GoRouter.of(context);
     final launch = await showAcpNewSessionSheet(context);
     if (launch == null || !mounted) return;
     final open = widget.onOpen;
     open(launch.key);
     final openChats = ref.read(acpOpenChatsProvider);
     final manager = ref.read(acpSessionManagerProvider);
+    final key = launch.key;
     unawaited(
       launch.outcome.then((result) {
         if (result is! AcpSessionLaunchFailed) return;
         notifyNativeAcpSetupFailed(
           openChats: openChats,
           manager: manager,
-          key: launch.key,
-          show: () => open(launch.key),
+          key: key,
+          // The switcher may be gone by then; its chat route is not.
+          show: () => mounted
+              ? open(key)
+              : unawaited(
+                  router.push<void>(
+                    buildAgentChatLocation(
+                      hostId: key.hostId,
+                      providerId: key.providerId,
+                      bridgeId: key.bridgeId,
+                      acpSessionId: key.acpSessionId,
+                    ),
+                  ),
+                ),
         );
       }),
     );

@@ -685,8 +685,12 @@ class _FakeConnector implements AcpBridgeConnector {
   Future<void> stopBridge(int hostId, String bridgeId) async {
     stoppedBridges.add(bridgeId);
     if (stopError case final error?) throw error;
+    await stopGate;
     availableBridges.remove(bridgeId);
   }
+
+  /// Holds each bridge stop until it completes.
+  Future<void>? stopGate;
 
   StreamController<MonkeyMuxAcpTransportState> statesFor(String bridgeId) =>
       transportStateControllers[bridgeId]!;
@@ -944,25 +948,49 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(gatedConnector.stoppedBridges, [key.bridgeId]);
       });
 
-      test('returns a queued prompt unsent when setup fails', () async {
-        build(failNewSession: true);
+      test('keeps a queued prompt when setup fails and runs it after a '
+          'retry', () async {
+        var servers = 0;
+        newSessionGates = <String, Completer<void>>{};
+        gatedConnector = _FakeConnector(
+          serverFactory: (_, bridgeId) => _FakeAcpServer(
+            newResponseGate:
+                (newSessionGates[bridgeId] = Completer<void>()).future,
+            failNewSession: servers++ == 0,
+          ),
+        );
+        gatedManager = buildManagerWith(gatedConnector);
+        published = <AcpSessionKey>[];
         final launching = await launchUntilPublished();
         final provisional = published.single;
-        final prompt = gatedManager.prompt(provisional, const [
-          AcpTextContent('never runs'),
-        ]);
-        final rejected = expectLater(
-          prompt,
-          throwsA(isA<AcpPromptNotSentException>()),
+        final held = expectLater(
+          gatedManager.prompt(provisional, const [
+            AcpTextContent('run me later'),
+          ]),
+          throwsA(isA<AcpPromptHeldForRetryException>()),
         );
 
         answerNewSession(provisional);
         expect(await launching, isA<AcpSessionLaunchFailed>());
-        await rejected;
+        await held;
         expect(gatedManager.state.sessions, isEmpty);
         expect(gatedConnector.stoppedBridges, [provisional.bridgeId]);
-        final server = gatedConnector.servers[provisional.bridgeId]!;
-        expect(server.methods, isNot(contains('session/prompt')));
+        expect(
+          gatedConnector.servers[provisional.bridgeId]!.methods,
+          isNot(contains('session/prompt')),
+        );
+        expect(gatedManager.setupFailure(provisional)!.heldPromptCount, 1);
+
+        final retrying = gatedManager.retrySetup(
+          provisional,
+          onSessionPublished: published.add,
+        );
+        await waitFor(() => published.length == 2);
+        answerNewSession(published.last);
+        final key = ((await retrying) as AcpSessionLaunchStarted).key;
+        final server = gatedConnector.servers[key.bridgeId]!;
+        await waitFor(() => server.promptSessionIds.isNotEmpty);
+        expect(server.promptSessionIds, [key.acpSessionId]);
       });
 
       test('does not remember the setup key as the last selection', () async {
@@ -1241,15 +1269,57 @@ void registerDomainServicesAcpSessionManagerTests() {
           );
           await _pump();
 
-          final second = await target.startNewSession(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.copilotCli,
-            cwd: '/repo',
+          // The first launch cannot be stopped yet, so the second waits for
+          // it instead of asking the user to stop it.
+          AcpSessionLaunchResult? second;
+          unawaited(
+            target
+                .startNewSession(
+                  hostId: 1,
+                  providerId: AcpBuiltinProviderIds.copilotCli,
+                  cwd: '/repo',
+                )
+                .then((result) => second = result),
           );
-          expect(second, isA<AcpSessionLaunchBlocked>());
+          await _pump();
+          expect(second, isNull);
 
           startGate.complete();
-          expect(await starting, isA<AcpSessionLaunchStarted>());
+          final first = (await starting) as AcpSessionLaunchStarted;
+          await waitFor(() => second != null);
+          expect(second, isA<AcpSessionLaunchBlocked>());
+          expect(
+            (second! as AcpSessionLaunchBlocked).decision.blockingSessionKeys,
+            [first.key.value],
+          );
+        });
+
+        test('a reconnect queued behind a stop of its bridge looks the '
+            'bridge up again', () async {
+          final target = buildManagerWith(connector);
+          final detached = await started(target);
+          await target.detachSession(detached);
+          final stopGate = Completer<void>();
+          connector.stopGate = stopGate.future;
+          addTearDown(() => stopGate.isCompleted ? null : stopGate.complete());
+
+          final stopping = target.stopSession(detached);
+          await _pump();
+          final reconnecting = target.reconnectSession(
+            hostId: 1,
+            providerId: detached.providerId,
+            bridgeId: detached.bridgeId,
+            acpSessionId: detached.acpSessionId,
+            cwd: '/repo',
+          );
+          stopGate.complete();
+          await stopping;
+
+          // The stopped bridge is not reused: a fresh one resumes it.
+          final reopened =
+              ((await reconnecting) as AcpSessionLaunchStarted).key;
+          expect(reopened.bridgeId, isNot(detached.bridgeId));
+          expect(reopened.acpSessionId, detached.acpSessionId);
         });
       });
 

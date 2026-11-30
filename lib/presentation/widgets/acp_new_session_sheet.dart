@@ -22,6 +22,7 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/notification_navigation.dart';
+import '../../app/router.dart';
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
 import '../../domain/models/acp_authentication.dart';
@@ -593,8 +594,12 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     AcpAuthenticationRequest request,
   ) {
     _authChooserShown = true;
+    // The sheet closes once the session is tracked; an agent that asks to
+    // sign in later is answered over whatever is on screen.
+    final host = mounted ? context : appNavigatorKey.currentContext;
+    if (host == null) return Future<AcpAuthenticationChoice?>.value();
     return acpAuthenticationChooser(
-      context,
+      host,
       offerProviderCommand:
           acpTerminalAuthCommandFor(request.providerId) != null,
       onProviderCommand: () => _providerCommandRequested = true,

@@ -8,28 +8,27 @@ import '../../domain/services/acp_session_manager.dart';
 /// The native chats currently on screen, by session key.
 ///
 /// A chat opens while its agent is still being set up, from whichever
-/// screen started it. When that setup fails, the open chat shows why, and
-/// the screen that started it tells the user only when no chat does.
+/// screen started it. When that setup fails, a chat on screen shows why, and
+/// the screen that started it tells the user only when none does.
 class AcpOpenChats {
-  final Map<String, int> _counts = <String, int>{};
+  final Map<String, List<bool Function()>> _chats =
+      <String, List<bool Function()>>{};
 
-  /// Records a chat showing [key].
-  void add(AcpSessionKey key) =>
-      _counts.update(key.value, (count) => count + 1, ifAbsent: () => 1);
+  /// Records a chat showing [key] while [visible] says it is on screen.
+  void add(AcpSessionKey key, bool Function() visible) =>
+      _chats.putIfAbsent(key.value, () => <bool Function()>[]).add(visible);
 
-  /// Records that a chat no longer shows [key].
-  void remove(AcpSessionKey key) {
-    final count = _counts[key.value];
-    if (count == null) return;
-    if (count <= 1) {
-      _counts.remove(key.value);
-    } else {
-      _counts[key.value] = count - 1;
-    }
+  /// Records that the chat registered with [visible] no longer shows [key].
+  void remove(AcpSessionKey key, bool Function() visible) {
+    final chats = _chats[key.value];
+    if (chats == null) return;
+    chats.remove(visible);
+    if (chats.isEmpty) _chats.remove(key.value);
   }
 
-  /// Whether a chat shows [key].
-  bool contains(AcpSessionKey key) => _counts.containsKey(key.value);
+  /// Whether a chat for [key] is on screen.
+  bool contains(AcpSessionKey key) =>
+      _chats[key.value]?.any((visible) => visible()) ?? false;
 }
 
 /// The app's open native chats.
