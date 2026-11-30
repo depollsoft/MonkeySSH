@@ -1,7 +1,9 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
+import 'package:monkeyssh/presentation/widgets/acp_elicitation_choices.dart';
 import 'package:monkeyssh/presentation/widgets/acp_elicitation_surface.dart';
 
 import '../helpers/tooltip_finder.dart';
@@ -49,10 +51,79 @@ AcpSessionElicitation _url(String url, {String key = 's:url'}) => _item(key, {
   'message': 'Connect your account',
 });
 
+/// Claude Code's AskUserQuestion with two questions, as its ACP adapter
+/// sends it.
+AcpSessionElicitation _claudeQuestions() => _item('s:ask', {
+  'sessionId': 's',
+  'mode': 'form',
+  'message': 'Please answer the following questions.',
+  'requestedSchema': {
+    'type': 'object',
+    'properties': {
+      'question_0': {
+        'type': 'string',
+        'title': 'Store',
+        'description': 'Which session store?',
+        'oneOf': [
+          {
+            'const': 'Redis',
+            'title': 'Redis',
+            'description': 'Already deployed for the queue.',
+          },
+          {'const': 'Postgres', 'title': 'Postgres'},
+        ],
+      },
+      'question_0_custom': {'type': 'string', 'title': 'Other'},
+      'question_1': {
+        'type': 'array',
+        'title': 'Platforms',
+        'description': 'Which platforms first?',
+        'items': {
+          'anyOf': [
+            {'const': 'iOS', 'title': 'iOS'},
+            {'const': 'Android', 'title': 'Android'},
+          ],
+        },
+      },
+      'question_1_custom': {'type': 'string', 'title': 'Other'},
+    },
+  },
+});
+
+/// Codex's request_user_input with its note field.
+AcpSessionElicitation _codexQuestion() => _item('s:codex', {
+  'sessionId': 's',
+  'mode': 'form',
+  'message': 'Codex needs your input to continue.',
+  'requestedSchema': {
+    'type': 'object',
+    'properties': {
+      'migration': {
+        'type': 'string',
+        'title': 'How should I run the migration?',
+        'description': 'Migration',
+        'oneOf': [
+          {'const': 'Online', 'title': 'Online'},
+          {'const': 'None of the above', 'title': 'None of the above'},
+        ],
+      },
+      'migration_note': {
+        'type': 'string',
+        'title': 'Additional answer or note',
+        '_meta': {
+          'codex': {'questionId': 'migration', 'role': 'user_note'},
+        },
+      },
+    },
+    'required': ['migration'],
+  },
+});
+
 final class _Calls {
   final log = <String>[];
   final accepted = <(String, Map<String, Object?>?)>[];
   final opened = <Uri>[];
+  Exception? acceptError;
 }
 
 Widget _host(
@@ -70,6 +141,7 @@ Widget _host(
           elicitations: items,
           awaiting: awaiting,
           onAccept: (key, content) async {
+            if (calls.acceptError case final error?) throw error;
             calls.log.add('accept:$key');
             calls.accepted.add((key, content));
           },
@@ -87,21 +159,37 @@ Widget _host(
   ),
 );
 
+Future<void> _tap(WidgetTester tester, Finder finder) async {
+  await tester.ensureVisible(finder);
+  await tester.pumpAndSettle();
+  await tester.tap(finder);
+  await tester.pumpAndSettle();
+}
+
+/// Option rows on the page in view; the sheet keeps hidden pages mounted.
+Finder _tile(String label) =>
+    find.widgetWithText(AcpChoiceTile, label).hitTestable();
+
+/// Text on the page in view.
+Finder _shown(String text) => find.text(text).hitTestable();
+
 void main() {
-  testWidgets('cards name the agent and answer decline or dismiss', (
+  testWidgets('cards show the question and answer skip or cancel', (
     tester,
   ) async {
     final calls = _Calls();
     await tester.pumpWidget(
       _host(calls, items: [_form(), _url('https://auth.example.com/x')]),
     );
-    expect(find.text('Claude Code needs your input'), findsOneWidget);
-    expect(find.text('Claude Code wants you to open a page'), findsOneWidget);
+    expect(find.text('How should I refactor?'), findsOneWidget);
+    expect(find.text('Claude Code · 4 fields'), findsOneWidget);
+    expect(find.text('Connect your account'), findsOneWidget);
+    expect(find.text('Claude Code · link'), findsOneWidget);
     expect(find.text('auth.example.com'), findsOneWidget);
 
-    await tester.tap(find.text('Decline').first);
+    await tester.tap(find.text('Skip'));
     await tester.pump();
-    await tester.tap(find.text('Dismiss').last);
+    await tester.tap(findTooltip('Cancel request').last);
     await tester.pump();
     expect(calls.log, ['decline:s:form', 'cancel:s:url']);
   });
@@ -111,27 +199,24 @@ void main() {
   ) async {
     final calls = _Calls();
     await tester.pumpWidget(_host(calls, items: [_form()]));
-    await tester.tap(find.text('Respond'));
+    await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
 
     expect(find.text('refactor/payments'), findsOneWidget);
     expect(find.bySemanticsLabel('Strategy, required'), findsOneWidget);
 
-    await tester.tap(find.text('Submit'));
-    await tester.pumpAndSettle();
-    expect(find.text('Required'), findsOneWidget);
+    await _tap(tester, find.text('Send'));
+    expect(find.text('Choose an option'), findsOneWidget);
     expect(calls.log, isEmpty);
 
-    await tester.tap(find.text('safe'));
-    await tester.enterText(find.byType(TextFormField).at(1), '9');
-    await tester.tap(find.text('Submit'));
-    await tester.pumpAndSettle();
+    await _tap(tester, _tile('safe'));
+    await tester.enterText(find.byType(TextField).at(1), '9');
+    await _tap(tester, find.text('Send'));
     expect(find.text('Use 3 or less'), findsOneWidget);
     expect(calls.log, isEmpty);
 
-    await tester.enterText(find.byType(TextFormField).at(1), '2');
-    await tester.tap(find.text('Submit'));
-    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).at(1), '2');
+    await _tap(tester, find.text('Send'));
     expect(calls.accepted.single.$1, 's:form');
     expect(calls.accepted.single.$2, {
       'strategy': 'safe',
@@ -139,6 +224,7 @@ void main() {
       'retries': 2,
       'dryRun': true,
     });
+    expect(find.text('Send'), findsNothing);
   });
 
   testWidgets('yes/no questions stay unanswered until chosen and required '
@@ -159,37 +245,32 @@ void main() {
       },
     });
     await tester.pumpWidget(_host(calls, items: [form]));
-    await tester.tap(find.text('Respond'));
+    await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
-    final yes = find.widgetWithText(ChoiceChip, 'Yes');
-    final no = find.widgetWithText(ChoiceChip, 'No');
+    final yes = _tile('Yes');
+    final no = _tile('No');
     expect(yes, findsNWidgets(2));
     expect(
       tester
-          .widgetList<ChoiceChip>(find.byType(ChoiceChip))
-          .where((chip) => chip.selected),
+          .widgetList<AcpChoiceTile>(find.byType(AcpChoiceTile))
+          .where((tile) => tile.selected),
       isEmpty,
     );
 
     // A required yes/no needs a choice; the empty required note does not.
-    await tester.tap(find.text('Submit'));
-    await tester.pumpAndSettle();
-    expect(find.text('Required'), findsOneWidget);
+    await _tap(tester, find.text('Send'));
+    expect(find.text('Choose yes or no'), findsOneWidget);
     expect(calls.log, isEmpty);
 
-    await tester.tap(no.first);
+    await _tap(tester, no.first);
     // An optional answer can be picked and then cleared again.
-    await tester.tap(yes.last);
-    await tester.pump();
-    await tester.tap(yes.last);
-    await tester.pump();
-    await tester.ensureVisible(find.text('Submit'));
-    await tester.tap(find.text('Submit'));
-    await tester.pumpAndSettle();
+    await _tap(tester, yes.last);
+    await _tap(tester, yes.last);
+    await _tap(tester, find.text('Send'));
     expect(calls.accepted.single.$2, {'note': '', 'confirm': false});
   });
 
-  testWidgets('dismissing the form sheet cancels and declining declines', (
+  testWidgets('closing the sheet keeps the request and its draft', (
     tester,
   ) async {
     final calls = _Calls();
@@ -202,16 +283,124 @@ void main() {
         ],
       ),
     );
-    await tester.tap(find.text('Respond').first);
+    await tester.tap(find.text('Answer').first);
     await tester.pumpAndSettle();
-    await tester.tap(findTooltip('Dismiss without answering'));
+    await tester.enterText(find.byType(TextField).first, 'fix/payments');
+    await tester.tap(findTooltip('Answer later'));
     await tester.pumpAndSettle();
+    expect(calls.log, isEmpty);
+    expect(find.text('Continue'), findsOneWidget);
 
-    await tester.tap(find.text('Respond').last);
+    await tester.tap(find.text('Continue'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Decline').last);
+    expect(find.text('fix/payments'), findsOneWidget);
+    await _tap(tester, find.text('Skip').last);
+    expect(calls.log, ['decline:s:form']);
+    expect(find.text('Send'), findsNothing);
+  });
+
+  testWidgets('Claude Code questions page, review, and send their answers', (
+    tester,
+  ) async {
+    final calls = _Calls();
+    await tester.pumpWidget(_host(calls, items: [_claudeQuestions()]));
+    expect(find.text('Which session store?'), findsOneWidget);
+    expect(find.text('Claude Code · 2 questions'), findsOneWidget);
+    expect(find.text('Skip all'), findsOneWidget);
+
+    await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
-    expect(calls.log, ['cancel:s:form', 'decline:s:other']);
+    expect(find.text('Please answer the following questions.'), findsOneWidget);
+    expect(find.text('Already deployed for the queue.'), findsOneWidget);
+
+    await _tap(tester, _tile('Redis'));
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Add a note (optional)'),
+      'Use the cache cluster',
+    );
+    await _tap(tester, find.text('Next'));
+    expect(_shown('Which platforms first?'), findsOneWidget);
+    expect(_shown('Which session store?'), findsNothing);
+    await _tap(tester, _tile('Android'));
+    await _tap(tester, _tile('Other'));
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Write your answer'),
+      'Linux',
+    );
+    final review = find.widgetWithText(FilledButton, 'Review');
+    await _tap(tester, review);
+    expect(_shown('Review your answers'), findsOneWidget);
+    expect(_shown('Redis'), findsOneWidget);
+    expect(_shown('Note: Use the cache cluster'), findsOneWidget);
+    expect(_shown('Android, Linux'), findsOneWidget);
+
+    // A review row goes back to its question, which kept its answer.
+    await _tap(tester, _shown('Redis'));
+    expect(tester.widget<AcpChoiceTile>(_tile('Redis')).selected, isTrue);
+    await _tap(tester, find.text('Next'));
+    await _tap(tester, review);
+    await _tap(tester, find.text('Send answers'));
+    expect(calls.accepted.single.$2, {
+      'question_0': 'Redis',
+      'question_0_custom': 'Use the cache cluster',
+      'question_1': ['Android'],
+      'question_1_custom': 'Linux',
+    });
+  });
+
+  testWidgets('a Codex question needs a pick and sends its note', (
+    tester,
+  ) async {
+    final calls = _Calls();
+    await tester.pumpWidget(_host(calls, items: [_codexQuestion()]));
+    expect(find.text('How should I run the migration?'), findsOneWidget);
+    await tester.tap(find.text('Answer'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Add a note (optional)'),
+      'Cap batches at 5k rows',
+    );
+    await _tap(tester, find.text('Send answer'));
+    expect(find.text('Choose an option'), findsOneWidget);
+    expect(calls.log, isEmpty);
+
+    await _tap(tester, _tile('None of the above'));
+    await _tap(tester, find.text('Send answer'));
+    expect(calls.accepted.single.$2, {
+      'migration': 'None of the above',
+      'migration_note': 'Cap batches at 5k rows',
+    });
+  });
+
+  testWidgets('a failed send keeps the sheet and the draft', (tester) async {
+    final calls = _Calls()..acceptError = Exception('socket closed');
+    await tester.pumpWidget(_host(calls, items: [_codexQuestion()]));
+    await tester.tap(find.text('Answer'));
+    await tester.pumpAndSettle();
+    await _tap(tester, _tile('Online'));
+    await _tap(tester, find.text('Send answer'));
+    expect(find.text('Couldn’t send your answer. Try again.'), findsOneWidget);
+    expect(tester.widget<AcpChoiceTile>(_tile('Online')).selected, isTrue);
+
+    calls.acceptError = null;
+    await _tap(tester, find.text('Send answer'));
+    expect(calls.accepted.single.$2, {'migration': 'Online'});
+  });
+
+  testWidgets('number keys pick options and Enter sends', (tester) async {
+    final calls = _Calls();
+    await tester.pumpWidget(_host(calls, items: [_codexQuestion()]));
+    await tester.tap(find.text('Answer'));
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.digit2);
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<AcpChoiceTile>(_tile('None of the above')).selected,
+      isTrue,
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(calls.accepted.single.$2, {'migration': 'None of the above'});
   });
 
   testWidgets('URL consent shows warnings and opens only after accepting', (
@@ -247,23 +436,32 @@ void main() {
     expect(find.textContaining('only opens web links'), findsOneWidget);
     final open = find.widgetWithText(FilledButton, 'Open in browser');
     expect(tester.widget<FilledButton>(open).onPressed, isNull);
+
+    // Closing the consent sheet leaves the request pending.
+    await tester.tap(findTooltip('Decide later'));
+    await tester.pumpAndSettle();
+    expect(calls.log, isEmpty);
+
+    await tester.tap(find.text('Review link'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Decline').last);
     await tester.pumpAndSettle();
     expect(calls.log, ['decline:s:url']);
   });
 
-  testWidgets('an agent-withdrawn request closes its sheet unanswered', (
+  testWidgets('an agent-withdrawn request closes its sheet and says so', (
     tester,
   ) async {
     final calls = _Calls();
     await tester.pumpWidget(_host(calls, items: [_form()]));
-    await tester.tap(find.text('Respond'));
+    await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
-    expect(find.text('Submit'), findsOneWidget);
+    expect(find.text('Send'), findsOneWidget);
 
     await tester.pumpWidget(_host(calls, items: const []));
     await tester.pumpAndSettle();
-    expect(find.text('Submit'), findsNothing);
+    expect(find.text('Send'), findsNothing);
+    expect(find.text('Claude Code withdrew this request.'), findsOneWidget);
     expect(calls.log, isEmpty);
   });
 
@@ -282,12 +480,12 @@ void main() {
       },
     });
     await tester.pumpWidget(_host(calls, items: [slug]));
-    await tester.tap(find.text('Respond'));
+    await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
 
     Future<void> submit(String value) async {
-      await tester.enterText(find.byType(TextFormField), value);
-      await tester.tap(find.text('Submit'));
+      await tester.enterText(find.byType(TextField), value);
+      await tester.tap(find.text('Send'));
       // The pattern runs in a worker isolate, which needs real time.
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 300)),
@@ -320,7 +518,7 @@ void main() {
       },
     });
     await tester.pumpWidget(_host(calls, items: [dated]));
-    await tester.tap(find.text('Respond'));
+    await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
     await tester.tap(findTooltip('Pick a date'));
     await tester.pumpAndSettle();
@@ -330,7 +528,7 @@ void main() {
     await tester.pumpAndSettle();
     // The picker on top of the sheet must not absorb the withdrawal.
     expect(find.byType(DatePickerDialog), findsNothing);
-    expect(find.text('Submit'), findsNothing);
+    expect(find.text('Send'), findsNothing);
     expect(calls.log, isEmpty);
   });
 
@@ -356,16 +554,16 @@ void main() {
       },
     });
     await tester.pumpWidget(_host(calls, items: [edgy]));
-    await tester.tap(find.text('Respond'));
+    await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
 
     // A field limited to zero characters accepts no input.
-    final blank = find.byType(TextFormField).last;
+    final blank = find.byType(TextField).last;
     await tester.ensureVisible(blank);
     await tester.enterText(blank, 'x');
     await tester.pump();
-    expect(tester.widget<TextFormField>(blank).controller!.text, isEmpty);
+    expect(tester.widget<TextField>(blank).controller!.text, isEmpty);
 
     // A default before the calendar's range opens at its first date and
     // leaves the entered value alone.

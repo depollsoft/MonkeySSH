@@ -151,6 +151,43 @@ void registerDomainModelsAcpElicitationTests() {
         expect(request.canSubmit, isTrue);
       });
 
+      test('reads option descriptions, previews, and companion fields', () {
+        final request = _parse(
+          _form({
+            'store': {
+              'type': 'string',
+              'oneOf': [
+                {
+                  'const': 'redis',
+                  'title': 'Redis',
+                  'description': ' Already deployed. ',
+                  '_meta': {
+                    '_claude/askUserQuestionOption': {
+                      'preview': 'SESSION_STORE=redis',
+                    },
+                  },
+                },
+                // Help too long to show is dropped, not refused.
+                {'const': 'pg', 'description': 'x' * 1001},
+              ],
+            },
+            'store_note': {
+              'type': 'string',
+              '_meta': {
+                'codex': {'questionId': 'store', 'role': 'user_note'},
+              },
+            },
+          }),
+        ) as AcpFormElicitation;
+        final [store, note] = request.schema.fields;
+        final [redis, pg] = (store as AcpStringElicitationField).options!;
+        expect(redis.description, 'Already deployed.');
+        expect(redis.preview, 'SESSION_STORE=redis');
+        expect((pg.title, pg.description, pg.preview), ('pg', null, null));
+        expect(store.companionOf, isNull);
+        expect((note as AcpStringElicitationField).companionOf, 'store');
+      });
+
       test('parses a request-scoped URL elicitation', () {
         final request = _parse({
           'requestId': 12,

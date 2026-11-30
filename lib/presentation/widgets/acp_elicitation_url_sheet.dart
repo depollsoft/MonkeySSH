@@ -6,8 +6,8 @@ import '../../app/theme.dart';
 import '../../domain/models/acp_elicitation.dart';
 import 'acp_elicitation_sheet_parts.dart';
 
-/// How the user resolved a URL-mode elicitation. A dismissed sheet resolves
-/// to `null`, which the caller answers as `cancel`.
+/// How the user resolved a URL-mode elicitation. A sheet closed without a
+/// decision resolves to `null` and leaves the request pending.
 enum AcpElicitationUrlOutcome {
   /// The user consented to open the page.
   open,

@@ -1655,8 +1655,9 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byType(AcpElicitationSurface), findsOneWidget);
-    expect(find.text('Copilot CLI needs your input'), findsOneWidget);
-    await tester.tap(find.text('Decline'));
+    expect(find.text('Which strategy?'), findsOneWidget);
+    expect(find.text('Copilot CLI'), findsWidgets);
+    await tester.tap(find.text('Skip'));
     await tester.pumpAndSettle();
     expect(manager.declinedElicitations, ['s:elicit-1']);
   });

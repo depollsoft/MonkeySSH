@@ -428,7 +428,12 @@ enum AcpElicitationStringFormat {
 @immutable
 final class AcpElicitationOption {
   /// Creates an option.
-  const AcpElicitationOption({required this.value, required this.title});
+  const AcpElicitationOption({
+    required this.value,
+    required this.title,
+    this.description,
+    this.preview,
+  });
 
   /// Exact value sent back to the agent.
   final String value;
@@ -436,15 +441,26 @@ final class AcpElicitationOption {
   /// Display title.
   final String title;
 
+  /// Plain-text explanation of the choice (`EnumOption.description`).
+  final String? description;
+
+  /// Plain-text preview of what the choice produces, such as a code snippet
+  /// or a layout sketch. Claude Code sends it under
+  /// `_meta["_claude/askUserQuestionOption"].preview`, since `EnumOption`
+  /// has no field for it. Shown in monospace, never rendered as markdown.
+  final String? preview;
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is AcpElicitationOption &&
           value == other.value &&
-          title == other.title;
+          title == other.title &&
+          description == other.description &&
+          preview == other.preview;
 
   @override
-  int get hashCode => Object.hash(value, title);
+  int get hashCode => Object.hash(value, title, description, preview);
 }
 
 /// One form field.
@@ -490,6 +506,7 @@ sealed class AcpElicitationField {
               : null,
           format: AcpElicitationStringFormat._parse(json['format']),
           options: options,
+          companionOf: options == null ? _companionOf(json) : null,
           defaultValue:
               defaultValue is String &&
                   defaultValue.length <=
@@ -605,9 +622,14 @@ final class AcpStringElicitationField extends AcpElicitationField {
     this.format,
     List<AcpElicitationOption>? options,
     this.defaultValue,
+    this.companionOf,
   }) : options = options == null
            ? null
            : List<AcpElicitationOption>.unmodifiable(options);
+
+  /// For a free-text field, the property it supplements, as named by the
+  /// agent in `_meta` (for example a note or "other" answer for a choice).
+  final String? companionOf;
 
   /// Minimum length in Unicode code points.
   final int? minLength;
@@ -985,19 +1007,65 @@ List<AcpElicitationOption> _titledOptions(List<Object?> raw) {
   final seen = <String>{};
   for (final item in raw) {
     final json = AcpJson.object(item);
-    final value = json?['const'];
+    if (json == null) continue;
+    final value = json['const'];
     if (value is! String || !seen.add(value)) continue;
-    final title = json?['title'];
+    final title = json['title'];
+    final rawDescription = json['description'];
+    // Descriptions are optional help; one too long to show is left out
+    // rather than refusing a request this client accepted before reading
+    // them.
+    final description =
+        rawDescription is String &&
+            rawDescription.length <= acpElicitationMaxLabelCharacters
+        ? rawDescription.trim()
+        : null;
     options.add(
       AcpElicitationOption(
         value: _boundedOption(value),
         title: title is String && title.trim().isNotEmpty
             ? _boundedOption(title)
             : value,
+        description: description == null || description.isEmpty
+            ? null
+            : description,
+        preview: _optionPreview(json),
       ),
     );
   }
   return options;
+}
+
+/// The `_meta` key under which Claude Code's adapter forwards an option's
+/// preview.
+const _claudeOptionMetaKey = '_claude/askUserQuestionOption';
+
+String? _optionPreview(AcpJsonMap json) {
+  final meta = AcpJson.object(
+    AcpJson.object(json['_meta'])?[_claudeOptionMetaKey],
+  );
+  final preview = meta?['preview'];
+  // A preview is optional decoration; one too large to show is left out
+  // rather than refusing the whole question.
+  if (preview is! String ||
+      preview.trim().isEmpty ||
+      preview.length > acpElicitationMaxStringValueCharacters) {
+    return null;
+  }
+  return preview;
+}
+
+/// The property a free-text field supplements, from a `_meta` namespace that
+/// names it as `questionId` (Codex marks its per-question note field with
+/// `_meta.codex.questionId`).
+String? _companionOf(AcpJsonMap json) {
+  final meta = AcpJson.object(json['_meta']);
+  if (meta == null) return null;
+  for (final value in meta.values) {
+    final questionId = AcpJson.object(value)?['questionId'];
+    if (questionId is String && questionId.isNotEmpty) return questionId;
+  }
+  return null;
 }
 
 List<AcpElicitationOption> _untitledOptions(List<Object?> raw) {
