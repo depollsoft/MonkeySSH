@@ -472,3 +472,63 @@ func TestAcpTranscriptRecordsInjectedSteersOnly(t *testing.T) {
 		t.Fatalf("transcript = %s, want %s", got, want)
 	}
 }
+
+func TestAcpTranscriptFailedLoadNearBudgetKeepsHistory(t *testing.T) {
+	bridge := newTestAcpBridge()
+	const size = 768 * 1024
+	original := acpTranscriptTailMaxBytes / (size + 1024)
+	for index := range original {
+		publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", fmt.Sprintf("%c%s", 'a'+index, strings.Repeat("x", size))))
+		publishTranscriptTest(t, bridge, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{}}`, 100+index))
+	}
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":5,"method":"session/load","params":{"sessionId":"root"}}`)
+	for range 3 {
+		publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", strings.Repeat("r", size)))
+		publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"usage_update","used":1}}}`)
+	}
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"failed"}}`)
+	got := readTranscriptTail(t, bridge)
+	kept := 0
+	for _, update := range got {
+		if update.kind == "agent_message_chunk" {
+			if update.text[0] == 'r' {
+				t.Fatal("the failed load's replay was kept")
+			}
+			kept++
+		}
+	}
+	if kept != original {
+		t.Fatalf("kept %d of %d original entries", kept, original)
+	}
+}
+
+func TestAcpTranscriptKeepsConsecutiveInputsApart(t *testing.T) {
+	bridge := newTestAcpBridge()
+	for id, text := range []string{"first", "second"} {
+		trackTranscriptTestRequest(t, bridge, fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":%d,"method":"session/prompt","params":{"sessionId":"root","prompt":[{"type":"text","text":%q},{"type":"text","text":"!"}]}}`,
+			id+1,
+			text,
+		))
+	}
+	bridge.mu.Lock()
+	frames := bridge.appendTranscriptTailLocked(nil)
+	bridge.mu.Unlock()
+	ids := make([]string, 0, len(frames))
+	for _, frame := range frames {
+		var notification struct {
+			Params struct {
+				Update struct {
+					MessageID string `json:"messageId"`
+				} `json:"update"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal(frame.Data, &notification); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, notification.Params.Update.MessageID)
+	}
+	if len(ids) != 4 || ids[0] == "" || ids[0] != ids[1] || ids[2] != ids[3] || ids[1] == ids[2] {
+		t.Fatalf("message IDs = %q, want one per input shared by its blocks", ids)
+	}
+}

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -67,6 +68,7 @@ type acpTranscriptEntry struct {
 }
 
 type acpTranscriptLoad struct {
+	id        string
 	serial    uint64
 	sessionID string
 	// newSession is a session/new, which starts an empty conversation.
@@ -137,6 +139,7 @@ func (b *acpBridge) startTranscriptLoadLocked(id, method string, params json.Raw
 		b.transcript.loads = make(map[string]*acpTranscriptLoad)
 	}
 	b.transcript.loads[id] = &acpTranscriptLoad{
+		id:         id,
 		serial:     b.transcript.serial,
 		sessionID:  acpSessionID(params),
 		newSession: method == "session/new",
@@ -163,6 +166,7 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 	}
 	delete(b.transcript.loads, id)
 	b.sealTranscriptLocked()
+	defer b.trimTranscriptLocked()
 	if !succeeded {
 		// A failed load's partial replay is not the conversation.
 		b.removeTranscriptEntriesLocked(func(_ int, entry *acpTranscriptEntry) bool {
@@ -303,15 +307,38 @@ func (b *acpBridge) addTranscriptEntryLocked(entry *acpTranscriptEntry) {
 
 // trimTranscriptLocked drops the oldest conversation entries over budget.
 // Session state stays: it is small and current however old it is.
+//
+// While a load is replaying, its entries are not yet the conversation: if it
+// fails they are dropped, so they must not evict the history they would
+// replace. The transcript may then hold up to twice its budget, and past that
+// the load's own oldest entries go first. Once the load finishes, the usual
+// budget applies again.
 func (b *acpBridge) trimTranscriptLocked() {
-	if b.transcript.bytes <= acpTranscriptTailMaxBytes {
+	budget := acpTranscriptTailMaxBytes
+	loading := false
+	for _, load := range b.transcript.loads {
+		if !load.newSession {
+			loading = true
+			budget = 2 * acpTranscriptTailMaxBytes
+			break
+		}
+	}
+	if b.transcript.bytes <= budget {
 		return
 	}
 	newest := len(b.transcript.entries) - 1
-	b.removeTranscriptEntriesLocked(func(index int, entry *acpTranscriptEntry) bool {
-		return b.transcript.bytes > acpTranscriptTailMaxBytes && index < newest &&
-			!acpSessionStateKind(entry.kind)
-	})
+	evict := func(staged bool) {
+		b.removeTranscriptEntriesLocked(func(index int, entry *acpTranscriptEntry) bool {
+			inFlight := entry.load != nil && b.transcript.loads[entry.load.id] == entry.load
+			return b.transcript.bytes > budget && index < newest &&
+				!acpSessionStateKind(entry.kind) && inFlight == staged
+		})
+	}
+	if loading {
+		evict(true)
+		newest = len(b.transcript.entries) - 1
+	}
+	evict(false)
 }
 
 // finish encodes a merged entry, after which it no longer merges.
@@ -376,8 +403,10 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 		Params  params `json:"params"`
 	}
 	messageID := prompt.MessageID
-	if string(messageID) == "null" {
-		messageID = nil
+	if len(messageID) == 0 || string(messageID) == "null" {
+		// Inputs without an ID would replay as one user message when nothing
+		// separates them, such as two steers in a row.
+		messageID, _ = json.Marshal(fmt.Sprintf("monkeymux-input-%s-%d", b.id, b.transcript.serial))
 	}
 	if method == "_session/steering" {
 		if b.transcript.steering == nil {
