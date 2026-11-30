@@ -623,12 +623,16 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
     _firstChildIndexByEntry = firstChildIndexByEntry;
     _childIndexByKey = childIndexByKey;
-    _queueStartChildIndex =
-        _threadChildren.lastIndexWhere((child) {
-          final entry = child.entry;
-          return entry is! AcpUserPromptEntry || !entry.queued;
-        }) +
+    final firstQueuedEntry =
+        widget.entries.lastIndexWhere(
+          (entry) => entry is! AcpUserPromptEntry || !entry.queued,
+        ) +
         1;
+    // A tail window can start in the middle of the queue. Its first loaded
+    // prompt gets the cursor only when it is also the first waiting prompt.
+    _queueStartChildIndex = firstQueuedEntry == widget.entries.length
+        ? _threadChildren.length
+        : firstChildIndexByEntry[firstQueuedEntry] ?? -1;
   }
 
   void _scheduleTailAnchor({bool reset = false}) {

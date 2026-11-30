@@ -249,6 +249,40 @@ void registerDomainModelsAcpTimelineTests() {
         );
       });
 
+      test('keeps a Claude subagent continuation nested across a steer', () {
+        final builder = AcpTimelineBuilder()
+          ..apply(
+            const AcpContentChunkUpdate(
+              kind: 'agent_message_chunk',
+              messageId: 'child-reply',
+              content: AcpTextContent('Before'),
+              meta: {
+                'claudeCode': {'parentToolUseId': 'launch'},
+              },
+            ),
+          );
+        final steer = builder.appendLocalUserPrompt(const [
+          AcpTextContent('Adjust'),
+        ], queued: true);
+        builder.markLocalUserPromptSent(steer);
+        final timeline = builder.apply(
+          _chunk('agent_message_chunk', ' after', messageId: 'child-reply'),
+        )!;
+        final messages = timeline.entries.cast<AcpMessageEntry>();
+        expect(messages.map((entry) => entry.messageId), [
+          'child-reply',
+          steer,
+        ]);
+        expect(messages.first.parentToolCallId, 'launch');
+        expect(
+          messages.first.content
+              .cast<AcpTextContent>()
+              .map((block) => block.text)
+              .join(),
+          'Before after',
+        );
+      });
+
       test('resumes an earlier message id after an interruption', () {
         final timeline = _run(AcpTimelineBuilder(), [
           _chunk('agent_message_chunk', 'a', messageId: 'm1'),

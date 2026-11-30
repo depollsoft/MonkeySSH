@@ -1496,14 +1496,13 @@ class AcpTimelineBuilder {
 
     // Otherwise reuse the most recent same-role entry that shares a non-null
     // message ID. Root replies can reuse an ID across a delivered steer,
-    // so only look back to the most recent local prompt for those chunks.
+    // but a Claude subagent continuation may omit its original parent.
     if (messageId != null) {
+      var crossedLocalPrompt = false;
       for (var i = _entries.length - 1; i >= 0; i--) {
         final entry = _entries[i];
-        if (parentToolCallId == null &&
-            entry is AcpMessageEntry &&
-            entry.isLocalPrompt) {
-          break;
+        if (entry is AcpMessageEntry && entry.isLocalPrompt) {
+          crossedLocalPrompt = true;
         }
         if (entry is AcpMessageEntry &&
             entry.role == role &&
@@ -1511,6 +1510,7 @@ class AcpTimelineBuilder {
             (entry.parentToolCallId == parentToolCallId ||
                 (parentToolCallId == null &&
                     acpChildSessionId(entry.parentToolCallId) == null))) {
+          if (crossedLocalPrompt && entry.parentToolCallId == null) break;
           _replaceEntry(i, entry.appendContent(block));
           _rememberOpenTail(child, i, update);
           return;
