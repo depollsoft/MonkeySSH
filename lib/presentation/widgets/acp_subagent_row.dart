@@ -1,0 +1,80 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../../app/theme.dart';
+import '../models/acp_timeline.dart';
+import 'acp_chat_typography.dart';
+
+/// Single-line doorway to a child conversation.
+class AcpSubagentRow extends StatelessWidget {
+  /// Creates a summary for the latest snapshot of [agent].
+  const AcpSubagentRow({required this.agent, required this.onTap, super.key});
+
+  /// Child conversation to identify.
+  final AcpSubagentTranscriptEntry agent;
+
+  /// Opens the child window.
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Semantics(
+      button: true,
+      label: 'Subagent, ${agent.title}, ${agent.statusLabel}',
+      excludeSemantics: true,
+      onTap: onTap,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 48),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: FluttyTheme.spacingSm,
+            ),
+            child: LayoutBuilder(
+              builder: (context, constraints) => Row(
+                children: [
+                  Icon(
+                    Icons.account_tree_outlined,
+                    size: 18,
+                    color: colors.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: FluttyTheme.spacingSm),
+                  Expanded(
+                    child: Text(
+                      agent.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelLarge,
+                    ),
+                  ),
+                  const SizedBox(width: FluttyTheme.spacingSm),
+                  ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: constraints.maxWidth * .42,
+                    ),
+                    child: Text(
+                      agent.statusLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AcpChatTypography.monoStyleOf(
+                        context,
+                      ).copyWith(fontSize: 12, color: colors.onSurfaceVariant),
+                    ),
+                  ),
+                  Icon(
+                    Icons.chevron_right,
+                    size: 18,
+                    color: colors.onSurfaceVariant,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

@@ -959,7 +959,7 @@ void registerAcpUnreadTests() {
   });
 
   group('acpSeenSnapshot', () {
-    test('a subagent block only partly on screen counts the rows reached', () {
+    test('a visible subagent summary advances the parent read boundary', () {
       final session = fakeAcpSession(
         timeline: _timeline([
           _user(0, 'Go'),
@@ -983,24 +983,17 @@ void registerAcpUnreadTests() {
         lastVisibleRowId: rowId,
       )!.upToOrder;
 
-      // Only the block's header is on screen: nothing nested was reached.
-      expect(seenUpTo(block.id), 1);
-      // The nested reply is on screen, the nested run below it is not.
-      expect(seenUpTo(block.entries.first.id), 2);
-      expect(seenUpTo(block.entries.last.id), 3);
-      for (final followingTail in [false, true]) {
-        expect(
-          acpSeenSnapshot(
-            session,
-            entries,
-            followingTail: followingTail,
-            lastVisibleEntryIndex: entries.length - 1,
-            lastVisibleRowId: entries.last.id,
-            collapsedTranscripts: {block.id},
-          )!.upToOrder,
-          1,
-        );
-      }
+      expect(seenUpTo(block.id), 3);
+      expect(
+        acpSeenSnapshot(
+          session,
+          entries,
+          followingTail: false,
+          lastVisibleEntryIndex: entries.length - 1,
+          lastVisibleRowId: entries.last.id,
+        )!.upToOrder,
+        5,
+      );
     });
 
     test('an entry with no row does not stop the read boundary', () {
