@@ -158,6 +158,16 @@ class AcpMcpAppActionsData {
   /// Optional WebView widget builder override for deterministic tests.
   final AcpMcpAppWebViewBuilder? webViewBuilder;
 
+  /// Host actions available to embedded apps in a read-only conversation.
+  AcpMcpAppActionsData get readOnly => AcpMcpAppActionsData(
+    readResource: readResource,
+    readResourceRaw: readResourceRaw,
+    openLink: openLink,
+    inspectResourceText: inspectResourceText,
+    isWebViewSupported: isWebViewSupported,
+    webViewBuilder: webViewBuilder,
+  );
+
   /// Whether embedded WebViews are available for interactive MCP Apps.
   bool get webViewSupported =>
       isWebViewSupported ?? isPortForwardBrowserSupported();

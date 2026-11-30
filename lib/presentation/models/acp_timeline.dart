@@ -142,6 +142,13 @@ final class AcpThoughtEntry extends AcpTimelineEntry {
   List<Object?> get props => [id, parentToolCallId, markdown, status, title];
 }
 
+/// A child’s first running tool (or first queued tool) and concurrent work.
+typedef AcpSubagentToolActivity = ({
+  AcpToolCall call,
+  int additionalCount,
+  bool running,
+});
+
 /// A nested transcript emitted by a subagent launched from a tool call.
 final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
   /// Creates a nested transcript related to [launchToolCallId].
@@ -150,7 +157,15 @@ final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
     required this.launchToolCallId,
     required List<AcpTimelineEntry> entries,
     this.owner,
+    this.sessionId,
+    this.toolActivity,
   }) : entries = List.unmodifiable(entries);
+
+  /// ACP workspace used by this agent's relative paths and terminals.
+  final String? sessionId;
+
+  /// Confirmed work shown beneath this subagent's summary.
+  final AcpSubagentToolActivity? toolActivity;
 
   /// Tool call that launched the subagent.
   final String launchToolCallId;
@@ -164,11 +179,54 @@ final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
     yield* entries;
   }
 
+  /// Stable input to the virtualized thread inside this window.
+  late final List<AcpTimelineEntry> windowEntries = List.unmodifiable(
+    allEntries,
+  );
+
+  /// Name shared by the transcript, switcher, and window title.
+  String get title => switch (owner) {
+    AcpToolCallEntry(:final toolCall) => toolCall.reason ?? toolCall.title,
+    AcpStatusEntry(:final message) => message,
+    _ => 'Subagent',
+  };
+
+  /// Last reported state, or a count when the provider supplied no state.
+  String get statusLabel => switch (owner) {
+    AcpToolCallEntry(:final toolCall) => switch (toolCall.status) {
+      AcpToolStatus.pending => 'Queued',
+      AcpToolStatus.running => 'Running',
+      AcpToolStatus.completed => 'Completed',
+      AcpToolStatus.failed => 'Failed',
+      AcpToolStatus.cancelled => 'Cancelled',
+    },
+    AcpStatusEntry(subagentStatus: final status?) => status,
+    _ when entries.isEmpty => 'No updates',
+    _ => '${entries.length} ${entries.length == 1 ? 'update' : 'updates'}',
+  };
+
   /// Ordered nested assistant/thought/tool updates.
   final List<AcpTimelineEntry> entries;
 
   @override
-  List<Object?> get props => [id, launchToolCallId, owner, entries];
+  List<Object?> get props => [
+    id,
+    launchToolCallId,
+    owner,
+    entries,
+    sessionId,
+    toolActivity,
+  ];
+}
+
+/// Subagent windows in launch order, including nested delegations.
+Iterable<AcpSubagentTranscriptEntry> acpSubagents(
+  Iterable<AcpTimelineEntry> entries,
+) sync* {
+  for (final agent in entries.whereType<AcpSubagentTranscriptEntry>()) {
+    yield agent;
+    yield* acpSubagents(agent.entries);
+  }
 }
 
 /// The tool calls in [entries] by [AcpToolCall.id], including those inside
@@ -259,10 +317,14 @@ final class AcpStatusEntry extends AcpTimelineEntry {
     required this.message,
     super.parentToolCallId,
     this.groupId,
+    this.subagentStatus,
     this.body,
     this.severity = AcpStatusSeverity.info,
     this.detail,
   });
+
+  /// Short state label on a child-session announcement.
+  final String? subagentStatus;
 
   /// Group receiving child-session output.
   final String? groupId;
@@ -287,6 +349,7 @@ final class AcpStatusEntry extends AcpTimelineEntry {
     severity,
     detail,
     groupId,
+    subagentStatus,
     body,
   ];
 }

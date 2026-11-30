@@ -363,9 +363,8 @@ void main() {
     });
 
     testWidgets(
-      'highlights structured JSON and YAML output cleanly and respects grouped/subagent modes',
+      'highlights structured JSON and YAML output cleanly in standalone and grouped calls',
       (tester) async {
-        var subagentToggled = false;
         await tester.pumpWidget(
           _wrap(
             Column(
@@ -411,20 +410,6 @@ void main() {
                     ),
                   ),
                 ),
-                const SizedBox(height: 8),
-                AcpToolCallView(
-                  subagentExpanded: false,
-                  onToggleSubagent: () => subagentToggled = true,
-                  toolCall: AcpToolCall(
-                    id: 'sub-1',
-                    title: 'Explore repo',
-                    status: AcpToolStatus.completed,
-                    subject: 'lib/',
-                    presentation: AcpStructuredToolPresentation(
-                      outputText: 'hidden while collapsed',
-                    ),
-                  ),
-                ),
               ],
             ),
           ),
@@ -435,13 +420,6 @@ void main() {
         expect(find.textContaining('status: ok'), findsOneWidget);
         // Grouped failed call stays collapsed until tapped.
         expect(find.textContaining('boom'), findsNothing);
-        // Subagent collapsed hides subject preview and details, appends label.
-        expect(find.text('Explore repo (subagent)'), findsOneWidget);
-        expect(find.textContaining('hidden while collapsed'), findsNothing);
-
-        await tester.tap(find.text('Explore repo (subagent)'));
-        await tester.pump();
-        expect(subagentToggled, isTrue);
       },
     );
 

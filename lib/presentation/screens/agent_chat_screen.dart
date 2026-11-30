@@ -18,7 +18,6 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -85,6 +84,7 @@ import '../widgets/acp_resource_text_sheet.dart';
 import '../widgets/acp_session_presentation.dart';
 import '../widgets/acp_session_switcher.dart';
 import '../widgets/acp_status_entry.dart';
+import '../widgets/acp_subagent_window.dart';
 import '../widgets/acp_terminal_output.dart';
 import '../widgets/acp_transcript_export_sheet.dart';
 import '../widgets/acp_transcript_search_bar.dart';
@@ -268,7 +268,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   var _initialScrollSettled = false;
   var _initialScrollScheduled = false;
   Timer? _initialScrollSettleTimer;
-  var _userDraggingTranscript = false;
+  final _subagentRoutes = <MaterialPageRoute<void>>[];
+  final _transcriptScroll = AcpTranscriptScrollTracker();
   var _connecting = true;
   var _takingOver = false;
 
@@ -312,7 +313,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   List<ui.AcpTimelineEntry>? _lastEntries;
   int? _lastVisibleEntryIndex;
   String? _lastVisibleRowId;
-  Set<String> _collapsedTranscripts = const {};
 
   @override
   void initState() {
@@ -360,7 +360,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     followingTail: _autoScroll,
     lastVisibleEntryIndex: _lastVisibleEntryIndex,
     lastVisibleRowId: _lastVisibleRowId,
-    collapsedTranscripts: _collapsedTranscripts,
   );
 
   /// What the user has seen counts as seen; the next visit compares with it.
@@ -425,6 +424,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   @override
   void dispose() {
+    // A server-driven window switch can remove this chat underneath its routes.
+    // The navigator can be torn down in the same frame.
+    if (_subagentRoutes.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        for (final route in _subagentRoutes.reversed) {
+          if (route.isActive) route.navigator?.removeRoute(route);
+        }
+      });
+    }
     _markChatSeen();
     widget.chatActions?.detach(this);
     _search
@@ -737,32 +745,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   }
 
   bool _handleTranscriptScroll(ScrollNotification notification) {
-    if (notification.depth != 0 || notification.metrics.axis != Axis.vertical) {
-      return false;
-    }
-    final isUserStart =
-        notification is ScrollStartNotification &&
-        notification.dragDetails != null;
-    final isUserMove =
-        notification is UserScrollNotification &&
-        notification.direction != ScrollDirection.idle;
-    if ((isUserStart || isUserMove) && !_userDraggingTranscript) {
+    final followTail = _transcriptScroll.followTailAfter(notification);
+    if (followTail != null) {
       setState(() {
-        _userDraggingTranscript = true;
-        _autoScroll = false;
-        _showJumpToLatest = true;
+        _autoScroll = followTail;
+        _showJumpToLatest = !followTail;
       });
-    } else if (notification is ScrollEndNotification &&
-        _userDraggingTranscript) {
-      final nearBottom =
-          notification.metrics.pixels >=
-          notification.metrics.maxScrollExtent - 2;
-      setState(() {
-        _userDraggingTranscript = false;
-        _autoScroll = nearBottom;
-        _showJumpToLatest = !nearBottom;
-      });
-      _publishScrollState();
+      if (!_transcriptScroll.isUserScrolling) _publishScrollState();
     }
     return false;
   }
@@ -775,7 +764,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       if (!mounted || _initialScrollSettled || !_scroll.hasClients) return;
       final retained = widget.initialScrollState;
       if (!_autoScroll ||
-          _userDraggingTranscript ||
+          _transcriptScroll.isUserScrolling ||
           (retained != null && !retained.autoScroll)) {
         _initialScrollSettled = true;
         _publishScrollState();
@@ -785,7 +774,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       _initialScrollSettleTimer ??= Timer(const Duration(milliseconds: 60), () {
         _initialScrollSettleTimer = null;
         if (!mounted || !_scroll.hasClients) return;
-        if (!_autoScroll || _userDraggingTranscript) {
+        if (!_autoScroll || _transcriptScroll.isUserScrolling) {
           _initialScrollSettled = true;
           _publishScrollState();
           return;
@@ -1352,23 +1341,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
     final session = ref.watch(sessionProvider);
     _scheduleInitialScrollRestore();
-    final fontSize = clampAgentChatFontSize(
-      widget.preferredFontSize ?? ref.watch(fontSizeNotifierProvider),
-    );
-    final fontFamily =
-        widget.preferredFontFamily ??
-        ref.watch(fontFamilyNotifierProvider) ??
-        'monospace';
-    final onFontSizeCommitted =
-        widget.onFontSizeCommitted ??
-        (double size) => unawaited(
-          ref.read(fontSizeNotifierProvider.notifier).setFontSize(size),
-        );
-    Widget wrapContent(Widget child) => _AgentChatZoomSurface(
-      fontSize: fontSize,
-      fontFamily: fontFamily,
-      onFontSizeCommitted: onFontSizeCommitted,
-      child: CallbackShortcuts(
+    Widget wrapContent(Widget child) => _withChatZoom(
+      CallbackShortcuts(
         // Cmd+F on Apple platforms, where Ctrl+F moves the text cursor.
         bindings: <ShortcutActivator, VoidCallback>{
           switch (defaultTargetPlatform) {
@@ -1982,9 +1956,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               controller: _scroll,
               maxContentWidth: measure,
               followTail: _autoScroll,
-              searchFocus: _search.isOpen
-                  ? _search.focus
-                  : (_activitySession == _key ? _activityFocus : null),
+              searchFocus: _summaryFocus(
+                entries,
+                _search.isOpen
+                    ? _search.focus
+                    : (_activitySession == _key ? _activityFocus : null),
+              ),
               onStickyPromptTap: _handleStickyPromptTap,
               footer: session.promptStatus == AcpPromptStatus.idle
                   ? null
@@ -2005,21 +1982,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               onCopyCode: (code) => _copyToClipboard(code, 'Code'),
               onOpenLocation: (location) =>
                   unawaited(_openRemotePath(location.path)),
-              childNavigation: (child) {
-                String? directory() => ref
-                    .read(acpSessionManagerProvider)
-                    .childWorkingDirectory(_key, child);
-                return (
-                  onTapLink: (_, href, _) => _openLink(href, cwd: directory()),
-                  onOpenResource: (resource) =>
-                      _openResource(resource, cwd: directory()),
-                  onOpenLocation: (location) => unawaited(
-                    _openRemotePath(location.path, cwd: directory()),
-                  ),
-                );
-              },
-              onCollapsedTranscriptsChanged: (ids) =>
-                  _collapsedTranscripts = ids,
+              onOpenSubagent: (agent) =>
+                  _openSubagent(agent, focus: _search.focus),
               initialTargetAtTop: _targetAtTop,
               onTargetAtTopChanged: (value) {
                 _targetAtTop = value;
@@ -2059,6 +2023,126 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     ],
   );
 
+  Widget _withChatZoom(Widget child) {
+    final size = widget.preferredFontSize;
+    final family = widget.preferredFontFamily;
+    final commit = widget.onFontSizeCommitted;
+    return Consumer(
+      builder: (context, ref, _) => _AgentChatZoomSurface(
+        fontSize: clampAgentChatFontSize(
+          size ?? ref.watch(fontSizeNotifierProvider),
+        ),
+        fontFamily:
+            family ?? ref.watch(fontFamilyNotifierProvider) ?? 'monospace',
+        onFontSizeCommitted:
+            commit ??
+            (size) => unawaited(
+              ref.read(fontSizeNotifierProvider.notifier).setFontSize(size),
+            ),
+        child: child,
+      ),
+    );
+  }
+
+  // Search still indexes the whole conversation. In the parent, highlight the
+  // doorway. Opening it takes the reader directly to the matching child row.
+  AcpThreadSearchFocus? _summaryFocus(
+    List<ui.AcpTimelineEntry> entries,
+    AcpThreadSearchFocus? focus,
+  ) {
+    if (focus == null) return null;
+    final entry = entries.elementAtOrNull(focus.entryIndex);
+    if (entry is! ui.AcpSubagentTranscriptEntry) return focus;
+    return AcpThreadSearchFocus(
+      entryIndex: focus.entryIndex,
+      childKey: entry.id,
+      entryId: entry.id,
+      serial: focus.serial,
+    );
+  }
+
+  void _openSubagent(
+    ui.AcpSubagentTranscriptEntry agent, {
+    AcpThreadSearchFocus? focus,
+  }) {
+    final key = _key;
+    final manager = ref.read(acpSessionManagerProvider);
+    var selected = agent;
+    AcpThreadSearchFocus? windowFocus;
+    if (focus != null) {
+      for (final candidate in [agent, ...ui.acpSubagents(agent.entries)]) {
+        final index = candidate.windowEntries.indexWhere(
+          (entry) => entry.id == focus.entryId,
+        );
+        if (index < 0) continue;
+        selected = candidate;
+        windowFocus = AcpThreadSearchFocus(
+          entryIndex: index,
+          childKey: focus.childKey,
+          entryId: focus.entryId,
+          serial: focus.serial,
+        );
+        break;
+      }
+    }
+    final selectedId = selected.launchToolCallId;
+    final ownerScope = selected.sessionId;
+    String? directory() => ownerScope == null
+        ? null
+        : manager.childWorkingDirectory(key, ownerScope);
+    final mcpActions = _mcpAppActions(context).readOnly;
+    final route = MaterialPageRoute<void>(
+      builder: (context) => AcpSubagentWindow(
+        sessionKey: key,
+        launchId: selectedId,
+        title: selected.title,
+        initiallyFollowTail: windowFocus == null,
+        buildThread: (conversation, followTail, pauseFollowing) =>
+            _withChatZoom(
+              AcpTerminalOutputScope(
+                resolver: (id) => manager.terminalDisplay(
+                  key,
+                  id,
+                  childSessionId: ownerScope,
+                ),
+                forSession: (scope) =>
+                    (id) =>
+                        manager.terminalDisplay(key, id, childSessionId: scope),
+                child: Builder(
+                  builder: (context) => AcpMessageThread(
+                    entries: conversation,
+                    maxContentWidth: acpReadingMeasure(context),
+                    followTail: followTail,
+                    onStickyPromptTap: pauseFollowing,
+                    searchFocus: windowFocus,
+                    onOpenSubagent: _openSubagent,
+                    imageResolver: _resolveChatImage,
+                    onTapImage: _openImageViewer,
+                    onTapLink: (_, href, _) =>
+                        _openLink(href, cwd: directory()),
+                    onOpenResource: (resource) =>
+                        _openResource(resource, cwd: directory()),
+                    onOpenLocation: (location) => unawaited(
+                      _openRemotePath(location.path, cwd: directory()),
+                    ),
+                    onCopyCode: (code) => _copyToClipboard(code, 'Code'),
+                    onCopyResource: (resource) =>
+                        _copyToClipboard(resource.uri, 'Resource'),
+                    mcpAppActions: mcpActions,
+                  ),
+                ),
+              ),
+            ),
+      ),
+    );
+    _subagentRoutes.add(route);
+    unawaited(
+      Navigator.of(context)
+          .push(route)
+          .whenComplete(() => _subagentRoutes.remove(route)),
+    );
+  }
+
   Widget _buildOngoingActivity(
     AcpSessionState session,
     List<ui.AcpTimelineEntry> entries,
@@ -2067,6 +2151,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     final manager = ref.read(acpSessionManagerProvider);
     Widget buildBar() => AcpOngoingActivityBar(
       key: ValueKey(session.key),
+      agents: acpSessionSubagents(session, entries),
+      onOpenAgent: _openSubagent,
       items: acpOngoingActivity(
         session,
         entries,
@@ -2084,6 +2170,19 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   void _selectActivity(AcpActivityTarget target) {
     switch (target) {
       case AcpActivityEntryTarget(:final index, :final id):
+        final entry = _lastEntries?.elementAtOrNull(index);
+        if (entry is ui.AcpSubagentTranscriptEntry) {
+          _openSubagent(
+            entry,
+            focus: AcpThreadSearchFocus(
+              entryIndex: index,
+              childKey: id,
+              entryId: id,
+              serial: --_activitySerial,
+            ),
+          );
+          return;
+        }
         setState(() {
           _activitySession = _key;
           _activityFocus = AcpThreadSearchFocus(

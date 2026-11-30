@@ -40,6 +40,7 @@ import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
+import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
 import 'package:monkeyssh/presentation/widgets/scroll_edge_fade.dart';
@@ -55,12 +56,22 @@ import '../support/fake_git_working_tree_service.dart';
 
 class _FakeSftpClient extends Fake implements SftpClient {}
 
+class _ChildWorkspaceManager extends FakeAcpSessionManager {
+  _ChildWorkspaceManager(List<AcpSessionState> sessions)
+    : super(sessions: sessions);
+
+  @override
+  String? childWorkingDirectory(AcpSessionKey key, String child) =>
+      child == 'nested' ? '/work/child' : null;
+}
+
 Widget _wrap(
   FakeAcpSessionManager manager, {
   Size size = const Size(390, 800),
   AcpSessionKey? routeKey,
   bool hasActiveSshSession = false,
   bool embedded = false,
+  bool showChat = true,
   bool connectOnMount = true,
   double? preferredFontSize,
   String? preferredFontFamily,
@@ -127,7 +138,9 @@ Widget _wrap(
       viewInsets: viewInsets,
     ),
     // The app installs this guard above its navigator.
-    child: PlatformKeyboardInsetMediaQuery(child: chat),
+    child: PlatformKeyboardInsetMediaQuery(
+      child: showChat ? chat : const Text('Terminal viewport'),
+    ),
   );
 
   return ProviderScope(
@@ -155,10 +168,11 @@ Widget _wrap(
 Future<void> _pumpWithSftpRoute(
   WidgetTester tester,
   AcpSessionState session,
-  ValueSetter<Uri> onOpen,
-) async {
+  ValueSetter<Uri> onOpen, {
+  FakeAcpSessionManager? sessionManager,
+}) async {
   FluttyTheme.debugUseSystemFonts = true;
-  final manager = FakeAcpSessionManager(sessions: [session]);
+  final manager = sessionManager ?? FakeAcpSessionManager(sessions: [session]);
   final router = GoRouter(
     routes: [
       GoRoute(
@@ -203,7 +217,7 @@ Future<void> _openComposer(WidgetTester tester) async {
 
 void main() {
   testWidgets(
-    'activity survives an idle root, reveals a folded child, and ignores historical tools',
+    'parent summary and bottom list open the same live subagent window',
     (tester) async {
       FluttyTheme.debugUseSystemFonts = true;
       addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
@@ -247,32 +261,246 @@ void main() {
       // The running tool animates continuously. Settle just the layout and scroll.
       Future<void> settleLayout() async {
         await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump(const Duration(seconds: 1));
         await tester.pump();
       }
 
       await tester.pumpWidget(_wrap(manager, connectOnMount: false));
       await settleLayout();
-      await tester.tap(find.text('Reconnect review (subagent)'));
-      await settleLayout();
-      expect(find.text('Watch CI'), findsNothing);
-      await tester.tap(find.text('2 running'));
-      await settleLayout();
+      expect(find.text('Watch CI'), findsOneWidget);
+      final parentActions = tester
+          .widget<AcpMessageThread>(find.byType(AcpMessageThread))
+          .mcpAppActions!;
+      expect(parentActions.callTool, isNotNull);
+      expect(parentActions.sendMessage, isNotNull);
+      expect(parentActions.updateModelContext, isNotNull);
       final panel = find.byType(AcpOngoingActivityBar);
+      await tester.tap(find.text('1 subagent · 2 running'));
+      await settleLayout();
+      await tester.tap(
+        find.descendant(
+          of: panel,
+          matching: find.text('Reconnect review · Running'),
+        ),
+      );
+      await settleLayout();
+      expect(find.text('Subagent · Working'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('acp-search-match-highlight')),
+        findsOneWidget,
+      );
+      await tester.pageBack();
+      await settleLayout();
+      await tester.tap(find.text('Reconnect review'));
+      await settleLayout();
+      expect(find.text('Subagent · Working'), findsOneWidget);
+      expect(find.text('Watch CI'), findsOneWidget);
+      final childActions = tester
+          .widget<AcpMessageThread>(find.byType(AcpMessageThread))
+          .mcpAppActions!;
+      expect(childActions.readResource, isNotNull);
+      expect(childActions.readResourceRaw, isNotNull);
+      expect(childActions.inspectResourceText, isNotNull);
+      expect(childActions.callTool, isNull);
+      expect(childActions.sendMessage, isNull);
+      expect(childActions.updateModelContext, isNull);
+      expect(find.byType(AcpComposer), findsNothing);
+      add({
+        'sessionUpdate': 'agent_message_chunk',
+        'content': {'type': 'text', 'text': 'Review complete'},
+      }, 'scout');
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            session.copyWith(
+              timeline: timeline.snapshot(),
+              childStates: {
+                'scout': (status: 'idle', title: 'Reconnect review'),
+              },
+              liveTools: const {},
+            ),
+          ],
+        ),
+      );
+      await settleLayout();
+      expect(find.text('Review complete'), findsOneWidget);
+      expect(find.text('Subagent · Idle'), findsOneWidget);
+      await tester.pageBack();
+      await settleLayout();
+      expect(find.text('Review complete'), findsNothing);
+      expect(find.text('Watch CI'), findsNothing);
+      await tester.tap(find.text('1 subagent'));
+      await settleLayout();
       expect(
         find.descendant(of: panel, matching: find.text('Old monitor')),
         findsNothing,
       );
       await tester.tap(
-        find.descendant(of: panel, matching: find.text('Watch CI')),
+        find.descendant(of: panel, matching: find.text('Reconnect review')),
       );
       await settleLayout();
-      expect(find.text('Watch CI'), findsOneWidget);
-      expect(
-        find.descendant(of: panel, matching: find.text('Watch CI')),
-        findsNothing,
+      expect(find.text('Subagent · Idle'), findsOneWidget);
+      expect(find.text('Review complete'), findsOneWidget);
+      final trimmed = AcpTimelineBuilder()
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': 'Retained reply'},
+          }),
+          childSessionId: 'scout',
+        );
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            session.copyWith(
+              timeline: trimmed.snapshot(),
+              childStates: const {},
+              liveTools: const {},
+            ),
+          ],
+        ),
       );
+      await settleLayout();
+      expect(find.text('Retained reply'), findsOneWidget);
+      expect(find.text('Reconnect review'), findsOneWidget);
+      await tester.pumpWidget(_wrap(manager, showChat: false));
+      await settleLayout();
+      expect(find.text('Terminal viewport'), findsOneWidget);
+      expect(find.text('Reconnect review'), findsNothing);
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'subagent follows streamed replies after scrolling back to the end',
+    (tester) async {
+      final timeline = AcpTimelineBuilder()
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'scout',
+            'title': 'Scout',
+          }),
+        );
+      void append(String text) => timeline.apply(
+        AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'agent_message_chunk',
+          'content': {'type': 'text', 'text': text},
+        }),
+        childSessionId: 'scout',
+      );
+      append(List.filled(80, 'Progress update').join('\n\n'));
+      final session = fakeAcpSession(timeline: timeline.snapshot());
+      final manager = FakeAcpSessionManager(sessions: [session]);
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Scout'));
+      await tester.pumpAndSettle();
+
+      final thread = find.byType(AcpMessageThread);
+      bool follows() => tester.widget<AcpMessageThread>(thread).followTail;
+      final scrollable = find
+          .descendant(of: thread, matching: find.byType(Scrollable))
+          .first;
+      final position = tester.state<ScrollableState>(scrollable).position
+        ..pointerScroll(-300);
+      await tester.pumpAndSettle();
+      expect(follows(), isFalse);
+
+      final gesture = await tester.startGesture(tester.getCenter(scrollable));
+      await gesture.moveBy(const Offset(0, -400));
+      await tester.pump();
+      expect(follows(), isFalse);
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(follows(), isTrue);
+
+      position.pointerScroll(-300);
+      await tester.pumpAndSettle();
+      await tester.fling(scrollable, const Offset(0, -180), 2500);
+      await tester.pumpAndSettle();
+      expect(follows(), isTrue);
+
+      append('\n\nFinal report');
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [session.copyWith(timeline: timeline.snapshot())],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(position.extentAfter, lessThanOrEqualTo(2));
+    },
+  );
+
+  testWidgets(
+    'nested subagent windows keep their workspace and back navigation',
+    (tester) async {
+      final timeline = AcpTimelineBuilder();
+      void add(Map<String, Object?> update, [String? child]) => timeline.apply(
+        AcpSessionUpdate.fromJson(update),
+        childSessionId: child,
+      );
+      add({
+        'sessionUpdate': 'subagent_update',
+        'sessionId': 'scout',
+        'title': 'Scout',
+      });
+      add({
+        'sessionUpdate': 'subagent_update',
+        'sessionId': 'nested',
+        'title': 'Verifier',
+      }, 'scout');
+      add({
+        'sessionUpdate': 'agent_message_chunk',
+        'content': {'type': 'text', 'text': '[Open source](lib/main.dart)'},
+      }, 'nested');
+      final session = fakeAcpSession(timeline: timeline.snapshot());
+      Uri? opened;
+      await _pumpWithSftpRoute(
+        tester,
+        session,
+        (uri) => opened = uri,
+        sessionManager: _ChildWorkspaceManager([session]),
+      );
+      expect(find.text('Verifier'), findsNothing);
+      await tester.tap(find.text('Scout'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Verifier'));
+      await tester.pumpAndSettle();
+      await tapSelectableSubstring(tester, 'Open source');
+      await tester.pumpAndSettle();
+      expect(opened?.queryParameters['cwd'], '/work/child');
+      await tester.tap(find.text('SFTP browser'));
+      await tester.pumpAndSettle();
+      expect(find.text('Verifier'), findsWidgets);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.text('Verifier'), findsOneWidget);
+      expect(find.text('Open source', findRichText: true), findsNothing);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.byType(AcpComposer), findsOneWidget);
+      expect(find.text('2 subagents'), findsOneWidget);
+
+      await tester.tap(findTooltip('Search chat'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(AcpTranscriptSearchBar),
+          matching: find.byType(TextField),
+        ),
+        'Open source',
+      );
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Scout'));
+      await tester.pumpAndSettle();
+      expect(find.text('Verifier'), findsWidgets);
+      expect(
+        find.byKey(const ValueKey('acp-search-match-highlight')),
+        findsOneWidget,
+      );
     },
   );
 
@@ -297,19 +525,31 @@ void main() {
     await tester.pumpAndSettle();
     final panel = find.byType(AcpOngoingActivityBar);
     for (final title in ['Reconnect review', 'Watch CI']) {
-      await tester.tap(find.text('1 running · 1 queued'));
+      await tester.tap(find.text('1 subagent · 1 running · 1 queued'));
       await tester.pumpAndSettle();
-      await tester.tap(find.descendant(of: panel, matching: find.text(title)));
-      await tester.pumpAndSettle();
-      expect(
+      await tester.tap(
         find.descendant(
-          of: find.byType(AlertDialog),
-          matching: find.text(title),
+          of: panel,
+          matching: find.text(
+            title == 'Watch CI' ? 'Reconnect review · Queued' : title,
+          ),
         ),
-        findsOneWidget,
       );
+      await tester.pumpAndSettle();
       expect(find.textContaining('has been trimmed'), findsOneWidget);
-      await tester.tap(find.text('Close'));
+      if (title == 'Reconnect review') {
+        expect(find.text('Subagent · Working'), findsOneWidget);
+        await tester.pageBack();
+      } else {
+        expect(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text(title),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(find.text('Close'));
+      }
       await tester.pumpAndSettle();
     }
   });
