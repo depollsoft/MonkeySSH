@@ -8,6 +8,8 @@ import '../models/acp_timeline.dart';
 import 'acp_inline_image.dart';
 import 'acp_markdown.dart';
 import 'acp_markdown_data_images.dart';
+import 'acp_tool_chrome.dart'
+    show AcpCardFrame, AcpCardLeading, AcpCardMetrics, AcpToolSurfaces;
 
 const int _streamingSentenceSplitThreshold = 60;
 const int _minStreamingSentenceLength = 8;
@@ -391,11 +393,11 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
     return Semantics(
       container: true,
       label: semanticsLabel,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: background,
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-        ),
+      // The same outline as the tool cards around it, in their quieter
+      // divider tone, so the transcript's cards share one silhouette.
+      child: AcpCardFrame(
+        color: background,
+        borderColor: AcpToolSurfaces.of(context).divider,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
@@ -403,27 +405,28 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
             InkWell(
               onTap: () => setState(() => _expanded = !_expanded),
               borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-              child: Padding(
-                // The actions' 32 px targets fill the header's height, so
-                // they replace its vertical padding rather than add to it.
-                padding: EdgeInsets.symmetric(
-                  horizontal: FluttyTheme.spacingSm,
-                  vertical: widget.trailing == null ? FluttyTheme.spacingSm : 0,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(
+                  minHeight: AcpCardMetrics.minRowHeight,
                 ),
-                child: ConstrainedBox(
-                  // As tall as the header is without actions.
-                  constraints: BoxConstraints(
-                    minHeight: widget.trailing == null ? 0 : 34,
+                child: Padding(
+                  // The actions' 32 px targets plus this padding make the
+                  // same 44 px row as a header without them.
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: AcpCardMetrics.inset,
+                    vertical: AcpCardMetrics.rowVerticalPadding,
                   ),
                   child: LayoutBuilder(
                     builder: (context, header) => Row(
                       children: [
-                        Icon(
-                          Icons.psychology_outlined,
-                          size: 16,
-                          color: mutedForeground,
+                        AcpCardLeading(
+                          child: Icon(
+                            Icons.psychology_outlined,
+                            size: AcpCardMetrics.leadingExtent,
+                            color: mutedForeground,
+                          ),
                         ),
-                        const SizedBox(width: FluttyTheme.spacingSm),
+                        const SizedBox(width: AcpCardMetrics.leadingGap),
                         Expanded(
                           child: Text(
                             headerLabel,
@@ -457,7 +460,7 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
                         const SizedBox(width: FluttyTheme.spacingXs),
                         Icon(
                           _expanded ? Icons.expand_less : Icons.expand_more,
-                          size: 18,
+                          size: AcpCardMetrics.disclosureSize,
                           color: mutedForeground,
                         ),
                       ],
@@ -471,10 +474,10 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
               child: _expanded
                   ? Padding(
                       padding: const EdgeInsets.fromLTRB(
-                        FluttyTheme.spacingSm,
+                        AcpCardMetrics.inset,
                         0,
-                        FluttyTheme.spacingSm,
-                        FluttyTheme.spacingSm,
+                        AcpCardMetrics.inset,
+                        AcpCardMetrics.inset,
                       ),
                       child: DefaultTextStyle.merge(
                         style: TextStyle(color: mutedForeground),

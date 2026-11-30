@@ -10,7 +10,7 @@ import 'acp_ansi_text.dart';
 import 'acp_chat_typography.dart';
 import 'acp_diff.dart' show legibleDiffColor;
 import 'acp_path_text.dart';
-import 'acp_tool_chrome.dart' show AcpToolSurfaces;
+import 'acp_tool_chrome.dart' show AcpCardMetrics, AcpToolSurfaces;
 import 'cursor_block.dart';
 
 /// Exit status metadata rendered in the header of [AcpLiveTerminalPane].
@@ -547,9 +547,11 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
                 ),
               ),
               if (!showHeader && canCopy)
+                // Flush with the edge, as in the header, so the glyph sits on
+                // the chevron column.
                 Positioned(
                   top: 2,
-                  right: 2,
+                  right: 0,
                   child: _CopyIconButton(copied: _copied, onTap: _copyText),
                 ),
               if (!_followTail && widget.running)
@@ -661,6 +663,10 @@ class _CopyIconButton extends StatelessWidget {
   final bool copied;
   final VoidCallback onTap;
 
+  static const double _glyphSize = 14;
+  static const double _glyphEndInset =
+      AcpCardMetrics.inset + (AcpCardMetrics.disclosureSize - _glyphSize) / 2;
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -675,15 +681,23 @@ class _CopyIconButton extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(6),
         child: ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-          child: Center(
-            widthFactor: 1,
-            heightFactor: 1,
-            child: Icon(
-              copied ? Icons.check_rounded : Icons.copy_rounded,
-              size: 14,
-              color: copied ? copiedColor : surfaces.mutedText,
-              semanticLabel: copied ? 'Copied' : 'Copy output',
+          constraints: const BoxConstraints(minHeight: 44),
+          // A 44 pt target flush with the card's edge whose glyph sits on the
+          // card header's chevron column instead of the target's centre.
+          child: Padding(
+            padding: const EdgeInsets.only(
+              left: 44 - _glyphSize - _glyphEndInset,
+              right: _glyphEndInset,
+            ),
+            child: Center(
+              widthFactor: 1,
+              heightFactor: 1,
+              child: Icon(
+                copied ? Icons.check_rounded : Icons.copy_rounded,
+                size: _glyphSize,
+                color: copied ? copiedColor : surfaces.mutedText,
+                semanticLabel: copied ? 'Copied' : 'Copy output',
+              ),
             ),
           ),
         ),

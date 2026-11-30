@@ -6,6 +6,7 @@ import '../models/acp_ongoing_activity.dart';
 import '../models/acp_timeline.dart';
 import 'acp_subagent_controls.dart';
 import 'acp_subagent_row.dart';
+import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 
 /// Thumb-reachable overview of the work still visible to this ACP client.
 class AcpOngoingActivityBar extends StatefulWidget {
@@ -80,7 +81,13 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
         .length;
     return Material(
       color: colors.surfaceContainerLow,
-      shape: Border(top: BorderSide(color: colors.outlineVariant)),
+      // A rounded card the width of the composer surface below it, instead of
+      // a full-bleed slab against the composer's rounded outline.
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+        side: BorderSide(color: colors.outlineVariant),
+      ),
+      clipBehavior: Clip.antiAlias,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -92,23 +99,27 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
               child: ConstrainedBox(
                 constraints: const BoxConstraints(minHeight: 48),
                 child: Padding(
+                  // The transcript cards' columns: icon, text and chevron
+                  // line up with every card above the bar.
                   padding: const EdgeInsets.symmetric(
-                    horizontal: FluttyTheme.spacingMd,
+                    horizontal: AcpCardMetrics.inset,
                   ),
                   child: Row(
                     children: [
-                      Icon(
-                        needsInput
-                            ? Icons.pending_actions_outlined
-                            : agents.isNotEmpty
-                            ? Icons.account_tree_outlined
-                            : first?.phase == AcpActivityPhase.plan
-                            ? Icons.checklist_rounded
-                            : Icons.graphic_eq_rounded,
-                        size: 18,
-                        color: needsInput ? colors.error : colors.primary,
+                      AcpCardLeading(
+                        child: Icon(
+                          needsInput
+                              ? Icons.pending_actions_outlined
+                              : agents.isNotEmpty
+                              ? Icons.account_tree_outlined
+                              : first?.phase == AcpActivityPhase.plan
+                              ? Icons.checklist_rounded
+                              : Icons.graphic_eq_rounded,
+                          size: AcpCardMetrics.leadingExtent,
+                          color: needsInput ? colors.error : colors.primary,
+                        ),
                       ),
-                      const SizedBox(width: 10),
+                      const SizedBox(width: AcpCardMetrics.leadingGap),
                       Expanded(
                         child: Text(
                           summary,
@@ -119,12 +130,10 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                           ),
                         ),
                       ),
-                      const SizedBox(width: 8),
+                      const SizedBox(width: FluttyTheme.spacingSm),
                       Icon(
-                        _expanded
-                            ? Icons.keyboard_arrow_down
-                            : Icons.keyboard_arrow_up,
-                        size: 20,
+                        _expanded ? Icons.expand_more : Icons.expand_less,
+                        size: AcpCardMetrics.disclosureSize,
                         color: colors.onSurfaceVariant,
                       ),
                     ],
@@ -145,22 +154,17 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                   if (index >= firstAgent &&
                       index < firstAgent + agents.length) {
                     final agent = agents[index - firstAgent];
-                    return Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: FluttyTheme.spacingSm,
-                      ),
-                      // The bar's Stop reaches a listed agent's row the same
-                      // way the transcript's does.
-                      child: AcpSubagentActions(
-                        onStop: widget.onStop,
-                        onOpen: AcpSubagentActions.maybeOf(context)?.onOpen,
-                        child: AcpSubagentRow(
-                          agent: agent,
-                          onTap: () {
-                            setState(() => _expanded = false);
-                            widget.onOpenAgent(agent);
-                          },
-                        ),
+                    // The bar's Stop reaches a listed agent's row the same
+                    // way the transcript's does.
+                    return AcpSubagentActions(
+                      onStop: widget.onStop,
+                      onOpen: AcpSubagentActions.maybeOf(context)?.onOpen,
+                      child: AcpSubagentRow(
+                        agent: agent,
+                        onTap: () {
+                          setState(() => _expanded = false);
+                          widget.onOpenAgent(agent);
+                        },
                       ),
                     );
                   }
@@ -183,16 +187,20 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                       widget.onSelect(item.target);
                     },
                     child: Padding(
-                      padding: const EdgeInsetsDirectional.fromSTEB(
-                        24,
-                        8,
-                        16,
-                        8,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: AcpCardMetrics.inset,
+                        vertical: 8,
                       ),
                       child: Row(
                         children: [
-                          Icon(icon, size: 17, color: colors.onSurfaceVariant),
-                          const SizedBox(width: 12),
+                          AcpCardLeading(
+                            child: Icon(
+                              icon,
+                              size: AcpCardMetrics.leadingExtent,
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(width: AcpCardMetrics.leadingGap),
                           Expanded(
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
@@ -224,6 +232,7 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                               ],
                             ),
                           ),
+                          const SizedBox(width: FluttyTheme.spacingSm),
                           if ((item.sessionId, widget.onStop) case (
                             final child?,
                             final onStop?,
@@ -235,7 +244,7 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                             ),
                           Icon(
                             Icons.chevron_right,
-                            size: 16,
+                            size: AcpCardMetrics.disclosureSize,
                             color: colors.onSurfaceVariant,
                           ),
                         ],

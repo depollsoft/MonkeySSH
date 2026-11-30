@@ -1711,9 +1711,10 @@ void main() {
           // The scroll view still spans the pane.
           expect(viewport.width, greaterThan(measure + 100));
 
-          // The composer's box sits 4 pt outside the text, as on a phone.
-          expect(composer(tester).left, closeTo(column.left - 4, 0.01));
-          expect(composer(tester).right, closeTo(column.right + 4, 0.01));
+          // The composer's box shares the column's edges with the tool cards
+          // above it, as on a phone.
+          expect(composer(tester).left, closeTo(column.left, 0.01));
+          expect(composer(tester).right, closeTo(column.right, 0.01));
           expect(tester.takeException(), isNull);
         },
       );
@@ -1735,8 +1736,8 @@ void main() {
       final column = transcriptColumn(tester);
       expect(column.left, 12);
       expect(column.right, 378);
-      expect(composer(tester).left, 8);
-      expect(composer(tester).right, 382);
+      expect(composer(tester).left, 12);
+      expect(composer(tester).right, 378);
     });
 
     const longModel = 'Claude Sonnet 4.5 (1M context)';

@@ -4,7 +4,8 @@ import 'package:material_ui/material_ui.dart';
 import '../../domain/models/acp_terminal_display.dart';
 import 'acp_chat_typography.dart';
 import 'acp_live_terminal_pane.dart';
-import 'acp_tool_chrome.dart' show AcpToolSurfaces;
+import 'acp_tool_chrome.dart'
+    show AcpCardLeading, AcpCardMetrics, AcpToolSurfaces;
 
 /// Resolves the live display of a client-run terminal by its ACP id.
 typedef AcpTerminalDisplayResolver =
@@ -173,12 +174,21 @@ class _AcpTerminalOutputViewState extends State<AcpTerminalOutputView> {
       // expanding onto nothing.
       final notice = Padding(
         padding: widget.embedded
-            ? const EdgeInsets.symmetric(horizontal: 10, vertical: 8)
+            ? const EdgeInsets.symmetric(
+                horizontal: AcpCardMetrics.inset,
+                vertical: 10,
+              )
             : EdgeInsets.zero,
         child: Row(
           children: [
-            Icon(Icons.terminal_rounded, size: 14, color: surfaces.mutedText),
-            const SizedBox(width: 6),
+            AcpCardLeading(
+              child: Icon(
+                Icons.terminal_rounded,
+                size: 14,
+                color: surfaces.mutedText,
+              ),
+            ),
+            const SizedBox(width: AcpCardMetrics.leadingGap),
             Expanded(
               child: Text(
                 'Terminal output is no longer available',
