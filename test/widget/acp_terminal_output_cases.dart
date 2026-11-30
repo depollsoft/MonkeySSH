@@ -1,8 +1,13 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_terminal_display.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart' as d;
+import 'package:monkeyssh/domain/models/acp_updates.dart' as d;
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
+import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
 import 'package:monkeyssh/presentation/widgets/acp_code_block.dart';
 import 'package:monkeyssh/presentation/widgets/acp_resource_chip.dart';
 import 'package:monkeyssh/presentation/widgets/acp_resource_text_sheet.dart';
@@ -146,6 +151,62 @@ void registerWidgetAcpTerminalOutputTests() {
       await tester.tap(find.text('Fan out'));
       await tester.pumpAndSettle();
       expect(find.text('12 more terminals not shown'), findsOneWidget);
+    });
+
+    testWidgets('shows the output an agent streams for its own terminal', (
+      tester,
+    ) async {
+      final builder = d.AcpTimelineBuilder()
+        ..apply(
+          const d.AcpToolCallUpdate(
+            toolCallId: 'toolu_1',
+            isInitial: true,
+            title: 'ls -la',
+            toolKind: d.AcpToolKind.execute,
+            status: d.AcpToolStatus.completed,
+            rawInput: {'command': 'ls -la'},
+            content: [d.AcpToolTerminal(terminalId: 'toolu_1')],
+            meta: {
+              'terminal_info': {'terminal_id': 'toolu_1'},
+              'terminal_output': {
+                'terminal_id': 'toolu_1',
+                'data': 'total 8\nREADME.md\n',
+              },
+              'terminal_exit': {'terminal_id': 'toolu_1', 'exit_code': 0},
+            },
+          ),
+        );
+      final now = DateTime.utc(2026, 3, 1, 12);
+      final state = AcpSessionState(
+        key: AcpSessionKey.of(
+          hostId: 1,
+          providerId: 'claude',
+          bridgeId: 'bridge',
+          acpSessionId: 'session',
+        ),
+        providerLabel: 'Claude',
+        cwd: '/workspace',
+        status: AcpConnectionStatus.ready,
+        createdAt: now,
+        lastActivityAt: now,
+        timeline: builder.snapshot(),
+      );
+      final call =
+          (mapAcpSessionTimeline(state).single as AcpToolCallEntry).toolCall;
+      final unknown = ValueNotifier<AcpTerminalDisplay?>(null);
+      addTearDown(unknown.dispose);
+      await tester.pumpWidget(
+        _wrap(
+          AcpTerminalOutputScope(
+            resolver: (_) => unknown,
+            child: AcpToolCallView(toolCall: call, initiallyExpanded: true),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('README.md'), findsOneWidget);
+      expect(find.text('Terminal output is no longer available'), findsNothing);
     });
 
     testWidgets('renders nothing for a terminal this client does not know', (

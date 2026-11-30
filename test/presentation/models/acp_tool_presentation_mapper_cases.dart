@@ -117,6 +117,76 @@ void registerAcpToolPresentationMapperTests() {
       expect(donePres.isLiveOutput, isFalse);
     });
 
+    test('a display terminal from _meta.terminal_info is not a client-run terminal', () {
+      // Claude Code and Codex mark a command's tool call with a `terminal`
+      // content block under the id they announce in `_meta.terminal_info`,
+      // then stream the output in `_meta` rather than over `terminal/create`.
+      final builder = AcpTimelineBuilder()
+        ..apply(
+          const AcpToolCallUpdate(
+            toolCallId: 'toolu_1',
+            isInitial: true,
+            title: 'ls -la',
+            toolKind: AcpToolKind.execute,
+            status: AcpToolStatus.inProgress,
+            rawInput: {'command': 'ls -la'},
+            content: [AcpToolTerminal(terminalId: 'toolu_1')],
+            meta: {
+              'terminal_info': {'terminal_id': 'toolu_1'},
+            },
+          ),
+        )
+        ..apply(
+          const AcpToolCallUpdate(
+            toolCallId: 'toolu_1',
+            meta: {
+              'terminal_output': {
+                'terminal_id': 'toolu_1',
+                'data': 'total 0\n',
+              },
+            },
+          ),
+        );
+      var call = _mapOne(builder.snapshot().entries.single as AcpToolCallEntry);
+      expect(call.terminalIds, isEmpty);
+      var presentation = call.presentation! as p.AcpCommandToolPresentation;
+      expect(presentation.terminalId, 'toolu_1');
+      expect(presentation.primaryOutput, 'total 0\n');
+      expect(presentation.isLiveOutput, isTrue);
+
+      builder.apply(
+        const AcpToolCallUpdate(
+          toolCallId: 'toolu_1',
+          status: AcpToolStatus.completed,
+          content: [AcpToolTerminal(terminalId: 'toolu_1')],
+          meta: {
+            'terminal_output': {
+              'terminal_id': 'toolu_1',
+              'data': 'drwxr-xr-x .\n',
+            },
+            'terminal_exit': {'terminal_id': 'toolu_1', 'exit_code': 0},
+          },
+        ),
+      );
+      call = _mapOne(builder.snapshot().entries.single as AcpToolCallEntry);
+      expect(call.terminalIds, isEmpty);
+      presentation = call.presentation! as p.AcpCommandToolPresentation;
+      expect(presentation.primaryOutput, 'total 0\ndrwxr-xr-x .\n');
+      expect(presentation.exitCode, 0);
+
+      // A terminal this client created keeps resolving through the client.
+      final clientRun = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'run',
+          order: 0,
+          title: 'npm test',
+          toolKind: AcpToolKind.execute,
+          content: const [AcpToolTerminal(terminalId: 'acp-terminal-1')],
+        ),
+      );
+      expect(clientRun.terminalIds, ['acp-terminal-1']);
+    });
+
     test('synthesizes AcpEditToolPresentation from old_string/new_string without discarding rawOutput', () {
       final call = _mapOne(
         AcpToolCallEntry(
