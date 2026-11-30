@@ -43,6 +43,7 @@ import '../widgets/syntax_highlight_controller.dart';
 import '../widgets/syntax_highlight_language.dart';
 import '../widgets/syntax_highlight_theme.dart';
 import '../widgets/system_vertical_bar.dart';
+import '../widgets/zoomable_image_viewer.dart';
 import 'remote_markdown_targets.dart';
 import 'remote_markdown_viewer_screen.dart';
 import 'remote_text_editor_conflict.dart';
@@ -3926,27 +3927,38 @@ class _RemoteImageViewerScreen extends StatelessWidget {
         ),
       ),
     ),
-    body: InteractiveViewer(
-      maxScale: 8,
-      minScale: 0.5,
-      child: Center(
-        child: Padding(
-          padding: const EdgeInsets.all(16),
+    // Edge to edge, like a photo viewer; the side insets keep the fitted
+    // image clear of an iPhone Duo vertical bar.
+    body: SafeArea(
+      top: false,
+      bottom: false,
+      child: Semantics(
+        image: true,
+        label: 'Image preview. Double-tap to zoom.',
+        child: ZoomableImageViewer(
+          key: const ValueKey('sftp-image-viewer'),
           child: isSvg
-              ? Container(
+              ? ColoredBox(
+                  // SVGs are often transparent and drawn for a light page.
                   color: Colors.white,
-                  padding: const EdgeInsets.all(16),
-                  child: SvgPicture.memory(bytes),
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: SvgPicture.memory(bytes),
+                  ),
                 )
               : Image.memory(
                   bytes,
                   fit: BoxFit.contain,
                   cacheWidth: decodeSize?.width,
                   cacheHeight: decodeSize?.height,
-                  errorBuilder: (context, error, stackTrace) => Text(
-                    'Could not render image preview',
-                    style: Theme.of(context).textTheme.bodyMedium
-                        ?.copyWith(color: Colors.white),
+                  gaplessPlayback: true,
+                  errorBuilder: (context, error, stackTrace) => Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Text(
+                      'Could not render image preview',
+                      style: Theme.of(context).textTheme.bodyMedium
+                          ?.copyWith(color: Colors.white),
+                    ),
                   ),
                 ),
         ),
