@@ -53,6 +53,7 @@ class RemoteMarkdownDocumentBody extends StatelessWidget {
     required this.actions,
     this.controller,
     this.onRefresh,
+    this.imageGeneration = 0,
     super.key,
   });
 
@@ -61,6 +62,9 @@ class RemoteMarkdownDocumentBody extends StatelessWidget {
 
   /// Markdown source.
   final String text;
+
+  /// Changing this reloads every image.
+  final int imageGeneration;
 
   /// Link, image and folder actions.
   final RemoteMarkdownDocumentActions actions;
@@ -79,6 +83,7 @@ class RemoteMarkdownDocumentBody extends StatelessWidget {
       documentPath: remotePath,
       controller: controller,
       onRefresh: onRefresh,
+      imageGeneration: imageGeneration,
       loadImage: actions.loadImage,
       onOpenImage: actions.openImage == null
           ? null
@@ -183,6 +188,7 @@ class _RemoteMarkdownViewerScreenState
     extends State<RemoteMarkdownViewerScreen> {
   final _documentController = MarkdownDocumentController();
   late String _text = widget.initialText;
+  int _imageGeneration = 0;
   int _pendingWork = 0;
   bool _editing = false;
 
@@ -235,7 +241,10 @@ class _RemoteMarkdownViewerScreenState
     try {
       final text = await widget.reload();
       if (mounted) {
-        setState(() => _text = text);
+        setState(() {
+          _text = text;
+          _imageGeneration++;
+        });
       }
     } on Object catch (error) {
       DiagnosticsLogService.instance.warning(
@@ -344,6 +353,7 @@ class _RemoteMarkdownViewerScreenState
           actions: widget.actions,
           controller: _documentController,
           onRefresh: _reload,
+          imageGeneration: _imageGeneration,
         ),
       ),
     );

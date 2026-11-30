@@ -425,6 +425,89 @@ void main() {
         expect(opened.label, 'A screenshot');
       });
 
+      testWidgets(
+        'a linked and a plain copy of one image each keep their tap',
+        (tester) async {
+          final calls = await _pumpDocument(
+            tester,
+            '[![logo](docs/logo.png)](docs/guide.md)\n\n'
+            '![logo](docs/logo.png)\n',
+            loadImage: (_) async => _pngBytes,
+          );
+          final images = find.byType(Image);
+          for (final element in images.evaluate().toList()) {
+            await tester.runAsync(
+              () => precacheImage((element.widget as Image).image, element),
+            );
+          }
+          await tester.pump();
+
+          await tester.tap(images.first);
+          await tester.pump();
+          expect(calls.openedImages, isEmpty);
+          expect(calls.links, const [
+            MarkdownRemotePathTarget('/home/demo/project/docs/guide.md'),
+          ]);
+
+          await tester.tap(images.last);
+          await tester.pump();
+          expect(calls.openedImages, hasLength(1));
+          expect(calls.links, hasLength(1));
+        },
+      );
+
+      testWidgets('decodes an image no larger than its header and the column', (
+        tester,
+      ) async {
+        final calls = await _pumpDocument(
+          tester,
+          '![dot](docs/dot.png)\n',
+          loadImage: (_) async => _pngBytes,
+        );
+        await _decodeImage(tester);
+
+        final provider = tester.widget<Image>(find.byType(Image)).image;
+        expect(provider, isA<ResizeImage>());
+        final resize = provider as ResizeImage;
+        expect((resize.width, resize.height), (2, 2));
+
+        await tester.tap(find.byType(Image));
+        await tester.pump();
+        expect(calls.openedImages.single.pixelSize, (width: 2, height: 2));
+      });
+
+      testWidgets('a new image generation loads every image again', (
+        tester,
+      ) async {
+        var loads = 0;
+        Future<void> pump(int generation) async {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: MarkdownDocumentView(
+                  data: '![shot](docs/shot.png)\n',
+                  documentPath: _documentPath,
+                  onOpenLink: (_) {},
+                  imageGeneration: generation,
+                  loadImage: (_) async {
+                    loads++;
+                    return _pngBytes;
+                  },
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+        }
+
+        await pump(0);
+        expect(loads, 1);
+        await pump(0);
+        expect(loads, 1, reason: 'an ordinary rebuild keeps the image');
+        await pump(1);
+        expect(loads, 2);
+      });
+
       testWidgets('tapping a linked image follows the link instead', (
         tester,
       ) async {

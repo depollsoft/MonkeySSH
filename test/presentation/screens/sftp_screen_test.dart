@@ -2114,6 +2114,80 @@ void main() {
       await _tearDownMarkdownBrowser(tester);
     });
 
+    testWidgets('a refresh reads the document\'s images again', (tester) async {
+      final host = await _pumpMarkdownBrowser(
+        tester,
+        readme: '# Project\n\nFirst paragraph.\n\n![shot](docs/shot.png)\n',
+      );
+      await _openReadme(tester);
+      const shot = '/home/demo/docs/shot.png';
+      expect(host.opened.where((path) => path == shot), hasLength(1));
+
+      await tester.fling(
+        find.text('First paragraph.'),
+        const Offset(0, 400),
+        1000,
+      );
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+
+      expect(host.opened.where((path) => path == shot), hasLength(2));
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('closing an editor-only preview forgets its images', (
+      tester,
+    ) async {
+      final host = await _pumpMarkdownBrowser(
+        tester,
+        readme: '# Project\n\n![shot](docs/shot.png)\n',
+      );
+      const shot = '/home/demo/docs/shot.png';
+
+      for (var round = 1; round <= 2; round++) {
+        await tester.tap(findTooltip('More actions for README.md'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Edit'));
+        await tester.pumpAndSettle();
+        await tester.tap(findTooltip('Preview'));
+        await tester.pumpAndSettle();
+        expect(host.opened.where((path) => path == shot), hasLength(round));
+
+        await tester.tap(findTooltip('Close editor'));
+        await tester.pumpAndSettle();
+        expect(find.byType(RemoteTextEditorScreen), findsNothing);
+      }
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('a stalled image read gives its load slot back', (
+      tester,
+    ) async {
+      final host = await _pumpMarkdownBrowser(
+        tester,
+        readme:
+            '# Project\n\n'
+            '![a](docs/s1.png) ![b](docs/s2.png) '
+            '![c](docs/s3.png) ![d](docs/s4.png)\n\n'
+            '![shot](docs/shot.png)\n',
+      );
+      for (var i = 1; i <= 4; i++) {
+        when(() => host.sftp.open('/home/demo/docs/s$i.png'))
+            .thenAnswer((_) => Completer<SftpFile>().future);
+      }
+      const shot = '/home/demo/docs/shot.png';
+
+      await _openReadme(tester);
+      await tester.pump(const Duration(seconds: 5));
+      expect(host.opened, isNot(contains(shot)));
+
+      await tester.pump(const Duration(seconds: 30));
+      await tester.pump();
+      expect(host.opened, contains(shot));
+      await _tearDownMarkdownBrowser(tester);
+    });
+
     testWidgets('editing a text file has no Preview toggle', (tester) async {
       await _pumpMarkdownBrowser(tester);
 

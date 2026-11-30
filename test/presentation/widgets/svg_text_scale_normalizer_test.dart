@@ -111,6 +111,24 @@ void main() {
       expect(text.getAttribute('font-size'), '10');
     });
 
+    test('leaves a scale alone when a nested group translates', () {
+      final document = _normalize(
+        _svg([
+          '<g transform="scale(.1)"><g transform="translate(100)">',
+          '<text x="0" font-size="100">a</text></g></g>',
+        ]),
+      );
+
+      final groups = _elements(document, 'g');
+      expect(groups.map((group) => group.getAttribute('transform')), [
+        'scale(.1)',
+        'translate(100)',
+      ]);
+      final text = _elements(document, 'text').single;
+      expect(text.getAttribute('x'), '0');
+      expect(text.getAttribute('font-size'), '100');
+    });
+
     test('removes text copies drawn through a filter', () {
       final document = _normalize(
         _svg([

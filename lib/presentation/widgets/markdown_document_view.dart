@@ -14,6 +14,7 @@ import '../../app/theme.dart';
 import '../screens/remote_markdown_targets.dart';
 import 'acp_code_block.dart';
 import 'acp_diff.dart' show legibleDiffColor;
+import 'bounded_image_decode.dart';
 import 'cursor_block.dart';
 import 'markdown_document_syntax.dart';
 import 'svg_text_scale_normalizer.dart';
@@ -37,6 +38,7 @@ class MarkdownDocumentOpenedImage {
     required this.bytes,
     required this.isSvg,
     this.label,
+    this.pixelSize,
   });
 
   /// Where the image came from.
@@ -50,6 +52,10 @@ class MarkdownDocumentOpenedImage {
 
   /// Alt text, when the document gave one.
   final String? label;
+
+  /// Encoded size of a raster image, so a full-size view can bound its
+  /// decode. Null for SVG.
+  final ImagePixelSize? pixelSize;
 }
 
 /// Whether [bytes] look like an SVG document rather than a raster image.
@@ -113,6 +119,7 @@ class MarkdownDocumentView extends StatefulWidget {
     this.scrollController,
     this.header,
     this.onRefresh,
+    this.imageGeneration = 0,
     this.padding = const EdgeInsets.fromLTRB(16, 8, 16, 32),
     super.key,
   });
@@ -147,6 +154,10 @@ class MarkdownDocumentView extends StatefulWidget {
   /// Enables pull to refresh.
   final RefreshCallback? onRefresh;
 
+  /// Changing this reloads every image, such as after a refresh when the
+  /// files behind unchanged image links may have changed.
+  final int imageGeneration;
+
   /// Padding around the reading column, inside the safe area.
   final EdgeInsets padding;
 
@@ -155,11 +166,13 @@ class MarkdownDocumentView extends StatefulWidget {
 }
 
 class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
-  final _contentKey = GlobalKey();
+  // Replaced to rebuild the body (and its images) from scratch.
+  var _contentKey = GlobalKey();
   final _headingRecognizers = <TapGestureRecognizer>[];
   late MarkdownDocumentOutline _outline;
-  late Set<String> _linkedImageKeys;
-  late Map<String, MarkdownDeclaredImageSize> _declaredImageSizes;
+  // The renderer calls the image builder once per image in document order;
+  // this counts those calls so each one finds its outline entry.
+  var _imageCursor = 0;
   ScrollController? _ownedScrollController;
 
   ScrollController get _scrollController =>
@@ -187,6 +200,9 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
       oldWidget.controller?._detach(this);
       widget.controller?._state = this;
     }
+    if (oldWidget.imageGeneration != widget.imageGeneration) {
+      _contentKey = GlobalKey();
+    }
     if (oldWidget.data != widget.data) {
       _readOutline();
       // The screen listening to the controller rebuilds itself, which it
@@ -209,13 +225,6 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
 
   void _readOutline() {
     _outline = parseMarkdownDocumentOutline(widget.data);
-    _linkedImageKeys = {
-      for (final src in _outline.linkedImageSources) _imageKey(src),
-    };
-    _declaredImageSizes = {
-      for (final entry in _outline.declaredImageSizes.entries)
-        _imageKey(entry.key): entry.value,
-    };
   }
 
   void _disposeHeadingRecognizers() {
@@ -223,12 +232,6 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
       recognizer.dispose();
     }
     _headingRecognizers.clear();
-  }
-
-  /// The key the renderer's image builder sees for [src].
-  static String _imageKey(String src) {
-    final path = src.split('#').first;
-    return Uri.tryParse(path)?.toString() ?? path;
   }
 
   Future<void> _scrollToHeading(int index) async {
@@ -355,25 +358,65 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
     );
   }
 
+  /// The renderer's image builder: it sees only the `src`, so the outline
+  /// entry at the cursor says whether this image is a link and what size
+  /// its HTML asked for.
   Widget _buildImage(Uri uri, String? title, String? alt) {
     final key = uri.toString();
-    final source = resolveMarkdownImageSource(
+    final images = _outline.images;
+    final index = _imageCursor++;
+    final entry =
+        index < images.length &&
+            markdownImageBuilderKey(images[index].src) == key
+        ? images[index]
+        : null;
+    return _image(
       key,
-      documentPath: widget.documentPath,
-    );
-    final linked = _linkedImageKeys.contains(key);
-    return _MarkdownDocumentImage(
-      source: source,
-      label: (alt != null && alt.isNotEmpty && alt != 'null')
-          ? alt
-          : (title?.isNotEmpty ?? false)
-          ? title
-          : null,
-      declaredSize: _declaredImageSizes[key],
-      loadImage: widget.loadImage,
-      onOpen: linked ? null : widget.onOpenImage,
+      title: title,
+      alt: alt,
+      linked: entry?.linked ?? false,
+      declaredSize: entry?.declaredSize,
     );
   }
+
+  /// An image in a block this view lays out itself (a heading or centered
+  /// HTML), where the element is at hand.
+  Widget _buildImageElement(md.Element element, {required bool linked}) {
+    final src = element.attributes['src'];
+    final key = src == null ? null : markdownImageBuilderKey(src);
+    if (key == null) {
+      return const SizedBox.shrink();
+    }
+    final width = double.tryParse(element.attributes['width'] ?? '');
+    final height = double.tryParse(element.attributes['height'] ?? '');
+    return _image(
+      key,
+      title: element.attributes['title'],
+      alt: element.attributes['alt'],
+      linked: linked,
+      declaredSize: width == null && height == null
+          ? null
+          : (width: width, height: height),
+    );
+  }
+
+  Widget _image(
+    String src, {
+    required String? title,
+    required String? alt,
+    required bool linked,
+    required MarkdownDeclaredImageSize? declaredSize,
+  }) => _MarkdownDocumentImage(
+    source: resolveMarkdownImageSource(src, documentPath: widget.documentPath),
+    label: (alt != null && alt.isNotEmpty && alt != 'null')
+        ? alt
+        : (title?.isNotEmpty ?? false)
+        ? title
+        : null,
+    declaredSize: declaredSize,
+    loadImage: widget.loadImage,
+    onOpen: linked ? null : widget.onOpenImage,
+  );
 
   MarkdownStyleSheet _styleSheet(ThemeData theme) {
     final scheme = theme.colorScheme;
@@ -473,11 +516,13 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
     final styleSheet = _styleSheet(theme);
     // The body only re-parses when its data or style changes, and its spans
     // keep the recognizers of that parse, so they live until dispose.
-    final syntaxes = createMarkdownDocumentSyntaxes({});
+    final syntaxes = createMarkdownDocumentSyntaxes(
+      onParseStart: () => _imageCursor = 0,
+    );
     final renderer = _MarkdownInlineRenderer(
       styleSheet: styleSheet,
       hairline: theme.colorScheme.outline,
-      buildImage: _buildImage,
+      buildImage: _buildImageElement,
       onTapLink: _handleTapLink,
       recognizers: _headingRecognizers,
     );
@@ -712,7 +757,7 @@ class _MarkdownInlineRenderer {
 
   final MarkdownStyleSheet styleSheet;
   final Color hairline;
-  final Widget Function(Uri uri, String? title, String? alt) buildImage;
+  final Widget Function(md.Element image, {required bool linked}) buildImage;
   final void Function(String text, String? href, String title) onTapLink;
   final List<TapGestureRecognizer> recognizers;
 
@@ -835,16 +880,7 @@ class _MarkdownInlineRenderer {
       case 'br':
         return const TextSpan(text: '\n');
       case 'img':
-        final src = node.attributes['src'];
-        final uri = src == null ? null : Uri.tryParse(src.split('#').first);
-        if (uri == null) {
-          return const TextSpan();
-        }
-        var image = buildImage(
-          uri,
-          node.attributes['title'],
-          node.attributes['alt'],
-        );
+        var image = buildImage(node, linked: link != null);
         if (link != null) {
           image = MouseRegion(
             cursor: SystemMouseCursors.click,
@@ -958,6 +994,7 @@ class _MarkdownDocumentImageState extends State<_MarkdownDocumentImage> {
   _ImageLoadState _state = _ImageLoadState.loading;
   Uint8List? _bytes;
   bool _isSvg = false;
+  ImagePixelSize? _pixelSize;
   int _generation = 0;
 
   @override
@@ -984,28 +1021,46 @@ class _MarkdownDocumentImageState extends State<_MarkdownDocumentImage> {
       return;
     }
     _state = _ImageLoadState.loading;
-    unawaited(
-      loadImage(source).then<void>(
-        (bytes) {
-          if (!mounted || generation != _generation) {
-            return;
+    unawaited(_resolve(loadImage, source, generation));
+  }
+
+  Future<void> _resolve(
+    MarkdownDocumentImageLoader loadImage,
+    MarkdownImageSource source,
+    int generation,
+  ) async {
+    Uint8List? bytes;
+    var isSvg = false;
+    ImagePixelSize? pixelSize;
+    try {
+      bytes = await loadImage(source);
+      if (bytes != null && bytes.isNotEmpty) {
+        isSvg = looksLikeSvgBytes(bytes);
+        if (isSvg) {
+          bytes = normalizeSvgTextScale(bytes);
+        } else {
+          // A small file can declare a bitmap too big to decode; read the
+          // header first and refuse those.
+          pixelSize = await readEncodedImageSize(bytes);
+          if (pixelSize == null || boundedImageDecodeSize(pixelSize) == null) {
+            bytes = null;
           }
-          final isSvg = bytes != null && looksLikeSvgBytes(bytes);
-          setState(() {
-            _bytes = isSvg ? normalizeSvgTextScale(bytes) : bytes;
-            _isSvg = isSvg;
-            _state = bytes == null || bytes.isEmpty
-                ? _ImageLoadState.failed
-                : _ImageLoadState.loaded;
-          });
-        },
-        onError: (Object _) {
-          if (mounted && generation == _generation) {
-            setState(() => _state = _ImageLoadState.failed);
-          }
-        },
-      ),
-    );
+        }
+      }
+    } on Object {
+      bytes = null;
+    }
+    if (!mounted || generation != _generation) {
+      return;
+    }
+    setState(() {
+      _bytes = bytes;
+      _isSvg = isSvg;
+      _pixelSize = pixelSize;
+      _state = bytes == null || bytes.isEmpty
+          ? _ImageLoadState.failed
+          : _ImageLoadState.loaded;
+    });
   }
 
   void _failed() {
@@ -1035,6 +1090,10 @@ class _MarkdownDocumentImageState extends State<_MarkdownDocumentImage> {
     }
     final bytes = _bytes!;
     final dpr = MediaQuery.devicePixelRatioOf(context);
+    final pixelSize = _pixelSize;
+    final decode = pixelSize == null
+        ? null
+        : boundedImageDecodeSize(pixelSize, maxWidth: maxWidth * dpr);
     final width = declared?.width == null ? null : maxWidth;
     final height = declared?.height == null || declared?.width != null
         ? null
@@ -1054,7 +1113,8 @@ class _MarkdownDocumentImageState extends State<_MarkdownDocumentImage> {
             width: width,
             height: height,
             fit: BoxFit.contain,
-            cacheWidth: math.max(1, (maxWidth * dpr).round()),
+            cacheWidth: decode?.width ?? math.max(1, (maxWidth * dpr).round()),
+            cacheHeight: decode?.height,
             gaplessPlayback: true,
             errorBuilder: (context, error, stackTrace) {
               _failed();
@@ -1087,6 +1147,7 @@ class _MarkdownDocumentImageState extends State<_MarkdownDocumentImage> {
               bytes: bytes,
               isSvg: _isSvg,
               label: label,
+              pixelSize: _pixelSize,
             ),
           ),
           child: image,

@@ -32,6 +32,7 @@ import '../../domain/services/ssh_service.dart';
 import '../../domain/services/telemetry_service.dart';
 import '../../domain/services/terminal_theme_service.dart';
 import '../../domain/services/web_image_fetcher.dart';
+import '../widgets/bounded_image_decode.dart';
 import '../widgets/brand_empty_state.dart';
 import '../widgets/brand_error_state.dart';
 import '../widgets/brand_list_skeleton.dart';
@@ -293,6 +294,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   SftpBatchProgress? _batchProgress;
   final _markdownImageCache = _MarkdownImageCache();
   int _openEditorCount = 0;
+  // Rendered documents and Markdown editor previews open right now; the
+  // image cache empties when the last one closes.
+  int _markdownSessionCount = 0;
 
   bool get _isSelectionMode => widget.selectionConstraints != null;
 
@@ -2464,6 +2468,17 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         return;
       }
 
+      final isSvg = isSvgFileName(file.filename);
+      // A small file can declare a bitmap too big to decode in one piece.
+      final pixelSize = isSvg ? null : await readEncodedImageSize(bytes);
+      final decodeSize = pixelSize == null
+          ? null
+          : boundedImageDecodeSize(pixelSize);
+      if (pixelSize != null && decodeSize == null) {
+        _showMessage('Image is too large to preview here');
+        return;
+      }
+
       if (!mounted) {
         return;
       }
@@ -2474,7 +2489,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           builder: (context) => _RemoteImageViewerScreen(
             remotePath: remotePath,
             bytes: bytes,
-            isSvg: isSvgFileName(file.filename),
+            isSvg: isSvg,
+            decodeSize: decodeSize,
           ),
         ),
       );
@@ -2821,6 +2837,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       // Folder links in the editor's preview check this: leaving the editor
       // to open a folder would skip its unsaved-changes guard.
       _openEditorCount++;
+      final previewBuilder = _markdownPreviewBuilder(remotePath);
+      if (previewBuilder != null) {
+        _markdownSessionCount++;
+      }
       final result = await navigator.push<Object?>(
         MaterialPageRoute(
           fullscreenDialog: true,
@@ -2848,11 +2868,14 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
             terminalTheme: editorTheme,
             fontFamily: fontFamily,
             initialFontSize: initialFontSize,
-            previewBuilder: _markdownPreviewBuilder(remotePath),
+            previewBuilder: previewBuilder,
           ),
         ),
       );
       _openEditorCount--;
+      if (previewBuilder != null) {
+        _endMarkdownSession();
+      }
       controller.dispose();
       if (result != true && result is! RemoteEditorSavedCopy) {
         return false;
@@ -3882,11 +3905,15 @@ class _RemoteImageViewerScreen extends StatelessWidget {
     required this.remotePath,
     required this.bytes,
     required this.isSvg,
+    this.decodeSize,
   });
 
   final String remotePath;
   final Uint8List bytes;
   final bool isSvg;
+
+  /// Bounded decode size for a raster image.
+  final ImagePixelSize? decodeSize;
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -3914,6 +3941,8 @@ class _RemoteImageViewerScreen extends StatelessWidget {
               : Image.memory(
                   bytes,
                   fit: BoxFit.contain,
+                  cacheWidth: decodeSize?.width,
+                  cacheHeight: decodeSize?.height,
                   errorBuilder: (context, error, stackTrace) => Text(
                     'Could not render image preview',
                     style: Theme.of(context).textTheme.bodyMedium

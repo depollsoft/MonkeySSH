@@ -4,6 +4,10 @@ part of 'sftp_screen.dart';
 /// `/`-rooted link names a missing host path.
 const _markdownRepositoryRootSearchDepth = 16;
 
+/// How long one image read over SFTP may take before it gives up its load
+/// slot, so a stalled read cannot hold back the images after it.
+const _markdownImageReadTimeout = Duration(seconds: 30);
+
 /// Rendered Markdown documents: opening one, following its links, loading its
 /// images, and the editor's preview of one.
 extension _SftpScreenMarkdown on _SftpScreenState {
@@ -98,6 +102,7 @@ extension _SftpScreenMarkdown on _SftpScreenState {
     if (!mounted) {
       return;
     }
+    _markdownSessionCount++;
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         fullscreenDialog: !fromLink,
@@ -105,7 +110,12 @@ extension _SftpScreenMarkdown on _SftpScreenState {
           remotePath: remotePath,
           initialText: text,
           actions: _markdownDocumentActions,
-          reload: () => _readMarkdownText(remotePath),
+          // A refresh also reloads images: the files behind them may have
+          // changed even when the document's text has not.
+          reload: () {
+            _markdownImageCache.clear();
+            return _readMarkdownText(remotePath);
+          },
           // The size the listing reported goes stale once the file is
           // edited; the editor checks what it reads.
           edit: () => _editFromDocument(
@@ -121,7 +131,14 @@ extension _SftpScreenMarkdown on _SftpScreenState {
         ),
       ),
     );
-    if (!fromLink) {
+    _endMarkdownSession();
+  }
+
+  /// Forgets loaded images once no document or preview is left to show them.
+  void _endMarkdownSession() {
+    _markdownSessionCount--;
+    if (_markdownSessionCount <= 0) {
+      _markdownSessionCount = 0;
       _markdownImageCache.clear();
     }
   }
@@ -292,7 +309,10 @@ extension _SftpScreenMarkdown on _SftpScreenState {
       return null;
     }
     Future<Uint8List?> read(String remotePath) async {
-      final bytes = await _readFileBytes(remotePath, maxSftpPreviewBytes + 1);
+      final bytes = await withSftpOperationTimeout(
+        _readFileBytes(remotePath, maxSftpPreviewBytes + 1),
+        timeout: _markdownImageReadTimeout,
+      );
       return bytes.length > maxSftpPreviewBytes ? null : bytes;
     }
 
@@ -331,6 +351,7 @@ extension _SftpScreenMarkdown on _SftpScreenState {
       MarkdownWebImageSource(:final uri) => uri.toString(),
       MarkdownDataImageSource() => image.label ?? 'Embedded image',
     };
+    final pixelSize = image.pixelSize;
     unawaited(
       Navigator.of(context).push<void>(
         MaterialPageRoute(
@@ -339,6 +360,9 @@ extension _SftpScreenMarkdown on _SftpScreenState {
             remotePath: title,
             bytes: image.bytes,
             isSvg: image.isSvg,
+            decodeSize: pixelSize == null
+                ? null
+                : boundedImageDecodeSize(pixelSize),
           ),
         ),
       ),
@@ -365,7 +389,7 @@ class _MarkdownImageCache {
       return existing;
     }
     final generation = _generation;
-    final future = _limited(fetch).then<Uint8List?>(
+    final future = _limited(fetch, generation).then<Uint8List?>(
       (bytes) {
         if (generation != _generation) {
           return bytes;
@@ -391,11 +415,16 @@ class _MarkdownImageCache {
     return future;
   }
 
+  /// Forgets every image. Loads still waiting for a slot give up instead of
+  /// fetching for a document that is gone.
   void clear() {
     _generation++;
     _entries.clear();
     _sizes.clear();
     _retainedBytes = 0;
+    while (_waiting.isNotEmpty) {
+      _waiting.removeFirst().complete();
+    }
   }
 
   void _evict({required String keep}) {
@@ -412,8 +441,18 @@ class _MarkdownImageCache {
     }
   }
 
-  Future<Uint8List?> _limited(Future<Uint8List?> Function() fetch) async {
-    if (_activeLoads >= _maxConcurrentLoads) {
+  Future<Uint8List?> _limited(
+    Future<Uint8List?> Function() fetch,
+    int generation,
+  ) async {
+    while (true) {
+      if (generation != _generation) {
+        _wakeNext();
+        return null;
+      }
+      if (_activeLoads < _maxConcurrentLoads) {
+        break;
+      }
       final turn = Completer<void>();
       _waiting.add(turn);
       await turn.future;
@@ -423,9 +462,13 @@ class _MarkdownImageCache {
       return await fetch();
     } finally {
       _activeLoads--;
-      if (_waiting.isNotEmpty) {
-        _waiting.removeFirst().complete();
-      }
+      _wakeNext();
+    }
+  }
+
+  void _wakeNext() {
+    if (_activeLoads < _maxConcurrentLoads && _waiting.isNotEmpty) {
+      _waiting.removeFirst().complete();
     }
   }
 }

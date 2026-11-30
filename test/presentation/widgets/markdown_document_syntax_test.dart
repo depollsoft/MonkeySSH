@@ -7,11 +7,8 @@ import 'package:markdown/markdown.dart' as md;
 import 'package:monkeyssh/presentation/widgets/markdown_document_syntax.dart';
 
 /// Parses [data] the way the document view does.
-List<md.Node> _parse(
-  String data, {
-  Map<String, MarkdownDeclaredImageSize>? sizes,
-}) {
-  final syntaxes = createMarkdownDocumentSyntaxes(sizes ?? {});
+List<md.Node> _parse(String data) {
+  final syntaxes = createMarkdownDocumentSyntaxes();
   return md.Document(
     blockSyntaxes: syntaxes.block,
     inlineSyntaxes: syntaxes.inline,
@@ -39,11 +36,8 @@ String _describe(md.Node node) {
 
 /// Describes the blocks of [data], leaving out the empty text an HTML block
 /// that converts to nothing leaves behind.
-List<String> _blocks(
-  String data, {
-  Map<String, MarkdownDeclaredImageSize>? sizes,
-}) => [
-  for (final node in _parse(data, sizes: sizes))
+List<String> _blocks(String data) => [
+  for (final node in _parse(data))
     if (!(node is md.Text && node.text.isEmpty)) _describe(node),
 ];
 
@@ -162,8 +156,7 @@ Setext title
     test('an empty document has no headings', () {
       final outline = parseMarkdownDocumentOutline('');
       expect(outline.headings, isEmpty);
-      expect(outline.linkedImageSources, isEmpty);
-      expect(outline.declaredImageSizes, isEmpty);
+      expect(outline.images, isEmpty);
     });
 
     group('headingIndexForFragment', () {
@@ -211,12 +204,15 @@ See <a href="LICENSE"><img src="docs/license.svg" alt="license"></a> for terms.
   <a href="https://example.com"><img src="docs/logo.png" width="88"></a>
 </p>
 ''');
-      expect(outline.linkedImageSources, {
-        'https://img.shields.io/badge/build-passing-green.svg',
-        'docs/license.svg',
-        'docs/logo.png',
-      });
-      expect(outline.linkedImageSources, isNot(contains('docs/shot.png')));
+      expect(
+        [for (final image in outline.images) (image.src, image.linked)],
+        [
+          ('https://img.shields.io/badge/build-passing-green.svg', true),
+          ('docs/shot.png', false),
+          ('docs/license.svg', true),
+          ('docs/logo.png', true),
+        ],
+      );
     });
 
     test('records the sizes HTML images declare', () {
@@ -230,38 +226,77 @@ Inline <img src="icon.png" width="16" height="16.5"> icon, a
 <img src="half.png" width="50%"> relative one, a
 <img src="zero.png" width="0"> zero one, and ![md](plain.png).
 ''');
-      expect(outline.declaredImageSizes, {
-        'docs/logo.png': (width: 88.0, height: null),
-        'icon.png': (width: 16.0, height: 16.5),
-        'tall.png': (width: null, height: 32.0),
-      });
+      expect(
+        [for (final image in outline.images) (image.src, image.declaredSize)],
+        [
+          ('docs/logo.png', (width: 88.0, height: null)),
+          ('icon.png', (width: 16.0, height: 16.5)),
+          ('tall.png', (width: null, height: 32.0)),
+          ('half.png', null),
+          ('zero.png', null),
+          ('plain.png', null),
+        ],
+      );
+    });
+
+    test('keeps link and size per occurrence of a shared source', () {
+      final outline = parseMarkdownDocumentOutline('''
+[![logo](logo.png)](guide.md)
+
+![logo](logo.png)
+
+<img src="logo.png" width="40">
+''');
+      expect(outline.images, const [
+        MarkdownDocumentImage(src: 'logo.png', linked: true),
+        MarkdownDocumentImage(src: 'logo.png', linked: false),
+        MarkdownDocumentImage(
+          src: 'logo.png',
+          linked: false,
+          declaredSize: (width: 40.0, height: null),
+        ),
+      ]);
     });
   });
 
   group('createMarkdownDocumentSyntaxes', () {
-    test('fills the size map the caller passes', () {
-      final sizes = <String, MarkdownDeclaredImageSize>{};
-      _parse('<img src="a.png" width="10" height="20">', sizes: sizes);
-      expect(sizes, {'a.png': (width: 10.0, height: 20.0)});
+    test('puts the size an <img> declares on its element', () {
+      expect(_blocks('<img src="a.png" width="10" height="20">'), [
+        'p[img{src=a.png width=10.0 height=20.0}]',
+      ]);
+    });
+
+    test('reports each parse start before any node is built', () {
+      var starts = 0;
+      final syntaxes = createMarkdownDocumentSyntaxes(
+        onParseStart: () => starts++,
+      );
+      for (var i = 0; i < 2; i++) {
+        md.Document(
+          blockSyntaxes: syntaxes.block,
+          inlineSyntaxes: syntaxes.inline,
+          extensionSet: md.ExtensionSet.gitHubFlavored,
+          encodeHtml: false,
+        ).parseLines(['# One', '', '> quote', '', '- item']);
+      }
+      expect(starts, 2);
     });
 
     group('HTML blocks', () {
       test('a centered logo block becomes a centered paragraph', () {
-        final sizes = <String, MarkdownDeclaredImageSize>{};
         expect(
           _blocks('''
 <p align="center">
   <img src="docs/logo.png" width="88" alt="tidewater logo">
 </p>
-''', sizes: sizes),
+'''),
           [
             [
               '$markdownDocumentCenterTag[p[img{src=docs/logo.png ',
-              'alt=tidewater logo}]]',
+              'width=88.0 alt=tidewater logo}]]',
             ].join(),
           ],
         );
-        expect(sizes, {'docs/logo.png': (width: 88.0, height: null)});
       });
 
       test('a centered div keeps its heading and paragraphs', () {
@@ -393,16 +428,10 @@ Inline <!-- hidden note --> comment.
         ]);
       });
 
-      test('<img> becomes an image and records its size', () {
-        final sizes = <String, MarkdownDeclaredImageSize>{};
-        expect(
-          _blocks(
-            'Logo <img src="docs/a.png" alt="A" width="16"> here',
-            sizes: sizes,
-          ),
-          ['p["Logo ", img{src=docs/a.png alt=A}, " here"]'],
-        );
-        expect(sizes, {'docs/a.png': (width: 16.0, height: null)});
+      test('<img> becomes an image that keeps its size', () {
+        expect(_blocks('Logo <img src="docs/a.png" alt="A" width="16"> here'), [
+          'p["Logo ", img{src=docs/a.png width=16.0 alt=A}, " here"]',
+        ]);
       });
 
       test('<a> wraps its content in a link', () {
@@ -420,8 +449,8 @@ Inline <!-- hidden note --> comment.
         expect(
           parseMarkdownDocumentOutline(
             'See <a href="LICENSE"><img src="docs/license.svg"></a>.',
-          ).linkedImageSources,
-          {'docs/license.svg'},
+          ).images,
+          const [MarkdownDocumentImage(src: 'docs/license.svg', linked: true)],
         );
       });
 

@@ -56,25 +56,53 @@ class MarkdownDocumentHeading {
   String toString() => 'h$level "$text" #$slug';
 }
 
+/// One image in a parsed document.
+@immutable
+class MarkdownDocumentImage {
+  /// Creates an image entry.
+  const MarkdownDocumentImage({
+    required this.src,
+    required this.linked,
+    this.declaredSize,
+  });
+
+  /// The `src` as written.
+  final String src;
+
+  /// Whether the image sits inside a link, so tapping it follows the link
+  /// instead of opening the image.
+  final bool linked;
+
+  /// The size an HTML `<img>` asked for with `width` and `height`.
+  final MarkdownDeclaredImageSize? declaredSize;
+
+  @override
+  bool operator ==(Object other) =>
+      other is MarkdownDocumentImage &&
+      other.src == src &&
+      other.linked == linked &&
+      other.declaredSize == declaredSize;
+
+  @override
+  int get hashCode => Object.hash(src, linked, declaredSize);
+
+  @override
+  String toString() => 'img $src${linked ? ' (linked)' : ''} $declaredSize';
+}
+
 /// What the document view needs to know about a document before it renders.
 @immutable
 class MarkdownDocumentOutline {
   /// Creates an outline.
-  const MarkdownDocumentOutline({
-    required this.headings,
-    required this.linkedImageSources,
-    required this.declaredImageSizes,
-  });
+  const MarkdownDocumentOutline({required this.headings, required this.images});
 
   /// Every heading, in document order.
   final List<MarkdownDocumentHeading> headings;
 
-  /// Image sources that sit inside a link, so tapping them follows the link
-  /// instead of opening the image.
-  final Set<String> linkedImageSources;
-
-  /// Sizes HTML `<img>` tags declared, by `src`.
-  final Map<String, MarkdownDeclaredImageSize> declaredImageSizes;
+  /// Every image the renderer draws through its image builder, in document
+  /// order, so each occurrence keeps its own link and size even when two
+  /// share a `src`.
+  final List<MarkdownDocumentImage> images;
 
   /// Index of the heading [fragment] names, or null when none matches.
   int? headingIndexForFragment(String fragment) {
@@ -101,26 +129,31 @@ String slugifyMarkdownHeading(String text) => text
 
 /// Creates the parser syntaxes the document view and its outline share.
 ///
-/// [declaredImageSizes] collects the sizes `<img>` tags declare while a parse
-/// runs.
+/// [onParseStart] runs as each parse of a document begins, before any of its
+/// nodes exist, so a renderer can match images to the outline's occurrences.
 ({List<md.BlockSyntax> block, List<md.InlineSyntax> inline})
-createMarkdownDocumentSyntaxes(
-  Map<String, MarkdownDeclaredImageSize> declaredImageSizes,
-) {
-  final converter = _HtmlToMarkdown(declaredImageSizes);
+createMarkdownDocumentSyntaxes({VoidCallback? onParseStart}) {
+  const converter = _HtmlToMarkdown();
   return (
     block: [
-      _MarkdownDocumentHtmlBlockSyntax(converter),
+      if (onParseStart != null) _ParseStartSyntax(onParseStart),
+      const _MarkdownDocumentHtmlBlockSyntax(converter),
       const _MarkdownDocumentAlertSyntax(),
     ],
     inline: [_MarkdownDocumentInlineHtmlSyntax(converter)],
   );
 }
 
+/// The `src` the renderer hands its image builder for [src], or null when
+/// it skips the image. It drops a `#WxH` suffix and anything [Uri] rejects.
+String? markdownImageBuilderKey(String src) {
+  final path = src.split('#').first;
+  return Uri.tryParse(path)?.toString();
+}
+
 /// Parses [data] the way the document view does and reads its outline.
 MarkdownDocumentOutline parseMarkdownDocumentOutline(String data) {
-  final sizes = <String, MarkdownDeclaredImageSize>{};
-  final syntaxes = createMarkdownDocumentSyntaxes(sizes);
+  final syntaxes = createMarkdownDocumentSyntaxes();
   final document = md.Document(
     blockSyntaxes: syntaxes.block,
     inlineSyntaxes: syntaxes.inline,
@@ -132,7 +165,7 @@ MarkdownDocumentOutline parseMarkdownDocumentOutline(String data) {
   // GitHub's slugger: a repeated slug takes the next free numeric suffix,
   // so `Step`, `Step`, `Step 1` become `step`, `step-1`, `step-1-1`.
   final slugOccurrences = <String, int>{};
-  final linkedImages = <String>{};
+  final images = <MarkdownDocumentImage>[];
 
   void visit(md.Node node, {required bool insideLink}) {
     if (node is! md.Element) {
@@ -157,11 +190,19 @@ MarkdownDocumentOutline parseMarkdownDocumentOutline(String data) {
         ),
       );
     }
-    if (tag == 'img' && insideLink) {
-      final src = node.attributes['src'];
-      if (src != null) {
-        linkedImages.add(src);
-      }
+    final src = node.attributes['src'];
+    if (tag == 'img' && src != null && markdownImageBuilderKey(src) != null) {
+      final width = double.tryParse(node.attributes['width'] ?? '');
+      final height = double.tryParse(node.attributes['height'] ?? '');
+      images.add(
+        MarkdownDocumentImage(
+          src: src,
+          linked: insideLink,
+          declaredSize: width == null && height == null
+              ? null
+              : (width: width, height: height),
+        ),
+      );
     }
     for (final child in node.children ?? const <md.Node>[]) {
       visit(child, insideLink: insideLink || tag == 'a');
@@ -173,9 +214,33 @@ MarkdownDocumentOutline parseMarkdownDocumentOutline(String data) {
   }
   return MarkdownDocumentOutline(
     headings: List.unmodifiable(headings),
-    linkedImageSources: Set.unmodifiable(linkedImages),
-    declaredImageSizes: Map.unmodifiable(sizes),
+    images: List.unmodifiable(images),
   );
+}
+
+/// Never parses a line; it only notices that a new parse has begun. Every
+/// parse makes a new [md.Document], and its first line is offered to the
+/// syntaxes in order, this one first.
+class _ParseStartSyntax extends md.BlockSyntax {
+  _ParseStartSyntax(this._onParseStart);
+
+  final VoidCallback _onParseStart;
+  md.Document? _document;
+
+  @override
+  RegExp get pattern => RegExp('(?!)');
+
+  @override
+  bool canParse(md.BlockParser parser) {
+    if (!identical(parser.document, _document)) {
+      _document = parser.document;
+      _onParseStart();
+    }
+    return false;
+  }
+
+  @override
+  md.Node? parse(md.BlockParser parser) => null;
 }
 
 /// Renders the HTML blocks READMEs use (`<p align>`, `<img>`, `<details>`)
@@ -265,9 +330,7 @@ class _MarkdownDocumentInlineHtmlSyntax extends md.InlineSyntax {
 }
 
 class _HtmlToMarkdown {
-  _HtmlToMarkdown(this._declaredImageSizes);
-
-  final Map<String, MarkdownDeclaredImageSize> _declaredImageSizes;
+  const _HtmlToMarkdown();
 
   static const _dropped = {
     'script',
@@ -432,10 +495,13 @@ class _HtmlToMarkdown {
         }
         final width = _dimension(attributes['width']);
         final height = _dimension(attributes['height']);
-        if (width != null || height != null) {
-          _declaredImageSizes[src] = (width: width, height: height);
-        }
         final image = md.Element.empty('img')..attributes['src'] = src;
+        if (width != null) {
+          image.attributes['width'] = '$width';
+        }
+        if (height != null) {
+          image.attributes['height'] = '$height';
+        }
         final alt = attributes['alt'];
         if (alt != null && alt.isNotEmpty) {
           image.attributes['alt'] = alt;

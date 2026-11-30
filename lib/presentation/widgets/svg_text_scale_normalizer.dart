@@ -50,7 +50,9 @@ Uint8List normalizeSvgTextScale(Uint8List bytes) {
       changed = true;
     }
   }
-  for (final group in document.descendantElements.toList()) {
+  // Innermost groups first: once an inner scale is baked in, the group
+  // around it holds plain text again and can take its own scale.
+  for (final group in document.descendantElements.toList().reversed) {
     if (group.localName != 'g') {
       continue;
     }
@@ -67,8 +69,10 @@ Uint8List normalizeSvgTextScale(Uint8List bytes) {
         descendants.isEmpty ||
         descendants.any(
           (element) =>
-              element.localName != 'g' &&
-              !_textTags.contains(element.localName),
+              (element.localName != 'g' &&
+                  !_textTags.contains(element.localName)) ||
+              // A nested transform would need the scale folded into it too.
+              element.getAttribute('transform') != null,
         )) {
       continue;
     }
