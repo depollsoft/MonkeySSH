@@ -255,8 +255,8 @@ class AcpSessionManager {
 
   // Prompts that were held for a failed setup and could not run after all,
   // by session key, until that session's chat takes them back.
-  final Map<String, List<List<AcpContentBlock>>> _returnedPrompts =
-      <String, List<List<AcpContentBlock>>>{};
+  final Map<String, List<_ReturnedPrompt>> _returnedPrompts =
+      <String, List<_ReturnedPrompt>>{};
   final ValueNotifier<int> _returnedPromptsRevision = ValueNotifier<int>(0);
 
   // Concurrency slots taken by launches between their concurrency check and
@@ -1003,8 +1003,11 @@ class AcpSessionManager {
   /// Prompts queued while the session under [key] was being set up, whose
   /// setup then failed. None of them reached the agent; its chat puts them
   /// back in the composer. Each is returned once.
-  List<List<AcpContentBlock>> takeReturnedPrompts(AcpSessionKey key) =>
-      _returnedPrompts.remove(key.value) ?? const <List<AcpContentBlock>>[];
+  List<List<AcpContentBlock>> takeReturnedPrompts(AcpSessionKey key) => [
+    for (final returned
+        in _returnedPrompts.remove(key.value) ?? const <_ReturnedPrompt>[])
+      if (!returned.taken) (returned..taken = true).content,
+  ];
 
   /// Gives back prompts a chat took but could not put in its composer yet.
   void restoreReturnedPrompts(
@@ -1012,7 +1015,20 @@ class AcpSessionManager {
     List<List<AcpContentBlock>> prompts,
   ) {
     if (prompts.isEmpty || _disposed) return;
-    _returnedPrompts.putIfAbsent(key.value, () => []).insertAll(0, prompts);
+    _returnedPrompts.putIfAbsent(key.value, () => []).insertAll(0, [
+      for (final content in prompts) _ReturnedPrompt(content),
+    ]);
+  }
+
+  /// Keeps prompts handed back under [from] for the chat that now shows the
+  /// session under [to].
+  void moveReturnedPrompts(AcpSessionKey from, AcpSessionKey to) {
+    final moved = _returnedPrompts.remove(from.value);
+    if (moved == null || from == to) {
+      if (moved != null) _returnedPrompts[from.value] = moved;
+      return;
+    }
+    _returnedPrompts.putIfAbsent(to.value, () => []).insertAll(0, moved);
   }
 
   /// Sends a prompt turn on [key], snapshotting [content] atomically.
@@ -2193,13 +2209,28 @@ class AcpSessionManager {
       }
       // Nothing queued during setup reached the agent: it goes back to the
       // chat's composer, to send again once the session starts.
-      final returned = controller._takeQueuedPromptsBack();
+      final queued = controller._takeQueuedPrompts();
+      final returned = [
+        for (final prompt in queued) _ReturnedPrompt(prompt.content),
+      ];
       if (returned.isNotEmpty) {
         _returnedPrompts
           ..remove(value)
           ..[value] = returned;
         while (_returnedPrompts.length > _maxSetupFailures) {
           _returnedPrompts.remove(_returnedPrompts.keys.first);
+        }
+        for (var index = 0; index < queued.length; index++) {
+          final entry = returned[index];
+          final completer = queued[index].completer;
+          if (completer.isCompleted) continue;
+          completer.completeError(
+            AcpPromptReturnedException(() {
+              if (entry.taken) return false;
+              entry.taken = true;
+              return true;
+            }),
+          );
         }
         _returnedPromptsRevision.value++;
       }
@@ -3270,14 +3301,30 @@ class AcpPromptNotSentException implements Exception {
 }
 
 /// Raised for a prompt queued while its session was being set up, when that
-/// setup failed. It never reached the agent, and its chat puts it back in
-/// the composer ([AcpSessionManager.takeReturnedPrompts]).
+/// setup failed. It never reached the agent.
+///
+/// The composer that sent it calls [claim] and puts it back in its draft,
+/// attachments and all. One nobody claims, such as a launch's first prompt,
+/// its chat puts back as text ([AcpSessionManager.takeReturnedPrompts]).
 class AcpPromptReturnedException implements Exception {
   /// Creates a returned-prompt outcome.
-  const AcpPromptReturnedException();
+  AcpPromptReturnedException(this._claim);
+
+  final bool Function() _claim;
+
+  /// Takes the prompt back. False when the chat already took it.
+  bool claim() => _claim();
 
   @override
   String toString() => 'The prompt went back to the composer.';
+}
+
+/// A prompt handed back by a failed setup, until a composer or chat takes it.
+final class _ReturnedPrompt {
+  _ReturnedPrompt(this.content);
+
+  final List<AcpContentBlock> content;
+  bool taken = false;
 }
 
 /// Raised when the agent fails a prompt after it had started on it: tool
@@ -5976,19 +6023,16 @@ class _SessionController {
     );
   }
 
-  /// Takes the prompts still queued, none of which reached the agent, and
-  /// tells their senders they went back to the composer.
-  List<List<AcpContentBlock>> _takeQueuedPromptsBack() {
-    final held = <List<AcpContentBlock>>[];
+  /// Takes the prompts still queued, none of which reached the agent. Their
+  /// senders are answered by the caller.
+  List<_QueuedAcpPrompt> _takeQueuedPrompts() {
+    final taken = <_QueuedAcpPrompt>[];
     while (_promptQueue.isNotEmpty) {
       final queued = _promptQueue.removeFirst();
       _queuedPromptBytes -= queued.encodedBytes;
-      held.add(queued.content);
-      if (!queued.completer.isCompleted) {
-        queued.completer.completeError(const AcpPromptReturnedException());
-      }
+      taken.add(queued);
     }
-    return held;
+    return taken;
   }
 
   Future<void> disposeLocal({bool permanent = true}) async {

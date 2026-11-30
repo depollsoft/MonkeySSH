@@ -118,6 +118,14 @@ class FakeAcpSessionManager extends AcpSessionManager {
     List<List<AcpContentBlock>> prompts,
   ) => returnedPrompts.putIfAbsent(key.value, () => []).insertAll(0, prompts);
 
+  @override
+  void moveReturnedPrompts(AcpSessionKey from, AcpSessionKey to) {
+    final moved = returnedPrompts.remove(from.value);
+    if (moved != null) {
+      returnedPrompts.putIfAbsent(to.value, () => []).insertAll(0, moved);
+    }
+  }
+
   /// Answered by [setupFailure], by session key value.
   final Map<String, AcpSetupFailure> setupFailures =
       <String, AcpSetupFailure>{};

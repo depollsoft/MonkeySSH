@@ -1000,6 +1000,25 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(gatedManager.setupFailure(provisional), isNull);
       });
 
+      test('a returned prompt its composer claims is not handed back '
+          'again', () async {
+        build(failNewSession: true);
+        final launching = await launchUntilPublished();
+        final provisional = published.single;
+        final claimed = gatedManager
+            .prompt(provisional, const [AcpTextContent('mine')])
+            .then<bool>(
+              (_) => false,
+              onError: (Object error) =>
+                  error is AcpPromptReturnedException && error.claim(),
+            );
+
+        answerNewSession(provisional);
+        expect(await launching, isA<AcpSessionLaunchFailed>());
+        expect(await claimed, isTrue);
+        expect(gatedManager.takeReturnedPrompts(provisional), isEmpty);
+      });
+
       test('does not remember the setup key as the last selection', () async {
         build();
         final launching = await launchUntilPublished();

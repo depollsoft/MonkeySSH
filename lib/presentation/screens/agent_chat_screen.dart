@@ -340,7 +340,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     _openChats = ref.read(acpOpenChatsProvider)..add(_key, _isOnScreen);
     _returnedPrompts =
         ref.read(acpSessionManagerProvider).returnedPromptsRevision
-          ..addListener(_takeReturnedPrompts);
+          ..addListener(_takeReturnedPromptsLater);
     final retainedScroll = widget.initialScrollState;
     _autoScroll = retainedScroll?.autoScroll ?? true;
     _showJumpToLatest = !_autoScroll;
@@ -465,6 +465,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     _route = ModalRoute.of(context);
   }
 
+  /// Lets the composers that sent the returned prompts claim them first,
+  /// with their attachments; this chat takes the rest.
+  void _takeReturnedPromptsLater() =>
+      unawaited(Future<void>(_takeReturnedPrompts));
+
   /// Puts prompts the session could not run back in the composer, as text,
   /// so nothing typed is lost.
   void _takeReturnedPrompts() {
@@ -488,6 +493,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   /// Shows [next] in this view from now on, carrying the draft over.
   void _moveTo(AcpSessionKey next, AcpSessionState? session) {
+    // Messages handed back under the old key, and not yet in the composer,
+    // come along.
+    ref.read(acpSessionManagerProvider).moveReturnedPrompts(_key, next);
     _openChats
       ..remove(_key, _isOnScreen)
       ..add(next, _isOnScreen);
@@ -661,7 +669,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   @override
   void dispose() {
     _openChats.remove(_key, _isOnScreen);
-    _returnedPrompts.removeListener(_takeReturnedPrompts);
+    _returnedPrompts.removeListener(_takeReturnedPromptsLater);
     _composer.removeListener(_takeReturnedPrompts);
     // A server-driven window switch can remove this chat underneath its routes.
     // The navigator can be torn down in the same frame.
