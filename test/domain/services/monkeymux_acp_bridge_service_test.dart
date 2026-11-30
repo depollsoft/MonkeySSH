@@ -2965,8 +2965,8 @@ touch "$HOME/installed"
 
   test('background ingest pauses between turns', () async {
     const outputCount = 600;
-    // About 250 KiB, so at least eight 32 KiB turns and seven pauses.
-    final padding = 'x' * 400;
+    // About 1.2 MiB, so at least ten 128 KiB turns and nine pauses.
+    final padding = 'x' * 2000;
     late _TestChannel channel;
     channel = _TestChannel(
       onWrite: (value) {
@@ -3038,7 +3038,7 @@ touch "$HOME/installed"
         pauses += 1;
       }
     }
-    expect(pauses, greaterThanOrEqualTo(6));
+    expect(pauses, greaterThanOrEqualTo(8));
     expect(transport.lastDeliveredSequence, outputCount);
   });
 

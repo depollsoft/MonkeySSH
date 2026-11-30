@@ -40,6 +40,12 @@ const _backgroundWireInputTimeBudget = Duration(milliseconds: 2);
 /// Pause after each background turn, which leaves most of every frame free
 /// for the UI.
 const _backgroundWireInputPause = Duration(milliseconds: 8);
+
+/// Output per background turn. Large enough that the time budget, not this,
+/// ends a turn on a fast device: the foreground's 32 KiB with a pause after
+/// each turn would hold background ingest near 3 MiB/s, below what an agent
+/// can replay, and the bridge detaches a client its output backs up behind.
+const _backgroundWireInputByteBudget = 128 * 1024;
 final _commandHashPattern = RegExp(r'^[a-f0-9]{64}$');
 final _environmentNamePattern = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$');
 
@@ -1482,8 +1488,11 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
         final timeBudget = backgroundIngest
             ? _backgroundWireInputTimeBudget
             : _wireInputTimeBudget;
+        final byteBudget = backgroundIngest
+            ? _backgroundWireInputByteBudget
+            : _wireInputByteBudget;
         var processedBytes = 0;
-        while (processedBytes < _wireInputByteBudget) {
+        while (processedBytes < byteBudget) {
           var chunk = _activeWireInputChunk;
           if (chunk == null || _activeWireInputOffset >= chunk.length) {
             _activeWireInputChunk = null;
@@ -1506,7 +1515,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
           // Retain typed slices rather than expanding every byte into a Dart
           // int list. Scan at most one turn's budget before yielding.
           final start = _activeWireInputOffset;
-          final end = (start + _wireInputByteBudget - processedBytes).clamp(
+          final end = (start + byteBudget - processedBytes).clamp(
             start,
             chunk.length,
           );
