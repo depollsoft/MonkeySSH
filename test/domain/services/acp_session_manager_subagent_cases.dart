@@ -445,5 +445,38 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
       expect(state.childStates['child']?.status, 'running');
       expect(state.childStates['child']?.canCancel, isTrue);
     });
+
+    test('a subagent announced with the session/new response keeps its live '
+        'state', () async {
+      final (:manager, connector: _, wire: _) = build(
+        onRequest: (transport, id, method, params) {
+          if (method != 'session/new') return false;
+          // The response and the child's announcement share one read.
+          transport
+            ..push({
+              'jsonrpc': '2.0',
+              'id': id,
+              'result': {'sessionId': 'early-session'},
+            })
+            ..notify('session/update', {
+              'sessionId': 'early-session',
+              'update': {
+                'sessionUpdate': 'subagent_update',
+                'sessionId': 'child',
+                'title': 'probe subagent',
+                'capabilities': {'cancel': <String, Object?>{}},
+                'state': {'state': 'running'},
+              },
+            });
+          return true;
+        },
+      );
+      final key = await start(manager);
+      await _pump();
+      expect(key.acpSessionId, 'early-session');
+      final state = manager.state.byKeyValue(key.value)!;
+      expect(state.childStates['child']?.status, 'running');
+      expect(state.childStates['child']?.canCancel, isTrue);
+    });
   });
 }

@@ -3036,7 +3036,27 @@ class _SessionController {
   }
 
   /// Acquires a lease on [target], making it this controller's attachment.
+  ///
+  /// A different attachment starts with fresh liveness. Resetting here, before
+  /// any of its notifications (including the bridge's attach snapshot of
+  /// children that are still running, or updates read with `session/new`),
+  /// means session setup never has to clear what it just confirmed.
   void _acquireLease(_BridgeAttachment target) {
+    if (!identical(_liveActivityAttachment, target)) {
+      // The first lease is taken before any state exists.
+      final previous = _liveActivityAttachment;
+      _liveActivityAttachment = target;
+      if (previous != null &&
+          (_state.childStates.isNotEmpty ||
+              _state.liveTools.isNotEmpty ||
+              _state.promptSuggestions.isNotEmpty)) {
+        _state = _state.copyWith(
+          childStates: const {},
+          liveTools: const {},
+          promptSuggestions: const <AcpPromptSuggestion>[],
+        );
+      }
+    }
     attachment = target;
     target.retain();
     _holdsAttachment = true;
@@ -3249,8 +3269,8 @@ class _SessionController {
     AcpInitializeResult init,
     AcpAuthenticationChooser? chooseAuthentication,
   ) async {
-    // A new attachment's liveness was reset when its notifications were
-    // subscribed (see _subscribeSessionNotifications), so the bridge's attach
+    // A new attachment's liveness was reset when it was acquired (see
+    // _acquireLease), so the bridge's attach
     // snapshot of still-running children survives this setup. Suggestions
     // describe the conversation before the reload; the agent sends fresh ones.
     if (existingSessionId != null && _state.promptSuggestions.isNotEmpty) {
@@ -3907,23 +3927,6 @@ class _SessionController {
   }
 
   void _subscribeSessionNotifications() {
-    // A new attachment starts with fresh liveness. Clearing here, before its
-    // first notification, keeps the bridge's attach snapshot of children that
-    // are still running; session setup must not clear it afterwards.
-    if (!identical(_liveActivityAttachment, attachment)) {
-      _liveActivityAttachment = attachment;
-      if (_state.childStates.isNotEmpty ||
-          _state.liveTools.isNotEmpty ||
-          _state.promptSuggestions.isNotEmpty) {
-        _update(
-          (s) => s.copyWith(
-            childStates: const {},
-            liveTools: const {},
-            promptSuggestions: const <AcpPromptSuggestion>[],
-          ),
-        );
-      }
-    }
     _updatesSub?.cancel();
     _mcpUiToolEventsSub?.cancel();
     _updatesSub = attachment.notifications
