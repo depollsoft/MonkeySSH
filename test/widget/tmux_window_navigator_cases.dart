@@ -979,6 +979,104 @@ void registerTmuxWindowNavigatorTests() {
         expect(await tester.runAsync(backgroundPixels), before);
       });
 
+      // MonkeyMux renumbers its windows when one closes, and a window_updated
+      // computed before the renumber can arrive after the new window list, so
+      // two windows briefly report the same index. Rows keyed by index then
+      // collided. Release builds skip the duplicate-key check, and Flutter
+      // left one row orphaned in the list, still painting but no longer
+      // updated. After the bar next moved, that row's ink well rebuilt against
+      // an unmounted MediaQuery and threw, and its error box filled the list
+      // with grey.
+      const renumberedWindows = [
+        TmuxWindow(index: 0, id: '@1', name: 'shell', isActive: true),
+        TmuxWindow(index: 1, id: '@3', name: 'build', isActive: false),
+        TmuxWindow(index: 2, id: '@4', name: 'logs', isActive: false),
+      ];
+      // The update for @3 that was sent before @2 closed moved it to index 2.
+      const staleBuildSnapshot = TmuxWindowSnapshotEvent(
+        TmuxWindow(index: 2, id: '@3', name: 'build (stale)', isActive: false),
+      );
+
+      testWidgets('bar keeps both windows that briefly share an index', (
+        tester,
+      ) async {
+        final events = StreamController<TmuxWindowChangeEvent>();
+        addTearDown(events.close);
+        when(() => tmuxService.listWindows(session, 'main'))
+            .thenAnswer((_) async => renumberedWindows);
+        when(() => tmuxService.watchWindowChanges(session, any()))
+            .thenAnswer((_) => events.stream);
+        when(() => tmuxService.prefetchInstalledAgentTools(session))
+            .thenAnswer((_) async {});
+        final database = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(database.close);
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              databaseProvider.overrideWithValue(database),
+              tmuxServiceProvider.overrideWithValue(tmuxService),
+              localNotificationServiceProvider.overrideWithValue(
+                _RecordingNotifications(),
+              ),
+              hostNotificationPrefsProvider.overrideWith(
+                (ref, hostId) => Stream.value(const HostNotificationPrefs()),
+              ),
+              agentLaunchPresetServiceProvider.overrideWithValue(presetService),
+            ],
+            child: MaterialApp(
+              home: Scaffold(
+                body: Consumer(
+                  builder: (context, ref, _) => buildTmuxExpandableBarTestHost(
+                    ref: ref,
+                    session: session,
+                    remoteMultiplexerService: tmuxService,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(MuxWindowRow), findsNWidgets(3));
+
+        events.add(staleBuildSnapshot);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(tester.takeException(), isNull);
+        expect(find.byType(MuxWindowRow), findsNWidgets(3));
+        expect(find.text('build (stale)'), findsOneWidget);
+        expect(find.text('logs'), findsOneWidget);
+
+        events.add(const TmuxWindowListEvent(renumberedWindows));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(tester.takeException(), isNull);
+        expect(find.byType(MuxWindowRow), findsNWidgets(3));
+      });
+
+      testWidgets('navigator keeps both windows that briefly share an index', (
+        tester,
+      ) async {
+        final events = StreamController<TmuxWindowChangeEvent>();
+        addTearDown(events.close);
+        when(() => tmuxService.listWindows(session, 'main'))
+            .thenAnswer((_) async => renumberedWindows);
+        when(() => tmuxService.watchWindowChanges(session, 'main'))
+            .thenAnswer((_) => events.stream);
+        await pumpNavigatorHost(tester, tmuxSessionName: 'main');
+        await tester.tap(find.text('Open'));
+        await tester.pumpAndSettle();
+        expect(find.byType(MuxWindowRow), findsNWidgets(3));
+
+        events.add(staleBuildSnapshot);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(tester.takeException(), isNull);
+        expect(find.byType(MuxWindowRow), findsNWidgets(3));
+        expect(find.text('build (stale)'), findsOneWidget);
+        expect(find.text('logs'), findsOneWidget);
+      });
+
       for (final delayedMethod in ['requestPermissions', 'show']) {
         for (final retirement in [
           'activation',
