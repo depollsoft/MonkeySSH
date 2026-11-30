@@ -81,6 +81,7 @@ import '../widgets/acp_mcp_app_card.dart';
 import '../widgets/acp_message_thread.dart';
 import '../widgets/acp_ongoing_activity_bar.dart';
 import '../widgets/acp_permission_surface.dart';
+import '../widgets/acp_rename_session_dialog.dart';
 import '../widgets/acp_resource_text_sheet.dart';
 import '../widgets/acp_session_presentation.dart';
 import '../widgets/acp_session_switcher.dart';
@@ -2471,6 +2472,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               title: Text('Resume another session'),
             ),
           ),
+        if (session.isLive && sessionCaps.title)
+          const PopupMenuItem(
+            value: _ChatAction.rename,
+            child: ListTile(
+              leading: Icon(Icons.drive_file_rename_outline),
+              title: Text('Rename session'),
+            ),
+          ),
         if (sessionCaps.fork)
           const PopupMenuItem(
             value: _ChatAction.fork,
@@ -2557,6 +2566,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           if (mounted) _leaveChat();
         case _ChatAction.fork:
           await _fork();
+        case _ChatAction.rename:
+          await _renameSession(session);
         case _ChatAction.resume:
           await _resumeStoredSession();
         case _ChatAction.export:
@@ -2586,6 +2597,19 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         ),
       );
     }
+  }
+
+  /// Asks for a new name and stores it with the agent, which may tidy it.
+  Future<void> _renameSession(AcpSessionState session) async {
+    final name = await showAcpRenameSessionDialog(
+      context,
+      currentTitle: session.title,
+    );
+    if (name == null || !mounted) return;
+    final error = await ref
+        .read(acpSessionManagerProvider)
+        .renameSession(_key, name);
+    if (error != null) _showSnack(error.message);
   }
 
   /// Forks the current session, resolving a free-tier concurrency block with
@@ -2672,6 +2696,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       toolName: toolName,
       title: 'Resume $toolName session',
       currentSessionId: _key.acpSessionId,
+      querySessionStatus: session.capabilities.session.status
+          ? (id) => manager.sessionStatus(
+              hostId: _key.hostId,
+              bridgeId: _key.bridgeId,
+              acpSessionId: id,
+            )
+          : null,
       loadSessions: (maxSessions) => loadResumableAcpSessions(
         manager: manager,
         key: _key,
@@ -3380,6 +3411,7 @@ enum _ChatAction {
   detach,
   stop,
   fork,
+  rename,
   resume,
   export,
   delete,

@@ -99,6 +99,7 @@ class AcpConfigOptionControls extends StatefulWidget {
     this.onSetMode,
     this.onSetModel,
     this.enabled = true,
+    this.embedded = false,
   });
 
   /// The generic configuration options advertised by the session.
@@ -121,6 +122,11 @@ class AcpConfigOptionControls extends StatefulWidget {
 
   /// Whether the controls accept input.
   final bool enabled;
+
+  /// Lays the controls out inside a form that has its own heading, padding
+  /// and scrolling: no "Session settings" title, safe area or scroll view,
+  /// and rows aligned with the form's edges.
+  final bool embedded;
 
   @override
   State<AcpConfigOptionControls> createState() =>
@@ -195,16 +201,19 @@ class _AcpConfigOptionControlsState extends State<AcpConfigOptionControls> {
         return a.compareTo(b);
       });
 
+    final embedded = widget.embedded;
+    final edge = embedded ? 0.0 : FluttyTheme.spacingMd;
     final children = <Widget>[
-      Padding(
-        padding: const EdgeInsets.fromLTRB(
-          FluttyTheme.spacingMd,
-          FluttyTheme.spacingSm,
-          FluttyTheme.spacingMd,
-          FluttyTheme.spacingSm,
+      if (!embedded)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(
+            FluttyTheme.spacingMd,
+            FluttyTheme.spacingSm,
+            FluttyTheme.spacingMd,
+            FluttyTheme.spacingSm,
+          ),
+          child: Text('Session settings', style: theme.textTheme.titleMedium),
         ),
-        child: Text('Session settings', style: theme.textTheme.titleMedium),
-      ),
     ];
     if (categories.isEmpty) {
       children.add(
@@ -220,37 +229,46 @@ class _AcpConfigOptionControlsState extends State<AcpConfigOptionControls> {
       );
     }
     for (final category in categories) {
-      children
-        ..add(
+      final tiles = grouped[category]!;
+      final label = _categoryLabel(category);
+      // A compact form drops a heading that only repeats its one setting's
+      // name, such as "Model" above "Model".
+      final repeatsName =
+          embedded &&
+          tiles.length == 1 &&
+          widget.options
+              .where((option) => _categoryOf(option) == category)
+              .any(
+                (option) =>
+                    option.name.trim().toLowerCase() == label.toLowerCase(),
+              );
+      if (!repeatsName) {
+        children.add(
           Padding(
-            padding: const EdgeInsets.fromLTRB(
-              FluttyTheme.spacingMd,
-              FluttyTheme.spacingSm,
-              FluttyTheme.spacingMd,
-              0,
-            ),
+            padding: EdgeInsets.fromLTRB(edge, FluttyTheme.spacingSm, edge, 0),
             child: Text(
-              _categoryLabel(category),
+              label,
               style: theme.textTheme.labelMedium?.copyWith(
                 color: theme.colorScheme.onSurfaceVariant,
               ),
             ),
           ),
-        )
-        ..addAll(grouped[category]!);
+        );
+      }
+      children.addAll(tiles);
     }
 
-    return SafeArea(
-      top: false,
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: children,
-        ),
-      ),
+    final column = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: children,
     );
+    if (embedded) return column;
+    return SafeArea(top: false, child: SingleChildScrollView(child: column));
   }
+
+  EdgeInsetsGeometry? get _tilePadding =>
+      widget.embedded ? EdgeInsets.zero : null;
 
   String _categoryLabel(String category) => switch (category) {
     'model' => 'Model',
@@ -277,6 +295,7 @@ class _AcpConfigOptionControlsState extends State<AcpConfigOptionControls> {
       case AcpUnknownConfigOption():
         return ListTile(
           enabled: false,
+          contentPadding: _tilePadding,
           title: Text(option.name.isEmpty ? option.id : option.name),
           subtitle: const Text('Unsupported setting'),
           trailing: const Icon(Icons.help_outline),
@@ -323,6 +342,7 @@ class _AcpConfigOptionControlsState extends State<AcpConfigOptionControls> {
         .firstOrNull;
     return ListTile(
       enabled: widget.enabled && !pending,
+      contentPadding: _tilePadding,
       title: Text(name.isEmpty ? id : name),
       subtitle: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -369,6 +389,7 @@ class _AcpConfigOptionControlsState extends State<AcpConfigOptionControls> {
     final error = _errors[option.id];
     return SwitchListTile(
       value: option.currentValue,
+      contentPadding: _tilePadding,
       title: Text(option.name.isEmpty ? option.id : option.name),
       subtitle: (option.description != null || error != null)
           ? Column(

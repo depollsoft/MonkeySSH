@@ -10,6 +10,7 @@ import '../models/acp_authentication.dart';
 import '../models/acp_client_capabilities.dart' as cap;
 import '../models/acp_content.dart';
 import '../models/acp_elicitation.dart';
+import '../models/acp_initial_config_options.dart';
 import '../models/acp_json.dart';
 import '../models/acp_mcp_server.dart';
 import '../models/acp_protocol.dart';
@@ -1145,6 +1146,19 @@ class AcpSessionManager {
     return controller.logout();
   }
 
+  /// Retitles [key]'s session through unstable `session/set_title`, when the
+  /// agent advertises `sessionCapabilities.title`.
+  ///
+  /// The title the agent stored (it may normalize it) becomes the session's
+  /// title and is saved with its recent-session record, as a
+  /// `session_info_update` title is. Returns a safe error instead of
+  /// throwing.
+  Future<AcpSessionError?> renameSession(AcpSessionKey key, String title) {
+    final controller = _controllers[key.value];
+    if (controller == null) return Future.value(_untrackedSessionError);
+    return controller.rename(title);
+  }
+
   /// Detaches locally from [key] while leaving the remote bridge running.
   Future<void> detachSession(AcpSessionKey key) =>
       _serialize(() => _requireController(key).detach());
@@ -1266,6 +1280,109 @@ class AcpSessionManager {
   }
 
   static const _maxStoredSessionPages = 8;
+
+  /// A live, ready session matching [matches] whose agent advertises the
+  /// session capability [advertises], for read-only requests on its client.
+  _SessionController? _readyController(
+    bool Function(AcpSessionKey key) matches,
+    bool Function(AcpSessionCapabilities capabilities) advertises,
+  ) {
+    for (final candidate in _controllers.values) {
+      final state = candidate.state;
+      final capabilities =
+          candidate.attachment.initialization?.agentCapabilities.session;
+      if (matches(state.key) &&
+          state.isLive &&
+          state.status == AcpConnectionStatus.ready &&
+          !candidate.isHeldElsewhere &&
+          !candidate.attachment.isTerminated &&
+          capabilities != null &&
+          advertises(capabilities)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  /// Asks the agent on [bridgeId] whether it holds [acpSessionId] in memory
+  /// (unstable `session/status`, which has no side effects).
+  ///
+  /// Only an agent this app is attached to and that advertises
+  /// `sessionCapabilities.status` is asked. `null` means it could not be
+  /// asked or did not answer, including `-32002` for a session it does not
+  /// know; none of those reads as open.
+  Future<AcpSessionStatus?> sessionStatus({
+    required int hostId,
+    required String bridgeId,
+    required String acpSessionId,
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    final controller = _readyController(
+      (key) => key.hostId == hostId && key.bridgeId == bridgeId,
+      (session) => session.status,
+    );
+    if (controller == null || acpSessionId.isEmpty) return null;
+    try {
+      return await controller.attachment.client.sessionStatus(
+        acpSessionId,
+        timeout: timeout,
+      );
+    } on Object catch (error) {
+      _diagnostics.info(
+        'acp.manager',
+        'session_status_failed',
+        fields: {
+          'errorType': error.runtimeType,
+          if (error is AcpRemoteException) 'errorCode': error.code,
+        },
+      );
+      return null;
+    }
+  }
+
+  /// Reads the config options a new [providerId] session in [cwd] would
+  /// start with (unstable `session/options`), from an agent of that provider
+  /// this app already runs on [hostId].
+  ///
+  /// Returns `null` without a request when no such agent is attached and
+  /// ready, or it does not advertise `sessionCapabilities.options`. A new
+  /// session starts its own agent, which can answer differently; compare its
+  /// setup response with what was sent. Some agents start a runtime to
+  /// answer, so call this once per new-session screen, never on a timer.
+  ///
+  /// Throws when the agent fails or does not answer in time.
+  Future<AcpSessionOptions?> newSessionOptions({
+    required int hostId,
+    required String providerId,
+    required String cwd,
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    final controller = _readyController(
+      (key) => key.hostId == hostId && key.providerId == providerId,
+      (session) => session.options,
+    );
+    if (controller == null) return null;
+    final workingDirectory = await _resolveWorkingDirectory(hostId, cwd);
+    final resolved = workingDirectory.value;
+    if (resolved == null) {
+      throw const AcpWorkingDirectoryException();
+    }
+    final startedAt = _clock();
+    final options = await controller.attachment.client.sessionOptions(
+      cwd: resolved,
+      timeout: timeout,
+    );
+    _diagnostics.info(
+      'acp.manager',
+      'session_options_read',
+      fields: {
+        'hostId': hostId,
+        'optionCount': options.configOptions.length,
+        'durationMs': _clock().difference(startedAt).inMilliseconds,
+      },
+    );
+    return options;
+  }
 
   /// Replaces [key]'s conversation with stored session [acpSessionId], on the
   /// same bridge and agent process.
@@ -2140,6 +2257,8 @@ class AcpSessionManager {
         mcpServerIds: selectedIds,
         mcpServers: selectedServers,
         additionalDirectories: directories,
+        initialConfigOptions:
+            options?.initialConfigOptions ?? const <String, Object>{},
       ),
     );
   }
@@ -3205,6 +3324,71 @@ class _SessionController {
     }
   }
 
+  /// Sends `session/set_title` when the agent advertised
+  /// `sessionCapabilities.title`, then shows and saves the stored title.
+  Future<AcpSessionError?> rename(String title) async {
+    if (!(_knownInitialization?.agentCapabilities.session.title ?? false)) {
+      return const AcpSessionError(
+        kind: AcpSessionErrorKind.unsupportedCapability,
+        message: 'This agent does not support renaming sessions.',
+      );
+    }
+    final requested = title.trim();
+    if (requested.isEmpty) {
+      return const AcpSessionError(
+        kind: AcpSessionErrorKind.unknown,
+        message: 'Enter a name for this session.',
+      );
+    }
+    if (_disposed || !_holdsAttachment) {
+      return const AcpSessionError(
+        kind: AcpSessionErrorKind.transport,
+        message: 'The agent connection closed.',
+        retryable: true,
+      );
+    }
+    try {
+      final stored = await attachment.client.setSessionTitle(
+        _key.acpSessionId,
+        requested,
+      );
+      if (_disposed) return null;
+      final shown = stored.trim().isEmpty ? requested : stored;
+      _update((s) => s.copyWith(title: shown));
+      _diagnostics.info('acp.session', 'title_set');
+      await _manager._recordRecent(_state);
+      return null;
+    } on Object catch (error) {
+      _diagnostics.warning(
+        'acp.session',
+        'title_set_failed',
+        fields: {
+          'errorType': error.runtimeType,
+          if (error is AcpRemoteException) 'errorCode': error.code,
+        },
+      );
+      return _mapClientError(error);
+    }
+  }
+
+  /// Tells the user which of the [sent] picks the new session did not take,
+  /// by comparing them with its setup [result].
+  void _noteIgnoredInitialConfigOptions(
+    Map<String, Object> sent,
+    AcpSessionSetupResult result,
+  ) {
+    if (sent.isEmpty) return;
+    final ignored = acpIgnoredInitialConfigOptions(sent, result.configOptions);
+    _diagnostics.info(
+      'acp.session',
+      'initial_config_options_applied',
+      fields: {'sentCount': sent.length, 'ignoredCount': ignored.length},
+    );
+    final notice = acpIgnoredInitialConfigNotice(ignored, result.configOptions);
+    if (notice == null) return;
+    _applyWorkspaceNotice([?_workspaceNotice, notice].join(' '));
+  }
+
   Future<String> _establishSession(
     String? existingSessionId,
     AcpInitializeResult init,
@@ -3214,13 +3398,18 @@ class _SessionController {
     try {
       if (existingSessionId == null) {
         final sessionNew = Stopwatch()..start();
+        final picks = _workspace.initialConfigOptions;
         final result = await attachment.client.newSession(
           cwd: _cwd,
           mcpServers: workspace.mcpServers,
           instructions: workspace.instructions,
           additionalDirectories: workspace.additionalDirectories,
+          initialConfigOptions: caps.session.options
+              ? picks
+              : const <String, Object>{},
         );
         _applySetupResult(result);
+        _noteIgnoredInitialConfigOptions(picks, result);
         _diagnostics.info(
           'acp.session',
           'new_session_complete',
@@ -5439,6 +5628,7 @@ final class _ResolvedWorkspace {
     this.mcpServerIds = const <String>[],
     this.mcpServers = const <AcpMcpServerConfig>[],
     this.additionalDirectories = const <String>[],
+    this.initialConfigOptions = const <String, Object>{},
   });
 
   /// Selected server ids to persist, or `null` when defaults are unresolved.
@@ -5446,6 +5636,9 @@ final class _ResolvedWorkspace {
   final List<String>? mcpServerIds;
   final List<AcpMcpServerConfig> mcpServers;
   final List<String> additionalDirectories;
+
+  /// Picks sent only on `session/new`, never persisted or re-sent.
+  final Map<String, Object> initialConfigOptions;
 
   AcpSessionWorkspaceOptions get options => AcpSessionWorkspaceOptions(
     mcpServerIds: mcpServerIds,

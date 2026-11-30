@@ -530,6 +530,64 @@ class FakeAcpSessionManager extends AcpSessionManager {
     return null;
   }
 
+  /// `(key value, title)` of each [renameSession] call.
+  final List<(String, String)> renames = <(String, String)>[];
+
+  /// Error returned by [renameSession]; `null` succeeds with the title.
+  AcpSessionError? renameError;
+
+  @override
+  Future<AcpSessionError?> renameSession(
+    AcpSessionKey key,
+    String title,
+  ) async {
+    renames.add((key.value, title));
+    return renameError;
+  }
+
+  /// Answers for [sessionStatus], by ACP session id; others are `null`.
+  Map<String, AcpSessionStatus> sessionStatuses = <String, AcpSessionStatus>{};
+
+  /// `(bridgeId, acpSessionId)` of each [sessionStatus] call.
+  final List<(String, String)> sessionStatusQueries = <(String, String)>[];
+
+  @override
+  Future<AcpSessionStatus?> sessionStatus({
+    required int hostId,
+    required String bridgeId,
+    required String acpSessionId,
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    sessionStatusQueries.add((bridgeId, acpSessionId));
+    return sessionStatuses[acpSessionId];
+  }
+
+  /// Answer of [newSessionOptions]; `null` means no running agent can say.
+  AcpSessionOptions? newSessionOptionsResult;
+
+  /// When set, [newSessionOptions] fails with it.
+  Exception? newSessionOptionsError;
+
+  /// `(hostId, providerId, cwd)` of each [newSessionOptions] call.
+  final List<({int hostId, String providerId, String cwd})>
+  newSessionOptionsQueries = [];
+
+  @override
+  Future<AcpSessionOptions?> newSessionOptions({
+    required int hostId,
+    required String providerId,
+    required String cwd,
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    newSessionOptionsQueries.add((
+      hostId: hostId,
+      providerId: providerId,
+      cwd: cwd,
+    ));
+    if (newSessionOptionsError case final error?) throw error;
+    return newSessionOptionsResult;
+  }
+
   @override
   Future<void> dispose() async {
     await _emitter.close();
