@@ -2,24 +2,27 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/acp_fork_points.dart';
 import '../models/acp_timeline.dart';
-import 'terminal_menu_style.dart';
 
 /// One fork action offered on a transcript row.
 typedef AcpForkAction = ({AcpForkPoint point, String label});
 
-/// What the actions menu of one transcript row offers.
+/// What the corner of one transcript row shows.
 @immutable
-final class AcpEntryMenu {
-  /// Creates a menu description.
-  const AcpEntryMenu({
+final class AcpEntryCorner {
+  /// Creates a corner description.
+  const AcpEntryCorner({
     this.time,
+    this.sent = false,
     this.copyText,
     this.copyLabel = 'Message',
-    this.forks = const [],
+    this.fork,
   });
 
   /// When the entry was sent or started arriving, if this client saw it live.
   final DateTime? time;
+
+  /// Whether the user sent the entry, as opposed to receiving it.
+  final bool sent;
 
   /// The text Copy puts on the clipboard, if the entry has any.
   final String? copyText;
@@ -27,15 +30,15 @@ final class AcpEntryMenu {
   /// What [copyText] is called in the copy confirmation.
   final String copyLabel;
 
-  /// Fork points at this row.
-  final List<AcpForkAction> forks;
+  /// The fork point the rewind icon forks at.
+  final AcpForkAction? fork;
 
-  /// Whether the menu would offer nothing.
-  bool get isEmpty => time == null && copyText == null && forks.isEmpty;
+  /// Whether the corner would show nothing.
+  bool get isEmpty => time == null && copyText == null && fork == null;
 }
 
-/// The actions a transcript offers on its entries: copying their text, the
-/// time they were sent or started, and forking at their session cursors.
+/// The actions a transcript offers in its entries' corners: the time they
+/// were sent or started, copying their text, and forking at a session cursor.
 @immutable
 final class AcpEntryActions {
   /// Creates entry actions.
@@ -49,30 +52,31 @@ final class AcpEntryActions {
   /// Fork points by [AcpTimelineEntry.id].
   final Map<String, List<AcpForkPoint>> forkPoints;
 
-  /// Forks at the chosen point; null offers no fork items.
+  /// Forks at the chosen point; null offers no rewind icon.
   final ValueChanged<AcpForkPoint>? onFork;
 
   /// Puts text on the clipboard and confirms it under [label]; null offers
-  /// no Copy item. The text is the user's or agent's content: never log it.
+  /// no Copy icon. The text is the user's or agent's content: never log it.
   final void Function(String text, String label)? onCopy;
 
-  /// The current time, for labels such as "Today".
+  /// The current time, for labels such as "Yesterday".
   final DateTime Function() now;
 
-  /// The menu for a row that shows [entries]: one entry, or a run of grouped
-  /// tool calls. A run only offers the fork points at its two ends, since a
-  /// point between two of its tool calls has no row of its own to sit on.
+  /// The corner for a row that shows [entries]: one entry, or a run of
+  /// grouped tool calls.
   ///
-  /// Tool calls offer no Copy here: their cards already copy their output or
-  /// code, and a second, different copy would only confuse.
-  AcpEntryMenu menuFor(List<AcpTimelineEntry> entries) {
-    if (entries.isEmpty) return const AcpEntryMenu();
+  /// Tool calls show neither a time, since their cards show a duration, nor
+  /// Copy, since their cards copy their own output or code. A run only forks
+  /// at its two ends, since a point between two of its tool calls has no row
+  /// of its own to sit on. One fork point is offered: before the user's own
+  /// message, after anything else, or whichever side exists.
+  AcpEntryCorner cornerFor(List<AcpTimelineEntry> entries) {
+    if (entries.isEmpty) return const AcpEntryCorner();
     final first = entries.first;
     final time = switch (first) {
       AcpUserPromptEntry(:final startedAt) ||
       AcpAssistantMessageEntry(:final startedAt) ||
       AcpThoughtEntry(:final startedAt) => startedAt,
-      AcpToolCallEntry(:final toolCall) => toolCall.startedAt,
       _ => null,
     };
     final (String? text, String label) = entries.length > 1 || onCopy == null
@@ -97,38 +101,41 @@ final class AcpEntryActions {
             ),
             _ => (null, 'Message'),
           };
-    return AcpEntryMenu(
+    return AcpEntryCorner(
       time: time,
+      sent: first is AcpUserPromptEntry,
       copyText: text,
       copyLabel: label,
-      forks: onFork == null ? const [] : _forks(entries),
+      fork: onFork == null ? null : _fork(entries),
     );
   }
 
-  List<AcpForkAction> _forks(List<AcpTimelineEntry> entries) {
-    if (forkPoints.isEmpty) return const [];
-    if (entries.length == 1) {
-      return [
-        for (final point
-            in forkPoints[entries.single.id] ?? const <AcpForkPoint>[])
-          (point: point, label: point.label),
-      ];
+  AcpForkAction? _fork(List<AcpTimelineEntry> entries) {
+    if (forkPoints.isEmpty) return null;
+    AcpForkPoint? side(String id, AcpForkSide side) =>
+        forkPoints[id]?.where((point) => point.side == side).lastOrNull;
+    if (entries.length > 1) {
+      final after = side(entries.last.id, AcpForkSide.after);
+      final before = side(entries.first.id, AcpForkSide.before);
+      return after != null
+          ? (point: after, label: 'Fork after these tool calls')
+          : before != null
+          ? (point: before, label: 'Fork before these tool calls')
+          : null;
     }
-    return [
-      for (final point
-          in forkPoints[entries.first.id] ?? const <AcpForkPoint>[])
-        if (point.side == AcpForkSide.before)
-          (point: point, label: 'Fork before these tool calls'),
-      for (final point in forkPoints[entries.last.id] ?? const <AcpForkPoint>[])
-        if (point.side == AcpForkSide.after)
-          (point: point, label: 'Fork after these tool calls'),
-    ];
+    final id = entries.single.id;
+    final before = side(id, AcpForkSide.before);
+    final after = side(id, AcpForkSide.after);
+    final point = entries.single is AcpUserPromptEntry
+        ? before ?? after
+        : after ?? before;
+    return point == null ? null : (point: point, label: point.label);
   }
 
   static String? _nonBlank(String text) => text.trim().isEmpty ? null : text;
 }
 
-/// A short time for an entry's menu: "Today 9:42 PM", "Yesterday 9:42 PM",
+/// A short time for an entry: "9:42 PM" today, "Yesterday 9:42 PM",
 /// "Nov 28, 9:42 PM", or with the year once it is not the current one.
 String acpEntryTimeLabel(
   BuildContext context,
@@ -149,7 +156,7 @@ String acpEntryTimeLabel(
     today.month,
     today.day,
   ).difference(DateTime.utc(local.year, local.month, local.day)).inDays;
-  if (days == 0) return 'Today $clock';
+  if (days == 0) return clock;
   if (days == 1) return 'Yesterday $clock';
   final date = local.year == today.year
       ? localizations.formatShortMonthDay(local)
@@ -157,132 +164,105 @@ String acpEntryTimeLabel(
   return '$date, $clock';
 }
 
-/// Shows [child], with a small actions button under it when [menu] offers
-/// anything: the entry's time as a muted first line, Copy, and fork points.
-class AcpEntryActionsRow extends StatelessWidget {
-  /// Creates the row.
-  const AcpEntryActionsRow({
-    required this.menu,
+/// The time, Copy and rewind icons shown in an entry's bottom-trailing
+/// corner: small and muted, so a corner under every message stays quiet.
+class AcpEntryCornerActions extends StatelessWidget {
+  /// Creates the corner actions.
+  const AcpEntryCornerActions({
+    required this.corner,
     required this.actions,
-    required this.child,
     super.key,
-    this.alignEnd = false,
   });
 
-  /// What the menu offers for this row.
-  final AcpEntryMenu menu;
+  /// What the corner shows.
+  final AcpEntryCorner corner;
 
-  /// The handlers the menu items call.
+  /// The handlers the icons call.
   final AcpEntryActions actions;
-
-  /// The transcript row the actions belong to.
-  final Widget child;
-
-  /// Puts the button under the trailing edge, as for the user's own message.
-  final bool alignEnd;
-
-  @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      child,
-      if (!menu.isEmpty)
-        Align(
-          alignment: alignEnd
-              ? AlignmentDirectional.centerEnd
-              : AlignmentDirectional.centerStart,
-          child: _EntryActionsButton(menu: menu, actions: actions),
-        ),
-    ],
-  );
-}
-
-class _EntryActionsButton extends StatelessWidget {
-  const _EntryActionsButton({required this.menu, required this.actions});
-
-  final AcpEntryMenu menu;
-  final AcpEntryActions actions;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final itemStyle = TerminalMenuStyles.itemButtonStyle(context);
-    final time = menu.time;
-    final copyText = menu.copyText;
-    final onCopy = actions.onCopy;
-    final onFork = actions.onFork;
-    return MenuAnchor(
-      childFocusNode: TerminalMenuStyles.anchorFocusNode,
-      animated: true,
-      alignmentOffset: const Offset(0, TerminalMenuStyles.cascadeGap),
-      style: TerminalMenuStyles.menuStyle(
-        context,
-        minimumSize: const Size(200, 0),
-      ),
-      menuChildren: [
-        if (time != null)
-          _EntryTime(
-            label: acpEntryTimeLabel(context, time, now: actions.now()),
-          ),
-        if (copyText != null && onCopy != null)
-          MenuItemButton(
-            style: itemStyle,
-            leadingIcon: const Icon(Icons.copy_rounded),
-            onPressed: () => onCopy(copyText, menu.copyLabel),
-            child: const Text('Copy'),
-          ),
-        if (onFork != null)
-          for (final fork in menu.forks)
-            MenuItemButton(
-              style: itemStyle,
-              leadingIcon: const Icon(Icons.call_split),
-              onPressed: () => onFork(fork.point),
-              child: Text(fork.label),
-            ),
-      ],
-      builder: (context, controller, _) => IconButton(
-        key: const ValueKey('acp-entry-actions'),
-        tooltip: 'More actions',
-        padding: EdgeInsets.zero,
-        // Quiet: a low, muted glyph that reads as part of the gap between
-        // entries, with a tap area wider than it is tall.
-        constraints: const BoxConstraints.tightFor(width: 44, height: 32),
-        iconSize: 18,
-        color: scheme.onSurfaceVariant.withValues(alpha: .72),
-        onPressed: () =>
-            controller.isOpen ? controller.close() : controller.open(),
-        icon: const Icon(Icons.more_horiz),
-      ),
-    );
-  }
-}
-
-/// The entry's time, muted and not interactive, as the menu's first line.
-class _EntryTime extends StatelessWidget {
-  const _EntryTime({required this.label});
-
-  final String label;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return ExcludeFocus(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(
-          TerminalMenuStyles.itemHorizontalPadding,
-          10,
-          TerminalMenuStyles.itemHorizontalPadding,
-          6,
-        ),
-        child: Text(
-          label,
-          key: const ValueKey('acp-entry-time'),
-          style: theme.textTheme.labelMedium?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
+    final muted = theme.colorScheme.onSurfaceVariant;
+    final time = corner.time;
+    final copyText = corner.copyText;
+    final onCopy = actions.onCopy;
+    final fork = corner.fork;
+    final onFork = actions.onFork;
+    final label = time == null
+        ? null
+        : acpEntryTimeLabel(context, time, now: actions.now());
+    return Row(
+      key: const ValueKey('acp-entry-corner'),
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (label != null)
+          Padding(
+            padding: const EdgeInsetsDirectional.only(start: 4, end: 4),
+            // Its own stop for a screen reader, after the message text.
+            child: Semantics(
+              container: true,
+              child: Text(
+                label,
+                key: const ValueKey('acp-entry-time'),
+                semanticsLabel: '${corner.sent ? 'Sent' : 'Received'} $label',
+                maxLines: 1,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: muted,
+                  fontWeight: FontWeight.w400,
+                ),
+              ),
+            ),
           ),
-        ),
-      ),
+        if (copyText != null && onCopy != null)
+          _CornerIcon(
+            key: const ValueKey('acp-entry-copy'),
+            icon: Icons.copy_rounded,
+            tooltip: corner.copyLabel == 'Thought'
+                ? 'Copy thought'
+                : 'Copy message',
+            color: muted,
+            onPressed: () => onCopy(copyText, corner.copyLabel),
+          ),
+        if (fork != null && onFork != null)
+          _CornerIcon(
+            key: const ValueKey('acp-entry-fork'),
+            icon: Icons.history_rounded,
+            tooltip: fork.label,
+            color: muted,
+            onPressed: () => onFork(fork.point),
+          ),
+      ],
     );
   }
+}
+
+class _CornerIcon extends StatelessWidget {
+  const _CornerIcon({
+    required this.icon,
+    required this.tooltip,
+    required this.color,
+    required this.onPressed,
+    super.key,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final Color color;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+    tooltip: tooltip,
+    onPressed: onPressed,
+    padding: EdgeInsets.zero,
+    constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+    iconSize: 16,
+    color: color,
+    style: IconButton.styleFrom(
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      minimumSize: const Size.square(32),
+    ),
+    icon: Icon(icon),
+  );
 }

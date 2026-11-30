@@ -298,6 +298,7 @@ class AcpThoughtView extends StatefulWidget {
     this.revealToken,
     this.onTapLink,
     this.imageResolver,
+    this.trailing,
   });
 
   /// The thought entry to render.
@@ -315,6 +316,10 @@ class AcpThoughtView extends StatefulWidget {
 
   /// Optional image resolver forwarded to the inner Markdown.
   final AcpImageResolver? imageResolver;
+
+  /// Shown at the end of the header, before the chevron: the time and
+  /// actions of the thought. The header stays one line.
+  final Widget? trailing;
 
   @override
   State<AcpThoughtView> createState() => _AcpThoughtViewState();
@@ -395,40 +400,49 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
               onTap: () => setState(() => _expanded = !_expanded),
               borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
               child: Padding(
-                padding: const EdgeInsets.symmetric(
+                // The actions' 32 px targets fill the header's height, so
+                // they replace its vertical padding rather than add to it.
+                padding: EdgeInsets.symmetric(
                   horizontal: FluttyTheme.spacingSm,
-                  vertical: FluttyTheme.spacingSm,
+                  vertical: widget.trailing == null ? FluttyTheme.spacingSm : 0,
                 ),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.psychology_outlined,
-                      size: 16,
-                      color: mutedForeground,
-                    ),
-                    const SizedBox(width: FluttyTheme.spacingSm),
-                    Expanded(
-                      child: Text(
-                        headerLabel,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style:
-                            (theme.textTheme.labelMedium ??
-                                    const TextStyle(fontSize: 12))
-                                .copyWith(
-                                  color: mutedForeground,
-                                  fontStyle: FontStyle.italic,
-                                  fontWeight: FontWeight.w400,
-                                ),
+                child: ConstrainedBox(
+                  // As tall as the header is without actions.
+                  constraints: BoxConstraints(
+                    minHeight: widget.trailing == null ? 0 : 34,
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.psychology_outlined,
+                        size: 16,
+                        color: mutedForeground,
                       ),
-                    ),
-                    const SizedBox(width: FluttyTheme.spacingXs),
-                    Icon(
-                      _expanded ? Icons.expand_less : Icons.expand_more,
-                      size: 18,
-                      color: mutedForeground,
-                    ),
-                  ],
+                      const SizedBox(width: FluttyTheme.spacingSm),
+                      Expanded(
+                        child: Text(
+                          headerLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style:
+                              (theme.textTheme.labelMedium ??
+                                      const TextStyle(fontSize: 12))
+                                  .copyWith(
+                                    color: mutedForeground,
+                                    fontStyle: FontStyle.italic,
+                                    fontWeight: FontWeight.w400,
+                                  ),
+                        ),
+                      ),
+                      ?widget.trailing,
+                      const SizedBox(width: FluttyTheme.spacingXs),
+                      Icon(
+                        _expanded ? Icons.expand_less : Icons.expand_more,
+                        size: 18,
+                        color: mutedForeground,
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),

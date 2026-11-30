@@ -8,6 +8,7 @@ import 'acp_chat_typography.dart';
 import 'acp_inline_image.dart';
 import 'acp_path_text.dart';
 import 'acp_resource_chip.dart';
+import 'acp_trailing_corner.dart';
 
 /// Renders a user prompt, preserving the order of its content parts.
 ///
@@ -30,6 +31,7 @@ class AcpUserPromptView extends StatelessWidget {
     this.parts,
     this.segmentIndex,
     this.segmentCount,
+    this.trailing,
   });
 
   /// The prompt entry to render.
@@ -64,6 +66,10 @@ class AcpUserPromptView extends StatelessWidget {
 
   /// Total virtual segment count, when this prompt is split.
   final int? segmentCount;
+
+  /// Shown in the bubble's bottom-trailing corner, on its last line when
+  /// there is room: the time and actions of the prompt.
+  final Widget? trailing;
 
   Widget _buildPart(BuildContext context, AcpPromptPart part) {
     switch (part) {
@@ -139,76 +145,79 @@ class AcpUserPromptView extends StatelessWidget {
             14,
             isLastSegment ? 14 : FluttyTheme.spacingSm,
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (entry.queued && isFirstSegment) ...[
-                OverflowBar(
-                  alignment: MainAxisAlignment.spaceBetween,
-                  spacing: FluttyTheme.spacingSm,
-                  overflowAlignment: OverflowBarAlignment.end,
-                  children: [
-                    DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: badgeColor,
-                        borderRadius: BorderRadius.circular(
-                          FluttyTheme.radiusSm,
-                        ),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: FluttyTheme.spacingSm,
-                          vertical: FluttyTheme.spacingXs,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              steering
-                                  ? Icons.turn_right_rounded
-                                  : Icons.schedule,
-                              size: 13,
-                              color: scheme.onSurfaceVariant,
-                            ),
-                            const SizedBox(width: FluttyTheme.spacingXs),
-                            Text(
-                              steering ? 'steering…' : 'queued',
-                              style: AcpChatTypography.monoStyleOf(context)
-                                  .copyWith(
-                                    color: scheme.onSurfaceVariant,
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    if (onSteer != null &&
-                        entry.localMessageId != null &&
-                        !steering)
-                      TextButton.icon(
-                        onPressed: () => onSteer!(entry.localMessageId!),
-                        style: TextButton.styleFrom(
-                          minimumSize: const Size(44, 44),
-                          foregroundColor: legibleColor(
-                            scheme.primary,
-                            background: scheme.surfaceContainerHighest,
+          child: AcpTrailingCorner(
+            corner: trailing,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (entry.queued && isFirstSegment) ...[
+                  OverflowBar(
+                    alignment: MainAxisAlignment.spaceBetween,
+                    spacing: FluttyTheme.spacingSm,
+                    overflowAlignment: OverflowBarAlignment.end,
+                    children: [
+                      DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: badgeColor,
+                          borderRadius: BorderRadius.circular(
+                            FluttyTheme.radiusSm,
                           ),
                         ),
-                        icon: const Icon(Icons.turn_right_rounded, size: 18),
-                        label: const Text('Steer now'),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: FluttyTheme.spacingSm,
+                            vertical: FluttyTheme.spacingXs,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                steering
+                                    ? Icons.turn_right_rounded
+                                    : Icons.schedule,
+                                size: 13,
+                                color: scheme.onSurfaceVariant,
+                              ),
+                              const SizedBox(width: FluttyTheme.spacingXs),
+                              Text(
+                                steering ? 'steering…' : 'queued',
+                                style: AcpChatTypography.monoStyleOf(context)
+                                    .copyWith(
+                                      color: scheme.onSurfaceVariant,
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
-                  ],
-                ),
-                const SizedBox(height: FluttyTheme.spacingSm),
+                      if (onSteer != null &&
+                          entry.localMessageId != null &&
+                          !steering)
+                        TextButton.icon(
+                          onPressed: () => onSteer!(entry.localMessageId!),
+                          style: TextButton.styleFrom(
+                            minimumSize: const Size(44, 44),
+                            foregroundColor: legibleColor(
+                              scheme.primary,
+                              background: scheme.surfaceContainerHighest,
+                            ),
+                          ),
+                          icon: const Icon(Icons.turn_right_rounded, size: 18),
+                          label: const Text('Steer now'),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: FluttyTheme.spacingSm),
+                ],
+                for (var i = 0; i < visibleParts.length; i++) ...[
+                  if (i > 0) const SizedBox(height: FluttyTheme.spacingSm),
+                  _buildPart(context, visibleParts[i]),
+                ],
               ],
-              for (var i = 0; i < visibleParts.length; i++) ...[
-                if (i > 0) const SizedBox(height: FluttyTheme.spacingSm),
-                _buildPart(context, visibleParts[i]),
-              ],
-            ],
+            ),
           ),
         ),
       ),

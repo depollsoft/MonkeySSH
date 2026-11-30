@@ -25,6 +25,7 @@ import 'acp_thought.dart';
 import 'acp_thread_projection.dart';
 import 'acp_tool_call.dart';
 import 'acp_tool_call_group.dart';
+import 'acp_trailing_corner.dart';
 import 'acp_usage.dart';
 import 'acp_user_prompt.dart';
 import 'scroll_anchoring_sliver_list.dart';
@@ -1413,6 +1414,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     required AcpThreadNavigation navigation,
     AcpSubagentTranscriptEntry? subagent,
     Widget? usageTrailing,
+    Widget? corner,
   }) {
     final expanded = subagent == null
         ? null
@@ -1430,6 +1432,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           onOpenResource: navigation.onOpenResource,
           onCopyResource: widget.onCopyResource,
           onTapPath: acpPathTapHandler(navigation.onTapLink),
+          trailing: corner,
         );
       case AcpAssistantMessageEntry():
         return _AssistantMessage(
@@ -1445,6 +1448,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           revealToken: _searchRevealToken(entry),
           onTapLink: navigation.onTapLink,
           imageResolver: widget.imageResolver,
+          trailing: corner,
         );
       case AcpPlanEntry():
         return AcpPlanView(
@@ -1568,6 +1572,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           onOpenResource: widget.onOpenResource,
           onOpenLocation: widget.onOpenLocation,
         );
+    final corner = threadChild.depth == 0
+        ? _entryCorner(absoluteIndex, threadChild)
+        : null;
     Widget content;
     if (threadChild.isToolGroup) {
       final groupEntries = threadChild.toolGroupEntries!;
@@ -1616,6 +1623,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         onOpenResource: navigation.onOpenResource,
         onCopyResource: widget.onCopyResource,
         onTapPath: acpPathTapHandler(navigation.onTapLink),
+        trailing: corner,
       );
     } else if (entry is AcpPlanEntry && threadChild.markdown != null) {
       content = AcpPlanView(
@@ -1651,10 +1659,17 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             absoluteIndex == _queueStartChildIndex - 1 && _historyEndsWithUsage
             ? widget.footer
             : null,
+        corner: corner,
       );
     }
-    if (threadChild.depth == 0) {
-      content = _withEntryActions(absoluteIndex, threadChild, content);
+    // Prompts and thoughts place their corner inside their own box. Every
+    // other top-level row keeps the wrapper, so a corner appearing never
+    // remounts it.
+    if (threadChild.depth == 0 &&
+        widget.entryActions != null &&
+        entry is! AcpUserPromptEntry &&
+        entry is! AcpThoughtEntry) {
+      content = AcpTrailingCorner(corner: corner, child: content);
     }
     // Always wrapped so moving the highlight never remounts a child's state.
     final highlightActive =
@@ -1695,30 +1710,19 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     );
   }
 
-  /// Puts the actions of a top-level entry under its last row. Every row
-  /// keeps the wrapper, so actions appearing never remount the row.
-  Widget _withEntryActions(
-    int absoluteIndex,
-    AcpThreadChild row,
-    Widget child,
-  ) {
+  /// The time and actions for the corner of a top-level entry's last row,
+  /// or null when there is nothing to show there.
+  Widget? _entryCorner(int absoluteIndex, AcpThreadChild row) {
     final entryActions = widget.entryActions;
-    if (entryActions == null) return child;
+    if (entryActions == null || row.subagent != null) return null;
     final next = absoluteIndex + 1 < _threadChildren.length
         ? _threadChildren[absoluteIndex + 1]
         : null;
-    final last =
-        row.subagent == null &&
-        (next == null || next.entryIndex > row.lastEntryIndex);
-    final menu = last
-        ? entryActions.menuFor(row.toolGroupEntries ?? [row.entry])
-        : const AcpEntryMenu();
-    return AcpEntryActionsRow(
-      menu: menu,
-      actions: entryActions,
-      alignEnd: row.entry is AcpUserPromptEntry,
-      child: child,
-    );
+    if (next != null && next.entryIndex <= row.lastEntryIndex) return null;
+    final corner = entryActions.cornerFor(row.toolGroupEntries ?? [row.entry]);
+    return corner.isEmpty
+        ? null
+        : AcpEntryCornerActions(corner: corner, actions: entryActions);
   }
 
   /// Puts the unread divider above the first row of its entry. Every row

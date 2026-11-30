@@ -250,12 +250,8 @@ void registerWidgetAcpSuggestionsCursorsTests() {
           timeline: _timelineWithCursor(fork: true),
         ),
       );
-      // The user's message comes first; the reply has its own menu.
-      expect(findTooltip('More actions'), findsNWidgets(2));
-
-      await tester.tap(findTooltip('More actions').first);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Fork before this message'));
+      expect(findTooltip('Fork before this message'), findsOneWidget);
+      await tester.tap(findTooltip('Fork before this message'));
       await tester.pumpAndSettle();
       expect(manager.forkCursorIds, ['before:u1']);
     });
@@ -268,10 +264,8 @@ void registerWidgetAcpSuggestionsCursorsTests() {
           timeline: _timelineWithCursor(fork: false),
         ),
       );
-      await tester.tap(findTooltip('More actions').first);
-      await tester.pumpAndSettle();
-      expect(find.text('Copy'), findsOneWidget);
-      expect(find.text('Fork before this message'), findsNothing);
+      expect(findTooltip('Copy message'), findsNWidgets(2));
+      expect(findTooltip('Fork before this message'), findsNothing);
     });
 
     testWidgets('hides cursors when the agent cannot fork', (tester) async {
@@ -279,10 +273,8 @@ void registerWidgetAcpSuggestionsCursorsTests() {
         tester,
         fakeAcpSession(timeline: _timelineWithCursor(fork: true)),
       );
-      await tester.tap(findTooltip('More actions').first);
-      await tester.pumpAndSettle();
-      expect(find.text('Copy'), findsOneWidget);
-      expect(find.text('Fork before this message'), findsNothing);
+      expect(findTooltip('Copy message'), findsNWidgets(2));
+      expect(findTooltip('Fork before this message'), findsNothing);
     });
 
     testWidgets('a tool run offers only the points at its ends', (
@@ -321,13 +313,11 @@ void registerWidgetAcpSuggestionsCursorsTests() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(findTooltip('More actions'), findsOneWidget);
-      await tester.tap(findTooltip('More actions'));
-      await tester.pumpAndSettle();
-      expect(find.text('Fork before these tool calls'), findsOneWidget);
-      expect(find.text('Fork after these tool calls'), findsOneWidget);
-      expect(find.text('Fork after this tool call'), findsNothing);
-      await tester.tap(find.text('Fork after these tool calls'));
+      // One rewind icon, at the run's end; never between its tool calls.
+      expect(findTooltip('Fork after these tool calls'), findsOneWidget);
+      expect(findTooltip('Fork before these tool calls'), findsNothing);
+      expect(findTooltip('Fork after this tool call'), findsNothing);
+      await tester.tap(findTooltip('Fork after these tool calls'));
       await tester.pumpAndSettle();
       expect(forked, ['c-after']);
     });
@@ -357,10 +347,8 @@ void registerWidgetAcpSuggestionsCursorsTests() {
         tester,
         fakeAcpSession(timeline: _timelineWithCursor(fork: false)),
       );
-      // The prompt's menu comes first, the reply's second.
-      await tester.tap(findTooltip('More actions').last);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Copy'));
+      // The prompt's Copy comes first, the reply's second.
+      await tester.tap(findTooltip('Copy message').last);
       await tester.pumpAndSettle();
       expect(clipboard, 'Done.');
       expect(find.text('Message copied'), findsOneWidget);

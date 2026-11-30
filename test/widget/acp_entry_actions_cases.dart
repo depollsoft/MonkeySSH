@@ -7,6 +7,8 @@ import 'package:monkeyssh/presentation/models/acp_fork_points.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 import 'package:monkeyssh/presentation/widgets/acp_entry_actions.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
+import 'package:monkeyssh/presentation/widgets/acp_trailing_corner.dart';
+import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
 
 import '../helpers/tooltip_finder.dart';
 
@@ -44,12 +46,14 @@ Future<void> _pumpThread(
   await tester.pumpAndSettle();
 }
 
-Future<void> _openMenu(WidgetTester tester) async {
-  await tester.tap(findTooltip('More actions'));
-  await tester.pumpAndSettle();
-}
-
 Finder get _time => find.byKey(const ValueKey('acp-entry-time'));
+Finder get _corner => find.byKey(const ValueKey('acp-entry-corner'));
+
+AcpForkPoint _point(
+  String cursor,
+  AcpForkSide side, {
+  String noun = 'message',
+}) => AcpForkPoint(cursorId: cursor, side: side, noun: noun);
 
 AcpToolCallEntry _tool({DateTime? startedAt}) => AcpToolCallEntry(
   id: 'tool-t1',
@@ -65,12 +69,19 @@ AcpToolCallEntry _tool({DateTime? startedAt}) => AcpToolCallEntry(
 String _label(WidgetTester tester, DateTime time) =>
     acpEntryTimeLabel(tester.element(find.byType(Scaffold)), time, now: _now);
 
-/// Registers tests for the transcript entry actions menu.
+/// The corner layout that holds the corner's actions.
+RenderAcpTrailingCorner _layout(WidgetTester tester) =>
+    tester.renderObject<RenderAcpTrailingCorner>(
+      find.ancestor(of: _corner, matching: find.byType(AcpTrailingCorner)),
+    );
+
+/// Registers tests for the time and actions in transcript entry corners.
 void registerWidgetAcpEntryActionsTests() {
-  group('entry actions menu', () {
+  group('entry corner actions', () {
     testWidgets('a prompt shows its time and copies its text parts', (
       tester,
     ) async {
+      final semantics = tester.ensureSemantics();
       await _pumpThread(tester, [
         AcpUserPromptEntry(
           id: 'msg-0',
@@ -84,15 +95,21 @@ void registerWidgetAcpEntryActionsTests() {
           ],
         ),
       ]);
-      await _openMenu(tester);
-      expect(find.text('Today 9:42 PM'), findsOneWidget);
+      expect(find.text('9:42 PM'), findsOneWidget);
+      expect(find.bySemanticsLabel('Sent 9:42 PM'), findsOneWidget);
+      semantics.dispose();
+      // The corner sits inside the prompt's bubble, not on a row below it.
+      expect(
+        find.descendant(of: find.byType(AcpUserPromptView), matching: _corner),
+        findsOneWidget,
+      );
 
-      await tester.tap(find.text('Copy'));
+      await tester.tap(findTooltip('Copy message'));
       await tester.pumpAndSettle();
       expect(_copies, [('Run the tests\n\nPasted log', 'Message')]);
     });
 
-    testWidgets('a reply copies its Markdown and keeps its fork items', (
+    testWidgets('a reply copies its Markdown and forks after itself', (
       tester,
     ) async {
       await _pumpThread(
@@ -105,30 +122,44 @@ void registerWidgetAcpEntryActionsTests() {
         ],
         forkPoints: {
           'msg-1': [
-            const AcpForkPoint(
-              cursorId: 'c1',
-              side: AcpForkSide.after,
-              noun: 'message',
-            ),
+            _point('c-before', AcpForkSide.before),
+            _point('c-after', AcpForkSide.after),
           ],
         },
       );
-      await _openMenu(tester);
-      // History has no time, so the line is left out.
+      // History has no time, so none is shown.
       expect(_time, findsNothing);
-      expect(find.text('Fork after this message'), findsOneWidget);
+      expect(findTooltip('Fork before this message'), findsNothing);
 
-      await tester.tap(find.text('Copy'));
+      await tester.tap(findTooltip('Copy message'));
+      await tester.tap(findTooltip('Fork after this message'));
       await tester.pumpAndSettle();
       expect(_copies, [('All **42** tests pass.', 'Message')]);
-
-      await _openMenu(tester);
-      await tester.tap(find.text('Fork after this message'));
-      await tester.pumpAndSettle();
-      expect(_forks, ['c1']);
+      expect(_forks, ['c-after']);
     });
 
-    testWidgets('a thought copies as a thought', (tester) async {
+    testWidgets('a prompt forks before itself when it can', (tester) async {
+      await _pumpThread(
+        tester,
+        [
+          AcpUserPromptEntry(id: 'msg-0', parts: const [AcpTextPart('Hi')]),
+        ],
+        forkPoints: {
+          'msg-0': [
+            _point('c-after', AcpForkSide.after),
+            _point('c-before', AcpForkSide.before),
+          ],
+        },
+      );
+      expect(findTooltip('Fork after this message'), findsNothing);
+      await tester.tap(findTooltip('Fork before this message'));
+      await tester.pumpAndSettle();
+      expect(_forks, ['c-before']);
+    });
+
+    testWidgets('a thought shows its time and copy in its header', (
+      tester,
+    ) async {
       await _pumpThread(tester, [
         AcpThoughtEntry(
           id: 'msg-2',
@@ -136,23 +167,36 @@ void registerWidgetAcpEntryActionsTests() {
           startedAt: _sent,
         ),
       ]);
-      await _openMenu(tester);
       expect(_time, findsOneWidget);
-      await tester.tap(find.text('Copy'));
+      await tester.tap(findTooltip('Copy thought'));
       await tester.pumpAndSettle();
       expect(_copies, [('Build the table once.', 'Thought')]);
     });
 
-    testWidgets('a timed tool call offers its time but no second copy', (
+    testWidgets('a tool call shows only a rewind, and only with a cursor', (
       tester,
     ) async {
       await _pumpThread(tester, [_tool(startedAt: _sent)]);
-      await _openMenu(tester);
-      expect(find.text('Today 9:42 PM'), findsOneWidget);
-      expect(find.text('Copy'), findsNothing);
+      // Its card shows a duration and copies its own output.
+      expect(_corner, findsNothing);
+
+      await _pumpThread(
+        tester,
+        [_tool(startedAt: _sent)],
+        forkPoints: {
+          'tool-t1': [_point('c-tool', AcpForkSide.after, noun: 'tool call')],
+        },
+      );
+      expect(_time, findsNothing);
+      expect(findTooltip('Copy message'), findsNothing);
+      await tester.tap(findTooltip('Fork after this tool call'));
+      await tester.pumpAndSettle();
+      expect(_forks, ['c-tool']);
     });
 
-    testWidgets('rows with nothing to offer get no button', (tester) async {
+    testWidgets('no row gets a menu button, and empty rows get no corner', (
+      tester,
+    ) async {
       await _pumpThread(tester, [
         AcpUserPromptEntry(
           id: 'msg-0',
@@ -163,13 +207,44 @@ void registerWidgetAcpEntryActionsTests() {
           ],
         ),
         _tool(),
+        const AcpAssistantMessageEntry(id: 'msg-1', markdown: 'Done.'),
       ]);
+      expect(_corner, findsOneWidget);
       expect(findTooltip('More actions'), findsNothing);
+      expect(find.byIcon(Icons.more_horiz), findsNothing);
+    });
+
+    testWidgets('shares a short last line and moves under a full one', (
+      tester,
+    ) async {
+      await _pumpThread(tester, [
+        const AcpAssistantMessageEntry(id: 'msg-1', markdown: 'Sure.'),
+      ]);
+      expect(_layout(tester).debugSharesLastLine, isTrue);
+
+      await _pumpThread(tester, [
+        AcpAssistantMessageEntry(
+          id: 'msg-1',
+          markdown: List.filled(40, 'word').join(' '),
+        ),
+      ]);
+      expect(_layout(tester).debugSharesLastLine, isFalse);
+      // On a line of its own it sits below every line of the reply.
+      final text = tester.getRect(find.byType(SelectableText).last);
+      expect(tester.getRect(_corner).top, greaterThanOrEqualTo(text.bottom));
+
+      await _pumpThread(tester, [
+        const AcpAssistantMessageEntry(
+          id: 'msg-1',
+          markdown: 'Code:\n\n```dart\nfinal x = 1;\n```\n',
+        ),
+      ]);
+      expect(_layout(tester).debugSharesLastLine, isFalse);
     });
 
     testWidgets('labels times relative to today', (tester) async {
       await _pumpThread(tester, const []);
-      expect(_label(tester, _sent), 'Today 9:42 PM');
+      expect(_label(tester, _sent), '9:42 PM');
       expect(
         _label(tester, DateTime(2026, 11, 28, 23, 59)),
         'Yesterday 11:59 PM',
