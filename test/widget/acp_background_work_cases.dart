@@ -57,6 +57,8 @@ void registerWidgetAcpBackgroundWorkTests() {
           _wrap(
             AcpOngoingActivityBar(
               maxDetailHeight: 400,
+              agents: const [],
+              onOpenAgent: (_) {},
               onSelect: selected.add,
               items: [
                 const AcpOngoingItem(

@@ -141,7 +141,10 @@ class AcpOngoingItem {
 }
 
 /// Summarizes confirmed work, keeping plan progress outside execution counts.
-String acpActivitySummary(List<AcpOngoingItem> items) {
+String acpActivitySummary(
+  List<AcpOngoingItem> items, {
+  bool nameSingleAgent = true,
+}) {
   final counts = <AcpActivityPhase, int>{};
   for (final item in items) {
     counts.update(item.phase, (n) => n + 1, ifAbsent: () => 1);
@@ -152,7 +155,9 @@ String acpActivitySummary(List<AcpOngoingItem> items) {
         ? 'Plan · ${items.single.detail}'
         : '${items.length} unfinished plans';
   }
-  if (live.length == 1 && live.first.kind == AcpActivityKind.subagent) {
+  if (nameSingleAgent &&
+      live.length == 1 &&
+      live.first.kind == AcpActivityKind.subagent) {
     final child = live.first;
     final verb = switch (child.phase) {
       _ when child.stop == AcpSubagentStop.stopping => 'is stopping',

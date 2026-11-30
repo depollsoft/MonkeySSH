@@ -106,60 +106,51 @@ void registerPresentationWidgetsAcpThreadProjectionTests() {
       expect(chunks.last.isEntryContinuation, isTrue);
     });
 
-    test('flattens subagent transcripts into split, budgeted children', () {
-      final markdown = List.filled(1200, 'A paragraph of response.\n\n').join();
-      AcpSubagentTranscriptEntry transcript(
-        int count, {
-        bool largeTail = false,
-      }) => AcpSubagentTranscriptEntry(
-        id: 'subagent-launch',
-        launchToolCallId: 'launch',
-        entries: [
-          for (var i = 0; i < count; i++)
-            AcpAssistantMessageEntry(
-              id: 'nested-$i',
-              markdown: 'nested $i',
-              parentToolCallId: 'launch',
-            ),
-          if (largeTail)
-            AcpSubagentTranscriptEntry(
-              id: 'subagent-inner',
-              launchToolCallId: 'inner',
-              entries: [
-                AcpAssistantMessageEntry(
-                  id: 'inner-large',
-                  markdown: markdown,
-                  parentToolCallId: 'inner',
-                ),
-              ],
-            ),
-        ],
-      );
+    test(
+      'budgets each subagent as a single row and virtualizes its own window',
+      () {
+        final markdown = List.filled(
+          1200,
+          'A paragraph of response.\n\n',
+        ).join();
+        AcpSubagentTranscriptEntry transcript(
+          int count, {
+          bool largeTail = false,
+        }) => AcpSubagentTranscriptEntry(
+          id: 'subagent-launch',
+          launchToolCallId: 'launch',
+          entries: [
+            for (var i = 0; i < count; i++)
+              AcpAssistantMessageEntry(
+                id: 'nested-$i',
+                markdown: 'nested $i',
+                parentToolCallId: 'launch',
+              ),
+            if (largeTail)
+              AcpSubagentTranscriptEntry(
+                id: 'subagent-inner',
+                launchToolCallId: 'inner',
+                entries: [
+                  AcpAssistantMessageEntry(
+                    id: 'inner-large',
+                    markdown: markdown,
+                    parentToolCallId: 'inner',
+                  ),
+                ],
+              ),
+          ],
+        );
 
-      final many = projectAcpThreadWindow([transcript(300)]);
-      expect(many.children, hasLength(301));
-      expect(many.children.first.keyValue, 'subagent-launch');
-      expect(many.children.first.depth, 0);
-      expect(many.children.skip(1).map((child) => child.depth).toSet(), {1});
-      expect(many.children.map((child) => child.entryIndex).toSet(), {0});
-      // Hundreds of descendants share the top-level initial-render budget.
-      expect(many.initialVisibleChildren, 48);
-
-      final large = projectAcpThreadWindow([transcript(3, largeTail: true)]);
-      final inner = large.children.where((child) => child.depth == 2).toList();
-      expect(
-        large.children
-            .singleWhere((child) => child.keyValue == 'subagent-inner')
-            .depth,
-        1,
-      );
-      final segments = inner;
-      expect(segments.length, greaterThan(1));
-      expect(segments.map((child) => child.markdown).join(), markdown);
-      expect(segments.last.isEntryContinuation, isTrue);
-      // A nested oversized reply mounts only its final segment.
-      expect(large.initialVisibleChildren, 1);
-    });
+        final agent = transcript(300, largeTail: true);
+        final root = projectAcpThreadWindow([agent]);
+        expect(root.children.single.entry, same(agent));
+        final inner = agent.entries.last as AcpSubagentTranscriptEntry;
+        final window = projectAcpThreadWindow(inner.windowEntries);
+        expect(window.children.length, greaterThan(1));
+        expect(window.children.map((c) => c.markdown).join(), markdown);
+        expect(window.initialVisibleChildren, 1);
+      },
+    );
 
     test('user prompt summary normalizes text and attachment-only prompts', () {
       expect(
@@ -367,32 +358,15 @@ void registerPresentationWidgetsAcpThreadProjectionTests() {
         ),
       ];
 
-      final children = buildAcpThreadChildren(entries, startEntryIndex: 1);
-      expect(children, hasLength(6));
-      expect(children[0].entry.id, 'subagent');
-      expect(children[0].depth, 0);
-
-      expect(children[1].isToolGroup, isTrue);
-      expect(children[1].depth, 1);
-      expect(children[1].entryIndex, 1);
-      expect(children[1].keyValue, 'tool-group-n0');
-      expect(children[1].toolGroupEntries?.map((e) => e.id), ['n0', 'n1']);
-      expect(children[1].toolGroupEntryIndices, [1, 1]);
-
-      expect(children[2].entry.id, 'nm');
-      expect(children[2].depth, 1);
-
-      expect(children[3].entry.id, 'n2');
-      expect(children[3].isToolGroup, isFalse);
-      expect(children[3].depth, 1);
-
-      expect(children[4].entry.id, 'n3');
-      expect(children[4].isToolGroup, isFalse);
-      expect(children[4].depth, 1);
-
-      expect(children[5].entry.id, 'n4');
-      expect(children[5].isToolGroup, isFalse);
-      expect(children[5].depth, 1);
+      final agent = entries[1] as AcpSubagentTranscriptEntry;
+      final children = buildAcpThreadChildren(
+        agent.windowEntries,
+        startEntryIndex: 0,
+      );
+      expect(children, hasLength(5));
+      expect(children.first.toolGroupEntries?.map((e) => e.id), ['n0', 'n1']);
+      expect(children.first.toolGroupEntryIndices, [0, 1]);
+      expect(children.skip(1).map((c) => c.entry.id), ['nm', 'n2', 'n3', 'n4']);
     });
 
     test('projectAcpThreadWindow budgets tool runs without starving tail', () {

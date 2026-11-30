@@ -7,7 +7,6 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
-import 'package:monkeyssh/presentation/models/acp_ongoing_activity.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart' as p;
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
@@ -77,7 +76,7 @@ void registerWidgetAcpSubagentControlsTests() {
     setUp(() => FluttyTheme.debugUseSystemFonts = true);
     tearDown(() => FluttyTheme.debugUseSystemFonts = false);
 
-    testWidgets('a subagent header offers Stop only while it can stop', (
+    testWidgets('a subagent row offers Stop only while it can stop', (
       tester,
     ) async {
       final stops = <String>[];
@@ -94,8 +93,8 @@ void registerWidgetAcpSubagentControlsTests() {
       }
 
       await show(_live('running'));
-      expect(find.text('probe subagent (subagent)'), findsOneWidget);
-      expect(find.text('Working · general-purpose'), findsOneWidget);
+      expect(find.text('probe subagent'), findsOneWidget);
+      expect(find.text('Working'), findsOneWidget);
       expect(findTooltip('Stop probe subagent'), findsOneWidget);
       await tester.tap(_stopButton());
       expect(stops, ['child']);
@@ -117,25 +116,27 @@ void registerWidgetAcpSubagentControlsTests() {
       await show(_live('running', stopping: true));
       expect(_stopButton(), findsNothing);
       expect(find.text('Stopping…'), findsOneWidget);
-      expect(find.text('Working · general-purpose'), findsOneWidget);
+      expect(find.text('Working'), findsOneWidget);
       await tester.tap(find.text('Stopping…'));
       expect(stops, ['child']);
     });
 
-    testWidgets('an activity row stops its subagent without opening it', (
-      tester,
-    ) async {
+    testWidgets('a listed subagent stops without opening it', (tester) async {
       final stops = <String>[];
-      final opened = <AcpActivityTarget>[];
-      Future<void> show(List<AcpOngoingItem> items) async {
+      final opened = <p.AcpSubagentTranscriptEntry>[];
+      Future<void> show(AcpChildActivity live) async {
         await tester.pumpWidget(
           _wrap(
             Align(
               alignment: Alignment.bottomCenter,
               child: AcpOngoingActivityBar(
                 key: UniqueKey(),
-                items: items,
-                onSelect: opened.add,
+                items: const [],
+                agents: _thread(live)
+                    .whereType<p.AcpSubagentTranscriptEntry>()
+                    .toList(),
+                onOpenAgent: opened.add,
+                onSelect: (_) {},
                 onStop: stops.add,
                 maxDetailHeight: 300,
               ),
@@ -144,51 +145,22 @@ void registerWidgetAcpSubagentControlsTests() {
           ),
         );
         await tester.pumpAndSettle();
+        await tester.tap(find.text('1 subagent'));
+        await tester.pumpAndSettle();
       }
 
-      const target = AcpActivityDetailsTarget('probe subagent', 'Running');
-      await show(const [
-        AcpOngoingItem(
-          AcpActivityKind.subagent,
-          AcpActivityPhase.running,
-          'probe subagent',
-          'Subagent · general-purpose · Running',
-          target,
-          sessionId: 'child',
-          stop: p.AcpSubagentStop.available,
-        ),
-        AcpOngoingItem(
-          AcpActivityKind.subagent,
-          AcpActivityPhase.running,
-          'Explore',
-          'Subagent · Running',
-          target,
-          sessionId: 'other',
-        ),
-      ]);
-      await tester.tap(find.text('2 running'));
-      await tester.pumpAndSettle();
-      expect(find.text('Subagent · general-purpose · Running'), findsOneWidget);
+      await show(_live('running'));
+      expect(find.text('probe subagent'), findsOneWidget);
       expect(findTooltip('Stop probe subagent'), findsOneWidget);
-      expect(findTooltip('Stop Explore'), findsNothing);
       await tester.tap(_stopButton());
       await tester.pumpAndSettle();
       expect(stops, ['child']);
       expect(opened, isEmpty);
 
-      await show(const [
-        AcpOngoingItem(
-          AcpActivityKind.subagent,
-          AcpActivityPhase.running,
-          'probe subagent',
-          'Subagent · general-purpose · Running',
-          target,
-          sessionId: 'child',
-          stop: p.AcpSubagentStop.stopping,
-        ),
-      ]);
-      await tester.tap(find.text('probe subagent is stopping'));
-      await tester.pumpAndSettle();
+      await show(_live('running', canCancel: false));
+      expect(_stopButton(), findsNothing);
+
+      await show(_live('running', stopping: true));
       expect(_stopButton(), findsNothing);
       expect(find.text('Stopping…'), findsOneWidget);
     });

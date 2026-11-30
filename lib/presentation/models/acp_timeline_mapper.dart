@@ -257,7 +257,7 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
     if (mapped != null) entries.add(mapped);
   }
 
-  final nestedConversation = _nestSubagentEntries(entries);
+  final nestedConversation = _nestSubagentEntries(entries, state);
   entries
     ..clear()
     ..addAll(nestedConversation);
@@ -326,15 +326,14 @@ AcpTimelineEntry? _mapActivity(
   }
   if (record.kind == 'child') {
     final label = acpSubagentLabel(fields['title'], fields['description']);
+    final status = acpSubagentStateLabel(live?.status);
     return AcpStatusEntry(
       id: id,
       parentToolCallId: parent,
       groupId: d.acpChildGroup(record.id),
+      subagentStatus: status,
       message: label.name,
-      detail: [
-        acpSubagentStateLabel(live?.status),
-        label.role,
-      ].nonNulls.join(' · '),
+      detail: [status, label.role].nonNulls.join(' · '),
       stop: acpSubagentStop(live),
     );
   }
@@ -370,13 +369,102 @@ AcpTimelineEntry? _mapActivity(
   );
 }
 
+// A transcript can replay a tool that was running when the session ended.
+// Only the live registry confirms work. Use the mapped row for richer titles
+// and for legacy agents whose tools belong to a launch call, not a session.
+Map<String, AcpSubagentToolActivity> _subagentToolActivity(
+  d.AcpSessionState state,
+  Iterable<AcpTimelineEntry> flatEntries,
+) {
+  if (!state.attached ||
+      state.status != d.AcpConnectionStatus.ready ||
+      state.liveTools.isEmpty) {
+    return const {};
+  }
+  final rows = {
+    for (final entry in flatEntries.whereType<AcpToolCallEntry>())
+      if (state.liveTools.containsKey(entry.toolCall.id))
+        entry.toolCall.id: entry,
+  };
+  final activity = <String, AcpSubagentToolActivity>{};
+  for (final entry in state.liveTools.entries) {
+    final live = entry.value;
+    final row = rows[entry.key];
+    final group =
+        row?.parentToolCallId ??
+        (live.sessionId == state.key.acpSessionId
+            ? null
+            : d.acpChildGroup(live.sessionId));
+    if (group == null || state.childStates[live.sessionId]?.status == 'idle') {
+      continue;
+    }
+    final running = live.status == 'in_progress';
+    final previous = activity[group];
+    final keepPrevious = previous != null && (previous.running || !running);
+    activity[group] = (
+      call: keepPrevious
+          ? previous.call
+          : row?.toolCall ??
+                AcpToolCall(
+                  id: entry.key,
+                  title: live.title,
+                  status: running
+                      ? AcpToolStatus.running
+                      : AcpToolStatus.pending,
+                ),
+      additionalCount: previous == null ? 0 : previous.additionalCount + 1,
+      running: running || (previous?.running ?? false),
+    );
+  }
+  return activity;
+}
+
+/// All windows still known to the session, even if the bounded timeline has
+/// dropped the child's last row. Such a window can receive new updates.
+List<AcpSubagentTranscriptEntry> acpSessionSubagents(
+  d.AcpSessionState session,
+  List<AcpTimelineEntry> entries,
+) {
+  final agents = acpSubagents(entries).toList();
+  final retained = {for (final agent in agents) agent.launchToolCallId};
+  late final liveActivity = _subagentToolActivity(session, const []);
+  for (final child in session.childStates.entries) {
+    final group = d.acpChildGroup(child.key);
+    if (retained.contains(group)) continue;
+    agents.add(
+      AcpSubagentTranscriptEntry(
+        id: 'subagent-$group',
+        launchToolCallId: group,
+        sessionId: child.key,
+        toolActivity: liveActivity[group],
+        owner: AcpStatusEntry(
+          id: 'retained-$group',
+          message: acpSubagentLabel(
+            child.value.title,
+            child.value.description,
+          ).name,
+          subagentStatus: acpSubagentStateLabel(child.value.status),
+          detail: 'The earlier transcript for this subagent has been trimmed.',
+          stop: acpSubagentStop(child.value),
+        ),
+        entries: const [],
+      ),
+    );
+  }
+  return agents;
+}
+
 String? _groupId(AcpTimelineEntry entry) => switch (entry) {
   AcpToolCallEntry(:final toolCall) => toolCall.id,
   AcpStatusEntry(:final groupId) => groupId,
   _ => null,
 };
 
-List<AcpTimelineEntry> _nestSubagentEntries(List<AcpTimelineEntry> source) {
+List<AcpTimelineEntry> _nestSubagentEntries(
+  List<AcpTimelineEntry> source,
+  d.AcpSessionState state,
+) {
+  final liveActivity = _subagentToolActivity(state, source);
   final childrenByParent = <String, List<AcpTimelineEntry>>{};
   final topLevel = <AcpTimelineEntry>[];
   for (final entry in source) {
@@ -388,7 +476,11 @@ List<AcpTimelineEntry> _nestSubagentEntries(List<AcpTimelineEntry> source) {
     }
   }
 
-  AcpTimelineEntry groupEntry(AcpTimelineEntry entry, int depth) {
+  AcpTimelineEntry groupEntry(
+    AcpTimelineEntry entry,
+    int depth,
+    String? parentSession,
+  ) {
     final group = _groupId(entry);
     if (group == null) return entry;
     final children = depth > 8 ? null : childrenByParent.remove(group);
@@ -396,26 +488,46 @@ List<AcpTimelineEntry> _nestSubagentEntries(List<AcpTimelineEntry> source) {
         entry is AcpStatusEntry ||
         (entry is AcpToolCallEntry && entry.isSubagent);
     if (!announced && (children == null || children.isEmpty)) return entry;
+    final scope = d.acpChildSessionId(group) ?? parentSession;
     return AcpSubagentTranscriptEntry(
       id: 'subagent-$group',
       launchToolCallId: group,
+      sessionId: scope,
+      toolActivity: liveActivity[group],
       owner: entry,
       entries: [
         for (final child in children ?? const <AcpTimelineEntry>[])
-          groupEntry(child, depth + 1),
+          groupEntry(child, depth + 1, scope),
       ],
     );
   }
 
-  final result = [for (final entry in topLevel) groupEntry(entry, 0)];
+  final result = [for (final entry in topLevel) groupEntry(entry, 0, null)];
   for (final parent in childrenByParent.keys.toList(growable: false)) {
     final orphaned = childrenByParent.remove(parent);
     if (orphaned != null && orphaned.isNotEmpty) {
+      final childId = d.acpChildSessionId(parent);
+      final child = state.childStates[childId];
       result.add(
         AcpSubagentTranscriptEntry(
           id: 'subagent-orphan-$parent',
           launchToolCallId: parent,
-          entries: [for (final child in orphaned) groupEntry(child, 0)],
+          sessionId: childId,
+          toolActivity: liveActivity[parent],
+          owner: child == null
+              ? null
+              : AcpStatusEntry(
+                  id: 'retained-$parent',
+                  message: acpSubagentLabel(
+                    child.title,
+                    child.description,
+                  ).name,
+                  subagentStatus: acpSubagentStateLabel(child.status),
+                  stop: acpSubagentStop(child),
+                ),
+          entries: [
+            for (final child in orphaned) groupEntry(child, 0, childId),
+          ],
         ),
       );
     }

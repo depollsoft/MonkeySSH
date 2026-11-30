@@ -1,7 +1,11 @@
+import 'dart:convert';
+
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:markdown/markdown.dart' as md;
 import 'package:material_ui/material_ui.dart';
+
+import 'markdown_front_matter_syntax.dart';
 
 /// Tag of the block that holds what one HTML block converted to.
 ///
@@ -137,6 +141,7 @@ createMarkdownDocumentSyntaxes({VoidCallback? onParseStart}) {
   return (
     block: [
       if (onParseStart != null) _ParseStartSyntax(onParseStart),
+      const MarkdownFrontMatterSyntax(),
       const _MarkdownDocumentHtmlBlockSyntax(converter),
       const _MarkdownDocumentAlertSyntax(),
     ],
@@ -160,7 +165,9 @@ MarkdownDocumentOutline parseMarkdownDocumentOutline(String data) {
     extensionSet: md.ExtensionSet.gitHubFlavored,
     encodeHtml: false,
   );
-  final nodes = document.parseLines(data.split(RegExp(r'\r?\n')));
+  // Split lines the way the renderer does (`\n`, `\r\n` and bare `\r`), so
+  // both parses see the same blocks and heading indices line up.
+  final nodes = document.parseLines(const LineSplitter().convert(data));
   final headings = <MarkdownDocumentHeading>[];
   // GitHub's slugger: a repeated slug takes the next free numeric suffix,
   // so `Step`, `Step`, `Step 1` become `step`, `step-1`, `step-1-1`.
