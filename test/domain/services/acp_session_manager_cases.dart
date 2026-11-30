@@ -1254,7 +1254,7 @@ void registerDomainServicesAcpSessionManagerTests() {
             'toolCallId': 'burst-tool',
             'status': 'in_progress',
             '_meta': {
-              'terminal_output': {
+              'terminal_output_delta': {
                 'terminal_id': 'term-burst',
                 'data': 'chunk-$i\n',
               },
