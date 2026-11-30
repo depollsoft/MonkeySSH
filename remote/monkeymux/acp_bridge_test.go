@@ -993,7 +993,10 @@ func TestAcpCompactReplayRetainsOnlyTranscriptAndOutstandingRequests(t *testing.
 	chunk := func(kind, text string) string {
 		return fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":%q,"content":{"type":"text","text":%q}}}}`, kind, text)
 	}
-	publish(chunk("agent_message_chunk", strings.Repeat("x", acpAdaptiveReplayMaxBytes)))
+	// Larger than the adaptive replay, so the attach falls back to the
+	// transcript, which still includes it.
+	early := chunk("agent_message_chunk", strings.Repeat("x", acpAdaptiveReplayMaxBytes))
+	publish(early)
 	first, second := chunk("user_message_chunk", "question"), chunk("agent_message_chunk", "answer")
 	publish(first)
 	publish(chunk("notice", "old notice"))
@@ -1006,7 +1009,7 @@ func TestAcpCompactReplayRetainsOnlyTranscriptAndOutstandingRequests(t *testing.
 	if hello.ReplayMode != "pending" {
 		t.Fatalf("replay mode = %q", hello.ReplayMode)
 	}
-	for _, want := range []string{first, second, permission} {
+	for _, want := range []string{early, first, second, permission} {
 		got := readTestAcpFrame(t, reader, peer)
 		if got.Type != "pending" || got.Sequence != 0 || string(got.Data) != want {
 			t.Fatalf("unexpected compact replay frame: %s", got.Type)
