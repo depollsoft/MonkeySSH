@@ -140,7 +140,7 @@ void registerAcpToolPresentationMapperTests() {
           const AcpToolCallUpdate(
             toolCallId: 'toolu_1',
             meta: {
-              'terminal_output_delta': {
+              'terminal_output': {
                 'terminal_id': 'toolu_1',
                 'data': 'total 0\n',
               },
@@ -162,7 +162,7 @@ void registerAcpToolPresentationMapperTests() {
           meta: {
             'terminal_output': {
               'terminal_id': 'toolu_1',
-              'data': 'total 0\ndrwxr-xr-x .\n',
+              'data': 'drwxr-xr-x .\n',
             },
             'terminal_exit': {'terminal_id': 'toolu_1', 'exit_code': 0},
           },

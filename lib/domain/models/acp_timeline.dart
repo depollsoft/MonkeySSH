@@ -302,7 +302,6 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     this.streamUpdateCount = 0,
     this.streamedTerminalOutput,
     this.streamedTerminalOutputTruncated = false,
-    this.streamedTerminalOutputFromDeltas = false,
     this.streamedTerminalId,
     this.streamedTerminalCwd,
     this.streamedTerminalExitCode,
@@ -374,29 +373,12 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   /// Monotonic count of merged updates observed for this tool call.
   final int streamUpdateCount;
 
-  /// Bounded tail of the command output an agent streams in `_meta`
-  /// (never logged).
-  ///
-  /// A `_meta.terminal_output_delta` chunk appends. A `_meta.terminal_output`
-  /// means one of two things, depending on the capabilities the adapter was
-  /// initialized with, which a reattached bridge may have negotiated before
-  /// this client declared `terminal_output_delta`:
-  /// - With the delta key, it is a snapshot of the whole output (Claude Code
-  ///   sends one for its first poll, a poll that overflows its read window,
-  ///   and the tool result).
-  /// - Without it, it is a chunk to append (the Zed convention, which Codex
-  ///   follows).
-  ///
-  /// It replaces the output after a delta, or when it holds all of the
-  /// output so far, as a snapshot does; otherwise it appends.
+  /// Bounded tail of incremental `_meta.terminal_output` chunks streamed by
+  /// adapters that support the `terminal_output` capability (never logged).
   final String? streamedTerminalOutput;
 
   /// Whether earlier characters were dropped from [streamedTerminalOutput].
   final bool streamedTerminalOutputTruncated;
-
-  /// Whether a `_meta.terminal_output_delta` chunk arrived for this call, so
-  /// the adapter sends `_meta.terminal_output` only as a snapshot.
-  final bool streamedTerminalOutputFromDeltas;
 
   /// Agent-reported terminal identifier from `_meta.terminal_info`,
   /// `_meta.terminal_output`, or `_meta.terminal_exit`.
@@ -426,8 +408,8 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   ///
   /// Content, locations, input, and output are treated as complete
   /// replacements per the ACP tool-call-update semantics; unspecified fields
-  /// retain their previous value. Streamed command output accumulates into
-  /// [streamedTerminalOutput] as described there.
+  /// retain their previous value. Incremental `_meta.terminal_output` chunks
+  /// are accumulated into [streamedTerminalOutput] rather than overwritten.
   AcpToolCallEntry merge(
     AcpToolCallUpdate update, {
     String? child,
@@ -449,14 +431,8 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     final terminalDelta = _extractTerminalMetaDelta(update.meta);
     var nextStreamedOutput = streamedTerminalOutput;
     var nextStreamedTruncated = streamedTerminalOutputTruncated;
-    var nextFromDeltas = streamedTerminalOutputFromDeltas;
-    if (terminalDelta.outputChunk case final chunk?) {
-      final replaces =
-          !terminalDelta.outputIsDelta &&
-          (nextFromDeltas || chunk.contains(nextStreamedOutput ?? ''));
-      if (replaces) nextStreamedTruncated = false;
-      if (terminalDelta.outputIsDelta) nextFromDeltas = true;
-      final combined = replaces || nextStreamedOutput == null
+    if (terminalDelta.outputChunk case final chunk? when chunk.isNotEmpty) {
+      final combined = nextStreamedOutput == null
           ? chunk
           : '$nextStreamedOutput$chunk';
       if (combined.length > kAcpToolStreamedOutputMaxChars) {
@@ -466,7 +442,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
         );
         nextStreamedTruncated = true;
       } else {
-        nextStreamedOutput = combined.isEmpty ? null : combined;
+        nextStreamedOutput = combined;
       }
     }
     final nextStreamedTerminalId =
@@ -540,7 +516,6 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       streamUpdateCount: streamUpdateCount + 1,
       streamedTerminalOutput: nextStreamedOutput,
       streamedTerminalOutputTruncated: nextStreamedTruncated,
-      streamedTerminalOutputFromDeltas: nextFromDeltas,
       streamedTerminalId: nextStreamedTerminalId,
       streamedTerminalCwd: nextStreamedCwd,
       streamedTerminalExitCode: nextStreamedExitCode,
@@ -577,7 +552,6 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     streamUpdateCount: streamUpdateCount,
     streamedTerminalOutput: streamedTerminalOutput,
     streamedTerminalOutputTruncated: streamedTerminalOutputTruncated,
-    streamedTerminalOutputFromDeltas: streamedTerminalOutputFromDeltas,
     streamedTerminalId: streamedTerminalId,
     streamedTerminalCwd: streamedTerminalCwd,
     streamedTerminalExitCode: streamedTerminalExitCode,
@@ -606,8 +580,6 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
           streamedTerminalOutput == other.streamedTerminalOutput &&
           streamedTerminalOutputTruncated ==
               other.streamedTerminalOutputTruncated &&
-          streamedTerminalOutputFromDeltas ==
-              other.streamedTerminalOutputFromDeltas &&
           streamedTerminalId == other.streamedTerminalId &&
           streamedTerminalCwd == other.streamedTerminalCwd &&
           streamedTerminalExitCode == other.streamedTerminalExitCode &&
@@ -643,7 +615,6 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     streamedTerminalOutputTruncated,
     Object.hash(
       reason,
-      streamedTerminalOutputFromDeltas,
       streamedTerminalId,
       streamedTerminalCwd,
       streamedTerminalExitCode,
@@ -1456,8 +1427,6 @@ class AcpTimelineBuilder {
       streamedTerminalOutput: defaults?.streamedTerminalOutput,
       streamedTerminalOutputTruncated:
           defaults?.streamedTerminalOutputTruncated ?? false,
-      streamedTerminalOutputFromDeltas:
-          defaults?.streamedTerminalOutputFromDeltas ?? false,
       streamedTerminalId: defaults?.streamedTerminalId,
       streamedTerminalCwd: defaults?.streamedTerminalCwd,
       streamedTerminalExitCode: defaults?.streamedTerminalExitCode,
@@ -2166,7 +2135,6 @@ class AcpTimelineBuilder {
       streamUpdateCount: entry.streamUpdateCount,
       streamedTerminalOutput: streamedOutput,
       streamedTerminalOutputTruncated: streamedTruncated,
-      streamedTerminalOutputFromDeltas: entry.streamedTerminalOutputFromDeltas,
       streamedTerminalId: streamedId,
       streamedTerminalCwd: streamedCwd,
       streamedTerminalExitCode: entry.streamedTerminalExitCode,
@@ -2367,7 +2335,6 @@ bool _isTerminalToolStatus(AcpToolStatus? status) =>
   String? terminalId,
   String? cwd,
   String? outputChunk,
-  bool outputIsDelta,
   int? exitCode,
   String? signal,
 })
@@ -2377,7 +2344,6 @@ _extractTerminalMetaDelta(AcpJsonMap meta) {
       terminalId: null,
       cwd: null,
       outputChunk: null,
-      outputIsDelta: false,
       exitCode: null,
       signal: null,
     );
@@ -2397,16 +2363,15 @@ _extractTerminalMetaDelta(AcpJsonMap meta) {
     if (infoCwd != null && infoCwd.isNotEmpty) cwd = infoCwd;
   }
 
-  final delta = AcpJson.objectField(meta, 'terminal_output_delta');
-  final output = delta ?? AcpJson.objectField(meta, 'terminal_output');
+  final output =
+      AcpJson.objectField(meta, 'terminal_output') ??
+      AcpJson.objectField(meta, 'terminal_output_delta');
   if (output != null) {
     terminalId ??=
         AcpJson.identifier(output, 'terminal_id') ??
         AcpJson.identifier(output, 'terminalId');
     final data = AcpJson.string(output, 'data');
-    // An empty snapshot still replaces the output (a command that wrote
-    // nothing clears the placeholder); an empty delta adds nothing.
-    if (data != null && (data.isNotEmpty || delta == null)) outputChunk = data;
+    if (data != null && data.isNotEmpty) outputChunk = data;
   }
 
   final exit = AcpJson.objectField(meta, 'terminal_exit');
@@ -2424,7 +2389,6 @@ _extractTerminalMetaDelta(AcpJsonMap meta) {
     terminalId: terminalId,
     cwd: cwd,
     outputChunk: outputChunk,
-    outputIsDelta: delta != null,
     exitCode: exitCode,
     signal: signal,
   );

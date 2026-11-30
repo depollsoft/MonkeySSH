@@ -644,11 +644,7 @@ final class AcpClientCapabilityService {
     meta: const <String, Object?>{
       'subagent-transcript': true,
       'terminal-auth': true,
-      // Commands the agent runs itself stream into the tool call's `_meta`:
-      // `terminal_output_delta` gets the output as it runs, while
-      // `terminal_output` alone gets it only with the result.
       'terminal_output': true,
-      'terminal_output_delta': true,
       kMcpUiExtensionId: <String, Object?>{
         'mimeTypes': <String>[kMcpUiHtmlMimeType],
       },

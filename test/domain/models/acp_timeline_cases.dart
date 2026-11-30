@@ -1324,7 +1324,7 @@ void registerDomainModelsAcpTimelineTests() {
     });
 
     group('live tool streaming metadata and timestamps', () {
-      test('accumulates _meta.terminal_output_delta chunks without overwriting and retains info/exit', () {
+      test('accumulates _meta.terminal_output chunks without overwriting and retains info/exit', () {
         var now = DateTime.utc(2026, 1, 1, 12);
         final builder = AcpTimelineBuilder(clock: () => now)
           ..apply(
@@ -1349,10 +1349,7 @@ void registerDomainModelsAcpTimelineTests() {
             toolCallId: 'cmd-1',
             status: AcpToolStatus.inProgress,
             meta: {
-              'terminal_output_delta': {
-                'terminal_id': 'term-42',
-                'data': 'line 1\n',
-              },
+              'terminal_output': {'terminal_id': 'term-42', 'data': 'line 1\n'},
             },
           ),
         );
@@ -1363,10 +1360,7 @@ void registerDomainModelsAcpTimelineTests() {
             toolCallId: 'cmd-1',
             status: AcpToolStatus.inProgress,
             meta: {
-              'terminal_output_delta': {
-                'terminal_id': 'term-42',
-                'data': 'line 2\n',
-              },
+              'terminal_output': {'terminal_id': 'term-42', 'data': 'line 2\n'},
             },
           ),
         );
@@ -1395,191 +1389,13 @@ void registerDomainModelsAcpTimelineTests() {
         expect(entry.streamedTerminalSignal, 'NONE');
         expect(entry.hasLiveOutput, isTrue);
         expect(entry.streamUpdateCount, 4);
-        expect(entry.meta.containsKey('terminal_output_delta'), isFalse);
+        expect(entry.meta.containsKey('terminal_output'), isFalse);
         expect(entry.startedAt, DateTime.utc(2026, 1, 1, 12));
         expect(entry.updatedAt, now);
         expect(entry.completedAt, now);
       });
 
-      test('appends _meta.terminal_output_delta chunks and lets a later whole terminal_output replace them', () {
-        AcpToolCallEntry apply(
-          AcpTimelineBuilder builder,
-          Map<String, Object?> meta,
-        ) =>
-            builder
-                    .apply(AcpToolCallUpdate(toolCallId: 'cmd-1', meta: meta))!
-                    .entries
-                    .single
-                as AcpToolCallEntry;
-        final builder = AcpTimelineBuilder()
-          ..apply(
-            const AcpToolCallUpdate(
-              toolCallId: 'cmd-1',
-              isInitial: true,
-              title: 'Run tests',
-              toolKind: AcpToolKind.execute,
-              status: AcpToolStatus.inProgress,
-              meta: {
-                'terminal_info': {'terminal_id': 'cmd-1'},
-              },
-            ),
-          );
-        apply(builder, const {
-          'terminal_output_delta': {'terminal_id': 'cmd-1', 'data': 'line 1\n'},
-        });
-        var entry = apply(builder, const {
-          'terminal_output_delta': {'terminal_id': 'cmd-1', 'data': 'line 2\n'},
-        });
-        expect(entry.streamedTerminalOutput, 'line 1\nline 2\n');
-        expect(entry.meta.containsKey('terminal_output_delta'), isFalse);
-
-        // Claude Code's tool result repeats the whole output, also the end the
-        // last poll missed.
-        entry = apply(builder, const {
-          'terminal_output': {
-            'terminal_id': 'cmd-1',
-            'data': 'line 1\nline 2\nline 3\n',
-          },
-        });
-        expect(entry.streamedTerminalOutput, 'line 1\nline 2\nline 3\n');
-
-        // A background command's notice is appended as a delta.
-        entry = apply(builder, const {
-          'terminal_output_delta': {'terminal_id': 'cmd-1', 'data': 'done\n'},
-        });
-        expect(entry.streamedTerminalOutput, 'line 1\nline 2\nline 3\ndone\n');
-      });
-
-      test('a _meta.terminal_output snapshot replaces an earlier snapshot without any delta', () {
-        // Claude Code's first foreground poll, and any poll that overflows its
-        // 8 KiB read window, is a snapshot. A command can finish before any
-        // delta, so the tool result's whole output must not be appended.
-        final builder = AcpTimelineBuilder()
-          ..apply(
-            const AcpToolCallUpdate(
-              toolCallId: 'cmd-1',
-              isInitial: true,
-              status: AcpToolStatus.inProgress,
-              meta: {
-                'terminal_info': {'terminal_id': 'cmd-1'},
-              },
-            ),
-          )
-          ..apply(
-            const AcpToolCallUpdate(
-              toolCallId: 'cmd-1',
-              meta: {
-                'terminal_output': {'terminal_id': 'cmd-1', 'data': 'tail 1\n'},
-              },
-            ),
-          );
-        final timeline = builder.apply(
-          const AcpToolCallUpdate(
-            toolCallId: 'cmd-1',
-            status: AcpToolStatus.completed,
-            meta: {
-              'terminal_output': {
-                'terminal_id': 'cmd-1',
-                'data': 'head\ntail 1\ntail 2\n',
-              },
-            },
-          ),
-        )!;
-        final entry = timeline.entries.single as AcpToolCallEntry;
-        expect(entry.streamedTerminalOutput, 'head\ntail 1\ntail 2\n');
-        expect(entry.streamedTerminalOutputTruncated, isFalse);
-      });
-
-      test('appends _meta.terminal_output chunks from an adapter initialized without terminal_output_delta', () {
-        // A bridge that reattaches serves the adapter's cached initialize, so
-        // an adapter started before this client declared the delta key keeps
-        // sending Zed-style chunks, and Codex then sends no final snapshot.
-        final builder = AcpTimelineBuilder();
-        for (final (index, data) in const ['a\n', 'b\n', 'a\n', ''].indexed) {
-          builder.apply(
-            AcpToolCallUpdate(
-              toolCallId: 'cmd-1',
-              isInitial: index == 0,
-              status: AcpToolStatus.inProgress,
-              meta: {
-                'terminal_info': const {'terminal_id': 'cmd-1'},
-                'terminal_output': {'terminal_id': 'cmd-1', 'data': data},
-              },
-            ),
-          );
-        }
-        final timeline = builder.apply(
-          const AcpToolCallUpdate(
-            toolCallId: 'cmd-1',
-            status: AcpToolStatus.completed,
-            meta: {
-              'terminal_exit': {'terminal_id': 'cmd-1', 'exit_code': 0},
-            },
-          ),
-        )!;
-        final entry = timeline.entries.single as AcpToolCallEntry;
-        expect(entry.streamedTerminalOutput, 'a\nb\na\n');
-        expect(entry.streamedTerminalOutputFromDeltas, isFalse);
-      });
-
-      test('an empty _meta.terminal_output snapshot clears the output, an empty delta does not', () {
-        final builder =
-            AcpTimelineBuilder(
-              limits: const AcpTimelineLimits(maxTotalBytes: 1024 * 1024),
-            )..apply(
-              AcpToolCallUpdate(
-                toolCallId: 'cmd-1',
-                isInitial: true,
-                status: AcpToolStatus.inProgress,
-                meta: {
-                  'terminal_output_delta': {
-                    'terminal_id': 'cmd-1',
-                    'data': 'x' * (kAcpToolStreamedOutputMaxChars + 1),
-                  },
-                },
-              ),
-            );
-        var entry =
-            builder
-                    .apply(
-                      const AcpToolCallUpdate(
-                        toolCallId: 'cmd-1',
-                        meta: {
-                          'terminal_output_delta': {
-                            'terminal_id': 'cmd-1',
-                            'data': '',
-                          },
-                        },
-                      ),
-                    )!
-                    .entries
-                    .single
-                as AcpToolCallEntry;
-        expect(entry.streamedTerminalOutput, isNotEmpty);
-        expect(entry.streamedTerminalOutputTruncated, isTrue);
-
-        entry =
-            builder
-                    .apply(
-                      const AcpToolCallUpdate(
-                        toolCallId: 'cmd-1',
-                        status: AcpToolStatus.completed,
-                        meta: {
-                          'terminal_output': {
-                            'terminal_id': 'cmd-1',
-                            'data': '',
-                          },
-                        },
-                      ),
-                    )!
-                    .entries
-                    .single
-                as AcpToolCallEntry;
-        expect(entry.streamedTerminalOutput, isNull);
-        expect(entry.streamedTerminalOutputTruncated, isFalse);
-      });
-
-      test('clips oversized _meta.terminal_output_delta to the bounded tail without splitting surrogates', () {
+      test('clips oversized _meta.terminal_output to the bounded tail without splitting surrogates', () {
         final builder = AcpTimelineBuilder(
           limits: const AcpTimelineLimits(maxTotalBytes: 1024 * 1024),
         );
@@ -1592,7 +1408,7 @@ void registerDomainModelsAcpTimelineTests() {
               isInitial: true,
               status: AcpToolStatus.inProgress,
               meta: {
-                'terminal_output_delta': {'terminal_id': 't1', 'data': chunk1},
+                'terminal_output': {'terminal_id': 't1', 'data': chunk1},
               },
             ),
           )
@@ -1601,7 +1417,7 @@ void registerDomainModelsAcpTimelineTests() {
               toolCallId: 'cmd-big',
               status: AcpToolStatus.inProgress,
               meta: {
-                'terminal_output_delta': {'terminal_id': 't1', 'data': tail},
+                'terminal_output': {'terminal_id': 't1', 'data': tail},
               },
             ),
           );
