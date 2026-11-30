@@ -144,7 +144,10 @@ class TmuxWindowLoader {
       }
       _snapshotsDuringFetch = null;
       if (_disposed || generation != _generation) return;
-      if (snapshots.isNotEmpty && windows != null) {
+      // Decided on the reply itself: a snapshot replayed onto an empty reply
+      // would make a partial list look like a complete one.
+      final isEmpty = windows?.isEmpty ?? false;
+      if (snapshots.isNotEmpty && windows != null && !isEmpty) {
         // The query decides membership; the snapshots carry newer fields for
         // the windows it kept. A failed query still goes through recovery
         // below, because only a structural reload can drop closed windows.
@@ -153,7 +156,6 @@ class TmuxWindowLoader {
           applyTmuxWindowChangeEvent,
         );
       }
-      final isEmpty = windows?.isEmpty ?? false;
       if (error == null) {
         if (isEmpty) {
           _emptyReloads++;
