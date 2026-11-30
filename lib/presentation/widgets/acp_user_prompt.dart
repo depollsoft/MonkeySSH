@@ -68,8 +68,9 @@ class AcpUserPromptView extends StatelessWidget {
   /// Inset of the card's content from its border.
   static const double _inset = 14;
 
-  /// Height of the queued status row: the Steer button's touch target.
-  static const double _headerHeight = 44;
+  /// Height of the queued status row: the Steer button's touch target, which
+  /// meets Android's 48 dp minimum as well as iOS's 44 pt.
+  static const double _headerHeight = kMinInteractiveDimension;
 
   /// Padding between the Steer button's label and the edge of its target.
   static const double _steerLabelInset = 10;
@@ -123,11 +124,10 @@ class AcpUserPromptView extends StatelessWidget {
     final isLastSegment = index == null || count == null || index == count - 1;
     const radius = Radius.circular(FluttyTheme.radiusMd);
     final showStatus = entry.queued && isFirstSegment;
-    final canSteer =
-        showStatus &&
-        onSteer != null &&
-        entry.localMessageId != null &&
-        !steering;
+    // Steering keeps the button's slot, hidden, so the header occupies the
+    // same space whether or not it wrapped at a narrow width or large text.
+    final hasSteerSlot =
+        showStatus && onSteer != null && entry.localMessageId != null;
     final segmentDescription = index != null && count != null
         ? ', part ${index + 1} of $count'
         : '';
@@ -151,12 +151,16 @@ class AcpUserPromptView extends StatelessWidget {
               color: scheme.onSurfaceVariant,
             ),
             const SizedBox(width: FluttyTheme.spacingXs),
-            Text(
-              steering ? 'steering…' : 'queued',
-              style: AcpChatTypography.monoStyleOf(context).copyWith(
-                color: scheme.onSurfaceVariant,
-                fontSize: 11,
-                fontWeight: FontWeight.w600,
+            Flexible(
+              child: Text(
+                steering ? 'steering…' : 'queued',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: AcpChatTypography.monoStyleOf(context).copyWith(
+                  color: scheme.onSurfaceVariant,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
           ],
@@ -188,38 +192,44 @@ class AcpUserPromptView extends StatelessWidget {
                 // no padding around it, and its label ends on the card inset.
                 padding: EdgeInsetsDirectional.only(
                   start: _inset,
-                  end: canSteer ? _inset - _steerLabelInset : _inset,
+                  end: hasSteerSlot ? _inset - _steerLabelInset : _inset,
                 ),
-                child: canSteer
+                child: hasSteerSlot
                     ? OverflowBar(
                         alignment: MainAxisAlignment.spaceBetween,
                         spacing: FluttyTheme.spacingSm,
                         overflowAlignment: OverflowBarAlignment.end,
                         children: [
                           badge,
-                          TextButton.icon(
-                            onPressed: () => onSteer!(entry.localMessageId!),
-                            style: TextButton.styleFrom(
-                              minimumSize: const Size.square(_headerHeight),
-                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: _steerLabelInset,
+                          Visibility(
+                            visible: !steering,
+                            maintainSize: true,
+                            maintainAnimation: true,
+                            maintainState: true,
+                            child: TextButton.icon(
+                              onPressed: steering
+                                  ? null
+                                  : () => onSteer!(entry.localMessageId!),
+                              style: TextButton.styleFrom(
+                                minimumSize: const Size.square(_headerHeight),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: _steerLabelInset,
+                                ),
+                                foregroundColor: legibleColor(
+                                  scheme.primary,
+                                  background: scheme.surfaceContainerHighest,
+                                ),
                               ),
-                              foregroundColor: legibleColor(
-                                scheme.primary,
-                                background: scheme.surfaceContainerHighest,
+                              icon: const Icon(
+                                Icons.turn_right_rounded,
+                                size: 18,
                               ),
+                              label: const Text('Steer now'),
                             ),
-                            icon: const Icon(
-                              Icons.turn_right_rounded,
-                              size: 18,
-                            ),
-                            label: const Text('Steer now'),
                           ),
                         ],
                       )
-                    // Same height without the button, so the card does not
-                    // jump when a steer request is sent.
                     : ConstrainedBox(
                         constraints: const BoxConstraints(
                           minHeight: _headerHeight,

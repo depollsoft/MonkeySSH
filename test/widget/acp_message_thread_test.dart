@@ -2179,7 +2179,7 @@ void main() {
     );
     final button = find.widgetWithText(TextButton, 'Steer now');
     expect(button, findsOneWidget);
-    expect(tester.getSize(button).height, greaterThanOrEqualTo(44));
+    expect(tester.getSize(button).height, greaterThanOrEqualTo(48));
     final prompt = find.widgetWithText(AcpUserPromptView, 'Steer now');
     final card = tester.getRect(prompt);
     final badge = tester.getRect(
@@ -2217,6 +2217,60 @@ void main() {
           .getRect(find.widgetWithText(AcpUserPromptView, 'follow up'))
           .height,
       moreOrLessEquals(card.height, epsilon: 1),
+    );
+  });
+
+  testWidgets('a wrapped queued header keeps its height while steering', (
+    tester,
+  ) async {
+    final entries = [
+      AcpUserPromptEntry(
+        id: 'msg',
+        localMessageId: 'local',
+        queued: true,
+        parts: const [AcpTextPart('follow up')],
+      ),
+    ];
+    Widget thread({String? steering}) => MediaQuery(
+      data: const MediaQueryData(
+        size: Size(220, 800),
+        textScaler: TextScaler.linear(2),
+        disableAnimations: true,
+      ),
+      child: MaterialApp(
+        theme: FluttyTheme.dark,
+        home: Scaffold(
+          body: SizedBox(
+            width: 220,
+            child: AcpMessageThread(
+              entries: entries,
+              onSteerQueuedPrompt: (_) {},
+              steeringMessageId: steering,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpWidget(thread());
+    final prompt = find.byType(AcpUserPromptView);
+    final queued = tester.getRect(prompt);
+    final button = find.widgetWithText(TextButton, 'Steer now');
+    // The header wrapped: the button sits below the badge.
+    expect(
+      tester.getRect(button).top,
+      greaterThanOrEqualTo(tester.getRect(find.text('queued')).bottom),
+    );
+    await tester.pumpWidget(thread(steering: 'local'));
+    expect(find.text('steering…'), findsOneWidget);
+    expect(find.text('Steer now').hitTestable(), findsNothing);
+    // Hidden from screen readers too, not only from taps.
+    final semantics = tester.ensureSemantics();
+    await tester.pump();
+    expect(find.semantics.byLabel('Steer now'), findsNothing);
+    semantics.dispose();
+    expect(
+      tester.getRect(prompt).height,
+      moreOrLessEquals(queued.height, epsilon: 0.5),
     );
   });
 
