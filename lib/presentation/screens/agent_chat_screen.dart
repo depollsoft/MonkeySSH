@@ -94,6 +94,7 @@ import '../widgets/ai_session_picker.dart';
 import '../widgets/brand_error_state.dart';
 import '../widgets/cursor_block.dart';
 import '../widgets/delete_confirmation_dialog.dart';
+import '../widgets/image_viewer_screen.dart';
 import '../widgets/scroll_edge_fade.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/terminal_menu_style.dart';
@@ -1114,56 +1115,18 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   }
 
   void _openImageViewer(ui.AcpImageContent image) {
-    final size = MediaQuery.sizeOf(context);
-    showDialog<void>(
-      context: context,
-      useSafeArea: false,
-      barrierColor: Colors.black,
-      builder: (context) => Dialog.fullscreen(
-        backgroundColor: Colors.black,
-        child: SizedBox(
-          key: const ValueKey('acp-image-viewer'),
-          width: size.width,
-          height: size.height,
-          child: Stack(
-            children: [
-              Positioned.fill(
-                child: InteractiveViewer(
-                  minScale: 0.5,
-                  maxScale: 8,
-                  boundaryMargin: const EdgeInsets.all(96),
-                  clipBehavior: Clip.none,
-                  child: Center(
-                    child: AcpInlineImage(
-                      image: image,
-                      resolver: _resolveChatImage,
-                      maxWidth: size.width,
-                      maxHeight: size.height,
-                      defaultDecodeDimension: kAcpMaxImageDecodeDimension,
-                      showFrame: false,
-                    ),
-                  ),
-                ),
-              ),
-              Positioned(
-                top: 0,
-                right: 0,
-                child: SafeArea(
-                  child: Padding(
-                    padding: const EdgeInsets.all(FluttyTheme.spacingSm),
-                    child: IconButton.filled(
-                      style: IconButton.styleFrom(
-                        backgroundColor: Colors.black54,
-                        foregroundColor: Colors.white,
-                      ),
-                      tooltip: 'Close image',
-                      icon: const Icon(Icons.close),
-                      onPressed: () => Navigator.of(context).pop(),
-                    ),
-                  ),
-                ),
-              ),
-            ],
+    unawaited(
+      ImageViewerScreen.open(
+        context,
+        title: acpImageViewerTitle(image),
+        child: LayoutBuilder(
+          builder: (context, constraints) => AcpInlineImage(
+            image: image,
+            resolver: _resolveChatImage,
+            maxWidth: constraints.maxWidth,
+            maxHeight: constraints.maxHeight,
+            defaultDecodeDimension: kAcpMaxImageDecodeDimension,
+            showFrame: false,
           ),
         ),
       ),
