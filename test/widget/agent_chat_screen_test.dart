@@ -42,9 +42,11 @@ import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
+import 'package:monkeyssh/presentation/widgets/image_viewer_screen.dart';
 import 'package:monkeyssh/presentation/widgets/scroll_edge_fade.dart';
 import 'package:monkeyssh/presentation/widgets/system_bottom_inset.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_pinch_zoom_gesture_handler.dart';
+import 'package:monkeyssh/presentation/widgets/zoomable_image_viewer.dart';
 
 import '../helpers/keyboard_visibility_channel.dart';
 import '../helpers/mocks.dart';
@@ -1101,30 +1103,24 @@ void main() {
     inlineImage.onTap!(inlineImage.image);
     await tester.pumpAndSettle();
 
-    expect(find.byType(InteractiveViewer), findsOneWidget);
-    final interactive = tester.widget<InteractiveViewer>(
-      find.byType(InteractiveViewer),
-    );
-    expect(interactive.minScale, 0.5);
-    expect(interactive.maxScale, 8);
-    expect(interactive.panEnabled, isTrue);
-    expect(interactive.scaleEnabled, isTrue);
-    expect(interactive.clipBehavior, Clip.none);
-    final dialog = tester.widget<Dialog>(find.byType(Dialog));
-    expect(dialog.backgroundColor, Colors.black);
+    // The same viewer as SFTP image previews.
+    expect(find.byType(ImageViewerScreen), findsOneWidget);
+    expect(find.byType(ZoomableImageViewer), findsOneWidget);
+    expect(find.text('Image'), findsOneWidget);
     final viewerImage = tester
         .widgetList<AcpInlineImage>(find.byType(AcpInlineImage))
         .last;
     expect(viewerImage.showFrame, isFalse);
-    expect(findTooltip('Close image'), findsOneWidget);
     final viewerSize = tester.getSize(
-      find.byKey(const ValueKey('acp-image-viewer')),
+      find.byKey(const ValueKey('image-viewer')),
     );
     expect(viewerSize.width, greaterThan(0));
     expect(viewerSize.height, greaterThan(0));
+    expect(viewerImage.maxWidth, viewerSize.width);
+    expect(viewerImage.maxHeight, viewerSize.height);
     final zoomImage = tester.widget<Image>(
       find.descendant(
-        of: find.byType(InteractiveViewer),
+        of: find.byType(ZoomableImageViewer),
         matching: find.byType(Image),
       ),
     );
