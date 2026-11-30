@@ -1151,7 +1151,9 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     );
     return TerminalClientCommandResult(
       output: response.data ?? '',
-      exitCode: response.exitCode,
+      // The server omits a zero exit code (`omitempty`), so a reply without
+      // one is a success, not an unknown status.
+      exitCode: response.exitCode ?? 0,
     );
   }
 
@@ -1189,7 +1191,9 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     );
     return TerminalClientCommandResult(
       output: response.data ?? '',
-      exitCode: response.exitCode,
+      // The server omits a zero exit code (`omitempty`), so a reply without
+      // one is a success, not an unknown status.
+      exitCode: response.exitCode ?? 0,
     );
   }
 

@@ -930,7 +930,7 @@ void main() {
               'type': 'command_output',
               'status': 'ok',
               'data': data,
-              'exitCode': 0,
+              // Like the real server, a zero exit code is omitted.
             }),
           );
         },
