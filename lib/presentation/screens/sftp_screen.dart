@@ -676,7 +676,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       if (rethrowTimeout && e is TimeoutException) {
         rethrow;
       }
-      return _handleLoadDirectoryFailure(
+      // Awaited so the finally below keeps the refresh bar up through a
+      // reconnect, not only the failed listing.
+      return await _handleLoadDirectoryFailure(
         e,
         path,
         request: request,
