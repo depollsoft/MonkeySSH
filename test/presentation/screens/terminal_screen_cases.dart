@@ -7130,6 +7130,129 @@ void registerTerminalScreenTests({required int partIndex}) {
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
 
+      group('MonkeyMux switch refreshes once per confirmed window', () {
+        // `eventWhileSelecting` is the active window the server announces
+        // while select_window is still pending (null: no announcement).
+        Future<int> paneContextQueriesForSwitch(
+          WidgetTester tester, {
+          required int? eventWhileSelecting,
+        }) async {
+          final tmuxService = _MockTmuxService();
+          final monkeyMuxService = _MockMonkeyMuxService();
+          const sessionName = 'work';
+          List<TmuxWindow> windowsFor(int active) => [
+            for (final (index, name) in [
+              (0, 'shell'),
+              (1, 'agent'),
+              (2, 'logs'),
+            ])
+              TmuxWindow(
+                index: index,
+                name: name,
+                isActive: index == active,
+                id: '@$index',
+              ),
+          ];
+          var active = 0;
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: sessionName,
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          final muxFixture =
+              createMuxFixture(tmuxService, monkeyMuxService, sessionName)
+                ..stubPrefetch()
+                ..stubPaneContext()
+                ..stubForegroundClient()
+                ..stubWindows(() => windowsFor(active))
+                ..stubWindowEvents()
+                ..stubThemeRefresh();
+          final selecting = Completer<void>();
+          when(
+            () => monkeyMuxService.selectWindow(
+              session,
+              sessionName,
+              1,
+              windowId: any(named: 'windowId'),
+              extraFlags: any(named: 'extraFlags'),
+              clientImageSignatures: any(named: 'clientImageSignatures'),
+              suppressReplay: any(named: 'suppressReplay'),
+            ),
+          ).thenAnswer((_) => selecting.future);
+
+          await muxFixture.pump(tester);
+          await tester.pump();
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 1));
+          var paneContextQueries = 0;
+          when(
+            () => monkeyMuxService.currentPaneContext(
+              session,
+              sessionName,
+              priority: any(named: 'priority'),
+              extraFlags: any(named: 'extraFlags'),
+            ),
+          ).thenAnswer((_) async {
+            paneContextQueries++;
+            return null;
+          });
+
+          await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 350));
+          await tester.tap(find.text('agent'));
+          await tester.pump();
+
+          final announced = eventWhileSelecting;
+          if (announced != null) {
+            active = announced;
+            muxFixture.windowEvents.add(
+              TmuxWindowListEvent(windowsFor(announced)),
+            );
+            await tester.pump();
+            await tester.pump();
+          }
+          selecting.complete();
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 2));
+          return paneContextQueries;
+        }
+
+        testWidgets('the announcement during the select is the only refresh', (
+          tester,
+        ) async {
+          expect(
+            await paneContextQueriesForSwitch(tester, eventWhileSelecting: 1),
+            1,
+          );
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+        testWidgets(
+          "another window's announcement does not stand in for the switch",
+          (tester) async {
+            expect(
+              await paneContextQueriesForSwitch(tester, eventWhileSelecting: 2),
+              2,
+            );
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.android),
+        );
+
+        testWidgets(
+          'an acknowledgement without an announcement still refreshes',
+          (tester) async {
+            expect(
+              await paneContextQueriesForSwitch(
+                tester,
+                eventWhileSelecting: null,
+              ),
+              1,
+            );
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.android),
+        );
+      });
+
       testWidgets(
         'a window switch waits for a held Return to reach its window',
         (tester) async {
