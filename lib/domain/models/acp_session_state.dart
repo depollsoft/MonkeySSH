@@ -347,6 +347,7 @@ final class AcpSessionState {
     this.autoApprovePermissions = false,
     List<AcpAvailableCommand> availableCommands = const <AcpAvailableCommand>[],
     List<AcpPlanEntry> plan = const <AcpPlanEntry>[],
+    List<AcpPromptSuggestion> promptSuggestions = const <AcpPromptSuggestion>[],
     this.usage,
     this.notice,
     Map<String, AcpChildActivity> childStates = const {},
@@ -374,6 +375,9 @@ final class AcpSessionState {
          availableCommands,
        ),
        plan = List<AcpPlanEntry>.unmodifiable(plan),
+       promptSuggestions = List<AcpPromptSuggestion>.unmodifiable(
+         promptSuggestions,
+       ),
        pendingPermissions = List<AcpPendingPermission>.unmodifiable(
          pendingPermissions,
        ),
@@ -438,6 +442,12 @@ final class AcpSessionState {
 
   /// Latest execution plan entries.
   final List<AcpPlanEntry> plan;
+
+  /// Prompts the agent predicts the user sends next, most likely first.
+  ///
+  /// Each `prompt_suggestions_update` on the root session replaces the list,
+  /// and an empty one withdraws it. Never part of the history.
+  final List<AcpPromptSuggestion> promptSuggestions;
 
   /// Most recent undismissed live advisory.
   final AcpNoticeUpdate? notice;
@@ -580,6 +590,7 @@ final class AcpSessionState {
     bool? autoApprovePermissions,
     List<AcpAvailableCommand>? availableCommands,
     List<AcpPlanEntry>? plan,
+    List<AcpPromptSuggestion>? promptSuggestions,
     AcpUsageUpdate? usage,
     AcpNoticeUpdate? notice,
     bool clearNotice = false,
@@ -620,6 +631,7 @@ final class AcpSessionState {
         autoApprovePermissions ?? this.autoApprovePermissions,
     availableCommands: availableCommands ?? this.availableCommands,
     plan: plan ?? this.plan,
+    promptSuggestions: promptSuggestions ?? this.promptSuggestions,
     usage: usage ?? this.usage,
     childStates: childStates ?? this.childStates,
     liveTools: liveTools ?? this.liveTools,
@@ -689,6 +701,10 @@ final class AcpSessionState {
             other.availableCommands,
           ) &&
           const ListEquality<AcpPlanEntry>().equals(plan, other.plan) &&
+          const ListEquality<AcpPromptSuggestion>().equals(
+            promptSuggestions,
+            other.promptSuggestions,
+          ) &&
           const ListEquality<AcpPendingPermission>().equals(
             pendingPermissions,
             other.pendingPermissions,
@@ -738,6 +754,7 @@ final class AcpSessionState {
       const ListEquality<AcpSessionConfigOption>().hash(configOptions),
       const ListEquality<AcpAvailableCommand>().hash(availableCommands),
       const ListEquality<AcpPlanEntry>().hash(plan),
+      const ListEquality<AcpPromptSuggestion>().hash(promptSuggestions),
       const ListEquality<AcpPendingPermission>().hash(pendingPermissions),
       const ListEquality<AcpPendingWrite>().hash(pendingWrites),
       const ListEquality<AcpSessionElicitation>().hash(pendingElicitations),

@@ -1,0 +1,525 @@
+// ignore_for_file: public_member_api_docs
+
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
+import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
+import 'package:monkeyssh/domain/services/acp_client.dart';
+import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
+import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/acp_transport.dart';
+import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
+
+/// A small ACP agent: answers setup, records `session/fork` params, and
+/// pushes session updates on demand or while it answers `session/load`.
+class _Agent implements AcpTransport {
+  _Agent({this.replayOnLoad = const <Map<String, Object?>>[]});
+
+  final List<Map<String, Object?>> replayOnLoad;
+  final _incoming = StreamController<List<int>>(sync: true);
+  Map<String, Object?>? initializeParams;
+  final forkParams = <Map<String, Object?>>[];
+
+  /// When set, `session/fork` with a cursor fails with this JSON-RPC code.
+  int? forkCursorErrorCode;
+  var _sessions = 0;
+  bool closed = false;
+
+  @override
+  Stream<List<int>> get incoming => _incoming.stream;
+
+  @override
+  Future<void> write(List<int> bytes) async {
+    final message = (jsonDecode(utf8.decode(bytes).trim())! as Map)
+        .cast<String, Object?>();
+    final id = message['id'];
+    final method = message['method'];
+    if (id == null || method == null) return;
+    final params = (message['params'] as Map?)?.cast<String, Object?>() ?? {};
+    switch (method) {
+      case 'initialize':
+        initializeParams = params;
+        _reply(id, {
+          'protocolVersion': 1,
+          'agentCapabilities': {
+            'loadSession': true,
+            'sessionCapabilities': {'fork': <String, Object?>{}},
+          },
+        });
+      case 'session/new':
+        _reply(id, {'sessionId': 'session-${++_sessions}'});
+      case 'session/fork':
+        forkParams.add(params);
+        if (forkCursorErrorCode case final code?
+            when params['cursorId'] != null) {
+          _push({
+            'jsonrpc': '2.0',
+            'id': id,
+            'error': {'code': code, 'message': 'Unknown cursor'},
+          });
+        } else {
+          _reply(id, {'sessionId': 'fork-${++_sessions}'});
+        }
+      case 'session/load':
+        for (final update in replayOnLoad) {
+          push(params['sessionId']! as String, update);
+        }
+        _reply(id, <String, Object?>{});
+      case 'session/prompt':
+        _reply(id, {'stopReason': 'end_turn'});
+      default:
+        _reply(id, <String, Object?>{});
+    }
+  }
+
+  void push(String sessionId, Map<String, Object?> update) => _push({
+    'jsonrpc': '2.0',
+    'method': 'session/update',
+    'params': {'sessionId': sessionId, 'update': update},
+  });
+
+  void _reply(Object id, Object? result) =>
+      _push({'jsonrpc': '2.0', 'id': id, 'result': result});
+
+  void _push(Map<String, Object?> message) {
+    if (closed) return;
+    _incoming.add(utf8.encode('${jsonEncode(message)}\n'));
+  }
+
+  @override
+  Future<void> close() async {
+    if (closed) return;
+    closed = true;
+    await _incoming.close();
+  }
+}
+
+class _Connector implements AcpBridgeConnector {
+  _Connector(this.newAgent);
+
+  final _Agent Function() newAgent;
+  final agents = <String, _Agent>{};
+  final bridges = <String>{};
+  var _bridgeCount = 0;
+
+  MonkeyMuxAcpBridgeMetadata _metadata(String bridgeId) =>
+      MonkeyMuxAcpBridgeMetadata(
+        id: bridgeId,
+        provider: 'Claude Code',
+        commandHash: 'hash',
+        state: MonkeyMuxAcpProviderState.running,
+        clientCount: 0,
+        pendingRequestCount: 0,
+        inFlightTurnCount: 0,
+        lastActivity: DateTime(2026),
+        startedAt: DateTime(2026),
+        nextSequence: 1,
+      );
+
+  @override
+  Future<MonkeyMuxAcpBridgeStartResult> startBridge({
+    required int hostId,
+    required String providerId,
+    required String providerLabel,
+    required List<String> launchArgv,
+    required String cwd,
+    MonkeyMuxInstallConfirmation? confirmInstall,
+  }) async {
+    final bridgeId = 'bridge-${++_bridgeCount}';
+    bridges.add(bridgeId);
+    return MonkeyMuxAcpBridgeStartResult(bridgeId: bridgeId);
+  }
+
+  @override
+  Future<List<MonkeyMuxAcpBridgeMetadata>> listBridges(
+    int hostId, {
+    MonkeyMuxInstallConfirmation? confirmInstall,
+  }) async => [for (final id in bridges) _metadata(id)];
+
+  @override
+  Future<String> resolveWorkingDirectory(
+    int hostId,
+    String cwd, {
+    bool trustAbsolute = false,
+  }) async => cwd.startsWith('/') ? cwd : '/home/test/$cwd';
+
+  @override
+  Future<MonkeyMuxAcpBridgeMetadata> bridgeStatus(
+    int hostId,
+    String bridgeId,
+  ) async => _metadata(bridgeId);
+
+  @override
+  Future<void> stopBridge(int hostId, String bridgeId) async {
+    bridges.remove(bridgeId);
+  }
+
+  @override
+  AcpBridgeSession connect({
+    required int hostId,
+    required String bridgeId,
+    required String providerId,
+    int lastAcknowledgedSequence = 0,
+    bool takeOver = false,
+  }) {
+    final agent = agents[bridgeId] = newAgent();
+    final states = StreamController<MonkeyMuxAcpTransportState>.broadcast();
+    final errors = StreamController<MonkeyMuxAcpBridgeException>.broadcast();
+    final client = AcpClient(AcpJsonRpcConnection(transport: agent));
+    return AcpBridgeSession(
+      client: client,
+      readStatus: () => bridgeStatus(hostId, bridgeId),
+      transportStates: states.stream,
+      transportErrors: errors.stream,
+      onClose: () async {
+        await client.close();
+        await states.close();
+        await errors.close();
+      },
+    );
+  }
+
+  @override
+  Future<AcpHostCapabilityBinding?> resolveCapabilityBinding(
+    int hostId,
+  ) async => null;
+}
+
+Future<void> _pump() => Future<void>.delayed(const Duration(milliseconds: 20));
+
+Map<String, Object?> _suggestions(List<String> texts) => {
+  'sessionUpdate': 'prompt_suggestions_update',
+  'suggestions': [
+    for (final text in texts)
+      {
+        'prompt': [
+          {'type': 'text', 'text': text},
+        ],
+      },
+  ],
+};
+
+Map<String, Object?> _cursor(
+  String id, {
+  Map<String, Object?>? anchor,
+  Object? capabilities = const _Omitted(),
+}) => {
+  'sessionUpdate': 'cursor_update',
+  'cursorId': id,
+  'anchor': ?anchor,
+  if (capabilities is! _Omitted) 'capabilities': capabilities,
+};
+
+final class _Omitted {
+  const _Omitted();
+}
+
+const _fork = <String, Object?>{'fork': <String, Object?>{}};
+
+/// Registers session-manager tests for prompt suggestions and cursors.
+void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
+  group('acp_session_manager suggestions and cursors', () {
+    late AppDatabase database;
+    late AcpRecentSessionsService recentSessions;
+    late _Connector connector;
+    late AcpSessionManager manager;
+
+    AcpSessionManager build(_Connector custom) {
+      final built = AcpSessionManager(
+        connector: custom,
+        recentSessions: recentSessions,
+        isProUnlocked: () => true,
+        diagnostics: const NoopDiagnosticsLogger(),
+        detachedTurnPollInterval: const Duration(milliseconds: 10),
+      );
+      addTearDown(built.dispose);
+      return built;
+    }
+
+    setUp(() {
+      database = AppDatabase.forTesting(NativeDatabase.memory());
+      recentSessions = AcpRecentSessionsService(SettingsService(database));
+      connector = _Connector(_Agent.new);
+      manager = build(connector);
+    });
+
+    tearDown(() => database.close());
+
+    Future<AcpSessionKey> start() async {
+      final result = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/repo',
+      );
+      return (result as AcpSessionLaunchStarted).key;
+    }
+
+    test('advertises prompt suggestions and cursors', () async {
+      final key = await start();
+      final capabilities =
+          connector
+                  .agents[key.bridgeId]!
+                  .initializeParams!['clientCapabilities']!
+              as Map;
+      expect(
+        capabilities['session'],
+        allOf(
+          containsPair('promptSuggestions', <String, Object?>{}),
+          containsPair('cursors', <String, Object?>{}),
+        ),
+      );
+    });
+
+    test('replaces, withdraws and ignores child suggestions', () async {
+      final key = await start();
+      final agent = connector.agents[key.bridgeId]!;
+      List<String> texts() => [
+        for (final suggestion
+            in manager.state.byKeyValue(key.value)!.promptSuggestions)
+          suggestion.text,
+      ];
+
+      agent.push(key.acpSessionId, _suggestions(['Run the tests', 'Ship it']));
+      await _pump();
+      expect(texts(), ['Run the tests', 'Ship it']);
+
+      agent.push(key.acpSessionId, _suggestions(['Fix the lint']));
+      await _pump();
+      expect(texts(), ['Fix the lint']);
+
+      // A subagent's prediction is not the user's next prompt.
+      agent
+        ..push(key.acpSessionId, {
+          'sessionUpdate': 'subagent_update',
+          'sessionId': 'child-1',
+          'title': 'Explore',
+        })
+        ..push('child-1', _suggestions(['Child prompt']));
+      await _pump();
+      expect(texts(), ['Fix the lint']);
+
+      agent.push(key.acpSessionId, _suggestions(const []));
+      await _pump();
+      expect(texts(), isEmpty);
+    });
+
+    test('drops suggestions once the user sends a prompt', () async {
+      final key = await start();
+      connector.agents[key.bridgeId]!.push(
+        key.acpSessionId,
+        _suggestions(['Run the tests']),
+      );
+      await _pump();
+      expect(
+        manager.state.byKeyValue(key.value)!.promptSuggestions,
+        hasLength(1),
+      );
+
+      await manager.prompt(key, const [AcpTextContent('Run the tests')]);
+      expect(manager.state.byKeyValue(key.value)!.promptSuggestions, isEmpty);
+    });
+
+    test(
+      'keeps suggestions replayed by session/load out of the list',
+      () async {
+        final replaying = _Connector(
+          () => _Agent(
+            replayOnLoad: [
+              _suggestions(['Stale prediction']),
+            ],
+          ),
+        )..bridges.add('replay-bridge');
+        final replayManager = build(replaying);
+        final launched = await replayManager.reconnectSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          bridgeId: 'replay-bridge',
+          acpSessionId: 'stored',
+          cwd: '/repo',
+        );
+        final key = (launched as AcpSessionLaunchStarted).key;
+        await _pump();
+        expect(
+          replayManager.state.byKeyValue(key.value)!.promptSuggestions,
+          isEmpty,
+        );
+      },
+    );
+
+    test('applies cursor patches with a fixed anchor', () async {
+      final key = await start();
+      final agent = connector.agents[key.bridgeId]!;
+      bool canFork() =>
+          manager.state.byKeyValue(key.value)!.timeline.cursors.canFork('c1');
+
+      agent.push(
+        key.acpSessionId,
+        _cursor(
+          'c1',
+          anchor: {
+            'type': 'user_message',
+            'messageId': 'm1',
+            'position': 'before',
+          },
+          capabilities: _fork,
+        ),
+      );
+      await _pump();
+      expect(canFork(), isTrue);
+
+      // Omitted capabilities keep the stored value; a new anchor is ignored.
+      agent.push(
+        key.acpSessionId,
+        _cursor(
+          'c1',
+          anchor: {
+            'type': 'agent_message',
+            'messageId': 'm9',
+            'position': 'after',
+          },
+        ),
+      );
+      await _pump();
+      expect(canFork(), isTrue);
+      final anchor = manager.state
+          .byKeyValue(key.value)!
+          .timeline
+          .cursors['c1']!
+          .anchor!;
+      expect(
+        (anchor.type, anchor.entityId, anchor.position),
+        ('user_message', 'm1', 'before'),
+      );
+
+      agent.push(key.acpSessionId, _cursor('c1', capabilities: null));
+      await _pump();
+      expect(canFork(), isFalse);
+
+      agent.push(key.acpSessionId, _cursor('c1', capabilities: _fork));
+      await _pump();
+      expect(canFork(), isTrue);
+
+      agent.push(
+        key.acpSessionId,
+        _cursor('c1', capabilities: const <String, Object?>{}),
+      );
+      await _pump();
+      expect(canFork(), isFalse);
+
+      // A child session's cursor ids mean nothing on the root session.
+      agent
+        ..push(key.acpSessionId, {
+          'sessionUpdate': 'subagent_update',
+          'sessionId': 'child-1',
+          'title': 'Explore',
+        })
+        ..push(
+          'child-1',
+          _cursor(
+            'c2',
+            anchor: {
+              'type': 'user_message',
+              'messageId': 'm2',
+              'position': 'before',
+            },
+            capabilities: _fork,
+          ),
+        );
+      await _pump();
+      expect(
+        manager.state.byKeyValue(key.value)!.timeline.cursors['c2'],
+        isNull,
+      );
+    });
+
+    test('forks at a cursor that grants fork', () async {
+      final key = await start();
+      final agent = connector.agents[key.bridgeId]!
+        ..push(
+          key.acpSessionId,
+          _cursor(
+            'c1',
+            anchor: {
+              'type': 'agent_message',
+              'messageId': 'm1',
+              'position': 'after',
+            },
+            capabilities: _fork,
+          ),
+        );
+      await _pump();
+
+      final result = await manager.forkSession(key, cursorId: 'c1');
+      expect(result, isA<AcpSessionLaunchStarted>());
+      expect(agent.forkParams.single['cursorId'], 'c1');
+      expect(agent.forkParams.single['sessionId'], key.acpSessionId);
+
+      // A whole-session fork still omits the cursor.
+      await manager.forkSession(key);
+      expect(agent.forkParams.last.containsKey('cursorId'), isFalse);
+    });
+
+    test('never sends a cursor that does not grant fork', () async {
+      final key = await start();
+      final agent = connector.agents[key.bridgeId]!
+        ..push(
+          key.acpSessionId,
+          _cursor(
+            'c1',
+            anchor: {
+              'type': 'agent_message',
+              'messageId': 'm1',
+              'position': 'after',
+            },
+          ),
+        );
+      await _pump();
+
+      expect(
+        await manager.forkSession(key, cursorId: 'c1'),
+        isA<AcpSessionLaunchFailed>(),
+      );
+      expect(
+        await manager.forkSession(key, cursorId: 'unknown'),
+        isA<AcpSessionLaunchFailed>(),
+      );
+      expect(agent.forkParams, isEmpty);
+    });
+
+    test('stops offering a cursor the agent rejects', () async {
+      final key = await start();
+      final agent = connector.agents[key.bridgeId]!
+        ..forkCursorErrorCode = -32602
+        ..push(
+          key.acpSessionId,
+          _cursor(
+            'c1',
+            anchor: {
+              'type': 'agent_message',
+              'messageId': 'm1',
+              'position': 'after',
+            },
+            capabilities: _fork,
+          ),
+        );
+      await _pump();
+
+      final result = await manager.forkSession(key, cursorId: 'c1');
+      expect(result, isA<AcpSessionLaunchFailed>());
+      expect(agent.forkParams, hasLength(1));
+      final cursors = manager.state.byKeyValue(key.value)!.timeline.cursors;
+      expect(cursors.canFork('c1'), isFalse);
+      expect(cursors['c1']!.anchor?.entityId, 'm1');
+    });
+  });
+}

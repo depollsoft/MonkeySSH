@@ -640,6 +640,10 @@ final class AcpClientCapabilityService {
   /// for adapters that predate the stable capability.
   AcpClientCapabilities get capabilities => AcpClientCapabilities(
     sessionActivity: true,
+    // The chat offers suggestions above the composer and forks at cursors
+    // from the transcript (session state and timeline track both).
+    promptSuggestions: true,
+    cursors: true,
     terminalAuth: true,
     meta: const <String, Object?>{
       'subagent-transcript': true,

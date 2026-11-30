@@ -1196,9 +1196,14 @@ class AcpSessionManager {
   /// Returns the new session's launch result. The original session is not
   /// disturbed. Forking counts as a new live session for concurrency; the
   /// sessions in [replace] are stopped first to free a slot.
+  ///
+  /// With [cursorId], the fork keeps only the history before that session
+  /// cursor. It must be one the agent announced on [key] that currently
+  /// grants `fork`; any other id fails without asking the agent.
   Future<AcpSessionLaunchResult> forkSession(
     AcpSessionKey key, {
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
+    String? cursorId,
   }) => _serialize(() async {
     final controller = _controllers[key.value];
     if (controller == null) {
@@ -1210,13 +1215,22 @@ class AcpSessionManager {
         ),
       );
     }
+    if (cursorId != null &&
+        !controller.state.timeline.cursors.canFork(cursorId)) {
+      return AcpSessionLaunchFailed(key, _staleForkCursorError);
+    }
     if (replace.isNotEmpty) await _stopAll(replace);
     final decision = _evaluate('\u0000fork');
     if (decision is AcpConcurrencyRequiresChoice) {
       return AcpSessionLaunchBlocked(decision);
     }
-    return controller.fork();
+    return controller.fork(cursorId: cursorId);
   });
+
+  static const _staleForkCursorError = AcpSessionError(
+    kind: AcpSessionErrorKind.protocol,
+    message: 'The agent can no longer fork from this point.',
+  );
 
   /// Lists stored sessions that [key]'s running agent reports, newest first.
   ///
@@ -4055,7 +4069,21 @@ class _SessionController {
                 : next.copyWith(title: title);
             _scheduleRecentPersistence();
           }
+        // A replayed or reloaded list is stale: a loaded session starts with
+        // none, and the agent sends a fresh list for it.
+        case AcpPromptSuggestionsUpdate(:final suggestions)
+            when !notification.isReplay &&
+                _loadingTimelineBuilder == null &&
+                !attachment.client.connection.isLoadingSession(
+                  _key.acpSessionId,
+                ):
+          next = next.copyWith(
+            promptSuggestions: suggestions.length <= _maxPromptSuggestions
+                ? suggestions
+                : suggestions.sublist(0, _maxPromptSuggestions),
+          );
         case AcpPromptSuggestionsUpdate():
+        // Cursors are tracked by the timeline, which owns their anchors.
         case AcpCursorUpdate():
         case AcpContentChunkUpdate():
         case AcpToolCallUpdate():
@@ -4065,6 +4093,8 @@ class _SessionController {
       return next;
     }, notifyManager: false);
   }
+
+  static const _maxPromptSuggestions = 8;
 
   static List<T> _bounded<T>(List<T> values, int maxLength) =>
       values.length <= maxLength
@@ -4317,6 +4347,8 @@ class _SessionController {
         clearLastStopReason: true,
         lastActivityAt: _clock(),
         timeline: _timelineBuilder.snapshot(),
+        // The prompt makes them out of date; the agent sends a new list.
+        promptSuggestions: const <AcpPromptSuggestion>[],
       ),
     );
     unawaited(_drainPromptQueue());
@@ -4645,12 +4677,13 @@ class _SessionController {
     }
   }
 
-  Future<AcpSessionLaunchResult> fork() async {
+  Future<AcpSessionLaunchResult> fork({String? cursorId}) async {
     try {
       final workspace = _workspaceSetup(null);
       final result = await attachment.client.forkSession(
         sessionId: _key.acpSessionId,
         cwd: _cwd,
+        cursorId: cursorId,
         mcpServers: workspace.mcpServers,
         additionalDirectories: workspace.additionalDirectories,
       );
@@ -4697,6 +4730,19 @@ class _SessionController {
           kind: AcpSessionErrorKind.unsupportedCapability,
           message: 'This agent does not support forking sessions.',
         ),
+      );
+    } on AcpRemoteException catch (error) {
+      if (cursorId == null || error.code != -32602) {
+        return AcpSessionLaunchFailed(_key, _mapClientError(error));
+      }
+      // The agent no longer accepts the cursor: stop offering it.
+      _timelineBuilder.apply(
+        AcpCursorUpdate(cursorId: cursorId, hasCapabilities: true),
+      );
+      _update((s) => s.copyWith(timeline: _timelineBuilder.snapshot()));
+      return AcpSessionLaunchFailed(
+        _key,
+        AcpSessionManager._staleForkCursorError,
       );
     } on Object catch (error) {
       return AcpSessionLaunchFailed(_key, _mapClientError(error));

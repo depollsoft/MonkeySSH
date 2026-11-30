@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'acp_attachment.dart';
 import 'acp_content.dart';
 import 'acp_json.dart';
+import 'acp_session_cursors.dart';
 import 'acp_updates.dart';
 import 'mcp_ui.dart';
 
@@ -686,13 +687,15 @@ final class AcpTimeline {
     List<AcpTimelineEntry> entries = const <AcpTimelineEntry>[],
     this.overflowed = false,
     this.source,
+    this.cursors = const AcpSessionCursors.empty(),
   }) : entries = List<AcpTimelineEntry>.unmodifiable(entries);
 
   /// Creates the shared empty timeline.
   const AcpTimeline.empty()
     : entries = const <AcpTimelineEntry>[],
       overflowed = false,
-      source = null;
+      source = null,
+      cursors = const AcpSessionCursors.empty();
 
   /// Ordered timeline entries.
   final List<AcpTimelineEntry> entries;
@@ -709,6 +712,10 @@ final class AcpTimeline {
   /// its entries afresh. Not part of equality.
   final Object? source;
 
+  /// The root session's cursors, anchored to [entries]. A replay that
+  /// rebuilds the timeline rebuilds them too.
+  final AcpSessionCursors cursors;
+
   /// Whether the timeline currently holds no entries.
   bool get isEmpty => entries.isEmpty;
 
@@ -720,11 +727,13 @@ final class AcpTimeline {
       identical(this, other) ||
       other is AcpTimeline &&
           overflowed == other.overflowed &&
+          cursors == other.cursors &&
           const ListEquality<AcpTimelineEntry>().equals(entries, other.entries);
 
   @override
   int get hashCode => Object.hash(
     overflowed,
+    cursors,
     const ListEquality<AcpTimelineEntry>().hash(entries),
   );
 }
@@ -1062,6 +1071,7 @@ class AcpTimelineBuilder {
   final _ambiguousEchoes = <String, _PromptEcho>{};
   bool _suppressingUserEcho = false;
   String? _suppressedUserEchoMessageId;
+  final _cursors = AcpSessionCursorTracker();
 
   /// Whether any transcript entries have been collected.
   bool get isEmpty => _entries.isEmpty;
@@ -1238,6 +1248,11 @@ class AcpTimelineBuilder {
         );
         _enforceLimits();
         return createSnapshot ? snapshot() : null;
+      // Cursors belong to the session that announced them; a child's ids
+      // mean nothing on the root timeline.
+      case final AcpCursorUpdate cursor when childSessionId == null:
+        if (!_cursors.apply(cursor)) return null;
+        return createSnapshot ? snapshot() : null;
       case AcpNoticeUpdate():
       // Session-scoped updates are normalized on the session state, not here.
       case AcpPlanUpdate():
@@ -1356,8 +1371,12 @@ class AcpTimelineBuilder {
   }
 
   /// Returns an immutable snapshot of the current timeline.
-  AcpTimeline snapshot() =>
-      AcpTimeline(entries: _entries, overflowed: _overflowed, source: _source);
+  AcpTimeline snapshot() => AcpTimeline(
+    entries: _entries,
+    overflowed: _overflowed,
+    source: _source,
+    cursors: _cursors.snapshot(),
+  );
 
   /// Carries unsent local prompts into a replacement history after a reload.
   /// Their identifiers remain valid for dispatch and failed-send rollback.
