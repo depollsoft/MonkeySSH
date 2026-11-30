@@ -1556,6 +1556,63 @@ void main() {
       expect(tester.getTopLeft(reading()).dy, moreOrLessEquals(before));
     });
 
+    testWidgets('keeps the reader\'s place inside the last message', (
+      tester,
+    ) async {
+      pending = {};
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(
+        wrap(
+          SizedBox(
+            height: 600,
+            child: AcpMessageThread(
+              controller: controller,
+              imageResolver: resolve,
+              entries: [
+                AcpAssistantMessageEntry(
+                  id: 'last',
+                  markdown: [
+                    'Screenshot:',
+                    '![shot](/tmp/shot.png)',
+                    for (var index = 0; index < 50; index++)
+                      'Paragraph $index under the screenshot.',
+                    'Reading line.',
+                    for (var index = 0; index < 30; index++)
+                      'Closing paragraph $index.',
+                  ].join('\n\n'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      final threadTop = tester.getTopLeft(find.byType(AcpMessageThread)).dy;
+      // The reading line sits 200 px into the viewport, the screenshot far
+      // above it, in the same message, with nothing after the message.
+      controller.jumpTo(
+        tester.getTopLeft(reading()).dy - threadTop - 200 + controller.offset,
+      );
+      await tester.pump();
+      expect(
+        tester.getBottomLeft(find.byType(AcpInlineImage)).dy,
+        lessThan(threadTop),
+      );
+      final before = tester.getTopLeft(reading()).dy;
+
+      pending['/tmp/shot.png']!.complete(buildTestPng(400, 800));
+      for (var frame = 0; frame < 4; frame++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+
+      expect(
+        tester.getSize(find.byType(AcpInlineImage)).height,
+        moreOrLessEquals(260),
+      );
+      expect(tester.getTopLeft(reading()).dy, moreOrLessEquals(before));
+    });
+
     testWidgets('keeps the dragged content under the finger', (tester) async {
       await pumpThread(tester);
       final gesture = await tester.startGesture(

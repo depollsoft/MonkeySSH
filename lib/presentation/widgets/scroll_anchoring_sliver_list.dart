@@ -237,6 +237,7 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
   /// viewport, in the layout the list has before this one.
   _Anchor? _findAnchor() {
     final edge = constraints.scrollOffset;
+    _Anchor? holder;
     for (var item = firstChild; item != null; item = childAfter(item)) {
       final offset = childScrollOffset(item);
       if (offset == null || !item.hasSize) return null;
@@ -244,11 +245,19 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
         return _anchorAt(item, item, offset);
       }
       if (offset + paintExtentOf(item) > edge) {
-        final inner = _firstBlockBelow(item, Matrix4.identity(), edge - offset);
-        if (inner != null) return _anchorAt(inner.$1, item, offset + inner.$2);
+        final inner = _blockAt(item, Matrix4.identity(), edge - offset);
+        if (inner != null && inner.below) {
+          return _anchorAt(inner.box, item, offset + inner.top);
+        }
+        holder ??= inner == null
+            ? _anchorAt(item, item, offset)
+            : _anchorAt(inner.box, item, offset + inner.top);
       }
     }
-    return null;
+    // Nothing starts below the edge, as when it falls in the last paragraph
+    // of the list: keep the innermost block that holds it, which moves with
+    // whatever changes above it.
+    return holder;
   }
 
   _Anchor _anchorAt(RenderBox box, RenderBox item, double top) => _Anchor(
@@ -259,14 +268,17 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
   );
 
   /// The first descendant block of [node] whose top, relative to the list
-  /// child, is at or below [edge], with that top. [toItem] maps [node] into
-  /// the list child.
+  /// child, is at or below [edge], with that top and `below` set. Without
+  /// one, the innermost block that holds the edge, with `below` unset.
+  /// [toItem] maps [node] into the list child.
   ///
   /// Content inside the child that holds the edge comes before the children
   /// after it, so that child is searched first. A node whose children share
   /// a line, such as images side by side, is one block: where each sits in
-  /// the line depends on its neighbours, not on the content above.
-  static (RenderBox, double)? _firstBlockBelow(
+  /// the line depends on its neighbours, not on the content above. Children
+  /// a stack positions over the others, such as a highlight, are not part of
+  /// the flow and are skipped.
+  static ({RenderBox box, double top, bool below})? _blockAt(
     RenderBox node,
     Matrix4 toItem,
     double edge, {
@@ -278,6 +290,7 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
     var previousBottom = double.negativeInfinity;
     node.visitChildren((child) {
       if (sharesLine || child is! RenderBox || !child.hasSize) return;
+      if (child.parentData case StackParentData(isPositioned: true)) return;
       final childToItem = toItem.clone();
       node.applyPaintTransform(child, childToItem);
       final top = MatrixUtils.transformPoint(childToItem, Offset.zero).dy;
@@ -292,18 +305,22 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
     if (sharesLine) return null;
     for (var index = 0; index < children.length; index++) {
       final (child, childToItem, top) = children[index];
-      if (top >= edge - precisionErrorTolerance) return (child, top);
+      if (top >= edge - precisionErrorTolerance) {
+        return (box: child, top: top, below: true);
+      }
       final holdsEdge =
           index + 1 == children.length ||
           children[index + 1].$3 >= edge - precisionErrorTolerance;
       if (holdsEdge) {
-        final inner = _firstBlockBelow(
-          child,
-          childToItem,
-          edge,
-          depth: depth + 1,
-        );
-        if (inner != null) return inner;
+        final inner = _blockAt(child, childToItem, edge, depth: depth + 1);
+        // A child after this one starts below the edge; prefer it to a
+        // block that only holds the edge.
+        if (inner != null && (inner.below || index + 1 == children.length)) {
+          return inner;
+        }
+        if (index + 1 == children.length) {
+          return (box: child, top: top, below: false);
+        }
       }
     }
     return null;

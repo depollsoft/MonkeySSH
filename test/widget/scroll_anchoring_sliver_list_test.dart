@@ -220,6 +220,78 @@ void main() {
     expect(controller.offset, 2350);
   });
 
+  testWidgets('keeps the place inside the last paragraph of the list', (
+    tester,
+  ) async {
+    // One row, wrapped like a transcript row in a stack with a positioned
+    // highlight: a box above a long paragraph, and nothing after it.
+    var boxHeight = 100.0;
+    late StateSetter setBox;
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: Align(
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            width: 300,
+            height: 400,
+            child: StatefulBuilder(
+              builder: (context, setState) {
+                setBox = setState;
+                return CustomScrollView(
+                  controller: controller,
+                  slivers: [
+                    ScrollAnchoringSliverList(
+                      delegate: SliverChildListDelegate([
+                        Stack(
+                          clipBehavior: Clip.none,
+                          children: [
+                            const Positioned(
+                              left: -6,
+                              right: -6,
+                              top: -4,
+                              bottom: -4,
+                              child: SizedBox.shrink(),
+                            ),
+                            Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                ScrollAnchoredBox(
+                                  child: SizedBox(height: boxHeight),
+                                ),
+                                Text(
+                                  List.generate(
+                                    80,
+                                    (index) => 'line $index',
+                                  ).join('\n'),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ]),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    // The paragraph runs from 100 to 1220; the edge falls inside it.
+    controller.jumpTo(500);
+    await tester.pump();
+    final paragraph = find.textContaining('line 0');
+    final before = tester.getTopLeft(paragraph).dy;
+
+    setBox(() => boxHeight = 260);
+    await tester.pump();
+
+    expect(tester.getTopLeft(paragraph).dy, before);
+    expect(controller.offset, 660);
+  });
+
   testWidgets('a box growing in view moves the rows after it', (tester) async {
     await pumpList(tester);
     controller.jumpTo(450);
