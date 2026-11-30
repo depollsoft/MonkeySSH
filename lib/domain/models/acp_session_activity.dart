@@ -15,8 +15,13 @@ extension AcpSessionActiveWork on AcpSessionState {
   /// A prompt turn in flight is work. So is a subagent this connection
   /// confirmed `running` or `requires_action`: in ACP the parent's
   /// `session/prompt` can return while its children keep working, and only
-  /// their `subagent_update` reports when they stop.
+  /// their `subagent_update` reports when they stop. A turn the agent started
+  /// on its own and a command still running in the background are work too.
+  /// A watch (for example a Monitor) is not: it only waits for events, and
+  /// each event it reports starts an agent turn.
   bool get hasActiveWork =>
       promptStatus != AcpPromptStatus.idle ||
+      backgroundWork.agentTurn ||
+      backgroundWork.commands.isNotEmpty ||
       childStates.values.any(acpChildActivityIsActive);
 }

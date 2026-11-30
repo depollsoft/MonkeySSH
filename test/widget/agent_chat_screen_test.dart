@@ -13,6 +13,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
+import 'package:monkeyssh/domain/models/acp_background_work.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
 import 'package:monkeyssh/domain/models/acp_native_preview.dart';
@@ -2344,6 +2345,29 @@ void main() {
       isEmpty,
       reason: 'embedded status progress belongs to terminal chrome only',
     );
+  });
+
+  testWidgets('a turn the agent starts on its own shows the running cursor', (
+    tester,
+  ) async {
+    final idle = fakeAcpSession(timeline: fakeAcpTimeline('Monitor event'));
+    final manager = FakeAcpSessionManager(sessions: [idle]);
+    await tester.pumpWidget(_wrap(manager, embedded: true));
+    await tester.pump();
+    final cursor = find.byKey(const ValueKey('acp-running-cursor'));
+    expect(cursor, findsNothing);
+
+    manager.emit(
+      AcpSessionManagerState(
+        sessions: [
+          idle.copyWith(backgroundWork: AcpBackgroundWork(agentTurn: true)),
+        ],
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(cursor, findsOneWidget);
+    expect(find.byType(AcpComposer), findsOneWidget);
   });
 
   testWidgets('running cursor stays beside the final usage detail', (

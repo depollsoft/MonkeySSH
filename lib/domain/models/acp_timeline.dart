@@ -1143,6 +1143,16 @@ class AcpTimelineBuilder {
     return markLocalUserPromptSent(messageId);
   }
 
+  /// Ends the root conversation's open message at a prompt's response.
+  ///
+  /// An agent can start a turn on its own later, for example to answer an
+  /// event from background work. Its chunks may carry no message id, and must
+  /// start a new message rather than extend the finished reply.
+  AcpTimeline closeOpenMessage() {
+    _openMessages.remove(null);
+    return snapshot();
+  }
+
   /// Allows the provider to echo a steer between chunks of the active reply.
   void expectSteerEcho(String messageId, List<AcpContentBlock> content) =>
       _rememberPromptEcho(messageId, content);

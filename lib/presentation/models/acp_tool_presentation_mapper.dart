@@ -9,6 +9,8 @@ library;
 import 'dart:convert';
 import 'dart:math' as math;
 
+import '../../domain/models/acp_background_work.dart'
+    show AcpBackgroundCommandFacts;
 import '../../domain/models/acp_json.dart';
 import '../../domain/models/acp_timeline.dart' as d;
 import '../../domain/models/acp_tool_subject.dart';
@@ -872,6 +874,7 @@ AcpToolPresentation? buildAcpToolPresentation({
   Map<String, Object?>? rawOutputMap,
   String? promotedReason,
   String? consumedReasonKey,
+  AcpBackgroundCommandFacts? background,
 }) {
   final isActive =
       status == AcpToolStatus.pending || status == AcpToolStatus.running;
@@ -908,6 +911,7 @@ AcpToolPresentation? buildAcpToolPresentation({
       selectedRawOutput: selectedRawOutput,
       terminalIds: terminalIds,
       maxToolTextChars: maxToolTextChars,
+      background: background,
     );
   }
 
@@ -1016,6 +1020,7 @@ AcpCommandToolPresentation _buildCommandPresentation({
   required String? selectedRawOutput,
   required List<String> terminalIds,
   required int maxToolTextChars,
+  AcpBackgroundCommandFacts? background,
 }) {
   final claude = AcpJson.objectField(entry.meta, 'claudeCode');
   final claudeResponse = claude == null
@@ -1127,6 +1132,8 @@ AcpCommandToolPresentation _buildCommandPresentation({
     interrupted: interrupted,
     isLiveOutput: isActive && hasStreamContent,
     outputTruncated: outputTruncated,
+    runsInBackground: background != null,
+    outputPath: background?.outputPath,
   );
 }
 

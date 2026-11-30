@@ -6,6 +6,7 @@ import '../../domain/models/acp_timeline.dart'
 import '../../domain/models/acp_timeline.dart'
     show acpChildSessionId, acpScopedToolId;
 import '../../domain/models/acp_updates.dart' show AcpToolTerminal;
+import 'acp_background_activity.dart';
 import 'acp_subagent_presentation.dart';
 import 'acp_timeline.dart';
 
@@ -87,6 +88,12 @@ enum AcpActivityKind {
 
   /// A structured plan with unfinished steps.
   checklist,
+
+  /// A command the agent moved to the background.
+  background,
+
+  /// A watch the agent left running, whose end is approximate.
+  watch,
 }
 
 /// A line in the live activity disclosure.
@@ -101,6 +108,7 @@ class AcpOngoingItem {
     this.sessionId,
     this.stop = AcpSubagentStop.unavailable,
     this.titleIsCommand = false,
+    this.until,
   });
 
   /// Entity represented by the row.
@@ -127,6 +135,9 @@ class AcpOngoingItem {
 
   /// Whether this subagent can be stopped from its row.
   final AcpSubagentStop stop;
+
+  /// Latest time the activity can still be running, when it reports no end.
+  final DateTime? until;
 }
 
 /// Summarizes confirmed work, keeping plan progress outside execution counts.
@@ -297,7 +308,8 @@ List<AcpOngoingItem> acpOngoingActivity(
           collect(nested, index, label);
         }
       case AcpToolCallEntry(:final toolCall):
-        if (session.liveTools.containsKey(toolCall.id)) {
+        if (session.liveTools.containsKey(toolCall.id) ||
+            acpIsBackgroundActivity(session, toolCall.id)) {
           toolRows[toolCall.id] = (
             title: reasonOf(toolCall.id) ?? toolCall.title,
             owner: ownerLabel,
@@ -359,7 +371,8 @@ List<AcpOngoingItem> acpOngoingActivity(
   }
   for (final entry in session.liveTools.entries) {
     final tool = entry.value;
-    if (blockedTools.contains(entry.key) ||
+    if (acpIsBackgroundActivity(session, entry.key) ||
+        blockedTools.contains(entry.key) ||
         attachedTools.contains(entry.key) ||
         tool.terminalIds.any(
           (id) => terminalIds.contains((tool.sessionId, id)),
@@ -389,6 +402,11 @@ List<AcpOngoingItem> acpOngoingActivity(
       ),
     );
   }
+  work.addAll(
+    acpBackgroundActivity(session, {
+      for (final MapEntry(:key, :value) in toolRows.entries) key: value.target,
+    }),
+  );
   for (final terminal in running) {
     final reason = reasonOf(
       terminalTools[(terminal.sessionId, terminal.terminalId)],
