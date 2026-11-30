@@ -59,6 +59,7 @@ import '../controllers/acp_transcript_search_controller.dart';
 import '../controllers/acp_unread_tracker.dart';
 import '../controllers/system_keyboard_visibility_controller.dart';
 import '../models/acp_attachment_picker_adapters.dart';
+import '../models/acp_fork_points.dart';
 import '../models/acp_ongoing_activity.dart';
 import '../models/acp_resumable_sessions.dart';
 import '../models/acp_timeline.dart' as ui;
@@ -74,6 +75,7 @@ import '../widgets/acp_composer.dart';
 import '../widgets/acp_config_option_controls.dart';
 import '../widgets/acp_connection_support.dart';
 import '../widgets/acp_elicitation_surface.dart';
+import '../widgets/acp_entry_fork_actions.dart';
 import '../widgets/acp_inline_image.dart';
 import '../widgets/acp_markdown_paths.dart';
 import '../widgets/acp_mcp_app_actions.dart';
@@ -81,6 +83,7 @@ import '../widgets/acp_mcp_app_card.dart';
 import '../widgets/acp_message_thread.dart';
 import '../widgets/acp_ongoing_activity_bar.dart';
 import '../widgets/acp_permission_surface.dart';
+import '../widgets/acp_prompt_suggestions_bar.dart';
 import '../widgets/acp_resource_text_sheet.dart';
 import '../widgets/acp_session_presentation.dart';
 import '../widgets/acp_session_switcher.dart';
@@ -309,6 +312,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   late final AcpUnreadVisit _unread;
   AcpSessionState? _lastSession;
   List<ui.AcpTimelineEntry>? _lastEntries;
+  domain.AcpTimeline? _forkPointsTimeline;
+  Map<String, List<AcpForkPoint>> _forkPoints = const {};
   int? _lastVisibleEntryIndex;
   String? _lastVisibleRowId;
   Set<String> _collapsedTranscripts = const {};
@@ -1785,6 +1790,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                                 constraints.maxHeight * .24,
                               ),
                             ),
+                          if (composerVisible && session.remoteWriter == null)
+                            AcpPromptSuggestionsBar(
+                              key: const ValueKey('acp-chat-suggestions-slot'),
+                              suggestions: session.promptSuggestions,
+                              composer: _composer,
+                              gutter: gutter + FluttyTheme.spacingSm,
+                              onSelected: (_) =>
+                                  (widget.composerFocusController ??
+                                          _ownComposerFocusController)
+                                      .requestFocus(),
+                            ),
                           Visibility(
                             key: const ValueKey('acp-chat-composer-slot'),
                             visible: composerVisible,
@@ -2029,6 +2045,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                           unread.earlierHistoryUnavailable,
                     ),
               unreadJumpSerial: _unread.jumpSerial,
+              forkActions: AcpEntryForkActions(
+                points: _forkPointsOf(session),
+                onFork: (point) => unawaited(_forkAt(point)),
+              ),
             ),
           ),
         ),
@@ -2588,15 +2608,39 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     }
   }
 
+  /// Where the transcript offers to fork: cursors that grant `fork`, while
+  /// the agent can fork and the session is ready.
+  Map<String, List<AcpForkPoint>> _forkPointsOf(AcpSessionState session) {
+    if (!session.capabilities.session.fork ||
+        session.status != AcpConnectionStatus.ready) {
+      return const {};
+    }
+    if (!identical(_forkPointsTimeline, session.timeline)) {
+      _forkPointsTimeline = session.timeline;
+      _forkPoints = acpForkPoints(session.timeline);
+    }
+    return _forkPoints;
+  }
+
+  Future<void> _forkAt(AcpForkPoint point) async {
+    try {
+      await _fork(cursorId: point.cursorId);
+    } on Object {
+      if (mounted) _showSnack('Couldn’t fork this session. Try again.');
+    }
+  }
+
   /// Forks the current session, resolving a free-tier concurrency block with
   /// the same stop-and-continue vs. Pro-upgrade choice used elsewhere, then
-  /// opening the new session or surfacing a safe error.
-  Future<void> _fork() async {
+  /// opening the new session or surfacing a safe error. With [cursorId] the
+  /// fork keeps only the history before that session cursor.
+  Future<void> _fork({String? cursorId}) async {
     final manager = ref.read(acpSessionManagerProvider);
     final result = await runAcpLaunchWithConcurrencyResolution(
       context,
       ref,
-      launch: (replace) => manager.forkSession(_key, replace: replace),
+      launch: (replace) =>
+          manager.forkSession(_key, replace: replace, cursorId: cursorId),
       allowStopAndContinue: (decision) =>
           !decision.blockingSessionKeys.contains(_key.value),
     );

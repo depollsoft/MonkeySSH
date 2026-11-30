@@ -6,6 +6,7 @@ import 'controllers/acp_composer_draft_persistence_cases.dart';
 import 'controllers/acp_sftp_client_cache_cases.dart';
 import 'controllers/terminal_session_controller_cases.dart';
 import 'controllers/terminal_visibility_controller_cases.dart';
+import 'models/acp_fork_points_cases.dart';
 import 'models/acp_presentation_models_cases.dart';
 import 'models/acp_timeline_mapper_content_cases.dart';
 import 'providers/connection_attention_provider_cases.dart';
@@ -24,6 +25,7 @@ void main() {
   registerPresentationControllersAcpSftpClientCacheTests();
   registerPresentationControllersTerminalSessionControllerTests();
   registerPresentationControllersTerminalVisibilityControllerTests();
+  registerPresentationModelsAcpForkPointsTests();
   registerPresentationModelsAcpPresentationModelsTests();
   registerPresentationModelsAcpTimelineMapperContentTests();
   registerPresentationProvidersConnectionAttentionProviderTests();

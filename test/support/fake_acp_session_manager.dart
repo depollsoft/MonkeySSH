@@ -124,6 +124,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
   int forkCount = 0;
   final List<List<AcpSessionKey>> forkReplaceKeys = <List<AcpSessionKey>>[];
 
+  /// Cursor of each fork request, `null` for a whole-session fork.
+  final List<String?> forkCursorIds = <String?>[];
+
   /// Result returned by [startNewSession]; defaults to a safe failure.
   AcpSessionLaunchResult startNewSessionResult = const AcpSessionLaunchFailed(
     null,
@@ -368,8 +371,10 @@ class FakeAcpSessionManager extends AcpSessionManager {
   Future<AcpSessionLaunchResult> forkSession(
     AcpSessionKey key, {
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
+    String? cursorId,
   }) async {
     forkCount++;
+    forkCursorIds.add(cursorId);
     forkReplaceKeys.add(List<AcpSessionKey>.unmodifiable(replace));
     stopped.addAll(replace.map((key) => key.value));
     if (forkResults.isNotEmpty) {
