@@ -120,7 +120,7 @@ class AcpPlanView extends StatelessWidget {
                   child: LinearProgressIndicator(
                     value: plan.progress,
                     minHeight: 4,
-                    backgroundColor: scheme.surfaceContainerHighest,
+                    backgroundColor: scheme.outlineVariant,
                     valueColor: AlwaysStoppedAnimation<Color>(scheme.primary),
                   ),
                 ),

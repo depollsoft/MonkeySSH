@@ -207,6 +207,7 @@ class AcpMessageThread extends StatefulWidget {
     this.footer,
     this.onStickyPromptTap,
     this.onSteerQueuedPrompt,
+    this.canSteerQueuedPrompt = true,
     this.steeringMessageId,
     this.imageResolver,
     this.onTapImage,
@@ -259,8 +260,13 @@ class AcpMessageThread extends StatefulWidget {
   /// animation begins.
   final VoidCallback? onStickyPromptTap;
 
-  /// Offers one local queued prompt to the active turn.
+  /// Offers one local queued prompt to the active turn. Null when the agent
+  /// cannot steer.
   final ValueChanged<String>? onSteerQueuedPrompt;
+
+  /// Whether [onSteerQueuedPrompt] can be used right now; Steer shows disabled
+  /// while it cannot.
+  final bool canSteerQueuedPrompt;
 
   /// Prompt currently awaiting acknowledgement from the agent.
   final String? steeringMessageId;
@@ -1411,6 +1417,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         return AcpUserPromptView(
           entry: entry,
           onSteer: widget.onSteerQueuedPrompt,
+          steerEnabled: widget.canSteerQueuedPrompt,
           steering:
               widget.steeringMessageId != null &&
               widget.steeringMessageId == entry.localMessageId,
@@ -1569,6 +1576,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       content = AcpUserPromptView(
         entry: entry,
         onSteer: widget.onSteerQueuedPrompt,
+        steerEnabled: widget.canSteerQueuedPrompt,
         steering:
             widget.steeringMessageId != null &&
             widget.steeringMessageId == entry.localMessageId,

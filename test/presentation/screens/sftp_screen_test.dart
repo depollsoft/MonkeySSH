@@ -20,6 +20,7 @@ import 'package:monkeyssh/presentation/screens/remote_markdown_viewer_screen.dar
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
 import 'package:monkeyssh/presentation/screens/sftp_browser_view.dart';
 import 'package:monkeyssh/presentation/screens/sftp_screen.dart';
+import 'package:monkeyssh/presentation/widgets/zoomable_image_viewer.dart';
 
 import '../../helpers/mocks.dart';
 import '../../helpers/test_fixtures.dart';
@@ -843,6 +844,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('/home/demo/picture.png'), findsOneWidget);
+      expect(find.byType(ZoomableImageViewer), findsOneWidget);
       verify(() => sftp.open('/home/demo/picture.png')).called(1);
     });
 
