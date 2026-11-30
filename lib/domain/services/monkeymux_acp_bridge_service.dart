@@ -991,6 +991,9 @@ abstract interface class _AcpBridgeChannel {
 
   Stream<Uint8List> get output;
 
+  /// Reports that the next [bytes] of [output] were processed.
+  void consumed(int bytes);
+
   void write(Uint8List bytes);
 
   void close();
@@ -1010,6 +1013,11 @@ final class _SshAcpBridgeChannel implements _AcpBridgeChannel {
 
   @override
   Stream<Uint8List> get output => _session.stdout;
+
+  // The SSH channel window opens as output is read; pausing it applies
+  // backpressure instead.
+  @override
+  void consumed(int bytes) {}
 
   @override
   void write(Uint8List bytes) => _session.write(bytes);
@@ -1033,6 +1041,9 @@ final class _MonkeyMuxAcpBridgeChannel implements _AcpBridgeChannel {
 
   @override
   Stream<Uint8List> get output => _stream.output;
+
+  @override
+  void consumed(int bytes) => _stream.consumed(bytes);
 
   @override
   void write(Uint8List bytes) => _stream.write(bytes);
@@ -1480,7 +1491,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
           }
           _wireFrame.add(Uint8List.sublistView(chunk, start, cursor));
           processedBytes += cursor - start;
-          _wireInputQueuedBytes -= cursor - start;
+          _consumeWireInput(cursor - start);
           _activeWireInputOffset = cursor;
           if (_wireFrame.length > monkeyMuxAcpBridgeMaxFrameBytes) {
             _wireFrame.clear();
@@ -1495,7 +1506,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
           if (cursor < end) {
             _activeWireInputOffset += 1;
             processedBytes += 1;
-            _wireInputQueuedBytes -= 1;
+            _consumeWireInput(1);
             var frame = _wireFrame.takeBytes();
             if (frame.isNotEmpty && frame.last == 0x0d) {
               frame = Uint8List.sublistView(frame, 0, frame.length - 1);
@@ -1538,6 +1549,14 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     _wireInputPumpYieldCount = 0;
     _wireInputPumpByteCount = 0;
     _pendingAckSequence = null;
+  }
+
+  /// Counts [bytes] of the active chunk as scanned and returns their flow
+  /// credit to the channel they came from.
+  void _consumeWireInput(int bytes) {
+    if (bytes <= 0) return;
+    _wireInputQueuedBytes -= bytes;
+    _channel?.consumed(bytes);
   }
 
   void _resumeWireInput() {

@@ -3646,6 +3646,57 @@ touch "$HOME/installed"
     });
 
     test(
+      'returns exactly the credit it was sent as output is consumed',
+      () async {
+        final h = harness(connectionId: 1805);
+        final transport = h.bridge.connect(
+          sessionProvider: () async => h.session,
+          bridgeId: _bridgeId,
+          providerId: 'copilot',
+        );
+        addTearDown(transport.close);
+        var received = 0;
+        final frames = transport.incomingFrames.listen((_) => received += 1);
+        addTearDown(frames.cancel);
+        await _waitUntil(() => transport.isConnected);
+        final stream = framesOfType(
+          h.streamFrames,
+          'acp_stream_open',
+        ).single['stream'];
+        int acknowledged() => framesOfType(
+          h.streamFrames,
+          'acp_stream_ack',
+        ).fold<int>(0, (sum, frame) => sum + (frame['bytes']! as int));
+        await _waitUntil(() => acknowledged() > 0);
+        var sent = acknowledged();
+
+        // Frames larger than one 32 KiB pump turn are consumed in pieces.
+        for (var sequence = 1; sequence <= 3; sequence++) {
+          final output = _historyOutput(sequence, {
+            'jsonrpc': '2.0',
+            'method': 'tail',
+            'params': {'pad': 'p' * (300 * 1024)},
+          });
+          final bytes = utf8.encode(output).length;
+          sent += bytes;
+          h.controls.single.addText(
+            _frame({
+              'type': 'acp_stream_data',
+              'stream': stream,
+              'data': output,
+              'bytes': bytes,
+            }),
+          );
+        }
+        await _waitUntil(
+          () => received == 3,
+          timeout: const Duration(seconds: 10),
+        );
+        await _waitUntil(() => acknowledged() == sent);
+      },
+    );
+
+    test(
       'reattaches through a new stream after the control channel drops',
       () async {
         final h = harness(connectionId: 1802);

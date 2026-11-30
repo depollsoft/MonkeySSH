@@ -16,6 +16,11 @@ abstract interface class MonkeyMuxAcpStream {
   /// closes.
   Stream<Uint8List> get output;
 
+  /// Reports that the next [bytes] of [output] were processed. The server
+  /// sends more only as output is reported consumed, so output that has been
+  /// delivered but not consumed never exceeds its window.
+  void consumed(int bytes);
+
   /// Sends whole UTF-8 bridge input frames. Throws once the stream has ended,
   /// so the caller can keep the input for its next connection.
   void write(Uint8List bytes);
@@ -24,13 +29,18 @@ abstract interface class MonkeyMuxAcpStream {
   void close();
 }
 
+/// Output delivered to a stream's listener that it has not consumed yet, and
+/// the server credit it returns once consumed.
+final class _UnconsumedAcpOutput {
+  _UnconsumedAcpOutput(this.remaining, this.credit);
+
+  int remaining;
+  final int credit;
+}
+
 final class _MonkeyMuxAcpControlStream implements MonkeyMuxAcpStream {
   _MonkeyMuxAcpControlStream(this._observer, this.id) {
-    _output = StreamController<Uint8List>(
-      onListen: _flushAcknowledgements,
-      onResume: _flushAcknowledgements,
-      onCancel: close,
-    );
+    _output = StreamController<Uint8List>(onCancel: close);
   }
 
   final _MonkeyMuxWindowChangeObserver _observer;
@@ -38,7 +48,8 @@ final class _MonkeyMuxAcpControlStream implements MonkeyMuxAcpStream {
   late final StreamController<Uint8List> _output;
   SSHSession? _controlSession;
   var _ended = false;
-  var _unacknowledgedBytes = 0;
+  final _unconsumed = Queue<_UnconsumedAcpOutput>();
+  var _creditDue = 0;
 
   @override
   Stream<Uint8List> get output => _output.stream;
@@ -50,24 +61,42 @@ final class _MonkeyMuxAcpControlStream implements MonkeyMuxAcpStream {
 
   void _bind(SSHSession controlSession) {
     _controlSession = controlSession;
-    _flushAcknowledgements();
+    _returnCredit();
   }
 
   void _deliver(String data, int bytes) {
     if (_ended) return;
-    if (data.isNotEmpty) _output.add(utf8.encode(data));
-    _unacknowledgedBytes += bytes;
-    _flushAcknowledgements();
-  }
-
-  // The server stops sending once its window is unacknowledged, so output
-  // paused here is never buffered past that window.
-  void _flushAcknowledgements() {
-    final bytes = _unacknowledgedBytes;
-    if (bytes <= 0 || !_output.hasListener || _output.isPaused || !_isLive) {
+    final output = utf8.encode(data);
+    if (output.isEmpty) {
+      // Nothing for the listener to consume, so the credit is due now.
+      _creditDue += bytes;
+      _returnCredit();
       return;
     }
-    _unacknowledgedBytes = 0;
+    _unconsumed.add(_UnconsumedAcpOutput(output.length, bytes));
+    _output.add(output);
+  }
+
+  @override
+  void consumed(int bytes) {
+    var left = bytes;
+    while (left > 0 && _unconsumed.isNotEmpty) {
+      final head = _unconsumed.first;
+      if (head.remaining > left) {
+        head.remaining -= left;
+        break;
+      }
+      left -= head.remaining;
+      _creditDue += head.credit;
+      _unconsumed.removeFirst();
+    }
+    _returnCredit();
+  }
+
+  void _returnCredit() {
+    final bytes = _creditDue;
+    if (bytes <= 0 || !_isLive) return;
+    _creditDue = 0;
     try {
       _writeFrame({'type': 'acp_stream_ack', 'stream': id, 'bytes': bytes});
     } on Object {
