@@ -9214,7 +9214,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           try {
             result = await launch();
           } finally {
-            _finishNativeAcpLaunch(session, relaunch);
+            if (relaunch != null) _finishNativeAcpLaunch(session, relaunch);
           }
         }
         if (!mounted) return;
@@ -9308,11 +9308,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   /// Shows the starting view again for a launch restarted after a terminal
   /// sign-in, and returns its generation.
-  int _beginNativeAcpRelaunch(
+  ///
+  /// Returns `null`, showing nothing, while another launch's starting view is
+  /// up: that launch keeps the screen, and this one opens no chat.
+  int? _beginNativeAcpRelaunch(
     SshSession session, {
     required String providerId,
     required bool resuming,
   }) {
+    if (!mounted || _nativeAcpLaunchState != null) return null;
     final provider = acpBuiltinProviders
         .where((candidate) => candidate.id == providerId)
         .firstOrNull;
@@ -9332,16 +9336,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }
 
   /// Shows the chat of a launch whose session was just published, while the
-  /// agent initializes. With [launchGeneration], only when the launch's
-  /// starting view is still on screen: a user who moved on stays there, and
-  /// the new window waits in the window bar.
+  /// agent initializes, when the launch's starting view ([launchGeneration])
+  /// is still on screen. A user who moved on stays there, and the new window
+  /// waits in the window bar.
   void _handOffNativeAcpLaunch(
     SshSession session,
     AcpSessionKey key, {
-    int? launchGeneration,
+    required int? launchGeneration,
   }) {
     if (!mounted || !identical(session, _activeSession())) return;
-    if (launchGeneration != null &&
+    if (launchGeneration == null ||
         _nativeAcpLaunchState?.generation != launchGeneration) {
       return;
     }

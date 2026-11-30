@@ -841,16 +841,18 @@ void registerDomainServicesAcpSessionManagerTests() {
     });
 
     group('a new session published while the agent sets it up', () {
-      late Completer<void> newSessionGate;
+      // Holds each bridge's session/new answer, by bridge id.
+      late Map<String, Completer<void>> newSessionGates;
       late _FakeConnector gatedConnector;
       late AcpSessionManager gatedManager;
       late List<AcpSessionKey> published;
 
       void build({bool failNewSession = false}) {
-        newSessionGate = Completer<void>();
+        newSessionGates = <String, Completer<void>>{};
         gatedConnector = _FakeConnector(
-          serverFactory: (_, _) => _FakeAcpServer(
-            newResponseGate: newSessionGate.future,
+          serverFactory: (_, bridgeId) => _FakeAcpServer(
+            newResponseGate:
+                (newSessionGates[bridgeId] = Completer<void>()).future,
             failNewSession: failNewSession,
           ),
         );
@@ -858,17 +860,27 @@ void registerDomainServicesAcpSessionManagerTests() {
         published = <AcpSessionKey>[];
       }
 
+      void answerNewSession(AcpSessionKey key) =>
+          newSessionGates[key.bridgeId]!.complete();
+
       Future<Future<AcpSessionLaunchResult>> launchUntilPublished() async {
+        final before = published.length;
         final launching = gatedManager.startNewSession(
           hostId: 1,
           providerId: AcpBuiltinProviderIds.copilotCli,
           cwd: '/repo',
           onSessionPublished: published.add,
         );
-        for (var turn = 0; turn < 100 && published.isEmpty; turn++) {
+        for (var turn = 0; turn < 100 && published.length == before; turn++) {
           await _pump();
         }
         return launching;
+      }
+
+      Future<void> waitFor(bool Function() condition) async {
+        for (var turn = 0; turn < 100 && !condition(); turn++) {
+          await _pump();
+        }
       }
 
       test('is tracked under a key without an id as soon as the bridge '
@@ -898,7 +910,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           hasLength(1),
         );
 
-        newSessionGate.complete();
+        answerNewSession(provisional);
         final result = await launching;
         expect(result, isA<AcpSessionLaunchStarted>());
         final key = (result as AcpSessionLaunchStarted).key;
@@ -917,9 +929,9 @@ void registerDomainServicesAcpSessionManagerTests() {
       test('keeps the setup key reaching the named session', () async {
         build();
         final launching = await launchUntilPublished();
-        newSessionGate.complete();
-        final key = ((await launching) as AcpSessionLaunchStarted).key;
         final provisional = published.single;
+        answerNewSession(provisional);
+        final key = ((await launching) as AcpSessionLaunchStarted).key;
 
         // A composer still holding the setup key for a moment sends to the
         // same session.
@@ -944,7 +956,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           throwsA(isA<AcpPromptNotSentException>()),
         );
 
-        newSessionGate.complete();
+        answerNewSession(provisional);
         expect(await launching, isA<AcpSessionLaunchFailed>());
         await rejected;
         expect(gatedManager.state.sessions, isEmpty);
@@ -958,8 +970,85 @@ void registerDomainServicesAcpSessionManagerTests() {
         final launching = await launchUntilPublished();
         await gatedManager.selectSession(published.single);
         expect(await recentSessions.getLastSelected(), isNull);
-        newSessionGate.complete();
+        answerNewSession(published.single);
         await launching;
+      });
+
+      test('lets a second launch start while the first is set up, and keeps '
+          'the second selected', () async {
+        isPro = true; // Two live sessions need more than the free limit.
+        build();
+        final first = await launchUntilPublished();
+        final second = await launchUntilPublished();
+        expect(published, hasLength(2));
+        expect(gatedConnector.startedBridges, hasLength(2));
+        expect(gatedManager.state.selectedKey, published.last.value);
+
+        answerNewSession(published.first);
+        final firstKey = ((await first) as AcpSessionLaunchStarted).key;
+        // The second session, opened after it, stays the selected one.
+        expect(gatedManager.state.selectedKey, published.last.value);
+
+        answerNewSession(published.last);
+        final secondKey = ((await second) as AcpSessionLaunchStarted).key;
+        expect(gatedManager.state.selectedKey, secondKey.value);
+        expect(
+          gatedManager.state.byKeyValue(firstKey.value)!.status,
+          AcpConnectionStatus.ready,
+        );
+      });
+
+      test('a stop during setup waits for it and stops the named '
+          'session', () async {
+        build();
+        final launching = await launchUntilPublished();
+        final provisional = published.single;
+        var stopped = false;
+        final stopping = gatedManager
+            .stopSession(provisional)
+            .then((_) => stopped = true);
+        await _pump();
+        expect(stopped, isFalse);
+        expect(gatedConnector.stoppedBridges, isEmpty);
+
+        answerNewSession(provisional);
+        final key = ((await launching) as AcpSessionLaunchStarted).key;
+        await stopping;
+        expect(gatedManager.state.byKeyValue(key.value), isNull);
+        expect(gatedConnector.stoppedBridges, [key.bridgeId]);
+      });
+
+      test('a detach during setup detaches the named session', () async {
+        build();
+        final launching = await launchUntilPublished();
+        final provisional = published.single;
+        final detaching = gatedManager.detachSession(provisional);
+
+        answerNewSession(provisional);
+        final key = ((await launching) as AcpSessionLaunchStarted).key;
+        await detaching;
+        expect(
+          gatedManager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.detached,
+        );
+        expect(gatedConnector.stoppedBridges, isEmpty);
+      });
+
+      test('disposing during setup fails the launch and stops its fresh '
+          'bridge', () async {
+        build();
+        final launching = await launchUntilPublished();
+        final provisional = published.single;
+        final prompt = expectLater(
+          gatedManager.prompt(provisional, const [AcpTextContent('lost')]),
+          throwsA(isA<AcpPromptNotSentException>()),
+        );
+
+        await gatedManager.dispose();
+        expect(await launching, isA<AcpSessionLaunchFailed>());
+        await prompt;
+        await waitFor(() => gatedConnector.stoppedBridges.isNotEmpty);
+        expect(gatedConnector.stoppedBridges, [provisional.bridgeId]);
       });
     });
 
