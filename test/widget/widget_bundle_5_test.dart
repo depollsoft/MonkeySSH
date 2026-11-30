@@ -1,6 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
 import 'acp_audio_player_cases.dart';
+import 'acp_auth_providers_cases.dart';
 import 'acp_sign_in_terminal_cases.dart';
 import 'adaptive_button_row_cases.dart';
 import 'ai_session_picker_cases.dart';
@@ -14,6 +15,7 @@ import 'terminal_screen_policy_cases.dart';
 
 void main() {
   registerWidgetAcpAudioPlayerTests();
+  registerWidgetAcpAuthProvidersTests();
   registerWidgetAcpSignInTerminalTests();
   registerWidgetAdaptiveButtonRowTests();
   registerWidgetAiSessionPickerTests();

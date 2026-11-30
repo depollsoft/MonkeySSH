@@ -263,6 +263,7 @@ class HostRepository {
       for (final prefix in [
         ...SettingKeys.acpComposerDraftHostPrefixes(id),
         '${SettingKeys.acpWorkspaceInstructionsPrefix}[$id,',
+        '${SettingKeys.acpModelProvidersPrefix}[$id,',
       ]) {
         await (_db.delete(
           _db.settings,

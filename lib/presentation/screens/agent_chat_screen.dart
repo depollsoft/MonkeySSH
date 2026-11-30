@@ -32,7 +32,7 @@ import '../../domain/models/acp_authentication.dart';
 import '../../domain/models/acp_content.dart' show AcpTextContent;
 import '../../domain/models/acp_native_preview.dart';
 import '../../domain/models/acp_protocol.dart'
-    show AcpSteeringOutcome, AcpStopReason;
+    show AcpAuthState, AcpSteeringOutcome, AcpStopReason;
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
@@ -69,6 +69,7 @@ import '../models/acp_unread.dart';
 import '../providers/push_page_focus.dart';
 import '../shortcuts/app_shortcut_scope.dart';
 import '../shortcuts/app_shortcuts.dart';
+import '../widgets/acp_auth_accounts.dart';
 import '../widgets/acp_auth_method_sheet.dart';
 import '../widgets/acp_chat_typography.dart';
 import '../widgets/acp_composer.dart';
@@ -80,6 +81,8 @@ import '../widgets/acp_markdown_paths.dart';
 import '../widgets/acp_mcp_app_actions.dart';
 import '../widgets/acp_mcp_app_card.dart';
 import '../widgets/acp_message_thread.dart';
+import '../widgets/acp_model_providers_sheet.dart';
+import '../widgets/acp_new_session_sheet.dart';
 import '../widgets/acp_ongoing_activity_bar.dart';
 import '../widgets/acp_permission_surface.dart';
 import '../widgets/acp_rename_session_dialog.dart';
@@ -1919,6 +1922,19 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     if (session.status != AcpConnectionStatus.ready) {
       return _buildSessionStatusBanner(session, gutter: gutter);
     }
+    // The agent reports it is signed out: offer sign-in before a prompt
+    // fails on it.
+    if (session.authStatus?.state == AcpAuthState.unauthenticated &&
+        session.promptStatus == AcpPromptStatus.idle) {
+      return _SessionStatusBanner(
+        gutter: gutter,
+        message: 'agent sign-in required',
+        icon: Icons.lock_outline,
+        transitioning: false,
+        actionLabel: 'Sign in',
+        onAction: () => unawaited(_signIn(session)),
+      );
+    }
     if (!activity.isReady && activity.label != 'working') {
       return _SessionStatusBanner(
         gutter: gutter,
@@ -2454,6 +2470,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   Widget _buildOverflowMenu(AcpSessionState session) {
     final sessionCaps = session.capabilities.session;
+    final account = acpSignedInSummary(session.authStatus);
+    final canSignOut = session.isLive && session.capabilities.auth.logout;
     return PopupMenuButton<_ChatAction>(
       icon: const Icon(Icons.more_vert),
       // Names it apart from the menu key the vertical bar folds actions into.
@@ -2466,6 +2484,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             child: ListTile(
               leading: Icon(Icons.tune),
               title: Text('Session settings'),
+            ),
+          ),
+        if (session.status == AcpConnectionStatus.ready &&
+            session.capabilities.providers)
+          const PopupMenuItem(
+            value: _ChatAction.modelProviders,
+            child: ListTile(
+              leading: Icon(Icons.hub_outlined),
+              title: Text('Model providers'),
             ),
           ),
         if (!session.isLive ||
@@ -2537,8 +2564,27 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               title: Text('Delete session'),
             ),
           ),
-        if (session.isLive && session.capabilities.auth.logout) ...[
-          const PopupMenuDivider(),
+        if (account != null || canSignOut) const PopupMenuDivider(),
+        if (account != null)
+          PopupMenuItem(
+            value: _ChatAction.account,
+            child: ListTile(
+              leading: const Icon(Icons.account_circle_outlined),
+              title: Text(
+                account.title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+              subtitle: account.detail == null
+                  ? null
+                  : Text(
+                      account.detail!,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+            ),
+          ),
+        if (canSignOut)
           PopupMenuItem(
             value: _ChatAction.signOut,
             child: ListTile(
@@ -2549,7 +2595,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               ),
             ),
           ),
-        ],
       ],
     );
   }
@@ -2620,6 +2665,22 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           if (mounted) _leaveChat();
         case _ChatAction.signOut:
           await _signOut(session);
+        case _ChatAction.account:
+          await showAcpAuthAccountsSheet(
+            context,
+            sessionKey: _key,
+            providerLabel: session.providerLabel,
+            onSignOut: session.isLive && session.capabilities.auth.logout
+                ? () => unawaited(_signOut(session))
+                : null,
+          );
+        case _ChatAction.modelProviders:
+          await showAcpModelProvidersSheet(
+            context,
+            sessionKey: _key,
+            providerLabel: session.providerLabel,
+            onStartNewChat: () => unawaited(_startNewChatLikeThis(session)),
+          );
         case _ChatAction.workingTreeChanges:
           await _openWorkingTreeChanges(session);
       }
@@ -2651,6 +2712,32 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         .read(acpSessionManagerProvider)
         .renameSession(_key, name);
     if (error != null) _showSnack(error.message);
+  }
+
+  /// Opens the new-chat sheet for this host, agent, and folder, then opens
+  /// the chat it starts, the way a fork does.
+  Future<void> _startNewChatLikeThis(AcpSessionState session) async {
+    final key = await showAcpNewSessionSheet(
+      context,
+      initialHostId: _key.hostId,
+      initialProviderId: _key.providerId,
+      initialWorkingDirectory: session.cwd,
+      lockHost: true,
+      lockProvider: true,
+    );
+    if (!mounted || key == null) return;
+    if (widget.embedded) {
+      widget.onSessionChanged?.call(key);
+    } else {
+      context.replace(
+        buildAgentChatLocation(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+        ),
+      );
+    }
   }
 
   /// Forks the current session, resolving a free-tier concurrency block with
@@ -3458,4 +3545,6 @@ enum _ChatAction {
   delete,
   signOut,
   workingTreeChanges,
+  account,
+  modelProviders,
 }

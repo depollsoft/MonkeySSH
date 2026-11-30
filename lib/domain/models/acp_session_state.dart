@@ -350,6 +350,7 @@ final class AcpSessionState {
     this.initialization,
     List<AcpAuthMethod> authMethods = const <AcpAuthMethod>[],
     this.pendingAuthentication = false,
+    this.authStatus,
     this.modeState,
     this.modelState,
     List<AcpSessionConfigOption> configOptions =
@@ -430,6 +431,10 @@ final class AcpSessionState {
 
   /// Whether the agent still requires authentication before use.
   final bool pendingAuthentication;
+
+  /// The agent's latest sign-in state (unstable `auth/status`), when it
+  /// reports one. Accounts are user data: display them, never log them.
+  final AcpAuthStatus? authStatus;
 
   /// Latest legacy mode state, if reported.
   final AcpSessionModeState? modeState;
@@ -584,6 +589,7 @@ final class AcpSessionState {
     AcpInitializeResult? initialization,
     List<AcpAuthMethod>? authMethods,
     bool? pendingAuthentication,
+    AcpAuthStatus? authStatus,
     AcpSessionModeState? modeState,
     AcpModelState? modelState,
     List<AcpSessionConfigOption>? configOptions,
@@ -623,6 +629,7 @@ final class AcpSessionState {
     initialization: initialization ?? this.initialization,
     authMethods: authMethods ?? this.authMethods,
     pendingAuthentication: pendingAuthentication ?? this.pendingAuthentication,
+    authStatus: authStatus ?? this.authStatus,
     modeState: modeState ?? this.modeState,
     modelState: modelState ?? this.modelState,
     configOptions: configOptions ?? this.configOptions,
@@ -666,6 +673,7 @@ final class AcpSessionState {
           lastActivityAt == other.lastActivityAt &&
           initialization == other.initialization &&
           pendingAuthentication == other.pendingAuthentication &&
+          authStatus == other.authStatus &&
           modeState == other.modeState &&
           modelState == other.modelState &&
           autoApprovePermissions == other.autoApprovePermissions &&
@@ -742,6 +750,7 @@ final class AcpSessionState {
     timeline,
     Object.hash(
       notice,
+      authStatus,
       const MapEquality<String, AcpChildActivity>().hash(childStates),
       const MapEquality<String, AcpLiveTool>().hash(liveTools),
       const ListEquality<AcpAuthMethod>().hash(authMethods),

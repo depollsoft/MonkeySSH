@@ -13,6 +13,7 @@ import '../models/acp_elicitation.dart';
 import '../models/acp_initial_config_options.dart';
 import '../models/acp_json.dart';
 import '../models/acp_mcp_server.dart';
+import '../models/acp_model_provider_override.dart';
 import '../models/acp_protocol.dart';
 import '../models/acp_provider.dart';
 import '../models/acp_recent_session.dart';
@@ -26,6 +27,7 @@ import '../models/acp_updates.dart';
 import '../models/acp_writer_lease.dart';
 import '../models/mcp_ui.dart';
 import '../models/monkeymux_acp_bridge.dart';
+import 'acp_auth_status_tracker.dart';
 import 'acp_bridge_connector.dart';
 import 'acp_client.dart';
 import 'acp_client_capability_service.dart';
@@ -33,6 +35,7 @@ import 'acp_concurrency_policy.dart';
 import 'acp_executable_probe.dart';
 import 'acp_json_rpc_connection.dart';
 import 'acp_mcp_server_service.dart';
+import 'acp_model_provider_store.dart';
 import 'acp_provider_service.dart';
 import 'acp_recent_sessions_service.dart';
 import 'acp_telemetry.dart';
@@ -172,6 +175,7 @@ class AcpSessionManager {
     AcpWorkspaceInstructionsStore? workspaceInstructions,
     AcpMcpServerService? mcpServerService,
     AcpCustomProviderLookup? customProviders,
+    AcpModelProviderStore? modelProviders,
     AcpConcurrencyPolicy concurrencyPolicy = const AcpConcurrencyPolicy(),
     DiagnosticsLogger? diagnostics,
     AcpTelemetrySink telemetry = const NoopAcpTelemetrySink(),
@@ -183,6 +187,7 @@ class AcpSessionManager {
        _workspaceInstructions = workspaceInstructions,
        _mcpServerService = mcpServerService,
        _customProviders = customProviders,
+       _modelProviders = modelProviders,
        _policy = concurrencyPolicy,
        _diagnostics = diagnostics ?? DiagnosticsLogService.instance,
        _telemetry = telemetry,
@@ -195,6 +200,7 @@ class AcpSessionManager {
   final AcpWorkspaceInstructionsStore? _workspaceInstructions;
   final AcpMcpServerService? _mcpServerService;
   final AcpCustomProviderLookup? _customProviders;
+  final AcpModelProviderStore? _modelProviders;
   final AcpConcurrencyPolicy _policy;
   final DiagnosticsLogger _diagnostics;
   final AcpTelemetrySink _telemetry;
@@ -1164,6 +1170,66 @@ class AcpSessionManager {
     return controller.rename(title);
   }
 
+  /// Lists the model providers [key]'s agent can route through (unstable
+  /// `providers/list`). Throws [AcpModelProviderException].
+  Future<List<AcpProviderInfo>> listModelProviders(AcpSessionKey key) =>
+      _modelProviderController(key).listModelProviders();
+
+  /// The model provider settings saved for [key]'s agent on its host.
+  Future<List<AcpModelProviderOverride>> savedModelProviders(
+    AcpSessionKey key,
+  ) async =>
+      await _modelProviders?.read(key.hostId, key.providerId) ??
+      const <AcpModelProviderOverride>[];
+
+  /// Sends [override] to [key]'s agent (`providers/set`, or
+  /// `providers/disable` for a disabled one) and, once the agent accepts
+  /// it, saves it so each new process of this agent on this host gets it
+  /// before its first session. Running sessions may keep their routing.
+  /// Throws [AcpModelProviderException].
+  Future<void> saveModelProvider(
+    AcpSessionKey key,
+    AcpModelProviderOverride override,
+  ) async {
+    final error = AcpModelProviderValidation.override(override);
+    if (error != null) throw AcpModelProviderException(error);
+    await _modelProviderController(key).applyModelProvider(override);
+    await _modelProviders?.save(key.hostId, key.providerId, override);
+    _diagnostics.info(
+      'acp.providers',
+      'provider_saved',
+      fields: {
+        'disabled': override.disabled,
+        'headerCount': override.headers.length,
+      },
+    );
+  }
+
+  /// Stops sending the saved setting for [providerId] to new processes of
+  /// [key]'s agent. The running agent keeps its current routing.
+  Future<void> forgetModelProvider(AcpSessionKey key, String providerId) =>
+      _modelProviders?.remove(key.hostId, key.providerId, providerId) ??
+      Future<void>.value();
+
+  _SessionController _modelProviderController(AcpSessionKey key) =>
+      _controllers[key.value] ??
+      (throw const AcpModelProviderException('This chat is no longer open.'));
+
+  Future<int> Function(AcpClient client)? _savedModelProviderApplier(
+    int hostId,
+    String agentId,
+  ) {
+    final store = _modelProviders;
+    if (store == null) return null;
+    return (client) => applySavedAcpModelProviders(
+      store: store,
+      client: client,
+      hostId: hostId,
+      agentId: agentId,
+      diagnostics: _diagnostics,
+    );
+  }
+
   /// Detaches locally from [key] while leaving the remote bridge running.
   Future<void> detachSession(AcpSessionKey key) =>
       _serialize(() => _requireController(key).detach());
@@ -1716,6 +1782,11 @@ class AcpSessionManager {
             cwd: cwd,
             autoApprovePermissions: autoApprovePermissions,
           ),
+          diagnostics: _diagnostics,
+          // Only a process this launch started lacks the saved settings.
+          afterFreshInitialize: startedBridge
+              ? _savedModelProviderApplier(hostId, launch.providerId)
+              : null,
         );
     _attachments[bridgeKey.value] = attachment;
 
@@ -2481,10 +2552,18 @@ class _BridgeAttachment {
     capabilityServiceFactory,
     AcpInitializeResult? initialization,
     AcpClientCapabilityService? capabilityService,
+    DiagnosticsLogger? diagnostics,
+    Future<int> Function(AcpClient client)? afterFreshInitialize,
   }) : _session = session,
        _capabilityServiceFactory = capabilityServiceFactory,
        _initialization = initialization,
-       _capabilityService = capabilityService;
+       _capabilityService = capabilityService,
+       _afterFreshInitialize = afterFreshInitialize,
+       authStatus = AcpAuthStatusTracker(
+         session.client,
+         transportStates: session.transportStates,
+         diagnostics: diagnostics,
+       );
 
   static const int _maxMcpUiEventOwners = 512;
 
@@ -2492,6 +2571,16 @@ class _BridgeAttachment {
   final String providerId;
   final AcpBridgeSession _session;
   final Future<AcpClientCapabilityService> Function() _capabilityServiceFactory;
+
+  /// The connection's sign-in state, shared by every session on it.
+  final AcpAuthStatusTracker authStatus;
+
+  /// Sends saved model provider settings to a process initialized here for
+  /// the first time, returning how many it refused.
+  final Future<int> Function(AcpClient client)? _afterFreshInitialize;
+
+  /// Saved model provider settings the agent process did not take.
+  int failedModelProviderCount = 0;
   final LinkedHashMap<String, String> _mcpUiEventOwners =
       LinkedHashMap<String, String>();
   int _refCount = 0;
@@ -2579,6 +2668,7 @@ class _BridgeAttachment {
       // rebind and replay them without duplicating or auto-answering them.
       await _capabilityService?.detach();
     }
+    await authStatus.close();
     await _session.close();
   }
 
@@ -2595,6 +2685,9 @@ class _BridgeAttachment {
     }
     final result = await service.initialize(client);
     _initialization = result;
+    // Provider settings must reach the agent before session/new or load.
+    final applySaved = _afterFreshInitialize;
+    if (applySaved != null) failedModelProviderCount = await applySaved(client);
     return result;
   }
 }
@@ -2743,6 +2836,7 @@ class _SessionController {
   StreamSubscription<List<cap.AcpPendingClientRequest>>? _capabilityRequestsSub;
   StreamSubscription<MonkeyMuxAcpTransportState>? _transportSub;
   StreamSubscription<MonkeyMuxAcpBridgeException>? _transportErrorSub;
+  StreamSubscription<AcpAuthStatus>? _authStatusSub;
   final LinkedHashMap<String, McpUiModelContext> _mcpUiModelContexts =
       LinkedHashMap<String, McpUiModelContext>();
 
@@ -3004,6 +3098,7 @@ class _SessionController {
     _update(
       (s) => s.copyWith(initialization: init, authMethods: init.authMethods),
     );
+    _noteAuthAndModelProviders();
     _syncAllowedRoots();
     if (reattachingLiveBridge) _subscribeCapabilityRequests();
 
@@ -3229,6 +3324,7 @@ class _SessionController {
         'authenticate_complete',
         fields: {'durationMs': elapsed.elapsedMilliseconds},
       );
+      unawaited(attachment.authStatus.refresh());
       return null;
     } on Object catch (error) {
       _diagnostics.warning(
@@ -3315,6 +3411,7 @@ class _SessionController {
     try {
       await attachment.client.logout();
       _diagnostics.info('acp.session', 'logout_complete');
+      unawaited(attachment.authStatus.refresh());
       return null;
     } on Object catch (error) {
       _diagnostics.warning(
@@ -3392,6 +3489,88 @@ class _SessionController {
     final notice = acpIgnoredInitialConfigNotice(ignored, result.configOptions);
     if (notice == null) return;
     _applyWorkspaceNotice([?_workspaceNotice, notice].join(' '));
+  }
+
+  /// Follows the attachment's sign-in state, starting from what it knows.
+  void _subscribeAuthStatus() {
+    unawaited(_authStatusSub?.cancel());
+    final tracker = attachment.authStatus;
+    _authStatusSub = tracker.changes.listen(_onAuthStatus);
+    final known = tracker.current;
+    if (known != null && !identical(known, _state.authStatus)) {
+      _onAuthStatus(known);
+    }
+  }
+
+  void _onAuthStatus(AcpAuthStatus status) {
+    if (_disposed) return;
+    _update((s) => s.copyWith(authStatus: status));
+  }
+
+  /// After initialize: asks for the sign-in state without delaying session
+  /// setup, and warns when a saved model provider was refused.
+  void _noteAuthAndModelProviders() {
+    unawaited(attachment.authStatus.refresh());
+    if (attachment.failedModelProviderCount == 0 || _state.warning != null) {
+      return;
+    }
+    _update(
+      (s) => s.copyWith(
+        warning: const AcpSessionError(
+          kind: AcpSessionErrorKind.unknown,
+          message:
+              'A saved model provider wasn’t applied, so this chat uses the '
+              'agent’s own setting.',
+        ),
+      ),
+    );
+  }
+
+  Future<List<AcpProviderInfo>> listModelProviders() => _modelProviderRequest(
+    () => attachment.client.listProviders(
+      timeout: acpModelProviderRequestTimeout,
+    ),
+  );
+
+  Future<void> applyModelProvider(AcpModelProviderOverride override) =>
+      _modelProviderRequest(
+        () => override.disabled
+            ? attachment.client.disableProvider(
+                override.providerId,
+                timeout: acpModelProviderRequestTimeout,
+              )
+            : attachment.client.setProvider(
+                providerId: override.providerId,
+                apiType: override.apiType,
+                baseUrl: override.baseUrl,
+                headers: override.headerMap,
+                timeout: acpModelProviderRequestTimeout,
+              ),
+      );
+
+  /// Runs one `providers/*` request, mapping failures to a safe message.
+  Future<T> _modelProviderRequest<T>(Future<T> Function() request) async {
+    if (!(_knownInitialization?.agentCapabilities.providers ?? false)) {
+      throw const AcpModelProviderException(
+        'This agent doesn’t support model providers.',
+      );
+    }
+    if (_disposed || !_holdsAttachment) {
+      throw const AcpModelProviderException('The agent connection closed.');
+    }
+    try {
+      return await request();
+    } on Object catch (error) {
+      _diagnostics.warning(
+        'acp.providers',
+        'request_failed',
+        fields: {
+          'errorType': error.runtimeType,
+          if (error is AcpRemoteException) 'errorCode': error.code,
+        },
+      );
+      throw AcpModelProviderException(_mapClientError(error).message);
+    }
   }
 
   Future<String> _establishSession(
@@ -3691,6 +3870,7 @@ class _SessionController {
   void _subscribeTransport() {
     _transportSub = attachment.transportStates.listen(_onTransportState);
     _transportErrorSub = attachment.transportErrors.listen(_onTransportError);
+    _subscribeAuthStatus();
   }
 
   void _subscribeSessionStreams() {
@@ -5104,6 +5284,7 @@ class _SessionController {
       _subscribeSessionNotifications();
       final init = await attachment.ensureInitialized();
       _update((s) => s.copyWith(initialization: init));
+      unawaited(attachment.authStatus.refresh());
       _syncAllowedRoots();
       _subscribeCapabilityRequests();
       final detachedTurnRunning =
@@ -5477,6 +5658,8 @@ class _SessionController {
     await _capabilityRequestsSub?.cancel();
     await _transportSub?.cancel();
     await _transportErrorSub?.cancel();
+    await _authStatusSub?.cancel();
+    _authStatusSub = null;
     _updatesSub = null;
     _mcpUiToolEventsSub = null;
     _capabilityRequestsSub = null;
@@ -5738,6 +5921,7 @@ final acpSessionManagerProvider = Provider<AcpSessionManager>((ref) {
     workspaceInstructions: ref.watch(acpWorkspaceInstructionsProvider),
     mcpServerService: ref.watch(acpMcpServerServiceProvider),
     customProviders: ref.watch(acpCustomProviderServiceProvider),
+    modelProviders: ref.watch(acpModelProviderStoreProvider),
     isProUnlocked: () =>
         ref.read(monetizationServiceProvider).currentState.isProUnlocked,
     telemetry: AcpTelemetryAdapter(ref.watch(telemetryServiceProvider)),

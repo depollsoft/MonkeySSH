@@ -174,6 +174,12 @@ abstract final class SettingKeys {
   /// Environment variable and HTTP header values are stored encrypted.
   static const acpMcpServers = 'acp_mcp_servers';
 
+  /// Key prefix for saved model provider settings, one row per host and
+  /// agent (JSON array). The rest of the key is `[hostId,agentProviderId]`.
+  /// Header values are encrypted with this device's key, so the rows stay
+  /// on this device.
+  static const acpModelProvidersPrefix = 'acp_model_providers:';
+
   /// Saved user-defined ACP agent definitions and their device-local
   /// approvals (JSON array). Environment variables are stored by name only.
   static const acpCustomProviders = 'acp_custom_providers';
