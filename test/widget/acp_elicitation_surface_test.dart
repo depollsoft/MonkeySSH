@@ -565,7 +565,7 @@ void main() {
     expect(find.text('old/branch'), findsNothing);
   });
 
-  testWidgets('a long introduction opens without crowding out the answers', (
+  testWidgets('a long introduction scrolls with the first question', (
     tester,
   ) async {
     final calls = _Calls();
@@ -574,14 +574,17 @@ void main() {
     );
     await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
-    await tester.tap(find.textContaining('Some context.'));
-    await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(_tile('Redis'), findsOneWidget);
+    // The actions stay in view; the question is a scroll away.
     expect(
       find.widgetWithText(FilledButton, 'Next').hitTestable(),
       findsOneWidget,
     );
+    await _tap(tester, find.widgetWithText(AcpChoiceTile, 'Redis').first);
+    expect(tester.widget<AcpChoiceTile>(_tile('Redis')).selected, isTrue);
+    // Later pages start with their own question.
+    await _tap(tester, find.text('Next'));
+    expect(_shown('Which platforms first?'), findsOneWidget);
   });
 
   testWidgets('URL consent shows warnings and opens only after accepting', (

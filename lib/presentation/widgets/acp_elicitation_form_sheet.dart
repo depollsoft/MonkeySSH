@@ -372,9 +372,12 @@ class _AcpElicitationFormSheetState extends State<AcpElicitationFormSheet> {
     final keyboardUp = media.viewInsets.bottom > 0;
     final errors = _draft.errors();
     final pages = switch (_questionnaire.layout) {
-      AcpElicitationLayout.single => [_questionPage(_questions.single, errors)],
+      AcpElicitationLayout.single => [
+        _questionPage(_questions.single, errors, intro: true),
+      ],
       AcpElicitationLayout.paged => [
-        for (final question in _questions) _questionPage(question, errors),
+        for (final (index, question) in _questions.indexed)
+          _questionPage(question, errors, intro: index == 0),
         _reviewPage(errors),
       ],
       AcpElicitationLayout.form => [_formPage(errors)],
@@ -400,7 +403,6 @@ class _AcpElicitationFormSheetState extends State<AcpElicitationFormSheet> {
                   agentLabel: widget.agentLabel,
                   onClose: () => Navigator.of(context).pop(),
                 ),
-                if (_questionnaire.intro case final intro?) _Intro(intro),
                 if (_paged) _tabs(errors),
                 Divider(
                   height: 1,
@@ -563,14 +565,28 @@ class _AcpElicitationFormSheetState extends State<AcpElicitationFormSheet> {
     ),
   );
 
+  /// One question's page. The first page also carries the request message
+  /// when no question uses it ([intro]); it scrolls with the page, so a long
+  /// message never crowds out the answers.
   Widget _questionPage(
     AcpElicitationQuestion question,
-    Map<String, String> errors,
-  ) {
+    Map<String, String> errors, {
+    required bool intro,
+  }) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final hint = _constraintHint(question.field);
     return _scrollPage([
+      if (intro && _questionnaire.intro != null) ...[
+        Text(
+          _questionnaire.intro!,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: scheme.onSurfaceVariant,
+            height: 1.45,
+          ),
+        ),
+        const SizedBox(height: 14),
+      ],
       Semantics(
         header: true,
         child: Text(question.prompt, style: _promptStyle(context)),
@@ -1054,59 +1070,6 @@ class _SheetHeader extends StatelessWidget {
             onPressed: onClose,
           ),
         ],
-      ),
-    );
-  }
-}
-
-/// The request message above the questions; long ones open on tap.
-class _Intro extends StatefulWidget {
-  const _Intro(this.text);
-
-  final String text;
-
-  @override
-  State<_Intro> createState() => _IntroState();
-}
-
-class _IntroState extends State<_Intro> {
-  var _expanded = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final style = theme.textTheme.bodyMedium?.copyWith(
-      color: theme.colorScheme.onSurfaceVariant,
-      height: 1.4,
-    );
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(
-        FluttyTheme.spacingLg,
-        0,
-        FluttyTheme.spacingLg,
-        10,
-      ),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () => setState(() => _expanded = !_expanded),
-        child: _expanded
-            // Opened, a long message scrolls within a fixed share of the
-            // screen so the questions and actions stay in view.
-            ? ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxHeight: MediaQuery.sizeOf(context).height * 0.22,
-                ),
-                child: SingleChildScrollView(
-                  primary: false,
-                  child: Text(widget.text, style: style),
-                ),
-              )
-            : Text(
-                widget.text,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: style,
-              ),
       ),
     );
   }

@@ -37,6 +37,7 @@ final class AcpElicitationQuestion {
     required this.field,
     required this.prompt,
     this.companion,
+    this.companionRole,
     this.tag,
     this.detail,
   });
@@ -56,16 +57,9 @@ final class AcpElicitationQuestion {
   /// Help shown under [prompt].
   final String? detail;
 
-  /// What [companion] means for this question.
-  AcpCompanionRole? get companionRole {
-    if (companion == null) return null;
-    return switch (field) {
-      AcpMultiSelectElicitationField() => AcpCompanionRole.otherAnswer,
-      AcpStringElicitationField(options: _?) when !field.isRequired =>
-        AcpCompanionRole.otherOrNote,
-      _ => AcpCompanionRole.note,
-    };
-  }
+  /// What [companion] means for this question; set exactly when
+  /// [companion] is.
+  final AcpCompanionRole? companionRole;
 
   /// [tag], or [prompt] when the question has no short name.
   String get shortLabel => tag ?? prompt;
@@ -121,6 +115,19 @@ final class AcpElicitationQuestionnaire {
       if (named == null) headerTitled.add(target);
     }
     final consumed = {for (final field in companions.values) field.name};
+    // A field the agent links through `_meta` is a note (Codex's
+    // `user_note`); Claude Code's "Other" box answers or annotates by the
+    // kind of question it sits beside.
+    AcpCompanionRole? roleFor(AcpElicitationField field) {
+      if (!companions.containsKey(field.name)) return null;
+      if (!headerTitled.contains(field.name)) return AcpCompanionRole.note;
+      return switch (field) {
+        AcpMultiSelectElicitationField() => AcpCompanionRole.otherAnswer,
+        _ when !field.isRequired => AcpCompanionRole.otherOrNote,
+        _ => AcpCompanionRole.note,
+      };
+    }
+
     final primaries = [
       for (final field in fields)
         if (!consumed.contains(field.name)) field,
@@ -156,6 +163,7 @@ final class AcpElicitationQuestionnaire {
           AcpElicitationQuestion(
             field: field,
             companion: companion,
+            companionRole: roleFor(field),
             prompt: prompt ?? title ?? field.name,
             tag: prompt == null ? null : title,
           ),
@@ -172,6 +180,7 @@ final class AcpElicitationQuestionnaire {
         AcpElicitationQuestion(
           field: field,
           companion: companion,
+          companionRole: roleFor(field),
           prompt: title ?? description ?? field.name,
           tag: title != null && shortDescription ? description : null,
           detail: title != null && !shortDescription ? description : null,

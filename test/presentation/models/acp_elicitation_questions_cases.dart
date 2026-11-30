@@ -124,6 +124,29 @@ void registerAcpElicitationQuestionsTests() {
       expect(question.companionRole, AcpCompanionRole.note);
     });
 
+    test('a note linked through _meta stays a note', () {
+      final questions = AcpElicitationQuestionnaire.of(
+        _form({
+          'scope': {
+            'type': 'array',
+            'title': 'Which packages should I touch?',
+            'items': {
+              'anyOf': [
+                {'const': 'app', 'title': 'app'},
+              ],
+            },
+          },
+          'scope_note': {
+            'type': 'string',
+            '_meta': {
+              'codex': {'questionId': 'scope', 'role': 'user_note'},
+            },
+          },
+        }),
+      );
+      expect(questions.questions.single.companionRole, AcpCompanionRole.note);
+    });
+
     test('other forms keep one field per row', () {
       final questions = AcpElicitationQuestionnaire.of(
         _form({
