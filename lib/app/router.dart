@@ -262,8 +262,8 @@ final routerProvider = Provider<GoRouter>((ref) {
               providerId.isEmpty ||
               bridgeId == null ||
               bridgeId.isEmpty ||
-              acpSessionId == null ||
-              acpSessionId.isEmpty) {
+              // Empty while a new session is still being set up.
+              acpSessionId == null) {
             return _buildSlideUpPage<void>(
               state: state,
               child: const Scaffold(

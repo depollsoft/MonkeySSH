@@ -99,6 +99,30 @@ final class AcpSessionLaunchFailed extends AcpSessionLaunchResult {
   final AcpTerminalAuthLaunch? terminalAuthentication;
 }
 
+/// Why a session that was already open in a chat could not be set up.
+///
+/// Kept by [AcpSessionManager.setupFailure] under the key the chat showed,
+/// so the chat can say what went wrong and start it again with
+/// [AcpSessionManager.retrySetup].
+@immutable
+final class AcpSetupFailure {
+  /// Creates a setup failure.
+  const AcpSetupFailure({
+    required this.error,
+    required this.providerLabel,
+    this.terminalAuthentication,
+  });
+
+  /// Safe failure description.
+  final AcpSessionError error;
+
+  /// Label of the agent that failed to start.
+  final String providerLabel;
+
+  /// Interactive login the user chose, to run before trying again.
+  final AcpTerminalAuthLaunch? terminalAuthentication;
+}
+
 /// Aggregate, immutable snapshot of every tracked ACP session.
 @immutable
 final class AcpSessionManagerState {
@@ -218,6 +242,12 @@ class AcpSessionManager {
   final Map<String, Set<Future<void>>> _bridgeWork =
       <String, Set<Future<void>>>{};
 
+  // Setups of sessions already open in a chat that failed, by the key the
+  // chat showed, with what starting them again needs. Bounded: recent only.
+  final LinkedHashMap<String, _FailedSetup> _setupFailures =
+      LinkedHashMap<String, _FailedSetup>();
+  static const _maxSetupFailures = 16;
+
   // Concurrency slots taken by launches between their concurrency check and
   // the moment their session is tracked.
   final Set<String> _reservedSlots = <String>{};
@@ -241,6 +271,10 @@ class AcpSessionManager {
     yield _state;
     yield* _stateController.stream;
   }
+
+  /// Whether a launch has checked the concurrency limit but not yet tracked
+  /// its session, so a bridge it started may not belong to a session yet.
+  bool get hasPendingLaunches => _reservedSlots.isNotEmpty;
 
   /// Canonical values of every currently live session.
   Set<String> get liveSessionKeyValues => _state.liveSessionKeyValues;
@@ -441,6 +475,7 @@ class AcpSessionManager {
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
     bool takeOver = false,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     if (_disposed) throw const AcpConnectionClosedException();
     if (selectOnSuccess) _telemetry.featureOpened();
@@ -476,6 +511,7 @@ class AcpSessionManager {
             replace: replace,
             workspace: workspace,
             takeOver: takeOver,
+            onSessionPublished: onSessionPublished,
           ),
         );
       });
@@ -626,6 +662,7 @@ class AcpSessionManager {
               existingSessionId: acpSessionId,
               autoApprovePermissions: autoApprovePermissions,
               workspace: reconnectWorkspace,
+              onSessionPublished: onSessionPublished,
               reservation: reservation,
             );
             if (restarted is AcpSessionLaunchStarted) {
@@ -676,6 +713,7 @@ class AcpSessionManager {
         // possible. Its history load runs outside the queue.
         if (existing != null && !heldElsewhere) {
           final selectedBefore = _selectedKeyValue;
+          _notifyPublished(onSessionPublished, key);
           final pending = () async {
             // Re-send this workspace on the reattached session's load/resume.
             existing
@@ -738,6 +776,7 @@ class AcpSessionManager {
             selectOnSuccess: selectOnSuccess,
             takeOver: takeOver,
             replacing: heldElsewhere ? existing : null,
+            onSessionPublished: onSessionPublished,
           ),
         );
       },
@@ -803,6 +842,65 @@ class AcpSessionManager {
     // A new session still being set up has no id to come back to.
     if (key.acpSessionId.isEmpty) return;
     await _recentSessions.setLastSelected(key);
+  }
+
+  /// Why the setup of the session a chat showed under [key] failed, if it
+  /// did and has not been retried.
+  AcpSetupFailure? setupFailure(AcpSessionKey key) =>
+      _setupFailures[key.value]?.failure;
+
+  /// Starts the session whose setup failed under [key] again, on a fresh
+  /// bridge with the same agent command, folder and workspace.
+  ///
+  /// Behaves like [startNewSession] (or [resumeProviderSession] for a stored
+  /// session), including [onSessionPublished] and the concurrency limit.
+  /// Without a recorded failure for [key], fails without starting anything.
+  Future<AcpSessionLaunchResult> retrySetup(
+    AcpSessionKey key, {
+    AcpAuthenticationChooser? chooseAuthentication,
+    List<AcpSessionKey> replace = const <AcpSessionKey>[],
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) async {
+    if (_disposed) throw const AcpConnectionClosedException();
+    final failed = _setupFailures[key.value];
+    if (failed == null) {
+      return AcpSessionLaunchFailed(key, _untrackedSessionError);
+    }
+    return _runOnBridges<AcpSessionLaunchResult>(
+      [for (final other in replace) other.bridge],
+      () async {
+        // A second tap while the first retry runs starts nothing.
+        if (!identical(_setupFailures[key.value], failed)) {
+          return _Done(AcpSessionLaunchFailed(key, _untrackedSessionError));
+        }
+        try {
+          await _stopAll(replace);
+        } on Object catch (error) {
+          return _Done(AcpSessionLaunchFailed(key, _mapBridgeError(error)));
+        }
+        final decision = _evaluate(
+          failed.existingSessionId == null ? '\u0000new' : '\u0000resume',
+        );
+        if (decision is AcpConcurrencyRequiresChoice) {
+          return _Done(AcpSessionLaunchBlocked(decision));
+        }
+        _setupFailures.remove(key.value);
+        return _Continue(
+          _startBridgeAndSession(
+            hostId: failed.hostId,
+            launch: failed.launch,
+            cwd: failed.cwd,
+            confirmInstall: null,
+            chooseAuthentication: chooseAuthentication,
+            existingSessionId: failed.existingSessionId,
+            autoApprovePermissions: failed.autoApprovePermissions,
+            workspace: failed.workspace,
+            onSessionPublished: onSessionPublished,
+            reservation: _reserveSlot(),
+          ),
+        );
+      },
+    );
   }
 
   /// Sends a prompt turn on [key], snapshotting [content] atomically.
@@ -1920,15 +2018,36 @@ class AcpSessionManager {
       }
       // Tracked now, the session counts against the limit itself.
       reservation?.release();
-      if (onSessionPublished != null) {
-        try {
-          onSessionPublished(controller.state.key);
-        } on Object catch (error, stackTrace) {
-          // A failing listener must not take the launch down with it.
-          Zone.current.handleUncaughtError(error, stackTrace);
-        }
+      _notifyPublished(onSessionPublished, controller.state.key);
+    }
+    // A chat already shows a session set up on a fresh bridge; if the setup
+    // fails, the chat says why and can start it again.
+    void recordSetupFailure(
+      AcpSessionError error,
+      AcpTerminalAuthLaunch? terminalAuthentication,
+    ) {
+      final value = provisionalKeyValue;
+      if (!startedBridge || value == null || _disposed) return;
+      _setupFailures
+        ..remove(value)
+        ..[value] = _FailedSetup(
+          failure: AcpSetupFailure(
+            error: error,
+            providerLabel: launch.label,
+            terminalAuthentication: terminalAuthentication,
+          ),
+          hostId: hostId,
+          launch: launch,
+          cwd: cwd,
+          existingSessionId: existingSessionId,
+          autoApprovePermissions: autoApprovePermissions,
+          workspace: workspace,
+        );
+      while (_setupFailures.length > _maxSetupFailures) {
+        _setupFailures.remove(_setupFailures.keys.first);
       }
     }
+
     Future<AcpSessionLaunchResult> finishOpen() async {
       try {
         final key = await openFuture;
@@ -1982,6 +2101,7 @@ class AcpSessionManager {
         return AcpSessionLaunchStarted(key);
       } on _LaunchException catch (error) {
         if (await keepHeldController() case final held?) return held;
+        recordSetupFailure(error.error, error.terminalAuthentication);
         discardProvisionalController();
         await controller.disposeLocal();
         await _maybeStopOrphanBridge(
@@ -1997,9 +2117,10 @@ class AcpSessionManager {
         );
       } on Object catch (error) {
         if (await keepHeldController() case final held?) return held;
+        final mapped = _mapBridgeError(error);
+        recordSetupFailure(mapped, null);
         discardProvisionalController();
         await controller.disposeLocal();
-        final mapped = _mapBridgeError(error);
         await _maybeStopOrphanBridge(
           startedBridge: startedBridge,
           hostId: hostId,
@@ -2589,6 +2710,19 @@ class AcpSessionManager {
     if (pending.isNotEmpty) await Future.wait(pending);
   }
 
+  void _notifyPublished(
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+    AcpSessionKey key,
+  ) {
+    if (onSessionPublished == null) return;
+    try {
+      onSessionPublished(key);
+    } on Object catch (error, stackTrace) {
+      // A failing listener must not take the launch down with it.
+      Zone.current.handleUncaughtError(error, stackTrace);
+    }
+  }
+
   /// Takes a concurrency slot for a launch whose session is not tracked yet.
   _SlotReservation _reserveSlot() {
     final value = '\u0000reserved:${_nextReservation++}';
@@ -2677,6 +2811,27 @@ class AcpSessionManager {
       message: 'Failed to start the agent session.',
     );
   }
+}
+
+/// A failed setup and what starting it again needs.
+final class _FailedSetup {
+  const _FailedSetup({
+    required this.failure,
+    required this.hostId,
+    required this.launch,
+    required this.cwd,
+    required this.existingSessionId,
+    required this.autoApprovePermissions,
+    required this.workspace,
+  });
+
+  final AcpSetupFailure failure;
+  final int hostId;
+  final _ResolvedLaunch launch;
+  final String cwd;
+  final String? existingSessionId;
+  final bool autoApprovePermissions;
+  final _ResolvedWorkspace workspace;
 }
 
 /// What a lifecycle-queue step decided: a result now, or work it started

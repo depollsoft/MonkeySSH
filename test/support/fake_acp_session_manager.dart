@@ -98,6 +98,43 @@ class FakeAcpSessionManager extends AcpSessionManager {
   final List<String> selected = <String>[];
   final List<({int hostId, String providerId, String cwd})> starts = [];
 
+  /// Answered by [setupFailure], by session key value.
+  final Map<String, AcpSetupFailure> setupFailures =
+      <String, AcpSetupFailure>{};
+
+  /// Keys [retrySetup] was asked to start again.
+  final List<AcpSessionKey> retriedSetups = <AcpSessionKey>[];
+
+  /// Published by [retrySetup] as the fresh start's session.
+  AcpSessionState? retrySetupState;
+
+  @override
+  AcpSetupFailure? setupFailure(AcpSessionKey key) => setupFailures[key.value];
+
+  @override
+  Future<AcpSessionLaunchResult> retrySetup(
+    AcpSessionKey key, {
+    AcpAuthenticationChooser? chooseAuthentication,
+    List<AcpSessionKey> replace = const <AcpSessionKey>[],
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) async {
+    retriedSetups.add(key);
+    final retried = retrySetupState;
+    if (retried == null) {
+      return AcpSessionLaunchFailed(
+        key,
+        const AcpSessionError(
+          kind: AcpSessionErrorKind.unknown,
+          message: 'Retry failed.',
+        ),
+      );
+    }
+    setupFailures.remove(key.value);
+    emit(AcpSessionManagerState(sessions: [..._current.sessions, retried]));
+    onSessionPublished?.call(retried.key);
+    return AcpSessionLaunchStarted(retried.key);
+  }
+
   /// Published by [startNewSession] as soon as it starts, as the manager does
   /// once the bridge exists, before the launch completes.
   AcpSessionState? startSetupState;
@@ -450,6 +487,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
     bool takeOver = false,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     reconnectTakeOvers.add(takeOver);
     reconnectWorkspaces.add(workspace);

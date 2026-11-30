@@ -81,6 +81,7 @@ Widget _wrap(
   AcpChatScrollState? initialScrollState,
   AcpChatScrollChanged? onScrollChanged,
   ValueChanged<AcpSessionKey>? onSessionChanged,
+  void Function(AcpSessionKey from, AcpSessionKey to)? onSessionRekeyed,
   VoidCallback? onExitEmbedded,
   SftpClient? sftpClient,
   AcpChatAttachmentActionsBuilder? attachmentActionsBuilder,
@@ -121,6 +122,7 @@ Widget _wrap(
     initialScrollState: initialScrollState,
     onScrollChanged: onScrollChanged,
     onSessionChanged: onSessionChanged,
+    onSessionRekeyed: onSessionRekeyed,
     onExitEmbedded: onExitEmbedded,
   );
   // An embedded chat leaves the keyboard to the terminal screen, whose
@@ -400,14 +402,14 @@ void main() {
         ],
       );
       addTearDown(manager.dispose);
-      final changed = <AcpSessionKey>[];
+      final rekeyed = <(AcpSessionKey, AcpSessionKey)>[];
       await tester.pumpWidget(
         _wrap(
           manager,
           routeKey: setupKey,
           embedded: true,
           connectOnMount: false,
-          onSessionChanged: changed.add,
+          onSessionRekeyed: (from, to) => rekeyed.add((from, to)),
         ),
       );
       await pumpSetup(tester);
@@ -434,7 +436,7 @@ void main() {
       );
       await pumpSetup(tester);
 
-      expect(changed, [namedKey]);
+      expect(rekeyed, [(setupKey, namedKey)]);
       // Kept selected by the manager, it is the chat to come back to.
       expect(manager.selected, [namedKey.value]);
       // The same field: what was typed, the caret and the keyboard stay.
@@ -444,6 +446,61 @@ void main() {
       await tester.tap(findTooltip('Send'));
       await pumpSetup(tester);
       expect(manager.sentPromptKeys.last, namedKey);
+    });
+
+    testWidgets('shows why setup failed, keeps the draft, and starts the '
+        'session again', (tester) async {
+      final manager = FakeAcpSessionManager(
+        sessions: [
+          fakeAcpSession(
+            key: setupKey,
+            status: AcpConnectionStatus.initializing,
+          ),
+        ],
+      );
+      addTearDown(manager.dispose);
+      final retryKey = fakeAcpKey(bridgeId: 'bridge-2', acpSessionId: '');
+      manager.retrySetupState = fakeAcpSession(
+        key: retryKey,
+        status: AcpConnectionStatus.initializing,
+      );
+      final rekeyed = <(AcpSessionKey, AcpSessionKey)>[];
+      var exits = 0;
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          routeKey: setupKey,
+          embedded: true,
+          connectOnMount: false,
+          onSessionRekeyed: (from, to) => rekeyed.add((from, to)),
+          onExitEmbedded: () => exits++,
+        ),
+      );
+      await pumpSetup(tester);
+      await tester.enterText(composerField(), 'keep this');
+      await tester.pump();
+
+      manager.setupFailures[setupKey.value] = const AcpSetupFailure(
+        error: AcpSessionError(
+          kind: AcpSessionErrorKind.providerExited,
+          message: 'The native agent process exited.',
+        ),
+        providerLabel: 'Copilot CLI',
+      );
+      manager.emit(AcpSessionManagerState());
+      await pumpSetup(tester);
+
+      expect(exits, 0);
+      expect(find.text('couldn’t start Copilot CLI'), findsOneWidget);
+      expect(find.text('The native agent process exited.'), findsOneWidget);
+
+      await tester.tap(find.text('Retry'));
+      await pumpSetup(tester);
+
+      expect(manager.retriedSetups, [setupKey]);
+      expect(rekeyed, [(setupKey, retryKey)]);
+      expect(find.text('couldn’t start Copilot CLI'), findsNothing);
+      expect(find.text('keep this'), findsOneWidget);
     });
 
     testWidgets('returns to the terminal when setup ends without a session', (

@@ -1084,6 +1084,48 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(fork.key.acpSessionId, isNot(key.acpSessionId));
       });
 
+      test('a failed setup is kept for its chat and can start again', () async {
+        var servers = 0;
+        final flaky = _FakeConnector(
+          serverFactory: (_, _) =>
+              _FakeAcpServer(failNewSession: servers++ == 0),
+        );
+        final target = buildManagerWith(flaky);
+        final keys = <AcpSessionKey>[];
+        final failed = await target.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/repo',
+          onSessionPublished: keys.add,
+        );
+        expect(failed, isA<AcpSessionLaunchFailed>());
+        final setupKey = keys.single;
+        final failure = target.setupFailure(setupKey)!;
+        expect(failure.providerLabel, isNotEmpty);
+        expect(failure.error.message, isNotEmpty);
+        expect(target.state.sessions, isEmpty);
+
+        final retried = await target.retrySetup(
+          setupKey,
+          onSessionPublished: keys.add,
+        );
+        expect(retried, isA<AcpSessionLaunchStarted>());
+        expect(target.setupFailure(setupKey), isNull);
+        expect(keys, hasLength(2));
+        expect(keys.last.bridgeId, isNot(setupKey.bridgeId));
+        expect(flaky.startedBridges, hasLength(2));
+        final key = (retried as AcpSessionLaunchStarted).key;
+        expect(
+          target.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.ready,
+        );
+        // A second tap after it started again finds nothing to retry.
+        expect(
+          await target.retrySetup(setupKey),
+          isA<AcpSessionLaunchFailed>(),
+        );
+      });
+
       group('no slow session work holds up another window', () {
         Future<AcpSessionKey> started(AcpSessionManager target) async =>
             ((await target.startNewSession(
