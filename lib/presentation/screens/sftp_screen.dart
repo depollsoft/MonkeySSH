@@ -621,6 +621,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         request: request,
         nextHistory: nextHistory,
         showError: showError,
+        showRefreshProgress: showRefreshProgress,
       );
     }
 
@@ -685,6 +686,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         nextHistory: nextHistory,
         showError: showError,
         allowReconnect: allowReconnect,
+        showRefreshProgress: showRefreshProgress,
       );
     } finally {
       if (mounted && request == _directoryRequest && _isRefreshingInPlace) {
@@ -700,6 +702,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     List<String>? nextHistory,
     bool showError = true,
     bool allowReconnect = true,
+    bool showRefreshProgress = true,
   }) async {
     if (!mounted || request != _directoryRequest) {
       return false;
@@ -710,6 +713,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         request: request,
         nextHistory: nextHistory,
         showError: showError,
+        showRefreshProgress: showRefreshProgress,
       );
       if (reconnected || !mounted || request != _directoryRequest) {
         return reconnected;
@@ -744,6 +748,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     required int request,
     List<String>? nextHistory,
     bool showError = true,
+    bool showRefreshProgress = true,
   }) async {
     if (!mounted || request != _directoryRequest) {
       return false;
@@ -787,6 +792,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         nextHistory: nextHistory,
         showError: showError,
         allowReconnect: false,
+        showRefreshProgress: showRefreshProgress,
       );
     } on Object catch (error) {
       if (error is! Exception && !isExpectedSshOperationError(error)) {

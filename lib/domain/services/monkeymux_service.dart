@@ -1236,10 +1236,13 @@ class MonkeyMuxService implements RemoteMultiplexerService {
         exitCode: 0,
       );
     }
-    final response = await _runControlCommand(session, sessionName, {
-      'type': 'run_command',
-      'command': command,
-    }, priority: priority);
+    final response = await _runControlCommand(
+      session,
+      sessionName,
+      {'type': 'run_command', 'command': command},
+      priority: priority,
+      useWorkspaceChannel: true,
+    );
     return TerminalClientCommandResult(
       output: response.data ?? '',
       // The server omits a zero exit code (`omitempty`), so a reply without
@@ -1267,13 +1270,19 @@ class MonkeyMuxService implements RemoteMultiplexerService {
         exitCode: 0,
       );
     }
-    final response = await _runControlCommand(session, sessionName, {
-      'type': 'start_acp_bridge',
-      'providerId': providerId,
-      'provider': provider,
-      'command': command,
-      'cwd': cwd,
-    }, priority: priority);
+    final response = await _runControlCommand(
+      session,
+      sessionName,
+      {
+        'type': 'start_acp_bridge',
+        'providerId': providerId,
+        'provider': provider,
+        'command': command,
+        'cwd': cwd,
+      },
+      priority: priority,
+      useWorkspaceChannel: true,
+    );
     return TerminalClientCommandResult(
       output: response.data ?? '',
       // The server omits a zero exit code (`omitempty`), so a reply without
@@ -1515,10 +1524,7 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     Map<String, Object?> command, {
     SshExecPriority priority = SshExecPriority.normal,
     bool forceOneShot = false,
-    // Commands for the attached workspace share its control connection, even
-    // before the window list subscribes: a one-shot helper costs an exec
-    // channel, a helper process and a hello per request.
-    bool useWorkspaceChannel = true,
+    bool useWorkspaceChannel = false,
   }) async {
     final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
     final observer =

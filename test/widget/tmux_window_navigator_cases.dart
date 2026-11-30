@@ -2371,6 +2371,64 @@ void registerTmuxWindowNavigatorTests() {
         },
       );
 
+      testWidgets('says when the snapshot it shows could not be refreshed', (
+        tester,
+      ) async {
+        const tmuxSessionName = 'main';
+        const cached = <TmuxWindow>[
+          TmuxWindow(index: 0, name: 'cached-shell', isActive: true),
+        ];
+        var fail = true;
+        when(() => tmuxService.detectInstalledAgentTools(session))
+            .thenAnswer((_) async => const <AgentLaunchTool>{});
+        when(() => tmuxService.listWindows(session, tmuxSessionName))
+            .thenAnswer((_) async {
+              if (fail) throw Exception('connection lost');
+              return const <TmuxWindow>[
+                TmuxWindow(index: 0, name: 'live-shell', isActive: true),
+              ];
+            });
+        when(
+          () => discoveryService.discoverSessionsStream(
+            session,
+            workingDirectory: any(named: 'workingDirectory'),
+            maxPerTool: any(named: 'maxPerTool'),
+            toolName: any(named: 'toolName'),
+          ),
+        ).thenAnswer(
+          (_) => Stream<DiscoveredSessionsResult>.value(
+            DiscoveredSessionsResult(sessions: const <ToolSessionInfo>[]),
+          ),
+        );
+
+        await pumpNavigatorHost(
+          tester,
+          tmuxSessionName: tmuxSessionName,
+          initialWindows: cached,
+        );
+        await tester.tap(find.text('Open'));
+        await tester.pump();
+        await tester.pump();
+
+        expect(find.textContaining('cached-shell'), findsWidgets);
+        expect(
+          find.text('Could not refresh tmux windows. Showing the last list.'),
+          findsOneWidget,
+        );
+
+        fail = false;
+        // Let the sheet finish sliding in before tapping inside it.
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.tap(find.text('Retry'));
+        await tester.pumpAndSettle();
+
+        expect(find.textContaining('live-shell'), findsWidgets);
+        expect(
+          find.text('Could not refresh tmux windows. Showing the last list.'),
+          findsNothing,
+        );
+      });
+
       testWidgets(
         'stops showing an indefinite spinner after repeated empties',
         (tester) async {
@@ -3121,6 +3179,8 @@ void registerTmuxWindowNavigatorTests() {
           expect(selected, isA<TmuxOpenAcpWindowAction>());
           final action = selected! as TmuxOpenAcpWindowAction;
           expect(action.windowIndex, 3);
+          // The id survives another client renumbering earlier windows.
+          expect(action.windowId, '@4');
           expect(action.bridgeId, key.bridgeId);
           expect(action.providerId, key.providerId);
         },

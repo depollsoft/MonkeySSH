@@ -8519,6 +8519,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _openServerOwnedNativeAcpWindow(
         session,
         windowIndex: active.index,
+        windowId: active.id,
         bridgeId: bridgeId,
         providerId: providerId,
         workingDirectory: active.currentPath,
@@ -8762,6 +8763,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           _openNativeAcpSession(key);
         case TmuxOpenAcpWindowAction(
           :final windowIndex,
+          :final windowId,
           :final bridgeId,
           :final providerId,
           :final workingDirectory,
@@ -8769,6 +8771,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           await _openServerOwnedNativeAcpWindow(
             session,
             windowIndex: windowIndex,
+            windowId: windowId,
             bridgeId: bridgeId,
             providerId: providerId,
             workingDirectory: workingDirectory,
@@ -9235,6 +9238,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required int windowIndex,
     required String bridgeId,
     required String providerId,
+    String? windowId,
     String? workingDirectory,
     String? requestedSessionId,
     int? requestGeneration,
@@ -9271,6 +9275,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         (_) => _openServerOwnedNativeAcpWindow(
           sshSession,
           windowIndex: windowIndex,
+          windowId: windowId,
           bridgeId: bridgeId,
           providerId: providerId,
           workingDirectory: workingDirectory,
@@ -9308,6 +9313,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         await _performOpenServerOwnedNativeAcpWindow(
           sshSession,
           windowIndex: windowIndex,
+          windowId: windowId,
           bridgeId: bridgeId,
           providerId: providerId,
           workingDirectory: workingDirectory,
@@ -9348,6 +9354,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required String providerId,
     required int requestGeneration,
     required Future<void> cancellation,
+    String? windowId,
     String? workingDirectory,
     String? requestedSessionId,
   }) async {
@@ -9369,6 +9376,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       await _switchTmuxWindow(
         sshSession,
         windowIndex,
+        windowId: windowId,
         suppressTerminalReplay: true,
       );
       if (!mounted || requestGeneration != _nativeAcpWindowRequestGeneration) {
@@ -9460,6 +9468,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     await _switchTmuxWindow(
       sshSession,
       windowIndex,
+      windowId: windowId,
       suppressTerminalReplay: true,
     );
     if (!mounted || requestGeneration != _nativeAcpWindowRequestGeneration) {

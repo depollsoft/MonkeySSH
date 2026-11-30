@@ -850,10 +850,15 @@ class TmuxOpenAcpWindowAction extends TmuxNavigatorAction {
     required this.bridgeId,
     required this.providerId,
     this.workingDirectory,
+    this.windowId,
   });
 
   /// Real MonkeyMux window index to select before opening the native viewport.
   final int windowIndex;
+
+  /// Stable MonkeyMux window id. Selected in preference to [windowIndex],
+  /// which shifts when another client closes an earlier window.
+  final String? windowId;
 
   /// Persistent remote bridge owned by the window.
   final String bridgeId;
@@ -1002,6 +1007,13 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
   StreamSubscription<TmuxWindowChangeEvent>? _windowChangeSubscription;
   bool _isLoadingWindows = true;
   String? _error;
+
+  /// The rows came from the terminal's snapshot and no live list has
+  /// confirmed them yet.
+  bool _showingUnconfirmedSeed = false;
+
+  /// A refresh failed while the rows were still the unconfirmed snapshot.
+  bool _seedRefreshFailed = false;
   int _windowEventGeneration = 0;
 
   late final _windowLoader = TmuxWindowLoader(
@@ -1054,6 +1066,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     if (initialWindows != null && initialWindows.isNotEmpty) {
       _windows = initialWindows;
       _isLoadingWindows = false;
+      _showingUnconfirmedSeed = true;
     }
     unawaited(_loadPreferredLaunchTool());
     _subscribeToWindowChanges();
@@ -1115,6 +1128,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     }
     setState(() {
       if (error != null) {
+        _seedRefreshFailed = _showingUnconfirmedSeed;
         _error = _windows?.isEmpty ?? true
             ? shouldRecover
                   ? 'Could not refresh $_muxLabel windows yet. Retrying...'
@@ -1122,6 +1136,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
             : null;
         _isLoadingWindows = false;
       } else {
+        if (windows != null) _markSeedConfirmed();
         _windows = windows;
         _error = windows == null && shouldRecover
             ? '$_muxLabel did not return any windows yet. Retrying...'
@@ -1129,6 +1144,11 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
         _isLoadingWindows = windows == null && !shouldRecover;
       }
     });
+  }
+
+  void _markSeedConfirmed() {
+    _showingUnconfirmedSeed = false;
+    _seedRefreshFailed = false;
   }
 
   void _handleWindowChangeEvent(TmuxWindowChangeEvent event, int generation) {
@@ -1152,11 +1172,16 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       final windows = currentWindows == null
           ? event.windows
           : applyTmuxWindowChangeEvent(currentWindows, event);
-      if (identical(windows, currentWindows) && !_isLoadingWindows) return;
+      if (identical(windows, currentWindows) &&
+          !_isLoadingWindows &&
+          !_showingUnconfirmedSeed) {
+        return;
+      }
       setState(() {
         _windows = windows;
         _error = null;
         _isLoadingWindows = false;
+        _markSeedConfirmed();
       });
       return;
     }
@@ -1187,6 +1212,31 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       },
     );
   }
+
+  Widget _buildStaleWindowsNotice(ThemeData theme) => Padding(
+    padding: const EdgeInsets.fromLTRB(
+      FluttyTheme.spacingMd,
+      FluttyTheme.spacingSm,
+      FluttyTheme.spacingSm,
+      0,
+    ),
+    child: Row(
+      children: [
+        Expanded(
+          child: Text(
+            'Could not refresh $_muxLabel windows. Showing the last list.',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.error,
+            ),
+          ),
+        ),
+        TextButton(
+          onPressed: () => unawaited(_windowLoader.load()),
+          child: const Text('Retry'),
+        ),
+      ],
+    ),
+  );
 
   void _switchToWindow(TmuxWindow window) {
     unawaited(HapticFeedback.selectionClick());
@@ -1351,8 +1401,10 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                           ],
                         ),
                       )
-                    else if (_windows != null && _windows!.isNotEmpty)
+                    else if (_windows != null && _windows!.isNotEmpty) ...[
+                      if (_seedRefreshFailed) _buildStaleWindowsNotice(theme),
                       ..._windows!.map(_buildWindowTile),
+                    ],
                     if (widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
                         (_windows?.isNotEmpty ?? false))
                       _buildMonkeyMuxShortcutHint(theme),
@@ -1507,6 +1559,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
               context,
               TmuxOpenAcpWindowAction(
                 windowIndex: window.index,
+                windowId: window.id,
                 bridgeId: window.nativeAcpBridgeId!,
                 providerId: window.nativeAcpProviderId!,
                 workingDirectory: nativeSession?.cwd ?? window.currentPath,
