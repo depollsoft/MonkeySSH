@@ -666,6 +666,28 @@ func TestConPtyCursorQueryIsAnsweredFromScreenModel(t *testing.T) {
 			},
 			report: "\x1b[5;10R",
 		},
+		{
+			// The control string the read starts inside is a query whose
+			// reply the terminal still owes.
+			name:      "after a read that ends inside a query",
+			chunks:    []string{"\x1b[5;10H\x1b]4;1;?", "\a" + cursorPositionQuery},
+			forwarded: cursorPositionQuery,
+		},
+		{
+			// The bytes before the held sequence continue a character.
+			name:   "split after a read that ends inside a character",
+			chunks: []string{"\xc3", "\x9bc\x1b[5;10H\x1b[", "6n"},
+			report: "\x1b[5;10R",
+		},
+		{
+			// MonkeyMux answers the program status query itself, so no reply
+			// from the terminal is still to come.
+			name:   "split after a query answered locally by another filter",
+			chunks: []string{"\x1b[5;10H\x1b]7501;?\a\x1b[", "6n"},
+			report: string(encodeTerminalResponsesForWin32InputMode(
+				[]byte("\x1b]7501;?\x1b\\"),
+			)) + "\x1b[5;10R",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

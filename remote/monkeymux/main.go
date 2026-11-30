@@ -7482,10 +7482,13 @@ func incompleteEscapeSuffixLength(data []byte) int {
 	return len(data) - start
 }
 
-// outputHasTerminalQuery reports whether data holds a query for the terminal.
-func outputHasTerminalQuery(data []byte) bool {
+// outputHasTerminalQuery reports whether data, whose first leadingUtf8Prefix
+// bytes continue a character from earlier output, holds a query for the
+// terminal.
+func outputHasTerminalQuery(data []byte, leadingUtf8Prefix int) bool {
 	for i := 0; i < len(data); {
-		end, isQuery, incomplete, recognized := terminalQuerySequenceAtWithUtf8Prefix(data, i, 0)
+		end, isQuery, incomplete, recognized :=
+			terminalQuerySequenceAtWithUtf8Prefix(data, i, leadingUtf8Prefix)
 		if incomplete {
 			return false
 		}
@@ -7605,6 +7608,7 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 	heldByRedraw := window.terminalOutputForwarding && window.redrawForwardingPaused
 	behindQuery := window.cursorQueryBarrier
 	window.cursorQueryBarrier = false
+	chunkUtf8Prefix := leadingUtf8ContinuationPrefix(chunk, window.queryUtf8Remaining)
 	// ConPTY turns win32-input-mode on as it starts, possibly in the read
 	// that holds its first query.
 	conPtyFrom := -1
@@ -7647,9 +7651,6 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 		cursorQueries,
 	)
 	cursorQueries = cursorQueries[:answered]
-	window.leftQueryToTerminal = outputHasTerminalQuery(
-		withoutByteRanges(chunk, cursorQueries),
-	)
 	if answered > 0 && heldByRedraw {
 		window.redrawForwardingAnsweredCursor = true
 	}
@@ -7690,6 +7691,8 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 		withoutByteRanges(chunk, cursorQueries),
 		themeHint,
 	)
+	// What is left after every local answer goes to the terminal.
+	window.leftQueryToTerminal = outputHasTerminalQuery(forwarded, chunkUtf8Prefix)
 	programStatusReplies := window.takeProgramStatusRepliesLocked()
 	visibilityReplies := window.takeVisibilityRepliesLocked()
 	kittyClipboardReplies, clipboardDelivery :=
@@ -16044,7 +16047,7 @@ func (w *muxWindow) leadingCursorQueriesLocked(chunk []byte, extended bool, toGr
 			parser.observe(chunk[start : start+1])
 			start++
 		}
-		if !parser.isGround() {
+		if !parser.isGround() || w.completesTerminalQueryLocked(chunk[:start]) {
 			return nil
 		}
 	}
@@ -16073,6 +16076,29 @@ func (w *muxWindow) leadingCursorQueriesLocked(chunk []byte, extended bool, toGr
 		i = end
 	}
 	return queries
+}
+
+// completesTerminalQueryLocked reports whether rest completes a query the
+// window's history ends inside of, or might: one the terminal answers, whose
+// reply a later local answer must not overtake. A sequence that began too
+// long ago to find counts as one.
+func (w *muxWindow) completesTerminalQueryLocked(rest []byte) bool {
+	const lookBehind = 4096
+	tail := w.history[max(0, len(w.history)-lookBehind):]
+	// The sequence's introducer; an ESC that ends a string comes after it.
+	start := len(tail)
+	for {
+		start = bytes.LastIndexByte(tail[:start], 0x1b)
+		if start < 0 {
+			return true
+		}
+		if start+1 < len(tail) && bytes.IndexByte([]byte("[]P_^X"), tail[start+1]) >= 0 {
+			break
+		}
+	}
+	sequence := append(append([]byte(nil), tail[start:]...), rest...)
+	_, isQuery, incomplete, recognized := terminalQuerySequenceAtWithUtf8Prefix(sequence, 0, 0)
+	return !recognized || incomplete || isQuery
 }
 
 // terminalOwesRepliesLocked reports whether an attached terminal still owes
