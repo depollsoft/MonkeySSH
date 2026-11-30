@@ -2834,6 +2834,8 @@ class _SessionController {
         },
       );
   AcpTimelineBuilder? _loadingTimelineBuilder;
+  // The attachment whose notifications currently confirm live activity.
+  _BridgeAttachment? _liveActivityAttachment;
   final Queue<AcpSessionNotification> _pendingSessionUpdates =
       Queue<AcpSessionNotification>();
   Future<void>? _sessionUpdatePumpFuture;
@@ -3247,11 +3249,14 @@ class _SessionController {
     AcpInitializeResult init,
     AcpAuthenticationChooser? chooseAuthentication,
   ) async {
-    // Start a new attachment with fresh liveness. A setup refresh after a
-    // detached turn uses the same attachment and keeps its confirmed work.
-    if (existingSessionId != null &&
-        (_state.childStates.isNotEmpty || _state.liveTools.isNotEmpty)) {
-      _update((s) => s.copyWith(childStates: const {}, liveTools: const {}));
+    // A new attachment's liveness was reset when its notifications were
+    // subscribed (see _subscribeSessionNotifications), so the bridge's attach
+    // snapshot of still-running children survives this setup. Suggestions
+    // describe the conversation before the reload; the agent sends fresh ones.
+    if (existingSessionId != null && _state.promptSuggestions.isNotEmpty) {
+      _update(
+        (s) => s.copyWith(promptSuggestions: const <AcpPromptSuggestion>[]),
+      );
     }
     try {
       return await _establishSession(existingSessionId, init);
@@ -3902,6 +3907,23 @@ class _SessionController {
   }
 
   void _subscribeSessionNotifications() {
+    // A new attachment starts with fresh liveness. Clearing here, before its
+    // first notification, keeps the bridge's attach snapshot of children that
+    // are still running; session setup must not clear it afterwards.
+    if (!identical(_liveActivityAttachment, attachment)) {
+      _liveActivityAttachment = attachment;
+      if (_state.childStates.isNotEmpty ||
+          _state.liveTools.isNotEmpty ||
+          _state.promptSuggestions.isNotEmpty) {
+        _update(
+          (s) => s.copyWith(
+            childStates: const {},
+            liveTools: const {},
+            promptSuggestions: const <AcpPromptSuggestion>[],
+          ),
+        );
+      }
+    }
     _updatesSub?.cancel();
     _mcpUiToolEventsSub?.cancel();
     _updatesSub = attachment.notifications
@@ -4219,6 +4241,17 @@ class _SessionController {
         )) {
       _state = _state.copyWith(backgroundWork: _backgroundWork.state);
     }
+    // Classify a suggestion list on arrival: the update pump can apply it
+    // after the load response has already ended the load, and a replayed or
+    // loaded list describes an earlier state of the conversation.
+    if (notification.update is AcpPromptSuggestionsUpdate &&
+        (notification.isReplay ||
+            attachment.client.connection.isLoadingSession(
+              notification.sessionId,
+            ) ||
+            attachment.client.connection.isLoadingSession(_key.acpSessionId))) {
+      return;
+    }
     _enqueueTimelineUpdate(notification);
   }
 
@@ -4487,12 +4520,9 @@ class _SessionController {
           }
         // A replayed or reloaded list is stale: a loaded session starts with
         // none, and the agent sends a fresh list for it.
+        // History was dropped on arrival (_onSessionUpdate).
         case AcpPromptSuggestionsUpdate(:final suggestions)
-            when !notification.isReplay &&
-                _loadingTimelineBuilder == null &&
-                !attachment.client.connection.isLoadingSession(
-                  _key.acpSessionId,
-                ):
+            when !notification.isReplay:
           next = next.copyWith(
             promptSuggestions: suggestions.length <= _maxPromptSuggestions
                 ? suggestions
@@ -5758,12 +5788,18 @@ class _SessionController {
   }) {
     final previousStatus = _state.status;
     _state = transform(_state);
-    if ((_state.childStates.isNotEmpty || _state.liveTools.isNotEmpty) &&
+    if ((_state.childStates.isNotEmpty ||
+            _state.liveTools.isNotEmpty ||
+            _state.promptSuggestions.isNotEmpty) &&
         (!_state.attached ||
             _state.status == AcpConnectionStatus.reconnecting ||
             _state.status == AcpConnectionStatus.closed ||
             _state.status == AcpConnectionStatus.failed)) {
-      _state = _state.copyWith(childStates: const {}, liveTools: const {});
+      _state = _state.copyWith(
+        childStates: const {},
+        liveTools: const {},
+        promptSuggestions: const <AcpPromptSuggestion>[],
+      );
     }
     // Only a ready, attached connection confirms background work.
     if ((!_state.attached || _state.status != AcpConnectionStatus.ready) &&

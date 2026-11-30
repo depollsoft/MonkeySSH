@@ -398,5 +398,52 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
       await manager.cancelSubagent(key, 'child');
       expect(transport.cancels, ['child']);
     });
+
+    test('a reopened chat keeps the bridge snapshot of a running subagent '
+        'through session setup', () async {
+      final (:manager, :connector, :wire) = build();
+      final key = await start(manager);
+      await _pump();
+      await manager.detachSession(key);
+      await _pump();
+      // The bridge primes its association snapshot of children that are
+      // still running as the client reattaches, before session setup.
+      var primed = false;
+      final watch = manager.states.listen((aggregate) {
+        final session = aggregate.byKeyValue(key.value);
+        if (primed ||
+            session == null ||
+            !session.attached ||
+            session.status != AcpConnectionStatus.connecting) {
+          return;
+        }
+        primed = true;
+        wire(key.bridgeId).notify('session/update', {
+          'sessionId': key.acpSessionId,
+          'update': {
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'child',
+            'title': 'probe subagent',
+            'capabilities': {'cancel': <String, Object?>{}},
+            'state': {'state': 'running'},
+          },
+        });
+      });
+      addTearDown(watch.cancel);
+      final result = await manager.reconnectSession(
+        hostId: key.hostId,
+        providerId: key.providerId,
+        bridgeId: key.bridgeId,
+        acpSessionId: key.acpSessionId,
+        cwd: '/repo',
+      );
+      expect(result, isA<AcpSessionLaunchStarted>());
+      await _pump();
+      expect(primed, isTrue);
+      final state = manager.state.byKeyValue(key.value)!;
+      expect(state.status, AcpConnectionStatus.ready);
+      expect(state.childStates['child']?.status, 'running');
+      expect(state.childStates['child']?.canCancel, isTrue);
+    });
   });
 }

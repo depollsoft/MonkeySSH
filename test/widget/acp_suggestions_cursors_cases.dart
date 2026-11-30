@@ -211,6 +211,31 @@ void registerWidgetAcpSuggestionsCursorsTests() {
       expect(_draft(tester), 'Add tests for');
       expect(find.text('parser.rs'), findsOneWidget);
     });
+
+    testWidgets('never offers a suggestion whose file is too large to attach', (
+      tester,
+    ) async {
+      await _pumpChat(
+        tester,
+        fakeAcpSession().copyWith(
+          promptSuggestions: [
+            const AcpPromptSuggestion(
+              prompt: [
+                AcpTextContent('Summarize '),
+                AcpResourceLinkContent(
+                  name: 'dump.bin',
+                  uri: 'file:///repo/dump.bin',
+                  size: 51 * 1024 * 1024,
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      // A prompt that would lose its file is not offered at all, so it can
+      // never be sent without it.
+      expect(find.byType(ActionChip), findsNothing);
+    });
   });
 
   group('fork at a cursor', () {

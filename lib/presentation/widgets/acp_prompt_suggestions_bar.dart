@@ -24,11 +24,13 @@ typedef AcpComposerSuggestion = ({
 /// A suggestion's text blocks fill the field and each `resource_link` to a
 /// `file:` URI becomes a remote-file attachment, which is sent back as the
 /// same kind of link. A suggestion with no text, with a link the composer
-/// cannot hold (another scheme, or more links than [maxAttachments]), is
-/// skipped whole rather than offered with part of it missing.
+/// cannot hold (another scheme, more links than [maxAttachments], or a file
+/// whose reported size exceeds [maxFileBytes]), is skipped whole rather than
+/// offered with part of it missing.
 List<AcpComposerSuggestion> acpComposerSuggestions(
   List<AcpPromptSuggestion> suggestions, {
   required int maxAttachments,
+  int? maxFileBytes,
   int limit = kAcpMaxOfferedPromptSuggestions,
 }) {
   final result = <AcpComposerSuggestion>[];
@@ -41,7 +43,9 @@ List<AcpComposerSuggestion> acpComposerSuggestions(
     for (final block in suggestion.prompt) {
       if (block is! AcpResourceLinkContent) continue;
       final candidate = _remoteFileCandidate(block);
-      if (candidate == null) {
+      final size = candidate?.sizeBytes;
+      if (candidate == null ||
+          (maxFileBytes != null && size != null && size > maxFileBytes)) {
         usable = false;
         break;
       }
@@ -87,15 +91,30 @@ AcpAttachmentCandidate? _remoteFileCandidate(AcpResourceLinkContent link) {
 
 /// Puts [suggestion] in an empty composer for editing; never sends it.
 ///
-/// Returns false when the composer cannot take it right now.
+/// All or nothing: when the composer refuses any of its files, the composer
+/// is left empty again, so a partial prompt missing a referenced file can't
+/// be sent. Returns false when the composer cannot take it right now.
 bool acpFillComposerWithSuggestion(
   AcpComposerController composer,
   AcpComposerSuggestion suggestion,
 ) {
   if (!composer.isEditable || composer.hasContent) return false;
+  final limits = composer.limits;
+  if (suggestion.attachments.length > limits.maxCount ||
+      suggestion.attachments.any(
+        (file) => (file.sizeBytes ?? 0) > limits.maxFileBytes,
+      )) {
+    return false;
+  }
   composer.setText(suggestion.text);
   for (final attachment in suggestion.attachments) {
-    composer.addAttachment(attachment);
+    if (!composer.addAttachment(attachment)) {
+      for (final added in composer.attachments.toList()) {
+        composer.removeAttachment(added.id);
+      }
+      composer.setText('');
+      return false;
+    }
   }
   return true;
 }
@@ -143,6 +162,7 @@ class AcpPromptSuggestionsBar extends StatelessWidget {
           : acpComposerSuggestions(
               suggestions,
               maxAttachments: composer.limits.maxCount,
+              maxFileBytes: composer.limits.maxFileBytes,
             );
       if (offered.isEmpty) return const SizedBox.shrink();
       return Padding(

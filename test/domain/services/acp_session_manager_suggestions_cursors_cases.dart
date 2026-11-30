@@ -23,9 +23,16 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 /// A small ACP agent: answers setup, records `session/fork` params, and
 /// pushes session updates on demand or while it answers `session/load`.
 class _Agent implements AcpTransport {
-  _Agent({this.replayOnLoad = const <Map<String, Object?>>[]});
+  _Agent({
+    this.replayOnLoad = const <Map<String, Object?>>[],
+    this.afterLoad = const <Map<String, Object?>>[],
+  });
 
   final List<Map<String, Object?>> replayOnLoad;
+
+  /// Live updates sent right after the `session/load` response, in the same
+  /// transport read.
+  final List<Map<String, Object?>> afterLoad;
   final _incoming = StreamController<List<int>>(sync: true);
   Map<String, Object?>? initializeParams;
   final forkParams = <Map<String, Object?>>[];
@@ -75,6 +82,9 @@ class _Agent implements AcpTransport {
           push(params['sessionId']! as String, update);
         }
         _reply(id, <String, Object?>{});
+        for (final update in afterLoad) {
+          push(params['sessionId']! as String, update);
+        }
       case 'session/prompt':
         _reply(id, {'stopReason': 'end_turn'});
       default:
@@ -355,6 +365,57 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
         );
       },
     );
+
+    test(
+      'keeps suggestions sent right after the session/load response',
+      () async {
+        final live = _Connector(
+          () => _Agent(
+            replayOnLoad: [
+              _suggestions(['Stale prediction']),
+            ],
+            afterLoad: [
+              _suggestions(['Fresh prediction']),
+            ],
+          ),
+        )..bridges.add('live-bridge');
+        final liveManager = build(live);
+        final launched = await liveManager.reconnectSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          bridgeId: 'live-bridge',
+          acpSessionId: 'stored',
+          cwd: '/repo',
+        );
+        final key = (launched as AcpSessionLaunchStarted).key;
+        await _pump();
+        expect(
+          [
+            for (final suggestion
+                in liveManager.state.byKeyValue(key.value)!.promptSuggestions)
+              suggestion.text,
+          ],
+          ['Fresh prediction'],
+        );
+      },
+    );
+
+    test('clears suggestions when the chat detaches', () async {
+      final key = await start();
+      connector.agents[key.bridgeId]!.push(
+        key.acpSessionId,
+        _suggestions(['Run the tests']),
+      );
+      await _pump();
+      expect(
+        manager.state.byKeyValue(key.value)!.promptSuggestions,
+        hasLength(1),
+      );
+
+      await manager.detachSession(key);
+      await _pump();
+      expect(manager.state.byKeyValue(key.value)!.promptSuggestions, isEmpty);
+    });
 
     test('applies cursor patches with a fixed anchor', () async {
       final key = await start();
