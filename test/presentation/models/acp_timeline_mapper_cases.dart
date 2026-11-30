@@ -145,6 +145,87 @@ void registerAcpTimelineMapperTests() {
       },
     );
 
+    test('activity rows lead with the reason their tool call gave', () {
+      AcpLiveTool live(String title) => AcpLiveTool(
+        sessionId: 'session',
+        title: title,
+        status: 'in_progress',
+      );
+      final state =
+          _state(
+            timeline: AcpTimeline(
+              entries: [
+                AcpToolCallEntry(
+                  toolCallId: 'run',
+                  order: 1,
+                  title: 'flutter test',
+                  reason: 'Run the widget tests',
+                  content: const [AcpToolTerminal(terminalId: 'term')],
+                ),
+                AcpToolCallEntry(
+                  toolCallId: 'watch',
+                  order: 2,
+                  title: 'tail -f build.log',
+                  content: const [AcpToolTerminal(terminalId: 'log')],
+                ),
+                AcpToolCallEntry(
+                  toolCallId: 'grep',
+                  order: 3,
+                  title: 'rg -n reason lib',
+                  reason: 'Find where reasons render',
+                ),
+                AcpToolCallEntry(
+                  toolCallId: 'push',
+                  order: 4,
+                  title: 'git push',
+                  reason: 'Publish the branch',
+                ),
+              ],
+            ),
+          ).copyWith(
+            liveTools: {
+              'run': live('flutter test'),
+              'watch': live('tail -f build.log'),
+              'grep': live('rg -n reason lib'),
+            },
+            pendingPermissions: [
+              AcpPendingPermission(
+                requestKey: 'req',
+                sessionId: 'session',
+                toolCallId: 'push',
+                options: const [],
+                requestedAt: DateTime(2026),
+                title: 'git push',
+              ),
+            ],
+          );
+      final items = acpOngoingActivity(
+        state,
+        mapAcpSessionTimeline(state),
+        const [
+          (sessionId: 'session', terminalId: 'term', command: 'flutter test'),
+          (
+            sessionId: 'session',
+            terminalId: 'log',
+            command: 'tail -f build.log',
+          ),
+        ],
+      );
+      expect(
+        [
+          for (final item in items)
+            (item.kind, item.title, item.titleIsCommand),
+        ],
+        [
+          (AcpActivityKind.decision, 'Publish the branch', false),
+          (AcpActivityKind.tool, 'Find where reasons render', false),
+          (AcpActivityKind.terminal, 'Run the widget tests', false),
+          // Without a reason the command is the title, set as code.
+          (AcpActivityKind.terminal, 'tail -f build.log', true),
+        ],
+      );
+    });
+
     test('a partial update after eviction restores the target and keeps the tool name', () {
       final builder = AcpTimelineBuilder(
         limits: const AcpTimelineLimits(maxEntries: 1),

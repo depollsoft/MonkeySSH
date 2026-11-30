@@ -270,6 +270,79 @@ void registerAcpPermissionSurfaceTests() {
       expect(find.textContaining('tool-2'), findsNothing);
     });
 
+    testWidgets('leads with the reason and keeps the command under it', (
+      tester,
+    ) async {
+      final semantics = tester.ensureSemantics();
+      final pending = session.AcpPendingPermission(
+        requestKey: 'req-3',
+        sessionId: 'sess',
+        toolCallId: 'tool-3',
+        options: const [
+          AcpPermissionOption(
+            id: 'allow-once',
+            name: 'Allow once',
+            kind: AcpPermissionOptionKind.allowOnce,
+          ),
+        ],
+        requestedAt: DateTime(2026),
+        // Claude Code titles a shell call with the command itself.
+        title: 'git push --force origin main',
+        toolKind: AcpToolKind.execute,
+        subject: 'git push --force origin main',
+      );
+      final prompt = acpToolPromptFromSession(
+        pending,
+        reason: '  Publish the\nrelease branch ',
+        onSelect: (_) async {},
+        onCancel: () async {},
+      );
+      await _pump(tester, [prompt]);
+
+      final headline = find.text('Publish the release branch');
+      final command = find.text('git push --force origin main');
+      expect(headline, findsOneWidget);
+      // The command shows once, under the headline, at full contrast.
+      expect(command, findsOneWidget);
+      expect(
+        tester.getTopLeft(command).dy,
+        greaterThan(tester.getTopLeft(headline).dy),
+      );
+      final context = tester.element(command);
+      expect(
+        tester.widget<Text>(command).style?.color,
+        Theme.of(context).colorScheme.onSurface,
+      );
+      expect(find.textContaining('Allow git push'), findsNothing);
+      expect(
+        find.bySemanticsLabel(
+          RegExp(
+            r'^Publish the release branch, git push --force origin main\b',
+          ),
+        ),
+        findsOneWidget,
+      );
+      semantics.dispose();
+    });
+
+    test('a reason that repeats the title keeps the question form', () {
+      final prompt = acpToolPromptFromSession(
+        session.AcpPendingPermission(
+          requestKey: 'req-4',
+          sessionId: 'sess',
+          toolCallId: 'tool-4',
+          options: const [],
+          requestedAt: DateTime(2026),
+          title: 'Write settings',
+        ),
+        reason: 'Write settings',
+        onSelect: (_) async {},
+        onCancel: () async {},
+      );
+      expect(prompt.title, 'Allow Write settings?');
+      expect(prompt.toolLine, isNull);
+    });
+
     test('agent titles are put on one bounded line', () {
       expect(
         acpPermissionTitleText('  Run\n\n  the   tests  '),
