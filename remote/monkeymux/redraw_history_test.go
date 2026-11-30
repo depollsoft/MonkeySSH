@@ -128,7 +128,7 @@ func TestRedrawPreservesParserStateAcrossPause(t *testing.T) {
 			secondary.Reset()
 			server.mu.Lock()
 			server.pauseAttachForwardingForRedrawLocked(window, 80, 24)
-			generation := window.redrawForwardingGeneration
+			generation := holdRedrawPauseLocked(window)
 			start := window.redrawForwardingStartParser
 			server.mu.Unlock()
 			if start.isGround() {
@@ -190,9 +190,7 @@ func TestSwitchFallbackPreservesUnchangedComposerBeyondShellReplayLimit(t *testi
 			primary, secondary := &recordingConn{}, &recordingConn{}
 			registerTestAttachClient(t, server, secondary, "secondary", 80, 24)
 			registerTestAttachClient(t, server, primary, "primary", 80, 24)
-			if err := server.selectWindow("@2"); err != nil {
-				t.Fatal(err)
-			}
+			selectWindowHoldingRedraw(t, server, window)
 			// No resize frame arrives (ConPTY/child can coalesce the short nudge).
 			server.mu.Lock()
 			generation := window.redrawForwardingGeneration
@@ -307,9 +305,7 @@ func TestRedrawFallbackSurvivesIncrementalHistoryEviction(t *testing.T) {
 			server.activeID = "@1"
 			primary := &recordingConn{}
 			registerTestAttachClient(t, server, primary, "phone", 80, 24)
-			if err := server.selectWindow("@2"); err != nil {
-				t.Fatal(err)
-			}
+			selectWindowHoldingRedraw(t, server, window)
 			if answer != "" {
 				server.handleWindowOutput(window.id, []byte(answer))
 			}
@@ -719,9 +715,7 @@ func TestWindowSelectDeliversPlaceholderImageFollowUp(t *testing.T) {
 
 	primary := &recordingConn{}
 	registerTestAttachClient(t, server, primary, "phone", 80, 24)
-	if err := server.selectWindow("@2"); err != nil {
-		t.Fatal(err)
-	}
+	selectWindowHoldingRedraw(t, server, window)
 	server.handleWindowOutput(window.id, []byte("\x1b[2J\x1b[Hrepainted"))
 	server.mu.Lock()
 	generation := window.redrawForwardingGeneration
@@ -749,9 +743,7 @@ func TestRedrawPausePreservesInProgressChunkedKittyUpload(t *testing.T) {
 	server.activeID = "@1"
 	primary := &recordingConn{}
 	registerTestAttachClient(t, server, primary, "phone", 120, 40)
-	if err := server.selectWindow("@2"); err != nil {
-		t.Fatal(err)
-	}
+	selectWindowHoldingRedraw(t, server, window)
 
 	// Send > 512 KiB of complete m=1 Kitty chunks while the redraw pause is
 	// active, leaving the transmission in flight across the pause deadline.
@@ -813,9 +805,7 @@ func TestRedrawPauseResumingMidKittyChunkDoesNotInjectSyncEndMarker(t *testing.T
 			server.activeID = "@1"
 			primary := &recordingConn{}
 			registerTestAttachClient(t, server, primary, "phone", 120, 40)
-			if err := server.selectWindow("@2"); err != nil {
-				t.Fatal(err)
-			}
+			selectWindowHoldingRedraw(t, server, window)
 
 			head := "\x1b[2J\x1b[H" + fullApc[:tc.split]
 			tail := fullApc[tc.split:] + placement
@@ -864,9 +854,7 @@ func TestRedrawPausePreservesCompletedOverTwoMiBStoreOnlyImageBeforePlacement(t 
 	server.activeID = "@1"
 	primary := &recordingConn{}
 	registerTestAttachClient(t, server, primary, "phone", 120, 40)
-	if err := server.selectWindow("@2"); err != nil {
-		t.Fatal(err)
-	}
+	selectWindowHoldingRedraw(t, server, window)
 
 	// Clear the screen (no visible text painted yet) and upload a > 2 MiB
 	// store-only image that completes (m=0) during the pause before its a=p
@@ -950,9 +938,7 @@ func TestRedrawPauseLargeReplayAndPendingKittyKeepsSecondaryViewerConnected(t *t
 			uploadBytes := upload.Bytes()
 			largeReplay := bytes.Repeat([]byte("R"), 6*1024*1024)
 
-			if err := server.selectWindow("@2"); err != nil {
-				t.Fatal(err)
-			}
+			selectWindowHoldingRedraw(t, server, window)
 
 			// Simulate a 6 MiB deferred replay, a forwarded terminal query
 			// (CSI 14 t), and a 3 MiB in-progress Kitty upload.

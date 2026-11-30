@@ -947,7 +947,7 @@ func TestRestartedRedrawPauseResumesAtTheReportedCursor(t *testing.T) {
 	}
 	server.mu.Lock()
 	server.pauseAttachForwardingForRedrawLocked(window, 80, 24)
-	generation := window.redrawForwardingGeneration
+	generation := holdRedrawPauseLocked(window)
 	server.mu.Unlock()
 	server.handleWindowOutput("@1", []byte("x"))
 	server.resumePausedAttachForwarding("@1", generation)

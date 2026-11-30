@@ -465,3 +465,13 @@ func lastPublishedExitCode(bridge *acpBridge) *int {
 	}
 	return nil
 }
+
+// holdRedrawPauseLocked keeps window's current redraw pause until the test
+// resumes it with the returned generation. The pause's own timer resumes only
+// the generation it began, and a loaded -race run can reach it before the test
+// has handled the output the pause should hold. Callers hold server.mu and
+// call it right after the pause begins.
+func holdRedrawPauseLocked(window *muxWindow) int {
+	window.redrawForwardingGeneration++
+	return window.redrawForwardingGeneration
+}
