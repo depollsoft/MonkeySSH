@@ -82,7 +82,7 @@ class _AcpSubagentWindowState extends ConsumerState<AcpSubagentWindow> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                agent?.title ?? widget.title,
+                agent?.owner == null ? widget.title : agent!.title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: FluttyTheme.displayMono(),

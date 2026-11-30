@@ -338,6 +338,28 @@ void main() {
       await settleLayout();
       expect(find.text('Subagent · Idle'), findsOneWidget);
       expect(find.text('Review complete'), findsOneWidget);
+      final trimmed = AcpTimelineBuilder()
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': 'Retained reply'},
+          }),
+          childSessionId: 'scout',
+        );
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            session.copyWith(
+              timeline: trimmed.snapshot(),
+              childStates: const {},
+              liveTools: const {},
+            ),
+          ],
+        ),
+      );
+      await settleLayout();
+      expect(find.text('Retained reply'), findsOneWidget);
+      expect(find.text('Reconnect review'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
