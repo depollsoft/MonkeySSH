@@ -2796,6 +2796,86 @@ void registerDomainServicesAcpSessionManagerTests() {
           );
         });
 
+        test('a user request does not wait for a preempted load to apply '
+            'what it received', () async {
+          isPro = true;
+          final loadGate = Completer<void>();
+          addTearDown(() {
+            if (!loadGate.isCompleted) loadGate.complete();
+          });
+          final custom = _FakeConnector(
+            serverFactory: (_, bridgeId) => _FakeAcpServer(
+              loadResponseGate: bridgeId == 'bridge-1' ? loadGate.future : null,
+              replayUpdateCountOnLoad: bridgeId == 'bridge-1' ? 4000 : 0,
+            ),
+          );
+          final original = buildManagerWith(custom);
+          final first = await start(original);
+          final second = await start(original);
+          await original.dispose();
+
+          final restored = buildManagerWith(custom);
+          final background = reconnect(restored, first, background: true);
+          await _pump();
+
+          // Paced at 16 updates a turn with 8 ms between turns, the replay it
+          // holds would keep the lane for seconds. The failed load keeps
+          // none of it.
+          final clock = Stopwatch()..start();
+          expect(
+            await reconnect(restored, second),
+            isA<AcpSessionLaunchStarted>(),
+          );
+          expect(clock.elapsed, lessThan(const Duration(seconds: 1)));
+          expect(await background, isPreempted());
+        });
+
+        test(
+          'a lost connection does not replace a user or lock detach',
+          () async {
+            isPro = true;
+            final first = await startCopilot();
+            final second = await startCopilot();
+            await manager.detachSession(first);
+            await manager.detachSession(
+              second,
+              reason: AcpDetachReason.authLock,
+            );
+
+            // SSH cleanup that arrives after the user's detach.
+            for (final key in [first, second]) {
+              await manager.detachSession(
+                key,
+                reason: AcpDetachReason.connectionLost,
+              );
+            }
+            expect(
+              manager.state.byKeyValue(first.value)!.detachReason,
+              AcpDetachReason.user,
+            );
+            expect(
+              manager.state.byKeyValue(second.value)!.detachReason,
+              AcpDetachReason.authLock,
+            );
+            expect(
+              await reconnect(manager, first, background: true),
+              isSuperseded(),
+            );
+
+            // An explicit detach still replaces a lost connection.
+            final third = await startCopilot();
+            await manager.detachSession(
+              third,
+              reason: AcpDetachReason.connectionLost,
+            );
+            await manager.detachSession(third);
+            expect(
+              manager.state.byKeyValue(third.value)!.detachReason,
+              AcpDetachReason.user,
+            );
+          },
+        );
+
         test(
           'a preempted reattach leaves a detached session detached',
           () async {

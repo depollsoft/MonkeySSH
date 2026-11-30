@@ -1735,11 +1735,6 @@ class AcpSessionManager {
           ),
         );
     _attachments[bridgeKey.value] = attachment;
-    // Only a transport this open made is its own to close; a shared one
-    // carries other sessions.
-    if (sharedAttachment == null) {
-      background?.onAbort(attachment.closeForPreemption);
-    }
 
     final controller =
         _SessionController(
@@ -1759,13 +1754,18 @@ class AcpSessionManager {
           )
           .._acquireLease(attachment)
           ..openedByUser = selectOnSuccess;
+    // Only a transport this open made is its own to pace or close; a shared
+    // one carries other sessions.
     if (background != null && sharedAttachment == null) {
       // Load this window's history in the background, at a pace that leaves
       // the UI room, until the user opens it.
       controller.setBackgroundIngest(background: true);
-      background.onAdopt(
-        () => controller.setBackgroundIngest(background: false),
-      );
+      background
+        ..onAdopt(() => controller.setBackgroundIngest(background: false))
+        ..onAbort(() {
+          attachment.closeForPreemption();
+          controller.abandonBackgroundLoad();
+        });
     }
 
     final selectedKeyBeforeProvisional = _selectedKeyValue;
@@ -2940,6 +2940,10 @@ class _SessionController {
 
   late AcpTimelineBuilder _timelineBuilder = AcpTimelineBuilder(clock: _clock);
   AcpTimelineBuilder? _loadingTimelineBuilder;
+
+  /// Whether a request closed the transport under the history load in
+  /// progress, so its replay is not kept even if the load answered.
+  var _historyLoadAbandoned = false;
   final Queue<AcpSessionNotification> _pendingSessionUpdates =
       Queue<AcpSessionNotification>();
   Future<void>? _sessionUpdatePumpFuture;
@@ -2989,6 +2993,19 @@ class _SessionController {
   void setBackgroundIngest({required bool background}) {
     _backgroundIngest = background;
     attachment.setBackgroundIngest(background: background);
+  }
+
+  /// Stops pacing a background attach whose transport a request closed, so
+  /// that request doesn't wait for it. A history load in progress fails, and
+  /// a failed load keeps the transcript it had, so the replay it received but
+  /// hasn't applied is dropped. Output for a turn still running goes to the
+  /// kept transcript, so it is still applied.
+  void abandonBackgroundLoad() {
+    _backgroundIngest = false;
+    if (_loadingTimelineBuilder == null) return;
+    _historyLoadAbandoned = true;
+    _sessionUpdatesApplied += _pendingSessionUpdates.length;
+    _pendingSessionUpdates.clear();
   }
 
   var _disposed = false;
@@ -3728,6 +3745,7 @@ class _SessionController {
     // IDs, so appending this replay duplicates old turns at the transcript tail.
     final wasPublicationHeld = _historyReplayPublicationHeld;
     _historyReplayPublicationHeld = true;
+    _historyLoadAbandoned = false;
     AcpTimelineBuilder? loadingTimeline;
     var loaded = false;
     try {
@@ -3789,7 +3807,9 @@ class _SessionController {
       await _drainHistoryReplayNotifications();
       // Some live providers acknowledge load with only setup/usage. Keep
       // the conversation the bridge delivered in that case.
-      if (loaded && (!loadingTimeline!.isEmpty || _timelineBuilder.isEmpty)) {
+      if (loaded &&
+          !_historyLoadAbandoned &&
+          (!loadingTimeline!.isEmpty || _timelineBuilder.isEmpty)) {
         _timelineBuilder = loadingTimeline
           ..retainPendingToolCalls({
             for (final request in _pendingPermissionRequests)
@@ -5036,12 +5056,15 @@ class _SessionController {
   /// stop a bridge still used by a fork.
   Future<void> detach(AcpDetachReason reason) async {
     if (!_holdsAttachment) {
-      // Already parked, for example by a superseded background attach: keep
-      // the latest reason, so a user's detach is not taken for a lost
-      // connection.
+      // Already detached, or parked by a superseded background attach. A
+      // detach by the user or the lock replaces the reason. A lost connection
+      // only fills in a missing one, so cleanup that arrives late never makes
+      // a window the user detached look like one to reattach.
+      final current = _state.detachReason;
       if (_state.status == AcpConnectionStatus.detached &&
           _state.remoteWriter == null &&
-          _state.detachReason != reason) {
+          current != reason &&
+          (reason != AcpDetachReason.connectionLost || current == null)) {
         _update((s) => s.copyWith(detachReason: reason));
       }
       return;
@@ -5158,15 +5181,19 @@ class _SessionController {
         capabilityService: priorCapabilityService,
       );
       _manager._attachments[bridgeKey.value] = target;
-      background?.onAbort(target.closeForPreemption);
     }
     _acquireLease(target);
-    // Only a transport this reattach opened is paced; a shared one carries
-    // sessions the user may be watching.
-    setBackgroundIngest(
-      background: background != null && !identical(existing, target),
-    );
+    // Only a transport this reattach opened is paced or closed; a shared one
+    // carries sessions the user may be watching.
+    final ownsTarget = !identical(existing, target);
+    setBackgroundIngest(background: background != null && ownsTarget);
     background?.onAdopt(() => setBackgroundIngest(background: false));
+    if (ownsTarget) {
+      background?.onAbort(() {
+        target.closeForPreemption();
+        abandonBackgroundLoad();
+      });
+    }
 
     _update(
       (s) => s.copyWith(
