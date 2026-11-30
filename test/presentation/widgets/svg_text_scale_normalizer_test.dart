@@ -111,6 +111,23 @@ void main() {
       expect(text.getAttribute('font-size'), '10');
     });
 
+    for (final (label, text) in [
+      ('a coordinate list', '<text x="10 20" font-size="100">a</text>'),
+      ('a percentage', '<text x="50%" font-size="100">a</text>'),
+      ('an em font size', '<text x="10" font-size="1em">a</text>'),
+      ('no font size', '<text x="10">a</text>'),
+    ]) {
+      test('leaves a scale alone over text with $label', () {
+        final document = _normalize(
+          _svg(['<g transform="scale(.1)">', text, '</g>']),
+        );
+        expect(
+          _elements(document, 'g').single.getAttribute('transform'),
+          'scale(.1)',
+        );
+      });
+    }
+
     test('leaves a scale alone when a nested group translates', () {
       final document = _normalize(
         _svg([

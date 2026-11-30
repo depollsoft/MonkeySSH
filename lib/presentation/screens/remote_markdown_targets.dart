@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as path;
 
+import '../../domain/services/remote_file_service.dart';
+
 /// File extensions the SFTP browser opens in the rendered Markdown view.
 const _markdownExtensions = {'.md', '.markdown', '.mdown', '.mkd', '.mkdn'};
 
@@ -166,15 +168,17 @@ MarkdownLinkTarget resolveMarkdownLinkTarget(
 }
 
 /// Resolves [relativeOrAbsolute] against the folder of [documentPath].
+///
+/// Windows hosts name paths from a drive (`C:/Users` or `/C:/Users`), and
+/// `..` stops at the drive root the way it stops at `/`.
 String resolveMarkdownRemotePath(
   String relativeOrAbsolute, {
   required String documentPath,
 }) {
-  final joined = relativeOrAbsolute.startsWith('/')
-      ? relativeOrAbsolute
-      : path.posix.join(path.posix.dirname(documentPath), relativeOrAbsolute);
-  final normalized = path.posix.normalize(joined);
-  return normalized.startsWith('/') ? normalized : '/$normalized';
+  if (relativeOrAbsolute.startsWith('/')) {
+    return normalizeSftpAbsolutePath(relativeOrAbsolute) ?? relativeOrAbsolute;
+  }
+  return joinRemotePath(parentSftpPath(documentPath), relativeOrAbsolute);
 }
 
 /// Where an image in a rendered Markdown document is loaded from.
@@ -300,7 +304,7 @@ MarkdownImageSource? resolveMarkdownImageSource(
   );
 }
 
-String _directoryOf(String remotePath) => path.posix.dirname(remotePath);
+String _directoryOf(String remotePath) => parentSftpPath(remotePath);
 
 final _malformedPercentEscape = RegExp('%(?![0-9a-fA-F]{2})');
 

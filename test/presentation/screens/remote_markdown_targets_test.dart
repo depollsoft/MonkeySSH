@@ -258,6 +258,38 @@ void main() {
         );
       });
     }
+
+    for (final (document, input, expected) in [
+      ('C:/Users/demo/README.md', 'guide.md', 'C:/Users/demo/guide.md'),
+      ('C:/Users/demo/README.md', '../../../x.md', 'C:/x.md'),
+      ('/C:/README.md', '../guide.md', '/C:/guide.md'),
+      ('/C:/README.md', 'docs/a.png', '/C:/docs/a.png'),
+    ]) {
+      test('resolves $input from the Windows drive path $document', () {
+        expect(
+          resolveMarkdownRemotePath(input, documentPath: document),
+          expected,
+        );
+      });
+    }
+
+    test('resolves links and images from a Windows drive path', () {
+      const document = 'C:/Users/demo/README.md';
+      expect(
+        resolveMarkdownLinkTarget(
+          'docs/guide.md#setup',
+          documentPath: document,
+        ),
+        const MarkdownRemotePathTarget(
+          'C:/Users/demo/docs/guide.md',
+          fragment: 'setup',
+        ),
+      );
+      expect(
+        resolveMarkdownImageSource('../shot.png', documentPath: document),
+        const MarkdownRemoteImageSource('C:/Users/shot.png'),
+      );
+    });
   });
 
   group('resolveMarkdownImageSource', () {

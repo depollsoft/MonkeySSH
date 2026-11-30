@@ -72,7 +72,8 @@ Uint8List normalizeSvgTextScale(Uint8List bytes) {
               (element.localName != 'g' &&
                   !_textTags.contains(element.localName)) ||
               // A nested transform would need the scale folded into it too.
-              element.getAttribute('transform') != null,
+              element.getAttribute('transform') != null ||
+              !_rewritable(element),
         )) {
       continue;
     }
@@ -103,11 +104,29 @@ Uint8List normalizeSvgTextScale(Uint8List bytes) {
       : bytes;
 }
 
+/// Whether every coordinate and size on [element] is a plain number, and a
+/// `<text>` has a font size to scale: lists (`x="10 20"`), percentages and
+/// `em` sizes cannot be scaled here, so their group keeps its transform.
+bool _rewritable(XmlElement element) {
+  if (!_textTags.contains(element.localName)) {
+    return true;
+  }
+  for (final name in [..._scaledTextAttributes, 'font-size']) {
+    final value = element.getAttribute(name);
+    if (value != null && _parse(value) == null) {
+      return false;
+    }
+  }
+  return element.localName != 'text' || _inheritedFontSize(element) != null;
+}
+
+/// The font size [element] inherits, or null when there is none or the
+/// nearest one is not a plain number.
 double? _inheritedFontSize(XmlElement element) {
   for (XmlNode? node = element; node is XmlElement; node = node.parent) {
-    final value = _parse(node.getAttribute('font-size'));
+    final value = node.getAttribute('font-size');
     if (value != null) {
-      return value;
+      return _parse(value);
     }
   }
   return null;

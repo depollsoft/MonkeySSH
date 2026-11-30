@@ -5,6 +5,7 @@ import 'package:path/path.dart' as path;
 
 import '../../app/theme.dart';
 import '../../domain/services/diagnostics_log_service.dart';
+import '../../domain/services/remote_file_service.dart';
 import '../widgets/acp_markdown.dart';
 import '../widgets/cursor_block.dart';
 import '../widgets/markdown_document_syntax.dart';
@@ -77,7 +78,7 @@ class RemoteMarkdownDocumentBody extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final directory = path.posix.dirname(remotePath);
+    final directory = parentSftpPath(remotePath);
     return MarkdownDocumentView(
       data: text,
       documentPath: remotePath,

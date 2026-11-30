@@ -202,7 +202,7 @@ extension _SftpScreenMarkdown on _SftpScreenState {
     if (attrs == null) {
       final relative = path.posix.relative(
         target.path,
-        from: path.posix.dirname(documentPath),
+        from: parentSftpPath(documentPath),
       );
       _showMessage(
         'Nothing at "${relative.startsWith('../../..') ? target.path : relative}" '
@@ -215,7 +215,7 @@ extension _SftpScreenMarkdown on _SftpScreenState {
       return;
     }
     final fileName = path.posix.basename(remotePath);
-    final directory = path.posix.dirname(remotePath);
+    final directory = parentSftpPath(remotePath);
     final file = SftpName(filename: fileName, longname: '', attr: attrs);
     switch (resolveSftpFileTapIntent(isDirectory: false, filename: fileName)) {
       case SftpFileTapIntent.navigate:
@@ -270,17 +270,15 @@ extension _SftpScreenMarkdown on _SftpScreenState {
     String rootedPath, {
     required String documentPath,
   }) async {
-    var directory = path.posix.dirname(documentPath);
+    var directory = parentSftpPath(documentPath);
     for (var depth = 0; depth < _markdownRepositoryRootSearchDepth; depth++) {
-      if (directory == '/') {
+      if (isSftpPathRoot(directory)) {
         return null;
       }
-      if (await _statOrNull(sftp, path.posix.join(directory, '.git')) != null) {
-        return path.posix.normalize(
-          path.posix.join(directory, rootedPath.substring(1)),
-        );
+      if (await _statOrNull(sftp, joinRemotePath(directory, '.git')) != null) {
+        return joinRemotePath(directory, rootedPath);
       }
-      directory = path.posix.dirname(directory);
+      directory = parentSftpPath(directory);
     }
     return null;
   }
@@ -376,10 +374,16 @@ class _MarkdownImageCache {
   static const _budgetBytes = 48 * 1024 * 1024;
   static const _maxConcurrentLoads = 4;
 
+  /// Encoded bytes handed out while documents are open. Every rendered image
+  /// keeps its bytes, offscreen ones included, so once a document set has
+  /// taken this much, further images show their alt text instead.
+  static const _deliveredBudgetBytes = 96 * 1024 * 1024;
+
   final _entries = <String, Future<Uint8List?>>{};
   final _sizes = <String, int>{};
   final _waiting = Queue<Completer<void>>();
   var _retainedBytes = 0;
+  var _deliveredBytes = 0;
   var _activeLoads = 0;
   var _generation = 0;
 
@@ -399,6 +403,11 @@ class _MarkdownImageCache {
           _entries.remove(key);
           return null;
         }
+        if (_deliveredBytes + bytes.length > _deliveredBudgetBytes) {
+          _entries.remove(key);
+          return null;
+        }
+        _deliveredBytes += bytes.length;
         _sizes[key] = bytes.length;
         _retainedBytes += bytes.length;
         _evict(keep: key);
@@ -422,6 +431,7 @@ class _MarkdownImageCache {
     _entries.clear();
     _sizes.clear();
     _retainedBytes = 0;
+    _deliveredBytes = 0;
     while (_waiting.isNotEmpty) {
       _waiting.removeFirst().complete();
     }

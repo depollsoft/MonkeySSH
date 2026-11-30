@@ -216,6 +216,25 @@ void main() {
       );
     });
 
+    test('gives up when a trickling body outlasts the deadline', () async {
+      // Each chunk arrives well inside the timeout, but together they take
+      // far longer than it.
+      final body = Stream<List<int>>.periodic(
+        const Duration(milliseconds: 15),
+        (index) => [index],
+      ).take(40);
+      final stopwatch = Stopwatch()..start();
+      expect(
+        await fetchWebImageBytes(
+          _image,
+          client: _stream(body),
+          timeout: const Duration(milliseconds: 60),
+        ),
+        isNull,
+      );
+      expect(stopwatch.elapsed, lessThan(const Duration(milliseconds: 400)));
+    });
+
     test('gives up when the body stalls', () async {
       final body = StreamController<List<int>>();
       addTearDown(body.close);

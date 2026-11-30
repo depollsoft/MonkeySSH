@@ -42,10 +42,13 @@ Future<Uint8List?> fetchWebImageBytes(
     if (declaredLength != null && declaredLength > maxBytes) {
       return null;
     }
+    // A server that trickles bytes would reset a per-chunk timeout forever,
+    // so the whole body shares one deadline.
+    final elapsed = Stopwatch()..start();
     final builder = BytesBuilder(copy: false);
     await for (final chunk in response.stream.timeout(timeout)) {
       builder.add(chunk);
-      if (builder.length > maxBytes) {
+      if (builder.length > maxBytes || elapsed.elapsed > timeout) {
         return null;
       }
     }
