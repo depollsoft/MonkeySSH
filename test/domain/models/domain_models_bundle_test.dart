@@ -4,6 +4,7 @@ import 'acp_custom_provider_cases.dart';
 import 'acp_elicitation_cases.dart';
 import 'acp_models_cases.dart';
 import 'acp_provider_cases.dart';
+import 'acp_session_activity_cases.dart';
 import 'acp_session_cursors_cases.dart';
 import 'acp_session_state_cases.dart';
 import 'acp_timeline_cases.dart';
@@ -27,6 +28,7 @@ void main() {
   registerDomainModelsAcpElicitationTests();
   registerDomainModelsAcpModelsTests();
   registerDomainModelsAcpProviderTests();
+  registerDomainModelsAcpSessionActivityTests();
   registerDomainModelsAcpSessionCursorsTests();
   registerDomainModelsAcpSessionStateTests();
   registerDomainModelsAcpTimelineTests();
