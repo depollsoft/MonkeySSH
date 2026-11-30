@@ -2896,9 +2896,19 @@ class _AcpQuickSelector extends StatefulWidget {
   static const double _chevronGap = 2;
   static const double _chevronSize = 16;
 
-  /// The pill's padding and chevron beside its label.
-  static double get _chromeWidth =>
-      _padding.horizontal + _chevronGap + _chevronSize;
+  /// The pill's edge. The light theme's raised layer is as white as the
+  /// composer, so there the pill takes its edge from a hairline.
+  static Border? _borderOf(ThemeData theme) =>
+      theme.brightness == Brightness.light
+      ? Border.all(color: theme.colorScheme.outlineVariant)
+      : null;
+
+  /// The pill's border, padding and chevron beside its label.
+  static double _chromeWidth(ThemeData theme) =>
+      (_borderOf(theme)?.dimensions.horizontal ?? 0) +
+      _padding.horizontal +
+      _chevronGap +
+      _chevronSize;
 
   static String _labelOf(AcpQuickSelectorData selector) =>
       [...selector.choices, ...selector.hiddenChoices]
@@ -2945,9 +2955,11 @@ class _AcpQuickSelector extends StatefulWidget {
     final style = _labelStyle(theme);
     final captionStyle = _captionStyle(theme);
     final textScaler = MediaQuery.textScalerOf(context);
+    // A Text merges its style into the inherited one, so measure the same way.
+    final inherited = DefaultTextStyle.of(context).style;
     double widthOf(String text, TextStyle? style) {
       final painter = TextPainter(
-        text: TextSpan(text: text, style: style),
+        text: TextSpan(text: text, style: inherited.merge(style)),
         textDirection: Directionality.of(context),
         textScaler: textScaler,
         maxLines: 1,
@@ -2966,7 +2978,7 @@ class _AcpQuickSelector extends StatefulWidget {
         widthOf(_labelOf(selector), style),
         widthOf(_captionOf(selector), captionStyle),
       );
-      used += _chromeWidth + math.min(width, _labelBaseMaxWidth);
+      used += _chromeWidth(theme) + math.min(width, _labelBaseMaxWidth);
       if (width > _labelBaseMaxWidth) {
         overflows.add(width - _labelBaseMaxWidth);
       }
@@ -3250,11 +3262,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
                 height: 40,
                 decoration: BoxDecoration(
                   color: scheme.surfaceContainerHighest,
-                  // The light theme's raised layer is as white as the
-                  // composer, so the pill takes its edge from a hairline.
-                  border: theme.brightness == Brightness.light
-                      ? Border.all(color: scheme.outlineVariant)
-                      : null,
+                  border: _AcpQuickSelector._borderOf(theme),
                   borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
                 ),
                 padding: _AcpQuickSelector._padding,

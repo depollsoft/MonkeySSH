@@ -1638,6 +1638,51 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets('a light pill row whose labels share the room fits exactly', (
+      tester,
+    ) async {
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      var checked = 0;
+      // Widths at which the model label grows past 110 pt but not to full.
+      for (var width = 440.0; width <= 760; width += 20) {
+        final size = Size(width, 800);
+        await tester.binding.setSurfaceSize(size);
+        await tester.pumpWidget(
+          _wrap(
+            FakeAcpSessionManager(sessions: [modelSession(morePills: true)]),
+            size: size,
+            embedded: true,
+          ),
+        );
+        await tester.pumpAndSettle();
+        final context = tester.element(find.text(longModel));
+        expect(Theme.of(context).brightness, Brightness.light);
+        final label = tester.widget<Text>(find.text(longModel));
+        final full = (TextPainter(
+          text: TextSpan(
+            text: longModel,
+            style: DefaultTextStyle.of(context).style.merge(label.style),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout()).width;
+        final shown = tester.getSize(find.text(longModel)).width;
+        if (shown <= 110.5 || shown >= full - 0.5) continue;
+        checked++;
+        final row = tester.state<ScrollableState>(
+          find.descendant(
+            of: find.byKey(const ValueKey('acp-composer-controls')),
+            matching: find.byType(Scrollable),
+          ),
+        );
+        expect(
+          row.position.maxScrollExtent,
+          closeTo(0, 0.5),
+          reason: 'the pills fill a $width pt row without overflowing it',
+        );
+      }
+      expect(checked, greaterThan(0));
+    });
+
     testWidgets('a pill row wider than its box fades where it scrolls', (
       tester,
     ) async {
