@@ -67,6 +67,13 @@ void main() {
       expect(outline.headings.map((h) => h.text), ['Notes']);
     });
 
+    test('splits outline lines like the renderer, bare CR included', () {
+      final outline = parseMarkdownDocumentOutline(
+        '---\rtitle: Notes\n# Metadata heading\r\n---\n\n# Visible',
+      );
+      expect(outline.headings.map((h) => h.text), ['Visible']);
+    });
+
     test('leaves a rule that does not open the document alone', () {
       expect(_blocks('Intro\n\n---\ntitle: x\n---'), [
         'p["Intro"]',
