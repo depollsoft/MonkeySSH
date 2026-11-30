@@ -818,6 +818,13 @@ final class _PromptEcho {
         (total, block) => total + approximateContentBlockBytes(block),
       );
 
+  _PromptEcho._copy(_PromptEcho other)
+    : blocks = other.blocks,
+      bytes = other.bytes,
+      index = other.index,
+      textOffset = other.textOffset,
+      remoteId = other.remoteId;
+
   final List<AcpContentBlock> blocks;
   final int bytes;
   int index = 0;
@@ -826,20 +833,23 @@ final class _PromptEcho {
 
   bool get complete => index == blocks.length;
 
-  bool matches(AcpContentBlock chunk, String? id, {required bool wholeBlock}) {
+  _PromptEcho? advance(AcpContentBlock chunk, String? id) {
     if (complete || (remoteId != null && id != null && remoteId != id)) {
-      return false;
+      return null;
     }
     final block = blocks[index];
     if (block is AcpTextContent && chunk is AcpTextContent) {
-      if (chunk.text.isEmpty && block.text.isNotEmpty) return false;
-      if (wholeBlock && chunk.text.length != block.text.length - textOffset) {
-        return false;
+      if ((chunk.text.isEmpty && block.text.isNotEmpty) ||
+          !block.text.startsWith(chunk.text, textOffset)) {
+        return null;
       }
-      return block.text.startsWith(chunk.text, textOffset);
+    } else if (!const DeepCollectionEquality().equals(
+      block.toJson(),
+      chunk.toJson(),
+    )) {
+      return null;
     }
-    return wholeBlock &&
-        const DeepCollectionEquality().equals(block.toJson(), chunk.toJson());
+    return _PromptEcho._copy(this)..consume(chunk, id);
   }
 
   void consume(AcpContentBlock chunk, String? id) {
@@ -886,6 +896,9 @@ class AcpTimelineBuilder {
   String? _pendingLocalUserMessageId;
   // A steer may be echoed after more output from the original turn.
   final _promptEchoes = <String, _PromptEcho>{};
+  // Several local prompts may share the chunks received so far. Their
+  // speculative positions share the original content until one wins.
+  final _ambiguousEchoes = <String, _PromptEcho>{};
   bool _suppressingUserEcho = false;
   String? _suppressedUserEchoMessageId;
 
@@ -918,6 +931,7 @@ class AcpTimelineBuilder {
       _clearPendingUserEcho();
       _pendingLocalUserMessageId = messageId;
       _promptEchoes.clear();
+      _ambiguousEchoes.clear();
       _rememberPromptEcho(messageId, content);
     }
     _enforceLimits();
@@ -934,6 +948,7 @@ class AcpTimelineBuilder {
   ) {
     _clearPendingUserEcho();
     _promptEchoes.clear();
+    _ambiguousEchoes.clear();
     _rememberPromptEcho(messageId, content);
     _pendingLocalUserMessageId = messageId;
     _openMessages.remove(null);
@@ -953,13 +968,18 @@ class AcpTimelineBuilder {
     // An adapter may never echo. Bound matches to the same byte budget as
     // the transcript, allowing one oversized prompt to match its own echo.
     while (_promptEchoes.isNotEmpty && bytes > _limits.maxTotalBytes) {
-      bytes -= _promptEchoes.remove(_promptEchoes.keys.first)!.bytes;
+      final oldest = _promptEchoes.keys.first;
+      bytes -= _promptEchoes[oldest]!.bytes;
+      forgetSteerEcho(oldest);
     }
     _promptEchoes[messageId] = echo;
   }
 
   /// Stops matching echoes once the provider declines a steer.
-  void forgetSteerEcho(String messageId) => _promptEchoes.remove(messageId);
+  void forgetSteerEcho(String messageId) {
+    _promptEchoes.remove(messageId);
+    _ambiguousEchoes.remove(messageId);
+  }
 
   /// Clears a local prompt's queued flag without rearming echo suppression.
   AcpTimeline markLocalUserPromptSent(String messageId) {
@@ -999,7 +1019,7 @@ class AcpTimelineBuilder {
       _totalBytes -= approximateTimelineEntryBytes(_entries.removeAt(index));
       _rebuildIndexes();
     }
-    _promptEchoes.remove(messageId);
+    forgetSteerEcho(messageId);
     if (_pendingLocalUserMessageId == messageId) {
       _clearPendingUserEcho();
     }
@@ -1862,7 +1882,7 @@ class AcpTimelineBuilder {
         (_totalBytes > _limits.maxTotalBytes && _entries.length > 1)) {
       final dropped = _entries.removeAt(0);
       if (dropped is AcpMessageEntry) {
-        _promptEchoes.remove(dropped.messageId);
+        if (dropped.messageId case final id?) forgetSteerEcho(id);
       }
       _totalBytes -= approximateTimelineEntryBytes(dropped);
       _overflowed = true;
@@ -1903,20 +1923,61 @@ class AcpTimelineBuilder {
   }
 
   bool _consumePromptEcho(AcpContentBlock chunk, String? remoteId) {
-    // A complete original prompt can be the prefix of a longer steer.
-    // Prefer the full block before considering a split text echo.
-    for (final wholeBlock in [true, false]) {
-      for (final MapEntry(:key, :value) in _promptEchoes.entries) {
-        if (!value.matches(chunk, remoteId, wholeBlock: wholeBlock)) continue;
-        value.consume(chunk, remoteId);
-        if (value.complete) _promptEchoes.remove(key);
-        if (key == _pendingLocalUserMessageId) {
-          _shouldSuppressUserEcho(remoteId);
-        }
+    if (_promptEchoes.isEmpty) return false;
+    if (_ambiguousEchoes.isNotEmpty) {
+      final continued = _matchingEchoes(_ambiguousEchoes, chunk, remoteId);
+      if (continued.isNotEmpty) {
+        _recordEchoMatches(continued);
         return true;
       }
+      // This chunk starts another message. Prefer the previous candidate
+      // that had reached the end of its prompt or content block.
+      final previous = _ambiguousEchoes.entries;
+      _commitEcho(
+        previous.firstWhere(
+          (entry) => entry.value.complete,
+          orElse: () => previous.firstWhere(
+            (entry) => entry.value.textOffset == 0,
+            orElse: () => previous.first,
+          ),
+        ),
+      );
     }
-    return false;
+    final fresh = _matchingEchoes(_promptEchoes, chunk, remoteId);
+    if (fresh.isEmpty) return false;
+    _recordEchoMatches(fresh);
+    return true;
+  }
+
+  Map<String, _PromptEcho> _matchingEchoes(
+    Map<String, _PromptEcho> candidates,
+    AcpContentBlock chunk,
+    String? remoteId,
+  ) => {
+    for (final MapEntry(:key, :value) in candidates.entries)
+      key: ?value.advance(chunk, remoteId),
+  };
+
+  void _recordEchoMatches(Map<String, _PromptEcho> matches) {
+    if (matches.length == 1 || matches.values.every((echo) => echo.complete)) {
+      _commitEcho(matches.entries.first);
+    } else {
+      _ambiguousEchoes
+        ..clear()
+        ..addAll(matches);
+    }
+  }
+
+  void _commitEcho(MapEntry<String, _PromptEcho> match) {
+    _ambiguousEchoes.clear();
+    if (match.value.complete) {
+      _promptEchoes.remove(match.key);
+    } else {
+      _promptEchoes[match.key] = match.value;
+    }
+    if (match.key == _pendingLocalUserMessageId) {
+      _shouldSuppressUserEcho(match.value.remoteId);
+    }
   }
 
   bool _shouldSuppressUserEcho(String? remoteMessageId) {
@@ -1936,7 +1997,9 @@ class AcpTimelineBuilder {
   }
 
   void _clearPendingUserEcho() {
-    _promptEchoes.remove(_pendingLocalUserMessageId);
+    if (!_ambiguousEchoes.containsKey(_pendingLocalUserMessageId)) {
+      _promptEchoes.remove(_pendingLocalUserMessageId);
+    }
     _pendingLocalUserMessageId = null;
     _suppressingUserEcho = false;
     _suppressedUserEchoMessageId = null;

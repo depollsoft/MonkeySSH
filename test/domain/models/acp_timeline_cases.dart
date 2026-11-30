@@ -388,6 +388,29 @@ void registerDomainModelsAcpTimelineTests() {
         },
       );
 
+      test('keeps a split steer echo ambiguous across agent output', () {
+        const prefix = 'Implement X';
+        const suffix = ' but use Y';
+        const original = [AcpTextContent(prefix)];
+        const steer = [AcpTextContent(prefix + suffix)];
+        final builder = AcpTimelineBuilder()..appendLocalUserPrompt(original);
+        final id = builder.appendLocalUserPrompt(steer, queued: true);
+        builder
+          ..expectSteerEcho(id, steer)
+          ..apply(_chunk('user_message_chunk', prefix))
+          ..apply(_chunk('agent_message_chunk', 'working'))
+          ..apply(_chunk('user_message_chunk', suffix))
+          ..apply(_chunk('user_message_chunk', prefix))
+          ..apply(_chunk('user_message_chunk', 'from another client'));
+        final users = builder
+            .snapshot()
+            .entries
+            .whereType<AcpMessageEntry>()
+            .where((entry) => entry.role == AcpMessageRole.user)
+            .map((entry) => (entry.content.single as AcpTextContent).text);
+        expect(users, [prefix, prefix + suffix, 'from another client']);
+      });
+
       test('matches an oversized steer and interleaved attachment echoes', () {
         final large = 'x' * (600 * 1024);
         const image = AcpImageContent(data: 'AQ==', mimeType: 'image/png');

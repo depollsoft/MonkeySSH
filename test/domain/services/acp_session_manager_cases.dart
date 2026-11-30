@@ -28,6 +28,8 @@ import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
+import 'package:monkeyssh/presentation/controllers/acp_turn_recovery.dart';
 
 /// In-memory ACP agent that responds to a real [AcpClient] over NDJSON bytes
 /// and can push server-initiated notifications and permission requests.
@@ -80,6 +82,7 @@ class _FakeAcpServer implements AcpTransport {
 
   final bool supportsResume;
   final bool supportsSteering;
+  Completer<void>? promptWriteGate;
   final steeringGate = Completer<String>();
   final steeringRequests = <Map<String, Object?>>[];
   final promptInputs = <Object?>[];
@@ -362,6 +365,7 @@ class _FakeAcpServer implements AcpTransport {
           _replyError(id, -32000, promptErrorMessage!);
         } else if (holdPrompts) {
           _heldPromptIds.addLast(id);
+          await promptWriteGate?.future;
         } else {
           _reply(id, {'stopReason': 'end_turn'});
         }
@@ -462,6 +466,7 @@ class _FakeAcpServer implements AcpTransport {
   Future<void> close() async {
     if (closed) return;
     closed = true;
+    promptWriteGate?.complete();
     await _incoming.close();
   }
 }
@@ -2339,6 +2344,116 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(server.promptInputs, hasLength(1));
         },
       );
+
+      for (final (event, written) in [
+        ('window close', false),
+        ('window close', true),
+        ('writer takeover', false),
+        ('writer takeover', true),
+        ('connection loss', true),
+      ]) {
+        final takeover = event == 'writer takeover';
+        test('settles a pending steer on $event '
+            '${written ? 'after' : 'before'} the write', () async {
+          final custom = _FakeConnector(
+            serverFactory: (_, _) => _FakeAcpServer(supportsSteering: true),
+          );
+          final local = buildManagerWith(custom);
+          final launch = await local.startNewSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.codex,
+            cwd: '/repo',
+          );
+          final key = (launch as AcpSessionLaunchStarted).key;
+          final server = custom.servers[key.bridgeId]!..holdPrompts = true;
+          // An earlier frame can still own the serialized transport writer.
+          if (!written) server.promptWriteGate = Completer<void>();
+          final active = expectLater(
+            local.prompt(key, const [AcpTextContent('active')]),
+            throwsA(anything),
+          );
+          final composer = AcpComposerController(
+            manager: local,
+            sessionKey: key,
+            initialSession: local.state.byKeyValue(key.value),
+          )..setText('selected');
+          addTearDown(composer.dispose);
+          expect(await composer.send(), isTrue);
+          final id = local.state
+              .byKeyValue(key.value)!
+              .timeline
+              .entries
+              .whereType<AcpMessageEntry>()
+              .last
+              .messageId!;
+          final steer = local.steerQueuedPrompt(key, id);
+          await _pump();
+          expect(server.steeringRequests.length, written ? 1 : 0);
+          expect(local.state.byKeyValue(key.value)!.steeringMessageId, id);
+          if (takeover) {
+            custom
+                .statesFor(key.bridgeId)
+                .add(
+                  MonkeyMuxAcpTransportState(
+                    status: MonkeyMuxAcpTransportStatus.heldElsewhere,
+                    bridgeId: key.bridgeId,
+                    lastDeliveredSequence: 0,
+                    writer: MonkeyMuxAcpRemoteWriter(
+                      label: 'iPad',
+                      lastActiveAt: DateTime(2026),
+                      leaseLost: true,
+                    ),
+                  ),
+                );
+          } else if (event == 'connection loss') {
+            custom
+                .statesFor(key.bridgeId)
+                .add(
+                  MonkeyMuxAcpTransportState(
+                    status: MonkeyMuxAcpTransportStatus.closed,
+                    bridgeId: key.bridgeId,
+                    lastDeliveredSequence: 0,
+                  ),
+                );
+          } else {
+            await local.releaseSessionsForClosingMuxWindow(
+              hostId: 1,
+              bridgeId: key.bridgeId,
+            );
+          }
+          expect(await steer, written ? isNull : AcpSteeringOutcome.declined);
+          await active;
+          await _pump();
+          if (written) {
+            expect(composer.text, isEmpty);
+            expect(
+              composer.turnRecovery?.kind,
+              AcpTurnRecoveryKind.unconfirmed,
+            );
+            expect(composer.turnRecovery!.drafts.single.text, 'selected');
+            composer.editLastPrompt();
+          }
+          expect(composer.text, 'selected');
+          expect(composer.turnRecovery, isNull);
+          // The old response can arrive after local ownership is gone.
+          server.steeringGate.complete('injected');
+          expect(server.promptInputs, hasLength(1));
+          final reopened = await local.reconnectSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.codex,
+            cwd: '/repo',
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            takeOver: takeover,
+          );
+          expect(reopened, isA<AcpSessionLaunchStarted>());
+          await _pump();
+          final next = custom.servers[key.bridgeId]!;
+          expect(next, isNot(same(server)));
+          expect(next.promptInputs, isEmpty);
+          expect(next.steeringRequests, isEmpty);
+        });
+      }
 
       for (final outcome in [
         'injected',
