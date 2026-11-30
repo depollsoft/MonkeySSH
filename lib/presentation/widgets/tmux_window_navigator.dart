@@ -1474,7 +1474,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       showProgress: widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux,
     );
     return MuxWindowRow(
-      key: ValueKey(('server-window', window.index)),
+      key: muxWindowRowKey(window),
       presentation: presentation,
       autofocus: widget.focusActiveWindow && _showsOnScreen(window),
       onClose: () => unawaited(
@@ -1945,6 +1945,15 @@ class MuxWindowPresentation {
         )
       : window?.foregroundAgentTool;
 }
+
+/// Keys a server window's row by the window's identity, not its index.
+///
+/// MonkeyMux renumbers windows when one closes, and an update sent before the
+/// renumber can arrive after it, so two windows can briefly share an index.
+/// Sibling rows must never share a key: release builds skip Flutter's
+/// duplicate-key check and orphan one of the rows in the list.
+Key muxWindowRowKey(TmuxWindow window) =>
+    ValueKey(('server-window', window.stableKey));
 
 /// The smallest touch target the platform's guidelines allow: 44 pt on
 /// Apple platforms and 48 dp elsewhere.

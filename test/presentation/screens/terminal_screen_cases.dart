@@ -14992,6 +14992,35 @@ void registerTerminalScreenTests({required int partIndex}) {
         expect(find.byType(TerminalScreen), findsOneWidget);
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
+      testWidgets('expanding and collapsing the tmux bar leaves it in place', (
+        tester,
+      ) async {
+        await pumpTmuxScreen(tester, _MockTmuxService());
+        final handle = find.byKey(const ValueKey('tmux-handle-bar'));
+        final dismissRegion = find.byKey(
+          const ValueKey('tmux-terminal-dismiss-region'),
+        );
+        // A new MediaQuery above the bar means its GlobalKey moved the whole
+        // subtree. An element the move skips keeps the old one, which is
+        // unmounted by then, and throws when it next builds.
+        Element barMediaQuery() => tester
+            .element(handle)
+            .getElementForInheritedWidgetOfExactType<MediaQuery>()!;
+        final collapsed = barMediaQuery();
+
+        await tester.tap(handle);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(dismissRegion, findsOneWidget);
+        expect(barMediaQuery(), same(collapsed));
+
+        await tester.tap(handle);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(dismissRegion, findsNothing);
+        expect(barMediaQuery(), same(collapsed));
+      }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
       testWidgets(
         'Android back dismisses the expanded tmux bar before leaving the terminal',
         (tester) async {

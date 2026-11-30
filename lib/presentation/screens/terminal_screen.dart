@@ -8106,8 +8106,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                     ),
                   ),
                 ),
+                // Both layers are keyed: unkeyed, the dismiss region showing
+                // up took over the bar's slot, and the bar's GlobalKey moved
+                // its whole subtree under a new MediaQuery on every expand and
+                // collapse.
                 if (showTmux && _isTmuxBarExpanded)
                   Positioned.fill(
+                    key: const ValueKey('tmux-terminal-dismiss-layer'),
                     child: Listener(
                       key: const ValueKey('tmux-terminal-dismiss-region'),
                       behavior: HitTestBehavior.opaque,
@@ -8117,6 +8122,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                   ),
                 if (showTmux || animatedBottomPadding > 0)
                   Positioned(
+                    key: const ValueKey('tmux-bar-layer'),
                     left: tmuxBarSafeInsets.left,
                     right: tmuxBarSafeInsets.right,
                     bottom: resolveTmuxBarRevealBottomOffset(

@@ -2437,7 +2437,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         ? activeNativeKey?.bridgeId == window.nativeAcpBridgeId
         : window.isActive && activeNativeKey == null;
     return MuxWindowRow(
-      key: ValueKey(('server-window', window.index)),
+      key: muxWindowRowKey(window),
       inBar: true,
       comfortable: widget.pinnedOpen,
       presentation: MuxWindowPresentation.window(
