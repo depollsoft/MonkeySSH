@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -547,8 +549,13 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
     );
     // A wrapped headline keeps the icon and the trailing status on its first
     // line instead of centering them on the whole block.
+    // Never shorter than the icon and chevron it holds: at a small chat zoom
+    // the line is, and the slot would squeeze them.
     final firstLineHeight = wrapHeadline
-        ? acpLineHeight(context, headlineStyle)
+        ? math.max(
+            acpLineHeight(context, headlineStyle),
+            AcpCardMetrics.disclosureSize,
+          )
         : null;
     Widget onFirstLine(Widget child, AlignmentGeometry alignment) =>
         firstLineHeight == null

@@ -11,10 +11,13 @@ import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call_group.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
 
-Widget _wrap(Widget child) => MaterialApp(
+Widget _wrap(Widget child, {double textScale = 1}) => MaterialApp(
   theme: FluttyTheme.dark,
   home: MediaQuery(
-    data: const MediaQueryData(disableAnimations: true),
+    data: MediaQueryData(
+      disableAnimations: true,
+      textScaler: TextScaler.linear(textScale),
+    ),
     child: Scaffold(body: SizedBox(width: 360, child: child)),
   ),
 );
@@ -141,6 +144,41 @@ void main() {
     expect(icon.center.dy, lessThan(headline.top + headline.height / 3));
     expect(chevron.center.dy, moreOrLessEquals(icon.center.dy));
   });
+
+  testWidgets(
+    'a wrapped headline at a small chat zoom keeps full-size icon and chevron',
+    (tester) async {
+      // The chat's smallest zoom, 8 pt against the 14 pt default, makes the
+      // headline's line shorter than the icon and chevron.
+      await tester.pumpWidget(
+        _wrap(
+          AcpToolCallView(
+            initiallyExpanded: true,
+            toolCall: _command(
+              'a',
+              reason:
+                  'Add slow-frame widget attribution to the harness and '
+                  'rebuild the profile build, then compare the frame '
+                  'timings against the baseline trace from yesterday',
+            ),
+          ),
+          textScale: 8 / 14,
+        ),
+      );
+      await tester.pump();
+
+      final card = find.byType(AcpToolCallView);
+      final headline = tester.getRect(find.textContaining('Add slow-frame'));
+      final icon = _iconRect(tester, card, AcpToolKind.execute.icon);
+      final chevron = _iconRect(tester, card, Icons.expand_less);
+      // Wrapped onto more than one short line.
+      expect(headline.height, greaterThan(AcpCardMetrics.disclosureSize));
+      expect(icon.size, const Size.square(AcpCardMetrics.leadingExtent));
+      expect(chevron.size, const Size.square(AcpCardMetrics.disclosureSize));
+      expect(chevron.center.dy, moreOrLessEquals(icon.center.dy));
+      expect(icon.top, greaterThanOrEqualTo(headline.top - 4));
+    },
+  );
 
   testWidgets('the card outline is painted over full-bleed body sections', (
     tester,
