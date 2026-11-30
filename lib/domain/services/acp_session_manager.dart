@@ -2838,6 +2838,9 @@ class _SessionController {
   _BridgeAttachment? _liveActivityAttachment;
   final Queue<AcpSessionNotification> _pendingSessionUpdates =
       Queue<AcpSessionNotification>();
+  // Notifications that were history when they arrived: bridge replay or a
+  // session/load in flight. They get no live time.
+  final _historicalNotifications = Expando<bool>('historical ACP update');
   Future<void>? _sessionUpdatePumpFuture;
   var _sessionUpdatesEnqueued = 0;
   var _sessionUpdatesApplied = 0;
@@ -4312,6 +4315,13 @@ class _SessionController {
   }
 
   void _enqueueTimelineUpdate(AcpSessionNotification notification) {
+    // Judged on arrival: publication may be held for other reasons, such as
+    // reattaching to a running turn, while its new output is still live.
+    if (notification.isReplay ||
+        _loadingTimelineBuilder != null ||
+        attachment.client.connection.isLoadingSession(_key.acpSessionId)) {
+      _historicalNotifications[notification] = true;
+    }
     _pendingSessionUpdates.addLast(notification);
     _sessionUpdatesEnqueued += 1;
     _scheduleSessionUpdatePump();
@@ -4462,10 +4472,7 @@ class _SessionController {
       childSessionId: _childScope(notification.sessionId),
       createSnapshot: false,
       // Only live output gets a time; replayed history carries none.
-      recordTimestamps:
-          !_historyReplayPublicationHeld &&
-          _loadingTimelineBuilder == null &&
-          !notification.isReplay,
+      recordTimestamps: _historicalNotifications[notification] != true,
     );
     _update((s) {
       var next = s.copyWith(lastActivityAt: _clock());

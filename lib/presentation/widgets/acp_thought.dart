@@ -299,6 +299,7 @@ class AcpThoughtView extends StatefulWidget {
     this.onTapLink,
     this.imageResolver,
     this.trailing,
+    this.trailingActions,
   });
 
   /// The thought entry to render.
@@ -317,9 +318,12 @@ class AcpThoughtView extends StatefulWidget {
   /// Optional image resolver forwarded to the inner Markdown.
   final AcpImageResolver? imageResolver;
 
-  /// Shown at the end of the header, before the chevron: the time and
-  /// actions of the thought. The header stays one line.
+  /// Shown at the end of the header, before the chevron: the thought's
+  /// time, which opens its actions. The header stays one line.
   final Widget? trailing;
+
+  /// The thought's actions, shown before [trailing] while it is open.
+  final Widget? trailingActions;
 
   @override
   State<AcpThoughtView> createState() => _AcpThoughtViewState();
@@ -411,37 +415,53 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
                   constraints: BoxConstraints(
                     minHeight: widget.trailing == null ? 0 : 34,
                   ),
-                  child: Row(
-                    children: [
-                      Icon(
-                        Icons.psychology_outlined,
-                        size: 16,
-                        color: mutedForeground,
-                      ),
-                      const SizedBox(width: FluttyTheme.spacingSm),
-                      Expanded(
-                        child: Text(
-                          headerLabel,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style:
-                              (theme.textTheme.labelMedium ??
-                                      const TextStyle(fontSize: 12))
-                                  .copyWith(
-                                    color: mutedForeground,
-                                    fontStyle: FontStyle.italic,
-                                    fontWeight: FontWeight.w400,
-                                  ),
+                  child: LayoutBuilder(
+                    builder: (context, header) => Row(
+                      children: [
+                        Icon(
+                          Icons.psychology_outlined,
+                          size: 16,
+                          color: mutedForeground,
                         ),
-                      ),
-                      ?widget.trailing,
-                      const SizedBox(width: FluttyTheme.spacingXs),
-                      Icon(
-                        _expanded ? Icons.expand_less : Icons.expand_more,
-                        size: 18,
-                        color: mutedForeground,
-                      ),
-                    ],
+                        const SizedBox(width: FluttyTheme.spacingSm),
+                        Expanded(
+                          child: Text(
+                            headerLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style:
+                                (theme.textTheme.labelMedium ??
+                                        const TextStyle(fontSize: 12))
+                                    .copyWith(
+                                      color: mutedForeground,
+                                      fontStyle: FontStyle.italic,
+                                      fontWeight: FontWeight.w400,
+                                    ),
+                          ),
+                        ),
+                        if (widget.trailing case final trailing?)
+                          // At most a share of the header, so a long time at a
+                          // large text size shortens instead of overflowing.
+                          ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxWidth: header.maxWidth * .6,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                ?widget.trailingActions,
+                                Flexible(child: trailing),
+                              ],
+                            ),
+                          ),
+                        const SizedBox(width: FluttyTheme.spacingXs),
+                        Icon(
+                          _expanded ? Icons.expand_less : Icons.expand_more,
+                          size: 18,
+                          color: mutedForeground,
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),

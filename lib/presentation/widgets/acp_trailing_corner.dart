@@ -12,21 +12,41 @@ import 'package:material_ui/material_ui.dart';
 /// covers content. Without a corner it lays out [child] alone; keeping the
 /// widget in place either way means a corner appearing never remounts the
 /// child.
+///
+/// [actions], shown beside the corner while it is open, never move the
+/// text or change the height: they sit just before the corner on its line,
+/// and where that would cover text they get a small opaque surface, like a
+/// popover.
 class AcpTrailingCorner extends MultiChildRenderObjectWidget {
-  /// Creates the layout.
-  AcpTrailingCorner({required Widget child, Widget? corner, super.key})
-    : super(children: [child, ?corner]);
+  /// Creates the layout. [actions] needs a [corner].
+  AcpTrailingCorner({
+    required Widget child,
+    Widget? corner,
+    Widget? actions,
+    super.key,
+  }) : assert(actions == null || corner != null),
+       super(children: [child, ?corner, if (corner != null) ?actions]);
 
   @override
-  RenderAcpTrailingCorner createRenderObject(BuildContext context) =>
-      RenderAcpTrailingCorner(textDirection: Directionality.of(context));
+  RenderAcpTrailingCorner createRenderObject(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return RenderAcpTrailingCorner(
+      textDirection: Directionality.of(context),
+      popoverColor: scheme.surfaceContainerHigh,
+      popoverBorderColor: scheme.outlineVariant,
+    );
+  }
 
   @override
   void updateRenderObject(
     BuildContext context,
     RenderAcpTrailingCorner renderObject,
   ) {
-    renderObject.textDirection = Directionality.of(context);
+    final scheme = Theme.of(context).colorScheme;
+    renderObject
+      ..textDirection = Directionality.of(context)
+      ..popoverColor = scheme.surfaceContainerHigh
+      ..popoverBorderColor = scheme.outlineVariant;
   }
 }
 
@@ -42,8 +62,37 @@ class RenderAcpTrailingCorner extends RenderBox
           AcpTrailingCornerParentData
         > {
   /// Creates the render object.
-  RenderAcpTrailingCorner({required TextDirection textDirection})
-    : _textDirection = textDirection;
+  RenderAcpTrailingCorner({
+    required TextDirection textDirection,
+    Color popoverColor = const Color(0xFFFFFFFF),
+    Color popoverBorderColor = const Color(0x1F000000),
+  }) : _textDirection = textDirection,
+       _popoverColor = popoverColor,
+       _popoverBorderColor = popoverBorderColor;
+
+  Color _popoverColor;
+
+  /// Fill behind actions that would otherwise cover text.
+  Color get popoverColor => _popoverColor;
+  set popoverColor(Color value) {
+    if (value == _popoverColor) return;
+    _popoverColor = value;
+    markNeedsPaint();
+  }
+
+  Color _popoverBorderColor;
+
+  /// Outline of that fill.
+  Color get popoverBorderColor => _popoverBorderColor;
+  set popoverBorderColor(Color value) {
+    if (value == _popoverBorderColor) return;
+    _popoverBorderColor = value;
+    markNeedsPaint();
+  }
+
+  /// Whether the open actions cover text and sit on their own surface.
+  bool get debugActionsCoverText => _actionsCoverText;
+  bool _actionsCoverText = false;
 
   /// Space kept between the end of the last line and the corner.
   static const gap = 8.0;
@@ -75,6 +124,7 @@ class RenderAcpTrailingCorner extends RenderBox
 
   RenderBox? get _content => firstChild;
   RenderBox? get _corner => _content == null ? null : childAfter(_content!);
+  RenderBox? get _actions => _corner == null ? null : childAfter(_corner!);
 
   @override
   double computeMinIntrinsicWidth(double height) => math.max(
@@ -127,6 +177,7 @@ class RenderAcpTrailingCorner extends RenderBox
     content.layout(constraints, parentUsesSize: true);
     (content.parentData! as AcpTrailingCornerParentData).offset = Offset.zero;
     final corner = _corner;
+    _actionsCoverText = false;
     if (corner == null) {
       _sharesLastLine = false;
       size = constraints.constrain(content.size);
@@ -145,33 +196,89 @@ class RenderAcpTrailingCorner extends RenderBox
     // parent-reads-child rule, which a layout callback permits. Any
     // descendant that changes size relays this out, since every box between
     // here and the text was laid out with parentUsesSize.
-    _LastLine? line;
+    _Geometry? geometry;
     if (!rtl) {
-      invokeLayoutCallback<BoxConstraints>((_) => line = _lastLine(content));
+      invokeLayoutCallback<BoxConstraints>(
+        (_) => geometry = _geometry(content),
+      );
     }
-    double y;
-    final shared = line;
-    if (shared != null &&
-        shared.end + gap <= x &&
-        shared.bottom >= content.size.height - bottomSlack) {
-      // Centred on the last line, so the time reads as part of it. Taller
-      // tap targets reach a few pixels into the leading between lines, or
-      // above a one-line child into the padding over it, never over glyphs.
-      y = (shared.top + shared.bottom) / 2 - corner.size.height / 2;
-      _sharesLastLine = true;
-    } else {
-      y = content.size.height;
-      _sharesLastLine = false;
-    }
+    final y =
+        _sharedLineTop(geometry, content.size, x, corner.size) ??
+        content.size.height;
+    _sharesLastLine = y < content.size.height;
     (corner.parentData! as AcpTrailingCornerParentData).offset = Offset(x, y);
-    size = constraints.constrain(
-      Size(width, math.max(content.size.height, y + corner.size.height)),
-    );
+    var height = math.max(content.size.height, y + corner.size.height);
+    // The open actions follow the corner's placement and never change it,
+    // so opening them moves nothing. Only when they cannot fit beside it at
+    // all do they wrap below it.
+    final actions = _actions;
+    if (actions != null) {
+      actions.layout(BoxConstraints(maxWidth: width), parentUsesSize: true);
+      final beside = rtl
+          ? corner.size.width + actions.size.width <= width
+          : x - actions.size.width >= 0;
+      final Offset at;
+      if (beside) {
+        at = Offset(
+          rtl ? corner.size.width : x - actions.size.width,
+          y + (corner.size.height - actions.size.height) / 2,
+        );
+      } else {
+        at = Offset(
+          rtl ? 0 : math.max(0, width - actions.size.width),
+          y + corner.size.height,
+        );
+        height = math.max(height, at.dy + actions.size.height);
+      }
+      (actions.parentData! as AcpTrailingCornerParentData).offset = at;
+      final rect = at & actions.size;
+      _actionsCoverText =
+          geometry?.textBoxes.any((box) => box.overlaps(rect)) ?? false;
+    }
+    size = constraints.constrain(Size(width, height));
   }
 
-  /// Where the bottom-most text in [root] ends, or null when the child does
-  /// not end in plain text with room after it.
-  _LastLine? _lastLine(RenderBox root) {
+  /// Where the corner's top goes to share the last line, or null when it
+  /// needs a line of its own: when the line ends too late, or when its tap
+  /// area would overlap any glyph or other visible content.
+  static double? _sharedLineTop(
+    _Geometry? geometry,
+    Size content,
+    double x,
+    Size corner,
+  ) {
+    if (geometry == null) return null;
+    final line = geometry.line;
+    if (line.end + gap > x || line.bottom < content.height - bottomSlack) {
+      return null;
+    }
+    // Centred on the last line, so the time reads as part of it, but below
+    // any glyph of the lines above that it would reach.
+    var top = (line.top + line.bottom) / 2 - corner.height / 2;
+    for (final box in geometry.textBoxes) {
+      if (box.bottom <= line.top + 0.5 &&
+          box.right > x &&
+          box.left < x + corner.width) {
+        top = math.max(top, box.bottom);
+      }
+    }
+    // Pushed down more than half a line, it reads as a line of its own.
+    if (top - ((line.top + line.bottom) / 2 - corner.height / 2) >
+        (line.bottom - line.top) / 2) {
+      return null;
+    }
+    final hit = Offset(x, top) & corner;
+    if (geometry.textBoxes.any((box) => box.overlaps(hit)) ||
+        geometry.visuals.any((rect) => rect.overlaps(hit))) {
+      return null;
+    }
+    return top;
+  }
+
+  /// The child's last line of text, the glyph boxes of the text near its
+  /// bottom and its other visible boxes; null when the child does not end in
+  /// plain text.
+  _Geometry? _geometry(RenderBox root) {
     final visuals = <(RenderBox, Rect, bool)>[];
     void visit(RenderObject node, bool insideDecoration) {
       var decorated = insideDecoration;
@@ -203,7 +310,7 @@ class RenderAcpTrailingCorner extends RenderBox
       node.visitChildren((child) => visit(child, decorated));
     }
 
-    root.visitChildren((child) => visit(child, false));
+    visit(root, false);
     (RenderBox, Rect, bool)? last;
     for (final visual in visuals) {
       final (box, rect, _) = visual;
@@ -224,18 +331,47 @@ class RenderAcpTrailingCorner extends RenderBox
       top: origin.dy + caret.top,
       bottom: origin.dy + caret.bottom,
     );
-    // Nothing else may sit beside the end of that line.
-    final beside = Rect.fromLTRB(
-      line.end + 1,
-      line.top + 1,
-      double.infinity,
-      line.bottom - 1,
+    // Glyph boxes of every text near the bottom, the last one included: a
+    // tap meant for text, or a link in it, must reach the text.
+    final near = line.top - 64;
+    final textBoxes = <Rect>[
+      for (final (box, rect, _) in visuals)
+        if (rect.bottom >= near)
+          ...switch (box) {
+            RenderParagraph() => _lineBoxes(box, rect.topLeft),
+            RenderEditable() => _lineBoxes(box, rect.topLeft),
+            _ => const <Rect>[],
+          },
+    ];
+    return _Geometry(
+      line: line,
+      textBoxes: textBoxes,
+      visuals: [
+        for (final (box, rect, _) in visuals)
+          if (box is! RenderParagraph &&
+              box is! RenderEditable &&
+              rect.bottom >= near)
+            rect,
+      ],
     );
-    for (final (box, rect, _) in visuals) {
-      if (identical(box, text)) continue;
-      if (rect.overlaps(beside)) return null;
-    }
-    return line;
+  }
+
+  static List<Rect> _lineBoxes(RenderBox text, Offset origin) {
+    final boxes = switch (text) {
+      RenderParagraph() => text.getBoxesForSelection(
+        TextSelection(
+          baseOffset: 0,
+          extentOffset: text.text
+              .toPlainText(includeSemanticsLabels: false)
+              .length,
+        ),
+      ),
+      RenderEditable() => text.getBoxesForSelection(
+        TextSelection(baseOffset: 0, extentOffset: text.plainText.length),
+      ),
+      _ => const <TextBox>[],
+    };
+    return [for (final box in boxes) box.toRect().shift(origin)];
   }
 
   static bool _paints(Decoration decoration) => switch (decoration) {
@@ -287,32 +423,96 @@ class RenderAcpTrailingCorner extends RenderBox
   }
 
   @override
-  void paint(PaintingContext context, Offset offset) =>
-      defaultPaint(context, offset);
+  void paint(PaintingContext context, Offset offset) {
+    final content = _content;
+    if (content != null) {
+      context.paintChild(
+        content,
+        offset + (content.parentData! as AcpTrailingCornerParentData).offset,
+      );
+    }
+    final actions = _actions;
+    if (actions != null) {
+      final at = (actions.parentData! as AcpTrailingCornerParentData).offset;
+      if (_actionsCoverText) {
+        // A small surface over the text, so the icons read as a popover.
+        final corner = _corner!;
+        final cornerAt =
+            (corner.parentData! as AcpTrailingCornerParentData).offset;
+        final surface = RRect.fromRectAndRadius(
+          Rect.fromLTRB(
+            at.dx - 4,
+            math.min(at.dy, cornerAt.dy),
+            cornerAt.dx + corner.size.width,
+            math.max(
+              at.dy + actions.size.height,
+              cornerAt.dy + corner.size.height,
+            ),
+          ).shift(offset),
+          const Radius.circular(16),
+        );
+        context.canvas
+          ..drawRRect(surface, Paint()..color = _popoverColor)
+          ..drawRRect(
+            surface,
+            Paint()
+              ..color = _popoverBorderColor
+              ..style = PaintingStyle.stroke,
+          );
+      }
+      context.paintChild(actions, offset + at);
+    }
+    final corner = _corner;
+    if (corner != null) {
+      context.paintChild(
+        corner,
+        offset + (corner.parentData! as AcpTrailingCornerParentData).offset,
+      );
+    }
+  }
 
   @override
   bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
       defaultHitTestChildren(result, position: position);
 
-  // The corner can reach above a one-line child; it still takes taps there.
+  // The corner and its actions can reach above a one-line child; they still
+  // take taps there.
   @override
   bool hitTest(BoxHitTestResult result, {required Offset position}) {
-    final corner = _corner;
-    if (corner != null && !size.contains(position)) {
-      final offset = (corner.parentData! as AcpTrailingCornerParentData).offset;
-      if ((offset & corner.size).contains(position) &&
-          result.addWithPaintOffset(
-            offset: offset,
-            position: position,
-            hitTest: (result, transformed) =>
-                corner.hitTest(result, position: transformed),
-          )) {
-        result.add(BoxHitTestEntry(this, position));
-        return true;
+    if (!size.contains(position)) {
+      for (final box in [_corner, _actions]) {
+        if (box == null) continue;
+        final offset = (box.parentData! as AcpTrailingCornerParentData).offset;
+        if ((offset & box.size).contains(position) &&
+            result.addWithPaintOffset(
+              offset: offset,
+              position: position,
+              hitTest: (result, transformed) =>
+                  box.hitTest(result, position: transformed),
+            )) {
+          result.add(BoxHitTestEntry(this, position));
+          return true;
+        }
       }
     }
     return super.hitTest(result, position: position);
   }
+}
+
+final class _Geometry {
+  const _Geometry({
+    required this.line,
+    required this.textBoxes,
+    required this.visuals,
+  });
+
+  final _LastLine line;
+
+  /// Glyph boxes of the text near the child's bottom.
+  final List<Rect> textBoxes;
+
+  /// Other visible boxes near the bottom: images, tables, decorations.
+  final List<Rect> visuals;
 }
 
 final class _LastLine {

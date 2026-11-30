@@ -32,6 +32,7 @@ class AcpUserPromptView extends StatelessWidget {
     this.segmentIndex,
     this.segmentCount,
     this.trailing,
+    this.trailingActions,
   });
 
   /// The prompt entry to render.
@@ -68,8 +69,11 @@ class AcpUserPromptView extends StatelessWidget {
   final int? segmentCount;
 
   /// Shown in the bubble's bottom-trailing corner, on its last line when
-  /// there is room: the time and actions of the prompt.
+  /// there is room: the prompt's time, which opens its actions.
   final Widget? trailing;
+
+  /// The prompt's actions, shown beside [trailing] while it is open.
+  final Widget? trailingActions;
 
   Widget _buildPart(BuildContext context, AcpPromptPart part) {
     switch (part) {
@@ -147,6 +151,7 @@ class AcpUserPromptView extends StatelessWidget {
           ),
           child: AcpTrailingCorner(
             corner: trailing,
+            actions: trailingActions,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,

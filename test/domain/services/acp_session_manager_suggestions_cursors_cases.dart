@@ -30,7 +30,11 @@ class _Agent implements AcpDecodedTransport {
   _Agent({
     this.replayOnLoad = const <Map<String, Object?>>[],
     this.afterLoad = const <Map<String, Object?>>[],
+    this.onInitialize = const <(String, Map<String, Object?>)>[],
   });
+
+  /// Live updates, by session, sent while answering `initialize`.
+  final List<(String, Map<String, Object?>)> onInitialize;
 
   final List<Map<String, Object?>> replayOnLoad;
 
@@ -62,6 +66,9 @@ class _Agent implements AcpDecodedTransport {
     switch (method) {
       case 'initialize':
         initializeParams = params;
+        for (final (session, update) in onInitialize) {
+          push(session, update);
+        }
         _reply(id, {
           'protocolVersion': 1,
           'agentCapabilities': {
@@ -141,6 +148,9 @@ class _Connector implements AcpBridgeConnector {
   final bridges = <String>{};
   var _bridgeCount = 0;
 
+  /// Turns the bridges report running, as for a reattach mid-turn.
+  int inFlightTurns = 0;
+
   MonkeyMuxAcpBridgeMetadata _metadata(String bridgeId) =>
       MonkeyMuxAcpBridgeMetadata(
         id: bridgeId,
@@ -149,7 +159,7 @@ class _Connector implements AcpBridgeConnector {
         state: MonkeyMuxAcpProviderState.running,
         clientCount: 0,
         pendingRequestCount: 0,
-        inFlightTurnCount: 0,
+        inFlightTurnCount: inFlightTurns,
         lastActivity: DateTime(2026),
         startedAt: DateTime(2026),
         nextSequence: 1,
@@ -645,6 +655,45 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
           entry.messageId: entry.startedAt,
       };
       expect(messages, {'old': null, 'new': time});
+    });
+
+    test('times live output that arrives while reattaching mid-turn', () async {
+      final time = DateTime(2026, 11, 29, 21, 42);
+      final reattaching =
+          _Connector(
+              () => _Agent(
+                onInitialize: [
+                  (
+                    'running',
+                    {
+                      'sessionUpdate': 'agent_message_chunk',
+                      'messageId': 'live-turn',
+                      'content': {'type': 'text', 'text': 'Still working'},
+                    },
+                  ),
+                ],
+              ),
+            )
+            ..bridges.add('busy-bridge')
+            ..inFlightTurns = 1;
+      final timed = build(reattaching, clock: () => time);
+      final launched = await timed.reconnectSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        bridgeId: 'busy-bridge',
+        acpSessionId: 'running',
+        cwd: '/repo',
+      );
+      final key = (launched as AcpSessionLaunchStarted).key;
+      await _pump();
+      final message = timed.state
+          .byKeyValue(key.value)!
+          .timeline
+          .entries
+          .whereType<AcpMessageEntry>()
+          .single;
+      expect(reattaching.agents['busy-bridge']!.initializeParams, isNotNull);
+      expect(message.startedAt, time);
     });
 
     test('leaves a bridge-replayed message untimed', () async {
