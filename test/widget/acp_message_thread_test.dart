@@ -1812,6 +1812,37 @@ void main() {
     expect(semantics.label, contains('Your message, queued'));
   });
 
+  testWidgets('keeps the live cursor above waiting prompts', (tester) async {
+    const cursor = ValueKey('live cursor');
+    final waiting = AcpUserPromptEntry(
+      id: 'waiting',
+      queued: true,
+      parts: const [AcpTextPart('follow up')],
+    );
+    for (final showUsage in [false, true]) {
+      await tester.pumpWidget(
+        wrap(
+          AcpMessageThread(
+            entries: [
+              const AcpAssistantMessageEntry(id: 'reply', markdown: 'Working'),
+              if (showUsage)
+                const AcpUsageEntry(
+                  id: 'usage',
+                  usage: AcpUsage(contextUsedTokens: 10),
+                ),
+              waiting,
+            ],
+            footer: const SizedBox(key: cursor, height: 12),
+          ),
+        ),
+      );
+      expect(
+        tester.getRect(find.byKey(cursor)).bottom,
+        lessThan(tester.getRect(find.byType(AcpUserPromptView)).top),
+      );
+    }
+  });
+
   testWidgets('Steer now targets only the selected queued message', (
     tester,
   ) async {

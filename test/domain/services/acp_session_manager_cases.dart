@@ -2377,7 +2377,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           await _pump();
           final queued = manager.prompt(key, const [AcpTextContent('second')]);
           await _pump();
-          // The first turn's reply lands after the queued prompt's row.
+          // The first turn keeps streaming while the second prompt waits.
           server.pushUpdate(key.acpSessionId, {
             'sessionUpdate': 'agent_message_chunk',
             'content': {'type': 'text', 'text': 'first reply'},
@@ -2443,8 +2443,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           final id = local.state
               .byKeyValue(key.value)!
               .timeline
-              .entries
-              .whereType<AcpMessageEntry>()
+              .queuedPrompts
               .last
               .messageId!;
           server.steeringGate.complete('injected');
@@ -2495,8 +2494,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           final id = local.state
               .byKeyValue(key.value)!
               .timeline
-              .entries
-              .whereType<AcpMessageEntry>()
+              .queuedPrompts
               .last
               .messageId!;
           final steer = local.steerQueuedPrompt(key, id);
@@ -2600,14 +2598,9 @@ void registerDomainServicesAcpSessionManagerTests() {
                 outcome == 'unknown' || outcome == 'startedNewTurn'
                 ? expectLater(third, throwsA(isA<AcpProtocolException>()))
                 : third.then<void>((_) {});
-            List<AcpMessageEntry> messages() => local.state
-                .byKeyValue(key.value)!
-                .timeline
-                .entries
-                .whereType<AcpMessageEntry>()
-                .where((entry) => entry.role == AcpMessageRole.user)
-                .toList();
-            final id = messages().last.messageId!;
+            AcpTimeline timeline() =>
+                local.state.byKeyValue(key.value)!.timeline;
+            final id = timeline().queuedPrompts.last.messageId!;
             final steer = local.steerQueuedPrompt(key, id);
             await local.steerQueuedPrompt(key, id);
             await _pump();
@@ -2620,6 +2613,16 @@ void registerDomainServicesAcpSessionManagerTests() {
             });
             expect(local.state.byKeyValue(key.value)!.steeringMessageId, id);
             expect(server.cancelledSessions, isEmpty);
+            server.pushUpdate(key.acpSessionId, {
+              'sessionUpdate': 'agent_message_chunk',
+              'content': {'type': 'text', 'text': 'before decision'},
+            });
+            await _pump();
+            expect(timeline().queuedPrompts.last.messageId, id);
+            expect(
+              timeline().entries.whereType<AcpMessageEntry>().last.role,
+              AcpMessageRole.agent,
+            );
             if (outcome == 'injected') {
               server.steeringGate.complete(outcome);
               expect(await steer, AcpSteeringOutcome.injected);
@@ -2651,7 +2654,9 @@ void registerDomainServicesAcpSessionManagerTests() {
             }
             await _pump();
             final declined = outcome == 'promptRequired' || outcome == 'failed';
-            expect(messages().last.queued, declined);
+            expect(timeline().queuedPrompts.map((p) => p.messageId), [
+              if (declined) id,
+            ]);
             expect(server.promptInputs.last, [
               const AcpTextContent('wait').toJson(),
             ]);
@@ -2666,7 +2671,18 @@ void registerDomainServicesAcpSessionManagerTests() {
             }
             await thirdOutcome;
             expect(server.promptInputs, hasLength(declined ? 3 : 2));
-            expect(messages(), hasLength(3));
+            expect(
+              timeline().entries
+                  .whereType<AcpMessageEntry>()
+                  .where((entry) => entry.role == AcpMessageRole.user)
+                  .map((entry) => (entry.content.first as AcpTextContent).text),
+              [
+                'active',
+                if (outcome == 'injected') 'use this',
+                'wait',
+                if (declined) 'use this',
+              ],
+            );
           },
         );
       }
@@ -2684,21 +2700,18 @@ void registerDomainServicesAcpSessionManagerTests() {
           final second = manager.prompt(key, const [AcpTextContent('second')]);
           await _pump();
           expect(server.heldPromptCount, 1);
-          final userMessages = manager.state
-              .byKeyValue(key.value)!
-              .timeline
-              .entries
-              .whereType<AcpMessageEntry>()
-              .where((entry) => entry.role == AcpMessageRole.user)
-              .toList();
-          expect(userMessages, hasLength(2));
-          expect(userMessages.first.queued, isFalse);
-          expect(userMessages.last.queued, isTrue);
+          final timeline = manager.state.byKeyValue(key.value)!.timeline;
+          expect(
+            timeline.entries.whereType<AcpMessageEntry>().single.queued,
+            isFalse,
+          );
+          final waiting = timeline.queuedPrompts.single;
+          expect(waiting.queued, isTrue);
           expect(
             manager.state.byKeyValue(key.value)!.canSteerQueuedPrompt,
             isFalse,
           );
-          await manager.steerQueuedPrompt(key, userMessages.last.messageId!);
+          await manager.steerQueuedPrompt(key, waiting.messageId!);
           expect(server.steeringRequests, isEmpty);
 
           server.completeNextPrompt();
@@ -2750,12 +2763,11 @@ void registerDomainServicesAcpSessionManagerTests() {
           });
           await _pump();
 
-          final replies = manager.state
+          final transcript = manager.state
               .byKeyValue(key.value)!
               .timeline
               .entries
               .whereType<AcpMessageEntry>()
-              .where((entry) => entry.role == AcpMessageRole.agent)
               .map(
                 (entry) => entry.content
                     .whereType<AcpTextContent>()
@@ -2763,8 +2775,10 @@ void registerDomainServicesAcpSessionManagerTests() {
                     .join(),
               )
               .toList();
-          expect(replies, [
+          expect(transcript, [
+            'first',
             List.generate(20, (index) => 'a$index ').join(),
+            'second',
             'second reply',
           ]);
           server.completeNextPrompt();
@@ -3389,8 +3403,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         final queuedUser = manager.state
             .byKeyValue(key.value)!
             .timeline
-            .entries
-            .whereType<AcpMessageEntry>()
+            .queuedPrompts
             .last;
         expect(queuedUser.queued, isTrue);
 
@@ -3991,8 +4004,9 @@ void registerDomainServicesAcpSessionManagerTests() {
               expect(state.pendingAuthentication, isTrue);
               expect(
                 state.timeline.entries.whereType<AcpMessageEntry>(),
-                hasLength(1),
+                isEmpty,
               );
+              expect(state.timeline.queuedPrompts, hasLength(1));
               expect(state.status, AcpConnectionStatus.authenticationRequired);
               final method = state.authMethods.singleWhere(
                 (method) => method.id == 'agent-login',
@@ -4572,7 +4586,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         },
       );
 
-      test('idle detached prompt survives reload and its provider echo', () async {
+      test('detached prompt survives reload and its echo', () async {
         final replayConnector = _FakeConnector(
           serverFactory: (_, _) => _FakeAcpServer(
             supportsResume: false,
@@ -4593,12 +4607,9 @@ void registerDomainServicesAcpSessionManagerTests() {
         final pending = replayManager.state
             .byKeyValue(key.value)!
             .timeline
-            .entries
-            .whereType<AcpMessageEntry>()
+            .queuedPrompts
             .single;
-        // The first prompt has no preceding turn, so this display flag is false
-        // even though the unattached session cannot dispatch it yet.
-        expect(pending.queued, isFalse);
+        expect(pending.queued, isTrue);
         expect(
           replayConnector.servers[key.bridgeId]!.methods,
           isNot(contains('session/prompt')),

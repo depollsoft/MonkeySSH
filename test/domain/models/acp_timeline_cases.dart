@@ -270,6 +270,28 @@ void registerDomainModelsAcpTimelineTests() {
     });
 
     group('AcpTimelineBuilder local user prompts', () {
+      test('trimming old replies preserves waiting prompts', () {
+        final builder = AcpTimelineBuilder(
+          limits: const AcpTimelineLimits(maxEntries: 2),
+        );
+        const followUp = [AcpTextContent('Follow up')];
+        final id = builder.appendLocalUserPrompt(followUp, queued: true);
+        for (var i = 0; i < 4; i++) {
+          builder.apply(
+            _chunk('agent_message_chunk', 'Reply $i', messageId: 'reply-$i'),
+          );
+        }
+        final waiting = builder.snapshot();
+        expect(waiting.overflowed, isTrue);
+        expect(waiting.queuedPrompts.single.messageId, id);
+        final sent = builder.markLocalUserPromptDispatched(id, followUp);
+        expect(sent.queuedPrompts, isEmpty);
+        expect(
+          sent.entries.cast<AcpMessageEntry>().map((entry) => entry.messageId),
+          ['reply-3', id],
+        );
+      });
+
       test('history replacement retains queued prompt IDs and dispatch', () {
         final previous = AcpTimelineBuilder()
           ..appendLocalUserPrompt(const [AcpTextContent('sent')]);
@@ -283,10 +305,9 @@ void registerDomainModelsAcpTimelineTests() {
         final entries = replacement.snapshot().entries.cast<AcpMessageEntry>();
         expect(
           entries.map((entry) => (entry.content.single as AcpTextContent).text),
-          ['sent', 'reply', 'queued'],
+          ['sent', 'reply'],
         );
-        expect(entries.last.messageId, queuedId);
-        expect(entries.last.queued, isTrue);
+        expect(replacement.snapshot().queuedPrompts.single.messageId, queuedId);
         replacement
           ..markLocalUserPromptDispatched(queuedId, const [
             AcpTextContent('queued'),
@@ -302,24 +323,26 @@ void registerDomainModelsAcpTimelineTests() {
         expect(replacement.snapshot().entries, hasLength(4));
       });
 
-      test('history retention follows pending IDs instead of queued flags', () {
+      test('history retention keeps only prompts still awaiting delivery', () {
         final previous = AcpTimelineBuilder();
         final pendingId = previous.appendLocalUserPrompt(const [
           AcpTextContent('pending while detached'),
-        ]);
+        ], queued: true);
         previous.appendLocalUserPrompt(const [
           AcpTextContent('no longer pending'),
         ], queued: true);
         final replacement = AcpTimelineBuilder()
           ..retainPendingPromptsFrom(previous, pendingMessageIds: {pendingId});
-        final retained =
-            replacement.snapshot().entries.single as AcpMessageEntry;
+        final retained = replacement.snapshot().queuedPrompts.single;
         expect(retained.messageId, pendingId);
         expect(
           (retained.content.single as AcpTextContent).text,
           'pending while detached',
         );
-        expect(replacement.removeLocalUserPrompt(pendingId).entries, isEmpty);
+        expect(
+          replacement.removeLocalUserPrompt(pendingId).queuedPrompts,
+          isEmpty,
+        );
       });
 
       test('shows a local prompt and suppresses the provider echo', () {
@@ -376,6 +399,7 @@ void registerDomainModelsAcpTimelineTests() {
           final id = builder.appendLocalUserPrompt(content, queued: true);
           builder
             ..expectSteerEcho(id, content)
+            ..markLocalUserPromptSent(id)
             ..apply(_chunk('user_message_chunk', first))
             ..apply(_chunk('agent_message_chunk', 'working'))
             ..apply(_chunk('user_message_chunk', second));
@@ -397,6 +421,7 @@ void registerDomainModelsAcpTimelineTests() {
         final id = builder.appendLocalUserPrompt(steer, queued: true);
         builder
           ..expectSteerEcho(id, steer)
+          ..markLocalUserPromptSent(id)
           ..apply(_chunk('user_message_chunk', prefix))
           ..apply(_chunk('agent_message_chunk', 'working'))
           ..apply(_chunk('user_message_chunk', suffix))
@@ -422,11 +447,12 @@ void registerDomainModelsAcpTimelineTests() {
         final builder = AcpTimelineBuilder();
         final id = builder.appendLocalUserPrompt(blocks, queued: true);
         expect(
-          (builder.snapshot().entries.single as AcpMessageEntry).droppedSize,
+          builder.snapshot().queuedPrompts.single.droppedSize,
           greaterThan(0),
         );
         builder
           ..expectSteerEcho(id, blocks)
+          ..markLocalUserPromptSent(id)
           ..apply(_chunk('agent_message_chunk', 'working'))
           ..apply(_chunk('user_message_chunk', large))
           ..apply(_chunk('agent_message_chunk', 'still working'))
@@ -479,7 +505,7 @@ void registerDomainModelsAcpTimelineTests() {
               .whereType<AcpMessageEntry>()
               .where((entry) => entry.role == AcpMessageRole.user)
               .map((entry) => entry.messageId),
-          [first, second, 'other'],
+          [first, 'other', second],
         );
       });
 

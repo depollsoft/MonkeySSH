@@ -70,6 +70,58 @@ p.AcpImageContent _mapUserImage(AcpImageContent block) {
 
 void registerAcpTimelineMapperTests() {
   group('acp_timeline_mapper', () {
+    test('pending prompts follow live output until dispatch or steer', () {
+      final builder = AcpTimelineBuilder();
+      void reply(String text) => builder.apply(
+        AcpContentChunkUpdate(
+          kind: 'agent_message_chunk',
+          messageId: 'same-reply',
+          content: AcpTextContent(text),
+        ),
+      );
+      const next = [AcpTextContent('Next turn')];
+      reply('Start');
+      final waiting = builder.appendLocalUserPrompt(next, queued: true);
+      final steer = builder.appendLocalUserPrompt(const [
+        AcpTextContent('Steer'),
+      ], queued: true);
+      reply(' of reply');
+      List<p.AcpTimelineEntry> rows() => mapAcpSessionTimeline(
+        _state(
+          timeline: builder.snapshot(),
+          usage: const AcpUsageUpdate(used: 5, size: 10),
+        ),
+      );
+      expect(rows().map((row) => row.id), ['msg-0', 'usage', waiting, steer]);
+      expect(
+        (rows().first as p.AcpAssistantMessageEntry).markdown,
+        'Start of reply',
+      );
+
+      builder.markLocalUserPromptSent(steer);
+      reply('After steer');
+      expect(rows().map((row) => row.id), [
+        'msg-0',
+        steer,
+        'msg-2',
+        'usage',
+        waiting,
+      ]);
+      expect((rows()[1] as p.AcpUserPromptEntry).queued, isFalse);
+      expect((rows().last as p.AcpUserPromptEntry).queued, isTrue);
+
+      builder.markLocalUserPromptDispatched(waiting, next);
+      reply('Next reply');
+      expect(rows().map((row) => row.id), [
+        'msg-0',
+        steer,
+        'msg-2',
+        waiting,
+        'msg-4',
+        'usage',
+      ]);
+    });
+
     test(
       'one live terminal represents its tool and plan progress stays separate',
       () {
