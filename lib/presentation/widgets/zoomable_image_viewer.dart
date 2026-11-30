@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' show lerpDouble;
 
 import 'package:flutter/gestures.dart';
+import 'package:flutter/physics.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
@@ -14,8 +16,10 @@ import 'package:flutter/widgets.dart';
 /// - Dragging past an edge, or pinching past the scale limits, resists like a
 ///   rubber band and springs back on release. At fit scale the image never
 ///   leaves the center.
-/// - A fling while zoomed keeps moving and decelerates, stopping at the edge.
-/// - A mouse wheel or trackpad scroll zooms around the pointer.
+/// - A fling while zoomed keeps moving at the finger's speed and decelerates
+///   at iOS's scroll rate; each axis stops where it reaches its edge.
+/// - A mouse wheel zooms around the pointer. On a trackpad, two-finger
+///   scrolling pans and pinching zooms, as in Preview and Photos on macOS.
 ///
 /// The [child] is laid out centered in the viewport with loose constraints,
 /// so an image larger than the screen fits it and a smaller one keeps its own
@@ -45,16 +49,26 @@ class ZoomableImageViewer extends StatefulWidget {
 
 /// State of a [ZoomableImageViewer]; public so tests can read the transform.
 class ZoomableImageViewerState extends State<ZoomableImageViewer>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   /// iOS's rubber-band constant: how strongly overscroll resists.
   static const double _rubberBandCoefficient = 0.55;
+
+  /// iOS's normal scroll deceleration (0.998 per millisecond), per second.
+  static const double _flingDrag = 0.135;
   static const Duration _settleDuration = Duration(milliseconds: 300);
-  static const Duration _flingDuration = Duration(milliseconds: 550);
   static const Duration _doubleTapDuration = Duration(milliseconds: 280);
   static const double _maxFlingVelocity = 5000;
 
   late final AnimationController _animation = AnimationController(vsync: this)
     ..addListener(_onAnimationTick);
+
+  /// Runs a unit-velocity friction simulation: its value is how far a
+  /// fling has travelled per 1 px/s of release velocity.
+  late final AnimationController _fling = AnimationController.unbounded(
+    vsync: this,
+  )..addListener(_onFlingTick);
+  Offset _flingStart = Offset.zero;
+  Offset _flingVelocity = Offset.zero;
   Curve _animationCurve = Curves.linear;
   double _fromScale = 1;
   double _toScale = 1;
@@ -84,12 +98,18 @@ class ZoomableImageViewerState extends State<ZoomableImageViewer>
 
   /// Whether a settle, fling or zoom animation is running.
   @visibleForTesting
-  bool get isAnimating => _animation.isAnimating;
+  bool get isAnimating => _animation.isAnimating || _fling.isAnimating;
 
   @override
   void dispose() {
     _animation.dispose();
+    _fling.dispose();
     super.dispose();
+  }
+
+  void _stopAnimations() {
+    _animation.stop();
+    _fling.stop();
   }
 
   bool get _reduceMotion =>
@@ -195,13 +215,51 @@ class ZoomableImageViewerState extends State<ZoomableImageViewer>
     });
   }
 
+  /// Coasts from the release [velocity] with friction. Both axes share one
+  /// trajectory, so the motion keeps its direction; an axis that reaches its
+  /// edge stops there while the other keeps going.
+  void _startFling(Offset velocity) {
+    _stopAnimations();
+    if (_reduceMotion) {
+      return;
+    }
+    _flingStart = _offset;
+    _flingVelocity = velocity;
+    unawaited(
+      _fling.animateWith(
+        FrictionSimulation(
+          _flingDrag,
+          0,
+          1,
+          // Done once the real speed drops below 10 px/s.
+          tolerance: Tolerance(velocity: 10 / velocity.distance),
+        ),
+      ),
+    );
+  }
+
+  void _onFlingTick() {
+    final bounds = _offsetBounds(_scale);
+    final unclamped = _flingStart + _flingVelocity * _fling.value;
+    final clamped = Offset(
+      unclamped.dx.clamp(bounds.left, bounds.right),
+      unclamped.dy.clamp(bounds.top, bounds.bottom),
+    );
+    setState(() => _offset = clamped);
+    final xStopped = _flingVelocity.dx == 0 || unclamped.dx != clamped.dx;
+    final yStopped = _flingVelocity.dy == 0 || unclamped.dy != clamped.dy;
+    if (xStopped && yStopped) {
+      _fling.stop();
+    }
+  }
+
   void _animateTo(
     double scale,
     Offset offset, {
     required Duration duration,
     required Curve curve,
   }) {
-    _animation.stop();
+    _stopAnimations();
     if (_reduceMotion || duration == Duration.zero) {
       setState(() {
         _scale = scale;
@@ -230,7 +288,7 @@ class ZoomableImageViewerState extends State<ZoomableImageViewer>
   }
 
   void _onScaleStart(ScaleStartDetails details) {
-    _animation.stop();
+    _stopAnimations();
     _gesturePointerCount = details.pointerCount;
     _lastFocalPoint = details.localFocalPoint;
     _gestureContentPoint = (details.localFocalPoint - _offset) / _scale;
@@ -290,17 +348,7 @@ class ZoomableImageViewerState extends State<ZoomableImageViewer>
         velocity.distance > kMinFlingVelocity &&
         (bounds.width > 0 || bounds.height > 0);
     if (canFling) {
-      // Curves.decelerate starts at twice its average speed, so projecting
-      // half the duration's worth of travel keeps the finger's speed.
-      final seconds =
-          _flingDuration.inMicroseconds / Duration.microsecondsPerSecond;
-      final projected = _offset + velocity * (seconds / 2);
-      _animateTo(
-        _scale,
-        _clampOffset(projected, _scale),
-        duration: _flingDuration,
-        curve: Curves.decelerate,
-      );
+      _startFling(velocity);
       return;
     }
     _animateTo(
@@ -357,7 +405,7 @@ class ZoomableImageViewerState extends State<ZoomableImageViewer>
       if (delta == 0) {
         return;
       }
-      _animation.stop();
+      _stopAnimations();
       final scale = (_scale * math.exp(-delta / 200)).clamp(
         1.0,
         widget.maxScale,
@@ -376,7 +424,7 @@ class ZoomableImageViewerState extends State<ZoomableImageViewer>
     if (!mounted || size == _contentSize) {
       return;
     }
-    _animation.stop();
+    _stopAnimations();
     setState(() {
       _contentSize = size;
       _scale = 1;
@@ -393,7 +441,7 @@ class ZoomableImageViewerState extends State<ZoomableImageViewer>
         _viewport = viewport;
         if (!firstLayout) {
           // Rotation or a window resize: keep the content on screen.
-          _animation.stop();
+          _stopAnimations();
           _scale = _scale.clamp(1.0, widget.maxScale);
           _offset = _clampOffset(_offset, _scale);
         }

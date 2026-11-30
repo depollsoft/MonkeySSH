@@ -98,6 +98,55 @@ void main() {
     expect(state.offset.dx, closeTo(0, 0.01));
   });
 
+  testWidgets('a fling near an edge keeps the finger speed up to the edge', (
+    tester,
+  ) async {
+    final key = await _pumpViewer(tester);
+    final state = key.currentState!;
+    // Content x=380 stays under the tap: the right edge is 30px away.
+    await _doubleTapAt(tester, const Offset(380, 200));
+    const rightBound = 400 - 400 * 2.5;
+    expect(state.offset.dx, closeTo(380 - 380 * 2.5, 0.01));
+
+    // A short, fast flick that leaves a few pixels before the edge.
+    await tester.flingFrom(const Offset(200, 200), const Offset(-40, 0), 3000);
+    final released = state.offset.dx;
+    expect(released, greaterThan(rightBound));
+    await tester.pump(const Duration(milliseconds: 16));
+    await tester.pump(const Duration(milliseconds: 16));
+    // At about 3000px/s the remaining gap closes within two frames instead
+    // of easing in over half a second.
+    expect(state.offset.dx, closeTo(rightBound, 0.01));
+    await tester.pumpAndSettle();
+    expect(state.offset.dx, closeTo(rightBound, 0.01));
+  });
+
+  testWidgets('a two-finger trackpad scroll pans the zoomed image', (
+    tester,
+  ) async {
+    final key = await _pumpViewer(tester);
+    final state = key.currentState!;
+    await _doubleTapAt(tester, const Offset(200, 200));
+    final before = state.offset;
+
+    final trackpad = TestPointer(1, PointerDeviceKind.trackpad);
+    await tester.sendEventToBinding(
+      trackpad.panZoomStart(const Offset(200, 200)),
+    );
+    for (var dx = -10.0; dx >= -80; dx -= 10) {
+      await tester.sendEventToBinding(
+        trackpad.panZoomUpdate(const Offset(200, 200), pan: Offset(dx, 0)),
+      );
+    }
+    await tester.pump();
+    expect(state.scale, 2.5);
+    expect(state.offset.dx, lessThan(before.dx - 40));
+    expect(state.offset.dy, closeTo(before.dy, 0.01));
+    await tester.sendEventToBinding(trackpad.panZoomEnd());
+    await tester.pumpAndSettle();
+    expect(state.scale, 2.5);
+  });
+
   testWidgets('a fling while zoomed keeps moving and stops at the edge', (
     tester,
   ) async {
