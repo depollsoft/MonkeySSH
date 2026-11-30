@@ -6,6 +6,7 @@ import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
+import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
@@ -481,6 +482,79 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         await _pump();
 
         expect(notifications.calls, isEmpty);
+      },
+    );
+
+    test(
+      'a turn finishes when the subagents still working after it stop',
+      () async {
+        final key = fakeAcpKey();
+        final initial = fakeAcpSession(
+          key: key,
+          promptStatus: AcpPromptStatus.streaming,
+        );
+        final fakeManager = FakeAcpSessionManager(sessions: [initial]);
+        final notifications = _RecordingAcpNotificationService();
+        final testLifecycle = AcpLifecycleService(
+          sessionManager: fakeManager,
+          hasActiveSshSession: (_) => true,
+          notificationService: notifications,
+          diagnostics: const NoopDiagnosticsLogger(),
+        )..start();
+        addTearDown(testLifecycle.dispose);
+        addTearDown(fakeManager.dispose);
+        addTearDown(notifications.dispose);
+        Future<void> emit(AcpSessionState session) async {
+          fakeManager.emit(AcpSessionManagerState(sessions: [session]));
+          await _pump();
+        }
+
+        AcpSessionState ended(
+          String childStatus, {
+          AcpStopReason stopReason = AcpStopReason.endTurn,
+        }) => initial.copyWith(
+          promptStatus: AcpPromptStatus.idle,
+          lastStopReason: stopReason,
+          childStates: {
+            'child-1': (
+              status: childStatus,
+              title: null,
+              description: null,
+              canCancel: false,
+              stopping: false,
+            ),
+          },
+        );
+
+        await _pump();
+        await testLifecycle.handleBackground();
+        // The prompt returns while a subagent still runs.
+        await emit(ended('running'));
+        await emit(ended('requires_action'));
+        expect(notifications.calls, isEmpty);
+        await emit(ended('idle'));
+        expect(notifications.calls.map((call) => call.title), [
+          'Copilot CLI finished',
+        ]);
+        await emit(ended('idle'));
+        expect(notifications.calls, hasLength(1));
+
+        // A dropped connection forgets the subagents; nothing finished.
+        await emit(initial.copyWith(promptStatus: AcpPromptStatus.streaming));
+        await emit(ended('running'));
+        await emit(
+          ended('running').copyWith(
+            status: AcpConnectionStatus.reconnecting,
+            childStates: const {},
+          ),
+        );
+        expect(notifications.calls, hasLength(1));
+
+        // Neither does a turn the user cancelled.
+        await emit(initial.copyWith(promptStatus: AcpPromptStatus.cancelling));
+        await emit(ended('running', stopReason: AcpStopReason.cancelled));
+        await emit(ended('idle', stopReason: AcpStopReason.cancelled));
+        expect(notifications.calls, hasLength(1));
       },
     );
 

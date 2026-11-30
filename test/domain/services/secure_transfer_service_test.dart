@@ -2533,6 +2533,25 @@ void main() {
       expect(await settings.getString(draftKey), '{"text":"private draft"}');
       expect(await settings.getString(SettingKeys.themeMode), 'light');
     });
+
+    test('saved model provider settings stay on this device', () async {
+      final settings = SettingsService(db);
+      const providersKey = '${SettingKeys.acpModelProvidersPrefix}[1,"p"]';
+      await settings.setString(providersKey, '[{"providerId":"main"}]');
+
+      final data = await transferService.createMigrationData();
+      final exported = data['settings'] as Map<String, dynamic>;
+      expect(exported, isNot(contains(providersKey)));
+
+      const importedKey = '${SettingKeys.acpModelProvidersPrefix}[2,"p"]';
+      await transferService.importMigrationData(
+        data: {
+          'settings': {importedKey: '[{"providerId":"main"}]'},
+        },
+        mode: MigrationImportMode.merge,
+      );
+      expect(await settings.getString(importedKey), isNull);
+    });
   });
 }
 

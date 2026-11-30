@@ -1,0 +1,135 @@
+import 'package:collection/collection.dart';
+import 'package:flutter/foundation.dart';
+
+import 'acp_updates.dart';
+
+/// One session cursor the agent announced (unstable `cursor_update`).
+///
+/// A cursor names a position in the root session's timeline. Its [anchor] is
+/// fixed after the first update that carries one; [canFork] follows the
+/// latest `capabilities` patch.
+@immutable
+final class AcpSessionCursor {
+  /// Creates a cursor.
+  const AcpSessionCursor({
+    required this.cursorId,
+    this.anchor,
+    this.canFork = false,
+  });
+
+  /// Agent-owned opaque id. Never parsed or built by this client.
+  final String cursorId;
+
+  /// Where the cursor sits, or `null` when no update has placed it yet.
+  final AcpCursorAnchor? anchor;
+
+  /// Whether `session/fork` currently accepts this cursor.
+  final bool canFork;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpSessionCursor &&
+          cursorId == other.cursorId &&
+          canFork == other.canFork &&
+          anchor?.type == other.anchor?.type &&
+          anchor?.entityId == other.anchor?.entityId &&
+          anchor?.position == other.anchor?.position;
+
+  @override
+  int get hashCode => Object.hash(
+    cursorId,
+    canFork,
+    anchor?.type,
+    anchor?.entityId,
+    anchor?.position,
+  );
+}
+
+/// Immutable snapshot of a root session's cursors, in first-seen order.
+@immutable
+final class AcpSessionCursors {
+  const AcpSessionCursors._(this._byId);
+
+  /// A session with no cursors.
+  const AcpSessionCursors.empty() : _byId = const {};
+
+  final Map<String, AcpSessionCursor> _byId;
+
+  /// The cursor with [cursorId], if this session announced it.
+  AcpSessionCursor? operator [](String cursorId) => _byId[cursorId];
+
+  /// Every tracked cursor, oldest announcement first.
+  Iterable<AcpSessionCursor> get values => _byId.values;
+
+  /// Number of tracked cursors.
+  int get length => _byId.length;
+
+  /// Whether no cursor is tracked.
+  bool get isEmpty => _byId.isEmpty;
+
+  /// Whether [cursorId] was announced and currently grants `session/fork`.
+  bool canFork(String cursorId) => _byId[cursorId]?.canFork ?? false;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpSessionCursors &&
+          const MapEquality<String, AcpSessionCursor>().equals(
+            _byId,
+            other._byId,
+          );
+
+  @override
+  int get hashCode => const MapEquality<String, AcpSessionCursor>().hash(_byId);
+}
+
+/// Applies `cursor_update` upserts for one root session, bounded in size.
+///
+/// The first update for a cursor id creates it with no capabilities, then
+/// applies the update. The anchor is kept from the first update that carries
+/// one and never moves. `capabilities` is a patch: omitted keeps the stored
+/// value, `null` clears it, and an object replaces it. Past [maxCursors], the
+/// cursor announced first is dropped, like the timeline drops its oldest
+/// entries.
+final class AcpSessionCursorTracker {
+  /// Creates an empty tracker.
+  AcpSessionCursorTracker({this.maxCursors = defaultMaxCursors})
+    : assert(maxCursors > 0);
+
+  /// Default bound: a little more than one cursor per retained timeline entry.
+  static const defaultMaxCursors = 512;
+
+  /// Most cursors held at once.
+  final int maxCursors;
+
+  // Insertion-ordered, so the cursor announced first is evicted first.
+  final _cursors = <String, AcpSessionCursor>{};
+  AcpSessionCursors? _snapshot;
+
+  /// Applies [update] and reports whether the tracked cursors changed.
+  bool apply(AcpCursorUpdate update) {
+    final id = update.cursorId;
+    if (id.isEmpty) return false;
+    final previous = _cursors[id];
+    final next = AcpSessionCursor(
+      cursorId: id,
+      anchor: previous?.anchor ?? update.anchor,
+      canFork: update.hasCapabilities
+          ? update.canFork
+          : previous?.canFork ?? false,
+    );
+    if (previous == next) return false;
+    if (previous == null && _cursors.length >= maxCursors) {
+      _cursors.remove(_cursors.keys.first);
+    }
+    _cursors[id] = next;
+    _snapshot = null;
+    return true;
+  }
+
+  /// The current cursors, rebuilt only after a change.
+  AcpSessionCursors snapshot() => _snapshot ??= _cursors.isEmpty
+      ? const AcpSessionCursors.empty()
+      : AcpSessionCursors._(Map.unmodifiable(_cursors));
+}

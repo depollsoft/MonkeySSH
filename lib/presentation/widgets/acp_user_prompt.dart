@@ -8,6 +8,7 @@ import 'acp_chat_typography.dart';
 import 'acp_inline_image.dart';
 import 'acp_path_text.dart';
 import 'acp_resource_chip.dart';
+import 'acp_trailing_corner.dart';
 
 /// Renders a user prompt, preserving the order of its content parts.
 ///
@@ -31,6 +32,8 @@ class AcpUserPromptView extends StatelessWidget {
     this.parts,
     this.segmentIndex,
     this.segmentCount,
+    this.trailing,
+    this.trailingActions,
   });
 
   /// The prompt entry to render.
@@ -71,6 +74,13 @@ class AcpUserPromptView extends StatelessWidget {
 
   /// Total virtual segment count, when this prompt is split.
   final int? segmentCount;
+
+  /// Shown in the bubble's bottom-trailing corner, on its last line when
+  /// there is room: the prompt's time, which opens its actions.
+  final Widget? trailing;
+
+  /// The prompt's actions, shown beside [trailing] while it is open.
+  final Widget? trailingActions;
 
   /// Inset of the card's content from its border.
   static const double _inset = 14;
@@ -275,15 +285,19 @@ class AcpUserPromptView extends StatelessWidget {
                 _inset,
                 isLastSegment ? _inset : FluttyTheme.spacingSm,
               ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  for (var i = 0; i < visibleParts.length; i++) ...[
-                    if (i > 0) const SizedBox(height: FluttyTheme.spacingSm),
-                    _buildPart(context, visibleParts[i]),
+              child: AcpTrailingCorner(
+                corner: trailing,
+                actions: trailingActions,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (var i = 0; i < visibleParts.length; i++) ...[
+                      if (i > 0) const SizedBox(height: FluttyTheme.spacingSm),
+                      _buildPart(context, visibleParts[i]),
+                    ],
                   ],
-                ],
+                ),
               ),
             ),
           ],

@@ -25,6 +25,8 @@ sealed class AcpSessionUpdate implements AcpExtensible {
     'plan_update' ||
     'plan_removed' => AcpActivityUpdate(json),
     'plan' => AcpPlanUpdate.fromJson(json),
+    'prompt_suggestions_update' => AcpPromptSuggestionsUpdate.fromJson(json),
+    'cursor_update' => AcpCursorUpdate.fromJson(json),
     'available_commands_update' => AcpAvailableCommandsUpdate.fromJson(json),
     'current_mode_update' => AcpCurrentModeUpdate.fromJson(json),
     'current_model_update' => AcpCurrentModelUpdate.fromJson(json),
@@ -60,6 +62,207 @@ final class AcpNoticeUpdate extends AcpSessionUpdate {
   String get kind => 'notice';
   @override
   final AcpJsonMap meta;
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// One prompt the agent predicts the user will send next.
+final class AcpPromptSuggestion implements AcpExtensible {
+  /// Creates a prompt suggestion.
+  const AcpPromptSuggestion({
+    required this.prompt,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a suggestion; returns `null` when it carries no usable content.
+  ///
+  /// Agents may only send `text` and `resource_link` blocks to a client that
+  /// advertised `session.promptSuggestions: {}`. A suggestion with any other
+  /// block is skipped whole, since dropping a block changes what the prompt
+  /// asks for, and so is one whose only content is blank text.
+  static AcpPromptSuggestion? tryFromJson(AcpJsonMap json) {
+    final blocks = AcpJson.objectList(json['prompt'], AcpContentBlock.fromJson);
+    if (blocks.isEmpty ||
+        blocks.any(
+          (block) =>
+              block is! AcpTextContent && block is! AcpResourceLinkContent,
+        ) ||
+        blocks.every(
+          (block) => block is AcpTextContent && block.text.trim().isEmpty,
+        )) {
+      return null;
+    }
+    return AcpPromptSuggestion(
+      prompt: List<AcpContentBlock>.unmodifiable(blocks),
+      meta: AcpJson.meta(json),
+      extensions: AcpJson.extensions(json, const ['prompt']),
+    );
+  }
+
+  /// Prompt content, sendable unchanged as `session/prompt` content.
+  final List<AcpContentBlock> prompt;
+
+  /// Plain text of the suggestion, for display.
+  String get text => [
+    for (final block in prompt)
+      if (block case AcpTextContent(:final text)) text,
+  ].join();
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// Replaces the session's prompt suggestions (unstable).
+///
+/// An empty list withdraws every suggestion currently offered.
+final class AcpPromptSuggestionsUpdate extends AcpSessionUpdate {
+  /// Creates a prompt-suggestions update.
+  const AcpPromptSuggestionsUpdate({
+    required this.suggestions,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a prompt-suggestions update, ordered most likely first.
+  factory AcpPromptSuggestionsUpdate.fromJson(AcpJsonMap json) =>
+      AcpPromptSuggestionsUpdate(
+        suggestions: List<AcpPromptSuggestion>.unmodifiable([
+          for (final item in AcpJson.listField(json, 'suggestions') ?? const [])
+            if (AcpJson.object(item) case final AcpJsonMap object)
+              ?AcpPromptSuggestion.tryFromJson(object),
+        ]),
+        meta: AcpJson.meta(json),
+        extensions: AcpJson.extensions(json, const [
+          'sessionUpdate',
+          'suggestions',
+        ]),
+      );
+
+  /// Current suggestions, most likely first.
+  final List<AcpPromptSuggestion> suggestions;
+
+  @override
+  String get kind => 'prompt_suggestions_update';
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// Where a session cursor sits relative to a timeline entity (unstable).
+final class AcpCursorAnchor {
+  /// Creates a cursor anchor.
+  const AcpCursorAnchor({
+    required this.type,
+    required this.entityId,
+    required this.position,
+  });
+
+  /// Parses an anchor; returns `null` when it names no entity.
+  ///
+  /// `user_message`, `agent_message`, `agent_thought` and `session_message`
+  /// anchors name a `messageId`, `tool_call` a `toolCallId`, and
+  /// `compaction` a `compactionId`. Unknown anchor types keep whichever of
+  /// those ids they carry.
+  static AcpCursorAnchor? tryFromJson(AcpJsonMap json) {
+    final type = AcpJson.string(json, 'type');
+    if (type == null || type.isEmpty) return null;
+    final entityId = switch (type) {
+      'tool_call' => AcpJson.identifier(json, 'toolCallId'),
+      'compaction' => AcpJson.identifier(json, 'compactionId'),
+      'user_message' ||
+      'agent_message' ||
+      'agent_thought' ||
+      'session_message' => AcpJson.identifier(json, 'messageId'),
+      _ =>
+        AcpJson.identifier(json, 'messageId') ??
+            AcpJson.identifier(json, 'toolCallId') ??
+            AcpJson.identifier(json, 'compactionId'),
+    };
+    if (entityId == null || entityId.isEmpty) return null;
+    return AcpCursorAnchor(
+      type: type,
+      entityId: entityId,
+      // Kept verbatim: a missing or unknown side cannot be placed.
+      position: AcpJson.string(json, 'position') ?? '',
+    );
+  }
+
+  /// Anchor discriminator, for example `user_message` or `tool_call`.
+  final String type;
+
+  /// The message, tool call or compaction id the cursor is anchored to.
+  final String entityId;
+
+  /// `before` or `after` the entity; future values are kept verbatim, and
+  /// a missing one is empty.
+  final String position;
+
+  /// Whether the history before the cursor includes the anchored entity.
+  bool get isAfter => position == 'after';
+}
+
+/// A session cursor upsert (unstable `cursor_update`).
+///
+/// The first update for a cursor carries its anchor, which never changes.
+/// `capabilities` has patch semantics: [hasCapabilities] is false when the
+/// field was omitted (leave the stored value), and true with [canFork] false
+/// when it was `null` (clear) or an object without `fork`.
+final class AcpCursorUpdate extends AcpSessionUpdate {
+  /// Creates a cursor update.
+  const AcpCursorUpdate({
+    required this.cursorId,
+    this.anchor,
+    this.hasCapabilities = false,
+    this.canFork = false,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a cursor update.
+  factory AcpCursorUpdate.fromJson(AcpJsonMap json) {
+    final anchor = AcpJson.objectField(json, 'anchor');
+    final capabilities = AcpJson.objectField(json, 'capabilities');
+    final fork = capabilities?['fork'];
+    return AcpCursorUpdate(
+      cursorId: AcpJson.identifier(json, 'cursorId') ?? '',
+      anchor: anchor == null ? null : AcpCursorAnchor.tryFromJson(anchor),
+      hasCapabilities: json.containsKey('capabilities'),
+      canFork: fork != null && fork != false,
+      meta: AcpJson.meta(json),
+      extensions: AcpJson.extensions(json, const [
+        'sessionUpdate',
+        'cursorId',
+        'anchor',
+        'capabilities',
+      ]),
+    );
+  }
+
+  /// Agent-owned cursor id, unique within the session.
+  final String cursorId;
+
+  /// Anchor, required on the first update for [cursorId].
+  final AcpCursorAnchor? anchor;
+
+  /// Whether this update replaces the cursor's capabilities.
+  final bool hasCapabilities;
+
+  /// Whether `session/fork` accepts this cursor, when [hasCapabilities].
+  final bool canFork;
+
+  @override
+  String get kind => 'cursor_update';
+
+  @override
+  final AcpJsonMap meta;
+
   @override
   final AcpJsonMap extensions;
 }
@@ -330,6 +533,9 @@ sealed class AcpToolContent implements AcpExtensible {
         'resource_link' => AcpToolContentBlock.fromJson(json),
         'diff' => AcpToolDiff.fromJson(json),
         'terminal' => AcpToolTerminal.fromJson(json),
+        'session'
+            when AcpJson.identifier(json, 'sessionId')?.isNotEmpty ?? false =>
+          AcpToolSessionReference.fromJson(json),
         _ => AcpUnknownToolContent.fromJson(json),
       };
 
@@ -438,6 +644,37 @@ final class AcpToolTerminal extends AcpToolContent {
 
   /// Client terminal identifier.
   final String terminalId;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// A display-only link from a tool call to a session it operates on, such as
+/// a subagent it launched, messages or waits on. It grants no controls.
+final class AcpToolSessionReference extends AcpToolContent {
+  /// Creates a session reference.
+  const AcpToolSessionReference({
+    required this.sessionId,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a session reference.
+  factory AcpToolSessionReference.fromJson(AcpJsonMap json) =>
+      AcpToolSessionReference(
+        sessionId: AcpJson.identifier(json, 'sessionId') ?? '',
+        meta: AcpJson.meta(json),
+        extensions: AcpJson.extensions(json, const ['type', 'sessionId']),
+      );
+
+  @override
+  String get type => 'session';
+
+  /// The referenced session.
+  final String sessionId;
 
   @override
   final AcpJsonMap meta;

@@ -1479,6 +1479,35 @@ touch "$HOME/installed"
     );
   });
 
+  test('reads working subagents, none from a helper that omits them', () async {
+    final client = MockSshClient();
+    when(() => client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((_) async {
+          final channel = _TestChannel();
+          scheduleMicrotask(() async {
+            channel.addText(
+              _frame({
+                'version': 1,
+                'type': 'list',
+                'bridges': [
+                  {..._metadata(id: 'a' * 32), 'activeSubagentCount': 2},
+                  _metadata(id: 'b' * 32),
+                  {..._metadata(id: 'c' * 32), 'activeSubagentCount': -1},
+                ],
+              }),
+            );
+            await channel.remoteClose();
+          });
+          return channel.session;
+        });
+    final bridges = await _bridgeService().list(_sshSession(client));
+
+    expect(
+      [for (final bridge in bridges) bridge.activeSubagentCount],
+      [2, 0, 0],
+    );
+  });
+
   test(
     'refuses custom agent arguments Windows would not pass exactly',
     () async {

@@ -84,6 +84,8 @@ final class AcpClientCapabilities implements AcpExtensible {
     this.fileSystem,
     this.terminal = false,
     this.sessionActivity = false,
+    this.promptSuggestions = false,
+    this.cursors = false,
     this.booleanConfigOptions = true,
     this.terminalAuth = false,
     this.elicitationForm = false,
@@ -100,6 +102,13 @@ final class AcpClientCapabilities implements AcpExtensible {
 
   /// Whether the attached session manager handles v1 activity updates.
   final bool sessionActivity;
+
+  /// Whether `prompt_suggestions_update` is shown to the user
+  /// (unstable `session.promptSuggestions`, text and resource links only).
+  final bool promptSuggestions;
+
+  /// Whether `cursor_update` is tracked (unstable `session.cursors`).
+  final bool cursors;
 
   /// Whether boolean session configuration options are supported.
   final bool booleanConfigOptions;
@@ -126,10 +135,12 @@ final class AcpClientCapabilities implements AcpExtensible {
     'terminal': terminal,
     if (sessionActivity) 'plan': const <String, Object?>{},
     if (sessionActivity) 'subagents': const <String, Object?>{},
-    if (booleanConfigOptions || sessionActivity)
+    if (booleanConfigOptions || sessionActivity || promptSuggestions || cursors)
       'session': <String, Object?>{
         if (sessionActivity) 'notices': const <String, Object?>{},
         if (sessionActivity) 'compaction': const <String, Object?>{},
+        if (promptSuggestions) 'promptSuggestions': const <String, Object?>{},
+        if (cursors) 'cursors': const <String, Object?>{},
         if (booleanConfigOptions)
           'configOptions': <String, Object?>{
             'boolean': const <String, Object?>{},
@@ -200,6 +211,9 @@ final class AcpSessionCapabilities implements AcpExtensible {
     this.fork = false,
     this.resume = false,
     this.close = false,
+    this.title = false,
+    this.options = false,
+    this.status = false,
     this.meta = const <String, Object?>{},
     this.extensions = const <String, Object?>{},
   });
@@ -217,6 +231,9 @@ final class AcpSessionCapabilities implements AcpExtensible {
         fork: _supportsCapability(json, 'fork'),
         resume: _supportsCapability(json, 'resume'),
         close: _supportsCapability(json, 'close'),
+        title: _supportsCapability(json, 'title'),
+        options: _supportsCapability(json, 'options'),
+        status: _supportsCapability(json, 'status'),
         meta: AcpJson.meta(json),
         extensions: AcpJson.extensions(json, const [
           'list',
@@ -226,6 +243,9 @@ final class AcpSessionCapabilities implements AcpExtensible {
           'fork',
           'resume',
           'close',
+          'title',
+          'options',
+          'status',
         ]),
       );
 
@@ -249,6 +269,15 @@ final class AcpSessionCapabilities implements AcpExtensible {
 
   /// Whether `session/close` is supported.
   final bool close;
+
+  /// Whether the unstable `session/set_title` operation is supported.
+  final bool title;
+
+  /// Whether the unstable `session/options` operation is supported.
+  final bool options;
+
+  /// Whether the unstable `session/status` operation is supported.
+  final bool status;
 
   @override
   final AcpJsonMap meta;
@@ -293,6 +322,7 @@ final class AcpAuthCapabilities implements AcpExtensible {
   /// Creates authentication capabilities.
   const AcpAuthCapabilities({
     this.logout = false,
+    this.status = false,
     this.meta = const <String, Object?>{},
     this.extensions = const <String, Object?>{},
   });
@@ -300,12 +330,16 @@ final class AcpAuthCapabilities implements AcpExtensible {
   /// Parses authentication capabilities.
   factory AcpAuthCapabilities.fromJson(AcpJsonMap json) => AcpAuthCapabilities(
     logout: _supportsCapability(json, 'logout'),
+    status: _supportsCapability(json, 'status'),
     meta: AcpJson.meta(json),
-    extensions: AcpJson.extensions(json, const ['logout']),
+    extensions: AcpJson.extensions(json, const ['logout', 'status']),
   );
 
   /// Whether `logout` is supported.
   final bool logout;
+
+  /// Whether the unstable `auth/status` method is supported.
+  final bool status;
 
   @override
   final AcpJsonMap meta;
@@ -323,6 +357,7 @@ final class AcpAgentCapabilities implements AcpExtensible {
     this.mcp = const AcpMcpCapabilities(),
     this.session = const AcpSessionCapabilities(),
     this.auth = const AcpAuthCapabilities(),
+    this.providers = false,
     this.meta = const <String, Object?>{},
     this.extensions = const <String, Object?>{},
   });
@@ -347,6 +382,7 @@ final class AcpAgentCapabilities implements AcpExtensible {
       auth: auth == null
           ? const AcpAuthCapabilities()
           : AcpAuthCapabilities.fromJson(auth),
+      providers: _supportsCapability(json, 'providers'),
       meta: AcpJson.meta(json),
       extensions: AcpJson.extensions(json, const [
         'loadSession',
@@ -354,6 +390,7 @@ final class AcpAgentCapabilities implements AcpExtensible {
         'mcpCapabilities',
         'sessionCapabilities',
         'auth',
+        'providers',
       ]),
     );
   }
@@ -372,6 +409,9 @@ final class AcpAgentCapabilities implements AcpExtensible {
 
   /// Supported authentication operations.
   final AcpAuthCapabilities auth;
+
+  /// Whether the unstable `providers/*` methods are supported.
+  final bool providers;
 
   @override
   final AcpJsonMap meta;
@@ -1200,6 +1240,248 @@ final class AcpSessionListResult implements AcpExtensible {
 
   /// Opaque cursor for the next page.
   final String? nextCursor;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// Forward-compatible `auth/status` state (unstable).
+extension type const AcpAuthState(String value) {
+  /// The agent holds credentials and can start sessions.
+  static const authenticated = AcpAuthState('authenticated');
+
+  /// The user must sign in before sessions can start.
+  static const unauthenticated = AcpAuthState('unauthenticated');
+
+  /// The agent needs no sign-in.
+  static const notRequired = AcpAuthState('not_required');
+
+  /// The agent cannot tell. Unrecognized values are treated as this.
+  static const unknown = AcpAuthState('unknown');
+
+  /// Normalizes a wire value; unrecognized states become [unknown].
+  static AcpAuthState fromWire(String? value) => switch (value) {
+    'authenticated' => authenticated,
+    'unauthenticated' => unauthenticated,
+    'not_required' => notRequired,
+    _ => unknown,
+  };
+}
+
+/// An account an agent reports for display in `auth/status`.
+///
+/// Names and email addresses are user data: show them, never log them.
+final class AcpAuthAccount implements AcpExtensible {
+  /// Creates an account summary.
+  const AcpAuthAccount({
+    required this.label,
+    this.description,
+    this.active,
+    this.name,
+    this.email,
+    this.organization,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses an account summary.
+  factory AcpAuthAccount.fromJson(AcpJsonMap json) => AcpAuthAccount(
+    label: AcpJson.string(json, 'label') ?? '',
+    description: AcpJson.string(json, 'description'),
+    active: AcpJson.boolean(json, 'active'),
+    name: AcpJson.string(json, 'name'),
+    email: AcpJson.string(json, 'email'),
+    organization: AcpJson.string(json, 'organization'),
+    meta: AcpJson.meta(json),
+    extensions: AcpJson.extensions(json, const [
+      'label',
+      'description',
+      'active',
+      'name',
+      'email',
+      'organization',
+    ]),
+  );
+
+  /// Display label, for example the provider or account kind.
+  final String label;
+
+  /// Short text shown with [label], such as the credential source.
+  final String? description;
+
+  /// Whether this account is in effect, when the agent says.
+  final bool? active;
+
+  /// Account holder name.
+  final String? name;
+
+  /// Account email.
+  final String? email;
+
+  /// Organization the account belongs to.
+  final String? organization;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// Result of `auth/status` and payload of `auth/status_update` (unstable).
+final class AcpAuthStatus implements AcpExtensible {
+  /// Creates an auth status.
+  const AcpAuthStatus({
+    required this.state,
+    this.accounts = const <AcpAuthAccount>[],
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses an auth status.
+  factory AcpAuthStatus.fromJson(AcpJsonMap json) => AcpAuthStatus(
+    state: AcpAuthState.fromWire(AcpJson.string(json, 'state')),
+    accounts: List<AcpAuthAccount>.unmodifiable([
+      for (final account in AcpJson.objectList(
+        json['accounts'],
+        AcpAuthAccount.fromJson,
+      ))
+        if (account.label.isNotEmpty) account,
+    ]),
+    meta: AcpJson.meta(json),
+    extensions: AcpJson.extensions(json, const ['state', 'accounts']),
+  );
+
+  /// Whether sessions can start without signing in.
+  final AcpAuthState state;
+
+  /// Configured accounts, for display only.
+  final List<AcpAuthAccount> accounts;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// Whether the agent holds a session in memory (unstable `session/status`).
+extension type const AcpSessionStatus(String value) {
+  /// The session is loaded in the agent process.
+  static const open = AcpSessionStatus('open');
+
+  /// The session is stored but not loaded.
+  static const saved = AcpSessionStatus('saved');
+
+  /// Normalizes a wire value; the spec requires unknown values to mean saved.
+  static AcpSessionStatus fromWire(String? value) =>
+      value == 'open' ? open : saved;
+}
+
+/// Options a session would start with (unstable `session/options`).
+///
+/// A snapshot: the session setup response is authoritative.
+final class AcpSessionOptions implements AcpExtensible {
+  /// Creates session options.
+  const AcpSessionOptions({
+    this.modes,
+    this.configOptions = const <AcpSessionConfigOption>[],
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a `session/options` response.
+  factory AcpSessionOptions.fromJson(AcpJsonMap json) {
+    final modes = AcpJson.objectField(json, 'modes');
+    return AcpSessionOptions(
+      modes: modes == null ? null : AcpSessionModeState.fromJson(modes),
+      configOptions: AcpJson.objectList(
+        json['configOptions'],
+        AcpSessionConfigOption.fromJson,
+      ),
+      meta: AcpJson.meta(json),
+      extensions: AcpJson.extensions(json, const ['modes', 'configOptions']),
+    );
+  }
+
+  /// Mode state a new session would start with.
+  final AcpSessionModeState? modes;
+
+  /// Config options a new session would start with.
+  final List<AcpSessionConfigOption> configOptions;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// Where an agent currently sends one provider's LLM requests (unstable).
+final class AcpProviderConfig {
+  /// Creates a provider routing summary.
+  const AcpProviderConfig({required this.apiType, required this.baseUrl});
+
+  /// API protocol, for example `anthropic` or `openai`.
+  final String apiType;
+
+  /// Base URL requests go to.
+  final String baseUrl;
+}
+
+/// One configurable LLM provider from `providers/list` (unstable).
+///
+/// `providers/list` never returns headers, so secrets stay client-side.
+final class AcpProviderInfo implements AcpExtensible {
+  /// Creates provider information.
+  const AcpProviderInfo({
+    required this.providerId,
+    this.supported = const <String>[],
+    this.required = false,
+    this.current,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses provider information.
+  factory AcpProviderInfo.fromJson(AcpJsonMap json) {
+    final current = AcpJson.objectField(json, 'current');
+    final apiType = current == null ? null : AcpJson.string(current, 'apiType');
+    final baseUrl = current == null ? null : AcpJson.string(current, 'baseUrl');
+    return AcpProviderInfo(
+      providerId: AcpJson.identifier(json, 'providerId') ?? '',
+      supported: List<String>.unmodifiable(AcpJson.strings(json['supported'])),
+      required: AcpJson.boolean(json, 'required') ?? false,
+      current: apiType == null || baseUrl == null
+          ? null
+          : AcpProviderConfig(apiType: apiType, baseUrl: baseUrl),
+      meta: AcpJson.meta(json),
+      extensions: AcpJson.extensions(json, const [
+        'providerId',
+        'supported',
+        'required',
+        'current',
+      ]),
+    );
+  }
+
+  /// Provider id used by `providers/set` and `providers/disable`.
+  final String providerId;
+
+  /// API protocols this provider accepts.
+  final List<String> supported;
+
+  /// Whether the provider cannot be disabled.
+  final bool required;
+
+  /// Current routing, or `null` when the provider is disabled.
+  final AcpProviderConfig? current;
+
+  /// Whether the provider is turned off.
+  bool get disabled => current == null;
 
   @override
   final AcpJsonMap meta;

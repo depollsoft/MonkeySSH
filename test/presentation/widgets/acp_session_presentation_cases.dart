@@ -183,6 +183,74 @@ void registerPresentationWidgetsAcpSessionPresentationTests() {
         );
       });
 
+      test('an ended turn keeps running while its subagents work', () {
+        AcpSessionState withChild(String status) => fakeAcpSession().copyWith(
+          childStates: {
+            'child-1': (
+              status: status,
+              title: 'Explore',
+              description: null,
+              canCancel: false,
+              stopping: false,
+            ),
+          },
+        );
+        for (final status in ['running', 'requires_action']) {
+          final mux = acpSessionMuxStatusDisplay(withChild(status));
+          expect(mux.label, 'running');
+          expect(mux.tone, AcpStatusTone.active);
+          expect(mux.isReady, isFalse);
+          final activity = acpSessionActivityDisplay(withChild(status));
+          expect(activity.label, 'working');
+          expect(activity.indeterminate, isTrue);
+          expect(activity.isReady, isFalse);
+        }
+        for (final status in ['idle', 'unknown']) {
+          expect(
+            acpSessionMuxStatusDisplay(withChild(status)).label,
+            'waiting',
+          );
+          expect(acpSessionActivityDisplay(withChild(status)).isReady, isTrue);
+        }
+        expect(
+          AcpActivitySnapshot.fromSession(withChild('running')),
+          isNot(AcpActivitySnapshot.fromSession(withChild('idle'))),
+        );
+      });
+
+      test('a subagent permission request waits on the user', () {
+        // A child blocked on a permission reports requires_action and asks
+        // with its own session id; the request lands in the parent's
+        // pending permissions.
+        final session =
+            fakeAcpSession(
+              pendingPermissions: [
+                AcpPendingPermission(
+                  requestKey: 'perm-1',
+                  sessionId: 'child-1',
+                  toolCallId: 'child-1:t1',
+                  options: const [],
+                  requestedAt: DateTime(2026),
+                ),
+              ],
+            ).copyWith(
+              childStates: {
+                'child-1': (
+                  status: 'requires_action',
+                  title: null,
+                  description: null,
+                  canCancel: false,
+                  stopping: false,
+                ),
+              },
+            );
+        final mux = acpSessionMuxStatusDisplay(session);
+        expect(mux.label, 'waiting');
+        expect(mux.needsInput, isTrue);
+        expect(mux.tone, AcpStatusTone.error);
+        expect(acpSessionActivityDisplay(session).needsInput, isTrue);
+      });
+
       test('projects indeterminate and determinate terminal progress', () {
         final indeterminate = acpActivityTerminalProgress(
           acpSessionActivityDisplay(

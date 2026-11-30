@@ -257,7 +257,8 @@ class SecureTransferService {
   static bool _isDeviceLocalSetting(String key) =>
       _deviceLocalSettingsKeys.contains(key) ||
       SettingKeys.isAcpComposerDraft(key) ||
-      key.startsWith(SettingKeys.acpWorkspaceInstructionsPrefix);
+      key.startsWith(SettingKeys.acpWorkspaceInstructionsPrefix) ||
+      key.startsWith(SettingKeys.acpModelProvidersPrefix);
 
   /// Where payloads from before per-host notification settings kept the
   /// hosts whose push was off, by host id. It now lives on each host row.
