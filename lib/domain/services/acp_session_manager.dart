@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/acp_authentication.dart';
+import '../models/acp_background_work.dart';
 import '../models/acp_client_capabilities.dart' as cap;
 import '../models/acp_content.dart';
 import '../models/acp_elicitation.dart';
@@ -25,6 +26,7 @@ import '../models/acp_updates.dart';
 import '../models/acp_writer_lease.dart';
 import '../models/mcp_ui.dart';
 import '../models/monkeymux_acp_bridge.dart';
+import 'acp_background_work_tracker.dart';
 import 'acp_bridge_connector.dart';
 import 'acp_client.dart';
 import 'acp_client_capability_service.dart';
@@ -2591,6 +2593,15 @@ class _SessionController {
   final Duration _detachedTurnPollInterval;
 
   late AcpTimelineBuilder _timelineBuilder = AcpTimelineBuilder(clock: _clock);
+  late final AcpBackgroundWorkTracker _backgroundWork =
+      AcpBackgroundWorkTracker(
+        clock: _clock,
+        onExpired: () {
+          if (!_disposed) {
+            _update((s) => s.copyWith(backgroundWork: _backgroundWork.state));
+          }
+        },
+      );
   AcpTimelineBuilder? _loadingTimelineBuilder;
   final Queue<AcpSessionNotification> _pendingSessionUpdates =
       Queue<AcpSessionNotification>();
@@ -3792,6 +3803,19 @@ class _SessionController {
             !attachment.client.connection.isLoadingSession(_key.acpSessionId)) {
       _recordLiveTool(notification.sessionId, update);
     }
+    if (!notification.isReplay &&
+        !attachment.client.connection.isLoadingSession(_key.acpSessionId) &&
+        _backgroundWork.observe(
+          scope: _childScope(notification.sessionId),
+          sessionId: notification.sessionId,
+          update: notification.update,
+          promptOpen:
+              _promptActive ||
+              _detachedTurnInFlight ||
+              _state.promptStatus != AcpPromptStatus.idle,
+        )) {
+      _state = _state.copyWith(backgroundWork: _backgroundWork.state);
+    }
     _enqueueTimelineUpdate(notification);
   }
 
@@ -4400,6 +4424,14 @@ class _SessionController {
     }
   }
 
+  /// Applies the turn's output, then closes its reply: anything the agent
+  /// sends after the response is a turn it started on its own.
+  AcpTimeline _endPromptTurn() {
+    _applyReceivedSessionUpdates();
+    _backgroundWork.endAgentTurn();
+    return _timelineBuilder.closeOpenMessage();
+  }
+
   Future<void> _drainPromptQueue() async {
     if (_promptActive ||
         _detachedTurnInFlight ||
@@ -4429,8 +4461,10 @@ class _SessionController {
             );
         // A queued prompt's row may precede the tail of the previous turn.
         final outputAtDispatch = _rootOutputRevision;
+        _backgroundWork.endAgentTurn();
         _update(
           (s) => s.copyWith(
+            backgroundWork: _backgroundWork.state,
             promptStatus: AcpPromptStatus.streaming,
             clearLastStopReason: true,
             clearError: true,
@@ -4446,8 +4480,11 @@ class _SessionController {
             content: queued.content,
             onSent: () => sent = true,
           );
+          final endedTimeline = _endPromptTurn();
           _update(
             (s) => s.copyWith(
+              backgroundWork: _backgroundWork.state,
+              timeline: endedTimeline,
               promptStatus: AcpPromptStatus.idle,
               lastStopReason: result.stopReason,
               lastActivityAt: _clock(),
@@ -4491,8 +4528,11 @@ class _SessionController {
             // The prompt reached the agent and its turn was cancelled: end it
             // like a `cancelled` stop instead of rolling back as a failure.
             const result = AcpPromptResult(stopReason: AcpStopReason.cancelled);
+            final endedTimeline = _endPromptTurn();
             _update(
               (s) => s.copyWith(
+                backgroundWork: _backgroundWork.state,
+                timeline: endedTimeline,
                 promptStatus: AcpPromptStatus.idle,
                 lastStopReason: result.stopReason,
                 lastActivityAt: _clock(),
@@ -5188,6 +5228,7 @@ class _SessionController {
     _disposed = true;
     _recentPersistTimer?.cancel();
     _recentPersistTimer = null;
+    _backgroundWork.dispose();
     _stopDetachedTurnMonitor();
     while (_promptQueue.isNotEmpty) {
       final queued = _promptQueue.removeFirst();
@@ -5241,6 +5282,11 @@ class _SessionController {
             _state.status == AcpConnectionStatus.closed ||
             _state.status == AcpConnectionStatus.failed)) {
       _state = _state.copyWith(childStates: const {}, liveTools: const {});
+    }
+    // Only a ready, attached connection confirms background work.
+    if ((!_state.attached || _state.status != AcpConnectionStatus.ready) &&
+        _backgroundWork.reset()) {
+      _state = _state.copyWith(backgroundWork: AcpBackgroundWork.none);
     }
     // Rebuild under a new identity through the single copyWith path so no
     // field can ever be silently dropped when the key changes.

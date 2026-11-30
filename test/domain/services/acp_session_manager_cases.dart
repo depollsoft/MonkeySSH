@@ -9,6 +9,7 @@ import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
+import 'package:monkeyssh/domain/models/acp_background_work.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
@@ -30,6 +31,8 @@ import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/controllers/acp_turn_recovery.dart';
+
+import '../../helpers/acp_background_probe.dart';
 
 /// In-memory ACP agent that responds to a real [AcpClient] over NDJSON bytes
 /// and can push server-initiated notifications and permission requests.
@@ -5324,6 +5327,92 @@ void registerDomainServicesAcpSessionManagerTests() {
           isTrue,
         );
       });
+    });
+
+    group('background work', () {
+      test('output after a prompt response starts a new message and shows '
+          'the agent working until its cycle ends', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!..holdPrompts = true;
+        final prompt = manager.prompt(key, const [AcpTextContent('go')]);
+        await _pump();
+        server.pushUpdate(key.acpSessionId, probeAgentChunk('OK'));
+        await _pump();
+        server.completeNextPrompt();
+        await prompt;
+        expect(
+          manager.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.idle,
+        );
+
+        server.pushUpdate(
+          key.acpSessionId,
+          probeAgentChunk('Monitor event: tick-1'),
+        );
+        await _pump();
+        var session = manager.state.byKeyValue(key.value)!;
+        final replies = session.timeline.entries
+            .whereType<AcpMessageEntry>()
+            .where((entry) => entry.role == AcpMessageRole.agent)
+            .map((entry) => (entry.content.single as AcpTextContent).text);
+        expect(replies, ['OK', 'Monitor event: tick-1']);
+        expect(session.backgroundWork.agentTurn, isTrue);
+        expect(session.promptStatus, AcpPromptStatus.idle);
+
+        server.pushUpdate(key.acpSessionId, probeUsage(endsCycle: true));
+        await _pump();
+        session = manager.state.byKeyValue(key.value)!;
+        expect(session.backgroundWork.agentTurn, isFalse);
+      });
+
+      test('a background command stays live after its call completes, '
+          'until its terminal exits', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!;
+        for (final update in probeBackgroundBash()) {
+          server.pushUpdate(key.acpSessionId, update);
+        }
+        await _pump();
+        var session = manager.state.byKeyValue(key.value)!;
+        expect(session.liveTools, isEmpty);
+        expect(
+          session.backgroundWork.commands['toolu_bg']?.description,
+          'Sleep 20s then print a marker',
+        );
+        expect(session.backgroundWork.agentTurn, isTrue);
+
+        server.pushUpdate(key.acpSessionId, probeBackgroundBashExit());
+        await _pump();
+        session = manager.state.byKeyValue(key.value)!;
+        expect(session.backgroundWork.commands, isEmpty);
+
+        await manager.detachSession(key);
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork,
+          AcpBackgroundWork.none,
+        );
+      });
+
+      test(
+        'detaching forgets background work it can no longer confirm',
+        () async {
+          final key = await startCopilot();
+          final server = connector.servers[key.bridgeId]!;
+          for (final update in [...probeBackgroundBash(), ...probeMonitor()]) {
+            server.pushUpdate(key.acpSessionId, update);
+          }
+          await _pump();
+          final live = manager.state.byKeyValue(key.value)!.backgroundWork;
+          expect(live.commands, hasLength(1));
+          expect(live.watches, hasLength(1));
+
+          await manager.detachSession(key);
+          expect(
+            manager.state.byKeyValue(key.value)!.backgroundWork.isEmpty,
+            isTrue,
+          );
+        },
+      );
     });
   });
 }

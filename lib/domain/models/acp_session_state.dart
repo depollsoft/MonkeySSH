@@ -1,6 +1,7 @@
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 
+import 'acp_background_work.dart';
 import 'acp_elicitation.dart';
 import 'acp_protocol.dart';
 import 'acp_session_keys.dart';
@@ -351,6 +352,7 @@ final class AcpSessionState {
     this.notice,
     Map<String, AcpChildActivity> childStates = const {},
     Map<String, AcpLiveTool> liveTools = const {},
+    this.backgroundWork = AcpBackgroundWork.none,
     this.lastStopReason,
     this.steeringMessageId,
     this.promptStatus = AcpPromptStatus.idle,
@@ -447,6 +449,9 @@ final class AcpSessionState {
 
   /// Nonfinal tool statuses confirmed live, keyed by the scoped tool ID.
   final Map<String, AcpLiveTool> liveTools;
+
+  /// Background commands, watches and unprompted output confirmed live.
+  final AcpBackgroundWork backgroundWork;
 
   /// Latest usage/context update.
   final AcpUsageUpdate? usage;
@@ -585,6 +590,7 @@ final class AcpSessionState {
     bool clearNotice = false,
     Map<String, AcpChildActivity>? childStates,
     Map<String, AcpLiveTool>? liveTools,
+    AcpBackgroundWork? backgroundWork,
     AcpStopReason? lastStopReason,
     bool clearLastStopReason = false,
     AcpPromptStatus? promptStatus,
@@ -623,6 +629,7 @@ final class AcpSessionState {
     usage: usage ?? this.usage,
     childStates: childStates ?? this.childStates,
     liveTools: liveTools ?? this.liveTools,
+    backgroundWork: backgroundWork ?? this.backgroundWork,
     notice: clearNotice ? null : notice ?? this.notice,
     lastStopReason: clearLastStopReason
         ? null
@@ -668,6 +675,7 @@ final class AcpSessionState {
             liveTools,
             other.liveTools,
           ) &&
+          backgroundWork == other.backgroundWork &&
           usage == other.usage &&
           lastStopReason == other.lastStopReason &&
           promptStatus == other.promptStatus &&
@@ -734,6 +742,7 @@ final class AcpSessionState {
       notice,
       const MapEquality<String, AcpChildActivity>().hash(childStates),
       const MapEquality<String, AcpLiveTool>().hash(liveTools),
+      backgroundWork,
       const ListEquality<AcpAuthMethod>().hash(authMethods),
       const ListEquality<AcpSessionConfigOption>().hash(configOptions),
       const ListEquality<AcpAvailableCommand>().hash(availableCommands),

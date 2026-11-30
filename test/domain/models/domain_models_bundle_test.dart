@@ -1,5 +1,6 @@
 // ignore_for_file: public_member_api_docs
 
+import 'acp_background_work_cases.dart';
 import 'acp_custom_provider_cases.dart';
 import 'acp_elicitation_cases.dart';
 import 'acp_models_cases.dart';
@@ -22,6 +23,7 @@ import 'terminal_theme_cases.dart';
 import 'tmux_state_cases.dart';
 
 void main() {
+  registerDomainModelsAcpBackgroundWorkTests();
   registerDomainModelsAcpCustomProviderTests();
   registerDomainModelsAcpElicitationTests();
   registerDomainModelsAcpModelsTests();

@@ -1,6 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
 import 'acp_attachment_service_cases.dart';
+import 'acp_background_work_tracker_cases.dart';
 import 'acp_composer_draft_store_cases.dart';
 import 'acp_mcp_server_service_cases.dart';
 import 'acp_recent_sessions_service_cases.dart';
@@ -18,6 +19,7 @@ import 'synchronized_output_hold_cases.dart';
 
 void main() {
   registerDomainServicesAcpAttachmentServiceTests();
+  registerDomainServicesAcpBackgroundWorkTrackerTests();
   registerDomainServicesAcpComposerDraftStoreTests();
   registerDomainServicesAcpMcpServerServiceTests();
   registerDomainServicesAcpRecentSessionsServiceTests();

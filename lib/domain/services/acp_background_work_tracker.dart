@@ -1,0 +1,297 @@
+import 'dart:async';
+
+import '../models/acp_background_work.dart';
+import '../models/acp_json.dart';
+import '../models/acp_timeline.dart' show acpScopedToolId;
+import '../models/acp_updates.dart';
+
+/// Schedules [callback] after [delay]; replaceable in tests.
+typedef AcpBackgroundTimerFactory = Timer Function(
+  Duration delay,
+  void Function() callback,
+);
+
+/// Most tool calls followed at once; the oldest are forgotten first.
+const _maxTrackedCalls = 256;
+
+/// Most background commands or watches shown at once.
+const _maxLiveItems = 64;
+
+/// Follows the work an agent does outside its prompt turns, from live
+/// notifications only: background commands, watches, and output the agent
+/// sends with no prompt open.
+///
+/// Replayed or reloaded history never confirms that work is still running,
+/// so callers pass only notifications received live.
+class AcpBackgroundWorkTracker {
+  /// Creates a tracker. [onExpired] runs when time alone changed [state].
+  AcpBackgroundWorkTracker({
+    required DateTime Function() clock,
+    required void Function() onExpired,
+    AcpBackgroundTimerFactory? timer,
+    this.agentTurnIdleTimeout = const Duration(seconds: 8),
+    this.defaultWatchTimeout = const Duration(minutes: 10),
+  }) : _clock = clock,
+       _onExpired = onExpired,
+       _timerFactory = timer ?? Timer.new;
+
+  /// How long the agent may go quiet before an unprompted turn counts as
+  /// over, unless the agent marked its end first.
+  final Duration agentTurnIdleTimeout;
+
+  /// Assumed run time of a watch that reports no timeout.
+  final Duration defaultWatchTimeout;
+
+  final DateTime Function() _clock;
+  final void Function() _onExpired;
+  final AcpBackgroundTimerFactory _timerFactory;
+  final _calls = <String, AcpBackgroundToolView>{};
+  final _rootCalls = <String>{};
+  AcpBackgroundWork _state = AcpBackgroundWork.none;
+  DateTime? _lastAgentOutputAt;
+  Timer? _timer;
+  var _disposed = false;
+
+  /// Current snapshot.
+  AcpBackgroundWork get state => _state;
+
+  /// Applies one live [update] from [sessionId], whose child scope is [scope]
+  /// (`null` for the root session). [promptOpen] says whether a prompt turn
+  /// is in flight. Returns whether [state] changed.
+  bool observe({
+    required String? scope,
+    required String sessionId,
+    required AcpSessionUpdate update,
+    required bool promptOpen,
+  }) {
+    if (_disposed) return false;
+    final before = _state;
+    _pruneWatches(_clock());
+    final root = scope == null && !_isNested(update.meta);
+    switch (update) {
+      case AcpToolCallUpdate():
+        _observeTool(scope, sessionId, update);
+        if (root && update.isInitial) _agentOutput(promptOpen: promptOpen);
+      case AcpContentChunkUpdate(:final kind)
+          when root &&
+              (kind == 'agent_message_chunk' || kind == 'agent_thought_chunk'):
+        _agentOutput(promptOpen: promptOpen);
+      case AcpUsageUpdate(:final meta, :final extensions)
+          when root && _state.agentTurn && _endsAgentCycle(meta, extensions):
+        _setAgentTurn(false);
+      default:
+        break;
+    }
+    _schedule();
+    return !identical(before, _state);
+  }
+
+  /// Ends an unprompted turn: a prompt started or answered. Returns whether
+  /// [state] changed.
+  bool endAgentTurn() {
+    if (_disposed) return false;
+    final changed = _setAgentTurn(false);
+    _schedule();
+    return changed;
+  }
+
+  /// Forgets everything, as when the connection stops confirming liveness.
+  /// Returns whether [state] was not empty.
+  bool reset() {
+    _timer?.cancel();
+    _timer = null;
+    _calls.clear();
+    _rootCalls.clear();
+    _lastAgentOutputAt = null;
+    final changed = !_state.isEmpty;
+    _state = AcpBackgroundWork.none;
+    return changed;
+  }
+
+  /// Stops the timer for good.
+  void dispose() {
+    _disposed = true;
+    reset();
+  }
+
+  static bool _isNested(AcpJsonMap meta) {
+    final claude = AcpJson.objectField(meta, 'claudeCode');
+    return claude != null && AcpJson.string(claude, 'parentToolUseId') != null;
+  }
+
+  /// The end of a model cycle: a usage report with the session's cost.
+  /// Claude Code also stamps it with `_claude/origin`.
+  static bool _endsAgentCycle(AcpJsonMap meta, AcpJsonMap extensions) =>
+      extensions['cost'] is Map || meta['_claude/origin'] is Map;
+
+  void _agentOutput({required bool promptOpen}) {
+    if (promptOpen) {
+      _setAgentTurn(false);
+      return;
+    }
+    _lastAgentOutputAt = _clock();
+    _setAgentTurn(true);
+  }
+
+  bool _setAgentTurn(bool value) {
+    if (!value) _lastAgentOutputAt = null;
+    if (_state.agentTurn == value) return false;
+    _state = AcpBackgroundWork(
+      commands: _state.commands,
+      watches: _state.watches,
+      agentTurn: value,
+    );
+    return true;
+  }
+
+  void _observeTool(String? scope, String sessionId, AcpToolCallUpdate update) {
+    if (update.toolCallId.isEmpty) return;
+    final id = acpScopedToolId(scope, update.toolCallId);
+    final view = (_calls.remove(id) ?? const AcpBackgroundToolView()).merge(
+      update,
+    );
+    final commands = Map.of(_state.commands);
+    final watches = Map.of(_state.watches);
+    final status = view.status;
+    final finished =
+        status == AcpToolStatus.completed ||
+        status == AcpToolStatus.failed ||
+        status == AcpToolStatus.cancelled;
+
+    final command = view.backgroundCommand;
+    if (view.exited || (finished && status != AcpToolStatus.completed)) {
+      commands.remove(id);
+    } else if (command != null && status == AcpToolStatus.completed) {
+      commands.remove(id);
+      commands[id] = AcpLiveBackgroundCommand(
+        sessionId: sessionId,
+        title: _bounded(view.title) ?? 'Background command',
+        description: _bounded(command.description),
+        command: _bounded(command.command),
+        taskId: command.taskId,
+        outputPath: command.outputPath,
+      );
+    }
+
+    final watch = view.watch;
+    if (watch != null &&
+        !watches.containsKey(id) &&
+        (status == AcpToolStatus.completed ||
+            status == AcpToolStatus.inProgress)) {
+      final now = _clock();
+      watches[id] = AcpLiveBackgroundWatch(
+        sessionId: sessionId,
+        taskId: watch.taskId,
+        description: _bounded(watch.description),
+        startedAt: now,
+        expiresAt: watch.persistent
+            ? null
+            : now.add(watch.timeout ?? defaultWatchTimeout),
+      );
+    } else if (watches.containsKey(id) &&
+        (status == AcpToolStatus.failed || status == AcpToolStatus.cancelled)) {
+      watches.remove(id);
+    }
+
+    if (view.stoppedTaskId case final stopped?) {
+      commands.removeWhere((_, item) => item.taskId == stopped);
+      watches.removeWhere((_, item) => item.taskId == stopped);
+    }
+
+    if (!finished || commands.containsKey(id)) {
+      _calls[id] = view;
+      while (_calls.length > _maxTrackedCalls) {
+        _calls.remove(_calls.keys.first);
+      }
+    }
+    if (scope == null && !finished && !_isNested(update.meta)) {
+      _rootCalls.add(id);
+    } else {
+      _rootCalls.remove(id);
+    }
+    _rootCalls.retainAll(_calls.keys);
+    _trim(commands);
+    _trim(watches);
+    _replace(commands: commands, watches: watches);
+  }
+
+  static void _trim(Map<String, Object> items) {
+    while (items.length > _maxLiveItems) {
+      items.remove(items.keys.first);
+    }
+  }
+
+  static String? _bounded(String? value) {
+    if (value == null || value.trim().isEmpty) return null;
+    return value.length > 512 ? '${value.substring(0, 511)}…' : value;
+  }
+
+  void _replace({
+    required Map<String, AcpLiveBackgroundCommand> commands,
+    required Map<String, AcpLiveBackgroundWatch> watches,
+  }) {
+    final next = AcpBackgroundWork(
+      commands: commands,
+      watches: watches,
+      agentTurn: _state.agentTurn,
+    );
+    if (next != _state) _state = next;
+  }
+
+  void _pruneWatches(DateTime now) {
+    if (!_state.watches.values.any((watch) => _expired(watch, now))) return;
+    _replace(
+      commands: _state.commands,
+      watches: {
+        for (final MapEntry(:key, :value) in _state.watches.entries)
+          if (!_expired(value, now)) key: value,
+      },
+    );
+  }
+
+  static bool _expired(AcpLiveBackgroundWatch watch, DateTime now) =>
+      watch.expiresAt != null && !now.isBefore(watch.expiresAt!);
+
+  void _schedule() {
+    _timer?.cancel();
+    _timer = null;
+    if (_disposed) return;
+    DateTime? next;
+    void consider(DateTime? at) {
+      if (at != null && (next == null || at.isBefore(next!))) next = at;
+    }
+
+    for (final watch in _state.watches.values) {
+      consider(watch.expiresAt);
+    }
+    if (_state.agentTurn) {
+      consider(_lastAgentOutputAt?.add(agentTurnIdleTimeout));
+    }
+    final deadline = next;
+    if (deadline == null) return;
+    final delay = deadline.difference(_clock());
+    _timer = _timerFactory(delay.isNegative ? Duration.zero : delay, _expire);
+  }
+
+  void _expire() {
+    _timer = null;
+    if (_disposed) return;
+    final before = _state;
+    final now = _clock();
+    _pruneWatches(now);
+    final quietSince = _lastAgentOutputAt;
+    if (_state.agentTurn &&
+        quietSince != null &&
+        !now.isBefore(quietSince.add(agentTurnIdleTimeout))) {
+      // A root tool call still running keeps the turn open: the agent is
+      // waiting on it rather than done.
+      if (_rootCalls.isNotEmpty) {
+        _lastAgentOutputAt = now;
+      } else {
+        _setAgentTurn(false);
+      }
+    }
+    _schedule();
+    if (!identical(before, _state)) _onExpired();
+  }
+}
