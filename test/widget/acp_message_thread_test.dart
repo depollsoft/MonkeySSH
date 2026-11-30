@@ -23,6 +23,7 @@ import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
 import 'package:monkeyssh/presentation/widgets/viewport_end_anchored_scroll_physics.dart';
 
 import '../helpers/tap_selectable_text.dart';
+import '../helpers/tooltip_finder.dart';
 
 // A tiny valid 1x1 PNG.
 final _pngBytes = Uint8List.fromList([
@@ -1807,7 +1808,7 @@ void main() {
     await tester.pump();
 
     expect(find.text('queued'), findsOneWidget);
-    expect(find.text('Steer now'), findsNothing);
+    expect(findTooltip('Steer now'), findsNothing);
     final semantics = tester.getSemantics(find.byType(AcpUserPromptView));
     expect(semantics.label, contains('Your message, queued'));
   });
@@ -1833,9 +1834,14 @@ void main() {
         ),
       ),
     );
-    final button = find.widgetWithText(TextButton, 'Steer now');
+    final button = findTooltip('Steer now');
+    expect(find.text('Steer now'), findsNothing);
     expect(button, findsOneWidget);
-    expect(tester.getSize(button).height, greaterThanOrEqualTo(44));
+    expect(tester.getSize(button), const Size.square(44));
+    await tester.longPress(button);
+    await tester.pumpAndSettle();
+    expect(find.text('Steer now'), findsOneWidget);
+    expect(steered, isNull);
     await tester.tap(button);
     expect(steered, 'local-2');
     await tester.pumpWidget(

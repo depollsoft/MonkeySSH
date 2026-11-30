@@ -145,7 +145,7 @@ class AcpUserPromptView extends StatelessWidget {
             children: [
               if (entry.queued && isFirstSegment) ...[
                 Wrap(
-                  spacing: FluttyTheme.spacingSm,
+                  spacing: FluttyTheme.spacingXs,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     DecoratedBox(
@@ -187,17 +187,18 @@ class AcpUserPromptView extends StatelessWidget {
                     if (onSteer != null &&
                         entry.localMessageId != null &&
                         !steering)
-                      TextButton.icon(
+                      IconButton(
+                        tooltip: 'Steer now',
                         onPressed: () => onSteer!(entry.localMessageId!),
-                        style: TextButton.styleFrom(
-                          minimumSize: const Size(44, 44),
-                          foregroundColor: legibleColor(
-                            scheme.primary,
-                            background: scheme.surfaceContainerHighest,
-                          ),
+                        constraints: const BoxConstraints.tightFor(
+                          width: 44,
+                          height: 44,
+                        ),
+                        color: legibleColor(
+                          scheme.primary,
+                          background: scheme.surfaceContainerHighest,
                         ),
                         icon: const Icon(Icons.turn_right_rounded, size: 18),
-                        label: const Text('Steer now'),
                       ),
                   ],
                 ),
