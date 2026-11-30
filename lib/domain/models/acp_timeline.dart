@@ -438,7 +438,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     final terminalDelta = _extractTerminalMetaDelta(update.meta);
     var nextStreamedOutput = streamedTerminalOutput;
     var nextStreamedTruncated = streamedTerminalOutputTruncated;
-    if (terminalDelta.outputChunk case final chunk? when chunk.isNotEmpty) {
+    if (terminalDelta.outputChunk case final chunk?) {
       final replaces = !terminalDelta.outputIsDelta;
       if (replaces) nextStreamedTruncated = false;
       final combined = replaces || nextStreamedOutput == null
@@ -451,7 +451,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
         );
         nextStreamedTruncated = true;
       } else {
-        nextStreamedOutput = combined;
+        nextStreamedOutput = combined.isEmpty ? null : combined;
       }
     }
     final nextStreamedTerminalId =
@@ -2381,7 +2381,9 @@ _extractTerminalMetaDelta(AcpJsonMap meta) {
         AcpJson.identifier(output, 'terminal_id') ??
         AcpJson.identifier(output, 'terminalId');
     final data = AcpJson.string(output, 'data');
-    if (data != null && data.isNotEmpty) outputChunk = data;
+    // An empty snapshot still replaces the output (a command that wrote
+    // nothing clears the placeholder); an empty delta adds nothing.
+    if (data != null && (data.isNotEmpty || delta == null)) outputChunk = data;
   }
 
   final exit = AcpJson.objectField(meta, 'terminal_exit');

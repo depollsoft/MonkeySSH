@@ -1490,6 +1490,63 @@ void registerDomainModelsAcpTimelineTests() {
         expect(entry.streamedTerminalOutputTruncated, isFalse);
       });
 
+      test('an empty _meta.terminal_output snapshot clears the output, an empty delta does not', () {
+        final builder =
+            AcpTimelineBuilder(
+              limits: const AcpTimelineLimits(maxTotalBytes: 1024 * 1024),
+            )..apply(
+              AcpToolCallUpdate(
+                toolCallId: 'cmd-1',
+                isInitial: true,
+                status: AcpToolStatus.inProgress,
+                meta: {
+                  'terminal_output_delta': {
+                    'terminal_id': 'cmd-1',
+                    'data': 'x' * (kAcpToolStreamedOutputMaxChars + 1),
+                  },
+                },
+              ),
+            );
+        var entry =
+            builder
+                    .apply(
+                      const AcpToolCallUpdate(
+                        toolCallId: 'cmd-1',
+                        meta: {
+                          'terminal_output_delta': {
+                            'terminal_id': 'cmd-1',
+                            'data': '',
+                          },
+                        },
+                      ),
+                    )!
+                    .entries
+                    .single
+                as AcpToolCallEntry;
+        expect(entry.streamedTerminalOutput, isNotEmpty);
+        expect(entry.streamedTerminalOutputTruncated, isTrue);
+
+        entry =
+            builder
+                    .apply(
+                      const AcpToolCallUpdate(
+                        toolCallId: 'cmd-1',
+                        status: AcpToolStatus.completed,
+                        meta: {
+                          'terminal_output': {
+                            'terminal_id': 'cmd-1',
+                            'data': '',
+                          },
+                        },
+                      ),
+                    )!
+                    .entries
+                    .single
+                as AcpToolCallEntry;
+        expect(entry.streamedTerminalOutput, isNull);
+        expect(entry.streamedTerminalOutputTruncated, isFalse);
+      });
+
       test('clips oversized _meta.terminal_output_delta to the bounded tail without splitting surrogates', () {
         final builder = AcpTimelineBuilder(
           limits: const AcpTimelineLimits(maxTotalBytes: 1024 * 1024),
