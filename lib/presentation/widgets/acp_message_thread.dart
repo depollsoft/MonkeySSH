@@ -32,6 +32,35 @@ export 'acp_thread_projection.dart' show acpUserPromptSummary;
 
 const int _earlierTranscriptPageChildren = 8;
 
+/// Tracks explicit user scrolling independently of layout and programmatic jumps.
+class AcpTranscriptScrollTracker {
+  /// Whether a user gesture or its ballistic scroll is still in progress.
+  bool get isUserScrolling => _isUserScrolling;
+  bool _isUserScrolling = false;
+
+  /// Returns a new follow-tail decision, or null for unrelated notifications.
+  bool? followTailAfter(ScrollNotification notification) {
+    if (notification.depth != 0 || notification.metrics.axis != Axis.vertical) {
+      return null;
+    }
+    final isUserStart =
+        notification is ScrollStartNotification &&
+        notification.dragDetails != null;
+    final isUserMove =
+        notification is UserScrollNotification &&
+        notification.direction != ScrollDirection.idle;
+    if (!_isUserScrolling && (isUserStart || isUserMove)) {
+      _isUserScrolling = true;
+      return false;
+    }
+    if (_isUserScrolling && notification is ScrollEndNotification) {
+      _isUserScrolling = false;
+      return notification.metrics.extentAfter <= 2;
+    }
+    return null;
+  }
+}
+
 /// Height of the pinned prompt summary that can cover the viewport top.
 const double _stickyPromptHeight = 44;
 

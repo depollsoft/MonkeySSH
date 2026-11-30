@@ -8,6 +8,7 @@ import '../../domain/models/acp_session_keys.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../models/acp_timeline.dart';
 import '../models/acp_timeline_mapper.dart';
+import 'acp_message_thread.dart';
 import 'system_vertical_bar.dart';
 
 /// A read-only conversation opened from a subagent summary or the activity bar.
@@ -47,6 +48,7 @@ class AcpSubagentWindow extends ConsumerStatefulWidget {
 }
 
 class _AcpSubagentWindowState extends ConsumerState<AcpSubagentWindow> {
+  final _transcriptScroll = AcpTranscriptScrollTracker();
   final _mapper = AcpTimelineMapperCache();
   late bool _followTail = widget.initiallyFollowTail;
 
@@ -121,13 +123,12 @@ class _AcpSubagentWindowState extends ConsumerState<AcpSubagentWindow> {
               )
             : agent.owner == null && agent.entries.isEmpty
             ? const Center(child: Text('No transcript updates yet.'))
-            : NotificationListener<ScrollUpdateNotification>(
+            : NotificationListener<ScrollNotification>(
                 onNotification: (notification) {
-                  if (notification.depth == 0 &&
-                      notification.metrics.axis == Axis.vertical &&
-                      notification.dragDetails != null) {
-                    _setFollowing(notification.metrics.extentAfter <= 24);
-                  }
+                  final followTail = _transcriptScroll.followTailAfter(
+                    notification,
+                  );
+                  if (followTail != null) _setFollowing(followTail);
                   return false;
                 },
                 child: widget.buildThread(

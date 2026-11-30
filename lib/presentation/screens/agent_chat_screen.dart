@@ -18,7 +18,6 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -268,7 +267,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   var _initialScrollSettled = false;
   var _initialScrollScheduled = false;
   Timer? _initialScrollSettleTimer;
-  var _userDraggingTranscript = false;
+  final _transcriptScroll = AcpTranscriptScrollTracker();
   var _connecting = true;
   var _takingOver = false;
 
@@ -735,32 +734,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   }
 
   bool _handleTranscriptScroll(ScrollNotification notification) {
-    if (notification.depth != 0 || notification.metrics.axis != Axis.vertical) {
-      return false;
-    }
-    final isUserStart =
-        notification is ScrollStartNotification &&
-        notification.dragDetails != null;
-    final isUserMove =
-        notification is UserScrollNotification &&
-        notification.direction != ScrollDirection.idle;
-    if ((isUserStart || isUserMove) && !_userDraggingTranscript) {
+    final followTail = _transcriptScroll.followTailAfter(notification);
+    if (followTail != null) {
       setState(() {
-        _userDraggingTranscript = true;
-        _autoScroll = false;
-        _showJumpToLatest = true;
+        _autoScroll = followTail;
+        _showJumpToLatest = !followTail;
       });
-    } else if (notification is ScrollEndNotification &&
-        _userDraggingTranscript) {
-      final nearBottom =
-          notification.metrics.pixels >=
-          notification.metrics.maxScrollExtent - 2;
-      setState(() {
-        _userDraggingTranscript = false;
-        _autoScroll = nearBottom;
-        _showJumpToLatest = !nearBottom;
-      });
-      _publishScrollState();
+      if (!_transcriptScroll.isUserScrolling) _publishScrollState();
     }
     return false;
   }
@@ -773,7 +753,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       if (!mounted || _initialScrollSettled || !_scroll.hasClients) return;
       final retained = widget.initialScrollState;
       if (!_autoScroll ||
-          _userDraggingTranscript ||
+          _transcriptScroll.isUserScrolling ||
           (retained != null && !retained.autoScroll)) {
         _initialScrollSettled = true;
         _publishScrollState();
@@ -783,7 +763,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       _initialScrollSettleTimer ??= Timer(const Duration(milliseconds: 60), () {
         _initialScrollSettleTimer = null;
         if (!mounted || !_scroll.hasClients) return;
-        if (!_autoScroll || _userDraggingTranscript) {
+        if (!_autoScroll || _transcriptScroll.isUserScrolling) {
           _initialScrollSettled = true;
           _publishScrollState();
           return;
@@ -2099,7 +2079,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     String? directory() => ownerScope == null
         ? null
         : manager.childWorkingDirectory(key, ownerScope);
-    final mcpActions = _mcpAppActions(context);
+    final mcpActions = _mcpAppActions(context).readOnly;
     unawaited(
       Navigator.of(context).push<void>(
         MaterialPageRoute(

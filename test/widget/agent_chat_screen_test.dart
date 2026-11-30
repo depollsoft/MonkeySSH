@@ -265,6 +265,12 @@ void main() {
       await tester.pumpWidget(_wrap(manager, connectOnMount: false));
       await settleLayout();
       expect(find.text('Watch CI'), findsOneWidget);
+      final parentActions = tester
+          .widget<AcpMessageThread>(find.byType(AcpMessageThread))
+          .mcpAppActions!;
+      expect(parentActions.callTool, isNotNull);
+      expect(parentActions.sendMessage, isNotNull);
+      expect(parentActions.updateModelContext, isNotNull);
       final panel = find.byType(AcpOngoingActivityBar);
       await tester.tap(find.text('1 subagent · 2 running'));
       await settleLayout();
@@ -286,6 +292,15 @@ void main() {
       await settleLayout();
       expect(find.text('Subagent · Working'), findsOneWidget);
       expect(find.text('Watch CI'), findsOneWidget);
+      final childActions = tester
+          .widget<AcpMessageThread>(find.byType(AcpMessageThread))
+          .mcpAppActions!;
+      expect(childActions.readResource, isNotNull);
+      expect(childActions.readResourceRaw, isNotNull);
+      expect(childActions.inspectResourceText, isNotNull);
+      expect(childActions.callTool, isNull);
+      expect(childActions.sendMessage, isNull);
+      expect(childActions.updateModelContext, isNull);
       expect(find.byType(AcpComposer), findsNothing);
       add({
         'sessionUpdate': 'agent_message_chunk',
@@ -324,6 +339,68 @@ void main() {
       expect(find.text('Subagent · Idle'), findsOneWidget);
       expect(find.text('Review complete'), findsOneWidget);
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'subagent follows streamed replies after scrolling back to the end',
+    (tester) async {
+      final timeline = AcpTimelineBuilder()
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'scout',
+            'title': 'Scout',
+          }),
+        );
+      void append(String text) => timeline.apply(
+        AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'agent_message_chunk',
+          'content': {'type': 'text', 'text': text},
+        }),
+        childSessionId: 'scout',
+      );
+      append(List.filled(80, 'Progress update').join('\n\n'));
+      final session = fakeAcpSession(timeline: timeline.snapshot());
+      final manager = FakeAcpSessionManager(sessions: [session]);
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Scout'));
+      await tester.pumpAndSettle();
+
+      final thread = find.byType(AcpMessageThread);
+      bool follows() => tester.widget<AcpMessageThread>(thread).followTail;
+      final scrollable = find
+          .descendant(of: thread, matching: find.byType(Scrollable))
+          .first;
+      final position = tester.state<ScrollableState>(scrollable).position
+        ..pointerScroll(-300);
+      await tester.pumpAndSettle();
+      expect(follows(), isFalse);
+
+      final gesture = await tester.startGesture(tester.getCenter(scrollable));
+      await gesture.moveBy(const Offset(0, -400));
+      await tester.pump();
+      expect(follows(), isFalse);
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(follows(), isTrue);
+
+      position.pointerScroll(-300);
+      await tester.pumpAndSettle();
+      await tester.fling(scrollable, const Offset(0, -180), 2500);
+      await tester.pumpAndSettle();
+      expect(follows(), isTrue);
+
+      append('\n\nFinal report');
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [session.copyWith(timeline: timeline.snapshot())],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(position.extentAfter, lessThanOrEqualTo(2));
     },
   );
 
