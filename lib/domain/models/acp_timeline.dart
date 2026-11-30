@@ -964,6 +964,61 @@ AcpContentBlock _truncatedContentBlock(AcpContentBlock block, int maxBytes) {
   return const AcpTextContent('[content omitted to stay within memory limits]');
 }
 
+/// Matches an echoed prompt against the original blocks, even if the transcript
+/// clipped the display copy or agent output separates two chunks.
+final class _PromptEcho {
+  _PromptEcho(this.blocks)
+    : bytes = blocks.fold<int>(
+        0,
+        (total, block) => total + approximateContentBlockBytes(block),
+      );
+
+  _PromptEcho._copy(_PromptEcho other)
+    : blocks = other.blocks,
+      bytes = other.bytes,
+      index = other.index,
+      textOffset = other.textOffset,
+      remoteId = other.remoteId;
+
+  final List<AcpContentBlock> blocks;
+  final int bytes;
+  int index = 0;
+  int textOffset = 0;
+  String? remoteId;
+
+  bool get complete => index == blocks.length;
+
+  _PromptEcho? advance(AcpContentBlock chunk, String? id) {
+    if (complete || (remoteId != null && id != null && remoteId != id)) {
+      return null;
+    }
+    final block = blocks[index];
+    if (block is AcpTextContent && chunk is AcpTextContent) {
+      if ((chunk.text.isEmpty && block.text.isNotEmpty) ||
+          !block.text.startsWith(chunk.text, textOffset)) {
+        return null;
+      }
+    } else if (!const DeepCollectionEquality().equals(
+      block.toJson(),
+      chunk.toJson(),
+    )) {
+      return null;
+    }
+    return _PromptEcho._copy(this)..consume(chunk, id);
+  }
+
+  void consume(AcpContentBlock chunk, String? id) {
+    remoteId ??= id;
+    final block = blocks[index];
+    if (block is AcpTextContent && chunk is AcpTextContent) {
+      textOffset += chunk.text.length;
+      if (textOffset < block.text.length) return;
+    }
+    textOffset = 0;
+    index++;
+  }
+}
+
 /// Incrementally builds an [AcpTimeline] from streamed ACP session updates.
 ///
 /// The builder groups user/agent/thought content chunks by message identifier
@@ -1000,6 +1055,11 @@ class AcpTimelineBuilder {
   bool _overflowed = false;
   int _nextLocalUserMessageId = 0;
   String? _pendingLocalUserMessageId;
+  // A steer may be echoed after more output from the original turn.
+  final _promptEchoes = <String, _PromptEcho>{};
+  // Several local prompts may share the chunks received so far. Their
+  // speculative positions share the original content until one wins.
+  final _ambiguousEchoes = <String, _PromptEcho>{};
   bool _suppressingUserEcho = false;
   String? _suppressedUserEchoMessageId;
 
@@ -1031,6 +1091,9 @@ class AcpTimelineBuilder {
     if (!queued) {
       _clearPendingUserEcho();
       _pendingLocalUserMessageId = messageId;
+      _promptEchoes.clear();
+      _ambiguousEchoes.clear();
+      _rememberPromptEcho(messageId, content);
     }
     _enforceLimits();
     return messageId;
@@ -1040,10 +1103,47 @@ class AcpTimelineBuilder {
   ///
   /// This is a turn boundary: a late unlabelled chunk from the previous turn
   /// may have reopened a message, and the new turn must not append to it.
-  AcpTimeline markLocalUserPromptDispatched(String messageId) {
+  AcpTimeline markLocalUserPromptDispatched(
+    String messageId,
+    List<AcpContentBlock> content,
+  ) {
     _clearPendingUserEcho();
+    _promptEchoes.clear();
+    _ambiguousEchoes.clear();
+    _rememberPromptEcho(messageId, content);
     _pendingLocalUserMessageId = messageId;
     _openMessages.remove(null);
+    return markLocalUserPromptSent(messageId);
+  }
+
+  /// Allows the provider to echo a steer between chunks of the active reply.
+  void expectSteerEcho(String messageId, List<AcpContentBlock> content) =>
+      _rememberPromptEcho(messageId, content);
+
+  void _rememberPromptEcho(String messageId, List<AcpContentBlock> content) {
+    final echo = _PromptEcho(content);
+    var bytes = _promptEchoes.values.fold(
+      echo.bytes,
+      (n, item) => n + item.bytes,
+    );
+    // An adapter may never echo. Bound matches to the same byte budget as
+    // the transcript, allowing one oversized prompt to match its own echo.
+    while (_promptEchoes.isNotEmpty && bytes > _limits.maxTotalBytes) {
+      final oldest = _promptEchoes.keys.first;
+      bytes -= _promptEchoes[oldest]!.bytes;
+      forgetSteerEcho(oldest);
+    }
+    _promptEchoes[messageId] = echo;
+  }
+
+  /// Stops matching echoes once the provider declines a steer.
+  void forgetSteerEcho(String messageId) {
+    _promptEchoes.remove(messageId);
+    _ambiguousEchoes.remove(messageId);
+  }
+
+  /// Clears a local prompt's queued flag without rearming echo suppression.
+  AcpTimeline markLocalUserPromptSent(String messageId) {
     final index = _entries.indexWhere(
       (entry) =>
           entry is AcpMessageEntry &&
@@ -1080,6 +1180,7 @@ class AcpTimelineBuilder {
       _totalBytes -= approximateTimelineEntryBytes(_entries.removeAt(index));
       _rebuildIndexes();
     }
+    forgetSteerEcho(messageId);
     if (_pendingLocalUserMessageId == messageId) {
       _clearPendingUserEcho();
     }
@@ -1340,6 +1441,11 @@ class AcpTimelineBuilder {
         ? _claudeParentToolUseId(update.meta)
         : acpChildGroup(child);
     final block = update.content;
+    if (parentToolCallId == null &&
+        role == AcpMessageRole.user &&
+        _consumePromptEcho(block, messageId)) {
+      return;
+    }
     if (child == null &&
         role == AcpMessageRole.user &&
         _shouldSuppressUserEcho(messageId)) {
@@ -2043,6 +2149,9 @@ class AcpTimelineBuilder {
     while (_entries.length > _limits.maxEntries ||
         (_totalBytes > _limits.maxTotalBytes && _entries.length > 1)) {
       final dropped = _entries.removeAt(0);
+      if (dropped is AcpMessageEntry) {
+        if (dropped.messageId case final id?) forgetSteerEcho(id);
+      }
       _totalBytes -= approximateTimelineEntryBytes(dropped);
       _overflowed = true;
       droppedThisCall = true;
@@ -2081,6 +2190,64 @@ class AcpTimelineBuilder {
     }
   }
 
+  bool _consumePromptEcho(AcpContentBlock chunk, String? remoteId) {
+    if (_promptEchoes.isEmpty) return false;
+    if (_ambiguousEchoes.isNotEmpty) {
+      final continued = _matchingEchoes(_ambiguousEchoes, chunk, remoteId);
+      if (continued.isNotEmpty) {
+        _recordEchoMatches(continued);
+        return true;
+      }
+      // This chunk starts another message. Prefer the previous candidate
+      // that had reached the end of its prompt or content block.
+      final previous = _ambiguousEchoes.entries;
+      _commitEcho(
+        previous.firstWhere(
+          (entry) => entry.value.complete,
+          orElse: () => previous.firstWhere(
+            (entry) => entry.value.textOffset == 0,
+            orElse: () => previous.first,
+          ),
+        ),
+      );
+    }
+    final fresh = _matchingEchoes(_promptEchoes, chunk, remoteId);
+    if (fresh.isEmpty) return false;
+    _recordEchoMatches(fresh);
+    return true;
+  }
+
+  Map<String, _PromptEcho> _matchingEchoes(
+    Map<String, _PromptEcho> candidates,
+    AcpContentBlock chunk,
+    String? remoteId,
+  ) => {
+    for (final MapEntry(:key, :value) in candidates.entries)
+      key: ?value.advance(chunk, remoteId),
+  };
+
+  void _recordEchoMatches(Map<String, _PromptEcho> matches) {
+    if (matches.length == 1 || matches.values.every((echo) => echo.complete)) {
+      _commitEcho(matches.entries.first);
+    } else {
+      _ambiguousEchoes
+        ..clear()
+        ..addAll(matches);
+    }
+  }
+
+  void _commitEcho(MapEntry<String, _PromptEcho> match) {
+    _ambiguousEchoes.clear();
+    if (match.value.complete) {
+      _promptEchoes.remove(match.key);
+    } else {
+      _promptEchoes[match.key] = match.value;
+    }
+    if (match.key == _pendingLocalUserMessageId) {
+      _shouldSuppressUserEcho(match.value.remoteId);
+    }
+  }
+
   bool _shouldSuppressUserEcho(String? remoteMessageId) {
     if (_pendingLocalUserMessageId == null) {
       return false;
@@ -2098,6 +2265,9 @@ class AcpTimelineBuilder {
   }
 
   void _clearPendingUserEcho() {
+    if (!_ambiguousEchoes.containsKey(_pendingLocalUserMessageId)) {
+      _promptEchoes.remove(_pendingLocalUserMessageId);
+    }
     _pendingLocalUserMessageId = null;
     _suppressingUserEcho = false;
     _suppressedUserEchoMessageId = null;

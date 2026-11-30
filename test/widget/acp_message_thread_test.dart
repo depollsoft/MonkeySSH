@@ -1807,8 +1807,54 @@ void main() {
     await tester.pump();
 
     expect(find.text('queued'), findsOneWidget);
+    expect(find.text('Steer now'), findsNothing);
     final semantics = tester.getSemantics(find.byType(AcpUserPromptView));
     expect(semantics.label, contains('Your message, queued'));
+  });
+
+  testWidgets('Steer now targets only the selected queued message', (
+    tester,
+  ) async {
+    String? steered;
+    final entries = [
+      AcpUserPromptEntry(id: 'sent', parts: const [AcpTextPart('first')]),
+      AcpUserPromptEntry(
+        id: 'msg-2',
+        localMessageId: 'local-2',
+        queued: true,
+        parts: const [AcpTextPart('follow up')],
+      ),
+    ];
+    await tester.pumpWidget(
+      wrap(
+        AcpMessageThread(
+          entries: entries,
+          onSteerQueuedPrompt: (id) => steered = id,
+        ),
+      ),
+    );
+    final button = find.widgetWithText(TextButton, 'Steer now');
+    expect(button, findsOneWidget);
+    expect(tester.getSize(button).height, greaterThanOrEqualTo(44));
+    final prompt = find.widgetWithText(AcpUserPromptView, 'Steer now');
+    final header = find.descendant(
+      of: prompt,
+      matching: find.byType(OverflowBar),
+    );
+    final card = tester.getRect(prompt);
+    final inset = tester.getRect(header).left - card.left;
+    expect(tester.getRect(button).right, card.right - inset);
+    expect(
+      tester.getCenter(find.text('queued')).dy,
+      tester.getCenter(button).dy,
+    );
+    await tester.tap(button);
+    expect(steered, 'local-2');
+    await tester.pumpWidget(
+      wrap(AcpMessageThread(entries: entries, steeringMessageId: steered)),
+    );
+    expect(find.text('steering…'), findsOneWidget);
+    expect(button, findsNothing);
   });
 
   testWidgets('dispatches each entry type', (tester) async {

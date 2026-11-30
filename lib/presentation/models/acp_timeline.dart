@@ -65,16 +65,20 @@ final class AcpUserPromptEntry extends AcpTimelineEntry {
     super.parentToolCallId,
     required List<AcpPromptPart> parts,
     this.queued = false,
+    this.localMessageId,
   }) : parts = List.unmodifiable(parts);
 
   /// Whether this prompt is waiting behind an active turn.
   final bool queued;
 
+  /// Stable queue identifier for a prompt submitted from this device.
+  final String? localMessageId;
+
   /// The ordered content parts of the prompt.
   final List<AcpPromptPart> parts;
 
   @override
-  List<Object?> get props => [id, parts, queued];
+  List<Object?> get props => [id, parts, queued, localMessageId];
 }
 
 /// A chunk of assistant Markdown text.

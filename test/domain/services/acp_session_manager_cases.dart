@@ -28,12 +28,15 @@ import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
+import 'package:monkeyssh/presentation/controllers/acp_turn_recovery.dart';
 
 /// In-memory ACP agent that responds to a real [AcpClient] over NDJSON bytes
 /// and can push server-initiated notifications and permission requests.
 class _FakeAcpServer implements AcpTransport {
   _FakeAcpServer({
     this.supportsResume = true,
+    this.supportsSteering = false,
     this.supportsLoad = true,
     this.authMethods = const <Map<String, Object?>>[],
     this.failNewSession = false,
@@ -78,6 +81,11 @@ class _FakeAcpServer implements AcpTransport {
   bool holdClose = false;
 
   final bool supportsResume;
+  final bool supportsSteering;
+  Completer<void>? promptWriteGate;
+  final steeringGate = Completer<String>();
+  final steeringRequests = <Map<String, Object?>>[];
+  final promptInputs = <Object?>[];
 
   /// Advertises `agentCapabilities.auth.logout`.
   final bool supportsLogout;
@@ -209,6 +217,15 @@ class _FakeAcpServer implements AcpTransport {
         }
         _reply(id, {
           'protocolVersion': 1,
+          if (supportsSteering)
+            'agentInfo': {
+              'name': '@agentclientprotocol/codex-acp',
+              'version': '2.4.0',
+            },
+          if (supportsSteering)
+            '_meta': {
+              'steering': {'supported': true},
+            },
           'agentCapabilities': {
             'loadSession': supportsLoad,
             if (supportsLogout) 'auth': {'logout': <String, Object?>{}},
@@ -330,13 +347,25 @@ class _FakeAcpServer implements AcpTransport {
       case 'logout':
         authenticated = false;
         _reply(id, <String, Object?>{});
+      case '_session/steering':
+        steeringRequests.add(
+          (message['params']! as Map).cast<String, Object?>(),
+        );
+        // Leave the write path available while the provider decides.
+        unawaited(
+          steeringGate.future.then(
+            (outcome) => _reply(id, {'outcome': outcome}),
+          ),
+        );
       case 'session/prompt':
+        promptInputs.add((message['params']! as Map)['prompt']);
         if (promptRequiresAuthentication && !authenticated) {
           _replyError(id, -32000, 'Authentication required');
         } else if (promptErrorMessage != null) {
           _replyError(id, -32000, promptErrorMessage!);
         } else if (holdPrompts) {
           _heldPromptIds.addLast(id);
+          await promptWriteGate?.future;
         } else {
           _reply(id, {'stopReason': 'end_turn'});
         }
@@ -437,6 +466,7 @@ class _FakeAcpServer implements AcpTransport {
   Future<void> close() async {
     if (closed) return;
     closed = true;
+    promptWriteGate?.complete();
     await _incoming.close();
   }
 }
@@ -2383,6 +2413,265 @@ void registerDomainServicesAcpSessionManagerTests() {
       );
 
       test(
+        'an injected steer stays consumed when the original prompt is refused',
+        () async {
+          final server = _FakeAcpServer(supportsSteering: true)
+            ..holdPrompts = true;
+          final local = buildManagerWith(
+            _FakeConnector(serverFactory: (_, _) => server),
+          );
+          final launch = await local.startNewSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.codex,
+            cwd: '/repo',
+          );
+          final key = (launch as AcpSessionLaunchStarted).key;
+          final active = expectLater(
+            local.prompt(key, const [AcpTextContent('active')]),
+            throwsA(isA<AcpRemoteException>()),
+          );
+          final steered = expectLater(
+            local.prompt(key, const [AcpTextContent('adjust')]),
+            throwsA(
+              isA<AcpPromptFailedMidTurnException>().having(
+                (e) => e.cause,
+                'cause',
+                isA<AcpRemoteException>(),
+              ),
+            ),
+          );
+          final id = local.state
+              .byKeyValue(key.value)!
+              .timeline
+              .entries
+              .whereType<AcpMessageEntry>()
+              .last
+              .messageId!;
+          server.steeringGate.complete('injected');
+          expect(
+            await local.steerQueuedPrompt(key, id),
+            AcpSteeringOutcome.injected,
+          );
+          server.failNextPrompt('Agent error');
+          await Future.wait([active, steered]);
+          expect(server.promptInputs, hasLength(1));
+        },
+      );
+
+      for (final (event, written) in [
+        ('window close', false),
+        ('window close', true),
+        ('writer takeover', false),
+        ('writer takeover', true),
+        ('connection loss', true),
+      ]) {
+        final takeover = event == 'writer takeover';
+        test('settles a pending steer on $event '
+            '${written ? 'after' : 'before'} the write', () async {
+          final custom = _FakeConnector(
+            serverFactory: (_, _) => _FakeAcpServer(supportsSteering: true),
+          );
+          final local = buildManagerWith(custom);
+          final launch = await local.startNewSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.codex,
+            cwd: '/repo',
+          );
+          final key = (launch as AcpSessionLaunchStarted).key;
+          final server = custom.servers[key.bridgeId]!..holdPrompts = true;
+          // An earlier frame can still own the serialized transport writer.
+          if (!written) server.promptWriteGate = Completer<void>();
+          final active = expectLater(
+            local.prompt(key, const [AcpTextContent('active')]),
+            throwsA(anything),
+          );
+          final composer = AcpComposerController(
+            manager: local,
+            sessionKey: key,
+            initialSession: local.state.byKeyValue(key.value),
+          )..setText('selected');
+          addTearDown(composer.dispose);
+          expect(await composer.send(), isTrue);
+          final id = local.state
+              .byKeyValue(key.value)!
+              .timeline
+              .entries
+              .whereType<AcpMessageEntry>()
+              .last
+              .messageId!;
+          final steer = local.steerQueuedPrompt(key, id);
+          await _pump();
+          expect(server.steeringRequests.length, written ? 1 : 0);
+          expect(local.state.byKeyValue(key.value)!.steeringMessageId, id);
+          if (takeover) {
+            custom
+                .statesFor(key.bridgeId)
+                .add(
+                  MonkeyMuxAcpTransportState(
+                    status: MonkeyMuxAcpTransportStatus.heldElsewhere,
+                    bridgeId: key.bridgeId,
+                    lastDeliveredSequence: 0,
+                    writer: MonkeyMuxAcpRemoteWriter(
+                      label: 'iPad',
+                      lastActiveAt: DateTime(2026),
+                      leaseLost: true,
+                    ),
+                  ),
+                );
+          } else if (event == 'connection loss') {
+            custom
+                .statesFor(key.bridgeId)
+                .add(
+                  MonkeyMuxAcpTransportState(
+                    status: MonkeyMuxAcpTransportStatus.closed,
+                    bridgeId: key.bridgeId,
+                    lastDeliveredSequence: 0,
+                  ),
+                );
+          } else {
+            await local.releaseSessionsForClosingMuxWindow(
+              hostId: 1,
+              bridgeId: key.bridgeId,
+            );
+          }
+          expect(await steer, written ? isNull : AcpSteeringOutcome.declined);
+          await active;
+          await _pump();
+          if (written) {
+            expect(composer.text, isEmpty);
+            expect(
+              composer.turnRecovery?.kind,
+              AcpTurnRecoveryKind.unconfirmed,
+            );
+            expect(composer.turnRecovery!.drafts.single.text, 'selected');
+            composer.editLastPrompt();
+          }
+          expect(composer.text, 'selected');
+          expect(composer.turnRecovery, isNull);
+          // The old response can arrive after local ownership is gone.
+          server.steeringGate.complete('injected');
+          expect(server.promptInputs, hasLength(1));
+          final reopened = await local.reconnectSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.codex,
+            cwd: '/repo',
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            takeOver: takeover,
+          );
+          expect(reopened, isA<AcpSessionLaunchStarted>());
+          await _pump();
+          final next = custom.servers[key.bridgeId]!;
+          expect(next, isNot(same(server)));
+          expect(next.promptInputs, isEmpty);
+          expect(next.steeringRequests, isEmpty);
+        });
+      }
+
+      for (final outcome in [
+        'injected',
+        'promptRequired',
+        'failed',
+        'startedNewTurn', // Unexpected when host-owned fallback was negotiated.
+        'unknown',
+      ]) {
+        test(
+          'steering a selected queued prompt handles $outcome without double delivery',
+          () async {
+            final server = _FakeAcpServer(supportsSteering: true)
+              ..holdPrompts = true;
+            final local = buildManagerWith(
+              _FakeConnector(serverFactory: (_, _) => server),
+            );
+            final launch = await local.startNewSession(
+              hostId: 1,
+              providerId: AcpBuiltinProviderIds.codex,
+              cwd: '/repo',
+            );
+            final key = (launch as AcpSessionLaunchStarted).key;
+            final first = local.prompt(key, const [AcpTextContent('active')]);
+            final second = local.prompt(key, const [AcpTextContent('wait')]);
+            const selected = [
+              AcpTextContent('use this'),
+              AcpImageContent(data: 'AQ==', mimeType: 'image/png'),
+            ];
+            final third = local.prompt(key, selected);
+            final thirdOutcome =
+                outcome == 'unknown' || outcome == 'startedNewTurn'
+                ? expectLater(third, throwsA(isA<AcpProtocolException>()))
+                : third.then<void>((_) {});
+            List<AcpMessageEntry> messages() => local.state
+                .byKeyValue(key.value)!
+                .timeline
+                .entries
+                .whereType<AcpMessageEntry>()
+                .where((entry) => entry.role == AcpMessageRole.user)
+                .toList();
+            final id = messages().last.messageId!;
+            final steer = local.steerQueuedPrompt(key, id);
+            await local.steerQueuedPrompt(key, id);
+            await _pump();
+            expect(server.steeringRequests.single, {
+              'sessionId': key.acpSessionId,
+              'prompt': [for (final block in selected) block.toJson()],
+              '_meta': {
+                'steering': {'idleBehavior': 'promptRequired'},
+              },
+            });
+            expect(local.state.byKeyValue(key.value)!.steeringMessageId, id);
+            expect(server.cancelledSessions, isEmpty);
+            if (outcome == 'injected') {
+              server.steeringGate.complete(outcome);
+              expect(await steer, AcpSteeringOutcome.injected);
+              // Codex may echo the steer after more output from the active turn.
+              server.pushUpdate(key.acpSessionId, {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': 'still working'},
+              });
+              for (final block in selected) {
+                server.pushUpdate(key.acpSessionId, {
+                  'sessionUpdate': 'user_message_chunk',
+                  'content': block.toJson(),
+                });
+              }
+              await _pump();
+              expect(
+                local.state.byKeyValue(key.value)!.promptStatus,
+                AcpPromptStatus.streaming,
+              );
+              expect(server.promptInputs, hasLength(1));
+            }
+            server.completeNextPrompt();
+            await first;
+            await _pump();
+            if (outcome != 'injected') {
+              expect(server.promptInputs, hasLength(1));
+              server.steeringGate.complete(outcome);
+              await steer;
+            }
+            await _pump();
+            final declined = outcome == 'promptRequired' || outcome == 'failed';
+            expect(messages().last.queued, declined);
+            expect(server.promptInputs.last, [
+              const AcpTextContent('wait').toJson(),
+            ]);
+            server.completeNextPrompt();
+            await second;
+            if (declined) {
+              await _pump();
+              expect(server.promptInputs.last, [
+                for (final block in selected) block.toJson(),
+              ]);
+              server.completeNextPrompt();
+            }
+            await thirdOutcome;
+            expect(server.promptInputs, hasLength(declined ? 3 : 2));
+            expect(messages(), hasLength(3));
+          },
+        );
+      }
+
+      test(
         'queues follow-up prompts and dispatches them sequentially',
         () async {
           final key = await startCopilot();
@@ -2405,6 +2694,12 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(userMessages, hasLength(2));
           expect(userMessages.first.queued, isFalse);
           expect(userMessages.last.queued, isTrue);
+          expect(
+            manager.state.byKeyValue(key.value)!.canSteerQueuedPrompt,
+            isFalse,
+          );
+          await manager.steerQueuedPrompt(key, userMessages.last.messageId!);
+          expect(server.steeringRequests, isEmpty);
 
           server.completeNextPrompt();
           await first;

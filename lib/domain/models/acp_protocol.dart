@@ -1,4 +1,5 @@
 import 'acp_json.dart';
+import 'agent_version.dart';
 
 /// Information identifying an ACP implementation.
 final class AcpImplementation implements AcpExtensible {
@@ -490,6 +491,25 @@ final class AcpInitializeResult implements AcpExtensible {
         'authMethods',
       ]),
     );
+  }
+
+  /// Whether this adapter supports steering with host-owned idle fallback.
+  /// Older adapters advertise steering too, but can start an untracked turn.
+  bool get supportsSteering {
+    if (meta['steering'] case {'supported': true}) {
+      final agent = AcpJson.objectField(extensions, 'agentInfo');
+      final minimum = switch (agent?['name']) {
+        '@agentclientprotocol/codex-acp' => '2.4.0',
+        '@agentclientprotocol/claude-agent-acp' => '0.64.0',
+        _ => null,
+      };
+      final version = agent?['version'];
+      return minimum != null &&
+          version is String &&
+          parseAgentVersion(version) == version &&
+          compareAgentVersions(version, minimum) >= 0;
+    }
+    return false;
   }
 
   /// Negotiated ACP major version.
@@ -1186,6 +1206,15 @@ final class AcpSessionListResult implements AcpExtensible {
 
   @override
   final AcpJsonMap extensions;
+}
+
+/// How the agent handled a mid-turn message.
+enum AcpSteeringOutcome {
+  /// The active turn accepted the input.
+  injected,
+
+  /// The input was not consumed and can be sent normally.
+  declined,
 }
 
 /// Forward-compatible ACP prompt stop reason.

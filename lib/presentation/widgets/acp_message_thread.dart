@@ -180,6 +180,8 @@ class AcpMessageThread extends StatefulWidget {
     this.physics,
     this.footer,
     this.onStickyPromptTap,
+    this.onSteerQueuedPrompt,
+    this.steeringMessageId,
     this.imageResolver,
     this.onTapImage,
     this.onOpenResource,
@@ -230,6 +232,12 @@ class AcpMessageThread extends StatefulWidget {
   /// Containers can use this to suspend live-follow behavior before the scroll
   /// animation begins.
   final VoidCallback? onStickyPromptTap;
+
+  /// Offers one local queued prompt to the active turn.
+  final ValueChanged<String>? onSteerQueuedPrompt;
+
+  /// Prompt currently awaiting acknowledgement from the agent.
+  final String? steeringMessageId;
 
   /// Resolver for non-inline images.
   final AcpImageResolver? imageResolver;
@@ -1394,6 +1402,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       case AcpUserPromptEntry():
         return AcpUserPromptView(
           entry: entry,
+          onSteer: widget.onSteerQueuedPrompt,
+          steering:
+              widget.steeringMessageId != null &&
+              widget.steeringMessageId == entry.localMessageId,
           imageResolver: widget.imageResolver,
           onTapImage: widget.onTapImage,
           onOpenResource: navigation.onOpenResource,
@@ -1569,6 +1581,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     } else if (entry is AcpUserPromptEntry && threadChild.userParts != null) {
       content = AcpUserPromptView(
         entry: entry,
+        onSteer: widget.onSteerQueuedPrompt,
+        steering:
+            widget.steeringMessageId != null &&
+            widget.steeringMessageId == entry.localMessageId,
         parts: threadChild.userParts,
         segmentIndex: threadChild.userPartIndex,
         segmentCount: threadChild.userPartCount,

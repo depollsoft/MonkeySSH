@@ -402,6 +402,34 @@ final class AcpClient {
     return AcpPromptResult.fromJson(_requireObject(result));
   }
 
+  /// Offers input to the running turn, leaving idle fallback to the local queue.
+  Future<AcpSteeringOutcome> steer({
+    required String sessionId,
+    required List<AcpContentBlock> content,
+    required void Function() onSent,
+  }) async {
+    _requireCapability(
+      '_session/steering',
+      _initialization?.supportsSteering ?? false,
+    );
+    final result = await connection.request(
+      '_session/steering',
+      params: <String, Object?>{
+        'sessionId': sessionId,
+        'prompt': content.map((block) => block.toJson()).toList(),
+        '_meta': {
+          'steering': {'idleBehavior': 'promptRequired'},
+        },
+      },
+      onWriteStarted: onSent,
+    );
+    return switch (_requireObject(result)['outcome']) {
+      'injected' => AcpSteeringOutcome.injected,
+      'promptRequired' || 'failed' => AcpSteeringOutcome.declined,
+      _ => throw const AcpProtocolException('Unknown steering outcome.'),
+    };
+  }
+
   /// Cancels the active prompt turn for [sessionId].
   Future<void> cancel(String sessionId) => connection.notify(
     'session/cancel',

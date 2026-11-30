@@ -352,6 +352,7 @@ final class AcpSessionState {
     Map<String, AcpChildActivity> childStates = const {},
     Map<String, AcpLiveTool> liveTools = const {},
     this.lastStopReason,
+    this.steeringMessageId,
     this.promptStatus = AcpPromptStatus.idle,
     List<AcpPendingPermission> pendingPermissions =
         const <AcpPendingPermission>[],
@@ -455,6 +456,17 @@ final class AcpSessionState {
 
   /// Current prompt turn status.
   final AcpPromptStatus promptStatus;
+
+  /// Local prompt awaiting a steering acknowledgement, if any.
+  final String? steeringMessageId;
+
+  /// Whether a queued message can be offered to this turn.
+  bool get canSteerQueuedPrompt =>
+      attached &&
+      status == AcpConnectionStatus.ready &&
+      promptStatus == AcpPromptStatus.streaming &&
+      steeringMessageId == null &&
+      (initialization?.supportsSteering ?? false);
 
   /// Permission requests awaiting a user decision.
   final List<AcpPendingPermission> pendingPermissions;
@@ -576,6 +588,8 @@ final class AcpSessionState {
     AcpStopReason? lastStopReason,
     bool clearLastStopReason = false,
     AcpPromptStatus? promptStatus,
+    String? steeringMessageId,
+    bool clearSteeringMessageId = false,
     List<AcpPendingPermission>? pendingPermissions,
     List<AcpPendingWrite>? pendingWrites,
     List<AcpSessionElicitation>? pendingElicitations,
@@ -614,6 +628,9 @@ final class AcpSessionState {
         ? null
         : (lastStopReason ?? this.lastStopReason),
     promptStatus: promptStatus ?? this.promptStatus,
+    steeringMessageId: clearSteeringMessageId
+        ? null
+        : steeringMessageId ?? this.steeringMessageId,
     pendingPermissions: pendingPermissions ?? this.pendingPermissions,
     pendingWrites: pendingWrites ?? this.pendingWrites,
     pendingElicitations: pendingElicitations ?? this.pendingElicitations,
@@ -654,6 +671,7 @@ final class AcpSessionState {
           usage == other.usage &&
           lastStopReason == other.lastStopReason &&
           promptStatus == other.promptStatus &&
+          steeringMessageId == other.steeringMessageId &&
           transportState == other.transportState &&
           error == other.error &&
           warning == other.warning &&
@@ -705,7 +723,7 @@ final class AcpSessionState {
     initialization,
     pendingAuthentication,
     autoApprovePermissions,
-    promptStatus,
+    Object.hash(promptStatus, steeringMessageId),
     usage,
     lastStopReason,
     transportState,

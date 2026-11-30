@@ -22,6 +22,33 @@ class _UnreadableMap extends MapBase<String, Object?> {
 
 void registerAcpProtocolTests() {
   group('acp_protocol', () {
+    test(
+      'steering requires an adapter that honors host-owned idle fallback',
+      () {
+        bool supports(String name, String? version, {bool advertised = true}) =>
+            AcpInitializeResult.fromJson({
+              'protocolVersion': 1,
+              'agentInfo': {
+                'name': '@agentclientprotocol/$name',
+                'version': version,
+              },
+              '_meta': {
+                'steering': {'supported': advertised},
+              },
+            }).supportsSteering;
+        expect(supports('codex-acp', '2.3.9'), isFalse);
+        expect(supports('codex-acp', '2.4.0-rc.1'), isFalse);
+        expect(supports('codex-acp', '2.4.0'), isTrue);
+        expect(supports('codex-acp', '2.12.1'), isTrue);
+        expect(supports('claude-agent-acp', '0.63.9'), isFalse);
+        expect(supports('claude-agent-acp', '0.64.0'), isTrue);
+        expect(supports('codex-acp', null), isFalse);
+        expect(supports('codex-acp', 'unknown'), isFalse);
+        expect(supports('custom', '9.0.0'), isFalse);
+        expect(supports('codex-acp', '2.4.0', advertised: false), isFalse);
+      },
+    );
+
     test('parses capabilities and preserves unknown extensions', () {
       final result = AcpInitializeResult.fromJson({
         'protocolVersion': 1,

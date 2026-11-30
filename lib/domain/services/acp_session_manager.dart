@@ -734,6 +734,12 @@ class AcpSessionManager {
     );
   }
 
+  /// Offers a queued prompt to the running turn. A stale tap has no outcome.
+  Future<AcpSteeringOutcome?> steerQueuedPrompt(
+    AcpSessionKey key,
+    String localMessageId,
+  ) async => _controllers[key.value]?.steerQueuedPrompt(localMessageId);
+
   /// Cancels the active prompt turn for [key].
   Future<void> cancelPrompt(AcpSessionKey key) =>
       _requireController(key).cancelPrompt();
@@ -2599,6 +2605,7 @@ class _SessionController {
   final Queue<_QueuedAcpPrompt> _promptQueue = Queue<_QueuedAcpPrompt>();
   var _queuedPromptBytes = 0;
   var _promptActive = false;
+  _QueuedAcpPrompt? _activePrompt;
   var _detachedTurnInFlight = false;
   Timer? _detachedTurnStatusTimer;
   Timer? _recentPersistTimer;
@@ -4314,6 +4321,83 @@ class _SessionController {
     return queued.completer.future;
   }
 
+  Future<AcpSteeringOutcome?> steerQueuedPrompt(String messageId) async {
+    if (_disposed ||
+        !_state.canSteerQueuedPrompt ||
+        !_holdsAttachment ||
+        _historyReplayPublicationHeld ||
+        _replacementSessionId != null) {
+      return null;
+    }
+    final queued = _promptQueue.firstWhereOrNull(
+      (p) => p.localMessageId == messageId,
+    );
+    if (queued == null) return null; // A stale tap after normal dispatch.
+    final active = _activePrompt;
+    _applyReceivedSessionUpdates();
+    _timelineBuilder.expectSteerEcho(messageId, queued.content);
+    _update((s) => s.copyWith(steeringMessageId: messageId));
+    var sent = false;
+    var consumed = false;
+    try {
+      final outcome = await attachment.client.steer(
+        sessionId: _key.acpSessionId,
+        content: queued.content,
+        onSent: () => sent = true,
+      );
+      if (outcome == AcpSteeringOutcome.declined) return outcome;
+      consumed = true;
+      if (active != null) {
+        queued.completer.complete(
+          active.completer.future.onError<AcpRemoteException>(
+            (error, stack) => Error.throwWithStackTrace(
+              AcpPromptFailedMidTurnException(error),
+              stack,
+            ),
+          ),
+        );
+      } else {
+        // A reattached turn has no local prompt response to observe.
+        queued.completer.complete(
+          const AcpPromptResult(stopReason: AcpStopReason('unknown')),
+        );
+      }
+      return outcome;
+    } on Object catch (error, stack) {
+      if (!sent ||
+          (error is AcpRemoteException &&
+              error is! AcpRequestCancelledException)) {
+        return AcpSteeringOutcome.declined;
+      }
+      // Delivery is ambiguous. The composer offers explicit recovery rather
+      // than having the queue automatically send the same content again.
+      consumed = true;
+      queued.completer.completeError(error, stack);
+      return null;
+    } finally {
+      AcpTimeline? timeline;
+      if (consumed) {
+        if (_promptQueue.remove(queued)) {
+          _queuedPromptBytes -= queued.encodedBytes;
+        }
+        timeline = _timelineBuilder.markLocalUserPromptSent(messageId);
+      } else {
+        _timelineBuilder.forgetSteerEcho(messageId);
+        if (!_promptQueue.contains(queued)) {
+          // Close or writer takeover already returned the rest of the queue.
+          queued.completer.completeError(const AcpPromptNotSentException());
+          timeline = _timelineBuilder.removeLocalUserPrompt(messageId);
+        }
+      }
+      if (!_disposed) {
+        _update(
+          (s) => s.copyWith(clearSteeringMessageId: true, timeline: timeline),
+        );
+        unawaited(_drainPromptQueue());
+      }
+    }
+  }
+
   Future<void> _drainPromptQueue() async {
     if (_promptActive ||
         _detachedTurnInFlight ||
@@ -4325,6 +4409,7 @@ class _SessionController {
     _promptActive = true;
     try {
       while (_promptQueue.isNotEmpty &&
+          _state.steeringMessageId == null &&
           !_disposed &&
           !_detachedTurnInFlight &&
           !_historyReplayPublicationHeld &&
@@ -4332,10 +4417,14 @@ class _SessionController {
           _holdsAttachment &&
           _state.attached) {
         final queued = _promptQueue.removeFirst();
+        _activePrompt = queued;
         _queuedPromptBytes -= queued.encodedBytes;
         _applyReceivedSessionUpdates();
         final dispatchedTimeline = _timelineBuilder
-            .markLocalUserPromptDispatched(queued.localMessageId);
+            .markLocalUserPromptDispatched(
+              queued.localMessageId,
+              queued.content,
+            );
         // A queued prompt's row may precede the tail of the previous turn.
         final outputAtDispatch = _rootOutputRevision;
         _update(
@@ -4448,6 +4537,7 @@ class _SessionController {
         }
       }
     } finally {
+      _activePrompt = null;
       _promptActive = false;
       _scheduleRecentPersistence();
     }
@@ -5028,7 +5118,9 @@ class _SessionController {
   /// the device no longer holds the input.
   void _returnQueuedPromptsHeldElsewhere() {
     if (_promptQueue.isEmpty) return;
-    final returned = _promptQueue.toList(growable: false);
+    final returned = _promptQueue
+        .where((p) => p.localMessageId != _state.steeringMessageId)
+        .toList(growable: false);
     _promptQueue.clear();
     _queuedPromptBytes = 0;
     for (final queued in returned) {
@@ -5097,6 +5189,7 @@ class _SessionController {
     _stopDetachedTurnMonitor();
     while (_promptQueue.isNotEmpty) {
       final queued = _promptQueue.removeFirst();
+      if (queued.localMessageId == _state.steeringMessageId) continue;
       if (!queued.completer.isCompleted) {
         queued.completer.completeError(const AcpPromptNotSentException());
       }
