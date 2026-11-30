@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/widgets.dart';
@@ -21,6 +22,7 @@ import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
 import 'tmux_service.dart';
 
+part 'monkeymux_service_acp_stream.dart';
 part 'monkeymux_service_demo.dart';
 
 typedef _MonkeyMuxAgentSessionMetadata = ({
@@ -152,6 +154,10 @@ class MonkeyMuxServerStatus {
   /// visibility reports (DEC private mode 2033).
   bool get supportsClientVisibility =>
       capabilities.contains('client-visibility');
+
+  /// Whether native chats can attach over the workspace control connection.
+  bool get supportsAcpStreams =>
+      capabilities.contains(monkeyMuxAcpStreamCapability);
 
   /// Whether this server differs from the app-bundled helper version.
   bool needsUpdate(String bundledVersion) {
@@ -1128,6 +1134,62 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     return name == null || name.isEmpty ? null : name;
   }
 
+  /// Opens [bridgeId] over [session]'s workspace control connection.
+  ///
+  /// Returns `null` when [session] has no MonkeyMux workspace or its server
+  /// cannot relay bridge streams, so the caller attaches over SSH instead.
+  ///
+  /// The decision uses the hello of the control connection the stream will
+  /// travel on. Other connections can reach a different server: an upgrade
+  /// keeps the outgoing helper alive as a native bridge host, and a channel
+  /// opened before the upgrade stays connected to it. When that channel's
+  /// server is older than [installedVersion] it reconnects once, which reaches
+  /// whichever helper now owns the workspace socket.
+  Future<MonkeyMuxAcpStream?> openAcpStream(
+    SshSession session,
+    String bridgeId, {
+    String? installedVersion,
+  }) async {
+    final workspace = workspaceName(session);
+    if (workspace == null || isAppReviewDemoSession(session)) return null;
+    final key = _MonkeyMuxWatchKey(session.connectionId, workspace);
+    final state = _stateFor(key);
+    var observer = _resolveObserver(session, workspace, key);
+    var status = await observer.ensureConnectionStatus();
+    if (!(status?.supportsAcpStreams ?? false)) {
+      final pending = state.outgoingHelperRecycle;
+      final version = status?.version?.trim();
+      final installed = installedVersion?.trim();
+      if (pending != null) {
+        await pending;
+      } else if (version != null &&
+          version.isNotEmpty &&
+          installed != null &&
+          installed.isNotEmpty &&
+          version != installed &&
+          version != state.outgoingHelperVersion) {
+        // Remember the version left behind so a server that really is older
+        // (an update the user declined) is not reconnected on every attach.
+        state.outgoingHelperVersion = version;
+        final recycle = resetServerRuntime(session.connectionId, workspace);
+        state.outgoingHelperRecycle = recycle;
+        try {
+          await recycle;
+        } finally {
+          if (identical(state.outgoingHelperRecycle, recycle)) {
+            state.outgoingHelperRecycle = null;
+          }
+        }
+      } else {
+        return null;
+      }
+      observer = _resolveObserver(session, workspace, key);
+      status = await observer.ensureConnectionStatus();
+      if (!(status?.supportsAcpStreams ?? false)) return null;
+    }
+    return observer.openAcpStream(bridgeId);
+  }
+
   /// Runs a short-lived command through the MonkeyMux control client.
   @override
   Future<TerminalClientCommandResult> runClientCommand(
@@ -1708,6 +1770,9 @@ class _MonkeyMuxSessionState {
 
   List<TmuxWindow>? windows;
   MonkeyMuxServerStatus? serverStatus;
+  // A reconnect away from an outgoing helper, and the version it left.
+  Future<void>? outgoingHelperRecycle;
+  String? outgoingHelperVersion;
   Future<List<TmuxWindow>>? windowListRequest;
   Future<void>? agentMetadataRequest;
   Set<int>? agentMetadataRequestPanePids;
@@ -2058,8 +2123,19 @@ class _MonkeyMuxWindowChangeObserver {
     this.controlResponseTimeoutOverride,
   }) : _controller = StreamController<TmuxWindowChangeEvent>.broadcast() {
     _controller
-      ..onListen = _ensureStarted
-      ..onCancel = () => unawaited(dispose());
+      ..onListen = () {
+        _disposeWhenAcpStreamsEnd = false;
+        unawaited(_ensureStarted());
+      }
+      ..onCancel = () {
+        // Native chats keep using the channel after the window list's last
+        // listener leaves; the last of them to close disposes it.
+        if (_acpStreams.isEmpty) {
+          unawaited(dispose());
+        } else {
+          _disposeWhenAcpStreamsEnd = true;
+        }
+      };
   }
 
   final SshSession session;
@@ -2077,6 +2153,13 @@ class _MonkeyMuxWindowChangeObserver {
   final _normalCommandQueue = Queue<_MonkeyMuxControlRequest>();
   final _lowCommandQueue = Queue<_MonkeyMuxControlRequest>();
   final _pendingCommands = <String, _MonkeyMuxControlRequest>{};
+  final _acpStreams = <String, _MonkeyMuxAcpControlStream>{};
+  var _nextAcpStreamId = 0;
+  // The current control connection's own hello. The service-wide status can
+  // come from another connection that reached a different server.
+  MonkeyMuxServerStatus? _connectionStatus;
+  var _disposeWhenAcpStreamsEnd = false;
+  var _endingAcpStreams = false;
 
   SSHSession? _controlSession;
   Timer? _reconnectTimer;
@@ -2258,6 +2341,79 @@ class _MonkeyMuxWindowChangeObserver {
     }
   }
 
+  /// The current control connection's hello, connecting first if needed.
+  Future<MonkeyMuxServerStatus?> ensureConnectionStatus() async {
+    if (!isControlChannelReady || _connectionStatus == null) {
+      // Every control connection starts with the server's hello, so any reply
+      // means its capabilities are known.
+      await runCommand(const {'type': 'ping'});
+    }
+    return _connectionStatus;
+  }
+
+  /// Opens a relayed bridge stream on the current control connection.
+  Future<MonkeyMuxAcpStream> openAcpStream(String bridgeId) async {
+    // Registered before the request goes out: output can follow the reply in
+    // the same read.
+    final stream = _MonkeyMuxAcpControlStream(this, 'a${++_nextAcpStreamId}');
+    _acpStreams[stream.id] = stream;
+    try {
+      await runCommand({
+        'type': 'acp_stream_open',
+        'stream': stream.id,
+        'bridgeId': bridgeId,
+      });
+    } on Object {
+      stream._end();
+      rethrow;
+    }
+    final controlSession = _controlSession;
+    if (stream._ended || controlSession == null) {
+      stream._end();
+      throw const MonkeyMuxInstallException(
+        'MonkeyMux control channel closed.',
+      );
+    }
+    stream._bind(controlSession);
+    return stream;
+  }
+
+  void _removeAcpStream(_MonkeyMuxAcpControlStream stream) {
+    if (!identical(_acpStreams[stream.id], stream)) return;
+    _acpStreams.remove(stream.id);
+    // Streams ended by a lost control connection reconnect through this same
+    // observer, so only a chat that closed for good may release it.
+    if (_acpStreams.isEmpty &&
+        _disposeWhenAcpStreamsEnd &&
+        !_endingAcpStreams) {
+      scheduleMicrotask(() {
+        // Disposal fails queued and in-flight commands, such as a bridge
+        // list sent over this channel. With any left, it stays like an
+        // observer created just to run commands.
+        if (_acpStreams.isEmpty &&
+            _disposeWhenAcpStreamsEnd &&
+            !_controller.hasListener &&
+            _pendingCommands.isEmpty &&
+            _normalCommandQueue.isEmpty &&
+            _lowCommandQueue.isEmpty) {
+          unawaited(dispose());
+        }
+      });
+    }
+  }
+
+  /// Ends every stream of a control connection that is going away.
+  void _endAcpStreams() {
+    _endingAcpStreams = true;
+    try {
+      for (final stream in _acpStreams.values.toList()) {
+        stream._end();
+      }
+    } finally {
+      _endingAcpStreams = false;
+    }
+  }
+
   void _drainCommands() {
     final controlSession = _controlSession;
     if (controlSession == null) return;
@@ -2337,12 +2493,12 @@ class _MonkeyMuxWindowChangeObserver {
     }
     switch (response.type) {
       case 'hello':
-        onServerStatus(
-          MonkeyMuxServerStatus(
-            version: response.version,
-            capabilities: response.capabilities.toSet(),
-          ),
+        final status = MonkeyMuxServerStatus(
+          version: response.version,
+          capabilities: response.capabilities.toSet(),
         );
+        _connectionStatus = status;
+        onServerStatus(status);
       case 'window_updated':
       case 'window_added':
         final window = response.window;
@@ -2360,6 +2516,13 @@ class _MonkeyMuxWindowChangeObserver {
         if (!_controller.isClosed) {
           _controller.add(const TmuxWindowReloadEvent());
         }
+      case 'acp_stream_data':
+        _acpStreams[response.stream]?._deliver(
+          response.data ?? '',
+          response.bytes ?? 0,
+        );
+      case 'acp_stream_closed':
+        _acpStreams[response.stream]?._end();
     }
   }
 
@@ -2404,6 +2567,8 @@ class _MonkeyMuxWindowChangeObserver {
   }
 
   Future<void> _cleanup() async {
+    _endAcpStreams();
+    _connectionStatus = null;
     final stdoutSubscription = _stdoutSubscription;
     final doneSubscription = _doneSubscription;
     final controlSession = _controlSession;
@@ -2551,6 +2716,8 @@ class _MonkeyMuxControlResponse {
     this.focusChanged = false,
     this.pushResult,
     this.pushEvents,
+    this.stream,
+    this.bytes,
   });
 
   factory _MonkeyMuxControlResponse.fromJson(Map<String, Object?> json) =>
@@ -2596,6 +2763,8 @@ class _MonkeyMuxControlResponse {
             events.whereType<String>().toList(growable: false),
           _ => null,
         },
+        stream: json['stream'] as String?,
+        bytes: json['bytes'] as int?,
       );
 
   static _MonkeyMuxControlResponse? tryParse(String line) {
@@ -2628,6 +2797,8 @@ class _MonkeyMuxControlResponse {
   final bool focusChanged;
   final String? pushResult;
   final List<String>? pushEvents;
+  final String? stream;
+  final int? bytes;
 
   bool get isError => status == 'error' || type == 'error';
 }

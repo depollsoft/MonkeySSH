@@ -2610,6 +2610,37 @@ touch "$HOME/installed"
     },
   );
 
+  test(
+    'a burst of output pauses the channel until the pump catches up',
+    () async {
+      final (:transport, :channel) = await _openHistoryTransport(
+        _DecodeDiagnostics(),
+      );
+      var received = 0;
+      final frames = transport.incomingFrames.listen((_) => received += 1);
+      addTearDown(frames.cancel);
+      const count = 2048;
+      final burst = StringBuffer();
+      for (var sequence = 1; sequence <= count; sequence++) {
+        burst.write(
+          _historyOutput(sequence, {
+            'jsonrpc': '2.0',
+            'method': 'tail',
+            'params': {'pad': 'p' * 960},
+          }),
+        );
+      }
+      channel.addText(burst.toString());
+      await _waitUntil(() => channel.stdout.isPaused);
+
+      await _waitUntil(
+        () => received == count,
+        timeout: const Duration(seconds: 10),
+      );
+      expect(channel.stdout.isPaused, isFalse);
+    },
+  );
+
   test('15 MB history decodes off-isolate and reaches RPC in order', () async {
     final diagnostics = _DecodeDiagnostics();
     final (:transport, :channel) = await _openHistoryTransport(diagnostics);
@@ -2748,7 +2779,9 @@ touch "$HOME/installed"
     );
     final frames = await received;
     expect(pausedDuringDecode, isTrue);
-    expect(resumeCount, 1);
+    // Once when the pump has scanned most of the 4 MiB burst, once after the
+    // worker decoded the frame.
+    expect(resumeCount, 2);
     expect(channel.stdout.isPaused, isFalse);
     expect(frames.map((frame) => frame.message['method']), [
       'first',
@@ -3438,5 +3471,372 @@ touch "$HOME/installed"
 
     final error = await failed;
     expect(error.kind, MonkeyMuxAcpBridgeErrorKind.invalidFrame);
+  });
+
+  group('native chat over the workspace control channel', () {
+    // A fake MonkeyMux server on one control channel. With [relay] it relays
+    // the bridge itself and answers each bridge hello; without it, it reports
+    // a server that predates acp-stream-v1.
+    ({
+      MonkeyMuxAcpBridgeService bridge,
+      MonkeyMuxService mux,
+      SshSession session,
+      List<String> commands,
+      List<_TestChannel> controls,
+      List<_TestChannel> sshAttaches,
+      List<Map<String, Object?>> streamFrames,
+    })
+    harness({
+      bool relay = true,
+      int connectionId = 1801,
+      String installedVersion = 'test',
+      // Per control connection, in the order they open; the last repeats.
+      List<({String version, bool relay})>? servers,
+    }) {
+      final client = MockSshClient();
+      final session = _sshSession(client, connectionId: connectionId)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'work';
+      final installer = _FakeInstaller(
+        MonkeyMuxInstallation(
+          executablePath: '/bin/monkeymux',
+          platform: 'darwin-arm64',
+          version: installedVersion,
+        ),
+      );
+      final mux = MonkeyMuxService(installer: installer);
+      final serverPlan = servers ?? [(version: '0.1.271', relay: relay)];
+      final commands = <String>[];
+      final controls = <_TestChannel>[];
+      final sshAttaches = <_TestChannel>[];
+      final streamFrames = <Map<String, Object?>>[];
+      String bridgeHello() => _frame({
+        'version': 1,
+        'type': 'hello',
+        'bridgeId': _bridgeId,
+        'clientId': _otherBridgeId,
+        'canSend': true,
+        'bridge': _metadata(pendingRequestCount: 0),
+      });
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        invocation,
+      ) async {
+        final command = invocation.positionalArguments.single as String;
+        commands.add(command);
+        if (command.contains("'acp'")) {
+          late _TestChannel attach;
+          attach = _TestChannel(
+            onWrite: (value) {
+              if (_decodeFrame(utf8.encode(value))['type'] == 'hello') {
+                attach.addText(bridgeHello());
+              }
+            },
+          );
+          sshAttaches.add(attach);
+          return attach.session;
+        }
+        final server =
+            serverPlan[controls.length < serverPlan.length
+                ? controls.length
+                : serverPlan.length - 1];
+        late _TestChannel control;
+        control = _TestChannel(
+          onWrite: (line) {
+            final request = _decodeFrame(utf8.encode(line));
+            final type = request['type'];
+            if (!server.relay && type == 'acp_stream_open') {
+              // A helper that predates the relay rejects the request.
+              control.addText(
+                _frame({
+                  'id': request['id'],
+                  'type': 'error',
+                  'status': 'error',
+                  'error': 'unknown control message',
+                }),
+              );
+              return;
+            }
+            if (type is String && type.startsWith('acp_stream_')) {
+              streamFrames.add(request);
+            }
+            switch (type) {
+              case 'ping':
+                control.addText(
+                  _frame({'id': request['id'], 'type': 'pong', 'status': 'ok'}),
+                );
+              case 'acp_stream_open':
+                control.addText(
+                  _frame({
+                    'id': request['id'],
+                    'type': 'acp_stream_opened',
+                    'status': 'ok',
+                    'stream': request['stream'],
+                  }),
+                );
+              case 'acp_stream_write':
+                final data = request['data']! as String;
+                if (_decodeFrame(utf8.encode(data))['type'] == 'hello') {
+                  final reply = bridgeHello();
+                  control.addText(
+                    _frame({
+                      'type': 'acp_stream_data',
+                      'stream': request['stream'],
+                      'data': reply,
+                      'bytes': utf8.encode(reply).length,
+                    }),
+                  );
+                }
+            }
+          },
+        );
+        controls.add(control);
+        control.addText(
+          _frame({
+            'type': 'hello',
+            'status': 'ok',
+            'version': server.version,
+            'capabilities': [if (server.relay) monkeyMuxAcpStreamCapability],
+          }),
+        );
+        return control.session;
+      });
+      addTearDown(() => mux.clearCache(session.connectionId));
+      return (
+        bridge: MonkeyMuxAcpBridgeService(
+          installer: installer,
+          monkeyMuxService: mux,
+        ),
+        mux: mux,
+        session: session,
+        commands: commands,
+        controls: controls,
+        sshAttaches: sshAttaches,
+        streamFrames: streamFrames,
+      );
+    }
+
+    List<Map<String, Object?>> framesOfType(
+      List<Map<String, Object?>> frames,
+      String type,
+    ) => frames.where((frame) => frame['type'] == type).toList();
+
+    test('attaches without an SSH channel of its own', () async {
+      final h = harness();
+      final transport = h.bridge.connect(
+        sessionProvider: () async => h.session,
+        bridgeId: _bridgeId,
+        providerId: 'copilot',
+      );
+      addTearDown(transport.close);
+      await _waitUntil(() => transport.isConnected);
+
+      expect(h.commands, [contains('control')]);
+      expect(h.sshAttaches, isEmpty);
+      final open = framesOfType(h.streamFrames, 'acp_stream_open').single;
+      expect(open['bridgeId'], _bridgeId);
+      // The bridge's reply was acknowledged, so the server may send more.
+      await _waitUntil(
+        () => framesOfType(h.streamFrames, 'acp_stream_ack').isNotEmpty,
+      );
+      expect(
+        framesOfType(
+          h.streamFrames,
+          'acp_stream_ack',
+        ).fold<int>(0, (sum, frame) => sum + (frame['bytes']! as int)),
+        greaterThan(0),
+      );
+
+      await transport.write(
+        utf8.encode(
+          '${jsonEncode({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize'})}\n',
+        ),
+      );
+      Map<String, Object?>? input() =>
+          framesOfType(h.streamFrames, 'acp_stream_write')
+              .map(
+                (frame) => _decodeFrame(utf8.encode(frame['data']! as String)),
+              )
+              .where((message) => message['type'] == 'input')
+              .firstOrNull;
+      await _waitUntil(() => input() != null);
+      expect(input()!['data'], containsPair('method', 'initialize'));
+
+      await transport.close();
+      expect(framesOfType(h.streamFrames, 'acp_stream_close'), [
+        containsPair('stream', open['stream']),
+      ]);
+      expect(h.controls.single.localCloseCount, 0);
+    });
+
+    test(
+      'returns exactly the credit it was sent as output is consumed',
+      () async {
+        final h = harness(connectionId: 1805);
+        final transport = h.bridge.connect(
+          sessionProvider: () async => h.session,
+          bridgeId: _bridgeId,
+          providerId: 'copilot',
+        );
+        addTearDown(transport.close);
+        var received = 0;
+        final frames = transport.incomingFrames.listen((_) => received += 1);
+        addTearDown(frames.cancel);
+        await _waitUntil(() => transport.isConnected);
+        final stream = framesOfType(
+          h.streamFrames,
+          'acp_stream_open',
+        ).single['stream'];
+        int acknowledged() => framesOfType(
+          h.streamFrames,
+          'acp_stream_ack',
+        ).fold<int>(0, (sum, frame) => sum + (frame['bytes']! as int));
+        await _waitUntil(() => acknowledged() > 0);
+        var sent = acknowledged();
+
+        // Frames larger than one 32 KiB pump turn are consumed in pieces.
+        for (var sequence = 1; sequence <= 3; sequence++) {
+          final output = _historyOutput(sequence, {
+            'jsonrpc': '2.0',
+            'method': 'tail',
+            'params': {'pad': 'p' * (300 * 1024)},
+          });
+          final bytes = utf8.encode(output).length;
+          sent += bytes;
+          h.controls.single.addText(
+            _frame({
+              'type': 'acp_stream_data',
+              'stream': stream,
+              'data': output,
+              'bytes': bytes,
+            }),
+          );
+        }
+        await _waitUntil(
+          () => received == 3,
+          timeout: const Duration(seconds: 10),
+        );
+        await _waitUntil(() => acknowledged() == sent);
+      },
+    );
+
+    test(
+      'reattaches through a new stream after the control channel drops',
+      () async {
+        final h = harness(connectionId: 1802);
+        final transport = h.bridge.connect(
+          sessionProvider: () async => h.session,
+          bridgeId: _bridgeId,
+          providerId: 'copilot',
+          reconnectBackoff: const [Duration(milliseconds: 20)],
+        );
+        addTearDown(transport.close);
+        await _waitUntil(() => transport.isConnected);
+
+        await h.controls.single.remoteClose();
+        await _waitUntil(
+          () =>
+              h.controls.length == 2 &&
+              framesOfType(h.streamFrames, 'acp_stream_open').length == 2,
+        );
+        await _waitUntil(() => transport.isConnected);
+        final opens = framesOfType(h.streamFrames, 'acp_stream_open');
+        expect(opens[1]['stream'], isNot(opens[0]['stream']));
+        expect(h.sshAttaches, isEmpty);
+      },
+    );
+
+    test(
+      'keeps the channel for a chat, then releases it when the chat closes',
+      () async {
+        final h = harness(connectionId: 1804);
+        final windows = h.mux
+            .watchWindowChanges(h.session, 'work')
+            .listen((_) {});
+        await _waitUntil(() => h.controls.isNotEmpty);
+        final transport = h.bridge.connect(
+          sessionProvider: () async => h.session,
+          bridgeId: _bridgeId,
+          providerId: 'copilot',
+        );
+        await _waitUntil(() => transport.isConnected);
+
+        // The window list's last listener leaves while the chat is attached.
+        await windows.cancel();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(h.controls.single.localCloseCount, 0);
+        expect(transport.isConnected, isTrue);
+
+        await transport.close();
+        await _waitUntil(() => h.controls.single.localCloseCount == 1);
+        expect(h.controls, hasLength(1));
+      },
+    );
+
+    test(
+      'leaves an outgoing helper for the one that took over the socket',
+      () async {
+        // The channel opened before an upgrade still reaches the old helper,
+        // which stays alive to host native bridges.
+        final h = harness(
+          connectionId: 1806,
+          installedVersion: '0.1.271',
+          servers: [
+            (version: '0.1.270', relay: false),
+            (version: '0.1.271', relay: true),
+          ],
+        );
+        final transport = h.bridge.connect(
+          sessionProvider: () async => h.session,
+          bridgeId: _bridgeId,
+          providerId: 'copilot',
+        );
+        addTearDown(transport.close);
+        await _waitUntil(() => transport.isConnected);
+
+        expect(h.controls, hasLength(2));
+        expect(h.controls.first.localCloseCount, 1);
+        expect(h.sshAttaches, isEmpty);
+        expect(framesOfType(h.streamFrames, 'acp_stream_open'), hasLength(1));
+      },
+    );
+
+    test(
+      'reconnects once to an older server, then attaches over SSH',
+      () async {
+        final h = harness(
+          connectionId: 1807,
+          installedVersion: '0.1.271',
+          servers: [(version: '0.1.270', relay: false)],
+        );
+        for (var attach = 1; attach <= 2; attach++) {
+          final transport = h.bridge.connect(
+            sessionProvider: () async => h.session,
+            bridgeId: _bridgeId,
+            providerId: 'copilot',
+          );
+          addTearDown(transport.close);
+          await _waitUntil(() => transport.isConnected);
+          expect(h.sshAttaches, hasLength(attach));
+        }
+        // The declined update is not retried on the second attach.
+        expect(h.controls, hasLength(2));
+        expect(framesOfType(h.streamFrames, 'acp_stream_open'), isEmpty);
+      },
+    );
+
+    test('falls back to an SSH attach on a server without the relay', () async {
+      final h = harness(relay: false, connectionId: 1803);
+      final transport = h.bridge.connect(
+        sessionProvider: () async => h.session,
+        bridgeId: _bridgeId,
+        providerId: 'copilot',
+      );
+      addTearDown(transport.close);
+      await _waitUntil(() => transport.isConnected);
+
+      expect(h.sshAttaches, hasLength(1));
+      expect(h.commands.last, contains("'connect'"));
+      expect(framesOfType(h.streamFrames, 'acp_stream_open'), isEmpty);
+    });
   });
 }

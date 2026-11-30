@@ -894,6 +894,7 @@ final class MonkeyMuxAcpBridgeService {
     }
     return MonkeyMuxAcpTransport._(
       installer: _installer,
+      monkeyMux: _monkeyMuxService,
       sessionProvider: sessionProvider,
       bridgeId: bridgeId,
       providerHash: _providerHash(providerId),
@@ -983,10 +984,79 @@ final class MonkeyMuxAcpBridgeService {
   }
 }
 
+/// The byte pipe a transport attachment uses to reach its bridge.
+abstract interface class _AcpBridgeChannel {
+  /// Short diagnostics label for how this channel reaches the bridge.
+  String get via;
+
+  Stream<Uint8List> get output;
+
+  /// Reports that the next [bytes] of [output] were processed.
+  void consumed(int bytes);
+
+  void write(Uint8List bytes);
+
+  void close();
+}
+
+/// A bridge attached through `monkeymux acp connect` on its own SSH channel,
+/// for connections without a MonkeyMux workspace that can relay it.
+final class _SshAcpBridgeChannel implements _AcpBridgeChannel {
+  _SshAcpBridgeChannel(this._session)
+    : _stderr = _session.stderr.listen((_) {}, onError: _ignoreStreamError);
+
+  final SSHSession _session;
+  final StreamSubscription<Uint8List> _stderr;
+
+  @override
+  String get via => 'ssh';
+
+  @override
+  Stream<Uint8List> get output => _session.stdout;
+
+  // The SSH channel window opens as output is read; pausing it applies
+  // backpressure instead.
+  @override
+  void consumed(int bytes) {}
+
+  @override
+  void write(Uint8List bytes) => _session.write(bytes);
+
+  @override
+  void close() {
+    unawaited(_stderr.cancel());
+    _session.close();
+  }
+}
+
+/// A bridge relayed by the MonkeyMux server over the workspace control
+/// connection, which holds no SSH channel of its own.
+final class _MonkeyMuxAcpBridgeChannel implements _AcpBridgeChannel {
+  _MonkeyMuxAcpBridgeChannel(this._stream);
+
+  final MonkeyMuxAcpStream _stream;
+
+  @override
+  String get via => 'monkeymux';
+
+  @override
+  Stream<Uint8List> get output => _stream.output;
+
+  @override
+  void consumed(int bytes) => _stream.consumed(bytes);
+
+  @override
+  void write(Uint8List bytes) => _stream.write(bytes);
+
+  @override
+  void close() => _stream.close();
+}
+
 /// Reconnecting MonkeyMux bridge transport with byte and decoded ACP input.
 final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
   MonkeyMuxAcpTransport._({
     required MonkeyMuxInstallerService installer,
+    required MonkeyMuxService? monkeyMux,
     required Future<SshSession> Function() sessionProvider,
     required String bridgeId,
     required String providerHash,
@@ -1001,6 +1071,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     required DateTime Function() clock,
     required int maxFrameBytes,
   }) : _installer = installer,
+       _monkeyMux = monkeyMux,
        _sessionProvider = sessionProvider,
        _bridgeId = bridgeId,
        _providerHash = providerHash,
@@ -1024,6 +1095,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
   }
 
   final MonkeyMuxInstallerService _installer;
+  final MonkeyMuxService? _monkeyMux;
   final Future<SshSession> Function() _sessionProvider;
   final String _bridgeId;
   final String _providerHash;
@@ -1071,9 +1143,8 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
   Map<String, AcpInputDelivery>? _promptDeliveries;
   final _pendingReplayFrames = Queue<AcpDecodedFrame>();
 
-  SSHSession? _channel;
+  _AcpBridgeChannel? _channel;
   StreamSubscription<Uint8List>? _stdoutSubscription;
-  StreamSubscription<Uint8List>? _stderrSubscription;
   Timer? _reconnectTimer;
   Timer? _handshakeTimer;
   Future<void>? _closeFuture;
@@ -1105,6 +1176,14 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
   var _wireInputPumpYieldCount = 0;
   var _wireInputPumpByteCount = 0;
   Stopwatch? _wireInputPumpStopwatch;
+  // Bytes received but not yet scanned by the pump. Past the pause mark the
+  // channel's subscription is paused: an SSH channel then stops reading and a
+  // MonkeyMux stream withholds its acknowledgements, so the bridge waits.
+  var _wireInputQueuedBytes = 0;
+  // Identifies the subscription this pump paused, which a reconnect replaces.
+  Object? _wireInputPausedSubscription;
+  static const _wireInputPauseBytes = 1024 * 1024;
+  static const _wireInputResumeBytes = 256 * 1024;
 
   /// Typed connection lifecycle updates.
   Stream<MonkeyMuxAcpTransportState> get states => _states.stream;
@@ -1232,7 +1311,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     final generation = ++_generation;
     _channelInputCount = 0;
     SshSession? session;
-    SSHSession? channel;
+    _AcpBridgeChannel? channel;
     try {
       session = await _sessionProvider();
       final installation = await _installer.ensureInstalled(
@@ -1240,33 +1319,48 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
         priority: SshExecPriority.normal,
       );
       if (_closed || _terminalFailure || generation != _generation) return;
-      final ssh = session;
-      channel = await openNativeChatSshChannel(ssh.connectionId, () {
-        if (_closed || _terminalFailure || generation != _generation) {
-          throw const AcpTransportClosedException('The ACP attachment closed.');
-        }
-        return openSshExec(
-          ssh.execute(
-            _buildHelperCommand(installation, ['acp', 'connect', _bridgeId]),
-          ),
-          _handshakeTimeout,
+      channel = await _openMonkeyMuxChannel(
+        session,
+        generation,
+        installedVersion: installation.version,
+      );
+      if (_closed || _terminalFailure || generation != _generation) {
+        channel?.close();
+        return;
+      }
+      if (channel == null) {
+        final ssh = session;
+        channel = _SshAcpBridgeChannel(
+          await openNativeChatSshChannel(ssh.connectionId, () {
+            if (_closed || _terminalFailure || generation != _generation) {
+              throw const AcpTransportClosedException(
+                'The ACP attachment closed.',
+              );
+            }
+            return openSshExec(
+              ssh.execute(
+                _buildHelperCommand(installation, [
+                  'acp',
+                  'connect',
+                  _bridgeId,
+                ]),
+              ),
+              _handshakeTimeout,
+            );
+          }),
         );
-      });
+      }
       if (_closed || _terminalFailure || generation != _generation) {
         channel.close();
         return;
       }
       _channel = channel;
-      _stdoutSubscription = channel.stdout.listen(
+      _stdoutSubscription = channel.output.listen(
         (bytes) => _handleWireBytes(bytes, generation),
         onError: (Object error, StackTrace stackTrace) =>
             _handleChannelLoss(generation, error),
         onDone: () => _handleChannelLoss(generation, null),
         cancelOnError: false,
-      );
-      _stderrSubscription = channel.stderr.listen(
-        (_) {},
-        onError: _ignoreStreamError,
       );
       _handshakeTimer?.cancel();
       _handshakeTimer = Timer(
@@ -1307,6 +1401,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
           'bridgeId': _bridgeId,
           'attempt': _reconnectAttempt,
           'sequence': _lastDeliveredSequence,
+          'via': channel.via,
         },
       );
     } on Object catch (error) {
@@ -1317,9 +1412,49 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     }
   }
 
+  /// Opens the bridge over the workspace control connection, or returns
+  /// `null` when this connection needs an SSH channel of its own.
+  Future<_AcpBridgeChannel?> _openMonkeyMuxChannel(
+    SshSession session,
+    int generation, {
+    required String installedVersion,
+  }) async {
+    final monkeyMux = _monkeyMux;
+    if (monkeyMux == null) return null;
+    final MonkeyMuxAcpStream? stream;
+    try {
+      stream = await monkeyMux.openAcpStream(
+        session,
+        _bridgeId,
+        installedVersion: installedVersion,
+      );
+    } on Object catch (error) {
+      // An exited bridge or a dropped control channel is the same retryable
+      // loss an SSH attach reports.
+      throw MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.sshChannel,
+        'The MonkeyMux bridge stream did not open (${error.runtimeType}).',
+      );
+    }
+    if (stream == null) return null;
+    if (_closed || _terminalFailure || generation != _generation) {
+      stream.close();
+      return null;
+    }
+    return _MonkeyMuxAcpBridgeChannel(stream);
+  }
+
   void _handleWireBytes(Uint8List bytes, int generation) {
     if (generation != _generation || _closed || _terminalFailure) return;
     _wireInputChunks.add((generation: generation, bytes: bytes));
+    _wireInputQueuedBytes += bytes.length;
+    final subscription = _stdoutSubscription;
+    if (_wireInputQueuedBytes > _wireInputPauseBytes &&
+        _wireInputPausedSubscription == null &&
+        subscription != null) {
+      subscription.pause();
+      _wireInputPausedSubscription = subscription;
+    }
     _wireInputPumpStopwatch ??= Stopwatch()..start();
     _wireInputPumpByteCount += bytes.length;
     if (_wireInputPumpActive) return;
@@ -1338,12 +1473,16 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
             _activeWireInputChunk = null;
             _activeWireInputOffset = 0;
             if (_wireInputChunks.isEmpty) {
+              _resumeWireInput();
               _flushPendingAck();
               _logWireInputBurst();
               return;
             }
             final pending = _wireInputChunks.removeFirst();
-            if (pending.generation != _generation) continue;
+            if (pending.generation != _generation) {
+              _wireInputQueuedBytes -= pending.bytes.length;
+              continue;
+            }
             chunk = pending.bytes;
             _activeWireInputChunk = chunk;
           }
@@ -1361,6 +1500,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
           }
           _wireFrame.add(Uint8List.sublistView(chunk, start, cursor));
           processedBytes += cursor - start;
+          _consumeWireInput(cursor - start);
           _activeWireInputOffset = cursor;
           if (_wireFrame.length > monkeyMuxAcpBridgeMaxFrameBytes) {
             _wireFrame.clear();
@@ -1375,6 +1515,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
           if (cursor < end) {
             _activeWireInputOffset += 1;
             processedBytes += 1;
+            _consumeWireInput(1);
             var frame = _wireFrame.takeBytes();
             if (frame.isNotEmpty && frame.last == 0x0d) {
               frame = Uint8List.sublistView(frame, 0, frame.length - 1);
@@ -1384,6 +1525,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
           }
           if (turn.elapsed >= _wireInputTimeBudget) break;
         }
+        if (_wireInputQueuedBytes <= _wireInputResumeBytes) _resumeWireInput();
         _flushPendingAck();
         _wireInputPumpYieldCount += 1;
         await Future<void>.delayed(Duration.zero);
@@ -1418,9 +1560,29 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     _pendingAckSequence = null;
   }
 
+  /// Counts [bytes] of the active chunk as scanned and returns their flow
+  /// credit to the channel they came from.
+  void _consumeWireInput(int bytes) {
+    if (bytes <= 0) return;
+    _wireInputQueuedBytes -= bytes;
+    _channel?.consumed(bytes);
+  }
+
+  void _resumeWireInput() {
+    final paused = _wireInputPausedSubscription;
+    _wireInputPausedSubscription = null;
+    // A replaced channel's subscription is already cancelled.
+    final subscription = _stdoutSubscription;
+    if (paused != null && identical(paused, subscription)) {
+      subscription!.resume();
+    }
+  }
+
   void _discardWireInput() {
     _wireFrame.clear();
     _wireInputChunks.clear();
+    _wireInputQueuedBytes = 0;
+    _wireInputPausedSubscription = null;
     _pendingReplayFrames.clear();
     _activeWireInputChunk = null;
     _activeWireInputOffset = 0;
@@ -2373,9 +2535,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     final channel = _channel;
     _channel = null;
     unawaited(_stdoutSubscription?.cancel());
-    unawaited(_stderrSubscription?.cancel());
     _stdoutSubscription = null;
-    _stderrSubscription = null;
     channel?.close();
     _scheduleReconnect(error);
   }
@@ -2472,11 +2632,8 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     _handshakeTimer?.cancel();
     _handshakeTimer = null;
     final stdoutSubscription = _stdoutSubscription;
-    final stderrSubscription = _stderrSubscription;
     _stdoutSubscription = null;
-    _stderrSubscription = null;
     await stdoutSubscription?.cancel();
-    await stderrSubscription?.cancel();
     final channel = _channel;
     _channel = null;
     channel?.close();

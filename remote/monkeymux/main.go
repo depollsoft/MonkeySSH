@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.270"
+	monkeyMuxVersion                  = "0.1.271"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -379,6 +379,7 @@ var capabilities = []string{
 	"push-v1",
 	"client-visibility",
 	attachOutputDeliveryCapability,
+	acpControlStreamCapability,
 }
 
 var (
@@ -689,6 +690,12 @@ type controlMessage struct {
 	// client's terminal has been written (attach-output-delivery).
 	AttachToken string `json:"attachToken,omitempty"`
 	Delivered   uint64 `json:"delivered,omitempty"`
+	// Stream names one ACP bridge stream relayed over this control connection
+	// (acp-stream-v1); BridgeID is the bridge it opens and Bytes is how much
+	// of its output an acp_stream_ack acknowledges.
+	Stream   string `json:"stream,omitempty"`
+	BridgeID string `json:"bridgeId,omitempty"`
+	Bytes    int    `json:"bytes,omitempty"`
 }
 
 type controlResponse struct {
@@ -714,6 +721,10 @@ type controlResponse struct {
 
 	// Push carries push_test results (push_notify.go).
 	Push *pushControlResult `json:"push,omitempty"`
+
+	// Stream and Bytes tag acp_stream_data frames (acp_control_stream.go).
+	Stream string `json:"stream,omitempty"`
+	Bytes  int    `json:"bytes,omitempty"`
 }
 
 type windowSnapshot struct {
@@ -1273,6 +1284,10 @@ type controlClient struct {
 	commands     map[string]context.CancelFunc
 	closed       bool
 	deliveryOnly atomic.Bool
+
+	acpStreamsMu     sync.Mutex
+	acpStreams       map[string]*acpControlStream
+	acpStreamsClosed bool
 }
 
 // controlFrame is one encoded control message. windowID marks a replaceable
@@ -10427,6 +10442,14 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		client.runShellCommandAsync(s, request)
 	case "start_acp_bridge":
 		client.startAcpBridgeAsync(s, request)
+	case "acp_stream_open":
+		client.openAcpControlStream(request)
+	case "acp_stream_write":
+		client.writeAcpControlStream(request)
+	case "acp_stream_ack":
+		client.ackAcpControlStream(request)
+	case "acp_stream_close":
+		client.closeAcpControlStream(request)
 	case "inject_input":
 		s.focusAttachClientByID(request.ClientID, 0, 0, false)
 		id := request.WindowID
@@ -10538,6 +10561,17 @@ func (c *controlClient) send(response controlResponse) {
 }
 
 func encodeControlFrame(response controlResponse) (controlFrame, bool) {
+	if response.Type == "acp_stream_data" {
+		// Relayed agent output is often markup. HTML escaping would turn each
+		// <, > and & into six bytes and inflate the stream's queued window.
+		var buffer bytes.Buffer
+		encoder := json.NewEncoder(&buffer)
+		encoder.SetEscapeHTML(false)
+		if err := encoder.Encode(response); err != nil {
+			return controlFrame{}, false
+		}
+		return controlFrame{data: buffer.Bytes()}, true
+	}
 	data, err := json.Marshal(response)
 	if err != nil {
 		return controlFrame{}, false
@@ -10675,6 +10709,7 @@ func (c *controlClient) close() {
 	for _, cancel := range cancels {
 		cancel()
 	}
+	c.closeAcpControlStreams()
 }
 
 func startAcpBridgeInProcess(
