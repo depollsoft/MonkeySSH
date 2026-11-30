@@ -28,6 +28,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../app/theme.dart';
 import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_authentication.dart';
+import '../../domain/models/acp_composer_draft.dart';
 import '../../domain/models/acp_content.dart' show AcpTextContent;
 import '../../domain/models/acp_native_preview.dart';
 import '../../domain/models/acp_protocol.dart'
@@ -266,6 +267,7 @@ class AgentChatScreen extends ConsumerStatefulWidget {
 class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   late AcpSessionKey _key;
   late final AcpOpenChats _openChats;
+  late final ValueListenable<int> _returnedPrompts;
   var _retryingSetup = false;
   late final AcpComposerController _composer;
   late final AcpComposerDraftPersistence _draftPersistence;
@@ -334,6 +336,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       acpSessionId: widget.acpSessionId,
     );
     _openChats = ref.read(acpOpenChatsProvider)..add(_key, _isOnScreen);
+    _returnedPrompts =
+        ref.read(acpSessionManagerProvider).returnedPromptsRevision
+          ..addListener(_takeReturnedPrompts);
     final retainedScroll = widget.initialScrollState;
     _autoScroll = retainedScroll?.autoScroll ?? true;
     _showJumpToLatest = !_autoScroll;
@@ -452,6 +457,24 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     _route = ModalRoute.of(context);
+  }
+
+  /// Puts prompts the session could not run back in the composer, as text,
+  /// so nothing typed is lost.
+  void _takeReturnedPrompts() {
+    final returned = ref
+        .read(acpSessionManagerProvider)
+        .takeReturnedPrompts(_key);
+    if (returned.isEmpty) return;
+    final text = [
+      for (final content in returned)
+        content.whereType<AcpTextContent>().map((block) => block.text).join(),
+    ].where((prompt) => prompt.trim().isNotEmpty).join('\n\n');
+    if (text.isEmpty) return;
+    _composer.restoreDraft(
+      AcpComposerDraftSnapshot(text: text, caret: text.length),
+      notice: const AcpRestoredDraftNotice(fromEarlierRun: false),
+    );
   }
 
   /// Shows [next] in this view from now on, carrying the draft over.
@@ -629,6 +652,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   @override
   void dispose() {
     _openChats.remove(_key, _isOnScreen);
+    _returnedPrompts.removeListener(_takeReturnedPrompts);
     // A server-driven window switch can remove this chat underneath its routes.
     // The navigator can be torn down in the same frame.
     if (_subagentRoutes.isNotEmpty) {

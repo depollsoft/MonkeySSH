@@ -1294,6 +1294,81 @@ void registerDomainServicesAcpSessionManagerTests() {
           );
         });
 
+        test('a bridge snapshot taken before a stop is not trusted', () async {
+          final target = buildManagerWith(connector);
+          final detached = await started(target);
+          await target.detachSession(detached);
+          final snapshot = (await connector.listBridges(1))
+              .firstWhere((bridge) => bridge.id == detached.bridgeId);
+          final stopGate = Completer<void>();
+          connector.stopGate = stopGate.future;
+          addTearDown(() => stopGate.isCompleted ? null : stopGate.complete());
+
+          final stopping = target.stopSession(detached);
+          await _pump();
+          final reconnecting = target.reconnectSession(
+            hostId: 1,
+            providerId: detached.providerId,
+            bridgeId: detached.bridgeId,
+            acpSessionId: detached.acpSessionId,
+            cwd: '/repo',
+            knownRemoteBridge: snapshot,
+          );
+          stopGate.complete();
+          await stopping;
+
+          final reopened =
+              ((await reconnecting) as AcpSessionLaunchStarted).key;
+          expect(reopened.bridgeId, isNot(detached.bridgeId));
+        });
+
+        test('a prompt held for a failed reopen runs once the session '
+            'reopens another way', () async {
+          var rejectNext = false;
+          final shared = _FakeConnector(
+            serverFactory: (_, _) {
+              final reject = rejectNext;
+              rejectNext = false;
+              return _FakeAcpServer(rejectInitialize: reject);
+            },
+          );
+          final first = buildManagerWith(shared);
+          final key = await started(first);
+          // Another app run, which finds the bridge still running.
+          final target = buildManagerWith(shared);
+          rejectNext = true;
+          late Future<void> held;
+          final failed = await target.reconnectSession(
+            hostId: 1,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            cwd: '/repo',
+            onSessionPublished: (published) => held = expectLater(
+              target.prompt(published, const [
+                AcpTextContent('after the reopen'),
+              ]),
+              throwsA(isA<AcpPromptHeldForRetryException>()),
+            ),
+          );
+          expect(failed, isA<AcpSessionLaunchFailed>());
+          await held;
+          expect(target.setupFailure(key)!.heldPromptCount, 1);
+
+          final reopened = await target.reconnectSession(
+            hostId: 1,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            cwd: '/repo',
+          );
+          expect(reopened, isA<AcpSessionLaunchStarted>());
+          expect(target.setupFailure(key), isNull);
+          final server = shared.servers[key.bridgeId]!;
+          await waitFor(() => server.promptSessionIds.isNotEmpty);
+          expect(server.promptSessionIds, [key.acpSessionId]);
+        });
+
         test('a reconnect queued behind a stop of its bridge looks the '
             'bridge up again', () async {
           final target = buildManagerWith(connector);
