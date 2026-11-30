@@ -2123,6 +2123,77 @@ void main() {
     expect(semantics.label, contains('Your message, queued'));
   });
 
+  testWidgets('keeps the live cursor above waiting prompts', (tester) async {
+    const cursor = ValueKey('live cursor');
+    final waiting = AcpUserPromptEntry(
+      id: 'waiting',
+      queued: true,
+      parts: const [AcpTextPart('follow up')],
+    );
+    for (final showUsage in [false, true]) {
+      await tester.pumpWidget(
+        wrap(
+          AcpMessageThread(
+            entries: [
+              const AcpAssistantMessageEntry(id: 'reply', markdown: 'Working'),
+              if (showUsage)
+                const AcpUsageEntry(
+                  id: 'usage',
+                  usage: AcpUsage(contextUsedTokens: 10),
+                ),
+              waiting,
+            ],
+            footer: const SizedBox(key: cursor, height: 12),
+          ),
+        ),
+      );
+      expect(
+        tester.getRect(find.byKey(cursor)).bottom,
+        lessThan(tester.getRect(find.byType(AcpUserPromptView)).top),
+      );
+    }
+  });
+
+  testWidgets('shows the cursor only when the first queued prompt is loaded', (
+    tester,
+  ) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    const cursor = ValueKey('live cursor');
+    await tester.pumpWidget(
+      wrap(
+        AcpMessageThread(
+          controller: controller,
+          followTail: true,
+          entries: [
+            for (var i = 0; i < 12; i++)
+              AcpUserPromptEntry(
+                id: 'queued-$i',
+                queued: true,
+                parts: [AcpTextPart('x' * 2048)],
+              ),
+          ],
+          footer: const SizedBox(key: cursor, height: 12),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    controller.jumpTo(controller.position.minScrollExtent);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('queued-4')), findsOneWidget);
+    expect(find.byKey(const ValueKey('queued-0')), findsNothing);
+    expect(find.byKey(cursor), findsNothing);
+    await tester.tap(find.text('Earlier messages'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(cursor), findsOneWidget);
+    expect(
+      tester.getRect(find.byKey(cursor)).bottom,
+      lessThanOrEqualTo(
+        tester.getRect(find.byType(AcpUserPromptView).first).top,
+      ),
+    );
+  });
+
   testWidgets('Steer now targets only the selected queued message', (
     tester,
   ) async {
