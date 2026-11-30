@@ -159,6 +159,7 @@ Widget buildRemoteTextEditorScreenForTesting({
   TerminalThemeData? terminalTheme,
   String fontFamily = 'monospace',
   double initialFontSize = 14,
+  RemoteEditorPreviewBuilder? previewBuilder,
 }) => RemoteTextEditorScreen(
   fileName: fileName,
   filePath: filePath,
@@ -169,6 +170,7 @@ Widget buildRemoteTextEditorScreenForTesting({
   terminalTheme: terminalTheme,
   fontFamily: fontFamily,
   initialFontSize: initialFontSize,
+  previewBuilder: previewBuilder,
 );
 
 /// Returns the cached selection caret X from [state], or null if not yet
@@ -187,6 +189,12 @@ int? cachedRemoteEditorSelectionCaretXExtentOffset(
     ? state._cachedCaretXExtentOffset
     : null;
 
+/// Renders the editor's current text, such as a Markdown preview.
+typedef RemoteEditorPreviewBuilder = Widget Function(
+  BuildContext context,
+  String text,
+);
+
 /// Full-screen editor used for editing remote text files over SFTP.
 class RemoteTextEditorScreen extends StatefulWidget {
   /// Creates a [RemoteTextEditorScreen].
@@ -200,6 +208,7 @@ class RemoteTextEditorScreen extends StatefulWidget {
     this.conflictHandler,
     this.horizontalScrollController,
     this.terminalTheme,
+    this.previewBuilder,
     super.key,
   });
 
@@ -231,12 +240,17 @@ class RemoteTextEditorScreen extends StatefulWidget {
   /// Optional terminal theme to adapt the editor surface to the connection.
   final TerminalThemeData? terminalTheme;
 
+  /// Renders the unsaved text in place of the source when the Preview
+  /// toggle is on. Without one, the editor has no Preview toggle.
+  final RemoteEditorPreviewBuilder? previewBuilder;
+
   @override
   State<RemoteTextEditorScreen> createState() => _RemoteTextEditorScreenState();
 }
 
 class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   bool _wrapLines = false;
+  bool _previewing = false;
   bool _saving = false;
   late FocusNode _editorFocusNode;
   late double _fontSize;
@@ -729,6 +743,17 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     }
   }
 
+  void _togglePreview() {
+    final previewing = !_previewing;
+    if (previewing) {
+      _editorFocusNode.unfocus();
+    }
+    setState(() => _previewing = previewing);
+    if (!previewing) {
+      _scheduleSelectionVisibilityUpdate();
+    }
+  }
+
   bool _showDesktopZoomButtons(TargetPlatform platform) => switch (platform) {
     TargetPlatform.windows ||
     TargetPlatform.macOS ||
@@ -877,6 +902,9 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     );
     final lineHeight = _measureLineHeight(context, editorTextStyle);
     final caretPosition = _caretPosition;
+    final previewBuilder = widget.previewBuilder;
+    final previewing = _previewing && previewBuilder != null;
+    // One title for both modes; the toggle says which one is showing.
     final title = 'Edit ${widget.filePath ?? widget.fileName}';
 
     return Theme(
@@ -912,7 +940,15 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                   child: Text(title),
                 ),
                 actions: [
-                  if (_showDesktopZoomButtons(theme.platform))
+                  if (previewBuilder != null)
+                    IconButton(
+                      onPressed: _togglePreview,
+                      isSelected: previewing,
+                      icon: const Icon(Icons.visibility_outlined),
+                      selectedIcon: const Icon(Icons.code),
+                      tooltip: previewing ? 'Show source' : 'Preview',
+                    ),
+                  if (!previewing && _showDesktopZoomButtons(theme.platform))
                     IconButton(
                       onPressed: _fontSize <= _minRemoteEditorFontSize
                           ? null
@@ -920,21 +956,22 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                       icon: const Icon(Icons.zoom_out),
                       tooltip: 'Zoom out',
                     ),
-                  IconButton(
-                    onPressed: () {
-                      setState(() {
-                        _wrapLines = !_wrapLines;
-                      });
-                      if (!_wrapLines) {
-                        _scheduleSelectionVisibilityUpdate();
-                      }
-                    },
-                    icon: Icon(_wrapLines ? Icons.wrap_text : Icons.segment),
-                    tooltip: _wrapLines
-                        ? 'Disable line wrap'
-                        : 'Enable line wrap',
-                  ),
-                  if (_showDesktopZoomButtons(theme.platform))
+                  if (!previewing)
+                    IconButton(
+                      onPressed: () {
+                        setState(() {
+                          _wrapLines = !_wrapLines;
+                        });
+                        if (!_wrapLines) {
+                          _scheduleSelectionVisibilityUpdate();
+                        }
+                      },
+                      icon: Icon(_wrapLines ? Icons.wrap_text : Icons.segment),
+                      tooltip: _wrapLines
+                          ? 'Disable line wrap'
+                          : 'Enable line wrap',
+                    ),
+                  if (!previewing && _showDesktopZoomButtons(theme.platform))
                     IconButton(
                       onPressed: _fontSize >= _maxRemoteEditorFontSize
                           ? null
@@ -949,178 +986,202 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                 ],
               ),
             ),
-            body: SafeArea(
-              top: false,
-              bottom: false,
-              child: Padding(
-                padding: const EdgeInsets.all(12),
-                child: SizedBox.expand(
-                  child: ClipRect(
-                    key: _remoteTextEditorSurfaceKey,
-                    child: ColoredBox(
-                      color: colors.background,
-                      child: Column(
-                        children: [
-                          Expanded(
-                            child: LayoutBuilder(
-                              builder: (context, constraints) {
-                                final gutterWidth = _wrapLines
-                                    ? 0.0
-                                    : _resolveGutterWidth(
-                                        context,
-                                        editorTextStyle,
-                                      );
-                                final viewportWidth =
-                                    constraints.maxWidth > gutterWidth
-                                    ? constraints.maxWidth - gutterWidth
-                                    : 0.0;
-                                _updateEditorViewportWidth(viewportWidth);
-
-                                final editor = TextField(
-                                  controller: widget.controller,
-                                  readOnly: _saving,
-                                  focusNode: _editorFocusNode,
-                                  expands: true,
-                                  maxLines: null,
-                                  keyboardType: TextInputType.multiline,
-                                  textAlignVertical: TextAlignVertical.top,
-                                  style: editorTextStyle,
-                                  scrollController: _editorScrollController,
-                                  scrollPhysics: const ClampingScrollPhysics(),
-                                  strutStyle: StrutStyle.fromTextStyle(
-                                    editorTextStyle,
-                                    forceStrutHeight: true,
-                                  ),
-                                  decoration: null,
-                                );
-
-                                final editorPane = _wrapLines
-                                    ? SizedBox(
-                                        width: viewportWidth,
-                                        height: constraints.maxHeight,
-                                        child: editor,
-                                      )
-                                    : _buildNowrapEditorPane(
-                                        context,
-                                        constraints.maxHeight,
-                                        viewportWidth,
-                                        editorTextStyle,
-                                        editor,
-                                      );
-
-                                return Padding(
-                                  padding: const EdgeInsets.fromLTRB(
-                                    12,
-                                    12,
-                                    12,
-                                    0,
-                                  ),
-                                  child: TerminalPinchZoomGestureHandler(
-                                    onPinchStart: _handleEditorScaleStart,
-                                    onPinchUpdate: _handleEditorScaleUpdate,
-                                    onPinchEnd: _handleEditorScaleEnd,
-                                    child: Transform.scale(
-                                      key: _remoteTextEditorContentTransformKey,
-                                      alignment: Alignment.topLeft,
-                                      scale: editorVisualScale,
-                                      child: Row(
-                                        children: [
-                                          if (!_wrapLines)
-                                            Container(
-                                              width: gutterWidth,
-                                              height: constraints.maxHeight,
-                                              padding: const EdgeInsets.only(
-                                                left:
-                                                    _remoteEditorGutterLeftPadding,
-                                                right:
-                                                    _remoteEditorGutterRightPadding,
-                                              ),
-                                              color: colors.gutterBackground,
-                                              child: IgnorePointer(
-                                                child: ListView.builder(
-                                                  controller:
-                                                      _lineNumberScrollController,
-                                                  physics:
-                                                      const NeverScrollableScrollPhysics(),
-                                                  itemCount: _lineCount,
-                                                  itemExtent: lineHeight,
-                                                  itemBuilder: (context, index) => Align(
-                                                    alignment:
-                                                        Alignment.centerRight,
-                                                    child: Text(
-                                                      '${index + 1}',
-                                                      style: editorTextStyle
-                                                          .copyWith(
-                                                            color: colors
-                                                                .gutterForeground,
-                                                          ),
-                                                      strutStyle:
-                                                          StrutStyle.fromTextStyle(
-                                                            editorTextStyle,
-                                                            forceStrutHeight:
-                                                                true,
-                                                          ),
-                                                    ),
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                          Expanded(child: editorPane),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                );
-                              },
-                            ),
-                          ),
-                          Container(
-                            key: _remoteTextEditorStatusKey,
-                            width: double.infinity,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 16,
-                              vertical: 12,
-                            ),
-                            color: colors.statusBackground,
-                            child: Wrap(
-                              alignment: WrapAlignment.spaceBetween,
-                              runSpacing: 8,
-                              spacing: 16,
-                              children: [
-                                Text(
-                                  'Line ${caretPosition.line}, Column ${caretPosition.column}',
-                                  style: theme.textTheme.bodySmall?.copyWith(
-                                    color: colors.statusForeground,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                                Text(
-                                  _wrapLines ? 'Wrap on' : 'Wrap off',
-                                  style: theme.textTheme.bodySmall?.copyWith(
-                                    color: colors.statusForeground,
-                                  ),
-                                ),
-                                Text(
-                                  '${displayedFontSize.toStringAsFixed(0)} pt',
-                                  style: theme.textTheme.bodySmall?.copyWith(
-                                    color: colors.statusForeground,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
+            body: Stack(
+              // The editor reports no size while it is offstage, so the
+              // body takes the whole space rather than sizing to it.
+              fit: StackFit.expand,
+              children: [
+                Offstage(
+                  offstage: previewing,
+                  child: TickerMode(
+                    enabled: !previewing,
+                    child: _buildEditorBody(
+                      context,
+                      theme: theme,
+                      colors: colors,
+                      editorTextStyle: editorTextStyle,
+                      editorVisualScale: editorVisualScale,
+                      lineHeight: lineHeight,
+                      caretPosition: caretPosition,
+                      displayedFontSize: displayedFontSize,
                     ),
                   ),
                 ),
-              ),
+                if (previewing)
+                  Positioned.fill(
+                    child: ColoredBox(
+                      color: theme.colorScheme.surface,
+                      child: previewBuilder(context, widget.controller.text),
+                    ),
+                  ),
+              ],
             ),
           ),
         ),
       ),
     );
   }
+
+  Widget _buildEditorBody(
+    BuildContext context, {
+    required ThemeData theme,
+    required _RemoteEditorColors colors,
+    required TextStyle editorTextStyle,
+    required double editorVisualScale,
+    required double lineHeight,
+    required ({int line, int column}) caretPosition,
+    required double displayedFontSize,
+  }) => SafeArea(
+    top: false,
+    bottom: false,
+    child: Padding(
+      padding: const EdgeInsets.all(12),
+      child: SizedBox.expand(
+        child: ClipRect(
+          key: _remoteTextEditorSurfaceKey,
+          child: ColoredBox(
+            color: colors.background,
+            child: Column(
+              children: [
+                Expanded(
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final gutterWidth = _wrapLines
+                          ? 0.0
+                          : _resolveGutterWidth(context, editorTextStyle);
+                      final viewportWidth = constraints.maxWidth > gutterWidth
+                          ? constraints.maxWidth - gutterWidth
+                          : 0.0;
+                      _updateEditorViewportWidth(viewportWidth);
+
+                      final editor = TextField(
+                        controller: widget.controller,
+                        readOnly: _saving,
+                        focusNode: _editorFocusNode,
+                        expands: true,
+                        maxLines: null,
+                        keyboardType: TextInputType.multiline,
+                        textAlignVertical: TextAlignVertical.top,
+                        style: editorTextStyle,
+                        scrollController: _editorScrollController,
+                        scrollPhysics: const ClampingScrollPhysics(),
+                        strutStyle: StrutStyle.fromTextStyle(
+                          editorTextStyle,
+                          forceStrutHeight: true,
+                        ),
+                        decoration: null,
+                      );
+
+                      final editorPane = _wrapLines
+                          ? SizedBox(
+                              width: viewportWidth,
+                              height: constraints.maxHeight,
+                              child: editor,
+                            )
+                          : _buildNowrapEditorPane(
+                              context,
+                              constraints.maxHeight,
+                              viewportWidth,
+                              editorTextStyle,
+                              editor,
+                            );
+
+                      return Padding(
+                        padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+                        child: TerminalPinchZoomGestureHandler(
+                          onPinchStart: _handleEditorScaleStart,
+                          onPinchUpdate: _handleEditorScaleUpdate,
+                          onPinchEnd: _handleEditorScaleEnd,
+                          child: Transform.scale(
+                            key: _remoteTextEditorContentTransformKey,
+                            alignment: Alignment.topLeft,
+                            scale: editorVisualScale,
+                            child: Row(
+                              children: [
+                                if (!_wrapLines)
+                                  Container(
+                                    width: gutterWidth,
+                                    height: constraints.maxHeight,
+                                    padding: const EdgeInsets.only(
+                                      left: _remoteEditorGutterLeftPadding,
+                                      right: _remoteEditorGutterRightPadding,
+                                    ),
+                                    color: colors.gutterBackground,
+                                    child: IgnorePointer(
+                                      child: ListView.builder(
+                                        controller: _lineNumberScrollController,
+                                        physics:
+                                            const NeverScrollableScrollPhysics(),
+                                        itemCount: _lineCount,
+                                        itemExtent: lineHeight,
+                                        itemBuilder: (context, index) => Align(
+                                          alignment: Alignment.centerRight,
+                                          child: Text(
+                                            '${index + 1}',
+                                            style: editorTextStyle.copyWith(
+                                              color: colors.gutterForeground,
+                                            ),
+                                            strutStyle:
+                                                StrutStyle.fromTextStyle(
+                                                  editorTextStyle,
+                                                  forceStrutHeight: true,
+                                                ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                Expanded(child: editorPane),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                Container(
+                  key: _remoteTextEditorStatusKey,
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 12,
+                  ),
+                  color: colors.statusBackground,
+                  child: Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    runSpacing: 8,
+                    spacing: 16,
+                    children: [
+                      Text(
+                        'Line ${caretPosition.line}, Column ${caretPosition.column}',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.statusForeground,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Text(
+                        _wrapLines ? 'Wrap on' : 'Wrap off',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.statusForeground,
+                        ),
+                      ),
+                      Text(
+                        '${displayedFontSize.toStringAsFixed(0)} pt',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.statusForeground,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
 
   Widget _buildNowrapEditorPane(
     BuildContext context,

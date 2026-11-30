@@ -1,0 +1,537 @@
+// ignore_for_file: public_member_api_docs
+
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:monkeyssh/presentation/screens/remote_markdown_targets.dart';
+import 'package:monkeyssh/presentation/widgets/markdown_document_view.dart';
+
+const _documentPath = '/home/demo/project/README.md';
+
+/// A 2x2 red PNG. Unlike `_onePixelPngBytes` in sftp_screen_test.dart, whose
+/// zlib checksum is wrong, it decodes.
+final _pngBytes = base64Decode(
+  'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGP4z8DwH4QZYAwAR8oH+WdZbrcAAAAASUVORK5CYII=',
+);
+
+/// What a document view asked its screen to do.
+class _Calls {
+  final links = <MarkdownLinkTarget>[];
+  final openedImages = <MarkdownDocumentOpenedImage>[];
+  final loads = <MarkdownImageSource>[];
+  final missingAnchors = <String>[];
+}
+
+/// Sixty paragraphs, enough to push what follows well below the fold.
+final _filler = [for (var i = 0; i < 60; i++) 'Filler paragraph number $i.']
+    .join('\n\n');
+
+Future<_Calls> _pumpDocument(
+  WidgetTester tester,
+  String data, {
+  MarkdownDocumentImageLoader? loadImage,
+  bool withLoader = true,
+  ScrollController? scrollController,
+  MarkdownDocumentController? controller,
+}) async {
+  final calls = _Calls();
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: MarkdownDocumentView(
+          data: data,
+          documentPath: _documentPath,
+          scrollController: scrollController,
+          controller: controller,
+          onOpenLink: calls.links.add,
+          onOpenImage: calls.openedImages.add,
+          onMissingAnchor: calls.missingAnchors.add,
+          loadImage: withLoader
+              ? (source) {
+                  calls.loads.add(source);
+                  return loadImage?.call(source) ?? Future.value();
+                }
+              : null,
+        ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return calls;
+}
+
+/// Decodes the one [Image] on screen, which needs real async work.
+Future<void> _decodeImage(WidgetTester tester) async {
+  final finder = find.byType(Image);
+  await tester.runAsync(
+    () => precacheImage(
+      tester.widget<Image>(finder).image,
+      tester.element(finder),
+    ),
+  );
+  await tester.pump();
+}
+
+ScrollController _scrollController(WidgetTester tester) {
+  final controller = ScrollController();
+  addTearDown(controller.dispose);
+  return controller;
+}
+
+void main() {
+  group('MarkdownDocumentView', () {
+    for (final (marker, title, icon) in [
+      ('NOTE', 'Note', Icons.info_outline),
+      ('TIP', 'Tip', Icons.lightbulb_outline),
+      ('IMPORTANT', 'Important', Icons.campaign_outlined),
+      ('WARNING', 'Warning', Icons.warning_amber_rounded),
+      ('CAUTION', 'Caution', Icons.report_outlined),
+    ]) {
+      testWidgets('marks a [!$marker] alert with its own icon', (tester) async {
+        await _pumpDocument(tester, '> [!$marker]\n> Mind the gap.');
+
+        expect(find.byIcon(icon), findsOneWidget);
+        expect(find.text(title), findsOneWidget);
+        expect(
+          find.textContaining('Mind the gap.', findRichText: true),
+          findsOneWidget,
+        );
+      });
+    }
+
+    testWidgets('renders headings and paragraphs', (tester) async {
+      await _pumpDocument(
+        tester,
+        '# Title\n\nFirst paragraph.\n\n## Section\n\nMore **bold** text.\n',
+      );
+
+      expect(find.text('Title'), findsOneWidget);
+      expect(find.text('Section'), findsOneWidget);
+      expect(find.text('First paragraph.'), findsOneWidget);
+      expect(find.text('More bold text.'), findsOneWidget);
+      expect(find.text('empty file'), findsNothing);
+      expect(
+        tester.getSemantics(find.text('Section')),
+        matchesSemantics(isHeader: true, label: 'Section'),
+      );
+    });
+
+    testWidgets('an empty document says so', (tester) async {
+      await _pumpDocument(tester, '  \n\n ');
+
+      expect(find.text('empty file'), findsOneWidget);
+      expect(
+        find.text('Nothing to render. Edit the file to start writing.'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('the controller exposes the headings once laid out', (
+      tester,
+    ) async {
+      final controller = MarkdownDocumentController();
+      addTearDown(controller.dispose);
+      var notified = 0;
+      controller.addListener(() => notified++);
+      await _pumpDocument(
+        tester,
+        '# One\n\n## Two\n\n## Two\n',
+        controller: controller,
+      );
+
+      expect(notified, greaterThan(0));
+      expect(controller.headings.map((heading) => heading.slug), [
+        'one',
+        'two',
+        'two-1',
+      ]);
+    });
+
+    group('in-document links', () {
+      testWidgets('an #anchor link scrolls to its heading', (tester) async {
+        final scrollController = _scrollController(tester);
+        final calls = await _pumpDocument(
+          tester,
+          '[Jump to the end](#the-end)\n\n$_filler\n\n## The end\n\nDone.\n',
+          scrollController: scrollController,
+        );
+        final viewport = tester.getRect(find.byType(Scaffold));
+        expect(scrollController.offset, 0);
+        expect(
+          tester.getTopLeft(find.text('The end')).dy,
+          greaterThan(viewport.bottom),
+        );
+
+        await tester.tapOnText(find.textRange.ofSubstring('Jump to the end'));
+        await tester.pumpAndSettle();
+
+        expect(scrollController.offset, greaterThan(0));
+        final heading = tester.getRect(find.text('The end'));
+        expect(heading.top, greaterThanOrEqualTo(viewport.top));
+        expect(heading.bottom, lessThanOrEqualTo(viewport.bottom));
+        expect(calls.links, isEmpty);
+        expect(calls.missingAnchors, isEmpty);
+      });
+
+      testWidgets('an anchor with no heading reports it missing', (
+        tester,
+      ) async {
+        final scrollController = _scrollController(tester);
+        final calls = await _pumpDocument(
+          tester,
+          '[Nowhere](#no-such-heading)\n\n## Real heading\n',
+          scrollController: scrollController,
+        );
+
+        await tester.tapOnText(find.textRange.ofSubstring('Nowhere'));
+        await tester.pumpAndSettle();
+
+        expect(calls.missingAnchors, ['no-such-heading']);
+        expect(calls.links, isEmpty);
+        expect(scrollController.offset, 0);
+      });
+
+      testWidgets('a link to this file with a fragment scrolls to it', (
+        tester,
+      ) async {
+        final scrollController = _scrollController(tester);
+        final calls = await _pumpDocument(
+          tester,
+          '[Usage section](README.md#usage)\n\n$_filler\n\n## Usage\n\nRun it.\n',
+          scrollController: scrollController,
+        );
+
+        await tester.tapOnText(find.textRange.ofSubstring('Usage section'));
+        await tester.pumpAndSettle();
+
+        expect(calls.links, isEmpty);
+        expect(scrollController.offset, greaterThan(0));
+        final viewport = tester.getRect(find.byType(Scaffold));
+        final heading = tester.getRect(find.text('Usage'));
+        expect(heading.top, greaterThanOrEqualTo(viewport.top));
+        expect(heading.bottom, lessThanOrEqualTo(viewport.bottom));
+      });
+
+      testWidgets('a link to this file with no fragment scrolls to the top', (
+        tester,
+      ) async {
+        final scrollController = _scrollController(tester);
+        final calls = await _pumpDocument(
+          tester,
+          '# Top\n\n$_filler\n\n[Back to the top](./README.md)\n',
+          scrollController: scrollController,
+        );
+        scrollController.jumpTo(scrollController.position.maxScrollExtent);
+        await tester.pumpAndSettle();
+        expect(scrollController.offset, greaterThan(0));
+
+        await tester.tapOnText(find.textRange.ofSubstring('Back to the top'));
+        await tester.pumpAndSettle();
+
+        expect(calls.links, isEmpty);
+        expect(scrollController.offset, 0);
+      });
+
+      testWidgets('a lone # link scrolls to the top', (tester) async {
+        final scrollController = _scrollController(tester);
+        final calls = await _pumpDocument(
+          tester,
+          '# Top\n\n$_filler\n\n[Top of page](#)\n',
+          scrollController: scrollController,
+        );
+        scrollController.jumpTo(scrollController.position.maxScrollExtent);
+        await tester.pumpAndSettle();
+
+        await tester.tapOnText(find.textRange.ofSubstring('Top of page'));
+        await tester.pumpAndSettle();
+
+        expect(calls.links, isEmpty);
+        expect(calls.missingAnchors, isEmpty);
+        expect(scrollController.offset, 0);
+      });
+
+      testWidgets('a link to this file naming a missing heading reports it', (
+        tester,
+      ) async {
+        final calls = await _pumpDocument(
+          tester,
+          '[Gone](README.md#gone)\n\n## Here\n',
+        );
+
+        await tester.tapOnText(find.textRange.ofSubstring('Gone'));
+        await tester.pumpAndSettle();
+
+        expect(calls.links, isEmpty);
+        expect(calls.missingAnchors, ['gone']);
+      });
+    });
+
+    group('links that leave the document', () {
+      testWidgets('a relative link opens the resolved remote path', (
+        tester,
+      ) async {
+        final calls = await _pumpDocument(
+          tester,
+          'See [the guide](docs/guide.md#setup) for more.\n',
+        );
+
+        await tester.tapOnText(find.textRange.ofSubstring('the guide'));
+        await tester.pump();
+
+        expect(calls.links, const [
+          MarkdownRemotePathTarget(
+            '/home/demo/project/docs/guide.md',
+            fragment: 'setup',
+          ),
+        ]);
+      });
+
+      testWidgets('a sibling file with the same name is another document', (
+        tester,
+      ) async {
+        final calls = await _pumpDocument(
+          tester,
+          '[Docs readme](docs/README.md)\n',
+        );
+
+        await tester.tapOnText(find.textRange.ofSubstring('Docs readme'));
+        await tester.pump();
+
+        expect(calls.links, const [
+          MarkdownRemotePathTarget('/home/demo/project/docs/README.md'),
+        ]);
+      });
+
+      testWidgets('an external link opens outside the app', (tester) async {
+        final calls = await _pumpDocument(
+          tester,
+          'Visit [the site](https://example.com/docs?x=1).\n',
+        );
+
+        await tester.tapOnText(find.textRange.ofSubstring('the site'));
+        await tester.pump();
+
+        expect(calls.links, [
+          MarkdownExternalTarget(Uri.parse('https://example.com/docs?x=1')),
+        ]);
+      });
+
+      testWidgets('an unsupported link is handed over as unsupported', (
+        tester,
+      ) async {
+        final calls = await _pumpDocument(
+          tester,
+          '[Run it](javascript:alert(1))\n',
+        );
+
+        await tester.tapOnText(find.textRange.ofSubstring('Run it'));
+        await tester.pump();
+
+        expect(calls.links, const [
+          MarkdownUnsupportedTarget('javascript:alert(1)'),
+        ]);
+      });
+
+      testWidgets('a link inside a heading opens', (tester) async {
+        final calls = await _pumpDocument(
+          tester,
+          '## Read [the guide](docs/guide.md)\n',
+        );
+
+        await tester.tapOnText(find.textRange.ofSubstring('the guide'));
+        await tester.pump();
+
+        expect(calls.links, const [
+          MarkdownRemotePathTarget('/home/demo/project/docs/guide.md'),
+        ]);
+      });
+
+      testWidgets('a link inside a centered HTML block opens', (tester) async {
+        final calls = await _pumpDocument(
+          tester,
+          '<p align="center">\n  <a href="../CHANGELOG.md">Changelog</a>\n</p>\n',
+        );
+
+        await tester.tapOnText(find.textRange.ofSubstring('Changelog'));
+        await tester.pump();
+
+        expect(calls.links, const [
+          MarkdownRemotePathTarget('/home/demo/CHANGELOG.md'),
+        ]);
+      });
+    });
+
+    group('images', () {
+      testWidgets('loads an image from its resolved remote path', (
+        tester,
+      ) async {
+        final calls = await _pumpDocument(
+          tester,
+          '![logo](docs/logo.png)\n\n![rooted](/assets/banner.png)\n',
+        );
+
+        expect(calls.loads, const [
+          MarkdownRemoteImageSource('/home/demo/project/docs/logo.png'),
+          MarkdownRemoteImageSource(
+            '/assets/banner.png',
+            rootRelativeFrom: _documentPath,
+          ),
+        ]);
+      });
+
+      testWidgets('loads web, embedded and centered HTML images', (
+        tester,
+      ) async {
+        final data = 'data:image/png;base64,${base64Encode(_pngBytes)}';
+        final calls = await _pumpDocument(
+          tester,
+          '<p align="center">\n'
+          '  <img src="docs/logo.png" width="88" alt="logo">\n'
+          '</p>\n\n'
+          '![badge](https://img.shields.io/badge/ci-green.svg)\n\n'
+          '![dot]($data)\n',
+        );
+
+        expect(calls.loads, [
+          const MarkdownRemoteImageSource('/home/demo/project/docs/logo.png'),
+          MarkdownWebImageSource(
+            Uri.parse('https://img.shields.io/badge/ci-green.svg'),
+          ),
+          MarkdownDataImageSource(Uri.parse(data)),
+        ]);
+      });
+
+      testWidgets('tapping a loaded image opens it', (tester) async {
+        final calls = await _pumpDocument(
+          tester,
+          'Before.\n\n![A screenshot](docs/shot.png)\n',
+          loadImage: (_) async => _pngBytes,
+        );
+        await _decodeImage(tester);
+
+        await tester.tap(find.byType(Image));
+        await tester.pump();
+
+        expect(calls.links, isEmpty);
+        final opened = calls.openedImages.single;
+        expect(
+          opened.source,
+          const MarkdownRemoteImageSource('/home/demo/project/docs/shot.png'),
+        );
+        expect(opened.bytes, _pngBytes);
+        expect(opened.isSvg, isFalse);
+        expect(opened.label, 'A screenshot');
+      });
+
+      testWidgets('tapping a linked image follows the link instead', (
+        tester,
+      ) async {
+        final calls = await _pumpDocument(
+          tester,
+          '[![build](docs/badge.png)](https://ci.example.com/run)\n',
+          loadImage: (_) async => _pngBytes,
+        );
+        await _decodeImage(tester);
+
+        await tester.tap(find.byType(Image));
+        await tester.pump();
+
+        expect(calls.openedImages, isEmpty);
+        expect(calls.links, [
+          MarkdownExternalTarget(Uri.parse('https://ci.example.com/run')),
+        ]);
+      });
+
+      testWidgets('tapping an HTML-linked image follows the link', (
+        tester,
+      ) async {
+        final calls = await _pumpDocument(
+          tester,
+          '<p align="center">\n'
+          '  <a href="docs/guide.md"><img src="docs/logo.png" alt="logo"></a>\n'
+          '</p>\n',
+          loadImage: (_) async => _pngBytes,
+        );
+        await _decodeImage(tester);
+
+        await tester.tap(find.byType(Image));
+        await tester.pump();
+
+        expect(calls.openedImages, isEmpty);
+        expect(calls.links, const [
+          MarkdownRemotePathTarget('/home/demo/project/docs/guide.md'),
+        ]);
+      });
+
+      testWidgets('an image that does not load shows its alt text', (
+        tester,
+      ) async {
+        await _pumpDocument(tester, '![Architecture diagram](docs/arch.png)\n');
+
+        expect(find.text('Architecture diagram'), findsOneWidget);
+        expect(find.byIcon(Icons.broken_image_outlined), findsOneWidget);
+        expect(find.byType(Image), findsNothing);
+      });
+
+      testWidgets('an image whose load throws shows its alt text', (
+        tester,
+      ) async {
+        await _pumpDocument(
+          tester,
+          '![Diagram](docs/arch.png)\n',
+          loadImage: (_) => Future<Uint8List?>.error(StateError('closed')),
+        );
+
+        expect(find.text('Diagram'), findsOneWidget);
+        expect(find.byIcon(Icons.broken_image_outlined), findsOneWidget);
+      });
+
+      testWidgets('an image with no alt text shows its file name', (
+        tester,
+      ) async {
+        await _pumpDocument(tester, '![](docs/arch.png)\n');
+
+        expect(find.text('arch.png'), findsOneWidget);
+        expect(find.byIcon(Icons.broken_image_outlined), findsOneWidget);
+      });
+
+      testWidgets('without a loader images show their alt text', (
+        tester,
+      ) async {
+        await _pumpDocument(
+          tester,
+          '![Offline diagram](docs/arch.png)\n',
+          withLoader: false,
+        );
+
+        expect(find.text('Offline diagram'), findsOneWidget);
+        expect(find.byIcon(Icons.broken_image_outlined), findsOneWidget);
+      });
+    });
+  });
+
+  group('looksLikeSvgBytes', () {
+    for (final (label, text, expected) in [
+      ('an svg root', '<svg xmlns="http://www.w3.org/2000/svg"/>', true),
+      ('an XML prolog', '<?xml version="1.0"?>\n<svg></svg>', true),
+      ('a leading comment', '<!-- logo -->\n<svg></svg>', true),
+      ('leading space and caps', '  \n<SVG></SVG>', true),
+      ('other XML', '<?xml version="1.0"?>\n<rss></rss>', false),
+      ('HTML', '<html><body>hi</body></html>', false),
+      ('empty bytes', '', false),
+    ]) {
+      test('${expected ? 'accepts' : 'rejects'} $label', () {
+        expect(
+          looksLikeSvgBytes(Uint8List.fromList(utf8.encode(text))),
+          expected,
+        );
+      });
+    }
+
+    test('rejects PNG bytes', () {
+      expect(looksLikeSvgBytes(_pngBytes), isFalse);
+    });
+  });
+}

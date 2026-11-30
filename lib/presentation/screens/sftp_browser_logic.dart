@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as path;
 
 import '../../domain/services/remote_file_service.dart';
+import 'remote_markdown_targets.dart';
 
 /// Largest file the SFTP browser will preview inline.
 const maxSftpPreviewBytes = 10 * 1024 * 1024;
@@ -391,6 +392,9 @@ enum SftpFileTapIntent {
   /// Preview a tapped video file.
   previewVideo,
 
+  /// Open a tapped Markdown file rendered, with Edit one tap away.
+  readMarkdown,
+
   /// Open a tapped non-image file in the editor.
   edit,
 }
@@ -409,8 +413,24 @@ SftpFileTapIntent resolveSftpFileTapIntent({
     case SftpPreviewKind.video:
       return SftpFileTapIntent.previewVideo;
     case null:
-      return SftpFileTapIntent.edit;
+      return isMarkdownFileName(filename)
+          ? SftpFileTapIntent.readMarkdown
+          : SftpFileTapIntent.edit;
   }
+}
+
+/// Returns a user-facing reason a Markdown file cannot be rendered, if any.
+String? resolveSftpMarkdownViewBlockMessage({
+  required int byteCount,
+  Uint8List? loadedBytes,
+}) {
+  if (byteCount > maxSftpEditableBytes) {
+    return 'File is too large to render here (max 1 MB)';
+  }
+  if (loadedBytes != null && looksLikeBinaryContent(loadedBytes)) {
+    return 'This file is binary, not Markdown text';
+  }
+  return null;
 }
 
 /// Immutable metadata for a remote file selected from SFTP.

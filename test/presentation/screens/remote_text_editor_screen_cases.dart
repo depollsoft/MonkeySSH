@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:monkeyssh/presentation/screens/remote_markdown_viewer_screen.dart';
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
 
 import '../../helpers/tooltip_finder.dart';
@@ -56,6 +57,12 @@ class _WideTokenController extends TextEditingController {
     );
   }
 }
+
+const _previewKey = ValueKey<String>('editor-preview');
+
+/// A stand-in preview that shows the text it was given.
+Widget _previewText(BuildContext context, String text) =>
+    Text('preview of $text', key: _previewKey);
 
 /// Registers tests from remote_text_editor_screen_test.dart.
 void registerPresentationScreensRemoteTextEditorScreenTests() {
@@ -936,6 +943,228 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
           );
         },
       );
+    });
+
+    group('RemoteTextEditorScreen preview', () {
+      Widget buildEditor({
+        required TextEditingController controller,
+        RemoteEditorPreviewBuilder? previewBuilder = _previewText,
+        TargetPlatform platform = TargetPlatform.android,
+        Future<void> Function(String text)? onSave,
+      }) => MaterialApp(
+        theme: ThemeData(platform: platform),
+        home: buildRemoteTextEditorScreenForTesting(
+          onSave: onSave ?? (_) async {},
+          fileName: 'README.md',
+          controller: controller,
+          previewBuilder: previewBuilder,
+        ),
+      );
+
+      testWidgets('shows the unsaved text in place of the source', (
+        tester,
+      ) async {
+        final controller = TextEditingController(text: '# Saved');
+        addTearDown(controller.dispose);
+        await tester.pumpWidget(buildEditor(controller: controller));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), '# Unsaved edit');
+        await tester.pump();
+
+        expect(find.text('Edit README.md'), findsOneWidget);
+        expect(findTooltip('Enable line wrap'), findsOneWidget);
+        expect(find.byKey(_previewKey), findsNothing);
+
+        await tester.tap(findTooltip('Preview'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('preview of # Unsaved edit'), findsOneWidget);
+        expect(find.byType(TextField), findsNothing);
+        expect(find.text('Line 1, Column 1'), findsNothing);
+        expect(findTooltip('Enable line wrap'), findsNothing);
+        expect(findTooltip('Disable line wrap'), findsNothing);
+        expect(find.text('Edit README.md'), findsOneWidget);
+        expect(findTooltip('Preview'), findsNothing);
+        expect(findTooltip('Show source'), findsOneWidget);
+        expect(find.byIcon(Icons.code), findsOneWidget);
+        expect(find.widgetWithText(TextButton, 'Save'), findsOneWidget);
+      });
+
+      testWidgets('toggling back restores the editor and its text', (
+        tester,
+      ) async {
+        final controller = TextEditingController(text: 'first line');
+        addTearDown(controller.dispose);
+        await tester.pumpWidget(buildEditor(controller: controller));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), 'first line\nadded');
+        await tester.tap(findTooltip('Enable line wrap'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(findTooltip('Preview'));
+        await tester.pumpAndSettle();
+        await tester.tap(findTooltip('Show source'));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(_previewKey), findsNothing);
+        expect(find.byType(TextField), findsOneWidget);
+        expect(
+          tester.widget<TextField>(find.byType(TextField)).controller!.text,
+          'first line\nadded',
+        );
+        expect(controller.text, 'first line\nadded');
+        expect(find.text('Edit README.md'), findsOneWidget);
+        expect(findTooltip('Preview'), findsOneWidget);
+        // Wrapping stays as the reader left it.
+        expect(find.text('Wrap on'), findsOneWidget);
+        expect(findTooltip('Disable line wrap'), findsOneWidget);
+      });
+
+      testWidgets('rebuilds the preview from the latest text', (tester) async {
+        final controller = TextEditingController(text: 'one');
+        addTearDown(controller.dispose);
+        await tester.pumpWidget(buildEditor(controller: controller));
+        await tester.pumpAndSettle();
+
+        await tester.tap(findTooltip('Preview'));
+        await tester.pumpAndSettle();
+        expect(find.text('preview of one'), findsOneWidget);
+        await tester.tap(findTooltip('Show source'));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), 'two');
+        await tester.tap(findTooltip('Preview'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('preview of two'), findsOneWidget);
+        expect(find.text('preview of one'), findsNothing);
+      });
+
+      testWidgets('Save while previewing saves the unsaved text', (
+        tester,
+      ) async {
+        final controller = TextEditingController(text: 'old');
+        addTearDown(controller.dispose);
+        final saved = <String>[];
+        await tester.pumpWidget(
+          buildEditor(
+            controller: controller,
+            onSave: (text) async {
+              saved.add(text);
+            },
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), 'new');
+        await tester.tap(findTooltip('Preview'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.widgetWithText(TextButton, 'Save'));
+        await tester.pumpAndSettle();
+
+        expect(saved, ['new']);
+      });
+
+      testWidgets('closing while previewing still guards unsaved edits', (
+        tester,
+      ) async {
+        final controller = TextEditingController(text: 'old');
+        addTearDown(controller.dispose);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => TextButton(
+                onPressed: () => Navigator.of(context).push<Object?>(
+                  MaterialPageRoute(
+                    builder: (_) => buildRemoteTextEditorScreenForTesting(
+                      onSave: (_) async {},
+                      fileName: 'README.md',
+                      controller: controller,
+                      previewBuilder: _previewText,
+                    ),
+                  ),
+                ),
+                child: const Text('Open'),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Open'));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), 'new');
+        await tester.tap(findTooltip('Preview'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(findTooltip('Close editor'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Discard changes?'), findsOneWidget);
+      });
+
+      testWidgets('hides the zoom buttons while previewing on desktop', (
+        tester,
+      ) async {
+        final controller = TextEditingController(text: 'text');
+        addTearDown(controller.dispose);
+        await tester.pumpWidget(
+          buildEditor(controller: controller, platform: TargetPlatform.macOS),
+        );
+        await tester.pumpAndSettle();
+        expect(findTooltip('Zoom in'), findsOneWidget);
+        expect(findTooltip('Zoom out'), findsOneWidget);
+
+        await tester.tap(findTooltip('Preview'));
+        await tester.pumpAndSettle();
+
+        expect(findTooltip('Zoom in'), findsNothing);
+        expect(findTooltip('Zoom out'), findsNothing);
+      });
+
+      testWidgets('renders Markdown with the document body', (tester) async {
+        final controller = TextEditingController(text: '# Saved heading');
+        addTearDown(controller.dispose);
+        await tester.pumpWidget(
+          buildEditor(
+            controller: controller,
+            previewBuilder: (context, text) => RemoteMarkdownDocumentBody(
+              remotePath: '/home/demo/README.md',
+              text: text,
+              actions: RemoteMarkdownDocumentActions(
+                loadImage: (_) async => null,
+                openRemotePath: (_, {required documentPath}) async {},
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byType(TextField),
+          '# Edited heading\n\nA **bold** claim.',
+        );
+
+        await tester.tap(findTooltip('Preview'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Edited heading'), findsOneWidget);
+        expect(find.text('A bold claim.'), findsOneWidget);
+        expect(find.text('Saved heading'), findsNothing);
+        expect(tester.takeException(), isNull);
+      });
+
+      testWidgets('has no Preview toggle without a preview builder', (
+        tester,
+      ) async {
+        final controller = TextEditingController(text: '# Notes');
+        addTearDown(controller.dispose);
+        await tester.pumpWidget(
+          buildEditor(controller: controller, previewBuilder: null),
+        );
+        await tester.pumpAndSettle();
+
+        expect(findTooltip('Preview'), findsNothing);
+        expect(find.byIcon(Icons.visibility_outlined), findsNothing);
+        expect(find.text('Edit README.md'), findsOneWidget);
+        expect(findTooltip('Enable line wrap'), findsOneWidget);
+      });
     });
   });
 }

@@ -14,7 +14,7 @@ import 'package:material_ui/material_ui.dart';
 /// `WidgetTester.pumpAndSettle` in tests.
 class CursorBlock extends StatefulWidget {
   /// Creates a [CursorBlock].
-  const CursorBlock({super.key, this.color, this.size});
+  const CursorBlock({super.key, this.color, this.size, this.blink = true});
 
   /// Block color. Defaults to the theme's primary (Signal Teal).
   final Color? color;
@@ -22,6 +22,9 @@ class CursorBlock extends StatefulWidget {
   /// Block size (drives its width and height) in logical pixels. Defaults to
   /// the ambient text size.
   final double? size;
+
+  /// Whether the block blinks. A block marking an active item stays still.
+  final bool blink;
 
   @override
   State<CursorBlock> createState() => _CursorBlockState();
@@ -38,6 +41,14 @@ class _CursorBlockState extends State<CursorBlock> {
   }
 
   @override
+  void didUpdateWidget(covariant CursorBlock oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.blink != widget.blink) {
+      _syncTimer();
+    }
+  }
+
+  @override
   void dispose() {
     _timer?.cancel();
     super.dispose();
@@ -46,7 +57,7 @@ class _CursorBlockState extends State<CursorBlock> {
   void _syncTimer() {
     final reduceMotion =
         MediaQuery.maybeOf(context)?.disableAnimations ?? false;
-    if (!reduceMotion) {
+    if (widget.blink && !reduceMotion) {
       _timer ??= Timer.periodic(const Duration(milliseconds: 530), (_) {
         if (mounted) {
           setState(() => _on = !_on);

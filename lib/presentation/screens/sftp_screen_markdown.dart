@@ -1,0 +1,431 @@
+part of 'sftp_screen.dart';
+
+/// How far up from a document the browser looks for a `.git` folder when a
+/// `/`-rooted link names a missing host path.
+const _markdownRepositoryRootSearchDepth = 16;
+
+/// Rendered Markdown documents: opening one, following its links, loading its
+/// images, and the editor's preview of one.
+extension _SftpScreenMarkdown on _SftpScreenState {
+  RemoteMarkdownDocumentActions get _markdownDocumentActions =>
+      RemoteMarkdownDocumentActions(
+        loadImage: _loadMarkdownImage,
+        openRemotePath: _openMarkdownLink,
+        openImage: _openMarkdownImage,
+        describeDirectory: _describeMarkdownDirectory,
+      );
+
+  /// Renders the unsaved text of a Markdown file the editor has open.
+  RemoteEditorPreviewBuilder? _markdownPreviewBuilder(String remotePath) =>
+      isMarkdownFileName(remotePath)
+      ? (context, text) => RemoteMarkdownDocumentBody(
+          remotePath: remotePath,
+          text: text,
+          actions: _markdownDocumentActions,
+        )
+      : null;
+
+  String _describeMarkdownDirectory(String directory) {
+    final home = _homeDirectoryPath;
+    if (home == null || home == '/') {
+      return directory;
+    }
+    if (directory == home) {
+      return '~';
+    }
+    return directory.startsWith('$home/')
+        ? '~${directory.substring(home.length)}'
+        : directory;
+  }
+
+  /// Reads a Markdown file for the rendered view, refusing files it cannot
+  /// show with a message that says why.
+  Future<String> _readMarkdownText(String remotePath, {int? knownSize}) async {
+    if (_sftp == null) {
+      throw const RemoteMarkdownReadException(
+        'The SFTP session is closed. Reconnect and try again.',
+      );
+    }
+    final preflight = resolveSftpMarkdownViewBlockMessage(
+      byteCount: knownSize ?? 0,
+    );
+    if (preflight != null) {
+      throw RemoteMarkdownReadException(preflight);
+    }
+    final bytes = await _readFileBytes(remotePath, maxSftpEditableBytes + 1);
+    final blocked = resolveSftpMarkdownViewBlockMessage(
+      byteCount: bytes.length,
+      loadedBytes: bytes,
+    );
+    if (blocked != null) {
+      throw RemoteMarkdownReadException(blocked);
+    }
+    return utf8.decode(bytes, allowMalformed: true);
+  }
+
+  /// Opens [file] rendered. A file reached through a link in another
+  /// document opens as the next page, so Back returns to that document.
+  Future<void> _openMarkdownFile(
+    SftpName file, {
+    String? directory,
+    String? fragment,
+    bool fromLink = false,
+  }) async {
+    if (_sftp == null) {
+      return;
+    }
+    final folder = directory ?? _currentPath;
+    final remotePath = joinRemotePath(folder, file.filename);
+    final String text;
+    try {
+      text = await _readMarkdownText(remotePath, knownSize: file.attr.size);
+    } on RemoteMarkdownReadException catch (error) {
+      _showMessage(error.message);
+      return;
+    } on Object catch (error) {
+      if (error is! Exception && !isExpectedSshOperationError(error)) {
+        rethrow;
+      }
+      _showSftpFailureSnackBar(
+        message:
+            'Could not open "${file.filename}". Check the connection and '
+            'try again.',
+        eventName: 'markdown_open_failed',
+        error: error,
+      );
+      return;
+    }
+    if (!mounted) {
+      return;
+    }
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        fullscreenDialog: !fromLink,
+        builder: (context) => RemoteMarkdownViewerScreen(
+          remotePath: remotePath,
+          initialText: text,
+          actions: _markdownDocumentActions,
+          reload: () => _readMarkdownText(remotePath),
+          // The size the listing reported goes stale once the file is
+          // edited; the editor checks what it reads.
+          edit: () => _editFromDocument(
+            SftpName(
+              filename: file.filename,
+              longname: '',
+              attr: SftpFileAttrs(),
+            ),
+            folder,
+          ),
+          initialFragment: fragment,
+          closeButton: !fromLink,
+        ),
+      ),
+    );
+    if (!fromLink) {
+      _markdownImageCache.clear();
+    }
+  }
+
+  /// Opens the editor from a rendered document. Returns whether it saved.
+  Future<bool> _editFromDocument(SftpName file, String directory) async {
+    // Saving could collide with a running batch, as in the browser.
+    if (_batchProgress case final progress?) {
+      _showMessage(
+        'Files open for editing once ${progress.verb.toLowerCase()} '
+        'finishes.',
+      );
+      return false;
+    }
+    return _editTextFile(file, directory: directory);
+  }
+
+  /// Follows a link from [documentPath] to a file or folder on the host.
+  Future<void> _openMarkdownLink(
+    MarkdownRemotePathTarget target, {
+    required String documentPath,
+  }) async {
+    final sftp = _sftp;
+    if (sftp == null) {
+      _showMessage('The SFTP session is closed. Reconnect and try again.');
+      return;
+    }
+    var remotePath = target.path;
+    SftpFileAttrs? attrs;
+    try {
+      attrs = await _statOrNull(sftp, remotePath);
+      if (attrs == null && target.rootRelative) {
+        final fromRoot = await _repositoryRootPath(
+          sftp,
+          target.path,
+          documentPath: documentPath,
+        );
+        if (fromRoot != null) {
+          attrs = await _statOrNull(sftp, fromRoot);
+          if (attrs != null) {
+            remotePath = fromRoot;
+          }
+        }
+      }
+    } on Object catch (error) {
+      if (error is! Exception && !isExpectedSshOperationError(error)) {
+        rethrow;
+      }
+      _showSftpFailureSnackBar(
+        message: error is TimeoutException
+            ? sftpTimeoutMessage('opening the link')
+            : 'Could not open the link. Check the connection and try again.',
+        eventName: 'markdown_link_failed',
+        error: error,
+      );
+      return;
+    }
+    if (!mounted) {
+      return;
+    }
+    if (attrs == null) {
+      final relative = path.posix.relative(
+        target.path,
+        from: path.posix.dirname(documentPath),
+      );
+      _showMessage(
+        'Nothing at "${relative.startsWith('../../..') ? target.path : relative}" '
+        'on this host',
+      );
+      return;
+    }
+    if (attrs.isDirectory) {
+      _openDirectoryFromDocument(remotePath);
+      return;
+    }
+    final fileName = path.posix.basename(remotePath);
+    final directory = path.posix.dirname(remotePath);
+    final file = SftpName(filename: fileName, longname: '', attr: attrs);
+    switch (resolveSftpFileTapIntent(isDirectory: false, filename: fileName)) {
+      case SftpFileTapIntent.navigate:
+        return;
+      case SftpFileTapIntent.preview:
+        await _previewImageFile(file, directory: directory);
+      case SftpFileTapIntent.previewVideo:
+        await _previewVideoFile(file, directory: directory);
+      case SftpFileTapIntent.readMarkdown:
+        await _openMarkdownFile(
+          file,
+          directory: directory,
+          fragment: target.fragment,
+          fromLink: true,
+        );
+      case SftpFileTapIntent.edit:
+        await _editFromDocument(file, directory);
+    }
+  }
+
+  /// Closes the documents and shows [directory] in the browser.
+  void _openDirectoryFromDocument(String directory) {
+    if (_openEditorCount > 0) {
+      // Leaving would close the editor under its unsaved-changes guard.
+      _showMessage(
+        'Close the editor to open '
+        '"${_describeMarkdownDirectory(directory)}" in the browser',
+      );
+      return;
+    }
+    final browserRoute = ModalRoute.of(context);
+    Navigator.of(context)
+        .popUntil((route) => route == browserRoute || route.isFirst);
+    unawaited(_navigateTo(directory));
+  }
+
+  Future<SftpFileAttrs?> _statOrNull(SftpClient sftp, String remotePath) async {
+    try {
+      return await withSftpOperationTimeout(sftp.stat(remotePath));
+    } on SftpStatusError catch (error) {
+      if (error.code == SftpStatusCode.noSuchFile) {
+        return null;
+      }
+      rethrow;
+    }
+  }
+
+  /// [rootedPath] read from the root of the git repository that holds
+  /// [documentPath], the way GitHub reads a link that starts with `/`.
+  Future<String?> _repositoryRootPath(
+    SftpClient sftp,
+    String rootedPath, {
+    required String documentPath,
+  }) async {
+    var directory = path.posix.dirname(documentPath);
+    for (var depth = 0; depth < _markdownRepositoryRootSearchDepth; depth++) {
+      if (directory == '/') {
+        return null;
+      }
+      if (await _statOrNull(sftp, path.posix.join(directory, '.git')) != null) {
+        return path.posix.normalize(
+          path.posix.join(directory, rootedPath.substring(1)),
+        );
+      }
+      directory = path.posix.dirname(directory);
+    }
+    return null;
+  }
+
+  Future<Uint8List?> _loadMarkdownImage(MarkdownImageSource source) =>
+      _markdownImageCache.load(source.cacheKey, () async {
+        switch (source) {
+          case MarkdownRemoteImageSource():
+            return _readMarkdownRemoteImage(source);
+          case MarkdownWebImageSource(:final uri):
+            return fetchWebImageBytes(uri);
+          case MarkdownDataImageSource(:final uri):
+            try {
+              return uri.data?.contentAsBytes();
+            } on FormatException {
+              return null;
+            }
+        }
+      });
+
+  Future<Uint8List?> _readMarkdownRemoteImage(
+    MarkdownRemoteImageSource source,
+  ) async {
+    final sftp = _sftp;
+    if (sftp == null) {
+      return null;
+    }
+    Future<Uint8List?> read(String remotePath) async {
+      final bytes = await _readFileBytes(remotePath, maxSftpPreviewBytes + 1);
+      return bytes.length > maxSftpPreviewBytes ? null : bytes;
+    }
+
+    try {
+      return await read(source.path);
+    } on SftpStatusError catch (error) {
+      final from = source.rootRelativeFrom;
+      if (error.code != SftpStatusCode.noSuchFile || from == null) {
+        return null;
+      }
+      final fromRoot = await _repositoryRootPath(
+        sftp,
+        source.path,
+        documentPath: from,
+      );
+      return fromRoot == null ? null : await read(fromRoot);
+    } on Object catch (error) {
+      if (error is! Exception && !isExpectedSshOperationError(error)) {
+        rethrow;
+      }
+      DiagnosticsLogService.instance.warning(
+        'sftp.markdown',
+        'image_failed',
+        fields: {'errorType': error.runtimeType},
+      );
+      return null;
+    }
+  }
+
+  void _openMarkdownImage(
+    BuildContext context,
+    MarkdownDocumentOpenedImage image,
+  ) {
+    final title = switch (image.source) {
+      MarkdownRemoteImageSource(path: final remotePath) => remotePath,
+      MarkdownWebImageSource(:final uri) => uri.toString(),
+      MarkdownDataImageSource() => image.label ?? 'Embedded image',
+    };
+    unawaited(
+      Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          fullscreenDialog: true,
+          builder: (context) => _RemoteImageViewerScreen(
+            remotePath: title,
+            bytes: image.bytes,
+            isSvg: image.isSvg,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Images rendered documents loaded, kept while a document is open so
+/// scrolling and the editor's preview do not fetch them again.
+class _MarkdownImageCache {
+  static const _budgetBytes = 48 * 1024 * 1024;
+  static const _maxConcurrentLoads = 4;
+
+  final _entries = <String, Future<Uint8List?>>{};
+  final _sizes = <String, int>{};
+  final _waiting = Queue<Completer<void>>();
+  var _retainedBytes = 0;
+  var _activeLoads = 0;
+  var _generation = 0;
+
+  Future<Uint8List?> load(String key, Future<Uint8List?> Function() fetch) {
+    final existing = _entries[key];
+    if (existing != null) {
+      return existing;
+    }
+    final generation = _generation;
+    final future = _limited(fetch).then<Uint8List?>(
+      (bytes) {
+        if (generation != _generation) {
+          return bytes;
+        }
+        if (bytes == null) {
+          // A failure is not remembered, so reopening the document retries.
+          _entries.remove(key);
+          return null;
+        }
+        _sizes[key] = bytes.length;
+        _retainedBytes += bytes.length;
+        _evict(keep: key);
+        return bytes;
+      },
+      onError: (Object _) {
+        if (generation == _generation) {
+          _entries.remove(key);
+        }
+        return null;
+      },
+    );
+    _entries[key] = future;
+    return future;
+  }
+
+  void clear() {
+    _generation++;
+    _entries.clear();
+    _sizes.clear();
+    _retainedBytes = 0;
+  }
+
+  void _evict({required String keep}) {
+    while (_retainedBytes > _budgetBytes && _sizes.length > 1) {
+      final oldest = _sizes.keys.firstWhere(
+        (key) => key != keep,
+        orElse: () => keep,
+      );
+      if (oldest == keep) {
+        return;
+      }
+      _retainedBytes -= _sizes.remove(oldest)!;
+      _entries.remove(oldest);
+    }
+  }
+
+  Future<Uint8List?> _limited(Future<Uint8List?> Function() fetch) async {
+    if (_activeLoads >= _maxConcurrentLoads) {
+      final turn = Completer<void>();
+      _waiting.add(turn);
+      await turn.future;
+    }
+    _activeLoads++;
+    try {
+      return await fetch();
+    } finally {
+      _activeLoads--;
+      if (_waiting.isNotEmpty) {
+        _waiting.removeFirst().complete();
+      }
+    }
+  }
+}
