@@ -132,7 +132,7 @@ class AcpUserPromptView extends StatelessWidget {
         ? ', part ${index + 1} of $count'
         : '';
 
-    final badge = DecoratedBox(
+    Widget buildBadge({required bool steering}) => DecoratedBox(
       decoration: BoxDecoration(
         color: scheme.surfaceContainerLow,
         borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
@@ -167,6 +167,7 @@ class AcpUserPromptView extends StatelessWidget {
         ),
       ),
     );
+    final badge = buildBadge(steering: steering);
 
     return Semantics(
       container: true,
@@ -200,7 +201,22 @@ class AcpUserPromptView extends StatelessWidget {
                         spacing: FluttyTheme.spacingSm,
                         overflowAlignment: OverflowBarAlignment.end,
                         children: [
-                          badge,
+                          // Room for the wider `steering…` label too, so a
+                          // header that just fits on one row still fits once
+                          // steering starts.
+                          Stack(
+                            alignment: AlignmentDirectional.centerStart,
+                            children: [
+                              Visibility(
+                                visible: false,
+                                maintainSize: true,
+                                maintainAnimation: true,
+                                maintainState: true,
+                                child: buildBadge(steering: true),
+                              ),
+                              badge,
+                            ],
+                          ),
                           Visibility(
                             visible: !steering,
                             maintainSize: true,

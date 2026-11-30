@@ -2220,9 +2220,7 @@ void main() {
     );
   });
 
-  testWidgets('a wrapped queued header keeps its height while steering', (
-    tester,
-  ) async {
+  group('queued header keeps its height when steering starts', () {
     final entries = [
       AcpUserPromptEntry(
         id: 'msg',
@@ -2231,47 +2229,81 @@ void main() {
         parts: const [AcpTextPart('follow up')],
       ),
     ];
-    Widget thread({String? steering}) => MediaQuery(
-      data: const MediaQueryData(
-        size: Size(220, 800),
-        textScaler: TextScaler.linear(2),
+    Widget thread({
+      required double width,
+      double textScale = 1,
+      String? steering,
+    }) => MediaQuery(
+      data: MediaQueryData(
+        size: Size(width, 800),
+        textScaler: TextScaler.linear(textScale),
         disableAnimations: true,
       ),
       child: MaterialApp(
         theme: FluttyTheme.dark,
         home: Scaffold(
-          body: SizedBox(
-            width: 220,
-            child: AcpMessageThread(
-              entries: entries,
-              onSteerQueuedPrompt: (_) {},
-              steeringMessageId: steering,
+          body: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: width,
+              child: AcpMessageThread(
+                entries: entries,
+                onSteerQueuedPrompt: (_) {},
+                steeringMessageId: steering,
+              ),
             ),
           ),
         ),
       ),
     );
-    await tester.pumpWidget(thread());
     final prompt = find.byType(AcpUserPromptView);
-    final queued = tester.getRect(prompt);
     final button = find.widgetWithText(TextButton, 'Steer now');
-    // The header wrapped: the button sits below the badge.
-    expect(
-      tester.getRect(button).top,
-      greaterThanOrEqualTo(tester.getRect(find.text('queued')).bottom),
-    );
-    await tester.pumpWidget(thread(steering: 'local'));
-    expect(find.text('steering…'), findsOneWidget);
-    expect(find.text('Steer now').hitTestable(), findsNothing);
-    // Hidden from screen readers too, not only from taps.
-    final semantics = tester.ensureSemantics();
-    await tester.pump();
-    expect(find.semantics.byLabel('Steer now'), findsNothing);
-    semantics.dispose();
-    expect(
-      tester.getRect(prompt).height,
-      moreOrLessEquals(queued.height, epsilon: 0.5),
-    );
+    bool wrapped(WidgetTester tester) =>
+        tester.getRect(button).top >=
+        tester.getRect(find.text('queued').hitTestable()).bottom;
+
+    Future<void> expectSteadyWhenSteering(
+      WidgetTester tester, {
+      required double width,
+      double textScale = 1,
+    }) async {
+      final queued = tester.getRect(prompt);
+      await tester.pumpWidget(
+        thread(width: width, textScale: textScale, steering: 'local'),
+      );
+      expect(find.text('steering…').hitTestable(), findsOneWidget);
+      expect(find.text('Steer now').hitTestable(), findsNothing);
+      // Hidden from screen readers too, not only from taps.
+      final semantics = tester.ensureSemantics();
+      await tester.pump();
+      expect(find.semantics.byLabel('Steer now'), findsNothing);
+      semantics.dispose();
+      expect(
+        tester.getRect(prompt).height,
+        moreOrLessEquals(queued.height, epsilon: 0.5),
+      );
+    }
+
+    testWidgets('when wrapped at a narrow width and large text', (
+      tester,
+    ) async {
+      await tester.pumpWidget(thread(width: 220, textScale: 2));
+      expect(wrapped(tester), isTrue);
+      await expectSteadyWhenSteering(tester, width: 220, textScale: 2);
+    });
+
+    testWidgets('when the queued header only just fits on one row', (
+      tester,
+    ) async {
+      // Narrowest width at which the queued header stays on one row.
+      var width = 200.0;
+      for (; width < 480; width++) {
+        await tester.pumpWidget(thread(width: width));
+        if (!wrapped(tester)) break;
+      }
+      expect(width, lessThan(480));
+      await expectSteadyWhenSteering(tester, width: width);
+    });
   });
 
   testWidgets('dispatches each entry type', (tester) async {
