@@ -979,10 +979,21 @@ void main() {
           reason: '$label should be visible before scrolling',
         );
       }
+      // Each pill names what it selects in a small caption above its value,
+      // inside the same 40 px pill.
       expect(find.text('Model'), findsNothing);
       expect(find.text('Effort'), findsNothing);
-      expect(find.text('Mode'), findsNothing);
-      expect(find.text('Permission'), findsNothing);
+      for (final caption in ['model', 'effort']) {
+        final captionText = find.text(caption);
+        expect(captionText.hitTestable(), findsOneWidget);
+        final style = tester.widget<Text>(captionText).style!;
+        expect(style.fontFamily, FluttyTheme.monoStyle.fontFamily);
+        expect(style.fontSize, lessThan(12));
+      }
+      expect(
+        tester.getRect(find.text('model')).bottom,
+        lessThanOrEqualTo(tester.getRect(find.text('Sonnet')).top),
+      );
       final permissionPill = find.byKey(const ValueKey('permission-mode-pill'));
       final modelPill = find.byKey(
         const ValueKey('acp-quick-selector-pill-Model'),
@@ -1015,7 +1026,16 @@ void main() {
         modelDecoration.color,
         Theme.of(selectorContext).colorScheme.surfaceContainerHighest,
       );
-      expect(modelDecoration.border, isNull);
+      // Light themes raise the pill on the composer's own white, so only
+      // they draw its edge.
+      expect(
+        modelDecoration.border,
+        Theme.of(selectorContext).brightness == Brightness.light
+            ? Border.all(
+                color: Theme.of(selectorContext).colorScheme.outlineVariant,
+              )
+            : isNull,
+      );
       expect(modelDecoration.borderRadius, BorderRadius.circular(12));
       final modelLabel = tester.widget<Text>(find.text('Sonnet'));
       expect(
@@ -1028,6 +1048,20 @@ void main() {
       expect(modelLabel.style?.height, greaterThanOrEqualTo(1.3));
       expect(modelLabel.style?.fontWeight, FontWeight.w600);
       expect(MediaQuery.of(selectorContext).textScaler.scale(14), 14);
+      final semantics = tester.ensureSemantics();
+      expect(
+        tester.getSemantics(
+          find.ancestor(of: modelPill, matching: find.byType(Semantics)).first,
+        ),
+        isSemantics(
+          label: 'Model: Sonnet',
+          isButton: true,
+          hasEnabledState: true,
+          isEnabled: true,
+          hasTapAction: true,
+        ),
+      );
+      semantics.dispose();
 
       // Scroll the actual selector viewport so lazy children must be built and
       // revealed, rather than counting cached children outside the viewport.
@@ -1154,14 +1188,18 @@ void main() {
     await tester.pumpWidget(_wrap(manager));
     await tester.pumpAndSettle();
 
-    // The pill names itself until a tier is chosen: Copilot does not report
+    // The pill asks for a tier until one is chosen: Copilot does not report
     // the tier in use.
     final pill = find.byKey(
       const ValueKey('acp-quick-selector-pill-Fusion tier'),
     );
     expect(find.text('Copilot Fusion'), findsOneWidget);
     expect(
-      find.descendant(of: pill, matching: find.text('Fusion tier')),
+      find.descendant(of: pill, matching: find.text('fusion tier')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: pill, matching: find.text('Choose')),
       findsOneWidget,
     );
 
@@ -1499,12 +1537,18 @@ void main() {
         fakeAcpSession(
           modelState: const AcpModelState(
             currentModelId: 'sonnet',
-            availableModels: [AcpModelInfo(id: 'sonnet', name: longModel)],
+            availableModels: [
+              AcpModelInfo(id: 'sonnet', name: longModel),
+              AcpModelInfo(id: 'haiku', name: 'Haiku'),
+            ],
           ),
           modeState: mode != null
               ? AcpSessionModeState(
                   currentModeId: 'mode',
-                  availableModes: [AcpSessionMode(id: 'mode', name: mode)],
+                  availableModes: [
+                    AcpSessionMode(id: 'mode', name: mode),
+                    const AcpSessionMode(id: 'ask', name: 'Ask'),
+                  ],
                 )
               : morePills
               ? const AcpSessionModeState(

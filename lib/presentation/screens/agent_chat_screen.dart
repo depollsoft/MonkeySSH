@@ -2892,19 +2892,24 @@ class _AcpQuickSelector extends StatefulWidget {
   /// Widest a label is set while the row is full.
   static const double _labelBaseMaxWidth = 110;
 
-  static const EdgeInsets _padding = EdgeInsets.only(left: 10, right: 6);
-  static const double _chevronSize = 18;
+  static const EdgeInsets _padding = EdgeInsets.only(left: 10, right: 4);
+  static const double _chevronGap = 2;
+  static const double _chevronSize = 16;
 
   /// The pill's padding and chevron beside its label.
   static double get _chromeWidth =>
-      _padding.horizontal + FluttyTheme.spacingXs + _chevronSize;
+      _padding.horizontal + _chevronGap + _chevronSize;
 
   static String _labelOf(AcpQuickSelectorData selector) =>
       [...selector.choices, ...selector.hiddenChoices]
           .where((choice) => choice.value == selector.currentValue)
           .firstOrNull
           ?.label ??
-      (selector.currentValue.isEmpty ? selector.label : selector.currentValue);
+      (selector.currentValue.isEmpty ? 'Choose' : selector.currentValue);
+
+  /// What the pill selects, set small above its value: `model`, `effort`.
+  static String _captionOf(AcpQuickSelectorData selector) =>
+      selector.label.toLowerCase();
 
   // Keeps the theme's line height: an ellipsized label clips to its line box,
   // and one shorter than the font cuts off descenders.
@@ -2913,6 +2918,16 @@ class _AcpQuickSelector extends StatefulWidget {
         color: theme.colorScheme.onSurface,
         fontSize: 12,
         fontWeight: FontWeight.w600,
+      );
+
+  // The app's section voice, lowercase mono, so the caption reads as a
+  // field name rather than a second value.
+  static TextStyle _captionStyle(ThemeData theme) =>
+      FluttyTheme.monoStyle.copyWith(
+        color: theme.colorScheme.onSurfaceVariant,
+        fontSize: 9.5,
+        fontWeight: FontWeight.w500,
+        height: 1.25,
       );
 
   /// How wide the labels of [selectors] may grow in a row [rowWidth] wide.
@@ -2925,23 +2940,35 @@ class _AcpQuickSelector extends StatefulWidget {
     List<AcpQuickSelectorData> selectors, {
     required double rowWidth,
   }) {
-    final style = _labelStyle(Theme.of(context));
+    final theme = Theme.of(context);
+    final style = _labelStyle(theme);
+    final captionStyle = _captionStyle(theme);
     final textScaler = MediaQuery.textScalerOf(context);
-    var used = gap * (selectors.length - 1);
-    // How much wider than the base each cut label is.
-    final overflows = <double>[];
-    for (final selector in selectors) {
+    double widthOf(String text, TextStyle? style) {
       final painter = TextPainter(
-        text: TextSpan(text: _labelOf(selector), style: style),
+        text: TextSpan(text: text, style: style),
         textDirection: Directionality.of(context),
         textScaler: textScaler,
         maxLines: 1,
       )..layout();
-      used += _chromeWidth + math.min(painter.width, _labelBaseMaxWidth);
-      if (painter.width > _labelBaseMaxWidth) {
-        overflows.add(painter.width - _labelBaseMaxWidth);
-      }
+      final width = painter.width;
       painter.dispose();
+      return width;
+    }
+
+    var used = gap * (selectors.length - 1);
+    // How much wider than the base each cut label is.
+    final overflows = <double>[];
+    for (final selector in selectors) {
+      // The pill is as wide as the wider of its caption and its value.
+      final width = math.max(
+        widthOf(_labelOf(selector), style),
+        widthOf(_captionOf(selector), captionStyle),
+      );
+      used += _chromeWidth + math.min(width, _labelBaseMaxWidth);
+      if (width > _labelBaseMaxWidth) {
+        overflows.add(width - _labelBaseMaxWidth);
+      }
     }
     var room = rowWidth - used;
     if (overflows.isEmpty || !room.isFinite || room <= 0) {
@@ -3180,52 +3207,102 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
             ),
           ],
         ],
-        builder: (context, menuController, _) => Tooltip(
-          message: 'Change ${selector.label.toLowerCase()}',
-          child: InkWell(
-            borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-            onTap: selector.enabled
-                ? () => menuController.isOpen
-                      ? menuController.close()
-                      : menuController.open()
-                : null,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 44),
-              child: Center(
-                child: Ink(
-                  key: ValueKey('acp-quick-selector-pill-${selector.label}'),
-                  height: 40,
-                  decoration: BoxDecoration(
-                    color: scheme.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-                  ),
-                  padding: _AcpQuickSelector._padding,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxWidth: widget.labelMaxWidth,
-                        ),
-                        child: Text(
-                          _AcpQuickSelector._labelOf(selector),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: _AcpQuickSelector._labelStyle(theme)?.copyWith(
-                            color: selector.enabled
-                                ? null
-                                : scheme.onSurface.withValues(alpha: 0.38),
+        builder: (context, menuController, _) => _buildPill(
+          context,
+          theme,
+          onTap: selector.enabled
+              ? () => menuController.isOpen
+                    ? menuController.close()
+                    : menuController.open()
+              : null,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPill(
+    BuildContext context,
+    ThemeData theme, {
+    required VoidCallback? onTap,
+  }) {
+    final scheme = theme.colorScheme;
+    final value = _AcpQuickSelector._labelOf(selector);
+    final disabledColor = scheme.onSurface.withValues(alpha: 0.38);
+    return Semantics(
+      button: true,
+      enabled: selector.enabled,
+      label: '${selector.label}: $value',
+      // The caption and value are read as one label, so the tap that the
+      // excluded InkWell would report is given here.
+      onTap: onTap,
+      excludeSemantics: true,
+      child: Tooltip(
+        message: 'Change ${selector.label.toLowerCase()}',
+        child: InkWell(
+          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 44),
+            child: Center(
+              child: Ink(
+                key: ValueKey('acp-quick-selector-pill-${selector.label}'),
+                height: 40,
+                decoration: BoxDecoration(
+                  color: scheme.surfaceContainerHighest,
+                  // The light theme's raised layer is as white as the
+                  // composer, so the pill takes its edge from a hairline.
+                  border: theme.brightness == Brightness.light
+                      ? Border.all(color: scheme.outlineVariant)
+                      : null,
+                  borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+                ),
+                padding: _AcpQuickSelector._padding,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: widget.labelMaxWidth,
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _AcpQuickSelector._captionOf(selector),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: _AcpQuickSelector._captionStyle(theme)
+                                .copyWith(
+                                  color: selector.enabled
+                                      ? null
+                                      : disabledColor,
+                                ),
                           ),
-                        ),
+                          Text(
+                            value,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: _AcpQuickSelector._labelStyle(theme)
+                                ?.copyWith(
+                                  color: selector.enabled
+                                      ? null
+                                      : disabledColor,
+                                ),
+                          ),
+                        ],
                       ),
-                      const SizedBox(width: FluttyTheme.spacingXs),
-                      Icon(
-                        Icons.keyboard_arrow_down_rounded,
-                        size: _AcpQuickSelector._chevronSize,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ],
-                  ),
+                    ),
+                    const SizedBox(width: _AcpQuickSelector._chevronGap),
+                    Icon(
+                      Icons.keyboard_arrow_down_rounded,
+                      size: _AcpQuickSelector._chevronSize,
+                      color: selector.enabled
+                          ? scheme.onSurfaceVariant
+                          : disabledColor,
+                    ),
+                  ],
                 ),
               ),
             ),
