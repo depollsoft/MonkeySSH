@@ -2,7 +2,6 @@
 
 import 'dart:math' as math;
 
-import '../../domain/models/acp_timeline.dart' show acpChildSessionId;
 import '../models/acp_timeline.dart';
 import 'acp_markdown_virtualization.dart';
 
@@ -145,9 +144,6 @@ final class AcpThreadChild {
   const AcpThreadChild({
     required this.entry,
     required this.entryIndex,
-    this.depth = 0,
-    this.sessionId,
-    this.subagent,
     this.markdown,
     this.markdownPartIndex,
     this.markdownPartCount,
@@ -158,21 +154,12 @@ final class AcpThreadChild {
     this.toolGroupEntryIndices,
   });
 
-  /// The entry this child renders: a top-level entry, or a descendant of a
-  /// subagent transcript, whose own child is its header row.
+  /// The entry this child renders in the current conversation window.
   final AcpTimelineEntry entry;
 
   /// Index of the top-level entry this child belongs to.
   final int entryIndex;
 
-  /// Number of enclosing subagents. Only descendants gain an indent.
-  final int depth;
-
-  /// Child session whose workspace owns this row.
-  final String? sessionId;
-
-  /// The group controlled by this header row.
-  final AcpSubagentTranscriptEntry? subagent;
   final String? markdown;
   final int? markdownPartIndex;
   final int? markdownPartCount;
@@ -215,7 +202,6 @@ List<AcpThreadChild> buildAcpThreadChildren(
   required int startEntryIndex,
   int? endEntryIndex,
   int? splitBeforeEntryIndex,
-  Set<String> collapsedTranscripts = const {},
   Set<String>? expandedActivities = const {},
 }) {
   final children = <AcpThreadChild>[];
@@ -238,125 +224,30 @@ List<AcpThreadChild> buildAcpThreadChildren(
         runIndices.add(entryIndex);
         entryIndex += 1;
       }
-      _addToolRunChild(
-        children,
-        run,
-        entryIndex: runIndices.first,
-        depth: 0,
-        toolGroupEntryIndices: List.unmodifiable(runIndices),
+      children.add(
+        AcpThreadChild(
+          entry: entry,
+          entryIndex: runIndices.first,
+          toolGroupEntries: run.length > 1 ? List.unmodifiable(run) : null,
+          toolGroupEntryIndices: run.length > 1
+              ? List.unmodifiable(runIndices)
+              : null,
+        ),
       );
       continue;
     }
-    _addEntryChildren(
-      children,
-      entry,
-      entryIndex,
-      0,
-      null,
-      collapsedTranscripts,
-      expandedActivities,
-    );
+    _addEntryChildren(children, entry, entryIndex, expandedActivities);
     entryIndex += 1;
   }
   return children;
 }
 
-void _addToolRunChild(
-  List<AcpThreadChild> children,
-  List<AcpToolCallEntry> run, {
-  required int entryIndex,
-  required int depth,
-  required List<int> toolGroupEntryIndices,
-  String? sessionId,
-}) {
-  if (run.length >= 2) {
-    children.add(
-      AcpThreadChild(
-        entry: run.first,
-        entryIndex: entryIndex,
-        depth: depth,
-        sessionId: sessionId,
-        toolGroupEntries: List.unmodifiable(run),
-        toolGroupEntryIndices: toolGroupEntryIndices,
-      ),
-    );
-    return;
-  }
-  children.add(
-    AcpThreadChild(
-      entry: run.first,
-      entryIndex: entryIndex,
-      depth: depth,
-      sessionId: sessionId,
-    ),
-  );
-}
-
-/// Adds [entry]'s children. A subagent transcript flattens into a header row
-/// plus its descendants one level deeper, so they split and virtualize like
-/// top-level rows instead of mounting as one column.
 void _addEntryChildren(
   List<AcpThreadChild> children,
   AcpTimelineEntry entry,
   int entryIndex,
-  int depth,
-  String? sessionId,
-  Set<String> collapsedTranscripts,
   Set<String>? expandedActivities,
 ) {
-  if (entry case AcpSubagentTranscriptEntry(entries: final descendants)) {
-    children.add(
-      AcpThreadChild(
-        entry: entry.owner ?? entry,
-        entryIndex: entryIndex,
-        depth: depth,
-        sessionId: sessionId,
-        subagent: entry,
-      ),
-    );
-    if (collapsedTranscripts.contains(entry.id)) return;
-    final childSessionId =
-        acpChildSessionId(entry.launchToolCallId) ?? sessionId;
-    var descendantIndex = 0;
-    while (descendantIndex < descendants.length) {
-      final descendant = descendants[descendantIndex];
-      if (descendant is AcpToolCallEntry &&
-          isGroupableAcpToolCall(descendant)) {
-        final run = <AcpToolCallEntry>[descendant];
-        descendantIndex += 1;
-        while (descendantIndex < descendants.length) {
-          final next = descendants[descendantIndex];
-          if (next is! AcpToolCallEntry || !isGroupableAcpToolCall(next)) {
-            break;
-          }
-          run.add(next);
-          descendantIndex += 1;
-        }
-        _addToolRunChild(
-          children,
-          run,
-          entryIndex: entryIndex,
-          depth: depth + 1,
-          sessionId: childSessionId,
-          toolGroupEntryIndices: run.length >= 2
-              ? List.filled(run.length, entryIndex)
-              : const <int>[],
-        );
-        continue;
-      }
-      _addEntryChildren(
-        children,
-        descendant,
-        entryIndex,
-        depth + 1,
-        childSessionId,
-        collapsedTranscripts,
-        expandedActivities,
-      );
-      descendantIndex += 1;
-    }
-    return;
-  }
   if (entry case AcpUserPromptEntry(:final parts)
       when parts.any(
         (part) =>
@@ -376,8 +267,6 @@ void _addEntryChildren(
         AcpThreadChild(
           entry: entry,
           entryIndex: entryIndex,
-          depth: depth,
-          sessionId: sessionId,
           userParts: segments[partIndex],
           userPartIndex: partIndex,
           userPartCount: segments.length,
@@ -388,14 +277,7 @@ void _addEntryChildren(
   }
   final activity = entry is AcpStatusEntry && entry.body != null;
   if (activity) {
-    children.add(
-      AcpThreadChild(
-        entry: entry,
-        entryIndex: entryIndex,
-        depth: depth,
-        sessionId: sessionId,
-      ),
-    );
+    children.add(AcpThreadChild(entry: entry, entryIndex: entryIndex));
     if (expandedActivities != null && !expandedActivities.contains(entry.id)) {
       return;
     }
@@ -412,8 +294,6 @@ void _addEntryChildren(
         AcpThreadChild(
           entry: entry,
           entryIndex: entryIndex,
-          depth: depth,
-          sessionId: sessionId,
           markdown: chunks[partIndex],
           markdownPartIndex: partIndex,
           markdownPartCount: chunks.length,
@@ -422,14 +302,7 @@ void _addEntryChildren(
     }
     return;
   }
-  children.add(
-    AcpThreadChild(
-      entry: entry,
-      entryIndex: entryIndex,
-      depth: depth,
-      sessionId: sessionId,
-    ),
-  );
+  children.add(AcpThreadChild(entry: entry, entryIndex: entryIndex));
 }
 
 ({
@@ -440,7 +313,6 @@ void _addEntryChildren(
 projectAcpThreadWindow(
   List<AcpTimelineEntry> entries, {
   int? splitBeforeEntryIndex,
-  Set<String> collapsedTranscripts = const {},
   Set<String>? expandedActivities = const {},
 }) {
   var startEntryIndex = entries.length;
@@ -461,13 +333,11 @@ projectAcpThreadWindow(
       startEntryIndex: runStart,
       endEntryIndex: startEntryIndex,
       splitBeforeEntryIndex: splitBeforeEntryIndex,
-      collapsedTranscripts: collapsedTranscripts,
       expandedActivities: expandedActivities,
     );
     startEntryIndex = runStart;
     children.insertAll(0, entryChildren);
-    // Budget each rendered entry newest first: the top-level entry itself, or
-    // each descendant (and the header) of a flattened subagent transcript.
+    // Budget each rendered entry newest first.
     var unitEnd = entryChildren.length;
     while (unitEnd > 0) {
       final unitChild = entryChildren[unitEnd - 1];

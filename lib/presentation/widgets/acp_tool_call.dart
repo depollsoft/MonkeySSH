@@ -78,18 +78,10 @@ class AcpToolCallView extends StatefulWidget {
     this.initiallyExpanded = false,
     this.grouped = false,
     this.autoExpandWhenActive = true,
-    this.subagentExpanded,
-    this.onToggleSubagent,
     this.revealToken,
     this.onOpenLocation,
     this.onTapLink,
   });
-
-  /// Shared disclosure state when this call owns a subagent transcript.
-  final bool? subagentExpanded;
-
-  /// Toggles both the launch details and its descendants.
-  final VoidCallback? onToggleSubagent;
 
   /// The merged tool call state to render.
   final AcpToolCall toolCall;
@@ -514,21 +506,17 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
       additions: diffStats.additions,
       deletions: diffStats.deletions,
     );
-    final presentationMeta = widget.subagentExpanded == false
-        ? null
-        : _buildPresentationMeta(
-            scheme,
-            surfaces,
-            primaryText,
-            errorText,
-            call,
-          );
+    final presentationMeta = _buildPresentationMeta(
+      scheme,
+      surfaces,
+      primaryText,
+      errorText,
+      call,
+    );
 
-    final expanded = widget.subagentExpanded ?? _expanded;
-    final hasDisclosure = widget.subagentExpanded != null || _hasDetails;
-    final onHeaderTap =
-        widget.onToggleSubagent ?? (_hasDetails ? _toggleExpanded : null);
-    final showDetail = widget.subagentExpanded != false;
+    final expanded = _expanded;
+    final hasDisclosure = _hasDetails;
+    final onHeaderTap = _hasDetails ? _toggleExpanded : null;
     final hasBodyDetails = _hasBodyDetailsFor(call);
     // An expanded card shows the whole reason, and its detail line leaves
     // out the command the body's `$ command` header prints.
@@ -540,12 +528,9 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
           : null,
     );
     final headlineIsReason = headerText.headlineIsReason;
-    final title =
-        widget.subagentExpanded == null || headerText.headline == 'Subagent'
-        ? headerText.headline
-        : '${headerText.headline} (subagent)';
-    final wrapHeadline = headlineIsReason && expanded && showDetail;
-    final detail = showDetail ? headerText.detail : null;
+    final title = headerText.headline;
+    final wrapHeadline = headlineIsReason && expanded;
+    final detail = headerText.detail;
     final detailOnOwnLine =
         detail != null && headlineIsReason && (!widget.grouped || expanded);
     final inlineDetail = detailOnOwnLine ? null : detail;
@@ -645,8 +630,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
                       presentationMeta,
                       const SizedBox(width: 6),
                     ],
-                    if (call.startedAt != null &&
-                        widget.subagentExpanded != false) ...[
+                    if (call.startedAt != null) ...[
                       AcpToolElapsedLabel(
                         startedAt: call.startedAt!,
                         completedAt: call.completedAt,
@@ -733,7 +717,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
       mainAxisSize: MainAxisSize.min,
       children: [
         header,
-        if (widget.subagentExpanded != false && call.images.isNotEmpty)
+        if (call.images.isNotEmpty)
           Padding(
             padding: const EdgeInsets.fromLTRB(
               FluttyTheme.spacingSm,
@@ -756,7 +740,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
               ],
             ),
           ),
-        if (widget.subagentExpanded != false && call.audio.isNotEmpty)
+        if (call.audio.isNotEmpty)
           Padding(
             padding: const EdgeInsets.fromLTRB(
               FluttyTheme.spacingSm,
@@ -775,8 +759,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
               ],
             ),
           ),
-        if (widget.subagentExpanded != false &&
-            call.mcpUiAttachments.isNotEmpty)
+        if (call.mcpUiAttachments.isNotEmpty)
           Padding(
             padding: const EdgeInsets.fromLTRB(
               FluttyTheme.spacingSm,
@@ -865,8 +848,8 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
 
     final semanticLabel = <String>[
       title,
-      if (showDetail && headlineIsReason) call.title,
-      if (showDetail) ?_headerPreview,
+      if (headlineIsReason) call.title,
+      ?_headerPreview,
       ?diffTally,
       status.label,
     ].join(', ');

@@ -762,9 +762,7 @@ void registerAcpUnreadWidgetTests() {
       expect(lastRowId, 'agent-39');
     });
 
-    testWidgets('the thread reports the last row inside a subagent block', (
-      tester,
-    ) async {
+    testWidgets('a subagent summary is one visible row', (tester) async {
       final entries = <AcpTimelineEntry>[
         AcpUserPromptEntry(id: 'prompt', parts: const [AcpTextPart('Go')]),
         AcpSubagentTranscriptEntry(
@@ -779,7 +777,6 @@ void registerAcpUnreadWidgetTests() {
               ),
           ],
         ),
-        const AcpAssistantMessageEntry(id: 'after', markdown: 'After'),
       ];
       final controller = ScrollController();
       addTearDown(controller.dispose);
@@ -800,11 +797,8 @@ void registerAcpUnreadWidgetTests() {
       await tester.pumpAndSettle();
       controller.jumpTo(0);
       await tester.pumpAndSettle();
-      // The block runs past the bottom of the screen: the last row on
-      // screen is one of its early nested replies, not the whole block.
       expect(lastVisible, 1);
-      expect(lastRowId, startsWith('nested-'));
-      expect(lastRowId, isNot('nested-39'));
+      expect(lastRowId, 'subagent-helper');
     });
 
     testWidgets(

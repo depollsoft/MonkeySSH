@@ -18,7 +18,6 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -85,6 +84,7 @@ import '../widgets/acp_resource_text_sheet.dart';
 import '../widgets/acp_session_presentation.dart';
 import '../widgets/acp_session_switcher.dart';
 import '../widgets/acp_status_entry.dart';
+import '../widgets/acp_subagent_window.dart';
 import '../widgets/acp_terminal_output.dart';
 import '../widgets/acp_transcript_export_sheet.dart';
 import '../widgets/acp_transcript_search_bar.dart';
@@ -96,6 +96,7 @@ import '../widgets/cursor_block.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/scroll_edge_fade.dart';
 import '../widgets/system_vertical_bar.dart';
+import '../widgets/terminal_menu_style.dart';
 import '../widgets/terminal_overlay_focus.dart';
 import '../widgets/terminal_pinch_zoom_gesture_handler.dart';
 import '../widgets/terminal_text_style.dart';
@@ -267,7 +268,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   var _initialScrollSettled = false;
   var _initialScrollScheduled = false;
   Timer? _initialScrollSettleTimer;
-  var _userDraggingTranscript = false;
+  final _subagentRoutes = <MaterialPageRoute<void>>[];
+  final _transcriptScroll = AcpTranscriptScrollTracker();
   var _connecting = true;
   var _takingOver = false;
 
@@ -311,7 +313,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   List<ui.AcpTimelineEntry>? _lastEntries;
   int? _lastVisibleEntryIndex;
   String? _lastVisibleRowId;
-  Set<String> _collapsedTranscripts = const {};
 
   @override
   void initState() {
@@ -375,7 +376,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     followingTail: _autoScroll,
     lastVisibleEntryIndex: _lastVisibleEntryIndex,
     lastVisibleRowId: _lastVisibleRowId,
-    collapsedTranscripts: _collapsedTranscripts,
   );
 
   /// What the user has seen counts as seen; the next visit compares with it.
@@ -485,6 +485,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   @override
   void dispose() {
+    // A server-driven window switch can remove this chat underneath its routes.
+    // The navigator can be torn down in the same frame.
+    if (_subagentRoutes.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        for (final route in _subagentRoutes.reversed) {
+          if (route.isActive) route.navigator?.removeRoute(route);
+        }
+      });
+    }
     _markChatSeen();
     widget.chatActions?.detach(this);
     _search
@@ -803,32 +812,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   }
 
   bool _handleTranscriptScroll(ScrollNotification notification) {
-    if (notification.depth != 0 || notification.metrics.axis != Axis.vertical) {
-      return false;
-    }
-    final isUserStart =
-        notification is ScrollStartNotification &&
-        notification.dragDetails != null;
-    final isUserMove =
-        notification is UserScrollNotification &&
-        notification.direction != ScrollDirection.idle;
-    if ((isUserStart || isUserMove) && !_userDraggingTranscript) {
+    final followTail = _transcriptScroll.followTailAfter(notification);
+    if (followTail != null) {
       setState(() {
-        _userDraggingTranscript = true;
-        _autoScroll = false;
-        _showJumpToLatest = true;
+        _autoScroll = followTail;
+        _showJumpToLatest = !followTail;
       });
-    } else if (notification is ScrollEndNotification &&
-        _userDraggingTranscript) {
-      final nearBottom =
-          notification.metrics.pixels >=
-          notification.metrics.maxScrollExtent - 2;
-      setState(() {
-        _userDraggingTranscript = false;
-        _autoScroll = nearBottom;
-        _showJumpToLatest = !nearBottom;
-      });
-      _publishScrollState();
+      if (!_transcriptScroll.isUserScrolling) _publishScrollState();
     }
     return false;
   }
@@ -841,7 +831,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       if (!mounted || _initialScrollSettled || !_scroll.hasClients) return;
       final retained = widget.initialScrollState;
       if (!_autoScroll ||
-          _userDraggingTranscript ||
+          _transcriptScroll.isUserScrolling ||
           (retained != null && !retained.autoScroll)) {
         _initialScrollSettled = true;
         _publishScrollState();
@@ -851,7 +841,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       _initialScrollSettleTimer ??= Timer(const Duration(milliseconds: 60), () {
         _initialScrollSettleTimer = null;
         if (!mounted || !_scroll.hasClients) return;
-        if (!_autoScroll || _userDraggingTranscript) {
+        if (!_autoScroll || _transcriptScroll.isUserScrolling) {
           _initialScrollSettled = true;
           _publishScrollState();
           return;
@@ -1436,23 +1426,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
     final session = ref.watch(sessionProvider);
     _scheduleInitialScrollRestore();
-    final fontSize = clampAgentChatFontSize(
-      widget.preferredFontSize ?? ref.watch(fontSizeNotifierProvider),
-    );
-    final fontFamily =
-        widget.preferredFontFamily ??
-        ref.watch(fontFamilyNotifierProvider) ??
-        'monospace';
-    final onFontSizeCommitted =
-        widget.onFontSizeCommitted ??
-        (double size) => unawaited(
-          ref.read(fontSizeNotifierProvider.notifier).setFontSize(size),
-        );
-    Widget wrapContent(Widget child) => _AgentChatZoomSurface(
-      fontSize: fontSize,
-      fontFamily: fontFamily,
-      onFontSizeCommitted: onFontSizeCommitted,
-      child: CallbackShortcuts(
+    Widget wrapContent(Widget child) => _withChatZoom(
+      CallbackShortcuts(
         // Cmd+F on Apple platforms, where Ctrl+F moves the text cursor.
         bindings: <ShortcutActivator, VoidCallback>{
           switch (defaultTargetPlatform) {
@@ -2066,9 +2041,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               controller: _scroll,
               maxContentWidth: measure,
               followTail: _autoScroll,
-              searchFocus: _search.isOpen
-                  ? _search.focus
-                  : (_activitySession == _key ? _activityFocus : null),
+              searchFocus: _summaryFocus(
+                entries,
+                _search.isOpen
+                    ? _search.focus
+                    : (_activitySession == _key ? _activityFocus : null),
+              ),
               onStickyPromptTap: _handleStickyPromptTap,
               footer: session.promptStatus == AcpPromptStatus.idle
                   ? null
@@ -2089,21 +2067,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               onCopyCode: (code) => _copyToClipboard(code, 'Code'),
               onOpenLocation: (location) =>
                   unawaited(_openRemotePath(location.path)),
-              childNavigation: (child) {
-                String? directory() => ref
-                    .read(acpSessionManagerProvider)
-                    .childWorkingDirectory(_key, child);
-                return (
-                  onTapLink: (_, href, _) => _openLink(href, cwd: directory()),
-                  onOpenResource: (resource) =>
-                      _openResource(resource, cwd: directory()),
-                  onOpenLocation: (location) => unawaited(
-                    _openRemotePath(location.path, cwd: directory()),
-                  ),
-                );
-              },
-              onCollapsedTranscriptsChanged: (ids) =>
-                  _collapsedTranscripts = ids,
+              onOpenSubagent: (agent) =>
+                  _openSubagent(agent, focus: _search.focus),
               initialTargetAtTop: _targetAtTop,
               onTargetAtTopChanged: (value) {
                 _targetAtTop = value;
@@ -2143,6 +2108,126 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     ],
   );
 
+  Widget _withChatZoom(Widget child) {
+    final size = widget.preferredFontSize;
+    final family = widget.preferredFontFamily;
+    final commit = widget.onFontSizeCommitted;
+    return Consumer(
+      builder: (context, ref, _) => _AgentChatZoomSurface(
+        fontSize: clampAgentChatFontSize(
+          size ?? ref.watch(fontSizeNotifierProvider),
+        ),
+        fontFamily:
+            family ?? ref.watch(fontFamilyNotifierProvider) ?? 'monospace',
+        onFontSizeCommitted:
+            commit ??
+            (size) => unawaited(
+              ref.read(fontSizeNotifierProvider.notifier).setFontSize(size),
+            ),
+        child: child,
+      ),
+    );
+  }
+
+  // Search still indexes the whole conversation. In the parent, highlight the
+  // doorway. Opening it takes the reader directly to the matching child row.
+  AcpThreadSearchFocus? _summaryFocus(
+    List<ui.AcpTimelineEntry> entries,
+    AcpThreadSearchFocus? focus,
+  ) {
+    if (focus == null) return null;
+    final entry = entries.elementAtOrNull(focus.entryIndex);
+    if (entry is! ui.AcpSubagentTranscriptEntry) return focus;
+    return AcpThreadSearchFocus(
+      entryIndex: focus.entryIndex,
+      childKey: entry.id,
+      entryId: entry.id,
+      serial: focus.serial,
+    );
+  }
+
+  void _openSubagent(
+    ui.AcpSubagentTranscriptEntry agent, {
+    AcpThreadSearchFocus? focus,
+  }) {
+    final key = _key;
+    final manager = ref.read(acpSessionManagerProvider);
+    var selected = agent;
+    AcpThreadSearchFocus? windowFocus;
+    if (focus != null) {
+      for (final candidate in [agent, ...ui.acpSubagents(agent.entries)]) {
+        final index = candidate.windowEntries.indexWhere(
+          (entry) => entry.id == focus.entryId,
+        );
+        if (index < 0) continue;
+        selected = candidate;
+        windowFocus = AcpThreadSearchFocus(
+          entryIndex: index,
+          childKey: focus.childKey,
+          entryId: focus.entryId,
+          serial: focus.serial,
+        );
+        break;
+      }
+    }
+    final selectedId = selected.launchToolCallId;
+    final ownerScope = selected.sessionId;
+    String? directory() => ownerScope == null
+        ? null
+        : manager.childWorkingDirectory(key, ownerScope);
+    final mcpActions = _mcpAppActions(context).readOnly;
+    final route = MaterialPageRoute<void>(
+      builder: (context) => AcpSubagentWindow(
+        sessionKey: key,
+        launchId: selectedId,
+        title: selected.title,
+        initiallyFollowTail: windowFocus == null,
+        buildThread: (conversation, followTail, pauseFollowing) =>
+            _withChatZoom(
+              AcpTerminalOutputScope(
+                resolver: (id) => manager.terminalDisplay(
+                  key,
+                  id,
+                  childSessionId: ownerScope,
+                ),
+                forSession: (scope) =>
+                    (id) =>
+                        manager.terminalDisplay(key, id, childSessionId: scope),
+                child: Builder(
+                  builder: (context) => AcpMessageThread(
+                    entries: conversation,
+                    maxContentWidth: acpReadingMeasure(context),
+                    followTail: followTail,
+                    onStickyPromptTap: pauseFollowing,
+                    searchFocus: windowFocus,
+                    onOpenSubagent: _openSubagent,
+                    imageResolver: _resolveChatImage,
+                    onTapImage: _openImageViewer,
+                    onTapLink: (_, href, _) =>
+                        _openLink(href, cwd: directory()),
+                    onOpenResource: (resource) =>
+                        _openResource(resource, cwd: directory()),
+                    onOpenLocation: (location) => unawaited(
+                      _openRemotePath(location.path, cwd: directory()),
+                    ),
+                    onCopyCode: (code) => _copyToClipboard(code, 'Code'),
+                    onCopyResource: (resource) =>
+                        _copyToClipboard(resource.uri, 'Resource'),
+                    mcpAppActions: mcpActions,
+                  ),
+                ),
+              ),
+            ),
+      ),
+    );
+    _subagentRoutes.add(route);
+    unawaited(
+      Navigator.of(context)
+          .push(route)
+          .whenComplete(() => _subagentRoutes.remove(route)),
+    );
+  }
+
   Widget _buildOngoingActivity(
     AcpSessionState session,
     List<ui.AcpTimelineEntry> entries,
@@ -2151,6 +2236,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     final manager = ref.read(acpSessionManagerProvider);
     Widget buildBar() => AcpOngoingActivityBar(
       key: ValueKey(session.key),
+      agents: acpSessionSubagents(session, entries),
+      onOpenAgent: _openSubagent,
       items: acpOngoingActivity(
         session,
         entries,
@@ -2168,6 +2255,19 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   void _selectActivity(AcpActivityTarget target) {
     switch (target) {
       case AcpActivityEntryTarget(:final index, :final id):
+        final entry = _lastEntries?.elementAtOrNull(index);
+        if (entry is ui.AcpSubagentTranscriptEntry) {
+          _openSubagent(
+            entry,
+            focus: AcpThreadSearchFocus(
+              entryIndex: index,
+              childKey: id,
+              entryId: id,
+              serial: --_activitySerial,
+            ),
+          );
+          return;
+        }
         setState(() {
           _activitySession = _key;
           _activityFocus = AcpThreadSearchFocus(
@@ -2861,8 +2961,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   }
 }
 
-enum _AcpQuickMenuAction { showAll, showScoped }
-
 class _AcpQuickSelector extends StatefulWidget {
   const _AcpQuickSelector({
     required this.selector,
@@ -2952,10 +3050,18 @@ class _AcpQuickSelector extends StatefulWidget {
 }
 
 class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
-  final _menuKey = GlobalKey<PopupMenuButtonState<Object>>();
+  final _menuController = MenuController();
   var _showAll = false;
+  var _menuOpen = false;
+  AcpComposerSelectorScope? _selectorScope;
 
   AcpQuickSelectorData get selector => widget.selector;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _selectorScope = AcpComposerSelectorScope.maybeOf(context);
+  }
 
   @override
   void didUpdateWidget(covariant _AcpQuickSelector oldWidget) {
@@ -2964,20 +3070,35 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
         selector.label != oldWidget.selector.label) {
       _showAll = false;
     }
+    if (!selector.enabled && _menuController.isOpen) {
+      _menuController.close();
+    }
   }
 
-  Future<void> _onSelected(Object value) async {
-    if (value case final _AcpQuickMenuAction action) {
-      setState(() => _showAll = action == _AcpQuickMenuAction.showAll);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          _menuKey.currentState?.showButtonMenu();
-        }
-      });
-      return;
+  @override
+  void dispose() {
+    if (_menuOpen) {
+      _menuOpen = false;
+      _selectorScope?.onSelectorClosed();
     }
+    super.dispose();
+  }
+
+  void _handleMenuOpen() {
+    if (_menuOpen) return;
+    _menuOpen = true;
+    _selectorScope?.onSelectorOpened();
+  }
+
+  void _handleMenuClose() {
+    if (!_menuOpen) return;
+    _menuOpen = false;
+    _selectorScope?.onSelectorClosed();
+  }
+
+  Future<void> _selectValue(String value) async {
     try {
-      await selector.onSelected(value as String);
+      await selector.onSelected(value);
     } on Object {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -2989,147 +3110,210 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
     }
   }
 
-  PopupMenuItem<Object> _choiceItem(
+  Widget _choiceItem(
     AcpQuickChoice choice,
-    ColorScheme scheme,
-  ) => PopupMenuItem<Object>(
-    value: choice.value,
-    child: Row(
-      children: [
-        SizedBox(
+    ThemeData theme,
+    ButtonStyle itemStyle,
+  ) {
+    final scheme = theme.colorScheme;
+    final hasDescription = (choice.description ?? '').trim().isNotEmpty;
+    return TextFieldTapRegion(
+      child: MenuItemButton(
+        requestFocusOnHover: false,
+        style: itemStyle.copyWith(
+          padding: WidgetStatePropertyAll<EdgeInsetsGeometry>(
+            EdgeInsets.symmetric(
+              horizontal: TerminalMenuStyles.itemHorizontalPadding,
+              vertical: hasDescription ? 8 : 0,
+            ),
+          ),
+        ),
+        leadingIcon: SizedBox(
           width: 24,
           child: choice.value == selector.currentValue
               ? const Icon(Icons.check, size: 18)
               : null,
         ),
-        const SizedBox(width: FluttyTheme.spacingXs),
-        Flexible(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(choice.label),
-              if ((choice.description ?? '').trim().isNotEmpty)
-                Text(
-                  choice.description!,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: scheme.onSurfaceVariant),
+        onPressed: () => unawaited(_selectValue(choice.value)),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              choice.label,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: scheme.onSurface,
+              ),
+            ),
+            if (hasDescription)
+              Text(
+                choice.description!,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
                 ),
-            ],
-          ),
+              ),
+          ],
         ),
-      ],
-    ),
-  );
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final itemStyle = TerminalMenuStyles.itemButtonStyle(context);
     final allChoices = <AcpQuickChoice>[
       ...selector.choices,
       ...selector.hiddenChoices,
     ];
     final hasScope = selector.hiddenChoices.isNotEmpty;
     final visibleChoices = _showAll ? allChoices : selector.choices;
+    final overlayContext = Overlay.maybeOf(context)?.context;
+    final mediaQuery =
+        (overlayContext != null ? MediaQuery.maybeOf(overlayContext) : null) ??
+        MediaQuery.of(context);
+    final maxMenuWidth = math.max<double>(
+      210,
+      math.min<double>(
+        320,
+        mediaQuery.size.width - TerminalMenuStyles.screenMargin * 2,
+      ),
+    );
+    final reservedPadding = EdgeInsets.fromLTRB(
+      TerminalMenuStyles.screenMargin + mediaQuery.padding.left,
+      TerminalMenuStyles.screenMargin + mediaQuery.padding.top,
+      TerminalMenuStyles.screenMargin + mediaQuery.padding.right,
+      TerminalMenuStyles.screenMargin +
+          math.max(mediaQuery.padding.bottom, mediaQuery.viewInsets.bottom),
+    );
     // Ink paints on its nearest Material, clipped only to that Material. A
     // Material of the pill's own keeps the background and splash inside the
     // selector row's viewport; with the screen's, a pill scrolled out of view
     // left its background painted beside the composer.
     return Material(
       type: MaterialType.transparency,
-      child: PopupMenuButton<Object>(
-        key: _menuKey,
-        tooltip: 'Change ${selector.label.toLowerCase()}',
-        enabled: selector.enabled,
-        borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-        onSelected: _onSelected,
-        itemBuilder: (context) => <PopupMenuEntry<Object>>[
-          PopupMenuItem<Object>(
-            enabled: false,
-            height: 36,
-            child: Text(
-              selector.label,
-              style: theme.textTheme.labelMedium?.copyWith(
-                color: scheme.onSurface,
-                fontWeight: FontWeight.w700,
+      child: MenuAnchor(
+        controller: _menuController,
+        childFocusNode: TerminalMenuStyles.anchorFocusNode,
+        animated: true,
+        onOpen: _handleMenuOpen,
+        onClose: _handleMenuClose,
+        alignmentOffset: const Offset(0, TerminalMenuStyles.cascadeGap),
+        reservedPadding: reservedPadding,
+        style: TerminalMenuStyles.menuStyle(
+          context,
+          minimumSize: const Size(210, 0),
+          maximumSize: Size(maxMenuWidth, double.infinity),
+        ).copyWith(alignment: AlignmentDirectional.bottomStart),
+        menuChildren: <Widget>[
+          TextFieldTapRegion(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                TerminalMenuStyles.itemHorizontalPadding,
+                10,
+                TerminalMenuStyles.itemHorizontalPadding,
+                hasScope ? 2 : 6,
+              ),
+              child: Text(
+                selector.label,
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: scheme.onSurface,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
             ),
           ),
           if (hasScope)
-            PopupMenuItem<Object>(
-              enabled: false,
-              height: 28,
-              child: Text(
-                _showAll ? 'All models' : 'Scoped models',
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                  fontWeight: FontWeight.w500,
+            TextFieldTapRegion(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  TerminalMenuStyles.itemHorizontalPadding,
+                  0,
+                  TerminalMenuStyles.itemHorizontalPadding,
+                  6,
+                ),
+                child: Text(
+                  _showAll ? 'All models' : 'Scoped models',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                    fontWeight: FontWeight.w500,
+                  ),
                 ),
               ),
             ),
-          for (final choice in visibleChoices) _choiceItem(choice, scheme),
+          for (final choice in visibleChoices)
+            _choiceItem(choice, theme, itemStyle),
           if (hasScope) ...[
-            const PopupMenuDivider(),
-            PopupMenuItem<Object>(
-              value: _showAll
-                  ? _AcpQuickMenuAction.showScoped
-                  : _AcpQuickMenuAction.showAll,
-              child: Row(
-                children: [
-                  Icon(
-                    _showAll ? Icons.unfold_less : Icons.unfold_more,
-                    size: 18,
-                  ),
-                  const SizedBox(width: FluttyTheme.spacingSm),
-                  Flexible(
-                    child: Text(
-                      _showAll ? 'Show scoped models' : 'Show all models',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ],
+            Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
+            TextFieldTapRegion(
+              child: MenuItemButton(
+                closeOnActivate: false,
+                requestFocusOnHover: false,
+                style: itemStyle,
+                leadingIcon: Icon(
+                  _showAll ? Icons.unfold_less : Icons.unfold_more,
+                  size: 18,
+                ),
+                onPressed: () => setState(() => _showAll = !_showAll),
+                child: Text(
+                  _showAll ? 'Show scoped models' : 'Show all models',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
             ),
           ],
         ],
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 44),
-          child: Center(
-            child: Ink(
-              key: ValueKey('acp-quick-selector-pill-${selector.label}'),
-              height: 40,
-              decoration: BoxDecoration(
-                color: scheme.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-              ),
-              padding: _AcpQuickSelector._padding,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: widget.labelMaxWidth),
-                    child: Text(
-                      _AcpQuickSelector._labelOf(selector),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: _AcpQuickSelector._labelStyle(theme)?.copyWith(
-                        color: selector.enabled
-                            ? null
-                            : scheme.onSurface.withValues(alpha: 0.38),
+        builder: (context, menuController, _) => Tooltip(
+          message: 'Change ${selector.label.toLowerCase()}',
+          child: InkWell(
+            borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+            onTap: selector.enabled
+                ? () => menuController.isOpen
+                      ? menuController.close()
+                      : menuController.open()
+                : null,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 44),
+              child: Center(
+                child: Ink(
+                  key: ValueKey('acp-quick-selector-pill-${selector.label}'),
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+                  ),
+                  padding: _AcpQuickSelector._padding,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: widget.labelMaxWidth,
+                        ),
+                        child: Text(
+                          _AcpQuickSelector._labelOf(selector),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: _AcpQuickSelector._labelStyle(theme)?.copyWith(
+                            color: selector.enabled
+                                ? null
+                                : scheme.onSurface.withValues(alpha: 0.38),
+                          ),
+                        ),
                       ),
-                    ),
+                      const SizedBox(width: FluttyTheme.spacingXs),
+                      Icon(
+                        Icons.keyboard_arrow_down_rounded,
+                        size: _AcpQuickSelector._chevronSize,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: FluttyTheme.spacingXs),
-                  Icon(
-                    Icons.keyboard_arrow_down_rounded,
-                    size: _AcpQuickSelector._chevronSize,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ],
+                ),
               ),
             ),
           ),

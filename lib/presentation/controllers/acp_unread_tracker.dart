@@ -61,44 +61,31 @@ Set<String> acpPendingRequestIds(AcpSessionState session) => {
 /// What the user has seen of [session], mapped as [entries].
 ///
 /// When the chat was following the newest output, that is everything.
-/// Otherwise it is what was rendered down to the last row on screen: the
-/// row of [lastVisibleRowId] in the top-level entry at
-/// [lastVisibleEntryIndex], so a subagent block only partly on screen counts
-/// only the rows reached. Subagent output is nested next to its launching
-/// tool, so rendered order is not timeline order: the boundary is the newest
-/// order below which every entry with a row was rendered, which never marks
-/// an entry the user did not reach as seen.
+/// Otherwise count the parent rows reached, including the activity represented
+/// by each subagent summary. Timeline order can interleave several agents, so
+/// stop at the first record whose parent row is still below the viewport.
 AcpSeenSnapshot? acpSeenSnapshot(
   AcpSessionState? session,
   List<AcpTimelineEntry>? entries, {
   required bool followingTail,
   int? lastVisibleEntryIndex,
   String? lastVisibleRowId,
-  Set<String> collapsedTranscripts = const {},
 }) {
   if (session == null) return null;
   int? upToOrder;
-  final lastIndex = followingTail && entries != null
-      ? entries.length - 1
-      : lastVisibleEntryIndex;
-  final lastRow = followingTail ? null : lastVisibleRowId;
-  if ((!followingTail || collapsedTranscripts.isNotEmpty) &&
+  final lastIndex = lastVisibleEntryIndex;
+  if (!followingTail &&
       entries != null &&
       lastIndex != null &&
       lastIndex >= 0 &&
       lastIndex < entries.length) {
     final rendered = <String>{};
     for (var index = 0; index < lastIndex; index++) {
-      _collectIds(entries[index], rendered, collapsedTranscripts);
+      _collectIds(entries[index], rendered);
     }
     final last = entries[lastIndex];
-    if (lastRow == null) {
-      _collectIds(last, rendered, collapsedTranscripts);
-    } else {
-      final reached = <String>{};
-      if (_collectIdsUpTo(last, reached, lastRow, collapsedTranscripts)) {
-        rendered.addAll(reached);
-      }
+    if (lastVisibleRowId == null || last.id == lastVisibleRowId) {
+      _collectIds(last, rendered);
     }
     final mapped = <String>{};
     for (final entry in entries) {
@@ -122,49 +109,14 @@ AcpSeenSnapshot? acpSeenSnapshot(
   );
 }
 
-void _collectIds(
-  AcpTimelineEntry entry,
-  Set<String> ids, [
-  Set<String> collapsed = const {},
-]) {
+void _collectIds(AcpTimelineEntry entry, Set<String> ids) {
   if (entry case AcpSubagentTranscriptEntry(allEntries: final entries)) {
-    if (collapsed.contains(entry.id)) {
-      if (entry.owner case final owner?) ids.add(owner.id);
-      return;
-    }
     for (final child in entries) {
-      _collectIds(child, ids, collapsed);
+      _collectIds(child, ids);
     }
-    return;
+  } else {
+    ids.add(entry.id);
   }
-  ids.add(entry.id);
-}
-
-/// Adds the ids of [entry]'s rows, in the order the thread shows them, up to
-/// and including the row of [lastRowId]. Returns whether that row was
-/// reached; a subagent block's header row adds nothing of its own.
-bool _collectIdsUpTo(
-  AcpTimelineEntry entry,
-  Set<String> ids,
-  String lastRowId,
-  Set<String> collapsed,
-) {
-  if (entry case AcpSubagentTranscriptEntry(allEntries: final entries)) {
-    if (entry.id == lastRowId) {
-      if (entry.owner case final owner?) ids.add(owner.id);
-      return true;
-    }
-    if (collapsed.contains(entry.id)) {
-      if (entry.owner case final owner?) ids.add(owner.id);
-      return entry.owner?.id == lastRowId;
-    }
-    for (final child in entries) {
-      if (_collectIdsUpTo(child, ids, lastRowId, collapsed)) return true;
-    }
-    return false;
-  }
-  ids.add(entry.id);
-  return entry.id == lastRowId;
 }
 
 /// Where the user left each native chat during this app run.

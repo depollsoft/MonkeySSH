@@ -3,16 +3,26 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_ongoing_activity.dart';
+import '../models/acp_timeline.dart';
+import 'acp_subagent_row.dart';
 
 /// Thumb-reachable overview of the work still visible to this ACP client.
 class AcpOngoingActivityBar extends StatefulWidget {
   /// Creates a disclosure above the composer.
   const AcpOngoingActivityBar({
     required this.items,
+    required this.agents,
+    required this.onOpenAgent,
     required this.onSelect,
     required this.maxDetailHeight,
     super.key,
   });
+
+  /// Retained child conversations, including finished work.
+  final List<AcpSubagentTranscriptEntry> agents;
+
+  /// Opens the same child window as its parent transcript row.
+  final ValueChanged<AcpSubagentTranscriptEntry> onOpenAgent;
 
   /// Current activities, with decisions first and checklists last.
   final List<AcpOngoingItem> items;
@@ -33,22 +43,36 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
   @override
   void didUpdateWidget(AcpOngoingActivityBar oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.items.isEmpty) _expanded = false;
+    if (widget.items.isEmpty && widget.agents.isEmpty) _expanded = false;
   }
 
   @override
   Widget build(BuildContext context) {
     final items = widget.items;
-    if (items.isEmpty) return const SizedBox.shrink();
+    final agents = widget.agents;
+    if (items.isEmpty && agents.isEmpty) return const SizedBox.shrink();
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final secondary = legibleColor(
       Color.lerp(colors.onSurface, colors.surfaceContainerLow, .32)!,
       background: colors.surfaceContainerLow,
     );
-    final first = items.first;
-    final needsInput = first.phase == AcpActivityPhase.needsInput;
-    final summary = acpActivitySummary(items);
+    final first = items.firstOrNull;
+    final needsInput = first?.phase == AcpActivityPhase.needsInput;
+    final summary = [
+      if (agents.isNotEmpty)
+        '${agents.length} ${agents.length == 1 ? 'subagent' : 'subagents'}',
+      if (items.isNotEmpty)
+        acpActivitySummary(items, nameSingleAgent: agents.isEmpty),
+    ].join(' · ');
+    // Each listed agent already opens its window. Keep other work, including
+    // tools running inside a child and activities whose history was trimmed.
+    final activities = items
+        .where((item) => item.kind != AcpActivityKind.subagent)
+        .toList();
+    final firstAgent = activities
+        .takeWhile((item) => item.phase == AcpActivityPhase.needsInput)
+        .length;
     return Material(
       color: colors.surfaceContainerLow,
       shape: Border(top: BorderSide(color: colors.outlineVariant)),
@@ -71,7 +95,9 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                       Icon(
                         needsInput
                             ? Icons.pending_actions_outlined
-                            : first.phase == AcpActivityPhase.plan
+                            : agents.isNotEmpty
+                            ? Icons.account_tree_outlined
+                            : first?.phase == AcpActivityPhase.plan
                             ? Icons.checklist_rounded
                             : Icons.graphic_eq_rounded,
                         size: 18,
@@ -109,9 +135,28 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                 primary: false,
                 shrinkWrap: true,
                 padding: EdgeInsets.zero,
-                itemCount: items.length,
+                itemCount: activities.length + agents.length,
                 itemBuilder: (context, index) {
-                  final item = items[index];
+                  if (index >= firstAgent &&
+                      index < firstAgent + agents.length) {
+                    final agent = agents[index - firstAgent];
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: FluttyTheme.spacingSm,
+                      ),
+                      child: AcpSubagentRow(
+                        agent: agent,
+                        onTap: () {
+                          setState(() => _expanded = false);
+                          widget.onOpenAgent(agent);
+                        },
+                      ),
+                    );
+                  }
+                  final item =
+                      activities[index < firstAgent
+                          ? index
+                          : index - agents.length];
                   final icon = switch (item.kind) {
                     AcpActivityKind.subagent => Icons.account_tree_outlined,
                     AcpActivityKind.terminal => Icons.terminal,
