@@ -243,11 +243,22 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
     }
   }
 
-  /// The command an expanded body prints in its `$ command` header.
-  static String? _bodyCommand(AcpToolCall call) => switch (call.presentation) {
-    AcpCommandToolPresentation(:final command) => command,
-    _ => null,
-  };
+  /// The command an expanded body prints in its `$ command` pane, or `null`
+  /// when client-run terminals show the output in place of that pane.
+  static String? _bodyCommand(BuildContext context, AcpToolCall call) {
+    if (call.presentation case final AcpCommandToolPresentation presentation) {
+      final showsClientTerminals =
+          call.terminalIds.isNotEmpty &&
+          AcpTerminalOutputScope.maybeOf(context) != null;
+      return acpCommandBodyShowsPane(
+            presentation,
+            showsClientTerminals: showsClientTerminals,
+          )
+          ? presentation.command
+          : null;
+    }
+    return null;
+  }
 
   bool get _hasDetails => _hasDetailsFor(widget.toolCall);
 
@@ -524,7 +535,9 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
     final headerText = acpToolCallHeaderText(
       call,
       target: _headerPreview,
-      shownBelow: expanded && hasBodyDetails ? _bodyCommand(call) : null,
+      shownBelow: expanded && hasBodyDetails
+          ? _bodyCommand(context, call)
+          : null,
     );
     final headlineIsReason = headerText.headlineIsReason;
     final title =

@@ -557,6 +557,46 @@ void main() {
       },
     );
 
+    testWidgets(
+      'keeps the command in the header when a client terminal shows the output',
+      (tester) async {
+        // After a reconnect the terminal is gone, so the body only says so
+        // and the header is the one place that names the command.
+        final gone = ValueNotifier<AcpTerminalDisplay?>(null);
+        addTearDown(gone.dispose);
+        await tester.pumpWidget(
+          _wrap(
+            AcpTerminalOutputScope(
+              resolver: (_) => gone,
+              child: AcpToolCallView(
+                toolCall: AcpToolCall(
+                  id: 'client-term',
+                  title: 'npm run build',
+                  kind: AcpToolKind.execute,
+                  status: AcpToolStatus.completed,
+                  subject: 'npm run build',
+                  reason: 'Build the web bundle',
+                  terminalIds: const ['term-1'],
+                  presentation: const AcpCommandToolPresentation(
+                    command: 'npm run build',
+                    terminalId: 'term-1',
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Build the web bundle'));
+        await tester.pump();
+
+        expect(
+          find.text('Terminal output is no longer available'),
+          findsOneWidget,
+        );
+        expect(find.text('npm run build'), findsOneWidget);
+      },
+    );
+
     testWidgets('keeps grouped rows to one line that leads with the reason', (
       tester,
     ) async {
