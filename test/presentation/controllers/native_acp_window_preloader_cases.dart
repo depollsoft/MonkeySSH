@@ -180,7 +180,7 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
       expect(manager.reconnects.single.cwd, '/recent');
     });
 
-    test('leaves the input of another device that went quiet', () async {
+    test('leaves the input of another device alone', () async {
       MonkeyMuxAcpLeaseHolder holder(String label, {required bool stale}) =>
           MonkeyMuxAcpLeaseHolder(
             label: label,
@@ -199,11 +199,9 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
       ]);
       await pumpEventQueue();
 
-      // An active holder keeps its input; this device gets a read-only view.
-      expect(
-        reconnectedBridges(),
-        unorderedEquals(['ipad-active', 'own-quiet']),
-      );
+      // Only this device's own earlier lease is taken back. A fresh lease of
+      // another device can go quiet before the attach lands.
+      expect(reconnectedBridges(), ['own-quiet']);
     });
 
     test('reattaches a session this connection has not had live', () async {

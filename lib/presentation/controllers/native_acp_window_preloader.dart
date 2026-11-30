@@ -35,9 +35,12 @@ const Duration nativeAcpPreloadPause = Duration(milliseconds: 250);
 /// preempts the one in flight (see [AcpSessionManager.reconnectSession]),
 /// which is tried again afterwards.
 ///
-/// A window whose input another device held until it went quiet is left to
-/// the user: an attach takes a stale lease without asking, and that device's
-/// chat would turn read-only when it wakes although nobody opened it here.
+/// A window whose input another device holds is left to the user. An attach
+/// takes a lease that has gone quiet without asking, and this device's
+/// heartbeats would then keep it, so that device's chat would turn read-only
+/// when it wakes although nobody opened it here. The bridge list can be a
+/// little old by the time the attach lands, so a lease that is still fresh
+/// is skipped too; this device would only get a read-only view of it.
 ///
 /// Each window is attached at most once per connection. A window this
 /// connection already had live is left alone once it detaches, so an
@@ -238,7 +241,7 @@ class NativeAcpWindowPreloader {
       if (bridge == null || !_canResume(bridge)) {
         // A gone bridge needs the user: reopening it starts a new process.
         _handled.add(_identity(window));
-      } else if (_wouldTakeAnotherDevicesInput(bridge)) {
+      } else if (_heldByAnotherDevice(bridge)) {
         _handled.add(_identity(window));
       } else {
         targets.add((window, bridge));
@@ -350,13 +353,12 @@ class NativeAcpWindowPreloader {
     return windowA.index.compareTo(windowB.index);
   }
 
-  /// Whether attaching would take the input from another device that went
-  /// quiet. A stale lease of this device's own earlier connection is taken
-  /// back; device labels are coarse, so one of a pair of the same kind of
-  /// device can be mistaken for the other.
-  bool _wouldTakeAnotherDevicesInput(MonkeyMuxAcpBridgeMetadata bridge) {
+  /// Whether a client other than this device holds the input. A lease of
+  /// this device's own earlier connection is taken back. Device labels are
+  /// coarse, so one of two devices of the same kind can pass for the other.
+  bool _heldByAnotherDevice(MonkeyMuxAcpBridgeMetadata bridge) {
     final writer = bridge.writer;
-    return writer != null && writer.stale && writer.label != _deviceLabel();
+    return writer != null && writer.label != _deviceLabel();
   }
 
   static bool _canResume(MonkeyMuxAcpBridgeMetadata bridge) =>

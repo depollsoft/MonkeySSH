@@ -1791,8 +1791,6 @@ class AcpSessionManager {
       if (background?.aborted ?? false) {
         throw const AcpConnectionClosedException();
       }
-      // The session is live now; a later request must not close it.
-      background?.clearAbort();
       if (_disposed) throw const AcpConnectionClosedException();
       final previousPublishedKey = provisionalKeyValue;
       if (previousPublishedKey != null &&
@@ -1805,8 +1803,9 @@ class AcpSessionManager {
         if (identical(_controllers[replacedKeyValue], replacing)) {
           _controllers.remove(replacedKeyValue);
         }
-        await replacing.disposeLocal(permanent: false);
       }
+      // Publish before awaiting anything, so a lock from here on finds this
+      // live session and detaches it like any other.
       _controllers[key.value] = controller;
       provisionalKeyValue = key.value;
       if (selectOnSuccess) {
@@ -1814,6 +1813,10 @@ class AcpSessionManager {
       } else {
         _emit();
       }
+      // The session is live and published; a later request must not close
+      // its transport.
+      background?.clearAbort();
+      if (replacing != null) await replacing.disposeLocal(permanent: false);
       if (selectOnSuccess) await _recordRecent(controller.state);
       _diagnostics.info(
         'acp.manager',
