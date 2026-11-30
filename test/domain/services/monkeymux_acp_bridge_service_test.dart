@@ -3486,19 +3486,26 @@ touch "$HOME/installed"
       List<_TestChannel> sshAttaches,
       List<Map<String, Object?>> streamFrames,
     })
-    harness({bool relay = true, int connectionId = 1801}) {
+    harness({
+      bool relay = true,
+      int connectionId = 1801,
+      String installedVersion = 'test',
+      // Per control connection, in the order they open; the last repeats.
+      List<({String version, bool relay})>? servers,
+    }) {
       final client = MockSshClient();
       final session = _sshSession(client, connectionId: connectionId)
         ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
         ..remoteMuxSessionName = 'work';
       final installer = _FakeInstaller(
-        const MonkeyMuxInstallation(
+        MonkeyMuxInstallation(
           executablePath: '/bin/monkeymux',
           platform: 'darwin-arm64',
-          version: 'test',
+          version: installedVersion,
         ),
       );
       final mux = MonkeyMuxService(installer: installer);
+      final serverPlan = servers ?? [(version: '0.1.271', relay: relay)];
       final commands = <String>[];
       final controls = <_TestChannel>[];
       final sshAttaches = <_TestChannel>[];
@@ -3528,11 +3535,27 @@ touch "$HOME/installed"
           sshAttaches.add(attach);
           return attach.session;
         }
+        final server =
+            serverPlan[controls.length < serverPlan.length
+                ? controls.length
+                : serverPlan.length - 1];
         late _TestChannel control;
         control = _TestChannel(
           onWrite: (line) {
             final request = _decodeFrame(utf8.encode(line));
             final type = request['type'];
+            if (!server.relay && type == 'acp_stream_open') {
+              // A helper that predates the relay rejects the request.
+              control.addText(
+                _frame({
+                  'id': request['id'],
+                  'type': 'error',
+                  'status': 'error',
+                  'error': 'unknown control message',
+                }),
+              );
+              return;
+            }
             if (type is String && type.startsWith('acp_stream_')) {
               streamFrames.add(request);
             }
@@ -3571,8 +3594,8 @@ touch "$HOME/installed"
           _frame({
             'type': 'hello',
             'status': 'ok',
-            'version': '0.1.271',
-            'capabilities': [if (relay) monkeyMuxAcpStreamCapability],
+            'version': server.version,
+            'capabilities': [if (server.relay) monkeyMuxAcpStreamCapability],
           }),
         );
         return control.session;
@@ -3746,6 +3769,58 @@ touch "$HOME/installed"
         await transport.close();
         await _waitUntil(() => h.controls.single.localCloseCount == 1);
         expect(h.controls, hasLength(1));
+      },
+    );
+
+    test(
+      'leaves an outgoing helper for the one that took over the socket',
+      () async {
+        // The channel opened before an upgrade still reaches the old helper,
+        // which stays alive to host native bridges.
+        final h = harness(
+          connectionId: 1806,
+          installedVersion: '0.1.271',
+          servers: [
+            (version: '0.1.270', relay: false),
+            (version: '0.1.271', relay: true),
+          ],
+        );
+        final transport = h.bridge.connect(
+          sessionProvider: () async => h.session,
+          bridgeId: _bridgeId,
+          providerId: 'copilot',
+        );
+        addTearDown(transport.close);
+        await _waitUntil(() => transport.isConnected);
+
+        expect(h.controls, hasLength(2));
+        expect(h.controls.first.localCloseCount, 1);
+        expect(h.sshAttaches, isEmpty);
+        expect(framesOfType(h.streamFrames, 'acp_stream_open'), hasLength(1));
+      },
+    );
+
+    test(
+      'reconnects once to an older server, then attaches over SSH',
+      () async {
+        final h = harness(
+          connectionId: 1807,
+          installedVersion: '0.1.271',
+          servers: [(version: '0.1.270', relay: false)],
+        );
+        for (var attach = 1; attach <= 2; attach++) {
+          final transport = h.bridge.connect(
+            sessionProvider: () async => h.session,
+            bridgeId: _bridgeId,
+            providerId: 'copilot',
+          );
+          addTearDown(transport.close);
+          await _waitUntil(() => transport.isConnected);
+          expect(h.sshAttaches, hasLength(attach));
+        }
+        // The declined update is not retried on the second attach.
+        expect(h.controls, hasLength(2));
+        expect(framesOfType(h.streamFrames, 'acp_stream_open'), isEmpty);
       },
     );
 

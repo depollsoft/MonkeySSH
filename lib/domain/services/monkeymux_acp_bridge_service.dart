@@ -1319,7 +1319,11 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
         priority: SshExecPriority.normal,
       );
       if (_closed || _terminalFailure || generation != _generation) return;
-      channel = await _openMonkeyMuxChannel(session, generation);
+      channel = await _openMonkeyMuxChannel(
+        session,
+        generation,
+        installedVersion: installation.version,
+      );
       if (_closed || _terminalFailure || generation != _generation) {
         channel?.close();
         return;
@@ -1412,13 +1416,18 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
   /// `null` when this connection needs an SSH channel of its own.
   Future<_AcpBridgeChannel?> _openMonkeyMuxChannel(
     SshSession session,
-    int generation,
-  ) async {
+    int generation, {
+    required String installedVersion,
+  }) async {
     final monkeyMux = _monkeyMux;
     if (monkeyMux == null) return null;
     final MonkeyMuxAcpStream? stream;
     try {
-      stream = await monkeyMux.openAcpStream(session, _bridgeId);
+      stream = await monkeyMux.openAcpStream(
+        session,
+        _bridgeId,
+        installedVersion: installedVersion,
+      );
     } on Object catch (error) {
       // An exited bridge or a dropped control channel is the same retryable
       // loss an SSH attach reports.

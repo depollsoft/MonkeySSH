@@ -1138,22 +1138,54 @@ class MonkeyMuxService implements RemoteMultiplexerService {
   ///
   /// Returns `null` when [session] has no MonkeyMux workspace or its server
   /// cannot relay bridge streams, so the caller attaches over SSH instead.
+  ///
+  /// The decision uses the hello of the control connection the stream will
+  /// travel on. Other connections can reach a different server: an upgrade
+  /// keeps the outgoing helper alive as a native bridge host, and a channel
+  /// opened before the upgrade stays connected to it. When that channel's
+  /// server is older than [installedVersion] it reconnects once, which reaches
+  /// whichever helper now owns the workspace socket.
   Future<MonkeyMuxAcpStream?> openAcpStream(
     SshSession session,
-    String bridgeId,
-  ) async {
+    String bridgeId, {
+    String? installedVersion,
+  }) async {
     final workspace = workspaceName(session);
     if (workspace == null || isAppReviewDemoSession(session)) return null;
     final key = _MonkeyMuxWatchKey(session.connectionId, workspace);
-    final observer = _resolveObserver(session, workspace, key);
-    if (!observer.isControlChannelReady ||
-        _stateFor(key).serverStatus == null) {
-      // Every control connection starts with the server's hello, so any reply
-      // means its capabilities are known.
-      await observer.runCommand(const {'type': 'ping'});
-    }
-    if (!(_stateFor(key).serverStatus?.supportsAcpStreams ?? false)) {
-      return null;
+    final state = _stateFor(key);
+    var observer = _resolveObserver(session, workspace, key);
+    var status = await observer.ensureConnectionStatus();
+    if (!(status?.supportsAcpStreams ?? false)) {
+      final pending = state.outgoingHelperRecycle;
+      final version = status?.version?.trim();
+      final installed = installedVersion?.trim();
+      if (pending != null) {
+        await pending;
+      } else if (version != null &&
+          version.isNotEmpty &&
+          installed != null &&
+          installed.isNotEmpty &&
+          version != installed &&
+          version != state.outgoingHelperVersion) {
+        // Remember the version left behind so a server that really is older
+        // (an update the user declined) is not reconnected on every attach.
+        state.outgoingHelperVersion = version;
+        final recycle = resetServerRuntime(session.connectionId, workspace);
+        state.outgoingHelperRecycle = recycle;
+        try {
+          await recycle;
+        } finally {
+          if (identical(state.outgoingHelperRecycle, recycle)) {
+            state.outgoingHelperRecycle = null;
+          }
+        }
+      } else {
+        return null;
+      }
+      observer = _resolveObserver(session, workspace, key);
+      status = await observer.ensureConnectionStatus();
+      if (!(status?.supportsAcpStreams ?? false)) return null;
     }
     return observer.openAcpStream(bridgeId);
   }
@@ -1738,6 +1770,9 @@ class _MonkeyMuxSessionState {
 
   List<TmuxWindow>? windows;
   MonkeyMuxServerStatus? serverStatus;
+  // A reconnect away from an outgoing helper, and the version it left.
+  Future<void>? outgoingHelperRecycle;
+  String? outgoingHelperVersion;
   Future<List<TmuxWindow>>? windowListRequest;
   Future<void>? agentMetadataRequest;
   Set<int>? agentMetadataRequestPanePids;
@@ -2120,6 +2155,9 @@ class _MonkeyMuxWindowChangeObserver {
   final _pendingCommands = <String, _MonkeyMuxControlRequest>{};
   final _acpStreams = <String, _MonkeyMuxAcpControlStream>{};
   var _nextAcpStreamId = 0;
+  // The current control connection's own hello. The service-wide status can
+  // come from another connection that reached a different server.
+  MonkeyMuxServerStatus? _connectionStatus;
   var _disposeWhenAcpStreamsEnd = false;
   var _endingAcpStreams = false;
 
@@ -2303,6 +2341,16 @@ class _MonkeyMuxWindowChangeObserver {
     }
   }
 
+  /// The current control connection's hello, connecting first if needed.
+  Future<MonkeyMuxServerStatus?> ensureConnectionStatus() async {
+    if (!isControlChannelReady || _connectionStatus == null) {
+      // Every control connection starts with the server's hello, so any reply
+      // means its capabilities are known.
+      await runCommand(const {'type': 'ping'});
+    }
+    return _connectionStatus;
+  }
+
   /// Opens a relayed bridge stream on the current control connection.
   Future<MonkeyMuxAcpStream> openAcpStream(String bridgeId) async {
     // Registered before the request goes out: output can follow the reply in
@@ -2445,12 +2493,12 @@ class _MonkeyMuxWindowChangeObserver {
     }
     switch (response.type) {
       case 'hello':
-        onServerStatus(
-          MonkeyMuxServerStatus(
-            version: response.version,
-            capabilities: response.capabilities.toSet(),
-          ),
+        final status = MonkeyMuxServerStatus(
+          version: response.version,
+          capabilities: response.capabilities.toSet(),
         );
+        _connectionStatus = status;
+        onServerStatus(status);
       case 'window_updated':
       case 'window_added':
         final window = response.window;
@@ -2520,6 +2568,7 @@ class _MonkeyMuxWindowChangeObserver {
 
   Future<void> _cleanup() async {
     _endAcpStreams();
+    _connectionStatus = null;
     final stdoutSubscription = _stdoutSubscription;
     final doneSubscription = _doneSubscription;
     final controlSession = _controlSession;
