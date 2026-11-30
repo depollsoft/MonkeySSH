@@ -123,6 +123,18 @@ Map<String, TextStyle> _legibleSyntaxTheme(
   };
 }
 
+/// Whether a command tool's body draws its own `$ command` pane. It leaves
+/// the output to client-run terminals when they show it and it has none of
+/// its own; their panes name their own command, or only say the output is
+/// gone after a reconnect.
+bool acpCommandBodyShowsPane(
+  AcpCommandToolPresentation presentation, {
+  required bool showsClientTerminals,
+}) =>
+    !showsClientTerminals ||
+    (presentation.primaryOutput?.isNotEmpty ?? false) ||
+    (presentation.stderr?.isNotEmpty ?? false);
+
 class _CommandToolBody extends StatelessWidget {
   const _CommandToolBody({
     required this.presentation,
@@ -153,9 +165,10 @@ class _CommandToolBody extends StatelessWidget {
 
     // If client-run terminals (`terminalIds`) already render the live stream,
     // only show extra metadata (description/cwd/stderr) when present.
-    if (showsClientTerminals &&
-        (presentation.primaryOutput?.isEmpty ?? true) &&
-        (presentation.stderr?.isEmpty ?? true)) {
+    if (!acpCommandBodyShowsPane(
+      presentation,
+      showsClientTerminals: showsClientTerminals,
+    )) {
       if (!showDescription) return const SizedBox.shrink();
       return ColoredBox(
         color: surfaces.subHeader,

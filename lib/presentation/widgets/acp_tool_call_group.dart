@@ -466,8 +466,15 @@ class _CollapsedLiveTicker extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final surfaces = AcpToolSurfaces.of(context);
     final monoStyle = AcpChatTypography.monoStyleOf(context);
-    final target = acpToolCallCompactTarget(active);
+    final header = acpToolCallHeaderText(
+      active,
+      target: acpToolCallCompactTarget(active),
+    );
     final tickerTint = isRunning ? accentColor : surfaces.mutedText;
+    final detailStyle = monoStyle.copyWith(
+      color: surfaces.mutedText,
+      fontSize: 11,
+    );
     return ColoredBox(
       color: surfaces.subHeader,
       child: Padding(
@@ -477,37 +484,50 @@ class _CollapsedLiveTicker extends StatelessWidget {
             Icon(active.kind.icon, size: 13, color: tickerTint),
             const SizedBox(width: 6),
             Expanded(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.baseline,
-                textBaseline: TextBaseline.alphabetic,
-                children: [
-                  Flexible(
-                    flex: 2,
-                    child: Text(
-                      active.title,
+              // A reason keeps all the room it needs; the detail after it
+              // only fills what is left.
+              child: header.headlineIsReason
+                  ? Text.rich(
+                      TextSpan(
+                        text: header.headline,
+                        children: [
+                          if (header.detail case final detail?)
+                            TextSpan(text: ' · $detail', style: detailStyle),
+                        ],
+                      ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: monoStyle.copyWith(
-                        color: scheme.onSurface,
-                        fontSize: 11.5,
-                      ),
-                    ),
-                  ),
-                  if (target != null)
-                    Flexible(
-                      flex: 3,
-                      child: Text(
-                        ' · $target',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: monoStyle.copyWith(
-                          color: surfaces.mutedText,
-                          fontSize: 11,
+                      style: Theme.of(context).textTheme.bodySmall
+                          ?.copyWith(color: scheme.onSurface),
+                    )
+                  : Row(
+                      crossAxisAlignment: CrossAxisAlignment.baseline,
+                      textBaseline: TextBaseline.alphabetic,
+                      children: [
+                        Flexible(
+                          flex: 2,
+                          child: Text(
+                            header.headline,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: monoStyle.copyWith(
+                              color: scheme.onSurface,
+                              fontSize: 11.5,
+                            ),
+                          ),
                         ),
-                      ),
+                        if (header.detail case final detail?)
+                          Flexible(
+                            flex: 3,
+                            child: Text(
+                              ' · $detail',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: detailStyle,
+                            ),
+                          ),
+                      ],
                     ),
-                ],
-              ),
             ),
             if (additionalActiveCount > 0) ...[
               const SizedBox(width: 6),

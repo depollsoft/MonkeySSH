@@ -171,6 +171,27 @@ final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
   List<Object?> get props => [id, launchToolCallId, owner, entries];
 }
 
+/// The tool calls in [entries] by [AcpToolCall.id], including those inside
+/// subagent transcripts.
+Map<String, AcpToolCall> acpToolCallsById(Iterable<AcpTimelineEntry> entries) {
+  final calls = <String, AcpToolCall>{};
+  void collect(Iterable<AcpTimelineEntry> source) {
+    for (final entry in source) {
+      switch (entry) {
+        case AcpToolCallEntry(:final toolCall):
+          calls[toolCall.id] = toolCall;
+        case AcpSubagentTranscriptEntry():
+          collect(entry.allEntries);
+        default:
+          break;
+      }
+    }
+  }
+
+  collect(entries);
+  return calls;
+}
+
 /// A plan / task list emitted by the assistant.
 
 final class AcpPlanEntry extends AcpTimelineEntry {
