@@ -282,35 +282,43 @@ class AcpToolMetaPill extends StatelessWidget {
     final fg = foreground ?? surfaces.mutedText;
     final bg = background ?? surfaces.pillBackground;
     final mono = AcpChatTypography.monoStyleOf(context);
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (icon != null) ...[
-              Icon(icon, size: 11.5, color: fg),
-              const SizedBox(width: 3),
-            ],
-            Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: mono.copyWith(
-                fontSize: 10.5,
-                fontWeight: FontWeight.w600,
-                height: 1.2,
-                color: fg,
-                fontFeatures: const [FontFeature.tabularFigures()],
-              ),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final labelText = Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: mono.copyWith(
+            fontSize: 10.5,
+            fontWeight: FontWeight.w600,
+            height: 1.2,
+            color: fg,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        );
+        return DecoratedBox(
+          decoration: BoxDecoration(
+            color: bg,
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (icon != null) ...[
+                  Icon(icon, size: 11.5, color: fg),
+                  const SizedBox(width: 3),
+                ],
+                if (constraints.hasBoundedWidth)
+                  Flexible(child: labelText)
+                else
+                  labelText,
+              ],
             ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 }

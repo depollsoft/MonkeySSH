@@ -77,6 +77,9 @@ class AcpToolPresentationBody extends StatelessWidget {
     final AcpSearchToolPresentation p => _SearchToolBody(
       presentation: p,
       active: active,
+      suppressEmptyState:
+          toolCall.status == AcpToolStatus.failed &&
+          (toolCall.rawOutput?.trim().isNotEmpty ?? false),
       onOpenLocation: onOpenLocation,
     ),
     final AcpFetchToolPresentation p => _FetchToolBody(
@@ -595,11 +598,13 @@ class _SearchToolBody extends StatefulWidget {
   const _SearchToolBody({
     required this.presentation,
     required this.active,
+    this.suppressEmptyState = false,
     this.onOpenLocation,
   });
 
   final AcpSearchToolPresentation presentation;
   final bool active;
+  final bool suppressEmptyState;
   final ValueChanged<AcpToolLocation>? onOpenLocation;
 
   @override
@@ -665,7 +670,7 @@ class _SearchToolBodyState extends State<_SearchToolBody> {
         if (p.matches.isEmpty && widget.active) ...[
           if (hasQueryBar) Divider(height: 1, color: surfaces.divider),
           AcpToolLiveActivityRow(label: 'Searching…', detail: p.pattern),
-        ] else if (p.matches.isEmpty) ...[
+        ] else if (p.matches.isEmpty && !widget.suppressEmptyState) ...[
           if (hasQueryBar) Divider(height: 1, color: surfaces.divider),
           ColoredBox(
             color: surfaces.body,
@@ -677,7 +682,7 @@ class _SearchToolBodyState extends State<_SearchToolBody> {
               ),
             ),
           ),
-        ] else ...[
+        ] else if (p.matches.isNotEmpty) ...[
           if (hasQueryBar) Divider(height: 1, color: surfaces.divider),
           ColoredBox(
             color: surfaces.body,

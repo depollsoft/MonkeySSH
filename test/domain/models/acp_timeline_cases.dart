@@ -1374,6 +1374,88 @@ void registerDomainModelsAcpTimelineTests() {
         expect(bounded.reason, isNotNull);
         expect(bounded.reason!.length, lessThan(2000));
       });
+
+      test('omits oversized streamed terminal cwd, signal, and id instead of exceeding entry limits', () {
+        // A 1 MiB provider-controlled cwd must not survive the default 512 KiB
+        // entry limit.
+        const defaultLimits = AcpTimelineLimits();
+        final bigCwdBuilder = AcpTimelineBuilder()
+          ..apply(
+            AcpToolCallUpdate(
+              toolCallId: 'cmd-huge-cwd',
+              isInitial: true,
+              title: 'Run shell',
+              meta: {
+                'terminal_info': {
+                  'terminal_id': 'term-1',
+                  'cwd': '/${'a' * (1024 * 1024)}',
+                },
+              },
+            ),
+          );
+        final bigCwdTimeline = bigCwdBuilder.snapshot();
+        expect(bigCwdTimeline.overflowed, isTrue);
+        final bigCwdEntry = bigCwdTimeline.entries.single as AcpToolCallEntry;
+        expect(bigCwdEntry.streamedTerminalCwd, isNull);
+        expect(bigCwdEntry.streamedTerminalId, 'term-1');
+        expect(
+          approximateTimelineEntryBytes(bigCwdEntry),
+          lessThanOrEqualTo(defaultLimits.maxEntryBytes),
+        );
+
+        // Oversized signal and cwd under a tight synthetic budget are omitted
+        // while valid short metadata fitting the remaining budget is kept.
+        final tightBuilder =
+            AcpTimelineBuilder(
+              limits: const AcpTimelineLimits(
+                maxEntryBytes: 512,
+                maxTotalBytes: 512,
+              ),
+            )..apply(
+              AcpToolCallUpdate(
+                toolCallId: 'cmd-tight',
+                isInitial: true,
+                title: 'Run',
+                meta: {
+                  'terminal_info': {
+                    'terminal_id': 't' * 600,
+                    'cwd': '/${'b' * 600}',
+                  },
+                  'terminal_exit': {'signal': 'S' * 600, 'exit_code': 137},
+                },
+              ),
+            );
+        final tightEntry = _expectBounded(tightBuilder) as AcpToolCallEntry;
+        expect(tightEntry.streamedTerminalId, isNull);
+        expect(tightEntry.streamedTerminalCwd, isNull);
+        expect(tightEntry.streamedTerminalSignal, isNull);
+        expect(tightEntry.streamedTerminalExitCode, 137);
+
+        // Normal-sized cwd and signal that fit the remaining budget survive
+        // when only rawOutput triggers entry bounding.
+        final fitBuilder =
+            AcpTimelineBuilder(
+              limits: const AcpTimelineLimits(maxEntryBytes: 512),
+            )..apply(
+              AcpToolCallUpdate(
+                toolCallId: 'cmd-fit',
+                isInitial: true,
+                title: 'Run',
+                rawOutput: 'x' * 2048,
+                meta: const {
+                  'terminal_info': {
+                    'terminal_id': 'term-ok',
+                    'cwd': '/workspace/app',
+                  },
+                  'terminal_exit': {'signal': 'SIGTERM'},
+                },
+              ),
+            );
+        final fitEntry = _expectBounded(fitBuilder) as AcpToolCallEntry;
+        expect(fitEntry.streamedTerminalId, 'term-ok');
+        expect(fitEntry.streamedTerminalCwd, '/workspace/app');
+        expect(fitEntry.streamedTerminalSignal, 'SIGTERM');
+      });
     });
   });
 }

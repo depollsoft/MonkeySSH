@@ -121,20 +121,31 @@ final class AcpAnsiPalette {
     return foreground;
   }
 
-  /// Nudges [fg] toward [foreground] until it reaches at least 4.5:1 contrast
-  /// against [background].
+  /// Nudges [fg] toward a contrasting ink color until it reaches at least 4.5:1
+  /// contrast against [background].
   Color legibleForeground(Color fg, {required Color background}) {
     const minimumContrast = 4.5;
     if (contrastRatio(fg, background) >= minimumContrast) {
       return fg;
     }
+    final preferredInk =
+        contrastRatio(foreground, background) >=
+            contrastRatio(surface, background)
+        ? foreground
+        : surface;
+    final targetInk = contrastRatio(preferredInk, background) >= minimumContrast
+        ? preferredInk
+        : (contrastRatio(Colors.black, background) >=
+                  contrastRatio(Colors.white, background)
+              ? Colors.black
+              : Colors.white);
     for (var step = 1; step <= 8; step++) {
-      final candidate = Color.lerp(fg, foreground, step / 8)!;
+      final candidate = Color.lerp(fg, targetInk, step / 8)!;
       if (contrastRatio(candidate, background) >= minimumContrast) {
         return candidate;
       }
     }
-    return foreground;
+    return targetInk;
   }
 }
 
@@ -208,18 +219,22 @@ final class _AnsiCellStyle {
         effectiveFg,
         background: resolvedBg,
       );
-    } else if (dim) {
-      effectiveFg = Color.lerp(palette.foreground, resolvedBg, 0.35);
-      if (effectiveFg != null) {
-        effectiveFg = palette.legibleForeground(
-          effectiveFg,
+      if (dim) {
+        final muted = Color.lerp(effectiveFg, resolvedBg, 0.25)!;
+        effectiveFg = palette.legibleForeground(muted, background: resolvedBg);
+      }
+    } else if (effectiveBg != null || dim) {
+      var inherited = palette.legibleForeground(
+        base.color ?? palette.foreground,
+        background: resolvedBg,
+      );
+      if (dim) {
+        inherited = palette.legibleForeground(
+          Color.lerp(inherited, resolvedBg, 0.35)!,
           background: resolvedBg,
         );
       }
-    }
-    if (dim && effectiveFg != null && fg != null) {
-      final muted = Color.lerp(effectiveFg, resolvedBg, 0.25)!;
-      effectiveFg = palette.legibleForeground(muted, background: resolvedBg);
+      effectiveFg = inherited;
     }
     final decorations = <TextDecoration>[
       if (underline) TextDecoration.underline,

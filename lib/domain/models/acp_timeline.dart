@@ -1877,20 +1877,34 @@ class AcpTimelineBuilder {
       0,
       (sum, a) => sum + a.approximateBytes,
     );
-    final streamedId = entry.streamedTerminalId;
-    final streamedCwd = entry.streamedTerminalCwd;
-    final streamedSignal = entry.streamedTerminalSignal;
     final fixedBytes =
         entry.toolCallId.length +
         (entry.parentToolCallId?.length ?? 0) +
-        _utf8ByteLength(streamedId ?? '') +
-        _utf8ByteLength(streamedCwd ?? '') +
-        _utf8ByteLength(streamedSignal ?? '') +
         (boundedMeta.isEmpty ? 0 : _approximateJsonBytes(boundedMeta)) +
         keptAttachmentsBytes +
         // Reserve baseline null-field cost (4 bytes each for rawInput/rawOutput).
         8;
     var remaining = math.max(0, budget - fixedBytes);
+    String? admitMetadataString(String? value, {required int maxBytes}) {
+      if (value == null) return null;
+      final bytes = _utf8ByteLength(value);
+      if (bytes > remaining || bytes > maxBytes) return null;
+      remaining -= bytes;
+      return value;
+    }
+
+    final streamedId = admitMetadataString(
+      entry.streamedTerminalId,
+      maxBytes: 256,
+    );
+    final streamedCwd = admitMetadataString(
+      entry.streamedTerminalCwd,
+      maxBytes: 4096,
+    );
+    final streamedSignal = admitMetadataString(
+      entry.streamedTerminalSignal,
+      maxBytes: 128,
+    );
     var title = entry.title;
     if (title != null) {
       final titleBudget = math.min(remaining, 256);
@@ -2229,6 +2243,17 @@ String _tailSubstring(String value, int maxCodeUnits) {
   return value.substring(start);
 }
 
+/// Returns the first [maxCodeUnits] UTF-16 code units of [value] without
+/// splitting a surrogate pair at the trailing boundary.
+String _headSubstring(String value, int maxCodeUnits) {
+  if (value.length <= maxCodeUnits) return value;
+  var end = maxCodeUnits;
+  if (end > 0 && (value.codeUnitAt(end - 1) & 0xFC00) == 0xD800) {
+    end--;
+  }
+  return value.substring(0, end);
+}
+
 /// Returns a prefix or suffix of [value] whose UTF-8 length fits [maxBytes],
 /// never splitting UTF-16 surrogate pairs.
 String _truncateUtf8String(
@@ -2237,12 +2262,19 @@ String _truncateUtf8String(
   required bool keepTail,
 }) {
   if (maxBytes <= 0 || value.isEmpty) return '';
-  if (_utf8ByteLength(value) <= maxBytes) return value;
+  if (value.length <= maxBytes && _utf8ByteLength(value) <= maxBytes) {
+    return value;
+  }
   const marker = '…';
   final markerBytes = _utf8ByteLength(marker);
   if (maxBytes <= markerBytes) return '';
   final bodyBudget = maxBytes - markerBytes;
-  final bytes = utf8.encode(value);
+  // Every UTF-16 code unit encodes to at least 1 UTF-8 byte, so slicing at
+  // most [bodyBudget] code units avoids allocating multi-megabyte byte lists.
+  final slice = keepTail
+      ? _tailSubstring(value, bodyBudget)
+      : _headSubstring(value, bodyBudget);
+  final bytes = utf8.encode(slice);
   if (keepTail) {
     var start = math.max(0, bytes.length - bodyBudget);
     while (start < bytes.length && (bytes[start] & 0xC0) == 0x80) {
@@ -2380,7 +2412,10 @@ String _truncateJsonString(
   int maxJsonBytes, {
   required bool keepTail,
 }) {
-  if (_jsonStringUtf8ByteLength(value) <= maxJsonBytes) return value;
+  if (value.length + 2 <= maxJsonBytes &&
+      _jsonStringUtf8ByteLength(value) <= maxJsonBytes) {
+    return value;
+  }
   var budget = math.max(0, maxJsonBytes - 2);
   while (budget > 3) {
     final candidate = _truncateUtf8String(value, budget, keepTail: keepTail);

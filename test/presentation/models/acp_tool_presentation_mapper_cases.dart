@@ -109,6 +109,8 @@ void registerAcpToolPresentationMapperTests() {
       expect(doneCall.duration, const Duration(seconds: 4));
       final donePres = doneCall.presentation! as p.AcpCommandToolPresentation;
       expect(donePres.stdout, '1 test failed');
+      expect(donePres.primaryOutput, contains('All tests passed!'));
+      expect(donePres.primaryOutput, contains('1 test failed'));
       expect(donePres.stderr, 'AssertionError: expected true');
       expect(donePres.exitCode, 2);
       expect(donePres.interrupted, isFalse);
@@ -657,6 +659,179 @@ void registerAcpToolPresentationMapperTests() {
       final syncPres =
           topAndInputMatch.presentation! as p.AcpStructuredToolPresentation;
       expect(syncPres.inputs.map((f) => f.key), ['platform']);
+    });
+
+    test('primaryOutput preserves distinct final stdout and deduplicates repeated stream output', () {
+      const distinct = p.AcpCommandToolPresentation(
+        streamedOutput: 'All tests passed!\n',
+        stdout: '1 test failed',
+      );
+      expect(distinct.primaryOutput, 'All tests passed!\n1 test failed');
+
+      const ansiDuplicate = p.AcpCommandToolPresentation(
+        streamedOutput: '\x1B[32mAll tests passed!\x1B[0m\n',
+        stdout: 'All tests passed!',
+      );
+      expect(ansiDuplicate.primaryOutput, '\x1B[32mAll tests passed!\x1B[0m\n');
+
+      const supersetPlain = p.AcpCommandToolPresentation(
+        streamedOutput: 'step 1\n',
+        stdout: 'step 1\nstep 2\n',
+      );
+      expect(supersetPlain.primaryOutput, 'step 1\nstep 2\n');
+
+      const supersetAnsi = p.AcpCommandToolPresentation(
+        streamedOutput: '\x1B[32mstep 1\x1B[0m\n',
+        stdout: 'step 1\nstep 2',
+      );
+      expect(supersetAnsi.primaryOutput, '\x1B[32mstep 1\x1B[0m\nstep 2');
+
+      const subsetRepeat = p.AcpCommandToolPresentation(
+        streamedOutput: 'step 1\nstep 2\n',
+        stdout: 'step 2',
+      );
+      expect(subsetRepeat.primaryOutput, 'step 1\nstep 2\n');
+    });
+
+    test('keeps visible ACP content authoritative over raw trace envelopes for generic and batch presentations', () {
+      const traceEnvelope = <String, Object?>{
+        'calls': [
+          {
+            'tool': 'grep',
+            'status': 'completed',
+            'args': {'pattern': 'foo'},
+          },
+        ],
+        'phases': ['plan', 'execute'],
+      };
+
+      final plainVisible = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'vis-plain',
+          order: 0,
+          title: 'Count matches',
+          name: 'custom_counter',
+          toolKind: AcpToolKind.other,
+          status: AcpToolStatus.completed,
+          content: const [
+            AcpToolContentBlock(content: AcpTextContent('matches: 3')),
+          ],
+          rawOutput: traceEnvelope,
+        ),
+      );
+      expect(plainVisible.presentation, isA<p.AcpStructuredToolPresentation>());
+      final plainPres =
+          plainVisible.presentation! as p.AcpStructuredToolPresentation;
+      expect(plainPres.outputFields, isEmpty);
+      expect(plainPres.outputText, 'matches: 3');
+
+      final jsonVisible = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'vis-json',
+          order: 0,
+          title: 'Count matches JSON',
+          name: 'custom_counter',
+          toolKind: AcpToolKind.other,
+          status: AcpToolStatus.completed,
+          content: const [
+            AcpToolContentBlock(content: AcpTextContent('{"matches": 3}')),
+          ],
+          rawOutput: traceEnvelope,
+        ),
+      );
+      expect(jsonVisible.presentation, isA<p.AcpStructuredToolPresentation>());
+      final jsonPres =
+          jsonVisible.presentation! as p.AcpStructuredToolPresentation;
+      expect(jsonPres.outputFields.map((f) => f.key), ['matches']);
+      expect(jsonPres.outputFields.single.value, '3');
+    });
+
+    test('accepts root extensionless filenames in grep and file-list search outputs and skips match parsing on failure', () {
+      final grepRootFiles = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'grep-root',
+          order: 0,
+          name: 'Grep',
+          toolKind: AcpToolKind.search,
+          status: AcpToolStatus.completed,
+          rawInput: const {'pattern': 'alpine'},
+          content: const [
+            AcpToolContentBlock(
+              content: AcpTextContent(
+                'Dockerfile:12:FROM alpine\n'
+                'Makefile:4\n'
+                '12:34:56: timestamp should be ignored\n',
+              ),
+            ),
+          ],
+        ),
+      );
+      final grepPres =
+          grepRootFiles.presentation! as p.AcpSearchToolPresentation;
+      expect(grepPres.matches, hasLength(2));
+      expect(grepPres.matches[0].path, 'Dockerfile');
+      expect(grepPres.matches[0].line, 12);
+      expect(grepPres.matches[0].preview, 'FROM alpine');
+      expect(grepPres.matches[1].path, 'Makefile');
+      expect(grepPres.matches[1].line, 4);
+
+      final bareFileList = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'glob-root',
+          order: 0,
+          name: 'Glob',
+          toolKind: AcpToolKind.search,
+          status: AcpToolStatus.completed,
+          rawInput: const {'pattern': '*'},
+          content: const [
+            AcpToolContentBlock(
+              content: AcpTextContent('Dockerfile\nMakefile\nLICENSE\n'),
+            ),
+          ],
+        ),
+      );
+      final barePres =
+          bareFileList.presentation! as p.AcpSearchToolPresentation;
+      expect(barePres.matches.map((m) => m.path), [
+        'Dockerfile',
+        'Makefile',
+        'LICENSE',
+      ]);
+
+      final structuredFiles = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'structured-root',
+          order: 0,
+          name: 'Grep',
+          toolKind: AcpToolKind.search,
+          status: AcpToolStatus.completed,
+          rawOutput: const {
+            'files': ['Dockerfile', 'Makefile', 'LICENSE'],
+          },
+        ),
+      );
+      final structuredPres =
+          structuredFiles.presentation! as p.AcpSearchToolPresentation;
+      expect(structuredPres.matches.map((m) => m.path), [
+        'Dockerfile',
+        'Makefile',
+        'LICENSE',
+      ]);
+
+      final failedSearch = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'grep-fail',
+          order: 0,
+          name: 'Grep',
+          toolKind: AcpToolKind.search,
+          status: AcpToolStatus.failed,
+          rawInput: const {'pattern': '['},
+          rawOutput: 'ENOENT',
+        ),
+      );
+      final failedPres =
+          failedSearch.presentation! as p.AcpSearchToolPresentation;
+      expect(failedPres.matches, isEmpty);
     });
   });
 }

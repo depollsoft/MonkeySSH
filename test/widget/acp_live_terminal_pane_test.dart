@@ -118,6 +118,36 @@ void main() {
       expect(textC.startsWith('A'), isTrue);
       expect(textC.endsWith('B'), isTrue);
     });
+
+    test('enforces WCAG AA contrast for background-only SGR and low-contrast fg/bg pairs', () {
+      for (final (theme, sequence) in [
+        (FluttyTheme.dark, '\x1B[47mlight-bg\x1B[0m'),
+        (FluttyTheme.dark, '\x1B[37;47mlight-on-light\x1B[0m'),
+        (FluttyTheme.dark, '\x1B[2;47mdim-light-bg\x1B[0m'),
+        (FluttyTheme.dark, '\x1B[48;2;128;128;128mmid-bg\x1B[0m'),
+        (FluttyTheme.light, '\x1B[40mdark-bg\x1B[0m'),
+        (FluttyTheme.light, '\x1B[30;40mdark-on-dark\x1B[0m'),
+      ]) {
+        final scheme = theme.colorScheme;
+        final palette = AcpAnsiPalette.of(scheme, brightness: theme.brightness);
+        final base = TextStyle(fontSize: 12, color: scheme.onSurface);
+        final spans = acpStyledTerminalSpans(
+          sequence,
+          baseStyle: base,
+          palette: palette,
+        );
+        expect(spans, isNotEmpty);
+        for (final span in spans) {
+          final fg = span.style?.color ?? base.color!;
+          final bg = span.style?.backgroundColor ?? palette.surface;
+          expect(
+            contrastRatio(fg, bg),
+            greaterThanOrEqualTo(4.5),
+            reason: 'sequence=$sequence brightness=${theme.brightness}',
+          );
+        }
+      }
+    });
   });
 
   group('AcpLiveTerminalPane', () {
@@ -187,6 +217,40 @@ void main() {
       expect(findTooltip('Copied'), findsOneWidget);
     });
 
+    testWidgets(
+      'scrolls to tail on initial mount for both running and completed overflow panes',
+      (tester) async {
+        final longOutput = List.generate(
+          40,
+          (i) => 'line $i output',
+        ).join('\n');
+        for (final running in [true, false]) {
+          await tester.pumpWidget(
+            _wrap(
+              AcpLiveTerminalPane(
+                key: ValueKey('pane-$running'),
+                command: 'tail -n 40 log',
+                stdout: longOutput,
+                running: running,
+                maxHeight: 120,
+              ),
+            ),
+          );
+          await tester.pump();
+          await tester.pump();
+
+          final scrollableState = tester.state<ScrollableState>(
+            find.byType(Scrollable).at(1),
+          );
+          expect(scrollableState.position.maxScrollExtent, greaterThan(0));
+          expect(
+            scrollableState.position.pixels,
+            closeTo(scrollableState.position.maxScrollExtent, 1.0),
+          );
+        }
+      },
+    );
+
     testWidgets('shows Follow pill when user scrolls up during streaming', (
       tester,
     ) async {
@@ -202,27 +266,12 @@ void main() {
         ),
       );
       await tester.pump();
-      // Initially following tail; Follow pill hidden.
+      await tester.pump();
+      // Initially following tail at the bottom; Follow pill hidden.
       expect(find.text('Follow'), findsNothing);
 
       // Scroll toward the top to pause tail-follow.
       final verticalScrollable = find.byType(Scrollable).at(1);
-      await tester.drag(verticalScrollable, const Offset(0, 300));
-      await tester.pumpAndSettle();
-
-      // Scrollable was at 0 initially until update, so push a new chunk first
-      // then scroll up.
-      await tester.pumpWidget(
-        _wrap(
-          AcpLiveTerminalPane(
-            command: 'tail -f log',
-            stdout: '$longOutput\nline 40 output',
-            running: true,
-            maxHeight: 120,
-          ),
-        ),
-      );
-      await tester.pump();
       await tester.drag(verticalScrollable, const Offset(0, 300));
       await tester.pumpAndSettle();
 
@@ -231,6 +280,53 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Follow'), findsNothing);
     });
+
+    testWidgets(
+      'provides at least a 44x44 copy target in header and headerless overlay modes',
+      (tester) async {
+        String? copiedText;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+              if (call.method == 'Clipboard.setData') {
+                copiedText = (call.arguments as Map)['text'] as String?;
+              }
+              return null;
+            });
+        addTearDown(
+          () => TestDefaultBinaryMessengerBinding
+              .instance
+              .defaultBinaryMessenger
+              .setMockMethodCallHandler(SystemChannels.platform, null),
+        );
+
+        for (final withHeader in [true, false]) {
+          copiedText = null;
+          await tester.pumpWidget(
+            _wrap(
+              AcpLiveTerminalPane(
+                key: ValueKey('copy-$withHeader'),
+                command: withHeader ? 'echo hi' : null,
+                stdout: 'single line output',
+              ),
+            ),
+          );
+          await tester.pump();
+
+          final inkWell = find.ancestor(
+            of: find.byIcon(Icons.copy_rounded),
+            matching: find.byType(InkWell),
+          );
+          final size = tester.getSize(inkWell);
+          expect(size.width, greaterThanOrEqualTo(44));
+          expect(size.height, greaterThanOrEqualTo(44));
+
+          await tester.tap(inkWell);
+          await tester.pump();
+          expect(copiedText, 'single line output');
+          expect(tester.takeException(), isNull);
+        }
+      },
+    );
   });
 
   group('acp_tool_chrome', () {

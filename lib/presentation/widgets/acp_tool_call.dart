@@ -7,6 +7,7 @@ import 'acp_audio_player.dart';
 import 'acp_chat_typography.dart';
 import 'acp_diff.dart';
 import 'acp_inline_image.dart';
+import 'acp_live_terminal_pane.dart';
 import 'acp_markdown.dart';
 import 'acp_markdown_paths.dart';
 import 'acp_mcp_app_card.dart';
@@ -376,13 +377,17 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
     if (presentation == null) return null;
     switch (presentation) {
       case final AcpCommandToolPresentation p:
-        final exitCode = p.exitCode;
-        if (exitCode == null || _isActive(call)) return null;
-        final isError = exitCode != 0;
+        final exit = AcpTerminalExitBadge.resolve(
+          running: _isActive(call),
+          exitCode: p.exitCode,
+          signal: p.signal,
+          interrupted: p.interrupted,
+        );
+        if (exit == null) return null;
         return AcpToolMetaPill(
-          label: 'exit $exitCode',
-          foreground: isError ? errorText : surfaces.mutedText,
-          background: isError ? scheme.error.withValues(alpha: 0.14) : null,
+          label: exit.label,
+          foreground: exit.failed ? errorText : surfaces.mutedText,
+          background: exit.failed ? scheme.error.withValues(alpha: 0.14) : null,
         );
       case final AcpReadToolPresentation p:
         final start = p.startLine;
@@ -917,6 +922,29 @@ class _ToolCallDetails extends StatelessWidget {
     );
   }
 
+  String? _failureOutputForStructured(
+    AcpToolPresentation presentation, {
+    required bool showsTerminals,
+  }) {
+    if (toolCall.status != AcpToolStatus.failed) return null;
+    final rawOutput = toolCall.rawOutput?.trim();
+    if (rawOutput == null || rawOutput.isEmpty) return null;
+    final alreadyDisplayed = switch (presentation) {
+      AcpEditToolPresentation() => false,
+      AcpSearchToolPresentation() => false,
+      final AcpReadToolPresentation p => p.content?.trim().isNotEmpty ?? false,
+      final AcpFetchToolPresentation p => p.content?.trim().isNotEmpty ?? false,
+      final AcpCommandToolPresentation p =>
+        showsTerminals ||
+            (p.primaryOutput?.trim().isNotEmpty ?? false) ||
+            (p.stderr?.trim().isNotEmpty ?? false),
+      final AcpBatchToolPresentation p =>
+        (p.error?.trim().isNotEmpty ?? false) || p.items.isNotEmpty,
+      AcpStructuredToolPresentation() => true,
+    };
+    return alreadyDisplayed ? null : toolCall.rawOutput;
+  }
+
   Widget _buildStructuredDetails(
     BuildContext context, {
     required ColorScheme scheme,
@@ -930,6 +958,11 @@ class _ToolCallDetails extends StatelessWidget {
         presentation is AcpEditToolPresentation ||
         presentation is AcpReadToolPresentation ||
         presentation is AcpSearchToolPresentation;
+    final presentationHandlesDiffs = presentation is AcpEditToolPresentation;
+    final failureOutput = _failureOutputForStructured(
+      presentation,
+      showsTerminals: showsTerminals,
+    );
     final commandBodySuppressed =
         presentation is AcpCommandToolPresentation &&
         showsTerminals &&
@@ -954,6 +987,16 @@ class _ToolCallDetails extends StatelessWidget {
         ),
     ];
 
+    if (failureOutput != null) {
+      sections.add(
+        _StructuredFailureOutputSection(
+          output: failureOutput,
+          isStructured: toolCall.rawOutputIsStructured,
+          onTapLink: onTapLink,
+        ),
+      );
+    }
+
     if (showsTerminals && terminals != null) {
       for (final terminalId in toolCall.terminalIds) {
         sections.add(
@@ -961,6 +1004,7 @@ class _ToolCallDetails extends StatelessWidget {
             key: ValueKey('terminal-$terminalId'),
             display: terminals.resolver(terminalId),
             embedded: true,
+            onTapPath: acpPathTapHandler(onTapLink),
           ),
         );
       }
@@ -977,6 +1021,27 @@ class _ToolCallDetails extends StatelessWidget {
                     .copyWith(fontSize: 11.5, color: surfaces.mutedText),
               ),
             ),
+          ),
+        );
+      }
+    }
+
+    if (!presentationHandlesDiffs && toolCall.diffs.isNotEmpty) {
+      final canOpen = onOpenLocation != null || onTapLink != null;
+      void openDiffPath(String path) {
+        if (onOpenLocation != null) {
+          onOpenLocation!(AcpToolLocation(path: path));
+        } else {
+          acpPathTapHandler(onTapLink)?.call(path);
+        }
+      }
+
+      for (final diff in toolCall.diffs) {
+        sections.add(
+          AcpDiffView(
+            diff: diff,
+            embedded: true,
+            onTapPath: canOpen ? openDiffPath : null,
           ),
         );
       }
@@ -1066,6 +1131,7 @@ class _ToolCallDetails extends StatelessWidget {
             key: ValueKey('terminal-$terminalId'),
             display: terminals.resolver(terminalId),
             embedded: true,
+            onTapPath: acpPathTapHandler(onTapLink),
           ),
         );
       }
@@ -1151,6 +1217,67 @@ bool _looksLikeRichToolOutput(String value) {
       _inlineCode.hasMatch(text) ||
       text.contains('**') ||
       _tableLine.hasMatch(text);
+}
+
+class _StructuredFailureOutputSection extends StatelessWidget {
+  const _StructuredFailureOutputSection({
+    required this.output,
+    required this.isStructured,
+    this.onTapLink,
+  });
+
+  final String output;
+  final bool isStructured;
+  final MarkdownTapLinkCallback? onTapLink;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
+    final mono = AcpChatTypography.monoStyleOf(context);
+    final errorColor = legibleDiffColor(
+      scheme.error,
+      background: surfaces.body,
+      ink: scheme.onSurface,
+    );
+    final richOutput = !isStructured && _looksLikeRichToolOutput(output);
+    return ColoredBox(
+      color: surfaces.body,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxHeight: 240),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          child: richOutput
+              ? _RichToolResult(markdown: output, onTapLink: onTapLink)
+              : Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(top: 1),
+                      child: Icon(
+                        Icons.error_outline,
+                        size: 14,
+                        color: errorColor,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: AcpPathText(
+                        text: output,
+                        onTapPath: acpPathTapHandler(onTapLink),
+                        style: mono.copyWith(
+                          fontSize: 11.5,
+                          height: 1.4,
+                          color: errorColor,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+        ),
+      ),
+    );
+  }
 }
 
 class _RichToolResult extends StatelessWidget {

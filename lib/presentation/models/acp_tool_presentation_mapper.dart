@@ -869,12 +869,14 @@ AcpToolPresentation? buildAcpToolPresentation({
   required List<AcpToolLocation> locations,
   required List<String> terminalIds,
   required int maxToolTextChars,
+  Map<String, Object?>? rawOutputMap,
   String? promotedReason,
   String? consumedReasonKey,
 }) {
   final isActive =
       status == AcpToolStatus.pending || status == AcpToolStatus.running;
   final normalizedName = toolName?.trim().toLowerCase() ?? '';
+  final commandMetaMap = rawOutputMap ?? outputMap;
 
   // 1. Batched progress (e.g. Fabric calls/audits/operations).
   final batch = _extractBatchPresentation(
@@ -890,6 +892,7 @@ AcpToolPresentation? buildAcpToolPresentation({
       entry.streamedTerminalId != null ||
       entry.streamedTerminalOutput != null ||
       entry.streamedTerminalExitCode != null ||
+      entry.streamedTerminalSignal != null ||
       _commandToolNames.contains(normalizedName) ||
       (kind == AcpToolKind.other &&
           inputMap != null &&
@@ -900,6 +903,7 @@ AcpToolPresentation? buildAcpToolPresentation({
       isActive: isActive,
       inputMap: inputMap,
       outputMap: outputMap,
+      rawOutputMap: commandMetaMap,
       visibleOutputBlocks: visibleOutputBlocks,
       selectedRawOutput: selectedRawOutput,
       terminalIds: terminalIds,
@@ -945,6 +949,7 @@ AcpToolPresentation? buildAcpToolPresentation({
     return _buildReadPresentation(
       inputMap: inputMap,
       outputMap: outputMap,
+      rawOutputMap: rawOutputMap,
       visibleOutputBlocks: visibleOutputBlocks,
       selectedRawOutput: selectedRawOutput,
       locations: locations,
@@ -955,6 +960,8 @@ AcpToolPresentation? buildAcpToolPresentation({
   // 5. Search / grep / glob tools.
   if (kind == AcpToolKind.search || _searchToolNames.contains(normalizedName)) {
     return _buildSearchPresentation(
+      status: status,
+      toolName: normalizedName,
       inputMap: inputMap,
       outputMap: outputMap,
       visibleOutputBlocks: visibleOutputBlocks,
@@ -1004,6 +1011,7 @@ AcpCommandToolPresentation _buildCommandPresentation({
   required bool isActive,
   required Map<String, Object?>? inputMap,
   required Map<String, Object?>? outputMap,
+  required Map<String, Object?>? rawOutputMap,
   required List<String> visibleOutputBlocks,
   required String? selectedRawOutput,
   required List<String> terminalIds,
@@ -1034,9 +1042,13 @@ AcpCommandToolPresentation _buildCommandPresentation({
 
   final explicitStdout =
       _firstStringAllowEmpty(outputMap, const ['stdout', 'output']) ??
-      _firstStringAllowEmpty(claudeResponse, const ['stdout']);
+      (visibleOutputBlocks.isEmpty
+          ? _firstStringAllowEmpty(rawOutputMap, const ['stdout', 'output']) ??
+                _firstStringAllowEmpty(claudeResponse, const ['stdout'])
+          : null);
   final explicitStderr =
       _firstStringAllowEmpty(outputMap, const ['stderr']) ??
+      _firstStringAllowEmpty(rawOutputMap, const ['stderr']) ??
       _firstStringAllowEmpty(claudeResponse, const ['stderr']);
 
   final contentText = visibleOutputBlocks.isEmpty
@@ -1050,11 +1062,12 @@ AcpCommandToolPresentation _buildCommandPresentation({
       contentText.isNotEmpty &&
       contentText.trim() != streamedOutput?.trim()) {
     stdout = contentText;
-  } else if (streamedOutput == null &&
-      explicitStderr == null &&
+  } else if (explicitStderr == null &&
       outputMap == null &&
+      rawOutputMap == null &&
       selectedRawOutput != null &&
-      selectedRawOutput.isNotEmpty) {
+      selectedRawOutput.isNotEmpty &&
+      selectedRawOutput.trim() != streamedOutput?.trim()) {
     stdout = _boundText(selectedRawOutput, maxToolTextChars);
   } else {
     stdout = null;
@@ -1073,13 +1086,22 @@ AcpCommandToolPresentation _buildCommandPresentation({
         'exitStatus',
         'code',
       ]) ??
+      _firstInt(rawOutputMap, const [
+        'exitCode',
+        'exit_code',
+        'returncode',
+        'exitStatus',
+        'code',
+      ]) ??
       _firstInt(claudeResponse, const ['exitCode', 'exit_code', 'returncode']);
   final signal =
       entry.streamedTerminalSignal ??
       _firstString(outputMap, const ['signal']) ??
+      _firstString(rawOutputMap, const ['signal']) ??
       _firstString(claudeResponse, const ['signal']);
   final interrupted =
       outputMap?['interrupted'] == true ||
+      rawOutputMap?['interrupted'] == true ||
       claudeResponse?['interrupted'] == true;
   final hasStreamContent =
       terminalIds.isNotEmpty ||
@@ -1088,7 +1110,9 @@ AcpCommandToolPresentation _buildCommandPresentation({
   final outputTruncated =
       entry.streamedTerminalOutputTruncated ||
       outputMap?['truncated'] == true ||
-      outputMap?['_truncated'] == true;
+      outputMap?['_truncated'] == true ||
+      rawOutputMap?['truncated'] == true ||
+      rawOutputMap?['_truncated'] == true;
 
   return AcpCommandToolPresentation(
     command: command,
@@ -1109,6 +1133,7 @@ AcpCommandToolPresentation _buildCommandPresentation({
 AcpReadToolPresentation _buildReadPresentation({
   required Map<String, Object?>? inputMap,
   required Map<String, Object?>? outputMap,
+  required Map<String, Object?>? rawOutputMap,
   required List<String> visibleOutputBlocks,
   required String? selectedRawOutput,
   required List<AcpToolLocation> locations,
@@ -1147,7 +1172,10 @@ AcpReadToolPresentation _buildReadPresentation({
 
   String? content;
   var truncated =
-      outputMap?['truncated'] == true || outputMap?['_truncated'] == true;
+      outputMap?['truncated'] == true ||
+      outputMap?['_truncated'] == true ||
+      rawOutputMap?['truncated'] == true ||
+      rawOutputMap?['_truncated'] == true;
   if (rawContent != null && rawContent.isNotEmpty) {
     final unwrapped = _unwrapNumberedLines(rawContent);
     if (unwrapped != null) {
@@ -1168,6 +1196,12 @@ AcpReadToolPresentation _buildReadPresentation({
       : content.split('\n').length;
   final totalLines =
       _firstInt(outputMap, const [
+        'totalLines',
+        'total_lines',
+        'numLines',
+        'lineCount',
+      ]) ??
+      _firstInt(rawOutputMap, const [
         'totalLines',
         'total_lines',
         'numLines',
@@ -1223,7 +1257,22 @@ AcpReadToolPresentation _buildReadPresentation({
   );
 }
 
+const _fileListSearchToolNames = <String>{
+  'glob',
+  'find_files',
+  'find_by_name',
+  'list_dir',
+  'find',
+};
+
+final _alphanumericChar = RegExp('[A-Za-z0-9]');
+final _digitsOnly = RegExp(r'^\d+$');
+final _extensionFilename = RegExp(r'^[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,12}$');
+final _bareFilenameToken = RegExp(r'^[A-Za-z0-9._-][A-Za-z0-9._+@~-]*$');
+
 AcpSearchToolPresentation _buildSearchPresentation({
+  required AcpToolStatus status,
+  required String toolName,
   required Map<String, Object?>? inputMap,
   required Map<String, Object?>? outputMap,
   required List<String> visibleOutputBlocks,
@@ -1279,14 +1328,19 @@ AcpSearchToolPresentation _buildSearchPresentation({
     }
   }
 
-  if (matches.isEmpty) {
+  if (matches.isEmpty && status != AcpToolStatus.failed) {
     final text = visibleOutputBlocks.isNotEmpty
         ? visibleOutputBlocks.join('\n')
         : _firstString(outputMap, const ['output', 'stdout', 'text']) ??
               (outputMap == null ? selectedRawOutput : null);
     if (text != null && text.isNotEmpty) {
+      final isFileListMode =
+          _fileListSearchToolNames.contains(toolName) ||
+          mode == 'files_with_matches' ||
+          mode == 'files';
       final parsed = _parseTextSearchMatches(
         _boundText(text, maxToolTextChars),
+        preferFileList: isFileListMode,
       );
       matches.addAll(parsed.matches);
       totalCount ??= parsed.totalCount;
@@ -1307,7 +1361,7 @@ AcpSearchToolPresentation _buildSearchPresentation({
 
 AcpSearchMatch? _parseStructuredSearchMatch(Object? item) {
   if (item is String) {
-    return _parseSearchMatchLine(item);
+    return _parseSearchMatchLine(item.trim(), allowExtensionlessBare: true);
   }
   final map = asToolJsonMap(item);
   if (map == null) return null;
@@ -1325,14 +1379,22 @@ AcpSearchMatch? _parseStructuredSearchMatch(Object? item) {
 }
 
 ({List<AcpSearchMatch> matches, int totalCount, bool truncated})
-_parseTextSearchMatches(String text) {
+_parseTextSearchMatches(String text, {bool preferFileList = false}) {
+  final nonEmptyLines = <String>[
+    for (final rawLine in text.split('\n'))
+      if (rawLine.trim().isNotEmpty) rawLine.trim(),
+  ];
+  final allLinesAreFilePaths =
+      nonEmptyLines.isNotEmpty && nonEmptyLines.every(_isValidBareFilePath);
+  final allowExtensionlessBare = preferFileList || allLinesAreFilePaths;
   final matches = <AcpSearchMatch>[];
   var total = 0;
   var truncated = false;
-  for (final rawLine in text.split('\n')) {
-    final trimmed = rawLine.trim();
-    if (trimmed.isEmpty) continue;
-    final parsed = _parseSearchMatchLine(trimmed);
+  for (final trimmed in nonEmptyLines) {
+    final parsed = _parseSearchMatchLine(
+      trimmed,
+      allowExtensionlessBare: allowExtensionlessBare,
+    );
     if (parsed == null) continue;
     total++;
     if (matches.length < kAcpMaxSearchMatches) {
@@ -1344,13 +1406,17 @@ _parseTextSearchMatches(String text) {
   return (matches: matches, totalCount: total, truncated: truncated);
 }
 
-AcpSearchMatch? _parseSearchMatchLine(String line) {
+AcpSearchMatch? _parseSearchMatchLine(
+  String line, {
+  bool allowExtensionlessBare = false,
+}) {
+  if (line.isEmpty) return null;
   final full = _grepMatchPattern.firstMatch(line);
   if (full != null) {
     final path = full.group(1)!.trim();
     final lineNumber = int.tryParse(full.group(2)!);
     final preview = full.group(3)!.trim();
-    if (_looksLikeFilePath(path)) {
+    if (_isValidGrepPath(path)) {
       return AcpSearchMatch(
         path: path,
         line: lineNumber,
@@ -1362,22 +1428,49 @@ AcpSearchMatch? _parseSearchMatchLine(String line) {
   if (pathLine != null) {
     final path = pathLine.group(1)!.trim();
     final lineNumber = int.tryParse(pathLine.group(2)!);
-    if (_looksLikeFilePath(path)) {
+    if (_isValidGrepPath(path)) {
       return AcpSearchMatch(path: path, line: lineNumber);
     }
   }
-  if (!line.contains(' ') && _looksLikeFilePath(line)) {
+  if (!line.contains(' ') &&
+      (allowExtensionlessBare
+          ? _isValidBareFilePath(line)
+          : _looksLikeQualifiedFilePath(line))) {
     return AcpSearchMatch(path: line);
   }
   return null;
 }
 
-bool _looksLikeFilePath(String value) {
+bool _hasValidPathBaseline(String value) {
   if (value.isEmpty || value.length > 512) return false;
+  if (value == '.' || value == '..') return false;
   if (value.startsWith('http://') || value.startsWith('https://')) return false;
+  if (_digitsOnly.hasMatch(value)) return false;
+  if (!_alphanumericChar.hasMatch(value)) return false;
+  for (var i = 0; i < value.length; i++) {
+    final code = value.codeUnitAt(i);
+    if (code < 0x20 || code == 0x7F) return false;
+  }
+  return true;
+}
+
+bool _isValidGrepPath(String value) {
+  if (!_hasValidPathBaseline(value)) return false;
+  if (value.contains('/') || value.contains(r'\')) return true;
+  return _bareFilenameToken.hasMatch(value);
+}
+
+bool _looksLikeQualifiedFilePath(String value) {
+  if (!_hasValidPathBaseline(value)) return false;
   return value.contains('/') ||
       value.contains(r'\') ||
-      RegExp(r'^[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,12}$').hasMatch(value);
+      _extensionFilename.hasMatch(value);
+}
+
+bool _isValidBareFilePath(String value) {
+  if (!_hasValidPathBaseline(value) || value.contains(' ')) return false;
+  if (value.contains('/') || value.contains(r'\')) return true;
+  return _bareFilenameToken.hasMatch(value);
 }
 
 AcpFetchToolPresentation _buildFetchPresentation({

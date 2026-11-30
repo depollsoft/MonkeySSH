@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -156,6 +157,14 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
   String _stdoutPlain = '';
   List<TextSpan> _stderrSpans = const <TextSpan>[];
   String _stderrPlain = '';
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.stdout.isNotEmpty || (widget.stderr?.isNotEmpty ?? false)) {
+      _scrollToTailPostFrame();
+    }
+  }
 
   @override
   void didUpdateWidget(covariant AcpLiveTerminalPane oldWidget) {
@@ -368,55 +377,62 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
           ColoredBox(
             color: headerSurface,
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(10, 8, 6, 6),
+              padding: EdgeInsets.fromLTRB(
+                10,
+                canCopy ? 0 : 8,
+                canCopy ? 0 : 10,
+                canCopy ? 0 : 6,
+              ),
               child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (hasCommand)
-                          Text.rich(
-                            TextSpan(
-                              children: [
-                                TextSpan(
-                                  text: r'$ ',
-                                  style: outputStyle.copyWith(
-                                    fontWeight: FontWeight.w700,
-                                    color: widget.running
-                                        ? headerSignal
-                                        : surfaces.mutedText,
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(vertical: canCopy ? 8 : 0),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (hasCommand)
+                            Text.rich(
+                              TextSpan(
+                                children: [
+                                  TextSpan(
+                                    text: r'$ ',
+                                    style: outputStyle.copyWith(
+                                      fontWeight: FontWeight.w700,
+                                      color: widget.running
+                                          ? headerSignal
+                                          : surfaces.mutedText,
+                                    ),
                                   ),
-                                ),
-                                TextSpan(
-                                  text: command,
-                                  style: outputStyle.copyWith(
-                                    fontWeight: FontWeight.w600,
-                                    color: scheme.onSurface,
+                                  TextSpan(
+                                    text: command,
+                                    style: outputStyle.copyWith(
+                                      fontWeight: FontWeight.w600,
+                                      color: scheme.onSurface,
+                                    ),
                                   ),
-                                ),
-                              ],
-                            ),
-                            maxLines: 3,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        if (hasCwd)
-                          Padding(
-                            padding: EdgeInsets.only(top: hasCommand ? 2 : 0),
-                            child: Text(
-                              cwd,
-                              maxLines: 1,
+                                ],
+                              ),
+                              maxLines: 3,
                               overflow: TextOverflow.ellipsis,
-                              style: mono.copyWith(
-                                fontSize: 10.5,
-                                height: 1.2,
-                                color: surfaces.mutedText,
+                            ),
+                          if (hasCwd)
+                            Padding(
+                              padding: EdgeInsets.only(top: hasCommand ? 2 : 0),
+                              child: Text(
+                                cwd,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: mono.copyWith(
+                                  fontSize: 10.5,
+                                  height: 1.2,
+                                  color: surfaces.mutedText,
+                                ),
                               ),
                             ),
-                          ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                   if (exit != null) ...[
@@ -435,7 +451,12 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
           Stack(
             children: [
               ConstrainedBox(
-                constraints: BoxConstraints(maxHeight: widget.maxHeight),
+                constraints: BoxConstraints(
+                  minHeight: !showHeader && canCopy
+                      ? math.min(48, widget.maxHeight)
+                      : 0,
+                  maxHeight: widget.maxHeight,
+                ),
                 child: NotificationListener<ScrollNotification>(
                   onNotification: _onScroll,
                   child: SingleChildScrollView(
@@ -443,7 +464,7 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
                     padding: EdgeInsets.fromLTRB(
                       10,
                       8,
-                      showHeader || !canCopy ? 10 : 38,
+                      showHeader || !canCopy ? 10 : 48,
                       8,
                     ),
                     child: Column(
@@ -645,13 +666,17 @@ class _CopyIconButton extends StatelessWidget {
       child: InkWell(
         onTap: onTap,
         borderRadius: BorderRadius.circular(6),
-        child: Padding(
-          padding: const EdgeInsets.all(6),
-          child: Icon(
-            copied ? Icons.check_rounded : Icons.copy_rounded,
-            size: 14,
-            color: copied ? copiedColor : surfaces.mutedText,
-            semanticLabel: copied ? 'Copied' : 'Copy output',
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+          child: Center(
+            widthFactor: 1,
+            heightFactor: 1,
+            child: Icon(
+              copied ? Icons.check_rounded : Icons.copy_rounded,
+              size: 14,
+              color: copied ? copiedColor : surfaces.mutedText,
+              semanticLabel: copied ? 'Copied' : 'Copy output',
+            ),
           ),
         ),
       ),

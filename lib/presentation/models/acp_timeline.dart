@@ -646,13 +646,53 @@ final class AcpCommandToolPresentation extends AcpToolPresentation {
   /// Whether earlier output was dropped to stay within memory limits.
   final bool outputTruncated;
 
-  /// Primary output text when rendering a single terminal pane: prefers
-  /// [streamedOutput], then [stdout].
-  String? get primaryOutput => (streamedOutput?.isNotEmpty ?? false)
-      ? streamedOutput
-      : (stdout?.isNotEmpty ?? false)
-      ? stdout
-      : null;
+  static final RegExp _ansiEscape = RegExp(
+    '\x1B\\[[0-?]*[ -/]*[@-~]'
+    '|\x1B\\][^\x07\x1B]*(?:\x07|\x1B\\\\)'
+    '|\x1B[@-Z\\\\-_]',
+  );
+
+  static String _normalizedPlain(String value) =>
+      value.replaceAll(_ansiEscape, '').replaceAll('\r\n', '\n').trim();
+
+  /// Primary output text when rendering a single terminal pane.
+  ///
+  /// Preserves the live [streamedOutput] transcript and appends distinct final
+  /// [stdout] received on completion, deduplicating repeated results.
+  String? get primaryOutput {
+    final stream = streamedOutput;
+    final finalOut = stdout;
+    final hasStream = stream != null && stream.isNotEmpty;
+    final hasFinal = finalOut != null && finalOut.isNotEmpty;
+    if (!hasStream && !hasFinal) return null;
+    if (!hasStream) return finalOut;
+    if (!hasFinal) return stream;
+
+    final plainStream = _normalizedPlain(stream);
+    final plainFinal = _normalizedPlain(finalOut);
+    if (plainFinal.isEmpty ||
+        plainStream == plainFinal ||
+        plainStream.contains(plainFinal)) {
+      return stream;
+    }
+    if (plainStream.isEmpty) return finalOut;
+    if (plainFinal.startsWith(plainStream)) {
+      if (!stream.contains('\x1B') || finalOut.contains('\x1B')) {
+        return finalOut;
+      }
+      final suffix = plainFinal
+          .substring(plainStream.length)
+          .replaceFirst(RegExp(r'^\n+'), '');
+      if (suffix.isEmpty) return stream;
+      final separator = stream.endsWith('\n') ? '' : '\n';
+      return '$stream$separator$suffix';
+    }
+    if (plainFinal.contains(plainStream)) {
+      return finalOut;
+    }
+    final separator = stream.endsWith('\n') ? '' : '\n';
+    return '$stream$separator$finalOut';
+  }
 
   @override
   List<Object?> get props => [

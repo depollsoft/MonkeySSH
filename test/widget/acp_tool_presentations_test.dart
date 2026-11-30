@@ -3,10 +3,12 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/domain/models/acp_terminal_display.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 import 'package:monkeyssh/presentation/widgets/acp_diff.dart';
 import 'package:monkeyssh/presentation/widgets/acp_live_terminal_pane.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown.dart';
+import 'package:monkeyssh/presentation/widgets/acp_terminal_output.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
 
@@ -622,6 +624,250 @@ void main() {
           );
           expect(expandedReason.maxLines, isNull);
           expect(tester.takeException(), isNull);
+        }
+      },
+    );
+
+    testWidgets(
+      'displays signal and interrupted badges with precedence over exit code on agent commands',
+      (tester) async {
+        await tester.pumpWidget(
+          _wrap(
+            Column(
+              children: [
+                AcpToolCallView(
+                  toolCall: AcpToolCall(
+                    id: 'cmd-sigterm',
+                    title: 'Run server',
+                    kind: AcpToolKind.execute,
+                    status: AcpToolStatus.failed,
+                    presentation: const AcpCommandToolPresentation(
+                      command: './server',
+                      signal: 'SIGTERM',
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                AcpToolCallView(
+                  toolCall: AcpToolCall(
+                    id: 'cmd-interrupted',
+                    title: 'Build release',
+                    kind: AcpToolKind.execute,
+                    status: AcpToolStatus.failed,
+                    presentation: const AcpCommandToolPresentation(
+                      command: 'flutter build',
+                      exitCode: 0,
+                      interrupted: true,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.text('signal SIGTERM'), findsOneWidget);
+        expect(find.text('interrupted'), findsOneWidget);
+        expect(find.text('exit 0'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'retains failure diagnostics for failed edit, search, and read presentations',
+      (tester) async {
+        await tester.pumpWidget(
+          _wrap(
+            Column(
+              children: [
+                AcpToolCallView(
+                  toolCall: AcpToolCall(
+                    id: 'edit-fail',
+                    title: 'Edit main.dart',
+                    kind: AcpToolKind.edit,
+                    status: AcpToolStatus.failed,
+                    rawOutput: 'old_string not found in lib/main.dart',
+                    presentation: AcpEditToolPresentation(
+                      filePath: 'lib/main.dart',
+                      diffs: const [
+                        AcpDiff(
+                          path: 'lib/main.dart',
+                          unifiedDiff:
+                              '--- a/lib/main.dart\n+++ b/lib/main.dart\n'
+                              '@@ -1 +1 @@\n-old\n+new',
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                AcpToolCallView(
+                  toolCall: AcpToolCall(
+                    id: 'search-fail',
+                    title: 'Grep',
+                    kind: AcpToolKind.search,
+                    status: AcpToolStatus.failed,
+                    rawOutput: 'ripgrep: regex parse error: unclosed group',
+                    presentation: AcpSearchToolPresentation(pattern: '(broken'),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                AcpToolCallView(
+                  toolCall: AcpToolCall(
+                    id: 'read-fail',
+                    title: 'Read secret.key',
+                    kind: AcpToolKind.read,
+                    status: AcpToolStatus.failed,
+                    rawOutput: 'Permission denied reading /etc/secret.key',
+                    presentation: const AcpReadToolPresentation(
+                      filePath: '/etc/secret.key',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.byType(AcpDiffView), findsOneWidget);
+        expect(
+          find.textContaining('old_string not found in lib/main.dart'),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('ripgrep: regex parse error: unclosed group'),
+          findsOneWidget,
+        );
+        expect(find.text('No matches found'), findsNothing);
+        expect(
+          find.textContaining('Permission denied reading /etc/secret.key'),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets('renders attached diffs on command presentations', (
+      tester,
+    ) async {
+      AcpToolLocation? opened;
+      await tester.pumpWidget(
+        _wrap(
+          AcpToolCallView(
+            initiallyExpanded: true,
+            onOpenLocation: (loc) => opened = loc,
+            toolCall: AcpToolCall(
+              id: 'cmd-diff',
+              title: 'git diff',
+              kind: AcpToolKind.execute,
+              status: AcpToolStatus.completed,
+              presentation: const AcpCommandToolPresentation(
+                command: 'git diff',
+                exitCode: 0,
+              ),
+              diffs: const [
+                AcpDiff(
+                  path: 'lib/app/router.dart',
+                  unifiedDiff:
+                      '--- a/lib/app/router.dart\n+++ b/lib/app/router.dart\n'
+                      '@@ -1 +1 @@\n-oldRoute\n+newRoute',
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.byType(AcpDiffView), findsOneWidget);
+      await tester.tap(find.text('lib/app/router.dart').last);
+      expect(opened?.path, 'lib/app/router.dart');
+    });
+
+    testWidgets(
+      'truncates long search pattern, scope path, and glob pills without overflow',
+      (tester) async {
+        await tester.pumpWidget(
+          _wrap(
+            AcpToolCallView(
+              initiallyExpanded: true,
+              toolCall: AcpToolCall(
+                id: 'search-long-pills',
+                title: 'Grep',
+                kind: AcpToolKind.search,
+                status: AcpToolStatus.completed,
+                presentation: AcpSearchToolPresentation(
+                  pattern: 'very_long_regular_expression_pattern_[a-z0-9_]+_matching_nested_symbols_across_workspace',
+                  scopePath: '/workspace/packages/deeply/nested/directory/structure/presentation/widgets/tool_cards',
+                  glob: '**/*_presentation_mapper_with_very_long_glob_pattern_suffix.dart',
+                  matches: const [AcpSearchMatch(path: 'Dockerfile', line: 12)],
+                ),
+              ),
+            ),
+            width: 260,
+          ),
+        );
+        await tester.pump();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('Dockerfile:12'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'forwards onTapLink to detected paths in client-run terminal views',
+      (tester) async {
+        final tappedHrefs = <String?>[];
+        final display = ValueNotifier<AcpTerminalDisplay?>(
+          const AcpTerminalDisplay(
+            terminalId: 'term-1',
+            command: 'dart analyze',
+            output: 'error at lib/presentation/widgets/acp_tool_call.dart:42',
+            exited: true,
+            exitCode: 1,
+          ),
+        );
+        addTearDown(display.dispose);
+
+        for (final withPresentation in [true, false]) {
+          tappedHrefs.clear();
+          await tester.pumpWidget(
+            _wrap(
+              AcpTerminalOutputScope(
+                resolver: (_) => display,
+                child: AcpToolCallView(
+                  key: ValueKey('term-path-$withPresentation'),
+                  initiallyExpanded: true,
+                  onTapLink: (text, href, title) => tappedHrefs.add(href),
+                  toolCall: AcpToolCall(
+                    id: 'term-call-$withPresentation',
+                    title: 'Analyze',
+                    kind: AcpToolKind.execute,
+                    status: AcpToolStatus.failed,
+                    terminalIds: const ['term-1'],
+                    presentation: withPresentation
+                        ? const AcpCommandToolPresentation(
+                            command: 'dart analyze',
+                            terminalId: 'term-1',
+                          )
+                        : null,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+
+          final pane = tester.widget<AcpLiveTerminalPane>(
+            find.byType(AcpLiveTerminalPane),
+          );
+          expect(pane.onTapPath, isNotNull);
+          pane.onTapPath!('lib/presentation/widgets/acp_tool_call.dart:42');
+          expect(tappedHrefs, hasLength(1));
+          expect(
+            Uri.parse(tappedHrefs.single!).queryParameters['path'],
+            'lib/presentation/widgets/acp_tool_call.dart:42',
+          );
         }
       },
     );

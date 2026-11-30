@@ -776,7 +776,18 @@ AcpToolCallEntry _mapToolCall(
       AcpToolLocation(path: location.path, line: location.line),
   ];
   final inputMap = asToolJsonMap(entry.rawInput);
-  final outputDecoded = decodeJsonToolPayload(rawOutputForDisplay);
+  final rawOutputDecoded = decodeJsonToolPayload(rawOutputForDisplay);
+  final rawOutputMap = asToolJsonMap(rawOutputDecoded);
+  final hasVisibleOutput =
+      rawVisibleOutputBlocks.isNotEmpty ||
+      images.isNotEmpty ||
+      audio.isNotEmpty;
+  final visibleOutputDecoded = rawVisibleOutputBlocks.length == 1
+      ? decodeJsonToolPayload(rawVisibleOutputBlocks.single)
+      : null;
+  final outputDecoded = hasVisibleOutput
+      ? visibleOutputDecoded
+      : rawOutputDecoded;
   final outputMap = asToolJsonMap(outputDecoded);
 
   final textualDiffs = diffs.isEmpty && selectedRawOutput != null
@@ -795,6 +806,9 @@ AcpToolCallEntry _mapToolCall(
     if (synthesized.isNotEmpty) diffs.addAll(synthesized);
   }
   final rawOutput = textualDiffs.isEmpty ? selectedRawOutput : null;
+  final presentationVisibleBlocks = textualDiffs.isEmpty
+      ? rawVisibleOutputBlocks
+      : const <String>[];
   final terminalIdList = terminalIds.toList();
   final subject = extractAcpToolSubject(
     entry,
@@ -818,7 +832,8 @@ AcpToolCallEntry _mapToolCall(
     inputMap: inputMap,
     outputDecoded: outputDecoded,
     outputMap: outputMap,
-    visibleOutputBlocks: rawVisibleOutputBlocks,
+    rawOutputMap: rawOutputMap,
+    visibleOutputBlocks: presentationVisibleBlocks,
     selectedRawOutput: rawOutput,
     rawOutputIsStructured: textualDiffs.isEmpty && rawOutputIsStructured,
     diffs: diffs,
