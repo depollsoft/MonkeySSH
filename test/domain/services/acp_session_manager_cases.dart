@@ -1184,6 +1184,119 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(tool.status!.value, 'completed');
       });
 
+      test('publishes intermediate snapshots for live tool output bursts across yields', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!;
+        final id = key.acpSessionId;
+        final observedOutputLengths = <int>[];
+        final done = Completer<void>();
+        final subscription = manager.states.listen((state) {
+          final timeline = state.byKeyValue(key.value)?.timeline;
+          if (timeline == null) return;
+          for (final entry in timeline.entries.whereType<AcpToolCallEntry>()) {
+            if (entry.toolCallId != 'burst-tool') continue;
+            final len = entry.streamedTerminalOutput?.length ?? 0;
+            if (len > 0 &&
+                (observedOutputLengths.isEmpty ||
+                    observedOutputLengths.last != len)) {
+              observedOutputLengths.add(len);
+            }
+            if (entry.status == AcpToolStatus.completed && !done.isCompleted) {
+              done.complete();
+            }
+          }
+        });
+        addTearDown(subscription.cancel);
+        await pumpEventQueue();
+
+        server.pushUpdate(id, {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'burst-tool',
+          'title': 'Run build',
+          'kind': 'execute',
+          'status': 'in_progress',
+        });
+        // Push more than _sessionUpdateYieldBatch (64) updates so the pump
+        // yields mid-burst and must publish intermediate live tool output.
+        for (var i = 0; i < 80; i++) {
+          server.pushUpdate(id, {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'burst-tool',
+            'status': 'in_progress',
+            '_meta': {
+              'terminal_output': {
+                'terminal_id': 'term-burst',
+                'data': 'chunk-$i\n',
+              },
+            },
+          });
+        }
+        server.pushUpdate(id, {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'burst-tool',
+          'status': 'completed',
+        });
+
+        await done.future.timeout(const Duration(seconds: 5));
+        expect(observedOutputLengths.length, greaterThanOrEqualTo(2));
+        final finalTool = manager.state
+            .byKeyValue(key.value)!
+            .timeline
+            .entries
+            .whereType<AcpToolCallEntry>()
+            .firstWhere((entry) => entry.toolCallId == 'burst-tool');
+        expect(finalTool.streamedTerminalOutput, contains('chunk-0\n'));
+        expect(finalTool.streamedTerminalOutput, contains('chunk-79\n'));
+        expect(finalTool.startedAt, isNotNull);
+        expect(finalTool.completedAt, isNotNull);
+      });
+
+      test(
+        'omits live tool timestamps when replaying history via session/load',
+        () async {
+          final replayConnector = _FakeConnector(
+            serverFactory: (_, _) => _FakeAcpServer(
+              supportsResume: false,
+              replayUpdatesOnLoad: const [
+                {
+                  'sessionUpdate': 'tool_call',
+                  'toolCallId': 'hist-tool',
+                  'title': 'Old command',
+                  'kind': 'execute',
+                  'status': 'in_progress',
+                },
+                {
+                  'sessionUpdate': 'tool_call_update',
+                  'toolCallId': 'hist-tool',
+                  'status': 'completed',
+                },
+              ],
+            ),
+          );
+          replayConnector.availableBridges.add('replay-bridge');
+          final replayManager = buildManagerWith(replayConnector);
+          final launched = await replayManager.reconnectSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            bridgeId: 'replay-bridge',
+            acpSessionId: 'hist-session',
+            cwd: '/repo',
+          );
+          final key = (launched as AcpSessionLaunchStarted).key;
+          final tool = replayManager.state
+              .byKeyValue(key.value)!
+              .timeline
+              .entries
+              .whereType<AcpToolCallEntry>()
+              .single;
+          expect(tool.toolCallId, 'hist-tool');
+          expect(tool.status, AcpToolStatus.completed);
+          expect(tool.startedAt, isNull);
+          expect(tool.updatedAt, isNull);
+          expect(tool.completedAt, isNull);
+        },
+      );
+
       test('debounces and bounds later session metadata in recents', () async {
         final key = await startCopilot();
         final title = List.filled(400, 'x').join();

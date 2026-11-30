@@ -438,7 +438,13 @@ void main() {
 
       expect(uiTool.mcpUiAttachments, hasLength(1));
       expect(uiTool.mcpUiAttachments.single.inlineResource?.html, largeHtml);
-      expect(plainTool.rawOutput, const {'_truncated': true});
+      final plainOutput = plainTool.rawOutput! as Map<String, Object?>;
+      expect(plainOutput['_truncated'], isTrue);
+      expect((plainOutput['blob']! as String).length, lessThan(900 * 1024));
+      expect(
+        approximateTimelineEntryBytes(plainTool),
+        lessThanOrEqualTo(const AcpTimelineLimits().maxEntryBytes),
+      );
     });
 
     test('retains 1 MiB inline MCP UI HTML inside assistant messages', () {

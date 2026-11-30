@@ -42,7 +42,19 @@ final Expando<({int additions, int deletions})> _diffStatsCache =
 /// returning `null` when nothing distinct from [AcpToolCall.title] is found.
 String? acpToolCallCompactTarget(AcpToolCall call) {
   String? candidate;
-  if (call.locations.isNotEmpty) {
+  if (call.presentation case final AcpSearchToolPresentation search) {
+    final pattern = search.pattern?.trim();
+    if (pattern != null && pattern.isNotEmpty) {
+      candidate = '/$pattern/';
+    }
+  }
+  if (candidate == null) {
+    final subject = call.subject?.trim();
+    if (subject != null && subject.isNotEmpty) {
+      candidate = subject;
+    }
+  }
+  if (candidate == null && call.locations.isNotEmpty) {
     final location = call.locations.first;
     final path = location.path.trim();
     if (path.isNotEmpty) {
@@ -152,6 +164,10 @@ String _stripLeadingKeyQuotes(String line) {
 /// memoized per [AcpToolCall] instance.
 ({int additions, int deletions}) acpToolCallDiffStats(AcpToolCall call) {
   if (call.diffs.isEmpty) {
+    if (call.presentation case final AcpEditToolPresentation edit
+        when edit.addedLines > 0 || edit.removedLines > 0) {
+      return (additions: edit.addedLines, deletions: edit.removedLines);
+    }
     return (additions: 0, deletions: 0);
   }
   final cached = _diffStatsCache[call];

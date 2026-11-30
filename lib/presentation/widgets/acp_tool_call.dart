@@ -7,6 +7,7 @@ import 'acp_audio_player.dart';
 import 'acp_chat_typography.dart';
 import 'acp_diff.dart';
 import 'acp_inline_image.dart';
+import 'acp_live_terminal_pane.dart';
 import 'acp_markdown.dart';
 import 'acp_markdown_paths.dart';
 import 'acp_mcp_app_card.dart';
@@ -14,6 +15,8 @@ import 'acp_path_text.dart';
 import 'acp_resource_chip.dart';
 import 'acp_terminal_output.dart';
 import 'acp_tool_call_summary.dart';
+import 'acp_tool_chrome.dart';
+import 'acp_tool_presentations.dart';
 import 'cursor_block.dart';
 
 final _fenceLine = RegExp('^```', multiLine: true);
@@ -56,13 +59,16 @@ extension AcpToolKindPresentation on AcpToolKind {
   };
 }
 
-/// Renders a single tool call as a compact, expandable status row.
+/// Renders a single tool call as a compact, expandable status row with rich
+/// specialized presentations when available.
 ///
-/// The row shows a kind icon, title with compact target preview, optional diff
-/// tally, and a status indicator conveyed with both icon/shape and label (never
-/// colour alone). Standalone active calls expand automatically once live
-/// output, terminals, or diffs arrive, and collapse when they reach a terminal
-/// state unless toggled by the user.
+/// The header shows a kind icon, title with compact target preview, optional
+/// outcome metadata (diff tally, exit code, match count, line range, batch
+/// progress, or elapsed timer), and a status indicator conveyed with both
+/// icon/shape and label (never colour alone). Standalone active calls expand
+/// automatically once live output, terminals, diffs, or structured items
+/// arrive, stay expanded on failure, and honor manual user toggles across
+/// streaming updates.
 class AcpToolCallView extends StatefulWidget {
   /// Creates a tool call view.
   const AcpToolCallView({
@@ -116,21 +122,89 @@ class AcpToolCallView extends StatefulWidget {
 
 class _AcpToolCallViewState extends State<AcpToolCallView> {
   var _userToggled = false;
-  late bool _expanded =
-      widget.initiallyExpanded ||
-      widget.revealToken != null ||
-      (widget.autoExpandWhenActive && _shouldAutoExpand(widget.toolCall));
+  late bool _expanded = _initialExpanded(widget.toolCall);
   late String? _headerPreview = acpToolCallCompactTarget(widget.toolCall);
 
   static bool _isActive(AcpToolCall call) =>
       call.status == AcpToolStatus.pending ||
       call.status == AcpToolStatus.running;
 
-  static bool _shouldAutoExpand(AcpToolCall call) =>
-      _isActive(call) &&
-      ((call.rawOutput?.isNotEmpty ?? false) ||
+  static bool _presentationHasDetails(AcpToolPresentation presentation) =>
+      switch (presentation) {
+        final AcpCommandToolPresentation p =>
+          (p.command?.isNotEmpty ?? false) ||
+              (p.cwd?.isNotEmpty ?? false) ||
+              (p.streamedOutput?.isNotEmpty ?? false) ||
+              (p.stdout?.isNotEmpty ?? false) ||
+              (p.stderr?.isNotEmpty ?? false),
+        final AcpEditToolPresentation p =>
+          (p.filePath?.isNotEmpty ?? false) || p.diffs.isNotEmpty,
+        final AcpReadToolPresentation p =>
+          (p.filePath?.isNotEmpty ?? false) || (p.content?.isNotEmpty ?? false),
+        final AcpSearchToolPresentation p =>
+          (p.pattern?.isNotEmpty ?? false) ||
+              (p.scopePath?.isNotEmpty ?? false) ||
+              p.matches.isNotEmpty,
+        final AcpFetchToolPresentation p =>
+          (p.url?.isNotEmpty ?? false) ||
+              (p.host?.isNotEmpty ?? false) ||
+              (p.content?.isNotEmpty ?? false),
+        final AcpBatchToolPresentation p => p.items.isNotEmpty,
+        final AcpStructuredToolPresentation p =>
+          p.inputs.isNotEmpty ||
+              p.outputFields.isNotEmpty ||
+              (p.outputText?.isNotEmpty ?? false),
+      };
+
+  static bool _presentationHasLiveContent(AcpToolPresentation presentation) =>
+      switch (presentation) {
+        final AcpCommandToolPresentation p =>
+          (p.streamedOutput?.isNotEmpty ?? false) ||
+              (p.stdout?.isNotEmpty ?? false) ||
+              (p.stderr?.isNotEmpty ?? false),
+        final AcpEditToolPresentation p => p.diffs.isNotEmpty,
+        final AcpReadToolPresentation p => p.content?.isNotEmpty ?? false,
+        final AcpSearchToolPresentation p => p.matches.isNotEmpty,
+        final AcpFetchToolPresentation p => p.content?.isNotEmpty ?? false,
+        final AcpBatchToolPresentation p => p.items.isNotEmpty,
+        final AcpStructuredToolPresentation p =>
+          p.outputFields.isNotEmpty || (p.outputText?.isNotEmpty ?? false),
+      };
+
+  static bool _hasBodyDetailsFor(AcpToolCall call) =>
+      _isActive(call) ||
+      (call.rawInput?.isNotEmpty ?? false) ||
+      (call.rawOutput?.isNotEmpty ?? false) ||
+      call.locations.isNotEmpty ||
+      call.diffs.isNotEmpty ||
+      call.resources.isNotEmpty ||
+      call.terminalIds.isNotEmpty ||
+      (call.presentation != null &&
+          _presentationHasDetails(call.presentation!));
+
+  static bool _hasDetailsFor(AcpToolCall call) =>
+      _hasBodyDetailsFor(call) || (call.reason?.trim().isNotEmpty ?? false);
+
+  bool _shouldAutoExpand(AcpToolCall call) {
+    if (_isActive(call)) {
+      return (call.rawOutput?.isNotEmpty ?? false) ||
           call.terminalIds.isNotEmpty ||
-          call.diffs.isNotEmpty);
+          call.diffs.isNotEmpty ||
+          (call.presentation != null &&
+              _presentationHasLiveContent(call.presentation!));
+    }
+    if (!widget.grouped &&
+        call.status == AcpToolStatus.failed &&
+        _hasDetailsFor(call)) {
+      return true;
+    }
+    return false;
+  }
+
+  bool _initialExpanded(AcpToolCall call) =>
+      widget.initiallyExpanded ||
+      widget.revealToken != null ||
+      (widget.autoExpandWhenActive && _shouldAutoExpand(call));
 
   @override
   void didUpdateWidget(covariant AcpToolCallView oldWidget) {
@@ -138,10 +212,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
     final toolIdChanged = oldWidget.toolCall.id != widget.toolCall.id;
     if (toolIdChanged) {
       _userToggled = false;
-      _expanded =
-          widget.initiallyExpanded ||
-          widget.revealToken != null ||
-          (widget.autoExpandWhenActive && _shouldAutoExpand(widget.toolCall));
+      _expanded = _initialExpanded(widget.toolCall);
     } else if (widget.autoExpandWhenActive) {
       final becameAutoExpandable =
           (!oldWidget.autoExpandWhenActive ||
@@ -152,7 +223,14 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
       } else if (_isActive(oldWidget.toolCall) &&
           !_isActive(widget.toolCall) &&
           !_userToggled) {
-        _expanded = widget.initiallyExpanded || widget.revealToken != null;
+        final keepFailedOpen =
+            !widget.grouped &&
+            widget.toolCall.status == AcpToolStatus.failed &&
+            _hasDetailsFor(widget.toolCall);
+        _expanded =
+            keepFailedOpen ||
+            widget.initiallyExpanded ||
+            widget.revealToken != null;
       }
     }
     if (widget.revealToken != null &&
@@ -164,25 +242,37 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
     }
   }
 
-  bool get _hasDetails {
-    final call = widget.toolCall;
-    return _isActive(call) ||
-        (call.rawInput?.isNotEmpty ?? false) ||
-        (call.rawOutput?.isNotEmpty ?? false) ||
-        call.locations.isNotEmpty ||
-        call.diffs.isNotEmpty ||
-        call.resources.isNotEmpty ||
-        call.terminalIds.isNotEmpty;
-  }
+  bool get _hasDetails => _hasDetailsFor(widget.toolCall);
 
   void _toggleExpanded() => setState(() {
     _expanded = !_expanded;
     _userToggled = true;
   });
 
+  bool _bodyShowsCursorBlock(BuildContext context, AcpToolCall call) {
+    if (call.terminalIds.isNotEmpty &&
+        AcpTerminalOutputScope.maybeOf(context) != null) {
+      return true;
+    }
+    final presentation = call.presentation;
+    if (presentation == null) return false;
+    return switch (presentation) {
+      AcpCommandToolPresentation() => true,
+      final AcpEditToolPresentation p => p.diffs.isEmpty,
+      final AcpReadToolPresentation p => p.content?.isEmpty ?? true,
+      final AcpSearchToolPresentation p => p.matches.isEmpty,
+      AcpFetchToolPresentation() => true,
+      final AcpBatchToolPresentation p =>
+        p.items.isEmpty ||
+            p.items.any((item) => item.status == AcpToolStatus.running),
+      final AcpStructuredToolPresentation p => p.outputFields.isEmpty,
+    };
+  }
+
   Widget _buildStatusIndicator(
     BuildContext context,
     ColorScheme scheme,
+    AcpToolSurfaces surfaces,
     Color primaryText,
     Color errorText,
     TextStyle monoStyle,
@@ -191,21 +281,15 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
   }) {
     switch (call.status) {
       case AcpToolStatus.completed:
-        return Icon(
-          Icons.check_rounded,
-          size: 15,
-          color: scheme.onSurfaceVariant,
-        );
+        return Icon(Icons.check_rounded, size: 15, color: surfaces.mutedText);
       case AcpToolStatus.running:
-        final showsLiveTerminal =
-            expanded &&
-            call.terminalIds.isNotEmpty &&
-            AcpTerminalOutputScope.maybeOf(context) != null;
+        final showsBodyCursor =
+            expanded && _bodyShowsCursorBlock(context, call);
         return Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (!widget.grouped && !showsLiveTerminal) ...[
-              CursorBlock(size: 10, color: scheme.primary),
+            if (!widget.grouped && !showsBodyCursor) ...[
+              CursorBlock(size: 10, color: primaryText),
               const SizedBox(width: 5),
             ] else ...[
               Icon(Icons.sync, size: 13, color: primaryText),
@@ -225,7 +309,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
         return Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.schedule, size: 13, color: scheme.onSurfaceVariant),
+            Icon(Icons.schedule, size: 13, color: surfaces.mutedText),
             const SizedBox(width: 3),
             Flexible(
               child: Text(
@@ -234,7 +318,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
                 overflow: TextOverflow.ellipsis,
                 style: monoStyle.copyWith(
                   fontSize: 11,
-                  color: scheme.onSurfaceVariant,
+                  color: surfaces.mutedText,
                 ),
               ),
             ),
@@ -264,11 +348,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
         return Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(
-              Icons.cancel_outlined,
-              size: 13,
-              color: scheme.onSurfaceVariant,
-            ),
+            Icon(Icons.cancel_outlined, size: 13, color: surfaces.mutedText),
             const SizedBox(width: 3),
             Flexible(
               child: Text(
@@ -277,7 +357,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
                 overflow: TextOverflow.ellipsis,
                 style: monoStyle.copyWith(
                   fontSize: 11,
-                  color: scheme.onSurfaceVariant,
+                  color: surfaces.mutedText,
                 ),
               ),
             ),
@@ -286,19 +366,113 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
     }
   }
 
+  Widget? _buildPresentationMeta(
+    ColorScheme scheme,
+    AcpToolSurfaces surfaces,
+    Color primaryText,
+    Color errorText,
+    AcpToolCall call,
+  ) {
+    final presentation = call.presentation;
+    if (presentation == null) return null;
+    switch (presentation) {
+      case final AcpCommandToolPresentation p:
+        final exit = AcpTerminalExitBadge.resolve(
+          running: _isActive(call),
+          exitCode: p.exitCode,
+          signal: p.signal,
+          interrupted: p.interrupted,
+        );
+        if (exit == null) return null;
+        return AcpToolMetaPill(
+          label: exit.label,
+          foreground: exit.failed ? errorText : surfaces.mutedText,
+          background: exit.failed ? scheme.error.withValues(alpha: 0.14) : null,
+        );
+      case final AcpReadToolPresentation p:
+        final start = p.startLine;
+        if (start == null) return null;
+        final label = p.endLine != null && p.endLine != start
+            ? 'L$start–${p.endLine}'
+            : 'L$start';
+        return AcpToolMetaPill(label: label);
+      case final AcpSearchToolPresentation p:
+        final count = p.totalMatchCount ?? p.matches.length;
+        if (count <= 0) return null;
+        return AcpToolMetaPill(
+          label: count == 1 ? '1 match' : '$count matches',
+        );
+      case final AcpBatchToolPresentation p:
+        if (p.items.isEmpty) return null;
+        final active = _isActive(call);
+        return AcpToolMetaPill(
+          label: '${p.completedCount}/${p.items.length}',
+          foreground: active ? primaryText : surfaces.mutedText,
+          background: active ? scheme.primary.withValues(alpha: 0.14) : null,
+        );
+      case AcpEditToolPresentation():
+      case AcpFetchToolPresentation():
+      case AcpStructuredToolPresentation():
+        return null;
+    }
+  }
+
+  Widget _buildHeaderDiffTally({
+    required Brightness brightness,
+    required ColorScheme scheme,
+    required Color surfaceBackground,
+    required TextStyle monoStyle,
+    required int additions,
+    required int deletions,
+  }) {
+    final rawAdd = brightness == Brightness.dark
+        ? const Color(0xFF3FB950)
+        : const Color(0xFF1A7F37);
+    final addColor = legibleDiffColor(
+      rawAdd,
+      background: surfaceBackground,
+      ink: scheme.onSurface,
+    );
+    final removeColor = legibleDiffColor(
+      scheme.error,
+      background: surfaceBackground,
+      ink: scheme.onSurface,
+    );
+    final style = monoStyle.copyWith(
+      fontSize: 11,
+      fontWeight: FontWeight.w600,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    return Text.rich(
+      TextSpan(
+        style: style,
+        children: [
+          if (additions > 0)
+            TextSpan(
+              text: '+$additions',
+              style: TextStyle(color: addColor),
+            ),
+          if (additions > 0 && deletions > 0) const TextSpan(text: ' '),
+          if (deletions > 0)
+            TextSpan(
+              text: '-$deletions',
+              style: TextStyle(color: removeColor),
+            ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final monoStyle = AcpChatTypography.monoStyleOf(context);
     final call = widget.toolCall;
     final status = call.status;
-    final reduceMotion =
-        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
-    final surfaceBackground = Color.lerp(
-      scheme.surface,
-      scheme.surfaceContainerHighest,
-      0.35,
-    )!;
+    final active = _isActive(call);
+    final surfaceBackground = surfaces.header;
     final primaryText = legibleDiffColor(
       scheme.primary,
       background: surfaceBackground,
@@ -312,17 +486,25 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
     final kindColor = switch (status) {
       AcpToolStatus.failed => errorText,
       AcpToolStatus.running => primaryText,
-      _ => scheme.onSurfaceVariant,
+      _ => surfaces.mutedText,
     };
 
-    String? diffTally;
-    if (call.diffs.isNotEmpty && !_isActive(call)) {
-      final stats = acpToolCallDiffStats(call);
-      diffTally = acpFormatDiffTally(
-        additions: stats.additions,
-        deletions: stats.deletions,
-      );
-    }
+    final diffStats = !active
+        ? acpToolCallDiffStats(call)
+        : (additions: 0, deletions: 0);
+    final diffTally = acpFormatDiffTally(
+      additions: diffStats.additions,
+      deletions: diffStats.deletions,
+    );
+    final presentationMeta = widget.subagentExpanded == false
+        ? null
+        : _buildPresentationMeta(
+            scheme,
+            surfaces,
+            primaryText,
+            errorText,
+            call,
+          );
 
     final expanded = widget.subagentExpanded ?? _expanded;
     final hasDisclosure = widget.subagentExpanded != null || _hasDetails;
@@ -331,6 +513,147 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
     final title = widget.subagentExpanded == null || call.title == 'Subagent'
         ? call.title
         : '${call.title} (subagent)';
+    final reason = call.reason?.trim();
+    final hasReason = reason != null && reason.isNotEmpty;
+    final showCollapsedReason =
+        !widget.grouped &&
+        !expanded &&
+        hasReason &&
+        widget.subagentExpanded != false;
+    final showGroupedReasonFallback =
+        widget.grouped &&
+        !expanded &&
+        _headerPreview == null &&
+        hasReason &&
+        widget.subagentExpanded != false;
+    final hasBodyDetails = _hasBodyDetailsFor(call);
+
+    final headerRow = LayoutBuilder(
+      builder: (context, constraints) {
+        final trailingMaxWidth =
+            constraints.maxWidth.isFinite && constraints.maxWidth > 0
+            ? constraints.maxWidth * 0.48
+            : double.infinity;
+        return Row(
+          children: [
+            Icon(call.kind.icon, size: 15, color: kindColor),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.baseline,
+                textBaseline: TextBaseline.alphabetic,
+                children: [
+                  Flexible(
+                    flex: 2,
+                    child: Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      // No line height: an ellipsized line clips to its
+                      // box, and one shorter than the font cuts off
+                      // descenders.
+                      style: monoStyle.copyWith(
+                        color: scheme.onSurface,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  if (_headerPreview case final target?
+                      when widget.subagentExpanded != false)
+                    Flexible(
+                      flex: 3,
+                      child: Text(
+                        ' · $target',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: monoStyle.copyWith(
+                          color: surfaces.mutedText,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w400,
+                        ),
+                      ),
+                    )
+                  else if (showGroupedReasonFallback)
+                    Flexible(
+                      flex: 3,
+                      child: Text(
+                        ' · $reason',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: surfaces.mutedText,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 6),
+            ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: trailingMaxWidth),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerRight,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (diffTally != null) ...[
+                      _buildHeaderDiffTally(
+                        brightness: theme.brightness,
+                        scheme: scheme,
+                        surfaceBackground: surfaceBackground,
+                        monoStyle: monoStyle,
+                        additions: diffStats.additions,
+                        deletions: diffStats.deletions,
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    if (presentationMeta != null) ...[
+                      presentationMeta,
+                      const SizedBox(width: 6),
+                    ],
+                    if (call.startedAt != null &&
+                        widget.subagentExpanded != false) ...[
+                      AcpToolElapsedLabel(
+                        startedAt: call.startedAt!,
+                        completedAt: call.completedAt,
+                        active: active,
+                        style: monoStyle.copyWith(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w500,
+                          color: active ? primaryText : surfaces.mutedText,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    _buildStatusIndicator(
+                      context,
+                      scheme,
+                      surfaces,
+                      primaryText,
+                      errorText,
+                      monoStyle,
+                      call,
+                      expanded: expanded,
+                    ),
+                    if (hasDisclosure) ...[
+                      const SizedBox(width: 4),
+                      Icon(
+                        expanded ? Icons.expand_less : Icons.expand_more,
+                        size: 18,
+                        color: surfaces.mutedText,
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
 
     final header = ExcludeSemantics(
       child: InkWell(
@@ -344,107 +667,37 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
           ),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final trailingMaxWidth =
-                    constraints.maxWidth.isFinite && constraints.maxWidth > 0
-                    ? constraints.maxWidth * 0.48
-                    : double.infinity;
-                return Row(
-                  children: [
-                    Icon(call.kind.icon, size: 15, color: kindColor),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.baseline,
-                        textBaseline: TextBaseline.alphabetic,
-                        children: [
-                          Flexible(
-                            flex: 2,
-                            child: Text(
-                              title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              // No line height: an ellipsized line clips to its
-                              // box, and one shorter than the font cuts off
-                              // descenders.
-                              style: monoStyle.copyWith(
-                                color: scheme.onSurface,
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
+            child: showCollapsedReason
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      headerRow,
+                      Padding(
+                        padding: const EdgeInsets.only(
+                          left: 23,
+                          top: 2,
+                          bottom: 1,
+                        ),
+                        child: Text(
+                          reason,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: surfaces.mutedText,
                           ),
-                          if (_headerPreview case final target?
-                              when widget.subagentExpanded != false)
-                            Flexible(
-                              flex: 3,
-                              child: Text(
-                                ' · $target',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: monoStyle.copyWith(
-                                  color: scheme.onSurfaceVariant,
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w400,
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    ConstrainedBox(
-                      constraints: BoxConstraints(maxWidth: trailingMaxWidth),
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        alignment: Alignment.centerRight,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (diffTally != null) ...[
-                              Text(
-                                diffTally,
-                                style: monoStyle.copyWith(
-                                  fontSize: 11,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                            ],
-                            _buildStatusIndicator(
-                              context,
-                              scheme,
-                              primaryText,
-                              errorText,
-                              monoStyle,
-                              call,
-                              expanded: expanded,
-                            ),
-                            if (hasDisclosure) ...[
-                              const SizedBox(width: 4),
-                              Icon(
-                                expanded
-                                    ? Icons.expand_less
-                                    : Icons.expand_more,
-                                size: 18,
-                                color: scheme.onSurfaceVariant,
-                              ),
-                            ],
-                          ],
                         ),
                       ),
-                    ),
-                  ],
-                );
-              },
-            ),
+                    ],
+                  )
+                : headerRow,
           ),
         ),
       ),
     );
 
     final imageActions = AcpImageActions.maybeOf(context);
+    final hasPresentation = call.presentation != null;
     final body = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
@@ -521,23 +774,44 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
               ],
             ),
           ),
-        _ToolCallDetailsBody(
-          reduceMotion: reduceMotion,
-          child: expanded && _hasDetails
-              ? Padding(
-                  padding: const EdgeInsets.fromLTRB(
-                    FluttyTheme.spacingSm,
-                    0,
-                    FluttyTheme.spacingSm,
-                    6,
-                  ),
-                  child: _ToolCallDetails(
+        AcpToolExpandTransition(
+          expanded: expanded && _hasDetails,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Divider(height: 1, thickness: 1, color: surfaces.divider),
+              if (hasReason) ...[
+                _ToolCallReasonBand(reason: reason),
+                if (hasBodyDetails)
+                  Divider(height: 1, thickness: 1, color: surfaces.divider),
+              ],
+              if (hasBodyDetails)
+                if (hasPresentation)
+                  _ToolCallDetails(
                     toolCall: call,
                     onOpenLocation: widget.onOpenLocation,
                     onTapLink: widget.onTapLink,
+                  )
+                else
+                  ColoredBox(
+                    color: surfaces.body,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(
+                        FluttyTheme.spacingSm,
+                        FluttyTheme.spacingSm,
+                        FluttyTheme.spacingSm,
+                        FluttyTheme.spacingSm,
+                      ),
+                      child: _ToolCallDetails(
+                        toolCall: call,
+                        onOpenLocation: widget.onOpenLocation,
+                        onTapLink: widget.onTapLink,
+                      ),
+                    ),
                   ),
-                )
-              : const SizedBox(width: double.infinity),
+            ],
+          ),
         ),
       ],
     );
@@ -549,17 +823,25 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
               color: surfaceBackground,
               borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
               border: Border.all(
-                color: status == AcpToolStatus.failed
-                    ? scheme.error.withValues(alpha: 0.45)
-                    : scheme.outlineVariant,
+                color: switch (status) {
+                  AcpToolStatus.failed => scheme.error.withValues(alpha: 0.65),
+                  AcpToolStatus.running => scheme.primary.withValues(
+                    alpha: 0.55,
+                  ),
+                  _ => surfaces.border,
+                },
               ),
             ),
-            child: body,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(FluttyTheme.radiusSm - 1),
+              child: body,
+            ),
           );
 
     final semanticLabel = <String>[
       title,
       if (widget.subagentExpanded != false) ?_headerPreview,
+      if (widget.subagentExpanded != false && hasReason) reason,
       ?diffTally,
       status.label,
     ].join(', ');
@@ -575,22 +857,27 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
   }
 }
 
-class _ToolCallDetailsBody extends StatelessWidget {
-  const _ToolCallDetailsBody({required this.reduceMotion, required this.child});
+class _ToolCallReasonBand extends StatelessWidget {
+  const _ToolCallReasonBand({required this.reason});
 
-  final bool reduceMotion;
-  final Widget child;
+  final String reason;
 
   @override
   Widget build(BuildContext context) {
-    if (reduceMotion) {
-      return child;
-    }
-    return AnimatedSize(
-      duration: const Duration(milliseconds: 150),
-      alignment: Alignment.topCenter,
-      curve: Curves.easeOut,
-      child: child,
+    final theme = Theme.of(context);
+    final surfaces = AcpToolSurfaces.of(context);
+    return ColoredBox(
+      color: surfaces.subHeader,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+        child: Text(
+          reason,
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: surfaces.mutedText,
+            height: 1.4,
+          ),
+        ),
+      ),
     );
   }
 }
@@ -608,37 +895,243 @@ class _ToolCallDetails extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final children = <Widget>[];
-    final input = toolCall.rawInput;
-    final output = toolCall.rawOutput;
+    final scheme = Theme.of(context).colorScheme;
     final active =
         toolCall.status == AcpToolStatus.pending ||
         toolCall.status == AcpToolStatus.running;
+    final terminals = AcpTerminalOutputScope.maybeOf(context);
+    final showsTerminals = terminals != null && toolCall.terminalIds.isNotEmpty;
+    final presentation = toolCall.presentation;
+
+    if (presentation != null) {
+      return _buildStructuredDetails(
+        context,
+        scheme: scheme,
+        presentation: presentation,
+        active: active,
+        terminals: terminals,
+        showsTerminals: showsTerminals,
+      );
+    }
+
+    return _buildFallbackDetails(
+      context,
+      active: active,
+      terminals: terminals,
+      showsTerminals: showsTerminals,
+    );
+  }
+
+  String? _failureOutputForStructured(
+    AcpToolPresentation presentation, {
+    required bool showsTerminals,
+  }) {
+    if (toolCall.status != AcpToolStatus.failed) return null;
+    final rawOutput = toolCall.rawOutput?.trim();
+    if (rawOutput == null || rawOutput.isEmpty) return null;
+    final alreadyDisplayed = switch (presentation) {
+      AcpEditToolPresentation() => false,
+      AcpSearchToolPresentation() => false,
+      final AcpReadToolPresentation p => p.content?.trim().isNotEmpty ?? false,
+      final AcpFetchToolPresentation p => p.content?.trim().isNotEmpty ?? false,
+      final AcpCommandToolPresentation p =>
+        showsTerminals ||
+            (p.primaryOutput?.trim().isNotEmpty ?? false) ||
+            (p.stderr?.trim().isNotEmpty ?? false),
+      final AcpBatchToolPresentation p =>
+        (p.error?.trim().isNotEmpty ?? false) || p.items.isNotEmpty,
+      AcpStructuredToolPresentation() => true,
+    };
+    return alreadyDisplayed ? null : toolCall.rawOutput;
+  }
+
+  Widget _buildStructuredDetails(
+    BuildContext context, {
+    required ColorScheme scheme,
+    required AcpToolPresentation presentation,
+    required bool active,
+    required AcpTerminalOutputScope? terminals,
+    required bool showsTerminals,
+  }) {
+    final surfaces = AcpToolSurfaces.of(context);
+    final presentationHandlesLocations =
+        presentation is AcpEditToolPresentation ||
+        presentation is AcpReadToolPresentation ||
+        presentation is AcpSearchToolPresentation;
+    final presentationHandlesDiffs = presentation is AcpEditToolPresentation;
+    final failureOutput = _failureOutputForStructured(
+      presentation,
+      showsTerminals: showsTerminals,
+    );
+    final commandBodySuppressed =
+        presentation is AcpCommandToolPresentation &&
+        showsTerminals &&
+        (presentation.primaryOutput?.isEmpty ?? true) &&
+        (presentation.stderr?.isEmpty ?? true) &&
+        (() {
+          final desc = presentation.description?.trim();
+          if (desc == null || desc.isEmpty) return true;
+          final lower = desc.toLowerCase();
+          return lower == toolCall.title.trim().toLowerCase() ||
+              lower == toolCall.reason?.trim().toLowerCase();
+        })();
+    final sections = <Widget>[
+      if (!commandBodySuppressed)
+        AcpToolPresentationBody(
+          presentation: presentation,
+          toolCall: toolCall,
+          active: active,
+          showsClientTerminals: showsTerminals,
+          onOpenLocation: onOpenLocation,
+          onTapLink: onTapLink,
+        ),
+    ];
+
+    if (failureOutput != null) {
+      sections.add(
+        _StructuredFailureOutputSection(
+          output: failureOutput,
+          isStructured: toolCall.rawOutputIsStructured,
+          onTapLink: onTapLink,
+        ),
+      );
+    }
+
+    if (showsTerminals && terminals != null) {
+      for (final terminalId in toolCall.terminalIds) {
+        sections.add(
+          AcpTerminalOutputView(
+            key: ValueKey('terminal-$terminalId'),
+            display: terminals.resolver(terminalId),
+            embedded: true,
+            onTapPath: acpPathTapHandler(onTapLink),
+          ),
+        );
+      }
+      if (toolCall.omittedTerminalCount > 0) {
+        final count = toolCall.omittedTerminalCount;
+        sections.add(
+          ColoredBox(
+            color: surfaces.subHeader,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              child: Text(
+                '$count more ${count == 1 ? 'terminal' : 'terminals'} not shown',
+                style: AcpChatTypography.monoStyleOf(context)
+                    .copyWith(fontSize: 11.5, color: surfaces.mutedText),
+              ),
+            ),
+          ),
+        );
+      }
+    }
+
+    if (!presentationHandlesDiffs && toolCall.diffs.isNotEmpty) {
+      final canOpen = onOpenLocation != null || onTapLink != null;
+      void openDiffPath(String path) {
+        if (onOpenLocation != null) {
+          onOpenLocation!(AcpToolLocation(path: path));
+        } else {
+          acpPathTapHandler(onTapLink)?.call(path);
+        }
+      }
+
+      for (final diff in toolCall.diffs) {
+        sections.add(
+          AcpDiffView(
+            diff: diff,
+            embedded: true,
+            onTapPath: canOpen ? openDiffPath : null,
+          ),
+        );
+      }
+    }
+
+    if (!presentationHandlesLocations && toolCall.locations.isNotEmpty) {
+      sections.add(
+        ColoredBox(
+          color: surfaces.subHeader,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: _LocationsSection(
+              locations: toolCall.locations,
+              onOpenLocation: onOpenLocation,
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (toolCall.resources.isNotEmpty) {
+      final actions = AcpResourceActions.maybeOf(context);
+      sections.add(
+        ColoredBox(
+          color: surfaces.subHeader,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            child: Wrap(
+              spacing: FluttyTheme.spacingXs,
+              runSpacing: FluttyTheme.spacingXs,
+              children: [
+                for (final resource in toolCall.resources)
+                  AcpResourceChip(
+                    resource: resource,
+                    onOpen: actions?.onOpen,
+                    onCopy: actions?.onCopy,
+                  ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 0; i < sections.length; i++) ...[
+          if (i > 0) Divider(height: 1, thickness: 1, color: surfaces.divider),
+          sections[i],
+        ],
+      ],
+    );
+  }
+
+  Widget _buildFallbackDetails(
+    BuildContext context, {
+    required bool active,
+    required AcpTerminalOutputScope? terminals,
+    required bool showsTerminals,
+  }) {
+    final children = <Widget>[];
+    final input = toolCall.rawInput;
+    final output = toolCall.rawOutput;
     final hasOutput = output?.isNotEmpty ?? false;
     final richOutput =
         hasOutput &&
         !toolCall.rawOutputIsStructured &&
         (_richOutputCache[toolCall] ??= _looksLikeRichToolOutput(output!));
-    final terminals = AcpTerminalOutputScope.maybeOf(context);
-    final showsTerminals = terminals != null && toolCall.terminalIds.isNotEmpty;
     if ((input?.isNotEmpty ?? false) ||
         (hasOutput && !richOutput) ||
-        (active && !hasOutput && !showsTerminals)) {
+        (active && !showsTerminals && !hasOutput)) {
       children.add(
         _ToolPayloadStream(
           input: input,
           output: richOutput ? null : output,
-          active: active && !showsTerminals,
+          active: active && !showsTerminals && !richOutput,
           onTapLink: onTapLink,
         ),
       );
     }
-    if (showsTerminals) {
+    if (showsTerminals && terminals != null) {
       for (final terminalId in toolCall.terminalIds) {
         children.add(
           AcpTerminalOutputView(
             key: ValueKey('terminal-$terminalId'),
             display: terminals.resolver(terminalId),
+            embedded: true,
+            onTapPath: acpPathTapHandler(onTapLink),
           ),
         );
       }
@@ -678,7 +1171,7 @@ class _ToolCallDetails extends StatelessWidget {
       );
     }
     for (final diff in toolCall.diffs) {
-      children.add(AcpDiffView(diff: diff));
+      children.add(AcpDiffView(diff: diff, embedded: true));
     }
     if (toolCall.resources.isNotEmpty) {
       final actions = AcpResourceActions.maybeOf(context);
@@ -726,6 +1219,67 @@ bool _looksLikeRichToolOutput(String value) {
       _tableLine.hasMatch(text);
 }
 
+class _StructuredFailureOutputSection extends StatelessWidget {
+  const _StructuredFailureOutputSection({
+    required this.output,
+    required this.isStructured,
+    this.onTapLink,
+  });
+
+  final String output;
+  final bool isStructured;
+  final MarkdownTapLinkCallback? onTapLink;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
+    final mono = AcpChatTypography.monoStyleOf(context);
+    final errorColor = legibleDiffColor(
+      scheme.error,
+      background: surfaces.body,
+      ink: scheme.onSurface,
+    );
+    final richOutput = !isStructured && _looksLikeRichToolOutput(output);
+    return ColoredBox(
+      color: surfaces.body,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxHeight: 240),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          child: richOutput
+              ? _RichToolResult(markdown: output, onTapLink: onTapLink)
+              : Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(top: 1),
+                      child: Icon(
+                        Icons.error_outline,
+                        size: 14,
+                        color: errorColor,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: AcpPathText(
+                        text: output,
+                        onTapPath: acpPathTapHandler(onTapLink),
+                        style: mono.copyWith(
+                          fontSize: 11.5,
+                          height: 1.4,
+                          color: errorColor,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+        ),
+      ),
+    );
+  }
+}
+
 class _RichToolResult extends StatelessWidget {
   const _RichToolResult({required this.markdown, this.onTapLink});
 
@@ -734,6 +1288,7 @@ class _RichToolResult extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final surfaces = AcpToolSurfaces.of(context);
     final imageActions = AcpImageActions.maybeOf(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -742,7 +1297,7 @@ class _RichToolResult extends StatelessWidget {
         Text(
           'result',
           style: Theme.of(context).textTheme.labelSmall
-              ?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
+              ?.copyWith(color: surfaces.mutedText),
         ),
         const SizedBox(height: 2),
         AcpMarkdown(
@@ -846,22 +1401,15 @@ class _ToolPayloadStreamState extends State<_ToolPayloadStream> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: scheme.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(6),
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: AcpPathText(
-            text: _text,
-            onTapPath: acpPathTapHandler(widget.onTapLink),
-            style: AcpChatTypography.monoStyleOf(
-              context,
-            ).copyWith(fontSize: 11.5, color: scheme.onSurface, height: 1.35),
-          ),
+    return Padding(
+      padding: const EdgeInsets.all(2),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: AcpPathText(
+          text: _text,
+          onTapPath: acpPathTapHandler(widget.onTapLink),
+          style: AcpChatTypography.monoStyleOf(context)
+              .copyWith(fontSize: 11.5, color: scheme.onSurface, height: 1.35),
         ),
       ),
     );
@@ -877,7 +1425,7 @@ class _LocationsSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
@@ -885,7 +1433,7 @@ class _LocationsSection extends StatelessWidget {
         Text(
           locations.length == 1 ? 'Location' : 'Locations',
           style: theme.textTheme.labelSmall?.copyWith(
-            color: scheme.onSurfaceVariant,
+            color: surfaces.mutedText,
           ),
         ),
         const SizedBox(height: FluttyTheme.spacingXs),
@@ -905,40 +1453,40 @@ class _LocationRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final line = location.line;
-    final label = line != null ? '${location.path}:$line' : location.path;
-    final onOpen = this.onOpen;
-    final content = Padding(
-      padding: const EdgeInsets.symmetric(vertical: 2),
-      child: Row(
-        children: [
-          Icon(Icons.chevron_right, size: 14, color: scheme.onSurfaceVariant),
-          Expanded(
-            child: Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: AcpChatTypography.monoStyleOf(context).copyWith(
-                fontSize: 12,
-                color: onOpen != null ? scheme.primary : scheme.onSurface,
-                decoration: onOpen != null ? TextDecoration.underline : null,
-                decorationColor: scheme.primary,
+    final surfaces = AcpToolSurfaces.of(context);
+    final linkColor = legibleDiffColor(
+      scheme.primary,
+      background: surfaces.subHeader,
+      ink: scheme.onSurface,
+    );
+    final label = location.line == null
+        ? location.path
+        : '${location.path}:${location.line}';
+    return InkWell(
+      onTap: onOpen == null ? null : () => onOpen!(location),
+      borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
+        child: Row(
+          children: [
+            Icon(Icons.description_outlined, size: 14, color: linkColor),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: AcpChatTypography.monoStyleOf(context).copyWith(
+                  fontSize: 12,
+                  color: onOpen == null ? scheme.onSurface : linkColor,
+                  decoration: onOpen == null ? null : TextDecoration.underline,
+                  decorationColor: linkColor,
+                ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
-    );
-    return Semantics(
-      button: onOpen != null,
-      label: 'Location $label',
-      child: onOpen == null
-          ? content
-          : InkWell(
-              onTap: () => onOpen(location),
-              borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-              child: content,
-            ),
     );
   }
 }

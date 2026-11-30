@@ -1,10 +1,10 @@
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../app/theme.dart';
 import '../../domain/models/acp_terminal_display.dart';
 import 'acp_chat_typography.dart';
-import 'cursor_block.dart';
+import 'acp_live_terminal_pane.dart';
+import 'acp_tool_chrome.dart' show AcpToolSurfaces;
 
 /// Resolves the live display of a client-run terminal by its ACP id.
 typedef AcpTerminalDisplayResolver =
@@ -108,25 +108,36 @@ String acpPlainTerminalText(String raw) {
   return lines.join('\n');
 }
 
-/// Shows a client-run terminal's command, live output, and exit status.
+/// Shows a client-run terminal's command, live ANSI-colored output, and exit
+/// status.
 ///
-/// Renders nothing until the terminal is known to this client, so a tool
-/// replayed from an earlier app run keeps its other details only.
+/// Renders an informational notice when the terminal is unknown to this client
+/// (for example after reconnecting from an earlier app run).
 class AcpTerminalOutputView extends StatefulWidget {
   /// Creates a terminal output view.
-  const AcpTerminalOutputView({required this.display, super.key});
+  const AcpTerminalOutputView({
+    required this.display,
+    this.embedded = false,
+    this.onTapPath,
+    super.key,
+  });
 
   /// The live display to render.
   final ValueListenable<AcpTerminalDisplay?> display;
+
+  /// Whether this view is embedded inside a tool card surface without an outer
+  /// card border.
+  final bool embedded;
+
+  /// Optional callback when a detected remote file path in the output is
+  /// tapped.
+  final ValueChanged<String>? onTapPath;
 
   @override
   State<AcpTerminalOutputView> createState() => _AcpTerminalOutputViewState();
 }
 
 class _AcpTerminalOutputViewState extends State<AcpTerminalOutputView> {
-  final _scroll = ScrollController();
-  var _followTail = true;
-
   @override
   void initState() {
     super.initState();
@@ -145,175 +156,62 @@ class _AcpTerminalOutputViewState extends State<AcpTerminalOutputView> {
   @override
   void dispose() {
     widget.display.removeListener(_onDisplayChanged);
-    _scroll.dispose();
     super.dispose();
   }
 
   void _onDisplayChanged() {
-    if (!mounted) return;
-    setState(() {});
-    if (_followTail) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || !_scroll.hasClients) return;
-        _scroll.jumpTo(_scroll.position.maxScrollExtent);
-      });
-    }
-  }
-
-  bool _onScroll(ScrollNotification notification) {
-    if (notification is UserScrollNotification ||
-        notification is ScrollEndNotification) {
-      final metrics = notification.metrics;
-      _followTail = metrics.pixels >= metrics.maxScrollExtent - 8;
-    }
-    return false;
-  }
-
-  /// Exit state as an icon and mono label, or `null` while it runs: the live
-  /// cursor already says that.
-  ({IconData icon, String label, bool failed})? _exitStatus(
-    AcpTerminalDisplay display,
-  ) {
-    if (!display.exited) {
-      return display.released
-          ? (icon: Icons.stop_circle_outlined, label: 'stopped', failed: false)
-          : null;
-    }
-    final signal = display.signal;
-    if (signal != null && signal.isNotEmpty) {
-      return (
-        icon: Icons.cancel_outlined,
-        label: 'signal $signal',
-        failed: true,
-      );
-    }
-    final code = display.exitCode;
-    if (code == null) {
-      return (icon: Icons.stop_circle_outlined, label: 'exited', failed: false);
-    }
-    return code == 0
-        ? (icon: Icons.check_rounded, label: 'exit 0', failed: false)
-        : (icon: Icons.error_outline, label: 'exit $code', failed: true);
+    if (mounted) setState(() {});
   }
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final mono = AcpChatTypography.monoStyleOf(context);
     final display = widget.display.value;
     if (display == null) {
       // A terminal from before the app reconnected: say so instead of
       // expanding onto nothing.
-      return Row(
-        children: [
-          Icon(
-            Icons.terminal_rounded,
-            size: 14,
-            color: scheme.onSurfaceVariant,
-          ),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Text(
-              'Terminal output is no longer available',
-              style: mono.copyWith(
-                fontSize: 11.5,
-                color: scheme.onSurfaceVariant,
+      final notice = Padding(
+        padding: widget.embedded
+            ? const EdgeInsets.symmetric(horizontal: 10, vertical: 8)
+            : EdgeInsets.zero,
+        child: Row(
+          children: [
+            Icon(Icons.terminal_rounded, size: 14, color: surfaces.mutedText),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                'Terminal output is no longer available',
+                style: mono.copyWith(fontSize: 11.5, color: surfaces.mutedText),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       );
+      return widget.embedded
+          ? ColoredBox(color: surfaces.body, child: notice)
+          : notice;
     }
-    final output = acpPlainTerminalText(display.output).trimRight();
     final running = !display.exited && !display.released;
-    final exit = _exitStatus(display);
-    final exitColor = exit != null && exit.failed
-        ? scheme.error
-        : scheme.onSurfaceVariant;
-    final outputStyle = mono.copyWith(
-      fontSize: 11.5,
-      height: 1.35,
-      color: scheme.onSurface,
+    final exit = AcpTerminalExitBadge.resolve(
+      running: running,
+      exited: display.exited,
+      exitCode: display.exited ? display.exitCode : null,
+      signal: display.exited ? display.signal : null,
+      released: display.released,
     );
     return Semantics(
       container: true,
-      label: 'Terminal output, ${exit?.label ?? 'running'}',
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: scheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-          border: Border.all(color: scheme.outlineVariant),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.all(6),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(
-                    child: Text(
-                      '\$ ${display.command}',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: outputStyle.copyWith(fontWeight: FontWeight.w600),
-                    ),
-                  ),
-                  if (exit != null) ...[
-                    const SizedBox(width: FluttyTheme.spacingSm),
-                    Padding(
-                      padding: const EdgeInsets.only(top: 1),
-                      child: Icon(exit.icon, size: 13, color: exitColor),
-                    ),
-                    const SizedBox(width: 3),
-                    Text(
-                      exit.label,
-                      style: mono.copyWith(fontSize: 11, color: exitColor),
-                    ),
-                  ],
-                ],
-              ),
-              if (output.isNotEmpty || running) ...[
-                const SizedBox(height: 4),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxHeight: 240),
-                  child: NotificationListener<ScrollNotification>(
-                    onNotification: _onScroll,
-                    child: SingleChildScrollView(
-                      controller: _scroll,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (output.isNotEmpty)
-                            SingleChildScrollView(
-                              scrollDirection: Axis.horizontal,
-                              child: SelectableText(
-                                display.truncated ? '…\n$output' : output,
-                                style: outputStyle,
-                              ),
-                            ),
-                          // A live command parks the cursor on the next line,
-                          // the way the shell it runs in would.
-                          if (running)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 2),
-                              child: CursorBlock(
-                                color: scheme.onSurfaceVariant,
-                                size: 11.5,
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
+      label:
+          'Terminal output, ${exit?.label ?? (running ? 'running' : 'exited')}',
+      child: AcpLiveTerminalPane(
+        command: display.command,
+        stdout: display.output,
+        running: running,
+        truncated: display.truncated,
+        exitBadge: exit,
+        embedded: widget.embedded,
+        onTapPath: widget.onTapPath,
       ),
     );
   }

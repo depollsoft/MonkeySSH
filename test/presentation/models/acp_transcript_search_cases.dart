@@ -152,6 +152,54 @@ void registerAcpTranscriptSearchTests() {
       expect(result.capped, isTrue);
     });
 
+    test('searches tool call subject and command presentation output', () {
+      final entries = <AcpTimelineEntry>[
+        AcpToolCallEntry(
+          id: 'tool-stream',
+          toolCall: AcpToolCall(
+            id: 'cmd-1',
+            title: 'Run shell',
+            subject: 'cargo test --workspace',
+            presentation: const AcpCommandToolPresentation(
+              command: 'cargo test --workspace',
+              streamedOutput: 'compiling alpha_crate\n',
+              stderr: 'warning: beta_unused',
+            ),
+          ),
+        ),
+      ];
+      expect(searchAcpTranscript(entries, 'alpha_crate').matches, hasLength(1));
+      expect(searchAcpTranscript(entries, 'beta_unused').matches, hasLength(1));
+      expect(searchAcpTranscript(entries, 'cargo test').matches, hasLength(1));
+    });
+
+    test(
+      'deduplicates identical rawOutput and command presentation fields',
+      () {
+        final entries = <AcpTimelineEntry>[
+          AcpToolCallEntry(
+            id: 'tool-dedupe',
+            toolCall: AcpToolCall(
+              id: 'cmd-dedupe',
+              title: 'Run tests',
+              subject: 'dart test',
+              rawOutput: 'unique_marker_42\n',
+              presentation: const AcpCommandToolPresentation(
+                command: 'dart test',
+                streamedOutput: 'unique_marker_42\n',
+                stdout: 'unique_marker_42',
+              ),
+            ),
+          ),
+        ];
+        expect(
+          searchAcpTranscript(entries, 'unique_marker_42').matches,
+          hasLength(1),
+        );
+        expect(searchAcpTranscript(entries, 'dart test').matches, hasLength(1));
+      },
+    );
+
     test('finds a phrase split across virtual segments', () {
       final entries = [
         AcpUserPromptEntry(
@@ -267,6 +315,25 @@ void registerAcpTranscriptSearchTests() {
 
     test('ignores blank queries', () {
       expect(searchAcpTranscript(_transcript(), '   ').matches, isEmpty);
+    });
+
+    test('searches tool call reasons', () {
+      final entries = <AcpTimelineEntry>[
+        AcpToolCallEntry(
+          id: 'tool-reason',
+          toolCall: AcpToolCall(
+            id: 'tool-reason',
+            title: 'Run tests',
+            subject: 'flutter test',
+            reason: 'Verify OAuth PKCE refresh handling',
+            status: AcpToolStatus.completed,
+          ),
+        ),
+      ];
+      final result = searchAcpTranscript(entries, 'pkce refresh');
+      expect(result.matches, hasLength(1));
+      expect(result.matches.single.source, AcpTranscriptMatchSource.tool);
+      expect(result.matches.single.entryId, 'tool-reason');
     });
   });
 

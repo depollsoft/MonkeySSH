@@ -1,0 +1,480 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../../domain/models/terminal_theme.dart'
+    show contrastRatio, legibleColor;
+import 'acp_chat_typography.dart';
+import 'acp_diff.dart' show legibleDiffColor;
+import 'cursor_block.dart';
+
+/// Resolved tonal ladder for ACP tool cards and their expanded detail bodies.
+///
+/// Guarantees crisp separation from the chat canvas (`scaffoldBackgroundColor`)
+/// and a clear header-to-body hierarchy across MonkeySSH's dark theme, light
+/// theme, and terminal-driven palettes without nested card borders or dark
+/// drop shadows.
+@immutable
+final class AcpToolSurfaces {
+  /// Creates a resolved tool surface palette.
+  const AcpToolSurfaces({
+    required this.header,
+    required this.subHeader,
+    required this.body,
+    required this.border,
+    required this.divider,
+    required this.rowDivider,
+    required this.pillBackground,
+    required this.mutedText,
+  });
+
+  /// Resolves the tool surface ladder from the ambient [Theme].
+  factory AcpToolSurfaces.of(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final canvas = theme.scaffoldBackgroundColor;
+    final card = scheme.surfaceContainerHighest;
+    final outline = scheme.outline;
+    final onSurface = scheme.onSurface;
+
+    final Color header;
+    final Color subHeader;
+    final Color body;
+    final Color border;
+    final Color divider;
+    final Color rowDivider;
+    final Color pillBackground;
+
+    if (isDark) {
+      // Keep the theme's cool-slate hue by stepping along card -> outline so
+      // both the expanded body and card header sit cleanly above the canvas.
+      body = contrastRatio(card, canvas) >= 1.12
+          ? card
+          : Color.lerp(canvas, outline, 0.55)!;
+      header = Color.lerp(body, outline, 0.52)!;
+      subHeader = Color.lerp(body, outline, 0.26)!;
+      border = Color.lerp(outline, onSurface, 0.11)!;
+      divider = Color.lerp(outline, onSurface, 0.04)!;
+      rowDivider = divider.withValues(alpha: 0.72);
+      pillBackground = onSurface.withValues(alpha: 0.09);
+    } else {
+      // Crisp elevated card header over the pale canvas, paired with a clearly
+      // shaded cool-slate expanded body well so expanded boxes never blend into
+      // the chat canvas.
+      header = card;
+      var shadedBody = Color.lerp(canvas, outline, 0.78)!;
+      if (contrastRatio(shadedBody, canvas) < 1.10) {
+        shadedBody = Color.lerp(shadedBody, onSurface, 0.035)!;
+      }
+      body = shadedBody;
+      subHeader = Color.lerp(header, body, 0.42)!;
+      border = Color.lerp(outline, onSurface, 0.17)!;
+      divider = Color.lerp(outline, onSurface, 0.09)!;
+      rowDivider = divider.withValues(alpha: 0.8);
+      pillBackground = onSurface.withValues(alpha: 0.075);
+    }
+
+    final rawMuted =
+        theme.textTheme.bodySmall?.color ?? scheme.onSurfaceVariant;
+    final mutedOnHeader = legibleDiffColor(
+      rawMuted,
+      background: header,
+      ink: onSurface,
+    );
+    final mutedText = legibleDiffColor(
+      mutedOnHeader,
+      background: body,
+      ink: onSurface,
+    );
+
+    return AcpToolSurfaces(
+      header: header,
+      subHeader: subHeader,
+      body: body,
+      border: border,
+      divider: divider,
+      rowDivider: rowDivider,
+      pillBackground: pillBackground,
+      mutedText: mutedText,
+    );
+  }
+
+  /// Outer card container, collapsed row, and top header surface.
+  final Color header;
+
+  /// Secondary chrome bar inside an expanded card (file bar, command bar,
+  /// search query bar, progress bar, structured inputs, footers).
+  final Color subHeader;
+
+  /// Expanded detail body surface (terminal output, diff lines, syntax code,
+  /// search matches, fetch preview, batch rows, structured output).
+  final Color body;
+
+  /// Crisp 1px outer card hairline border.
+  final Color border;
+
+  /// Crisp 1px internal hairline divider between card sections.
+  final Color divider;
+
+  /// Subtle 1px divider between repeated rows inside [body].
+  final Color rowDivider;
+
+  /// Default subtle neutral fill for metadata pills.
+  final Color pillBackground;
+
+  /// Secondary label color guaranteed WCAG AA (>= 4.5:1) on both [header] and
+  /// [body].
+  final Color mutedText;
+}
+
+/// Formats a tool-call duration in a compact, terminal-native mono string.
+///
+/// Examples: `84ms`, `1.4s`, `18s`, `1m 04s`. Negative durations clamp to `0ms`.
+String formatAcpToolDuration(Duration duration) {
+  final ms = duration.inMilliseconds;
+  if (ms <= 0) return '0ms';
+  if (ms < 1000) return '${ms}ms';
+  if (ms < 10000) {
+    final tenths = ms ~/ 100;
+    return '${tenths ~/ 10}.${tenths % 10}s';
+  }
+  final totalSeconds = ms ~/ 1000;
+  if (totalSeconds < 60) return '${totalSeconds}s';
+  final minutes = totalSeconds ~/ 60;
+  final seconds = totalSeconds % 60;
+  return '${minutes}m ${seconds.toString().padLeft(2, '0')}s';
+}
+
+/// Displays a tool call's elapsed or completed duration in JetBrains Mono.
+///
+/// While [active] is true and animations are enabled, a lightweight periodic
+/// timer ticks the elapsed clock (`1.4s`, `12s`). When reduced motion is active
+/// or the tool has completed, no timer runs.
+class AcpToolElapsedLabel extends StatefulWidget {
+  /// Creates an elapsed-duration label.
+  const AcpToolElapsedLabel({
+    required this.startedAt,
+    required this.active,
+    this.completedAt,
+    this.style,
+    this.now,
+    super.key,
+  });
+
+  /// Timestamp when the tool call started.
+  final DateTime startedAt;
+
+  /// Timestamp when the tool call finished, when known.
+  final DateTime? completedAt;
+
+  /// Whether the tool call is still active.
+  final bool active;
+
+  /// Optional text style override.
+  final TextStyle? style;
+
+  /// Optional clock override for deterministic tests.
+  final DateTime Function()? now;
+
+  @override
+  State<AcpToolElapsedLabel> createState() => _AcpToolElapsedLabelState();
+}
+
+class _AcpToolElapsedLabelState extends State<AcpToolElapsedLabel> {
+  Timer? _timer;
+
+  DateTime _currentTime() => (widget.now ?? DateTime.now)();
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncTimer();
+  }
+
+  @override
+  void didUpdateWidget(covariant AcpToolElapsedLabel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.active != widget.active ||
+        oldWidget.startedAt != widget.startedAt ||
+        oldWidget.completedAt != widget.completedAt) {
+      _syncTimer();
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  void _syncTimer() {
+    final reduceMotion =
+        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final shouldTick =
+        widget.active && widget.completedAt == null && !reduceMotion;
+    if (!shouldTick) {
+      _timer?.cancel();
+      _timer = null;
+      return;
+    }
+    _timer ??= Timer.periodic(const Duration(milliseconds: 250), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final end = widget.completedAt ?? _currentTime();
+    final elapsed = end.difference(widget.startedAt);
+    if (elapsed.isNegative && widget.completedAt != null) {
+      return const SizedBox.shrink();
+    }
+    final clamped = elapsed.isNegative ? Duration.zero : elapsed;
+    final mono = AcpChatTypography.monoStyleOf(context);
+    final scheme = Theme.of(context).colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
+    final activeColor = legibleColor(
+      scheme.primary,
+      background: surfaces.header,
+    );
+    return Text(
+      formatAcpToolDuration(clamped),
+      style:
+          widget.style ??
+          mono.copyWith(
+            fontSize: 10.5,
+            fontWeight: FontWeight.w500,
+            color: widget.active ? activeColor : surfaces.mutedText,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+    );
+  }
+}
+
+/// Compact mono metadata badge used inside tool headers (e.g. `exit 0`,
+/// `12 matches`, `L15–42`, `2/4`).
+class AcpToolMetaPill extends StatelessWidget {
+  /// Creates a metadata pill.
+  const AcpToolMetaPill({
+    required this.label,
+    this.icon,
+    this.foreground,
+    this.background,
+    super.key,
+  });
+
+  /// Short monospace label.
+  final String label;
+
+  /// Optional leading icon.
+  final IconData? icon;
+
+  /// Foreground color for icon and label. Defaults to the tool muted text tone.
+  final Color? foreground;
+
+  /// Optional subtle tonal fill.
+  final Color? background;
+
+  @override
+  Widget build(BuildContext context) {
+    final surfaces = AcpToolSurfaces.of(context);
+    final fg = foreground ?? surfaces.mutedText;
+    final bg = background ?? surfaces.pillBackground;
+    final mono = AcpChatTypography.monoStyleOf(context);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final labelText = Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: mono.copyWith(
+            fontSize: 10.5,
+            fontWeight: FontWeight.w600,
+            height: 1.2,
+            color: fg,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        );
+        return DecoratedBox(
+          decoration: BoxDecoration(
+            color: bg,
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (icon != null) ...[
+                  Icon(icon, size: 11.5, color: fg),
+                  const SizedBox(width: 3),
+                ],
+                if (constraints.hasBoundedWidth)
+                  Flexible(child: labelText)
+                else
+                  labelText,
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Displays compact `+N -M` line-change statistics in WCAG-AA legible mono.
+class AcpDiffStatBadge extends StatelessWidget {
+  /// Creates a diff stat badge.
+  const AcpDiffStatBadge({
+    required this.addedLines,
+    required this.removedLines,
+    this.surface,
+    this.fontSize = 10.5,
+    super.key,
+  });
+
+  /// Total lines added.
+  final int addedLines;
+
+  /// Total lines removed.
+  final int removedLines;
+
+  /// Background surface behind the badge, used for contrast enforcement.
+  final Color? surface;
+
+  /// Monospace font size.
+  final double fontSize;
+
+  @override
+  Widget build(BuildContext context) {
+    if (addedLines == 0 && removedLines == 0) {
+      return const SizedBox.shrink();
+    }
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final bg = surface ?? surfaces.header;
+    final rawAdd = isDark ? const Color(0xFF3FB950) : const Color(0xFF1A7F37);
+    final addColor = legibleDiffColor(
+      rawAdd,
+      background: bg,
+      ink: scheme.onSurface,
+    );
+    final removeColor = legibleDiffColor(
+      scheme.error,
+      background: bg,
+      ink: scheme.onSurface,
+    );
+    final mono = AcpChatTypography.monoStyleOf(context).copyWith(
+      fontSize: fontSize,
+      fontWeight: FontWeight.w600,
+      height: 1.2,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+
+    return Semantics(
+      label: '$addedLines additions, $removedLines deletions',
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (addedLines > 0)
+            Text('+$addedLines', style: mono.copyWith(color: addColor)),
+          if (addedLines > 0 && removedLines > 0) const SizedBox(width: 5),
+          if (removedLines > 0)
+            Text('-$removedLines', style: mono.copyWith(color: removeColor)),
+        ],
+      ),
+    );
+  }
+}
+
+/// Live activity placeholder shown while an active tool has not emitted
+/// output yet, using MonkeySSH's signature blinking [CursorBlock].
+class AcpToolLiveActivityRow extends StatelessWidget {
+  /// Creates a live activity row.
+  const AcpToolLiveActivityRow({required this.label, this.detail, super.key});
+
+  /// Contextual stage label (e.g. `Running command…`, `Searching…`).
+  final String label;
+
+  /// Optional secondary mono detail (e.g. target path or pattern).
+  final String? detail;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
+    final mono = AcpChatTypography.monoStyleOf(context);
+    final activeSignal = legibleColor(
+      scheme.primary,
+      background: surfaces.body,
+    );
+    return ColoredBox(
+      color: surfaces.body,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        child: Row(
+          children: [
+            CursorBlock(color: activeSignal, size: 11.5),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: surfaces.mutedText,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+            if (detail != null && detail!.isNotEmpty) ...[
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  detail!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: mono.copyWith(fontSize: 11, color: surfaces.mutedText),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Smooth disclosure transition (150ms ease-out) that honors reduced motion.
+class AcpToolExpandTransition extends StatelessWidget {
+  /// Creates an expand/collapse transition wrapper.
+  const AcpToolExpandTransition({
+    required this.expanded,
+    required this.child,
+    super.key,
+  });
+
+  /// Whether [child] is currently revealed.
+  final bool expanded;
+
+  /// Content revealed when [expanded] is true.
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final reduceMotion =
+        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final body = expanded ? child : const SizedBox(width: double.infinity);
+    if (reduceMotion) return body;
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 150),
+      alignment: Alignment.topCenter,
+      curve: Curves.easeOut,
+      child: body,
+    );
+  }
+}

@@ -1003,17 +1003,56 @@ void registerDomainModelsAcpTimelineTests() {
               AcpToolDiff(path: '/a.dart', oldText: 'x', newText: 'y'),
             ],
           ),
-          AcpToolCallUpdate(toolCallId: 't1', rawOutput: 'y' * (1024 * 1024)),
+          AcpToolCallUpdate(
+            toolCallId: 't1',
+            rawOutput: '${'y' * (1024 * 1024)}TAIL-MARKER',
+          ),
         ]);
         expect(timeline.overflowed, isTrue);
         final entry = timeline.entries.single as AcpToolCallEntry;
-        expect(entry.rawOutput, {'_truncated': true});
+        expect(entry.rawOutput, isA<String>());
+        expect(entry.rawOutput! as String, endsWith('TAIL-MARKER'));
         expect(entry.content.map((c) => c.runtimeType), [
           AcpToolContentBlock,
           AcpToolTerminal,
           AcpToolDiff,
         ]);
         expect(approximateTimelineEntryBytes(entry), lessThanOrEqualTo(4096));
+      });
+
+      test('preserves structured keys and tails when large map rawOutput overflows', () {
+        final builder = AcpTimelineBuilder(
+          limits: const AcpTimelineLimits(maxEntryBytes: 2048),
+        );
+        final timeline = _run(builder, [
+          AcpToolCallUpdate(
+            toolCallId: 't-structured',
+            isInitial: true,
+            title: 'Run tests',
+            rawInput: {
+              'command': 'flutter test',
+              'cwd': '/repo',
+              'extra': 'a' * 4096,
+            },
+            rawOutput: {
+              'exitCode': 1,
+              'stderr': 'FAIL: assertion error',
+              'stdout': '${'x' * 8192}\nEND-OF-OUTPUT',
+            },
+          ),
+        ]);
+        expect(timeline.overflowed, isTrue);
+        final entry = timeline.entries.single as AcpToolCallEntry;
+        expect(approximateTimelineEntryBytes(entry), lessThanOrEqualTo(2048));
+        final input = entry.rawInput! as Map<String, Object?>;
+        expect(input['command'], 'flutter test');
+        expect(input['cwd'], '/repo');
+        final output = entry.rawOutput! as Map<String, Object?>;
+        expect(output['exitCode'], 1);
+        expect(output['stderr'], 'FAIL: assertion error');
+        expect(output['stdout'], isA<String>());
+        expect(output['stdout']! as String, endsWith('END-OF-OUTPUT'));
+        expect(output['_truncated'], isTrue);
       });
 
       for (final field in ['path', 'meta', 'extensions', 'title', 'total']) {
@@ -1128,6 +1167,295 @@ void registerDomainModelsAcpTimelineTests() {
           expect(timeline.entries.clear, throwsUnsupportedError);
         },
       );
+    });
+
+    group('live tool streaming metadata and timestamps', () {
+      test('accumulates _meta.terminal_output chunks without overwriting and retains info/exit', () {
+        var now = DateTime.utc(2026, 1, 1, 12);
+        final builder = AcpTimelineBuilder(clock: () => now)
+          ..apply(
+            const AcpToolCallUpdate(
+              toolCallId: 'cmd-1',
+              isInitial: true,
+              title: 'Run tests',
+              toolKind: AcpToolKind.execute,
+              status: AcpToolStatus.inProgress,
+              meta: {
+                'terminal_info': {
+                  'terminal_id': 'term-42',
+                  'cwd': '/workspace/app',
+                },
+              },
+            ),
+          );
+
+        now = now.add(const Duration(milliseconds: 250));
+        builder.apply(
+          const AcpToolCallUpdate(
+            toolCallId: 'cmd-1',
+            status: AcpToolStatus.inProgress,
+            meta: {
+              'terminal_output': {'terminal_id': 'term-42', 'data': 'line 1\n'},
+            },
+          ),
+        );
+
+        now = now.add(const Duration(milliseconds: 400));
+        builder.apply(
+          const AcpToolCallUpdate(
+            toolCallId: 'cmd-1',
+            status: AcpToolStatus.inProgress,
+            meta: {
+              'terminal_output': {'terminal_id': 'term-42', 'data': 'line 2\n'},
+            },
+          ),
+        );
+
+        now = now.add(const Duration(seconds: 2));
+        final timeline = builder.apply(
+          const AcpToolCallUpdate(
+            toolCallId: 'cmd-1',
+            status: AcpToolStatus.completed,
+            meta: {
+              'terminal_exit': {
+                'terminal_id': 'term-42',
+                'exit_code': 0,
+                'signal': 'NONE',
+              },
+            },
+          ),
+        )!;
+
+        final entry = timeline.entries.single as AcpToolCallEntry;
+        expect(entry.streamedTerminalId, 'term-42');
+        expect(entry.streamedTerminalCwd, '/workspace/app');
+        expect(entry.streamedTerminalOutput, 'line 1\nline 2\n');
+        expect(entry.streamedTerminalOutputTruncated, isFalse);
+        expect(entry.streamedTerminalExitCode, 0);
+        expect(entry.streamedTerminalSignal, 'NONE');
+        expect(entry.hasLiveOutput, isTrue);
+        expect(entry.streamUpdateCount, 4);
+        expect(entry.meta.containsKey('terminal_output'), isFalse);
+        expect(entry.startedAt, DateTime.utc(2026, 1, 1, 12));
+        expect(entry.updatedAt, now);
+        expect(entry.completedAt, now);
+      });
+
+      test('clips oversized _meta.terminal_output to the bounded tail without splitting surrogates', () {
+        final builder = AcpTimelineBuilder(
+          limits: const AcpTimelineLimits(maxTotalBytes: 1024 * 1024),
+        );
+        final chunk1 = '🚀' * (kAcpToolStreamedOutputMaxChars ~/ 2);
+        const tail = '\nDONE-TAIL';
+        builder
+          ..apply(
+            AcpToolCallUpdate(
+              toolCallId: 'cmd-big',
+              isInitial: true,
+              status: AcpToolStatus.inProgress,
+              meta: {
+                'terminal_output': {'terminal_id': 't1', 'data': chunk1},
+              },
+            ),
+          )
+          ..apply(
+            const AcpToolCallUpdate(
+              toolCallId: 'cmd-big',
+              status: AcpToolStatus.inProgress,
+              meta: {
+                'terminal_output': {'terminal_id': 't1', 'data': tail},
+              },
+            ),
+          );
+
+        final entry = builder.snapshot().entries.single as AcpToolCallEntry;
+        expect(entry.streamedTerminalOutputTruncated, isTrue);
+        final output = entry.streamedTerminalOutput!;
+        expect(
+          output.length,
+          lessThanOrEqualTo(kAcpToolStreamedOutputMaxChars),
+        );
+        expect(output, endsWith(tail));
+        // Valid UTF-16: first code unit must not be an unpaired low surrogate.
+        final firstUnit = output.codeUnitAt(0);
+        expect(firstUnit >= 0xDC00 && firstUnit <= 0xDFFF, isFalse);
+      });
+
+      test('omits live timestamps during history replay and for single-frame completed calls', () {
+        final clockTime = DateTime.utc(2026, 2, 1, 8, 30);
+        final replayBuilder =
+            AcpTimelineBuilder(clock: () => clockTime, recordTimestamps: false)
+              ..apply(
+                const AcpToolCallUpdate(
+                  toolCallId: 'replayed',
+                  isInitial: true,
+                  status: AcpToolStatus.inProgress,
+                ),
+              )
+              ..apply(
+                const AcpToolCallUpdate(
+                  toolCallId: 'replayed',
+                  status: AcpToolStatus.completed,
+                ),
+              );
+        final replayed =
+            replayBuilder.snapshot().entries.single as AcpToolCallEntry;
+        expect(replayed.startedAt, isNull);
+        expect(replayed.updatedAt, isNull);
+        expect(replayed.completedAt, isNull);
+
+        // A live tool that arrives already completed in a single frame should
+        // not fabricate a fake 0.0s duration.
+        final liveBuilder = AcpTimelineBuilder(clock: () => clockTime)
+          ..apply(
+            const AcpToolCallUpdate(
+              toolCallId: 'single-frame',
+              isInitial: true,
+              status: AcpToolStatus.completed,
+            ),
+          );
+        final singleFrame =
+            liveBuilder.snapshot().entries.single as AcpToolCallEntry;
+        expect(singleFrame.startedAt, isNull);
+        expect(singleFrame.completedAt, isNull);
+        expect(singleFrame.updatedAt, clockTime);
+      });
+
+      test('parses, merges, and bounds top-level tool call reason fields', () {
+        final fromReason = AcpToolCallUpdate.fromJson(const {
+          'toolCallId': 'r1',
+          'title': 'Run tests',
+          'reason': '  Verify auth middleware changes  ',
+        }, isInitial: true);
+        expect(fromReason.reason, 'Verify auth middleware changes');
+
+        final fromJustification = AcpToolCallUpdate.fromJson(const {
+          'toolCallId': 'r2',
+          'justification': 'Install missing test dependency',
+        });
+        expect(fromJustification.reason, 'Install missing test dependency');
+
+        final fromExplanation = AcpToolCallUpdate.fromJson(const {
+          'toolCallId': 'r3',
+          'explanation': 'Inspect failing layout assertion',
+        });
+        expect(fromExplanation.reason, 'Inspect failing layout assertion');
+
+        final fromDescription = AcpToolCallUpdate.fromJson(const {
+          'toolCallId': 'r4',
+          'description': 'Check repository status',
+        });
+        expect(fromDescription.reason, 'Check repository status');
+
+        final builder = AcpTimelineBuilder()
+          ..apply(fromReason)
+          ..apply(
+            const AcpToolCallUpdate(
+              toolCallId: 'r1',
+              status: AcpToolStatus.completed,
+            ),
+          );
+        final merged = builder.snapshot().entries.single as AcpToolCallEntry;
+        expect(merged.reason, 'Verify auth middleware changes');
+
+        // Oversized reason is bounded when timeline entry limits trigger.
+        final boundedBuilder =
+            AcpTimelineBuilder(
+              limits: const AcpTimelineLimits(maxEntryBytes: 512),
+            )..apply(
+              AcpToolCallUpdate(
+                toolCallId: 'r-big',
+                isInitial: true,
+                title: 'Run',
+                reason: 'x' * 2000,
+              ),
+            );
+        final bounded = _expectBounded(boundedBuilder) as AcpToolCallEntry;
+        expect(bounded.reason, isNotNull);
+        expect(bounded.reason!.length, lessThan(2000));
+      });
+
+      test('omits oversized streamed terminal cwd, signal, and id instead of exceeding entry limits', () {
+        // A 1 MiB provider-controlled cwd must not survive the default 512 KiB
+        // entry limit.
+        const defaultLimits = AcpTimelineLimits();
+        final bigCwdBuilder = AcpTimelineBuilder()
+          ..apply(
+            AcpToolCallUpdate(
+              toolCallId: 'cmd-huge-cwd',
+              isInitial: true,
+              title: 'Run shell',
+              meta: {
+                'terminal_info': {
+                  'terminal_id': 'term-1',
+                  'cwd': '/${'a' * (1024 * 1024)}',
+                },
+              },
+            ),
+          );
+        final bigCwdTimeline = bigCwdBuilder.snapshot();
+        expect(bigCwdTimeline.overflowed, isTrue);
+        final bigCwdEntry = bigCwdTimeline.entries.single as AcpToolCallEntry;
+        expect(bigCwdEntry.streamedTerminalCwd, isNull);
+        expect(bigCwdEntry.streamedTerminalId, 'term-1');
+        expect(
+          approximateTimelineEntryBytes(bigCwdEntry),
+          lessThanOrEqualTo(defaultLimits.maxEntryBytes),
+        );
+
+        // Oversized signal and cwd under a tight synthetic budget are omitted
+        // while valid short metadata fitting the remaining budget is kept.
+        final tightBuilder =
+            AcpTimelineBuilder(
+              limits: const AcpTimelineLimits(
+                maxEntryBytes: 512,
+                maxTotalBytes: 512,
+              ),
+            )..apply(
+              AcpToolCallUpdate(
+                toolCallId: 'cmd-tight',
+                isInitial: true,
+                title: 'Run',
+                meta: {
+                  'terminal_info': {
+                    'terminal_id': 't' * 600,
+                    'cwd': '/${'b' * 600}',
+                  },
+                  'terminal_exit': {'signal': 'S' * 600, 'exit_code': 137},
+                },
+              ),
+            );
+        final tightEntry = _expectBounded(tightBuilder) as AcpToolCallEntry;
+        expect(tightEntry.streamedTerminalId, isNull);
+        expect(tightEntry.streamedTerminalCwd, isNull);
+        expect(tightEntry.streamedTerminalSignal, isNull);
+        expect(tightEntry.streamedTerminalExitCode, 137);
+
+        // Normal-sized cwd and signal that fit the remaining budget survive
+        // when only rawOutput triggers entry bounding.
+        final fitBuilder =
+            AcpTimelineBuilder(
+              limits: const AcpTimelineLimits(maxEntryBytes: 512),
+            )..apply(
+              AcpToolCallUpdate(
+                toolCallId: 'cmd-fit',
+                isInitial: true,
+                title: 'Run',
+                rawOutput: 'x' * 2048,
+                meta: const {
+                  'terminal_info': {
+                    'terminal_id': 'term-ok',
+                    'cwd': '/workspace/app',
+                  },
+                  'terminal_exit': {'signal': 'SIGTERM'},
+                },
+              ),
+            );
+        final fitEntry = _expectBounded(fitBuilder) as AcpToolCallEntry;
+        expect(fitEntry.streamedTerminalId, 'term-ok');
+        expect(fitEntry.streamedTerminalCwd, '/workspace/app');
+        expect(fitEntry.streamedTerminalSignal, 'SIGTERM');
+      });
     });
   });
 }

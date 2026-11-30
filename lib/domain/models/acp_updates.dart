@@ -486,6 +486,7 @@ final class AcpToolCallUpdate extends AcpSessionUpdate {
     this.isInitial = false,
     this.title,
     this.name,
+    this.reason,
     this.toolKind,
     this.status,
     this.content,
@@ -503,11 +504,25 @@ final class AcpToolCallUpdate extends AcpSessionUpdate {
   }) {
     final toolKind = AcpJson.string(json, 'kind');
     final status = AcpJson.string(json, 'status');
+    String? reason;
+    for (final key in const [
+      'reason',
+      'explanation',
+      'justification',
+      'description',
+    ]) {
+      final candidate = AcpJson.string(json, key)?.trim();
+      if (candidate != null && candidate.isNotEmpty) {
+        reason = candidate;
+        break;
+      }
+    }
     return AcpToolCallUpdate(
       toolCallId: AcpJson.identifier(json, 'toolCallId') ?? '',
       isInitial: isInitial,
       title: AcpJson.string(json, 'title'),
       name: AcpJson.string(json, 'name'),
+      reason: reason,
       toolKind: toolKind == null ? null : AcpToolKind(toolKind),
       status: status == null ? null : AcpToolStatus(status),
       content: json['content'] is List
@@ -524,6 +539,10 @@ final class AcpToolCallUpdate extends AcpSessionUpdate {
         'toolCallId',
         'title',
         'name',
+        'reason',
+        'explanation',
+        'justification',
+        'description',
         'kind',
         'status',
         'content',
@@ -548,6 +567,10 @@ final class AcpToolCallUpdate extends AcpSessionUpdate {
 
   /// Optional machine-readable tool name, such as `Bash`.
   final String? name;
+
+  /// Optional host-provided human-readable reason or intent for this tool call
+  /// (never logged).
+  final String? reason;
 
   /// Optional tool kind replacement.
   final AcpToolKind? toolKind;

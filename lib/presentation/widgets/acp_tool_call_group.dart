@@ -11,6 +11,7 @@ import 'acp_diff.dart' show legibleDiffColor;
 import 'acp_terminal_output.dart';
 import 'acp_tool_call.dart';
 import 'acp_tool_call_summary.dart';
+import 'acp_tool_chrome.dart';
 import 'cursor_block.dart';
 
 const int _kToolGroupPageSize = 20;
@@ -99,7 +100,7 @@ class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
   }
 
   Widget _leadingIndicator(
-    ColorScheme scheme,
+    AcpToolSurfaces surfaces,
     AcpToolGroupSummary summary, {
     required bool hasExpandedLiveTerminal,
     required Color primaryText,
@@ -109,37 +110,30 @@ class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
       if (hasExpandedLiveTerminal) {
         return Icon(Icons.sync, size: 14, color: primaryText);
       }
-      return CursorBlock(size: 11, color: scheme.primary);
+      return CursorBlock(size: 11, color: primaryText);
     }
     if (summary.isPending) {
-      return Icon(Icons.schedule, size: 15, color: scheme.onSurfaceVariant);
+      return Icon(Icons.schedule, size: 15, color: surfaces.mutedText);
     }
     if (summary.hasFailures) {
       return Icon(Icons.error_outline, size: 15, color: errorText);
     }
     if (summary.allCancelled) {
-      return Icon(
-        Icons.cancel_outlined,
-        size: 15,
-        color: scheme.onSurfaceVariant,
-      );
+      return Icon(Icons.cancel_outlined, size: 15, color: surfaces.mutedText);
     }
-    return Icon(Icons.check_rounded, size: 15, color: scheme.onSurfaceVariant);
+    return Icon(Icons.check_rounded, size: 15, color: surfaces.mutedText);
   }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final monoStyle = AcpChatTypography.monoStyleOf(context);
     final summary = _summary;
     final reduceMotion =
         MediaQuery.maybeOf(context)?.disableAnimations ?? false;
     final active = summary.activeCall;
-    final surfaceBackground = Color.lerp(
-      scheme.surface,
-      scheme.surfaceContainerHighest,
-      0.35,
-    )!;
+    final surfaceBackground = surfaces.header;
     final primaryText = legibleDiffColor(
       scheme.primary,
       background: surfaceBackground,
@@ -168,282 +162,287 @@ class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
         borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
         border: Border.all(
           color: summary.hasFailures && !summary.isActive
-              ? scheme.error.withValues(alpha: 0.45)
-              : scheme.outlineVariant,
+              ? scheme.error.withValues(alpha: 0.65)
+              : summary.isRunning
+              ? scheme.primary.withValues(alpha: 0.55)
+              : surfaces.border,
         ),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Semantics(
-            container: true,
-            button: true,
-            expanded: _expanded,
-            onTap: _toggleExpanded,
-            label: summary.semanticsLabel,
-            child: ExcludeSemantics(
-              child: InkWell(
-                key: const ValueKey('acp-tool-group-header'),
-                onTap: _toggleExpanded,
-                borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(minHeight: 44),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 6,
-                        ),
-                        child: LayoutBuilder(
-                          builder: (context, constraints) {
-                            final trailingMaxWidth =
-                                constraints.maxWidth.isFinite &&
-                                    constraints.maxWidth > 0
-                                ? constraints.maxWidth * 0.48
-                                : double.infinity;
-                            return Row(
-                              children: [
-                                SizedBox(
-                                  width: 16,
-                                  height: 16,
-                                  child: Center(
-                                    child: _leadingIndicator(
-                                      scheme,
-                                      summary,
-                                      hasExpandedLiveTerminal:
-                                          hasExpandedLiveTerminal,
-                                      primaryText: primaryText,
-                                      errorText: errorText,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Row(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.baseline,
-                                    textBaseline: TextBaseline.alphabetic,
-                                    children: [
-                                      Flexible(
-                                        flex: 2,
-                                        child: Text(
-                                          summary.headline,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          // No line height: an ellipsized line
-                                          // clips to its box, and one shorter
-                                          // than the font cuts off descenders.
-                                          style: monoStyle.copyWith(
-                                            color: scheme.onSurface,
-                                            fontSize: 12.5,
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
-                                      ),
-                                      if (summary.detail case final detail?)
-                                        Flexible(
-                                          flex: 3,
-                                          child: Text(
-                                            ' · $detail',
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: monoStyle.copyWith(
-                                              color: scheme.onSurfaceVariant,
-                                              fontSize: 11.5,
-                                              fontWeight: FontWeight.w400,
-                                            ),
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                                const SizedBox(width: 6),
-                                ConstrainedBox(
-                                  constraints: BoxConstraints(
-                                    maxWidth: trailingMaxWidth,
-                                  ),
-                                  child: FittedBox(
-                                    fit: BoxFit.scaleDown,
-                                    alignment: Alignment.centerRight,
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        if (summary.hasFailures) ...[
-                                          if (summary.isActive) ...[
-                                            Icon(
-                                              Icons.error_outline,
-                                              size: 13,
-                                              color: errorText,
-                                            ),
-                                            const SizedBox(width: 3),
-                                          ],
-                                          Text(
-                                            '${summary.failedCount} failed',
-                                            style: monoStyle.copyWith(
-                                              fontSize: 11,
-                                              fontWeight: FontWeight.w600,
-                                              color: errorText,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 6),
-                                        ],
-                                        if (summary.isRunning) ...[
-                                          Text(
-                                            '${summary.settledCount}/${summary.totalCount}',
-                                            style: monoStyle.copyWith(
-                                              fontSize: 11,
-                                              fontWeight: FontWeight.w600,
-                                              color: primaryText,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 4),
-                                        ] else if (summary.isPending) ...[
-                                          Text(
-                                            'pending',
-                                            style: monoStyle.copyWith(
-                                              fontSize: 11,
-                                              color: scheme.onSurfaceVariant,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 4),
-                                        ] else if (summary.allCancelled) ...[
-                                          Text(
-                                            'cancelled',
-                                            style: monoStyle.copyWith(
-                                              fontSize: 11,
-                                              color: scheme.onSurfaceVariant,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 4),
-                                        ] else if (summary.cancelledCount >
-                                            0) ...[
-                                          Text(
-                                            '${summary.cancelledCount} cancelled',
-                                            style: monoStyle.copyWith(
-                                              fontSize: 11,
-                                              color: scheme.onSurfaceVariant,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 4),
-                                        ] else if (summary.diffTally
-                                            case final tally?) ...[
-                                          Text(
-                                            tally,
-                                            style: monoStyle.copyWith(
-                                              fontSize: 11,
-                                              color: scheme.onSurfaceVariant,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 4),
-                                        ],
-                                        Icon(
-                                          _expanded
-                                              ? Icons.expand_less
-                                              : Icons.expand_more,
-                                          size: 18,
-                                          color: scheme.onSurfaceVariant,
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            );
-                          },
-                        ),
-                      ),
-                    ),
-                    if (!_expanded && active != null) ...[
-                      Divider(
-                        height: 1,
-                        thickness: 1,
-                        color: scheme.outlineVariant,
-                      ),
-                      _CollapsedLiveTicker(
-                        active: active,
-                        additionalActiveCount: summary.additionalActiveCount,
-                        isRunning: summary.isRunning,
-                        accentColor: primaryText,
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-          ),
-          _ToolGroupBody(
-            reduceMotion: reduceMotion,
-            child: _expanded
-                ? Column(
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm - 1),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Semantics(
+              container: true,
+              button: true,
+              expanded: _expanded,
+              onTap: _toggleExpanded,
+              label: summary.semanticsLabel,
+              child: ExcludeSemantics(
+                child: InkWell(
+                  key: const ValueKey('acp-tool-group-header'),
+                  onTap: _toggleExpanded,
+                  borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+                  child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      for (var index = 0; index < visibleCount; index++) ...[
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 44),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
+                          child: LayoutBuilder(
+                            builder: (context, constraints) {
+                              final trailingMaxWidth =
+                                  constraints.maxWidth.isFinite &&
+                                      constraints.maxWidth > 0
+                                  ? constraints.maxWidth * 0.48
+                                  : double.infinity;
+                              return Row(
+                                children: [
+                                  SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: Center(
+                                      child: _leadingIndicator(
+                                        surfaces,
+                                        summary,
+                                        hasExpandedLiveTerminal:
+                                            hasExpandedLiveTerminal,
+                                        primaryText: primaryText,
+                                        errorText: errorText,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Row(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.baseline,
+                                      textBaseline: TextBaseline.alphabetic,
+                                      children: [
+                                        Flexible(
+                                          flex: 2,
+                                          child: Text(
+                                            summary.headline,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            // No line height: an ellipsized line
+                                            // clips to its box, and one shorter
+                                            // than the font cuts off descenders.
+                                            style: monoStyle.copyWith(
+                                              color: scheme.onSurface,
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ),
+                                        if (summary.detail case final detail?)
+                                          Flexible(
+                                            flex: 3,
+                                            child: Text(
+                                              ' · $detail',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: monoStyle.copyWith(
+                                                color: surfaces.mutedText,
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w400,
+                                              ),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  ConstrainedBox(
+                                    constraints: BoxConstraints(
+                                      maxWidth: trailingMaxWidth,
+                                    ),
+                                    child: FittedBox(
+                                      fit: BoxFit.scaleDown,
+                                      alignment: Alignment.centerRight,
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          if (summary.hasFailures) ...[
+                                            if (summary.isActive) ...[
+                                              Icon(
+                                                Icons.error_outline,
+                                                size: 13,
+                                                color: errorText,
+                                              ),
+                                              const SizedBox(width: 3),
+                                            ],
+                                            Text(
+                                              '${summary.failedCount} failed',
+                                              style: monoStyle.copyWith(
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.w600,
+                                                color: errorText,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 6),
+                                          ],
+                                          if (summary.isRunning) ...[
+                                            Text(
+                                              '${summary.settledCount}/${summary.totalCount}',
+                                              style: monoStyle.copyWith(
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.w600,
+                                                color: primaryText,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 4),
+                                          ] else if (summary.isPending) ...[
+                                            Text(
+                                              'pending',
+                                              style: monoStyle.copyWith(
+                                                fontSize: 11,
+                                                color: surfaces.mutedText,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 4),
+                                          ] else if (summary.allCancelled) ...[
+                                            Text(
+                                              'cancelled',
+                                              style: monoStyle.copyWith(
+                                                fontSize: 11,
+                                                color: surfaces.mutedText,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 4),
+                                          ] else if (summary.cancelledCount >
+                                              0) ...[
+                                            Text(
+                                              '${summary.cancelledCount} cancelled',
+                                              style: monoStyle.copyWith(
+                                                fontSize: 11,
+                                                color: surfaces.mutedText,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 4),
+                                          ] else if (summary.diffTally
+                                              case final tally?) ...[
+                                            Text(
+                                              tally,
+                                              style: monoStyle.copyWith(
+                                                fontSize: 11,
+                                                color: surfaces.mutedText,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 4),
+                                          ],
+                                          Icon(
+                                            _expanded
+                                                ? Icons.expand_less
+                                                : Icons.expand_more,
+                                            size: 18,
+                                            color: surfaces.mutedText,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              );
+                            },
+                          ),
+                        ),
+                      ),
+                      if (!_expanded && active != null) ...[
                         Divider(
                           height: 1,
                           thickness: 1,
-                          color: scheme.outlineVariant,
+                          color: surfaces.divider,
                         ),
-                        AcpToolCallView(
-                          key: ValueKey(
-                            'group-tool-${widget.entries[index].id}',
-                          ),
-                          toolCall: widget.entries[index].toolCall,
-                          grouped: true,
-                          autoExpandWhenActive: false,
-                          revealToken:
-                              widget.revealEntryId == widget.entries[index].id
-                              ? widget.revealToken
-                              : null,
-                          onOpenLocation: widget.onOpenLocation,
-                          onTapLink: widget.onTapLink,
+                        _CollapsedLiveTicker(
+                          active: active,
+                          additionalActiveCount: summary.additionalActiveCount,
+                          isRunning: summary.isRunning,
+                          accentColor: primaryText,
                         ),
                       ],
-                      if (remainingCount > 0) ...[
-                        Divider(
-                          height: 1,
-                          thickness: 1,
-                          color: scheme.outlineVariant,
-                        ),
-                        InkWell(
-                          key: const ValueKey('acp-tool-group-show-more'),
-                          onTap: () => setState(
-                            () => _visibleLimit += _kToolGroupPageSize,
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            _ToolGroupBody(
+              reduceMotion: reduceMotion,
+              child: _expanded
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (var index = 0; index < visibleCount; index++) ...[
+                          Divider(
+                            height: 1,
+                            thickness: 1,
+                            color: surfaces.divider,
                           ),
-                          borderRadius: const BorderRadius.vertical(
-                            bottom: Radius.circular(FluttyTheme.radiusSm),
+                          AcpToolCallView(
+                            key: ValueKey(
+                              'group-tool-${widget.entries[index].id}',
+                            ),
+                            toolCall: widget.entries[index].toolCall,
+                            grouped: true,
+                            autoExpandWhenActive: false,
+                            revealToken:
+                                widget.revealEntryId == widget.entries[index].id
+                                ? widget.revealToken
+                                : null,
+                            onOpenLocation: widget.onOpenLocation,
+                            onTapLink: widget.onTapLink,
                           ),
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(minHeight: 44),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 8,
-                              ),
-                              child: Center(
-                                child: Text(
-                                  'Show ${math.min(_kToolGroupPageSize, remainingCount)} more '
-                                  '($remainingCount remaining)',
-                                  style: monoStyle.copyWith(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w500,
-                                    color: primaryText,
+                        ],
+                        if (remainingCount > 0) ...[
+                          Divider(
+                            height: 1,
+                            thickness: 1,
+                            color: surfaces.divider,
+                          ),
+                          InkWell(
+                            key: const ValueKey('acp-tool-group-show-more'),
+                            onTap: () => setState(
+                              () => _visibleLimit += _kToolGroupPageSize,
+                            ),
+                            borderRadius: const BorderRadius.vertical(
+                              bottom: Radius.circular(FluttyTheme.radiusSm),
+                            ),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(minHeight: 44),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 8,
+                                ),
+                                child: Center(
+                                  child: Text(
+                                    'Show ${math.min(_kToolGroupPageSize, remainingCount)} more '
+                                    '($remainingCount remaining)',
+                                    style: monoStyle.copyWith(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w500,
+                                      color: primaryText,
+                                    ),
                                   ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
+                        ],
                       ],
-                    ],
-                  )
-                : const SizedBox(width: double.infinity),
-          ),
-        ],
+                    )
+                  : const SizedBox(width: double.infinity),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -465,61 +464,65 @@ class _CollapsedLiveTicker extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final monoStyle = AcpChatTypography.monoStyleOf(context);
     final target = acpToolCallCompactTarget(active);
-    final tickerTint = isRunning ? accentColor : scheme.onSurfaceVariant;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      child: Row(
-        children: [
-          Icon(active.kind.icon, size: 13, color: tickerTint),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.baseline,
-              textBaseline: TextBaseline.alphabetic,
-              children: [
-                Flexible(
-                  flex: 2,
-                  child: Text(
-                    active.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: monoStyle.copyWith(
-                      color: scheme.onSurface,
-                      fontSize: 11.5,
-                    ),
-                  ),
-                ),
-                if (target != null)
+    final tickerTint = isRunning ? accentColor : surfaces.mutedText;
+    return ColoredBox(
+      color: surfaces.subHeader,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        child: Row(
+          children: [
+            Icon(active.kind.icon, size: 13, color: tickerTint),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.baseline,
+                textBaseline: TextBaseline.alphabetic,
+                children: [
                   Flexible(
-                    flex: 3,
+                    flex: 2,
                     child: Text(
-                      ' · $target',
+                      active.title,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: monoStyle.copyWith(
-                        color: scheme.onSurfaceVariant,
-                        fontSize: 11,
+                        color: scheme.onSurface,
+                        fontSize: 11.5,
                       ),
                     ),
                   ),
-              ],
-            ),
-          ),
-          if (additionalActiveCount > 0) ...[
-            const SizedBox(width: 6),
-            Flexible(
-              flex: 0,
-              child: Text(
-                '+$additionalActiveCount',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: monoStyle.copyWith(fontSize: 11, color: tickerTint),
+                  if (target != null)
+                    Flexible(
+                      flex: 3,
+                      child: Text(
+                        ' · $target',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: monoStyle.copyWith(
+                          color: surfaces.mutedText,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ),
+                ],
               ),
             ),
+            if (additionalActiveCount > 0) ...[
+              const SizedBox(width: 6),
+              Flexible(
+                flex: 0,
+                child: Text(
+                  '+$additionalActiveCount',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: monoStyle.copyWith(fontSize: 11, color: tickerTint),
+                ),
+              ),
+            ],
           ],
-        ],
+        ),
       ),
     );
   }

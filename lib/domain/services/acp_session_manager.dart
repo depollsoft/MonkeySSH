@@ -2584,7 +2584,7 @@ class _SessionController {
   bool _needsInitialHistory = false;
   final Duration _detachedTurnPollInterval;
 
-  AcpTimelineBuilder _timelineBuilder = AcpTimelineBuilder();
+  late AcpTimelineBuilder _timelineBuilder = AcpTimelineBuilder(clock: _clock);
   AcpTimelineBuilder? _loadingTimelineBuilder;
   final Queue<AcpSessionNotification> _pendingSessionUpdates =
       Queue<AcpSessionNotification>();
@@ -3372,6 +3372,7 @@ class _SessionController {
           entry.toolCallId: entry,
       };
       loadingTimeline = AcpTimelineBuilder(
+        clock: _clock,
         toolCallDefaults: {
           for (final request in _pendingPermissionRequests)
             acpScopedToolId(
@@ -3858,6 +3859,7 @@ class _SessionController {
     final targetAppliedCount = _sessionUpdatesEnqueued;
     final burst = Stopwatch()..start();
     var updateCount = 0;
+    var unpublishedCount = 0;
     var yieldCount = 0;
     _coalescingSessionUpdateNotifications = true;
     try {
@@ -3866,16 +3868,30 @@ class _SessionController {
           !_disposed) {
         final turn = Stopwatch()..start();
         var turnCount = 0;
+        var turnHadToolUpdate = false;
         do {
-          _applySessionUpdate(_pendingSessionUpdates.removeFirst());
+          final notification = _pendingSessionUpdates.removeFirst();
+          if (notification.update is AcpToolCallUpdate) {
+            turnHadToolUpdate = true;
+          }
+          _applySessionUpdate(notification);
           _sessionUpdatesApplied += 1;
           updateCount += 1;
+          unpublishedCount += 1;
           turnCount += 1;
         } while (_sessionUpdatesApplied < targetAppliedCount &&
             _pendingSessionUpdates.isNotEmpty &&
             turnCount < _sessionUpdateTurnMaxCount &&
             turn.elapsed < _sessionUpdateTurnTimeBudget);
         if (_sessionUpdatesApplied < targetAppliedCount) {
+          if (!_historyReplayPublicationHeld &&
+              !_disposed &&
+              turnHadToolUpdate) {
+            _state = _state.copyWith(timeline: _timelineBuilder.snapshot());
+            _managerNotificationPending = false;
+            unpublishedCount = 0;
+            _manager._onControllerChanged(this);
+          }
           yieldCount += 1;
           await Future<void>.delayed(Duration.zero);
         }
@@ -3886,7 +3902,7 @@ class _SessionController {
       // oldest history toward the newest message.
     } finally {
       _coalescingSessionUpdateNotifications = false;
-      if ((updateCount > 0 || _managerNotificationPending) && !_disposed) {
+      if ((unpublishedCount > 0 || _managerNotificationPending) && !_disposed) {
         if (_historyReplayPublicationHeld) {
           _managerNotificationPending = true;
         } else {
@@ -3972,6 +3988,8 @@ class _SessionController {
       update,
       childSessionId: _childScope(notification.sessionId),
       createSnapshot: false,
+      recordTimestamps:
+          !_historyReplayPublicationHeld && _loadingTimelineBuilder == null,
     );
     _update((s) {
       var next = s.copyWith(lastActivityAt: _clock());

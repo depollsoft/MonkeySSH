@@ -2698,9 +2698,14 @@ touch "$HOME/installed"
     final snapshot = timeline.snapshot();
     expect(snapshot.entries, hasLength(1));
     expect(snapshot.overflowed, isTrue);
-    expect((snapshot.entries.single as AcpToolCallEntry).rawOutput, {
-      '_truncated': true,
-    });
+    final toolEntry = snapshot.entries.single as AcpToolCallEntry;
+    expect(toolEntry.rawOutput, isA<String>());
+    expect(toolEntry.rawOutput! as String, startsWith('…'));
+    expect((toolEntry.rawOutput! as String).length, lessThan(text.length));
+    expect(
+      approximateTimelineEntryBytes(toolEntry),
+      lessThanOrEqualTo(const AcpTimelineLimits().maxEntryBytes),
+    );
     expect(transport.lastDeliveredSequence, 3);
     final acks = channel.writes
         .map(_decodeFrame)

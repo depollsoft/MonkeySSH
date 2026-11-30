@@ -6,6 +6,7 @@ import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show contrastRatio;
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
+import 'acp_tool_chrome.dart';
 
 /// Number of diff lines rendered before a show-more control is offered.
 ///
@@ -134,6 +135,10 @@ class AcpDiffView extends StatefulWidget {
     this.headerTrailing,
     this.semanticsLabel,
     this.bodyOnly = false,
+    this.embedded = false,
+    this.showHeader = true,
+    this.showStats = true,
+    this.onTapPath,
   });
 
   /// The diff to render.
@@ -158,6 +163,19 @@ class AcpDiffView extends StatefulWidget {
   /// deletion rather than a `---` file header.
   final bool bodyOnly;
 
+  /// Whether this diff sits inside an enclosing card surface, omitting the
+  /// outer card border to prevent nested cards.
+  final bool embedded;
+
+  /// Whether to render the path header bar above the diff lines.
+  final bool showHeader;
+
+  /// Whether to show `+N -M` line change statistics in the header bar.
+  final bool showStats;
+
+  /// Optional callback when the diff's file path header is tapped.
+  final ValueChanged<String>? onTapPath;
+
   @override
   State<AcpDiffView> createState() => _AcpDiffViewState();
 }
@@ -165,6 +183,8 @@ class AcpDiffView extends StatefulWidget {
 class _AcpDiffViewState extends State<AcpDiffView> {
   late List<String> _lines;
   late List<_DiffLineKind> _kinds;
+  late int _addedLines;
+  late int _removedLines;
   late int _visibleCount;
   late bool _sourceTruncated;
 
@@ -194,6 +214,17 @@ class _AcpDiffViewState extends State<AcpDiffView> {
     final bounded = _sourceTruncated ? source.substring(0, maxChars) : source;
     _lines = bounded.split('\n');
     _kinds = _classifyDiffLines(_lines, bodyOnly: widget.bodyOnly);
+    var added = 0;
+    var removed = 0;
+    for (final kind in _kinds) {
+      if (kind == _DiffLineKind.addition) {
+        added++;
+      } else if (kind == _DiffLineKind.deletion) {
+        removed++;
+      }
+    }
+    _addedLines = added;
+    _removedLines = removed;
     _visibleCount = _initialCount;
   }
 
@@ -213,21 +244,29 @@ class _AcpDiffViewState extends State<AcpDiffView> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     final isDark = theme.brightness == Brightness.dark;
+    final headerBg = widget.embedded ? surfaces.subHeader : surfaces.header;
+    final diffBodySurface = surfaces.body;
     final additionColor = isDark
         ? const Color(0xFF3FB950)
         : const Color(0xFF1A7F37);
     final deletionColor = scheme.error;
-    final additionTint = additionColor.withValues(alpha: 0.14);
-    final deletionTint = deletionColor.withValues(alpha: 0.14);
+    final additionTint = additionColor.withValues(alpha: isDark ? 0.16 : 0.14);
+    final deletionTint = deletionColor.withValues(alpha: isDark ? 0.16 : 0.14);
     final additionText = legibleDiffColor(
       additionColor,
-      background: Color.alphaBlend(additionTint, scheme.surface),
+      background: Color.alphaBlend(additionTint, diffBodySurface),
       ink: scheme.onSurface,
     );
     final deletionText = legibleDiffColor(
       deletionColor,
-      background: Color.alphaBlend(deletionTint, scheme.surface),
+      background: Color.alphaBlend(deletionTint, diffBodySurface),
+      ink: scheme.onSurface,
+    );
+    final hunkColor = legibleDiffColor(
+      scheme.primary,
+      background: diffBodySurface,
       ink: scheme.onSurface,
     );
     final monoBase = AcpChatTypography.monoStyleOf(context)
@@ -249,10 +288,10 @@ class _AcpDiffViewState extends State<AcpDiffView> {
           color = deletionText;
         case _DiffLineKind.hunk:
           background = null;
-          color = scheme.primary;
+          color = hunkColor;
         case _DiffLineKind.meta:
           background = null;
-          color = scheme.onSurfaceVariant;
+          color = surfaces.mutedText;
         case _DiffLineKind.context:
           background = null;
           color = scheme.onSurface;
@@ -282,83 +321,120 @@ class _AcpDiffViewState extends State<AcpDiffView> {
                   'first ${_lines.length} lines'
             : 'Diff for ${widget.diff.path}, ${_lines.length} lines');
     final headerTrailing = widget.headerTrailing;
+    final onTapPath = widget.onTapPath;
+    final headerLinkColor = legibleDiffColor(
+      scheme.primary,
+      background: headerBg,
+      ink: scheme.onSurface,
+    );
     // A header that shares its row with an action, such as a hunk header
     // with its function name, may wrap rather than lose that context.
-    final headerText = Text(
+    final rawHeaderText = Text(
       widget.diff.path,
       maxLines: headerTrailing == null ? 1 : 2,
       overflow: TextOverflow.ellipsis,
       style: AcpChatTypography.monoStyleOf(context).copyWith(
         fontSize: 12,
         fontWeight: FontWeight.w600,
-        color: scheme.onSurface,
+        color: onTapPath != null ? headerLinkColor : scheme.onSurface,
+        decoration: onTapPath != null ? TextDecoration.underline : null,
+        decorationColor: headerLinkColor,
       ),
+    );
+    final headerText = onTapPath == null
+        ? rawHeaderText
+        : InkWell(
+            onTap: () => onTapPath(widget.diff.path),
+            borderRadius: BorderRadius.circular(4),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: rawHeaderText,
+            ),
+          );
+    final showStats =
+        widget.showStats && (_addedLines > 0 || _removedLines > 0);
+
+    final contentColumn = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (widget.showHeader) ...[
+          Container(
+            width: double.infinity,
+            color: headerBg,
+            padding: EdgeInsets.symmetric(
+              horizontal: widget.embedded ? 10 : FluttyTheme.spacingSm,
+              vertical: headerTrailing == null ? 6 : 0,
+            ),
+            child: Row(
+              children: [
+                Expanded(child: headerText),
+                if (showStats) ...[
+                  const SizedBox(width: FluttyTheme.spacingSm),
+                  AcpDiffStatBadge(
+                    addedLines: _addedLines,
+                    removedLines: _removedLines,
+                    surface: headerBg,
+                  ),
+                ],
+                ?headerTrailing,
+              ],
+            ),
+          ),
+          Divider(height: 1, color: surfaces.divider),
+        ],
+        // Rows span at least the visible width so each line's tint
+        // reads as a full bar, and scroll sideways when a line is wider.
+        ColoredBox(
+          color: diffBodySurface,
+          child: LayoutBuilder(
+            builder: (context, constraints) => SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  minWidth: constraints.hasBoundedWidth
+                      ? constraints.maxWidth
+                      : 0,
+                ),
+                child: IntrinsicWidth(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    mainAxisSize: MainAxisSize.min,
+                    children: rows,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        if (_sourceTruncated) _DiffTruncationNotice(limit: _cappedChars),
+        if (truncated)
+          _DiffPagingFooter(
+            visible: visible,
+            total: _lines.length,
+            remaining: remaining,
+            onShowMore: remaining > 0 ? _showMore : null,
+            onShowLess: visible > _initialCount ? _showLess : null,
+          ),
+      ],
     );
 
     return Semantics(
       label: semanticsLabel,
       container: true,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-          border: Border.all(color: scheme.outline),
-        ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: double.infinity,
-                color: scheme.surfaceContainerHighest,
-                padding: EdgeInsets.symmetric(
-                  horizontal: FluttyTheme.spacingSm,
-                  vertical: headerTrailing == null ? 6 : 0,
-                ),
-                child: headerTrailing == null
-                    ? headerText
-                    : Row(
-                        children: [
-                          Expanded(child: headerText),
-                          headerTrailing,
-                        ],
-                      ),
+      child: widget.embedded
+          ? contentColumn
+          : DecoratedBox(
+              decoration: BoxDecoration(
+                color: diffBodySurface,
+                borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+                border: Border.all(color: surfaces.border),
               ),
-              // Rows span at least the visible width so each line's tint
-              // reads as a full bar, and scroll sideways when a line is wider.
-              LayoutBuilder(
-                builder: (context, constraints) => SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(
-                      minWidth: constraints.hasBoundedWidth
-                          ? constraints.maxWidth
-                          : 0,
-                    ),
-                    child: IntrinsicWidth(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        mainAxisSize: MainAxisSize.min,
-                        children: rows,
-                      ),
-                    ),
-                  ),
-                ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(FluttyTheme.radiusSm - 1),
+                child: contentColumn,
               ),
-              if (_sourceTruncated) _DiffTruncationNotice(limit: _cappedChars),
-              if (truncated)
-                _DiffPagingFooter(
-                  visible: visible,
-                  total: _lines.length,
-                  remaining: remaining,
-                  onShowMore: remaining > 0 ? _showMore : null,
-                  onShowLess: visible > _initialCount ? _showLess : null,
-                ),
-            ],
-          ),
-        ),
-      ),
+            ),
     );
   }
 }
@@ -372,30 +448,41 @@ class _DiffTruncationNotice extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
     return Semantics(
       label: 'Diff truncated because it exceeds $limit characters',
       container: true,
-      child: Container(
-        width: double.infinity,
-        color: scheme.surfaceContainerHighest,
-        padding: const EdgeInsets.symmetric(
-          horizontal: FluttyTheme.spacingSm,
-          vertical: FluttyTheme.spacingXs,
-        ),
-        child: Row(
-          children: [
-            Icon(Icons.warning_amber_rounded, size: 14, color: scheme.tertiary),
-            const SizedBox(width: FluttyTheme.spacingXs),
-            Expanded(
-              child: Text(
-                'Diff truncated (very large)',
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Divider(height: 1, color: surfaces.divider),
+          Container(
+            width: double.infinity,
+            color: surfaces.subHeader,
+            padding: const EdgeInsets.symmetric(
+              horizontal: FluttyTheme.spacingSm,
+              vertical: FluttyTheme.spacingXs,
             ),
-          ],
-        ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.warning_amber_rounded,
+                  size: 14,
+                  color: scheme.tertiary,
+                ),
+                const SizedBox(width: FluttyTheme.spacingXs),
+                Expanded(
+                  child: Text(
+                    'Diff truncated (very large)',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: surfaces.mutedText,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -419,33 +506,42 @@ class _DiffPagingFooter extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    return Container(
-      width: double.infinity,
-      color: scheme.surfaceContainerHighest,
-      padding: const EdgeInsets.symmetric(
-        horizontal: FluttyTheme.spacingSm,
-        vertical: FluttyTheme.spacingXs,
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Text(
-              'Showing $visible of $total lines',
-              style: theme.textTheme.labelSmall?.copyWith(
-                color: scheme.onSurfaceVariant,
-              ),
-            ),
+    final surfaces = AcpToolSurfaces.of(context);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Divider(height: 1, color: surfaces.divider),
+        Container(
+          width: double.infinity,
+          color: surfaces.subHeader,
+          padding: const EdgeInsets.symmetric(
+            horizontal: FluttyTheme.spacingSm,
+            vertical: FluttyTheme.spacingXs,
           ),
-          if (onShowLess != null)
-            TextButton(onPressed: onShowLess, child: const Text('Show less')),
-          if (onShowMore != null)
-            TextButton(
-              onPressed: onShowMore,
-              child: Text('Show more lines ($remaining remaining)'),
-            ),
-        ],
-      ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Showing $visible of $total lines',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: surfaces.mutedText,
+                  ),
+                ),
+              ),
+              if (onShowLess != null)
+                TextButton(
+                  onPressed: onShowLess,
+                  child: const Text('Show less'),
+                ),
+              if (onShowMore != null)
+                TextButton(
+                  onPressed: onShowMore,
+                  child: Text('Show more lines ($remaining remaining)'),
+                ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }

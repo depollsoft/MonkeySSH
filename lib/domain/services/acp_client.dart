@@ -134,6 +134,7 @@ final class AcpClient {
     AcpClientCapabilities capabilities = const AcpClientCapabilities(
       meta: <String, Object?>{
         'subagent-transcript': true,
+        'terminal_output': true,
         kMcpUiExtensionId: <String, Object?>{
           'mimeTypes': <String>[kMcpUiHtmlMimeType],
         },

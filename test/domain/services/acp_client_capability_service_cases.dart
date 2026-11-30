@@ -232,6 +232,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
             '_meta': {
               'subagent-transcript': true,
               'terminal-auth': true,
+              'terminal_output': true,
               'io.modelcontextprotocol/ui': {
                 'mimeTypes': ['text/html;profile=mcp-app'],
               },
@@ -1247,6 +1248,49 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
           expect(service.terminalDisplay('session-1', 'unknown').value, isNull);
         },
       );
+
+      test('publishes the first terminal chunk immediately and throttles rapid '
+          'follow-up chunks', () async {
+        transport.sendRequest('create-fast', 'terminal/create', {
+          'sessionId': 'session-1',
+          'command': 'echo',
+          'args': ['stream'],
+        });
+        await _settle();
+        final terminalId =
+            (transport.responseFor('create-fast')['result']!
+                    as Map)['terminalId']
+                as String;
+        final display = service.terminalDisplay('session-1', terminalId);
+        final snapshots = <String>[];
+        display.addListener(() {
+          final value = display.value;
+          if (value != null) snapshots.add(value.output);
+        });
+
+        final process = terminals.processes.single
+          ..addOutput(utf8.encode('first line\n'), utf8.encode('err 1\n'));
+        // Leading edge flushes via microtask without waiting for the 50 ms
+        // display throttle interval.
+        await pumpEventQueue(times: 4);
+        expect(display.value?.output, 'first line\nerr 1\n');
+        expect(snapshots, ['first line\nerr 1\n']);
+
+        // Subsequent rapid chunks within the throttle window coalesce into
+        // one trailing-edge update after ~50 ms.
+        process
+          ..addOutput(utf8.encode('second '), const <int>[])
+          ..addOutput(utf8.encode('line\n'), const <int>[]);
+        await pumpEventQueue(times: 4);
+        expect(display.value?.output, 'first line\nerr 1\n');
+
+        await Future<void>.delayed(const Duration(milliseconds: 90));
+        expect(display.value?.output, 'first line\nerr 1\nsecond line\n');
+        expect(snapshots, [
+          'first line\nerr 1\n',
+          'first line\nerr 1\nsecond line\n',
+        ]);
+      });
 
       group('session teardown admission', () {
         void sendRequests(String prefix, String sessionId) {
