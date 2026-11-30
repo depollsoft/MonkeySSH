@@ -1490,6 +1490,38 @@ void registerDomainModelsAcpTimelineTests() {
         expect(entry.streamedTerminalOutputTruncated, isFalse);
       });
 
+      test('appends _meta.terminal_output chunks from an adapter initialized without terminal_output_delta', () {
+        // A bridge that reattaches serves the adapter's cached initialize, so
+        // an adapter started before this client declared the delta key keeps
+        // sending Zed-style chunks, and Codex then sends no final snapshot.
+        final builder = AcpTimelineBuilder();
+        for (final (index, data) in const ['a\n', 'b\n', 'a\n', ''].indexed) {
+          builder.apply(
+            AcpToolCallUpdate(
+              toolCallId: 'cmd-1',
+              isInitial: index == 0,
+              status: AcpToolStatus.inProgress,
+              meta: {
+                'terminal_info': const {'terminal_id': 'cmd-1'},
+                'terminal_output': {'terminal_id': 'cmd-1', 'data': data},
+              },
+            ),
+          );
+        }
+        final timeline = builder.apply(
+          const AcpToolCallUpdate(
+            toolCallId: 'cmd-1',
+            status: AcpToolStatus.completed,
+            meta: {
+              'terminal_exit': {'terminal_id': 'cmd-1', 'exit_code': 0},
+            },
+          ),
+        )!;
+        final entry = timeline.entries.single as AcpToolCallEntry;
+        expect(entry.streamedTerminalOutput, 'a\nb\na\n');
+        expect(entry.streamedTerminalOutputFromDeltas, isFalse);
+      });
+
       test('an empty _meta.terminal_output snapshot clears the output, an empty delta does not', () {
         final builder =
             AcpTimelineBuilder(
