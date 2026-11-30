@@ -5,6 +5,7 @@ import 'dart:convert';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -1107,6 +1108,10 @@ void main() {
     expect(find.byType(ImageViewerScreen), findsOneWidget);
     expect(find.byType(ZoomableImageViewer), findsOneWidget);
     expect(find.text('Image'), findsOneWidget);
+    // Dark chrome: the title must render white even though the app theme
+    // gives app bar titles their own color.
+    final title = tester.renderObject<RenderParagraph>(find.text('Image'));
+    expect(title.text.style?.color, Colors.white);
     final viewerImage = tester
         .widgetList<AcpInlineImage>(find.byType(AcpInlineImage))
         .last;

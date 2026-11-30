@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'system_vertical_bar.dart';
@@ -39,7 +40,19 @@ class ImageViewerScreen extends StatelessWidget {
   Widget build(BuildContext context) => Scaffold(
     backgroundColor: Colors.black,
     appBar: VerticalBarAppBar(
+      // Dark chrome in both themes, so the bar recedes and the image reads
+      // against one continuous black field.
       AppBar(
+        backgroundColor: Colors.black,
+        foregroundColor: Colors.white,
+        surfaceTintColor: Colors.transparent,
+        systemOverlayStyle: SystemUiOverlayStyle.light,
+        // The app theme's title style carries its own color, which would
+        // win over foregroundColor.
+        titleTextStyle:
+            (Theme.of(context).appBarTheme.titleTextStyle ??
+                    Theme.of(context).textTheme.titleLarge)
+                ?.copyWith(color: Colors.white),
         title: SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           child: Text(title),
