@@ -4403,8 +4403,11 @@ class _SessionController {
       update,
       childSessionId: _childScope(notification.sessionId),
       createSnapshot: false,
+      // Only live output gets a time; replayed history carries none.
       recordTimestamps:
-          !_historyReplayPublicationHeld && _loadingTimelineBuilder == null,
+          !_historyReplayPublicationHeld &&
+          _loadingTimelineBuilder == null &&
+          !notification.isReplay,
     );
     _update((s) {
       var next = s.copyWith(lastActivityAt: _clock());

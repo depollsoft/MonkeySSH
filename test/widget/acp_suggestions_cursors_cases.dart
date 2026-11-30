@@ -1,5 +1,6 @@
 // ignore_for_file: public_member_api_docs
 
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -18,7 +19,7 @@ import 'package:monkeyssh/presentation/models/acp_fork_points.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
-import 'package:monkeyssh/presentation/widgets/acp_entry_fork_actions.dart';
+import 'package:monkeyssh/presentation/widgets/acp_entry_actions.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 
 import '../helpers/mocks.dart';
@@ -224,9 +225,10 @@ void registerWidgetAcpSuggestionsCursorsTests() {
           timeline: _timelineWithCursor(fork: true),
         ),
       );
-      expect(findTooltip('More actions'), findsOneWidget);
+      // The user's message comes first; the reply has its own menu.
+      expect(findTooltip('More actions'), findsNWidgets(2));
 
-      await tester.tap(findTooltip('More actions'));
+      await tester.tap(findTooltip('More actions').first);
       await tester.pumpAndSettle();
       await tester.tap(find.text('Fork before this message'));
       await tester.pumpAndSettle();
@@ -241,7 +243,10 @@ void registerWidgetAcpSuggestionsCursorsTests() {
           timeline: _timelineWithCursor(fork: false),
         ),
       );
-      expect(findTooltip('More actions'), findsNothing);
+      await tester.tap(findTooltip('More actions').first);
+      await tester.pumpAndSettle();
+      expect(find.text('Copy'), findsOneWidget);
+      expect(find.text('Fork before this message'), findsNothing);
     });
 
     testWidgets('hides cursors when the agent cannot fork', (tester) async {
@@ -249,7 +254,10 @@ void registerWidgetAcpSuggestionsCursorsTests() {
         tester,
         fakeAcpSession(timeline: _timelineWithCursor(fork: true)),
       );
-      expect(findTooltip('More actions'), findsNothing);
+      await tester.tap(findTooltip('More actions').first);
+      await tester.pumpAndSettle();
+      expect(find.text('Copy'), findsOneWidget);
+      expect(find.text('Fork before this message'), findsNothing);
     });
 
     testWidgets('a tool run offers only the points at its ends', (
@@ -274,8 +282,8 @@ void registerWidgetAcpSuggestionsCursorsTests() {
           home: Scaffold(
             body: AcpMessageThread(
               entries: [tool('t1'), tool('t2'), tool('t3')],
-              forkActions: AcpEntryForkActions(
-                points: {
+              entryActions: AcpEntryActions(
+                forkPoints: {
                   't1': [point('c-before', AcpForkSide.before)],
                   // Between two tool calls of the run: not offered.
                   't2': [point('c-middle', AcpForkSide.after)],
@@ -297,6 +305,40 @@ void registerWidgetAcpSuggestionsCursorsTests() {
       await tester.tap(find.text('Fork after these tool calls'));
       await tester.pumpAndSettle();
       expect(forked, ['c-after']);
+    });
+  });
+
+  group('entry actions in the chat', () {
+    testWidgets('Copy puts the reply on the clipboard and confirms it', (
+      tester,
+    ) async {
+      String? clipboard;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            clipboard = (call.arguments as Map)['text'] as String?;
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+      await _pumpChat(
+        tester,
+        fakeAcpSession(timeline: _timelineWithCursor(fork: false)),
+      );
+      // The prompt's menu comes first, the reply's second.
+      await tester.tap(findTooltip('More actions').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Copy'));
+      await tester.pumpAndSettle();
+      expect(clipboard, 'Done.');
+      expect(find.text('Message copied'), findsOneWidget);
     });
   });
 }

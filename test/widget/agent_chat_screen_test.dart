@@ -2449,7 +2449,8 @@ void main() {
     );
     final position = tester.state<ScrollableState>(scrollable.first).position;
     expect(position.pixels, closeTo(position.maxScrollExtent, 1));
-    position.jumpTo(100);
+    // Past the prompt and the actions button under it.
+    position.jumpTo(160);
     await tester.pump();
     await tester.pump();
     expect(
