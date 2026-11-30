@@ -6416,6 +6416,280 @@ branch refs/heads/main
         expect(result.stdout, 'OK', reason: shell);
       }
     }, skip: Platform.isWindows);
+
+    test('Claude remote snapshot extracts text blocks after an inline image '
+        'while excluding tool_result and pure image records', () async {
+      final home = await Directory.systemTemp.createTemp('claude-img-text-');
+      addTearDown(() => home.delete(recursive: true));
+      const sessionId = '11111111-2222-4333-8444-555555555555';
+      final bucketDir = Directory(
+        '${home.path}/.claude/projects/-Users-demo-repo',
+      )..createSync(recursive: true);
+      final transcript = File('${bucketDir.path}/$sessionId.jsonl');
+      final imageBlob = 'A' * 4096;
+      final promptImageBlob = 'B' * 4096;
+      transcript.writeAsStringSync(
+        '${jsonEncode({'type': 'session-owner', 'sessionId': sessionId})}\n'
+        '${jsonEncode({
+          'type': 'user',
+          'isSidechain': false,
+          'cwd': '/Users/demo/repo',
+          'message': {
+            'role': 'user',
+            'content': [
+              {'type': 'tool_result', 'content': 'huge tool output'},
+            ],
+          },
+        })}\n'
+        '${jsonEncode({
+          'type': 'user',
+          'isSidechain': false,
+          'cwd': '/Users/demo/repo',
+          'message': {
+            'role': 'user',
+            'content': [
+              {
+                'type': 'image',
+                'source': {'type': 'base64', 'media_type': 'image/png', 'data': imageBlob},
+              },
+            ],
+          },
+        })}\n'
+        '${jsonEncode({
+          'type': 'user',
+          'isSidechain': false,
+          'cwd': '/Users/demo/repo',
+          'message': {
+            'role': 'user',
+            'content': [
+              {
+                'type': 'image',
+                'source': {'type': 'base64', 'media_type': 'image/png', 'data': promptImageBlob},
+              },
+              {'type': 'text', 'text': 'Fix the misaligned icon'},
+            ],
+          },
+        })}\n',
+      );
+
+      final client = MockSshClient();
+      final snapshotOutputs = <String>[];
+      _stubDiscoveryExec(client, (command) async {
+        final result = await Process.run(
+          '/bin/sh',
+          ['-c', command],
+          environment: {'HOME': home.path, 'PATH': '/usr/bin:/bin'},
+          includeParentEnvironment: false,
+        );
+        final stdout = result.stdout as String;
+        if (command.contains('SEP=')) snapshotOutputs.add(stdout);
+        return _buildExecSession(stdout: stdout);
+      });
+
+      final discovered = await AgentSessionDiscoveryService()
+          .discoverSessionsStream(
+            _buildDiscoverySession(client),
+            workingDirectory: '/Users/demo/repo',
+            toolName: 'Claude Code',
+          )
+          .last;
+
+      expect(discovered.sessions, hasLength(1));
+      expect(discovered.sessions.single.sessionId, sessionId);
+      expect(discovered.sessions.single.summary, 'Fix the misaligned icon');
+      expect(snapshotOutputs, hasLength(1));
+      final snapshotLine = snapshotOutputs.single
+          .trim()
+          .split('\n')
+          .first
+          .split('\x1f');
+      final decodedHead = utf8.decode(base64Decode(snapshotLine[1]));
+      expect(decodedHead, contains('Fix the misaligned icon'));
+      expect(decodedHead, isNot(contains('huge tool output')));
+      expect(decodedHead, isNot(contains(imageBlob)));
+      expect(decodedHead, isNot(contains(promptImageBlob)));
+    }, skip: Platform.isWindows);
+
+    test('Claude overlapping bucket scan finds descendant subdir SDK sessions '
+        'and rejects sibling prefix directories by verified cwd', () async {
+      final home = await Directory.systemTemp.createTemp('claude-buckets-');
+      addTearDown(() => home.delete(recursive: true));
+      const rootId = '11111111-1111-4111-8111-111111111111';
+      const subdirId = '22222222-2222-4222-8222-222222222222';
+      const siblingId = '33333333-3333-4333-8333-333333333333';
+
+      File writeTranscript(
+        String bucket,
+        String id,
+        String cwd,
+        String prompt,
+        DateTime modified,
+      ) {
+        final dir = Directory('${home.path}/.claude/projects/$bucket')
+          ..createSync(recursive: true);
+        final file = File('${dir.path}/$id.jsonl')
+          ..writeAsStringSync(
+            '${jsonEncode({
+              'type': 'user',
+              'isSidechain': false,
+              'cwd': cwd,
+              'message': {
+                'role': 'user',
+                'content': [
+                  {'type': 'text', 'text': prompt},
+                ],
+              },
+            })}\n',
+          )
+          ..setLastModifiedSync(modified);
+        return file;
+      }
+
+      writeTranscript(
+        '-Users-demo-Code-MonkeySSH',
+        rootId,
+        '/Users/demo/Code/MonkeySSH',
+        'Root session',
+        DateTime.utc(2026, 11, 29, 10),
+      );
+      writeTranscript(
+        '-Users-demo-Code-MonkeySSH-remote-monkeymux',
+        subdirId,
+        '/Users/demo/Code/MonkeySSH/remote/monkeymux',
+        'Subdir session',
+        DateTime.utc(2026, 11, 29, 11),
+      );
+      writeTranscript(
+        '-Users-demo-Code-MonkeySSH-other',
+        siblingId,
+        '/Users/demo/Code/MonkeySSH-other',
+        'Unrelated sibling session',
+        DateTime.utc(2026, 11, 29, 12),
+      );
+
+      final client = MockSshClient();
+      _stubDiscoveryExec(client, (command) async {
+        final result = await Process.run(
+          '/bin/sh',
+          ['-c', command],
+          environment: {'HOME': home.path, 'PATH': '/usr/bin:/bin'},
+          includeParentEnvironment: false,
+        );
+        return _buildExecSession(stdout: result.stdout as String);
+      });
+
+      final discovered = await AgentSessionDiscoveryService()
+          .discoverSessionsStream(
+            _buildDiscoverySession(client),
+            workingDirectory: '/Users/demo/Code/MonkeySSH',
+            toolName: 'Claude Code',
+            maxPerTool: 2,
+          )
+          .last;
+
+      expect(discovered.sessions.map((s) => s.sessionId), [subdirId, rootId]);
+      expect(discovered.sessions.map((s) => s.summary), [
+        'Subdir session',
+        'Root session',
+      ]);
+    }, skip: Platform.isWindows);
+
+    test('Codex preview mode searches unnamed rollouts past an empty newest '
+        'rollout before applying the display cap', () async {
+      final client = MockSshClient();
+      const root = '/Users/demo/.codex/sessions/2026/11/29';
+      const emptyId = '01a22a99-0000-7000-8000-000000000001';
+      const promptedId = '01a22a99-0000-7000-8000-000000000002';
+      const emptyPath = '$root/rollout-2026-11-29T19-00-00-$emptyId.jsonl';
+      const promptedPath =
+          '$root/rollout-2026-11-29T18-00-00-$promptedId.jsonl';
+      String header(String id) =>
+          '{"timestamp":"2026-11-29T18:00:00Z","type":"session_meta",'
+          '"payload":{"id":"$id","cwd":"/repo","source":"vscode"}}';
+
+      _stubDiscoveryExec(client, (command) async {
+        if (command.contains('find ~/.codex/sessions')) {
+          return _buildExecSession(
+            stdout:
+                '1796010000\t1000\t$emptyPath\n'
+                '1796009000\t1000\t$promptedPath\n',
+          );
+        }
+        if (command.contains('SEP=') && command.contains('AWK_BIN')) {
+          return _buildExecSession(
+            stdout:
+                _remoteSnapshotLine(emptyPath, '${header(emptyId)}\n') +
+                _remoteSnapshotLine(
+                  promptedPath,
+                  '${header(promptedId)}\n'
+                  '{"type":"event_msg","payload":{"type":"user_message",'
+                  '"message":"Fix preview discovery"}}\n',
+                ),
+          );
+        }
+        if (command.contains('SEP=')) {
+          return _buildExecSession(
+            stdout:
+                _remoteSnapshotLine(emptyPath, header(emptyId)) +
+                _remoteSnapshotLine(promptedPath, header(promptedId)),
+          );
+        }
+        return _buildExecSession();
+      });
+
+      final result = await AgentSessionDiscoveryService()
+          .discoverSessionsStream(
+            _buildDiscoverySession(client),
+            workingDirectory: '/repo',
+            maxPerTool: 6,
+          )
+          .last;
+
+      final codex = result.sessions
+          .where((info) => info.toolName == 'Codex')
+          .toList(growable: false);
+      expect(codex, hasLength(1));
+      expect(codex.single.sessionId, promptedId);
+      expect(codex.single.summary, 'Fix preview discovery');
+    });
+
+    test('Antigravity does not fall back to filesystem .db files when '
+        'conversation_summaries.db succeeds with zero root rows', () async {
+      final client = MockSshClient();
+      final commands = <String>[];
+      _stubDiscoveryExec(client, (command) async {
+        commands.add(command);
+        if (command.contains('conversation_summaries.db')) {
+          return _buildExecSession(
+            stdout: '__flutty_antigravity_summaries_ok__\n',
+          );
+        }
+        if (command.contains('antigravity-cli/conversations')) {
+          return _buildExecSession(
+            stdout: _listedFileLine(
+              '/Users/demo/.gemini/antigravity-cli/conversations/subagent.db',
+              mtime: 1796000000,
+            ),
+          );
+        }
+        return _buildExecSession();
+      });
+
+      final result = await AgentSessionDiscoveryService()
+          .discoverSessionsStream(
+            _buildDiscoverySession(client),
+            workingDirectory: '/Users/demo/Code/MonkeySSH',
+            toolName: 'Antigravity',
+          )
+          .last;
+
+      expect(result.sessions, isEmpty);
+      expect(result.failedTools, isEmpty);
+      expect(
+        commands.where((c) => c.contains('antigravity-cli/conversations')),
+        isEmpty,
+      );
+    });
   });
 }
 

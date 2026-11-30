@@ -348,16 +348,26 @@ const _claudeTranscriptSnapshotLines = 120;
 const _claudeTranscriptScanBytes = 64 * 1024;
 
 /// The text that marks a Claude transcript record carrying a title: a
-/// rename, an agent name, the last prompt, or a typed user message (either a
-/// string or a list starting with a text block; a tool result starts with
-/// `tool_result` instead).
+/// rename, an agent name, the last prompt, or a typed user message.
 const _claudeTranscriptTitleMarkers = <String>[
   '"customTitle"',
   '"agentName"',
   '"lastPrompt"',
   '"role":"user","content":"',
-  '"role":"user","content":[{"type":"text"',
 ];
+
+/// Compound filter for SDK/ACP Claude user records whose `content` is a list
+/// containing a `text` block at any position (including after an `image` or
+/// `document` block), while still excluding `tool_result` records.
+const _claudeTranscriptListUserFilters =
+    <({List<String> require, List<String> exclude})>[
+      (
+        require: ['"role":"user","content":[', '"type":"text"'],
+        exclude: ['"type":"tool_result"'],
+      ),
+    ];
+
+const _antigravitySummariesOkMarker = '__flutty_antigravity_summaries_ok__';
 
 /// Where a transcript record is cut on the remote. The fields discovery
 /// reads sit at the start of a record; the rest is a prompt or tool payload
@@ -3029,12 +3039,10 @@ class AgentSessionDiscoveryService {
       if (titledSessionIds.isEmpty) {
         titledSessionIds.addAll(indexed.sessions.map((info) => info.sessionId));
       }
-      final projectScanLimit = previewOnly
-          ? math.max(max + 4, 6)
-          : math.min(
-              max + 4,
-              _sessionMetadataReadLimit(max, previewOnly: false),
-            );
+      final projectScanLimit = _sessionMetadataReadLimit(
+        max,
+        previewOnly: previewOnly,
+      );
       return listed(
         const {},
         hadError: indexHadError,
@@ -3157,7 +3165,9 @@ class AgentSessionDiscoveryService {
         tailLines: _claudeTranscriptSnapshotLines,
         scanBytes: _claudeTranscriptScanBytes,
         lineFilter: _claudeTranscriptTitleMarkers,
+        lineCompoundFilters: _claudeTranscriptListUserFilters,
         maxLineBytes: _transcriptSnapshotMaxLineBytes,
+        stripInlineDataFields: true,
       );
       for (final MapEntry(key: sessionId, value: file) in unread.entries) {
         final snapshot = snapshots[file.path];
@@ -3354,6 +3364,7 @@ class AgentSessionDiscoveryService {
       _ToolDiscoveryResult listed({
         required bool normalize,
         Future<_ToolDiscoveryResult>? enrichment,
+        int? limit,
       }) {
         final sessions = <ToolSessionInfo>[];
         filesBySessionId.clear();
@@ -3394,7 +3405,7 @@ class AgentSessionDiscoveryService {
             sessions,
             workingDirectory,
             relatedWorkingDirectories,
-            max,
+            limit ?? max,
             normalize: normalize,
           ),
           hadError: hadError,
@@ -3402,21 +3413,35 @@ class AgentSessionDiscoveryService {
         );
       }
 
-      // The rows are complete once each has a name. Only the listed ones
-      // that lack one have their prompts searched, after the list is out.
-      final identified = listed(normalize: false);
-      final unnamedListed = [
-        for (final info in identified.sessions)
-          if (unnamed.contains(info.sessionId) &&
-              !(rolloutMetadata[filesBySessionId[info.sessionId]?.path]
-                      ?.searched ??
-                  true))
-            filesBySessionId[info.sessionId]!,
-      ];
-      if (unnamedListed.isEmpty) return listed(normalize: true);
+      // The rows are complete once each has a name. Search unnamed candidates
+      // from the full bounded rollout set until [max] usable named rows are
+      // already guaranteed, so an empty newest rollout never prevents the next
+      // rollout's prompt from being read before the display cap is applied.
+      final allCandidates = listed(normalize: false, limit: rollouts.length);
+      final unnamedToSearch = <_ListedFile>[];
+      var usableNamedCount = 0;
+      for (final info in allCandidates.sessions) {
+        final isUnnamed = unnamed.contains(info.sessionId);
+        if (isUnnamed) {
+          final file = filesBySessionId[info.sessionId];
+          if (file != null && !(rolloutMetadata[file.path]?.searched ?? true)) {
+            unnamedToSearch.add(file);
+          }
+          continue;
+        }
+        if (normalizeDiscoveredSessionInfo(
+              info,
+              activeWorkingDirectory: workingDirectory,
+            ) !=
+            null) {
+          usableNamedCount++;
+          if (usableNamedCount >= max) break;
+        }
+      }
+      if (unnamedToSearch.isEmpty) return listed(normalize: true);
       return listed(
         normalize: false,
-        enrichment: search(unnamedListed).then(
+        enrichment: search(unnamedToSearch).then(
           (_) => listed(normalize: true),
           // The rows keep the names they have.
           onError: (Object _) {
@@ -3709,31 +3734,45 @@ class AgentSessionDiscoveryService {
           workingDirectory,
         ...relatedWorkingDirectories,
       ];
-      var loadedFromSummariesDb = false;
+      var queriedSummariesDb = false;
       if (!session.remoteIsWindows) {
-        final summaryOutput = await _queryScopedThenUnscoped(
-          ({required scoped}) => _queryAntigravitySummariesDb(
+        Future<({bool queried, List<ToolSessionInfo> sessions})> querySummaries(
+          Iterable<String> directories,
+        ) async {
+          final output = await _queryAntigravitySummariesDb(
             session,
             scanLimit,
-            scopedDirectories: scoped ? scopedDirectories : const [],
-          ),
-          hasScope: scopedDirectories.isNotEmpty,
-        );
-        final summarySessions = parseAntigravitySummaryRows(
-          summaryOutput,
-          activeWorkingDirectory: workingDirectory,
-          relatedWorkingDirectories: relatedWorkingDirectories,
-        );
-        if (summarySessions.isNotEmpty) {
-          loadedFromSummariesDb = true;
-          for (final info in summarySessions) {
-            if (!seenSessionIds.add(info.sessionId)) continue;
-            sessions.add(info);
-          }
+            scopedDirectories: directories,
+          );
+          final parsed = parseAntigravitySummaryRows(
+            output,
+            activeWorkingDirectory: workingDirectory,
+            relatedWorkingDirectories: relatedWorkingDirectories,
+          );
+          final hasOkMarker = const LineSplitter()
+              .convert(output)
+              .any((line) => line.trim() == _antigravitySummariesOkMarker);
+          return (queried: hasOkMarker || parsed.isNotEmpty, sessions: parsed);
+        }
+
+        var summaryResult = scopedDirectories.isEmpty
+            ? await querySummaries(const [])
+            : await querySummaries(scopedDirectories);
+        if (scopedDirectories.isNotEmpty && summaryResult.sessions.isEmpty) {
+          final unscoped = await querySummaries(const []);
+          summaryResult = (
+            queried: summaryResult.queried || unscoped.queried,
+            sessions: unscoped.sessions,
+          );
+        }
+        queriedSummariesDb = summaryResult.queried;
+        for (final info in summaryResult.sessions) {
+          if (!seenSessionIds.add(info.sessionId)) continue;
+          sessions.add(info);
         }
       }
 
-      if (!loadedFromSummariesDb) {
+      if (!queriedSummariesDb) {
         final conversationPathOutput = session.remoteIsWindows
             ? await _execWindowsPowerShell(
                 session,
@@ -3941,7 +3980,8 @@ class AgentSessionDiscoveryService {
       r'__fl_agy_db="$HOME/.gemini/antigravity-cli/conversation_summaries.db"; '
       r'if [ -f "$__fl_agy_db" ]; then SEP=$(printf "\037"); '
       r'sqlite3 -readonly -separator "$SEP" "$__fl_agy_db" '
-      '${shellEscapePosix(sql.toString())} 2>/dev/null; fi',
+      '${shellEscapePosix(sql.toString())} 2>/dev/null && '
+      "printf '$_antigravitySummariesOkMarker\\n'; fi",
       sourceProfile: false,
     );
   }
@@ -5567,7 +5607,10 @@ class AgentSessionDiscoveryService {
     int? tailLines,
     int? scanBytes,
     List<String> lineFilter = const <String>[],
+    List<({List<String> require, List<String> exclude})> lineCompoundFilters =
+        const <({List<String> require, List<String> exclude})>[],
     int? maxLineBytes,
+    bool stripInlineDataFields = false,
     int segmentMaxBytes = _posixSnapshotSegmentMaxBytes,
   }) async {
     final uniquePaths = paths
@@ -5585,7 +5628,11 @@ class AgentSessionDiscoveryService {
     final lineRead = maxBytes == null && maxLines != null;
     assert(
       lineRead ||
-          (lineFilter.isEmpty && maxLineBytes == null && scanBytes == null),
+          (lineFilter.isEmpty &&
+              lineCompoundFilters.isEmpty &&
+              maxLineBytes == null &&
+              !stripInlineDataFields &&
+              scanBytes == null),
       'Only line reads window, filter or cut lines',
     );
     if (session.remoteIsWindows) {
@@ -5643,7 +5690,9 @@ class AgentSessionDiscoveryService {
             tailLines: tailLines,
             scanBytes: scanBytes,
             lineFilter: lineFilter,
+            lineCompoundFilters: lineCompoundFilters,
             maxLineBytes: maxLineBytes,
+            stripInlineDataFields: stripInlineDataFields,
             segmentMaxBytes: segmentMaxBytes,
           ),
           sourceProfile: false,
@@ -5761,35 +5810,38 @@ class AgentSessionDiscoveryService {
     Future<String> list({required bool scoped}) {
       final targetBuckets = scoped ? buckets : const <String>[];
       if (session.remoteIsWindows) {
-        if (targetBuckets.isEmpty) {
-          return _execWindowsPowerShell(
-            session,
-            windowsListNewestFilesScript(
-              relativeRoot: '.claude/projects',
-              includeGlobs: const ['*.jsonl'],
-              maxDepth: 1,
-              limit: scanLimit,
-            ),
-          );
-        }
+        final pathLikeFilters = [
+          for (final bucket in targetBuckets) ...[
+            '*/$bucket/*.jsonl',
+            '*/$bucket-*/*.jsonl',
+          ],
+        ];
         return _execWindowsPowerShell(
           session,
           windowsListNewestFilesScript(
-            relativeRoot: '.claude/projects/${targetBuckets.first}',
-            additionalRelativeRoots: targetBuckets
-                .skip(1)
-                .map((bucket) => '.claude/projects/$bucket')
-                .toList(growable: false),
+            relativeRoot: '.claude/projects',
             includeGlobs: const ['*.jsonl'],
-            maxDepth: 0,
+            pathLikeFilters: pathLikeFilters,
+            maxDepth: 1,
             limit: scanLimit,
           ),
         );
       }
-      final findCommand = targetBuckets.isEmpty
-          ? r'''find "$HOME"/.claude/projects -maxdepth 2 -name '*.jsonl' -type f'''
-          : 'find ${targetBuckets.map((bucket) => '"\$HOME"/.claude/projects/${shellEscapePosix(bucket)}').join(' ')} '
-                "-maxdepth 1 -name '*.jsonl' -type f";
+      final String findCommand;
+      if (targetBuckets.isEmpty) {
+        findCommand = r'''find "$HOME"/.claude/projects -mindepth 2 -maxdepth 2 -name '*.jsonl' -type f''';
+      } else {
+        final pathClauses = [
+          for (final bucket in targetBuckets) ...[
+            '-path ${shellEscapePosix('*/$bucket/*.jsonl')}',
+            '-path ${shellEscapePosix('*/$bucket-*/*.jsonl')}',
+          ],
+        ].join(' -o ');
+        findCommand =
+            r'''find "$HOME"/.claude/projects -mindepth 2 -maxdepth 2 -type f \( '''
+            '$pathClauses'
+            r' \)';
+      }
       return _exec(
         session,
         posixListNewestFilesCommand(findCommand, scanLimit, withSize: true),
@@ -6692,26 +6744,42 @@ String posixFileSnapshotCommand(
   int? tailLines,
   int? scanBytes,
   List<String> lineFilter = const <String>[],
+  List<({List<String> require, List<String> exclude})> lineCompoundFilters =
+      const <({List<String> require, List<String> exclude})>[],
   int? maxLineBytes,
+  bool stripInlineDataFields = false,
   int segmentMaxBytes = _posixSnapshotSegmentMaxBytes,
 }) {
   const encode = r' | $BASE64_BIN | $TR_BIN -d "\n"; ';
   const source = r'"$path" 2>/dev/null';
-  final selectsLines = lineFilter.isNotEmpty || maxLineBytes != null;
+  final hasLineFilter = lineFilter.isNotEmpty || lineCompoundFilters.isNotEmpty;
+  final selectsLines = hasLineFilter || maxLineBytes != null;
+
+  String awkIndex(String text) =>
+      'index(\$0,"${text.replaceAll(r'\', r'\\').replaceAll('"', r'\"')}")';
 
   // One awk pass keeps the wanted lines and cuts them. It works on bytes: a
   // transcript is not always valid in the locale. [lineLimit] stops the pass
   // itself; [keepFirstLine] keeps a file's header whatever it holds.
   String select({int? lineLimit, bool keepFirstLine = false}) {
-    final matches = [
+    final matches = <String>[
       if (keepFirstLine) 'NR==1',
-      for (final text in lineFilter)
-        'index(\$0,"${text.replaceAll(r'\', r'\\').replaceAll('"', r'\"')}")',
+      for (final text in lineFilter) awkIndex(text),
+      for (final compound in lineCompoundFilters)
+        if (compound.require.isNotEmpty || compound.exclude.isNotEmpty)
+          '(${[for (final text in compound.require) awkIndex(text), for (final text in compound.exclude) '!${awkIndex(text)}'].join('&&')})',
     ].join('||');
+    // Strip large inline base64 `"data":"..."` attachment payloads before
+    // cutting to [maxLineBytes], so a `[image, text]` user record keeps the
+    // trailing text block without transferring megabytes of image data.
+    final stripData = stripInlineDataFields && maxLineBytes != null
+        ? 'if(length(\$0)>$maxLineBytes)'
+              r'gsub(/"data":[[:space:]]*"[^"]*"/,"\"data\":\"\"");'
+        : '';
     final program =
         '${lineLimit == null ? '' : 'NR>$lineLimit{exit}'}'
-        '${lineFilter.isEmpty ? '' : matches}'
-        '{print ${maxLineBytes == null ? r'$0' : 'substr(\$0,1,$maxLineBytes)'}}';
+        '${hasLineFilter ? matches : ''}'
+        '{${stripData}print ${maxLineBytes == null ? r'$0' : 'substr(\$0,1,$maxLineBytes)'}}';
     return '${r'LC_ALL=C $AWK_BIN '}${shellEscapePosix(program)}';
   }
 
