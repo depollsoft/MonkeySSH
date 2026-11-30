@@ -1350,8 +1350,8 @@ func (b *acpBridge) trackClientRequest(envelope acpEnvelope) (string, bool) {
 	if envelope.method == "session/load" || envelope.method == "session/new" {
 		b.startTranscriptLoadLocked(id, envelope.method, envelope.Params)
 	}
-	if envelope.method == "session/prompt" {
-		b.recordPromptTranscriptLocked(id, envelope.Params)
+	if envelope.method == "session/prompt" || envelope.method == "_session/steering" {
+		b.recordPromptTranscriptLocked(id, envelope.method, envelope.Params)
 	}
 	if envelope.method == "initialize" {
 		if b.initializeRequestIDs == nil {
@@ -1624,7 +1624,7 @@ func (b *acpBridge) publish(
 	var failedMcpUiEntries []*mcpUiServerEntry
 	if providerResponseID != "" {
 		delete(b.inFlightTurns, providerResponseID)
-		b.finishTranscriptLoadLocked(providerResponseID, len(envelope.Error) == 0)
+		b.finishTranscriptRequestLocked(providerResponseID, envelope)
 		delete(b.loadingSessions, providerResponseID)
 		b.push.observeProviderResponseLocked(providerResponseID)
 		if _, ok := b.initializeRequestIDs[providerResponseID]; ok {

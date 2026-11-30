@@ -88,13 +88,16 @@ func assertTranscriptTail(t *testing.T, got []transcriptTestUpdate, want ...tran
 
 func TestAcpTranscriptTailKeepsHistoryBeyondTheAdaptiveBudget(t *testing.T) {
 	bridge := newTestAcpBridge()
-	early := strings.Repeat("e", acpAdaptiveReplayMaxBytes)
-	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", early))
-	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":42,"result":{}}`)
+	var want []transcriptTestUpdate
+	for index := range 3 {
+		early := strings.Repeat(fmt.Sprint(index), acpAdaptiveReplayMaxBytes/2)
+		publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", early))
+		publishTranscriptTest(t, bridge, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{}}`, index))
+		want = append(want, transcriptTestUpdate{"agent_message_chunk", early})
+	}
 	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "latest"))
 	assertTranscriptTail(t, readTranscriptTail(t, bridge),
-		transcriptTestUpdate{"agent_message_chunk", early},
-		transcriptTestUpdate{"agent_message_chunk", "latest"},
+		append(want, transcriptTestUpdate{"agent_message_chunk", "latest"})...,
 	)
 }
 
@@ -199,17 +202,18 @@ func TestAcpTranscriptTailKeepsChunksWithDifferentMessages(t *testing.T) {
 
 func TestAcpTranscriptTailKeepsTheNewestWithinItsBudget(t *testing.T) {
 	bridge := newTestAcpBridge()
-	const chunks = 9
+	const chunks = 20
+	const size = 512 * 1024
 	for index := range chunks {
 		publishTranscriptTest(t, bridge, transcriptTestChunk(
 			"agent_message_chunk",
-			fmt.Sprintf("%d%s", index, strings.Repeat("x", 1024*1024)),
+			fmt.Sprintf("%c%s", 'a'+index, strings.Repeat("x", size)),
 		))
 		publishTranscriptTest(t, bridge, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{}}`, index))
 	}
 	got := readTranscriptTail(t, bridge)
-	want := acpTranscriptTailMaxBytes / (1024*1024 + 1024)
-	if len(got) != want || got[len(got)-1].text[0] != '0'+chunks-1 || got[0].text[0] != byte('0'+chunks-want) {
+	want := acpTranscriptTailMaxBytes / (size + 1024)
+	if len(got) != want || got[len(got)-1].text[0] != 'a'+chunks-1 || got[0].text[0] != byte('a'+chunks-want) {
 		t.Fatalf("kept %d chunks, want the newest %d", len(got), want)
 	}
 }
@@ -383,5 +387,88 @@ func TestAcpTranscriptOutlivesRawReplayEviction(t *testing.T) {
 	}
 	if text != deltas*5 {
 		t.Fatalf("transcript kept %d of %d text bytes", text, deltas*5)
+	}
+}
+
+func TestAcpTranscriptFailedLoadDiscardsItsPartialReplay(t *testing.T) {
+	bridge := newTestAcpBridge()
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "kept"))
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":5,"method":"session/load","params":{"sessionId":"root"}}`)
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "partial"))
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"failed"}}`)
+	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "live"))
+	got := fmt.Sprint(transcriptTexts(bridge))
+	if want := fmt.Sprint([]string{"root:kept", "root:live"}); got != want {
+		t.Fatalf("transcript = %s, want %s", got, want)
+	}
+}
+
+func TestAcpTranscriptSkipsOversizedEntries(t *testing.T) {
+	bridge := newTestAcpBridge()
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "kept"))
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":5,"method":"session/load","params":{"sessionId":"root"}}`)
+	// A load whose only replay is too large to keep must not clear history.
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", strings.Repeat("x", acpTranscriptEntryMaxBytes)))
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":5,"result":{}}`)
+	got := fmt.Sprint(transcriptTexts(bridge))
+	if want := fmt.Sprint([]string{"root:kept"}); got != want {
+		t.Fatalf("transcript = %s, want %s", got, want)
+	}
+}
+
+func TestAcpTranscriptPlanOnlyLoadKeepsHistory(t *testing.T) {
+	bridge := newTestAcpBridge()
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "kept"))
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":5,"method":"session/load","params":{"sessionId":"root"}}`)
+	publishTranscriptTest(t, bridge, transcriptTestChunk("plan", "steps"))
+	publishTranscriptTest(t, bridge, transcriptTestChunk("current_mode_update", "code"))
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":5,"result":{}}`)
+	got := fmt.Sprint(transcriptTexts(bridge))
+	if want := fmt.Sprint([]string{"root:kept", "root:steps", "root:code"}); got != want {
+		t.Fatalf("transcript = %s, want %s", got, want)
+	}
+}
+
+func TestAcpTranscriptCountsEncodedBytes(t *testing.T) {
+	bridge := newTestAcpBridge()
+	for range 200 {
+		publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "\"\\n<>"))
+	}
+	bridge.mu.Lock()
+	counted := bridge.transcript.bytes
+	bridge.mu.Unlock()
+	sent := 0
+	for _, frame := range func() []acpWireMessage {
+		bridge.mu.Lock()
+		defer bridge.mu.Unlock()
+		return bridge.appendTranscriptTailLocked(nil)
+	}() {
+		sent += len(frame.Data) + acpReplayEventOverheadBytes
+	}
+	if counted < sent {
+		t.Fatalf("counted %d bytes but sends %d", counted, sent)
+	}
+}
+
+func TestAcpTranscriptRecordsInjectedSteersOnly(t *testing.T) {
+	bridge := newTestAcpBridge()
+	steer := func(id int, text string) {
+		trackTranscriptTestRequest(t, bridge, fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":%d,"method":"_session/steering","params":{"sessionId":"root","prompt":[{"type":"text","text":%q}]}}`,
+			id,
+			text,
+		))
+	}
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"root","prompt":[{"type":"text","text":"original"}]}}`)
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "working"))
+	steer(2, "declined")
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":2,"result":{"outcome":"promptRequired"}}`)
+	steer(3, "steer")
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":3,"result":{"outcome":"injected"}}`)
+	// The provider echoes the steer; the original prompt stays.
+	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "steer"))
+	got := fmt.Sprint(transcriptTexts(bridge))
+	if want := fmt.Sprint([]string{"root:original", "root:working", "root:steer"}); got != want {
+		t.Fatalf("transcript = %s, want %s", got, want)
 	}
 }

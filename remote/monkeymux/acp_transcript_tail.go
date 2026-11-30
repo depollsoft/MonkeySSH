@@ -26,7 +26,10 @@ const (
 	// A prompt keeps the blocks that fit this size; a larger attachment is
 	// left out rather than crowding out the conversation.
 	acpPromptTranscriptMaxBytes = 1024 * 1024
-	acpTranscriptSessionsMax    = 256
+	// A larger provider notification (a big image or tool output) is left
+	// out rather than evicting the conversation around it.
+	acpTranscriptEntryMaxBytes = 1024 * 1024
+	acpTranscriptSessionsMax   = 256
 )
 
 type acpTranscriptState struct {
@@ -34,6 +37,9 @@ type acpTranscriptState struct {
 	bytes   int
 	serial  uint64
 	loads   map[string]*acpTranscriptLoad
+	// steering holds forwarded steers until the provider says whether it
+	// injected them; one it declined is sent again as a prompt.
+	steering map[string]struct{}
 	// sessions interns session IDs so entries share one copy of each.
 	sessions map[string]string
 }
@@ -55,6 +61,9 @@ type acpTranscriptEntry struct {
 	chunk *acpTextChunk
 	// sealed stops later deltas merging in, across a load's start or end.
 	sealed bool
+	// load is the in-flight session/load that replayed this entry; it is
+	// discarded if that load fails.
+	load *acpTranscriptLoad
 }
 
 type acpTranscriptLoad struct {
@@ -134,19 +143,37 @@ func (b *acpBridge) startTranscriptLoadLocked(id, method string, params json.Raw
 	}
 }
 
-// finishTranscriptLoadLocked runs on the provider's response to a tracked
-// setup request.
-func (b *acpBridge) finishTranscriptLoadLocked(id string, succeeded bool) {
+// finishTranscriptRequestLocked runs on the provider's response to a
+// client request.
+func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelope) {
+	succeeded := len(response.Error) == 0
+	if _, ok := b.transcript.steering[id]; ok {
+		delete(b.transcript.steering, id)
+		var result struct {
+			Outcome string `json:"outcome"`
+		}
+		if !succeeded || json.Unmarshal(response.Result, &result) != nil || result.Outcome != "injected" {
+			b.forgetTranscriptRequestLocked(id)
+		}
+		return
+	}
 	load, ok := b.transcript.loads[id]
 	if !ok {
 		return
 	}
 	delete(b.transcript.loads, id)
 	b.sealTranscriptLocked()
+	if !succeeded {
+		// A failed load's partial replay is not the conversation.
+		b.removeTranscriptEntriesLocked(func(_ int, entry *acpTranscriptEntry) bool {
+			return entry.load == load
+		})
+		return
+	}
 	// A new conversation has a new session ID, which no earlier entry names.
 	// A load that replayed nothing leaves the earlier entries as the only
 	// copy of its conversation.
-	if !succeeded || load.newSession || !load.sawTranscript || load.sessionID == "" {
+	if load.newSession || !load.sawTranscript || load.sessionID == "" {
 		return
 	}
 	// The load replayed the conversation of its session and descendants, so
@@ -174,12 +201,20 @@ func (b *acpBridge) removeTranscriptEntriesLocked(remove func(int, *acpTranscrip
 
 // appendTranscriptLocked records a display notification the provider sent.
 func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint64, data json.RawMessage) {
+	if len(data)+acpReplayEventOverheadBytes > acpTranscriptEntryMaxBytes {
+		return
+	}
+	var replaying *acpTranscriptLoad
 	if b.childInLoadLocked(sessionID) {
-		if !acpSessionStateKind(kind) {
-			for _, load := range b.transcript.loads {
-				if !load.newSession && b.sessionInTreeLocked(sessionID, load.sessionID) {
-					load.sawTranscript = true
-				}
+		for _, load := range b.transcript.loads {
+			if load.newSession || !b.sessionInTreeLocked(sessionID, load.sessionID) {
+				continue
+			}
+			replaying = load
+			// Session state and plans describe the session now, not its
+			// history, so a load that sends only them replayed nothing.
+			if acpConversationKind(kind) {
+				load.sawTranscript = true
 			}
 		}
 	} else if kind == "user_message_chunk" {
@@ -199,13 +234,22 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 	}
 	if count := len(b.transcript.entries); count > 0 && acpMergeableTextKind(kind) {
 		last := b.transcript.entries[count-1]
-		if !last.prompt && !last.sealed && last.kind == kind && last.sequence+1 == sequence {
-			if last.chunk == nil {
+		if !last.prompt && !last.sealed && last.load == replaying && last.kind == kind && last.sequence+1 == sequence {
+			started := last.chunk == nil
+			if started {
 				last.chunk = parseAcpTextChunk(last.data)
 			}
 			next := parseAcpTextChunk(data)
 			if last.chunk.merge(next) {
-				growth := next.text.Len()
+				// Count the entry as it is sent: re-encoding escapes what
+				// the provider may have sent unescaped. Measure the whole
+				// entry once, then each delta's encoded text.
+				growth := acpEncodedTextLen(next.text.String())
+				if started {
+					if encoded, ok := last.chunk.encode(); ok {
+						growth = len(encoded) + acpReplayEventOverheadBytes - last.bytes
+					}
+				}
 				last.sequence = sequence
 				last.bytes += growth
 				b.transcript.bytes += growth
@@ -219,7 +263,29 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 		sessionID: sessionID,
 		kind:      kind,
 		data:      data,
+		load:      replaying,
 	})
+}
+
+// acpConversationKind reports a session/update that adds to the
+// conversation a load replays.
+func acpConversationKind(kind string) bool {
+	switch kind {
+	case "user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call",
+		"tool_call_update", "compaction_update", "compaction_summary_chunk", "session_message_chunk":
+		return true
+	}
+	return false
+}
+
+// acpEncodedTextLen is the length of text once encoded as a JSON string,
+// without its quotes.
+func acpEncodedTextLen(text string) int {
+	encoded, err := json.Marshal(text)
+	if err != nil {
+		return len(text)
+	}
+	return len(encoded) - 2
 }
 
 func (b *acpBridge) addTranscriptEntryLocked(entry *acpTranscriptEntry) {
@@ -286,7 +352,7 @@ func (b *acpBridge) matchPromptEchoLocked(sessionID string) {
 	}
 }
 
-func (b *acpBridge) recordPromptTranscriptLocked(id string, raw json.RawMessage) {
+func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.RawMessage) {
 	var prompt struct {
 		SessionID string            `json:"sessionId"`
 		MessageID json.RawMessage   `json:"messageId"`
@@ -312,6 +378,12 @@ func (b *acpBridge) recordPromptTranscriptLocked(id string, raw json.RawMessage)
 	messageID := prompt.MessageID
 	if string(messageID) == "null" {
 		messageID = nil
+	}
+	if method == "_session/steering" {
+		if b.transcript.steering == nil {
+			b.transcript.steering = make(map[string]struct{})
+		}
+		b.transcript.steering[id] = struct{}{}
 	}
 	sessionID := b.transcript.internSession(prompt.SessionID)
 	remaining := acpPromptTranscriptMaxBytes
@@ -347,6 +419,7 @@ func (b *acpBridge) recordPromptTranscriptLocked(id string, raw json.RawMessage)
 // reached the provider.
 func (b *acpBridge) forgetTranscriptRequestLocked(id string) {
 	delete(b.transcript.loads, id)
+	delete(b.transcript.steering, id)
 	b.removeTranscriptEntriesLocked(func(_ int, entry *acpTranscriptEntry) bool {
 		return entry.prompt && entry.requestID == id
 	})

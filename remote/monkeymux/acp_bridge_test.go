@@ -998,9 +998,8 @@ func TestAcpCompactReplayRetainsOnlyTranscriptAndOutstandingRequests(t *testing.
 	chunk := func(kind, text string) string {
 		return fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":%q,"content":{"type":"text","text":%q}}}}`, kind, text)
 	}
-	// Larger than the adaptive replay, so the attach falls back to the
-	// transcript, which still includes it.
-	early := chunk("agent_message_chunk", strings.Repeat("x", acpAdaptiveReplayMaxBytes))
+	// A transcript client gets the transcript, which includes it.
+	early := chunk("agent_message_chunk", strings.Repeat("x", acpAdaptiveReplayMaxBytes/2))
 	publish(early)
 	first, second := chunk("user_message_chunk", "question"), chunk("agent_message_chunk", "answer")
 	publish(first)
