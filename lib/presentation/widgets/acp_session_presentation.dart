@@ -67,7 +67,12 @@ final class AcpActivitySnapshot {
   factory AcpActivitySnapshot.fromSession(AcpSessionState session) =>
       AcpActivitySnapshot(
         status: session.status,
-        promptStatus: session.promptStatus,
+        // A turn the agent started on its own is work too.
+        promptStatus:
+            session.promptStatus == AcpPromptStatus.idle &&
+                session.backgroundWork.agentTurn
+            ? AcpPromptStatus.streaming
+            : session.promptStatus,
         needsInput:
             session.pendingPermissions.isNotEmpty ||
             session.pendingWrites.isNotEmpty ||

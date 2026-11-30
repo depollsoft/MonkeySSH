@@ -297,7 +297,11 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
             ],
             Flexible(
               child: Text(
-                'running',
+                switch (call.presentation) {
+                  AcpCommandToolPresentation(runsInBackground: true) =>
+                    'in background',
+                  _ => 'running',
+                },
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: monoStyle.copyWith(fontSize: 11, color: primaryText),

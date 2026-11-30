@@ -140,6 +140,31 @@ class _CommandToolBody extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final command = _buildCommand(context);
+    if (!presentation.runsInBackground) return command;
+    final surfaces = AcpToolSurfaces.of(context);
+    final openPath = acpPathTapHandler(onTapLink);
+    final outputPath = presentation.outputPath;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        AcpBackgroundCommandRow(
+          running: active,
+          outputPath: outputPath,
+          onOpenOutput: outputPath == null || openPath == null
+              ? null
+              : () => openPath(outputPath),
+        ),
+        if (command is! SizedBox) ...[
+          Divider(height: 1, color: surfaces.divider),
+          command,
+        ],
+      ],
+    );
+  }
+
+  Widget _buildCommand(BuildContext context) {
     final theme = Theme.of(context);
     final surfaces = AcpToolSurfaces.of(context);
     final description = presentation.description?.trim();
@@ -1565,6 +1590,81 @@ class _KeyValueFieldRow extends StatelessWidget {
         const SizedBox(width: 8),
         Expanded(child: valueWidget),
       ],
+    );
+  }
+}
+
+/// States that a command runs on in the background, and opens the file it
+/// writes its output to.
+class AcpBackgroundCommandRow extends StatelessWidget {
+  /// Creates the row.
+  const AcpBackgroundCommandRow({
+    required this.running,
+    this.outputPath,
+    this.onOpenOutput,
+    super.key,
+  });
+
+  /// Whether the command is confirmed still running.
+  final bool running;
+
+  /// Remote output file, shown muted (never logged).
+  final String? outputPath;
+
+  /// Opens [outputPath], when the chat can open remote files.
+  final VoidCallback? onOpenOutput;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final surfaces = AcpToolSurfaces.of(context);
+    final mono = AcpChatTypography.monoStyleOf(context);
+    final path = outputPath;
+    return ColoredBox(
+      color: surfaces.subHeader,
+      child: Padding(
+        padding: const EdgeInsetsDirectional.fromSTEB(10, 4, 4, 4),
+        child: Row(
+          children: [
+            Icon(
+              running ? Icons.timelapse : Icons.history,
+              size: 14,
+              color: running ? theme.colorScheme.primary : surfaces.mutedText,
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    running ? 'Running in background' : 'Ran in background',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurface,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  if (path != null)
+                    Text(
+                      path,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: mono.copyWith(
+                        fontSize: 11,
+                        color: surfaces.mutedText,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            if (onOpenOutput != null)
+              TextButton(
+                onPressed: onOpenOutput,
+                child: const Text('Open output'),
+              ),
+          ],
+        ),
+      ),
     );
   }
 }

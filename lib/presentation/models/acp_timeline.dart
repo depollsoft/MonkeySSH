@@ -611,6 +611,8 @@ final class AcpCommandToolPresentation extends AcpToolPresentation {
     this.interrupted = false,
     this.isLiveOutput = false,
     this.outputTruncated = false,
+    this.runsInBackground = false,
+    this.outputPath,
   });
 
   /// Command line executed by the tool (never logged).
@@ -649,6 +651,13 @@ final class AcpCommandToolPresentation extends AcpToolPresentation {
 
   /// Whether earlier output was dropped to stay within memory limits.
   final bool outputTruncated;
+
+  /// Whether the agent moved the command to the background, so it can run
+  /// on after its call completes.
+  final bool runsInBackground;
+
+  /// Remote file a background command writes its output to (never logged).
+  final String? outputPath;
 
   static final RegExp _ansiEscape = RegExp(
     '\x1B\\[[0-?]*[ -/]*[@-~]'
@@ -712,6 +721,8 @@ final class AcpCommandToolPresentation extends AcpToolPresentation {
     interrupted,
     isLiveOutput,
     outputTruncated,
+    runsInBackground,
+    outputPath,
   ];
 }
 

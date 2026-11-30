@@ -13,6 +13,7 @@ library;
 import 'dart:convert';
 
 import '../../domain/models/acp_attachment.dart';
+import '../../domain/models/acp_background_work.dart' as d;
 import '../../domain/models/acp_content.dart' as d;
 import '../../domain/models/acp_protocol.dart' as d;
 import '../../domain/models/acp_session_state.dart' as d;
@@ -41,6 +42,8 @@ final Expando<_CachedMappedEntry> _sharedStableEntryMappings =
     Expando<_CachedMappedEntry>('ACP stable timeline entry');
 final Expando<_CachedMappedEntry> _sharedStreamingEntryMappings =
     Expando<_CachedMappedEntry>('ACP streaming timeline entry');
+final Expando<_CachedMappedEntry> _sharedBackgroundEntryMappings =
+    Expando<_CachedMappedEntry>('ACP background command entry');
 
 // The builder reuses tool-content and image objects across successive entry
 // snapshots (status updates, appended chunks), so expensive per-object work
@@ -223,6 +226,9 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
       _ => _mapTimelineEntryCached(
         entry,
         streaming: entry.order == streamingTailOrder,
+        inBackground:
+            entry is d.AcpToolCallEntry &&
+            state.backgroundWork.commands.containsKey(entry.toolCallId),
       ),
     };
     if (mapped != null) entries.add(mapped);
@@ -251,8 +257,11 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
 AcpTimelineEntry? _mapTimelineEntryCached(
   d.AcpTimelineEntry entry, {
   required bool streaming,
+  bool inBackground = false,
 }) {
-  final mappings = streaming
+  final mappings = inBackground
+      ? _sharedBackgroundEntryMappings
+      : streaming
       ? _sharedStreamingEntryMappings
       : _sharedStableEntryMappings;
   final cached = mappings[entry];
@@ -261,7 +270,7 @@ AcpTimelineEntry? _mapTimelineEntryCached(
   final mapped = switch (entry) {
     d.AcpActivityRecord() => _mapActivity(entry),
     d.AcpMessageEntry() => _mapMessage(entry, streaming: streaming),
-    d.AcpToolCallEntry() => _mapToolCall(entry),
+    d.AcpToolCallEntry() => _mapToolCall(entry, inBackground: inBackground),
   };
   mappings[entry] = _CachedMappedEntry(mapped);
   return mapped;
@@ -401,7 +410,8 @@ int? _streamingTailOrder(
 ) {
   final active =
       state.promptStatus == d.AcpPromptStatus.streaming ||
-      state.promptStatus == d.AcpPromptStatus.sending;
+      state.promptStatus == d.AcpPromptStatus.sending ||
+      state.backgroundWork.agentTurn;
   if (!active) {
     return null;
   }
@@ -634,9 +644,12 @@ String _backtickFence(String text, {required int minimum}) {
 String _markdownLinkText(String text) =>
     text.replaceAllMapped(RegExp(r'[\\\[\]]'), (m) => '\\${m[0]}');
 
+/// Maps a tool call. [inBackground] marks a command confirmed still running
+/// after its call completed.
 AcpToolCallEntry _mapToolCall(
   d.AcpToolCallEntry entry, {
   Map<String, String> participants = const {},
+  bool inBackground = false,
 }) {
   final rawMcpUiAttachments = entry.mcpUiAttachments.isNotEmpty
       ? entry.mcpUiAttachments
@@ -767,7 +780,10 @@ AcpToolCallEntry _mapToolCall(
       : contentOutputIsStructured;
 
   final mappedKind = _mapToolKind(entry.toolKind);
-  final mappedStatus = _mapToolStatus(entry.status);
+  final background = d.acpBackgroundCommandFacts(entry);
+  final mappedStatus = inBackground
+      ? AcpToolStatus.running
+      : _mapToolStatus(entry.status);
   final resolvedName = resolveAcpToolName(entry);
   final resolvedTitle = (entry.title?.isNotEmpty ?? false)
       ? entry.title!
@@ -843,6 +859,7 @@ AcpToolCallEntry _mapToolCall(
     maxToolTextChars: kAcpMapperMaxToolTextChars,
     promotedReason: extractedReason.reason,
     consumedReasonKey: extractedReason.consumedInputKey,
+    background: background,
   );
   final isStreaming =
       mappedStatus == AcpToolStatus.pending ||
@@ -866,7 +883,13 @@ AcpToolCallEntry _mapToolCall(
       reason: extractedReason.reason,
       startedAt: entry.startedAt,
       updatedAt: entry.updatedAt,
-      completedAt: entry.completedAt,
+      // A background command's call completes when it detaches; it ends at
+      // its terminal exit, the call's last update.
+      completedAt: inBackground
+          ? null
+          : (background?.exited ?? false)
+          ? entry.updatedAt ?? entry.completedAt
+          : entry.completedAt,
       isStreaming: isStreaming,
       presentation: presentation,
       resources: resources,

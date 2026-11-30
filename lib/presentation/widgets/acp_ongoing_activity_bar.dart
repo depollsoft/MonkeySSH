@@ -118,6 +118,8 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                     AcpActivityKind.tool => Icons.build_outlined,
                     AcpActivityKind.decision => Icons.front_hand_outlined,
                     AcpActivityKind.checklist => Icons.checklist_rounded,
+                    AcpActivityKind.background => Icons.terminal,
+                    AcpActivityKind.watch => Icons.visibility_outlined,
                   };
                   return InkWell(
                     onTap: () {
@@ -143,7 +145,9 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                                   item.title,
                                   maxLines: 2,
                                   overflow: TextOverflow.ellipsis,
-                                  style: item.kind == AcpActivityKind.terminal
+                                  style:
+                                      item.kind == AcpActivityKind.terminal ||
+                                          item.monospaceTitle
                                       ? FluttyTheme.monoStyle.copyWith(
                                           fontSize: 13,
                                           color: colors.onSurface,
@@ -156,7 +160,9 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                                 Text(
                                   item.kind == AcpActivityKind.checklist
                                       ? 'Plan · ${item.detail}'
-                                      : item.detail,
+                                      : _detailWithEnd(context, item),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
                                   style: theme.textTheme.bodySmall?.copyWith(
                                     color: secondary,
                                   ),
@@ -180,4 +186,13 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
       ),
     );
   }
+}
+
+/// Appends the latest time an activity with no reported end can still run.
+String _detailWithEnd(BuildContext context, AcpOngoingItem item) {
+  final until = item.until;
+  if (until == null) return item.detail;
+  final time = MaterialLocalizations.of(context)
+      .formatTimeOfDay(TimeOfDay.fromDateTime(until.toLocal()));
+  return '${item.detail} · Ends by $time';
 }

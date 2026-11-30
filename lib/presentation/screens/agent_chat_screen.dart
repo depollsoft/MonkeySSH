@@ -1978,7 +1978,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                   ? _search.focus
                   : (_activitySession == _key ? _activityFocus : null),
               onStickyPromptTap: _handleStickyPromptTap,
-              footer: session.promptStatus == AcpPromptStatus.idle
+              footer:
+                  session.promptStatus == AcpPromptStatus.idle &&
+                      !session.backgroundWork.agentTurn
                   ? null
                   : IgnorePointer(
                       key: const ValueKey('acp-running-cursor'),
