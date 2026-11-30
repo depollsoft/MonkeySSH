@@ -43,8 +43,8 @@ Future<T?> showAcpWithdrawableSheet<T>(
   return navigator.push(route);
 }
 
-/// Title row shared by the elicitation sheets, with an explicit dismiss
-/// control so dismissing never depends on a drag gesture.
+/// Title row of the link consent sheet, with an explicit close control so
+/// closing never depends on a drag gesture. Closing answers nothing.
 class AcpElicitationSheetHeader extends StatelessWidget {
   /// Creates a sheet header.
   const AcpElicitationSheetHeader({
@@ -56,7 +56,7 @@ class AcpElicitationSheetHeader extends StatelessWidget {
   /// Title naming the agent and what it asks for.
   final String title;
 
-  /// Closes the sheet without answering.
+  /// Closes the sheet, leaving the request pending.
   final VoidCallback onDismiss;
 
   @override
@@ -88,7 +88,7 @@ class AcpElicitationSheetHeader extends StatelessWidget {
             ),
           ),
           IconButton(
-            tooltip: 'Dismiss without answering',
+            tooltip: 'Decide later',
             icon: const Icon(Icons.close),
             onPressed: onDismiss,
           ),

@@ -1,19 +1,23 @@
 import 'dart:async';
 
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_elicitation.dart';
+import '../models/acp_elicitation_draft.dart';
+import '../models/acp_elicitation_questions.dart';
+import 'acp_elicitation_choices.dart';
 import 'acp_elicitation_sheet_parts.dart';
+import 'cursor_block.dart';
 
-/// How the user resolved a form-mode elicitation sheet. A dismissed sheet
-/// resolves to `null`, which the caller answers as `cancel`.
+/// How the user answered a form-mode elicitation sheet.
 sealed class AcpElicitationFormOutcome {
   const AcpElicitationFormOutcome();
 }
 
-/// The user reviewed and submitted the form.
+/// The user reviewed and sent the form.
 final class AcpElicitationFormSubmitted extends AcpElicitationFormOutcome {
   /// Creates a submission.
   const AcpElicitationFormSubmitted(this.content);
@@ -22,41 +26,60 @@ final class AcpElicitationFormSubmitted extends AcpElicitationFormOutcome {
   final Map<String, Object?> content;
 }
 
-/// The user explicitly declined to answer.
+/// The user chose not to answer.
 final class AcpElicitationFormDeclined extends AcpElicitationFormOutcome {
   /// Creates a decline.
   const AcpElicitationFormDeclined();
 }
 
-/// Shows [request] as an editable form. Defaults are pre-filled and every
-/// value stays editable until the user submits. Completing [withdrawn] (the
-/// agent cancelled the request) closes the sheet with `null`.
+/// Delivers an answer from the sheet. Completes with `null` once the agent
+/// has it, or with a message to show while the sheet stays open and keeps
+/// the draft.
+typedef AcpElicitationFormSend = Future<String?> Function(
+  AcpElicitationFormOutcome outcome,
+);
+
+/// Shows [draft]'s request as an answer sheet.
+///
+/// The sheet sends through [onSend] and closes only once that succeeds.
+/// Closing it any other way answers nothing: the request stays pending and
+/// [draft] keeps the answers for next time. Completing [withdrawn] (the
+/// agent cancelled the request) closes the sheet. Completes with the outcome
+/// that was sent, or `null`.
 Future<AcpElicitationFormOutcome?> showAcpElicitationFormSheet(
   BuildContext context, {
   required String agentLabel,
-  required AcpFormElicitation request,
+  required AcpElicitationDraft draft,
+  required AcpElicitationFormSend onSend,
   Future<void>? withdrawn,
 }) => showAcpWithdrawableSheet<AcpElicitationFormOutcome>(
   context,
   withdrawn: withdrawn,
-  builder: (context) =>
-      AcpElicitationFormSheet(agentLabel: agentLabel, request: request),
+  builder: (context) => AcpElicitationFormSheet(
+    agentLabel: agentLabel,
+    draft: draft,
+    onSend: onSend,
+  ),
 );
 
-/// The body of the form-mode elicitation sheet.
+/// The body of the answer sheet.
 class AcpElicitationFormSheet extends StatefulWidget {
   /// Creates the sheet body.
   const AcpElicitationFormSheet({
     required this.agentLabel,
-    required this.request,
+    required this.draft,
+    required this.onSend,
     super.key,
   });
 
   /// Display name of the agent asking.
   final String agentLabel;
 
-  /// The form to render.
-  final AcpFormElicitation request;
+  /// The answers in progress.
+  final AcpElicitationDraft draft;
+
+  /// Delivers the answer.
+  final AcpElicitationFormSend onSend;
 
   @override
   State<AcpElicitationFormSheet> createState() =>
@@ -64,287 +87,841 @@ class AcpElicitationFormSheet extends StatefulWidget {
 }
 
 class _AcpElicitationFormSheetState extends State<AcpElicitationFormSheet> {
-  final _formKey = GlobalKey<FormState>();
-  final _controllers = <String, TextEditingController>{};
-  final _choices = <String, String?>{};
-  // Null until answered: an optional yes/no without a default stays
-  // unanswered unless the user picks one.
-  final _toggles = <String, bool?>{};
-  final _selections = <String, Set<String>>{};
-  // Pattern failures found at submit; a field's entry clears when it changes.
-  final _patternErrors = <String, String>{};
-  var _submitted = false;
-  var _checkingPatterns = false;
+  var _sending = false;
+  String? _sendError;
+  var _direction = 1;
+  // Ephemeral per-sheet state: option filters and focus for "Other" boxes.
+  final _filters = <String, TextEditingController>{};
+  final _otherFocus = <String, FocusNode>{};
+  final _tabKeys = <int, GlobalKey>{};
+  // The sheet's own scope: the shortcut handler sits on it, and focus parks
+  // on it whenever nothing inside has focus.
+  final _scope = FocusScopeNode(debugLabel: 'Answer sheet');
 
-  List<AcpElicitationField> get _fields => widget.request.schema.fields;
+  AcpElicitationDraft get _draft => widget.draft;
+  AcpElicitationQuestionnaire get _questionnaire => _draft.questionnaire;
+  List<AcpElicitationQuestion> get _questions => _questionnaire.questions;
+  bool get _paged => _questionnaire.layout == AcpElicitationLayout.paged;
+  int get _pageCount => _paged ? _questions.length + 1 : 1;
+  int get _page => _paged ? _draft.page.clamp(0, _pageCount - 1) : 0;
+  bool get _onReview => _paged && _page == _questions.length;
 
   @override
   void initState() {
     super.initState();
-    for (final field in _fields) {
-      switch (field) {
-        case AcpStringElicitationField(options: _?, :final defaultValue):
-          _choices[field.name] = defaultValue;
-        case AcpStringElicitationField(:final defaultValue):
-          _controllers[field.name] = TextEditingController(text: defaultValue);
-        case AcpNumberElicitationField(:final defaultValue):
-          _controllers[field.name] = TextEditingController(
-            text: defaultValue == null ? '' : '$defaultValue',
-          );
-        case AcpBooleanElicitationField(:final defaultValue):
-          _toggles[field.name] = defaultValue;
-        case AcpMultiSelectElicitationField(:final defaultValue):
-          _selections[field.name] = {...defaultValue};
-        case AcpUnsupportedElicitationField():
-          break;
-      }
-    }
+    _draft
+      ..hold()
+      ..addListener(_changed);
   }
 
   @override
   void dispose() {
-    for (final controller in _controllers.values) {
-      controller.dispose();
+    _draft
+      ..removeListener(_changed)
+      ..unhold();
+    for (final filter in _filters.values) {
+      filter.dispose();
     }
+    for (final focus in _otherFocus.values) {
+      focus.dispose();
+    }
+    _scope.dispose();
     super.dispose();
   }
 
-  Map<String, Object?> _content() {
-    final content = <String, Object?>{};
-    for (final field in _fields) {
-      switch (field) {
-        case AcpStringElicitationField(options: _?):
-          if (_choices[field.name] case final value?) {
-            content[field.name] = value;
-          }
-        case AcpStringElicitationField():
-          // A required property is present even when empty; an optional
-          // box left empty is unanswered.
-          final text = _controllers[field.name]!.text;
-          if (text.isNotEmpty || field.isRequired) content[field.name] = text;
-        case AcpNumberElicitationField():
-          final text = _controllers[field.name]!.text.trim();
-          if (text.isNotEmpty) content[field.name] = field.parse(text);
-        case AcpBooleanElicitationField():
-          if (_toggles[field.name] case final value?) {
-            content[field.name] = value;
-          }
-        case AcpMultiSelectElicitationField():
-          final selected = _selections[field.name]!;
-          if (selected.isNotEmpty || field.isRequired) {
-            // Keep the agent's option order, not the tap order.
-            content[field.name] = [
-              for (final option in field.options)
-                if (selected.contains(option.value)) option.value,
-            ];
-          }
-        case AcpUnsupportedElicitationField():
-          break;
-      }
-    }
-    return content;
+  void _changed() {
+    if (mounted) setState(() {});
   }
 
-  Future<void> _submit() async {
-    if (_checkingPatterns) return;
-    setState(() {
-      _submitted = true;
-      _patternErrors.clear();
-    });
-    final valid = _formKey.currentState?.validate() ?? false;
-    final content = _content();
-    if (!valid || widget.request.validateContent(content).isNotEmpty) {
-      unawaited(HapticFeedback.mediumImpact());
-      return;
-    }
-    setState(() => _checkingPatterns = true);
-    final mismatched = await widget.request.patternMismatches(content);
-    if (!mounted) return;
-    setState(() {
-      _checkingPatterns = false;
-      for (final name in mismatched) {
-        _patternErrors[name] = AcpFormElicitation.patternMismatchMessage;
+  void _goTo(int page) {
+    if (page == _page || page < 0 || page >= _pageCount) return;
+    _parkFocus();
+    setState(() => _direction = page > _page ? 1 : -1);
+    _draft.page = page;
+    final announcement = page == _questions.length
+        ? 'Review your answers'
+        : 'Question ${page + 1} of ${_questions.length}. '
+              '${_questions[page].prompt}';
+    unawaited(
+      SemanticsService.sendAnnouncement(
+        View.of(context),
+        announcement,
+        Directionality.of(context),
+      ),
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final tab = _tabKeys[page]?.currentContext;
+      if (tab != null && tab.mounted) {
+        unawaited(
+          Scrollable.ensureVisible(
+            tab,
+            alignment: 0.5,
+            duration: MediaQuery.disableAnimationsOf(context)
+                ? Duration.zero
+                : const Duration(milliseconds: 200),
+          ),
+        );
       }
     });
-    if (mismatched.isNotEmpty) {
-      _formKey.currentState?.validate();
-      unawaited(HapticFeedback.mediumImpact());
+  }
+
+  /// Moves focus off any text box onto the sheet's scope, which closes the
+  /// keyboard and keeps the number and Enter shortcuts working.
+  void _parkFocus() {
+    final focused = FocusManager.instance.primaryFocus;
+    if (focused == _scope) return;
+    if (focused != null && focused.ancestors.contains(_scope)) {
+      // An unfocused node hands focus to its nearest enclosing scope.
+      focused.unfocus();
+    } else {
+      _scope.requestFocus();
+    }
+  }
+
+  void _primary() {
+    if (_paged && !_onReview) {
+      _goTo(_page + 1);
+    } else {
+      unawaited(_send());
+    }
+  }
+
+  Future<void> _send() async {
+    if (_sending || !_draft.request.canSubmit) return;
+    _draft.markSendAttempted();
+    final errors = _draft.errors();
+    final content = _draft.content();
+    if (errors.isNotEmpty ||
+        _draft.request.validateContent(content).isNotEmpty) {
+      _showFirstError(errors);
       return;
     }
-    Navigator.of(context).pop(AcpElicitationFormSubmitted(content));
+    setState(() {
+      _sending = true;
+      _sendError = null;
+    });
+    final mismatched = await _draft.request.patternMismatches(content);
+    if (!mounted) return;
+    if (!_isCurrent) {
+      // Closed while the patterns were checked: send nothing.
+      setState(() => _sending = false);
+      return;
+    }
+    if (mismatched.isNotEmpty) {
+      _draft.setPatternErrors(mismatched);
+      setState(() => _sending = false);
+      _showFirstError(_draft.errors());
+      return;
+    }
+    await _deliver(AcpElicitationFormSubmitted(content));
+  }
+
+  void _showFirstError(Map<String, String> errors) {
+    unawaited(HapticFeedback.mediumImpact());
+    if (!_paged) return;
+    if (_draft.firstInvalidQuestion(errors) case final index?) _goTo(index);
+  }
+
+  Future<void> _decline() => _deliver(const AcpElicitationFormDeclined());
+
+  /// Whether the sheet is the top route: not closing, not withdrawn, and
+  /// not covered by a picker.
+  bool get _isCurrent => ModalRoute.isCurrentOf(context) ?? false;
+
+  Future<void> _deliver(AcpElicitationFormOutcome outcome) async {
+    if (_sending && outcome is AcpElicitationFormDeclined) return;
+    if (!_isCurrent) return;
+    setState(() {
+      _sending = true;
+      _sendError = null;
+    });
+    final error = await widget.onSend(outcome);
+    if (!mounted) return;
+    if (error == null) {
+      // A withdrawal may have closed the sheet while the answer was sent.
+      if (_isCurrent) Navigator.of(context).pop(outcome);
+      return;
+    }
+    setState(() {
+      _sending = false;
+      _sendError = error;
+    });
+  }
+
+  bool get _typing {
+    final focused = FocusManager.instance.primaryFocus?.context;
+    return focused != null &&
+        focused.findAncestorWidgetOfExactType<EditableText>() != null;
+  }
+
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent || _sending || _typing) {
+      return KeyEventResult.ignored;
+    }
+    final keyboard = HardwareKeyboard.instance;
+    if (keyboard.isControlPressed ||
+        keyboard.isMetaPressed ||
+        keyboard.isAltPressed) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter) {
+      if (FocusManager.instance.primaryFocus != node) {
+        return KeyEventResult.ignored;
+      }
+      _primary();
+      return KeyEventResult.handled;
+    }
+    final digit = _digits.indexOf(key) + 1;
+    if (digit > 0 && _pickByNumber(digit)) return KeyEventResult.handled;
+    return KeyEventResult.ignored;
+  }
+
+  static const _digits = [
+    LogicalKeyboardKey.digit1,
+    LogicalKeyboardKey.digit2,
+    LogicalKeyboardKey.digit3,
+    LogicalKeyboardKey.digit4,
+    LogicalKeyboardKey.digit5,
+    LogicalKeyboardKey.digit6,
+    LogicalKeyboardKey.digit7,
+    LogicalKeyboardKey.digit8,
+    LogicalKeyboardKey.digit9,
+  ];
+
+  /// Picks option [number] of the current question, counting from 1.
+  bool _pickByNumber(int number) {
+    if (_questionnaire.layout == AcpElicitationLayout.form || _onReview) {
+      return false;
+    }
+    final question = _questions[_page];
+    final field = question.field;
+    final options = switch (field) {
+      AcpStringElicitationField(:final options?) => _visibleOptions(
+        question,
+        options,
+      ),
+      AcpMultiSelectElicitationField(:final options) => _visibleOptions(
+        question,
+        options,
+      ),
+      _ => null,
+    };
+    if (field is AcpBooleanElicitationField && number <= 2) {
+      _draft.setToggle(question, number == 1);
+      return true;
+    }
+    if (options == null) return false;
+    if (number <= options.length) {
+      _pick(question, options[number - 1].value);
+      return true;
+    }
+    if (number == options.length + 1 && _offersOther(question)) {
+      _toggleOther(question);
+      return true;
+    }
+    return false;
+  }
+
+  void _pick(AcpElicitationQuestion question, String value) {
+    if (question.field is AcpMultiSelectElicitationField) {
+      _draft.toggleOption(question, value);
+    } else {
+      _draft.choose(question, value);
+    }
+  }
+
+  bool _offersOther(AcpElicitationQuestion question) =>
+      question.companionRole == AcpCompanionRole.otherOrNote ||
+      question.companionRole == AcpCompanionRole.otherAnswer;
+
+  void _toggleOther(AcpElicitationQuestion question) {
+    final chosen = !_draft.isOtherChosen(question);
+    _draft.setOther(question, chosen: chosen);
+    if (chosen) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _otherFocusFor(question.field.name).requestFocus();
+      });
+    }
+  }
+
+  FocusNode _otherFocusFor(String name) =>
+      _otherFocus.putIfAbsent(name, FocusNode.new);
+
+  List<AcpElicitationOption> _visibleOptions(
+    AcpElicitationQuestion question,
+    List<AcpElicitationOption> options,
+  ) {
+    final query = _filters[question.field.name]?.text.trim().toLowerCase();
+    if (query == null || query.isEmpty) return options;
+    final name = question.field.name;
+    return [
+      for (final option in options)
+        if (option.title.toLowerCase().contains(query) ||
+            (option.description?.toLowerCase().contains(query) ?? false) ||
+            _draft.choiceOf(name) == option.value ||
+            _draft.selectionOf(name).contains(option.value))
+          option,
+    ];
   }
 
   @override
   Widget build(BuildContext context) {
+    final media = MediaQuery.of(context);
+    final keyboardUp = media.viewInsets.bottom > 0;
+    final errors = _draft.errors();
+    final pages = switch (_questionnaire.layout) {
+      AcpElicitationLayout.single => [
+        _questionPage(_questions.single, errors, intro: true),
+      ],
+      AcpElicitationLayout.paged => [
+        for (final (index, question) in _questions.indexed)
+          _questionPage(question, errors, intro: index == 0),
+        _reviewPage(errors),
+      ],
+      AcpElicitationLayout.form => [_formPage(errors)],
+    };
+    return Padding(
+      padding: EdgeInsets.only(bottom: media.viewInsets.bottom),
+      child: LayoutBuilder(
+        builder: (context, constraints) => ConstrainedBox(
+          constraints: BoxConstraints(
+            // Near full height with the keyboard up, so a short landscape
+            // screen keeps the field and the actions in view.
+            maxHeight: constraints.maxHeight * (keyboardUp ? 1 : 0.9),
+          ),
+          child: FocusScope(
+            node: _scope,
+            autofocus: true,
+            onKeyEvent: _onKey,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _SheetHeader(
+                  agentLabel: widget.agentLabel,
+                  onClose: () => Navigator.of(context).pop(),
+                ),
+                if (_paged) _tabs(errors),
+                Divider(
+                  height: 1,
+                  thickness: 1,
+                  color: Theme.of(context).colorScheme.outlineVariant,
+                ),
+                Flexible(
+                  child: _PageStack(
+                    current: _page,
+                    direction: _direction,
+                    pages: pages,
+                  ),
+                ),
+                _footer(context),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _tabs(Map<String, String> errors) => SizedBox(
+    height: 48,
+    child: ListView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.symmetric(horizontal: 18),
+      children: [
+        for (final (index, question) in _questions.indexed)
+          _QuestionTab(
+            key: _tabKeys.putIfAbsent(index, GlobalKey.new),
+            label: question.shortLabel,
+            semanticsLabel: 'Question ${index + 1}',
+            state:
+                _draft.sendAttempted &&
+                    (errors.containsKey(question.field.name) ||
+                        errors.containsKey(question.companion?.name))
+                ? _TabState.invalid
+                : _draft.summarize(question).answer != null
+                ? _TabState.answered
+                : _TabState.open,
+            current: index == _page,
+            onTap: () => _goTo(index),
+          ),
+        _QuestionTab(
+          key: _tabKeys.putIfAbsent(_questions.length, GlobalKey.new),
+          label: 'Review',
+          semanticsLabel: 'Review',
+          state: _TabState.review,
+          current: _onReview,
+          onTap: () => _goTo(_questions.length),
+        ),
+      ],
+    ),
+  );
+
+  Widget _footer(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final canSubmit = _draft.request.canSubmit;
+    final primaryLabel = _sending
+        ? 'Sending…'
+        : switch (_questionnaire.layout) {
+            AcpElicitationLayout.single => 'Send answer',
+            AcpElicitationLayout.form => 'Send',
+            AcpElicitationLayout.paged when _onReview => 'Send answers',
+            AcpElicitationLayout.paged when _page == _questions.length - 1 =>
+              'Review',
+            AcpElicitationLayout.paged => 'Next',
+          };
+    final sendsNow = !_paged || _onReview;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        border: Border(top: BorderSide(color: scheme.outlineVariant)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(
+            FluttyTheme.spacingMd,
+            10,
+            FluttyTheme.spacingMd,
+            10,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (_sendError case final error?) ...[
+                AcpElicitationNotice(
+                  icon: Icons.error_outline,
+                  color: scheme.error,
+                  text: error,
+                ),
+                const SizedBox(height: FluttyTheme.spacingSm),
+              ] else if (!canSubmit) ...[
+                const AcpElicitationNotice(
+                  icon: Icons.info_outline,
+                  text:
+                      'This request needs a field MonkeySSH can’t show. You '
+                      'can skip it.',
+                ),
+                const SizedBox(height: FluttyTheme.spacingSm),
+              ],
+              OverflowBar(
+                alignment: MainAxisAlignment.spaceBetween,
+                overflowAlignment: OverflowBarAlignment.end,
+                overflowSpacing: FluttyTheme.spacingXs,
+                children: [
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      foregroundColor: scheme.onSurfaceVariant,
+                    ),
+                    onPressed: _sending ? null : _decline,
+                    child: Text(_paged ? 'Skip all' : 'Skip'),
+                  ),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (_paged && _page > 0) ...[
+                        TextButton(
+                          style: TextButton.styleFrom(
+                            foregroundColor: scheme.onSurface,
+                          ),
+                          onPressed: _sending ? null : () => _goTo(_page - 1),
+                          child: const Text('Back'),
+                        ),
+                        const SizedBox(width: FluttyTheme.spacingXs),
+                      ],
+                      FilledButton(
+                        onPressed: _sending || (sendsNow && !canSubmit)
+                            ? null
+                            : _primary,
+                        child: Text(primaryLabel),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // Pages ------------------------------------------------------------------
+
+  Widget _scrollPage(List<Widget> children) => SingleChildScrollView(
+    primary: false,
+    padding: const EdgeInsets.fromLTRB(
+      FluttyTheme.spacingLg,
+      20,
+      FluttyTheme.spacingLg,
+      FluttyTheme.spacingLg,
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: children,
+    ),
+  );
+
+  /// One question's page. The first page also carries the request message
+  /// when no question uses it ([intro]); it scrolls with the page, so a long
+  /// message never crowds out the answers.
+  Widget _questionPage(
+    AcpElicitationQuestion question,
+    Map<String, String> errors, {
+    required bool intro,
+  }) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final schema = widget.request.schema;
-    final canSubmit = widget.request.canSubmit;
-    final maxHeight = MediaQuery.sizeOf(context).height * 0.86;
-    return Padding(
-      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: maxHeight),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            AcpElicitationSheetHeader(
-              title: '${widget.agentLabel} needs your input',
-              onDismiss: () => Navigator.of(context).pop(),
-            ),
-            Flexible(
-              child: Form(
-                key: _formKey,
-                // Until the first submit, each field checks only itself once
-                // touched, so answering one question never flags another.
-                autovalidateMode: _submitted
-                    ? AutovalidateMode.always
-                    : AutovalidateMode.disabled,
-                child: ListView(
-                  shrinkWrap: true,
-                  padding: const EdgeInsets.fromLTRB(
-                    FluttyTheme.spacingLg,
-                    FluttyTheme.spacingXs,
-                    FluttyTheme.spacingLg,
-                    FluttyTheme.spacingMd,
-                  ),
-                  children: [
-                    if (widget.request.message.trim().isNotEmpty)
-                      Text(
-                        widget.request.message,
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: scheme.onSurface,
-                          height: 1.45,
-                        ),
-                      ),
-                    if (schema.title?.trim().isNotEmpty ?? false) ...[
-                      const SizedBox(height: FluttyTheme.spacingMd),
-                      Text(schema.title!, style: theme.textTheme.titleSmall),
-                    ],
-                    if (schema.description?.trim().isNotEmpty ?? false) ...[
-                      const SizedBox(height: FluttyTheme.spacingXs),
-                      Text(
-                        schema.description!,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
-                    const SizedBox(height: FluttyTheme.spacingSm),
-                    AcpElicitationNotice(
-                      icon: Icons.shield_outlined,
-                      text:
-                          'Shared with ${widget.agentLabel}. Never enter '
-                          'passwords, API keys, or tokens here.',
-                    ),
-                    for (final field in _fields) ...[
-                      const SizedBox(height: FluttyTheme.spacingLg),
-                      _buildField(context, field),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-            AcpElicitationSheetFooter(
-              notice: canSubmit
-                  ? null
-                  : 'This request needs a field MonkeySSH can’t show. You '
-                        'can decline it or dismiss it.',
-              secondary: TextButton(
-                style: TextButton.styleFrom(foregroundColor: scheme.error),
-                onPressed: () =>
-                    Navigator.of(context)
-                        .pop(const AcpElicitationFormDeclined()),
-                child: const Text('Decline'),
-              ),
-              primary: FilledButton(
-                onPressed: canSubmit && !_checkingPatterns ? _submit : null,
-                child: const Text('Submit'),
-              ),
-            ),
-          ],
+    final hint = _constraintHint(question.field);
+    return _scrollPage([
+      if (intro && _questionnaire.intro != null) ...[
+        Text(
+          _questionnaire.intro!,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: scheme.onSurfaceVariant,
+            height: 1.45,
+          ),
         ),
+        const SizedBox(height: 14),
+      ],
+      Semantics(
+        header: true,
+        child: Text(question.prompt, style: _promptStyle(context)),
       ),
-    );
+      if (question.detail case final detail?) ...[
+        const SizedBox(height: 6),
+        Text(
+          detail,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: scheme.onSurfaceVariant,
+            height: 1.45,
+          ),
+        ),
+      ],
+      if (hint != null) ...[
+        const SizedBox(height: 6),
+        Text(
+          hint,
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: scheme.onSurfaceVariant,
+          ),
+        ),
+      ],
+      const SizedBox(height: 20),
+      ..._answer(question, errors, shortcuts: true),
+    ]);
   }
 
-  Widget _buildField(BuildContext context, AcpElicitationField field) =>
-      switch (field) {
-        AcpStringElicitationField(:final options?)
-            when options.length <= _chipLimit =>
-          _choiceChips(field, options),
-        AcpStringElicitationField(:final options?) => _choiceDropdown(
-          field,
-          options,
+  Widget _formPage(Map<String, String> errors) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final schema = _draft.request.schema;
+    final message = _draft.request.message.trim();
+    final anyRequired = _questions.any((question) => question.field.isRequired);
+    return _scrollPage([
+      if (message.isNotEmpty)
+        Semantics(
+          header: true,
+          child: Text(message, style: _promptStyle(context)),
         ),
-        AcpStringElicitationField() => _textField(field),
-        AcpNumberElicitationField() => _numberField(field),
-        AcpBooleanElicitationField() => _yesNoChips(field),
-        AcpMultiSelectElicitationField() => _multiSelect(field),
-        AcpUnsupportedElicitationField() => _unsupported(field),
-      };
+      if (schema.title?.trim() case final title? when title.isNotEmpty) ...[
+        const SizedBox(height: FluttyTheme.spacingSm),
+        Text(title, style: theme.textTheme.titleSmall),
+      ],
+      if (schema.description?.trim() case final text? when text.isNotEmpty) ...[
+        const SizedBox(height: FluttyTheme.spacingXs),
+        Text(
+          text,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: scheme.onSurfaceVariant,
+          ),
+        ),
+      ],
+      for (final (index, question) in _questions.indexed) ...[
+        SizedBox(height: index == 0 && message.isEmpty ? 0 : 24),
+        _FieldLabel(
+          field: question.field,
+          hint: _constraintHint(question.field),
+          markOptional: anyRequired,
+        ),
+        const SizedBox(height: FluttyTheme.spacingSm),
+        ..._answer(question, errors, shortcuts: false),
+      ],
+    ]);
+  }
 
-  Widget _textField(AcpStringElicitationField field) {
-    final controller = _controllers[field.name]!;
-    final format = field.format;
-    return _Labeled(
-      field: field,
-      hint: _lengthHint(field),
-      child: TextFormField(
-        autovalidateMode: AutovalidateMode.onUserInteraction,
-        controller: controller,
-        keyboardType: switch (format) {
-          AcpElicitationStringFormat.email => TextInputType.emailAddress,
-          AcpElicitationStringFormat.uri => TextInputType.url,
-          AcpElicitationStringFormat.date ||
-          AcpElicitationStringFormat.dateTime => TextInputType.datetime,
-          null => TextInputType.text,
-        },
-        autocorrect: format == null,
-        enableSuggestions: format == null,
-        textCapitalization: format == null
-            ? TextCapitalization.sentences
-            : TextCapitalization.none,
-        textInputAction: TextInputAction.next,
-        style: format == null ? null : FluttyTheme.monoStyle,
-        inputFormatters: [
-          // A zero limit (`maxLength: 0`) only allows an empty answer, and
-          // the length formatter rejects zero.
-          if (field.inputLimit > 0)
-            LengthLimitingTextInputFormatter(field.inputLimit)
-          else
-            FilteringTextInputFormatter.deny(RegExp(r'[\s\S]')),
-        ],
-        decoration: InputDecoration(
-          hintText: switch (format) {
-            AcpElicitationStringFormat.email => 'name@example.com',
-            AcpElicitationStringFormat.uri => 'https://',
-            AcpElicitationStringFormat.date => 'YYYY-MM-DD',
-            AcpElicitationStringFormat.dateTime => '2026-10-01T09:30:00Z',
-            null => null,
-          },
-          suffixIcon: format == AcpElicitationStringFormat.date
-              ? IconButton(
-                  tooltip: 'Pick a date',
-                  icon: const Icon(Icons.calendar_today_outlined, size: 20),
-                  onPressed: () => _pickDate(controller),
-                )
+  Widget _reviewPage(Map<String, String> errors) {
+    final scheme = Theme.of(context).colorScheme;
+    return _scrollPage([
+      Semantics(
+        header: true,
+        child: Text('Review your answers', style: _promptStyle(context)),
+      ),
+      const SizedBox(height: FluttyTheme.spacingMd),
+      DecoratedBox(
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+          border: Border.all(color: scheme.outlineVariant),
+        ),
+        child: Material(
+          type: MaterialType.transparency,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final (index, question) in _questions.indexed) ...[
+                if (index > 0)
+                  Divider(
+                    height: 1,
+                    thickness: 1,
+                    color: scheme.outlineVariant,
+                  ),
+                _ReviewRow(
+                  label: question.shortLabel,
+                  summary: _draft.summarize(question),
+                  error:
+                      errors[question.field.name] ??
+                      errors[question.companion?.name],
+                  first: index == 0,
+                  last: index == _questions.length - 1,
+                  onTap: _sending ? null : () => _goTo(index),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    ]);
+  }
+
+  // Answer controls --------------------------------------------------------
+
+  List<Widget> _answer(
+    AcpElicitationQuestion question,
+    Map<String, String> errors, {
+    required bool shortcuts,
+  }) {
+    final field = question.field;
+    final error = _draft.visibleError(field.name, errors);
+    final enabled = !_sending;
+    return switch (field) {
+      AcpStringElicitationField(:final options?) => _choices(
+        question,
+        options,
+        error: error,
+        errors: errors,
+        shortcuts: shortcuts,
+      ),
+      AcpMultiSelectElicitationField(:final options) => _choices(
+        question,
+        options,
+        error: error,
+        errors: errors,
+        shortcuts: shortcuts,
+      ),
+      AcpBooleanElicitationField() => [
+        if (error != null) _ErrorLine(error),
+        AcpYesNoChoice(
+          value: _draft.toggleOf(field.name),
+          shortcuts: shortcuts,
+          onChanged: enabled
+              ? (value) => _draft.setToggle(question, value)
               : null,
         ),
-        onChanged: (_) {
-          if (_patternErrors.remove(field.name) != null) setState(() {});
-        },
-        validator: (text) {
-          final value = text ?? '';
-          return field.validate(
-                value.isEmpty && !field.isRequired ? null : value,
-              ) ??
-              _patternErrors[field.name];
-        },
+        ..._note(question, errors),
+      ],
+      AcpStringElicitationField() => [
+        _textField(field, error),
+        ..._note(question, errors),
+      ],
+      AcpNumberElicitationField() => [
+        _numberField(field, error),
+        ..._note(question, errors),
+      ],
+      AcpUnsupportedElicitationField() => [
+        AcpElicitationNotice(
+          icon: Icons.block,
+          color: field.isRequired ? Theme.of(context).colorScheme.error : null,
+          text: field.isRequired
+              ? 'MonkeySSH can’t show this required field.'
+              : 'MonkeySSH can’t show this field. It will be left out.',
+        ),
+      ],
+    };
+  }
+
+  List<Widget> _choices(
+    AcpElicitationQuestion question,
+    List<AcpElicitationOption> options, {
+    required String? error,
+    required Map<String, String> errors,
+    required bool shortcuts,
+  }) {
+    final field = question.field;
+    final multiple = field is AcpMultiSelectElicitationField;
+    final name = field.name;
+    final enabled = !_sending;
+    final filterable = options.length > _filterThreshold;
+    final visible = _visibleOptions(question, options);
+    final short =
+        !shortcuts &&
+        options.length <= 4 &&
+        !_offersOther(question) &&
+        options.every(
+          (option) => option.description == null && option.preview == null,
+        );
+    bool selected(AcpElicitationOption option) => multiple
+        ? _draft.selectionOf(name).contains(option.value)
+        : _draft.choiceOf(name) == option.value;
+    if (short) {
+      return [
+        if (error != null) _ErrorLine(error),
+        AcpChoiceSegments(
+          labels: [for (final option in options) option.title],
+          selected: [for (final option in options) selected(option)],
+          multiple: multiple,
+          onTap: enabled
+              ? (index) => _pick(question, options[index].value)
+              : null,
+        ),
+      ];
+    }
+    final otherChosen = _draft.isOtherChosen(question);
+    final companion = question.companion;
+    return [
+      if (error != null) _ErrorLine(error),
+      if (filterable) ...[
+        AcpAnswerTextField(
+          controller: _filters.putIfAbsent(
+            name,
+            () => TextEditingController()..addListener(() => setState(() {})),
+          ),
+          agentLabel: widget.agentLabel,
+          hintText: 'Filter ${options.length} options',
+          prefixIcon: const Icon(Icons.search, size: 20),
+          autocorrect: false,
+        ),
+        const SizedBox(height: 12),
+      ],
+      for (final (index, option) in visible.indexed) ...[
+        if (index > 0) const SizedBox(height: FluttyTheme.spacingSm),
+        AcpChoiceTile(
+          label: option.title,
+          description: option.description,
+          multiple: multiple,
+          selected: selected(option),
+          shortcut: shortcuts && index < 9 ? index + 1 : null,
+          onTap: enabled ? () => _pick(question, option.value) : null,
+        ),
+        if (option.preview case final preview?)
+          AcpChoicePreview(optionLabel: option.title, preview: preview),
+      ],
+      if (visible.isEmpty)
+        Text(
+          'No options match.',
+          style: Theme.of(context).textTheme.bodyMedium
+              ?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
+        ),
+      if (_offersOther(question) && companion != null) ...[
+        const SizedBox(height: FluttyTheme.spacingSm),
+        AcpChoiceTile(
+          label: 'Other',
+          description: otherChosen ? null : 'Write your own answer',
+          multiple: multiple,
+          selected: otherChosen,
+          shortcut: shortcuts && visible.length < 9 ? visible.length + 1 : null,
+          onTap: enabled ? () => _toggleOther(question) : null,
+        ),
+        if (otherChosen) ...[
+          const SizedBox(height: FluttyTheme.spacingSm),
+          AcpAnswerTextField(
+            controller: _draft.controllerFor(companion.name),
+            focusNode: _otherFocusFor(name),
+            agentLabel: widget.agentLabel,
+            hintText: 'Write your answer',
+            maxLines: 4,
+            enabled: enabled,
+            inputFormatters: _lengthLimit(companion),
+            errorText: _draft.visibleError(companion.name, errors),
+          ),
+        ],
+      ],
+      ..._note(question, errors),
+    ];
+  }
+
+  /// The note box under an answered question, when the agent takes notes.
+  List<Widget> _note(
+    AcpElicitationQuestion question,
+    Map<String, String> errors,
+  ) {
+    final companion = question.companion;
+    if (companion == null || !_draft.companionIsNote(question)) return const [];
+    return [
+      const SizedBox(height: 12),
+      AcpAnswerTextField(
+        controller: _draft.controllerFor(companion.name),
+        agentLabel: widget.agentLabel,
+        hintText: 'Add a note (optional)',
+        prefixIcon: const Icon(Icons.edit_note, size: 22),
+        maxLines: 4,
+        enabled: !_sending,
+        inputFormatters: _lengthLimit(companion),
+        errorText: _draft.visibleError(companion.name, errors),
       ),
+    ];
+  }
+
+  Widget _textField(AcpStringElicitationField field, String? error) {
+    final controller = _draft.controllerFor(field.name);
+    final format = field.format;
+    return AcpAnswerTextField(
+      controller: controller,
+      agentLabel: widget.agentLabel,
+      enabled: !_sending,
+      errorText: error,
+      monospace: format != null,
+      autocorrect: format == null,
+      maxLines: format == null ? 4 : 1,
+      keyboardType: switch (format) {
+        AcpElicitationStringFormat.email => TextInputType.emailAddress,
+        AcpElicitationStringFormat.uri => TextInputType.url,
+        AcpElicitationStringFormat.date ||
+        AcpElicitationStringFormat.dateTime => TextInputType.datetime,
+        null => TextInputType.text,
+      },
+      inputFormatters: _lengthLimit(field),
+      hintText: switch (format) {
+        AcpElicitationStringFormat.email => 'name@example.com',
+        AcpElicitationStringFormat.uri => 'https://',
+        AcpElicitationStringFormat.date => 'YYYY-MM-DD',
+        AcpElicitationStringFormat.dateTime => '2026-10-01T09:30:00Z',
+        null => 'Write your answer',
+      },
+      suffixIcon: format == AcpElicitationStringFormat.date
+          ? IconButton(
+              tooltip: 'Pick a date',
+              icon: const Icon(Icons.calendar_today_outlined, size: 20),
+              onPressed: _sending ? null : () => _pickDate(controller),
+            )
+          : null,
     );
   }
+
+  static List<TextInputFormatter> _lengthLimit(
+    AcpStringElicitationField field,
+  ) => [
+    // A zero limit (`maxLength: 0`) only allows an empty answer, and the
+    // length formatter rejects zero.
+    if (field.inputLimit > 0)
+      LengthLimitingTextInputFormatter(field.inputLimit)
+    else
+      FilteringTextInputFormatter.deny(RegExp(r'[\s\S]')),
+  ];
 
   Future<void> _pickDate(TextEditingController controller) async {
     final firstDate = DateTime(1900);
@@ -373,244 +950,399 @@ class _AcpElicitationFormSheetState extends State<AcpElicitationFormSheet> {
         '${two(picked.month)}-${two(picked.day)}';
   }
 
-  Widget _numberField(AcpNumberElicitationField field) {
+  Widget _numberField(AcpNumberElicitationField field, String? error) {
     final min = field.minimum;
-    final max = field.maximum;
-    return _Labeled(
-      field: field,
-      hint: switch ((min, max)) {
-        (final low?, final high?) => 'From $low to $high',
-        (final low?, null) => '$low or more',
-        (null, final high?) => '$high or less',
-        _ => field.integer ? 'A whole number' : null,
-      },
-      child: TextFormField(
-        autovalidateMode: AutovalidateMode.onUserInteraction,
-        controller: _controllers[field.name],
-        keyboardType: TextInputType.numberWithOptions(
-          signed: min == null || min < 0,
-          decimal: !field.integer,
+    return AcpAnswerTextField(
+      controller: _draft.controllerFor(field.name),
+      agentLabel: widget.agentLabel,
+      enabled: !_sending,
+      errorText: error,
+      monospace: true,
+      autocorrect: false,
+      keyboardType: TextInputType.numberWithOptions(
+        signed: min == null || min < 0,
+        decimal: !field.integer,
+      ),
+      inputFormatters: [
+        FilteringTextInputFormatter.allow(
+          field.integer ? RegExp('[0-9-]') : RegExp(r'[0-9eE+\-.]'),
         ),
-        textInputAction: TextInputAction.next,
-        style: FluttyTheme.monoStyle,
-        inputFormatters: [
-          FilteringTextInputFormatter.allow(
-            field.integer ? RegExp('[0-9-]') : RegExp(r'[0-9eE+\-.]'),
-          ),
-          LengthLimitingTextInputFormatter(32),
-        ],
-        validator: (text) {
-          final value = text?.trim() ?? '';
-          if (value.isEmpty) return field.validate(null);
-          final parsed = field.parse(value);
-          if (parsed == null) {
-            return field.integer ? 'Enter a whole number' : 'Enter a number';
-          }
-          return field.validate(parsed);
-        },
-      ),
-    );
-  }
-
-  /// Yes and No as choice chips, like single-choice fields, so a question
-  /// can show that it has not been answered yet.
-  Widget _yesNoChips(AcpBooleanElicitationField field) => FormField<bool>(
-    autovalidateMode: AutovalidateMode.onUserInteraction,
-    initialValue: _toggles[field.name],
-    validator: field.validate,
-    builder: (state) => _Labeled(
-      field: field,
-      error: state.errorText,
-      child: Wrap(
-        spacing: FluttyTheme.spacingSm,
-        runSpacing: FluttyTheme.spacingXs,
-        children: [
-          for (final (answer, label) in const [(true, 'Yes'), (false, 'No')])
-            ChoiceChip(
-              label: Text(label),
-              selected: state.value == answer,
-              onSelected: (selected) {
-                // An optional answer can be cleared by tapping it again.
-                final value = selected || field.isRequired ? answer : null;
-                state.didChange(value);
-                setState(() => _toggles[field.name] = value);
-              },
-            ),
-        ],
-      ),
-    ),
-  );
-
-  Widget _choiceChips(
-    AcpStringElicitationField field,
-    List<AcpElicitationOption> options,
-  ) => FormField<String>(
-    autovalidateMode: AutovalidateMode.onUserInteraction,
-    initialValue: _choices[field.name],
-    validator: field.validate,
-    builder: (state) => _Labeled(
-      field: field,
-      error: state.errorText,
-      child: Wrap(
-        spacing: FluttyTheme.spacingSm,
-        runSpacing: FluttyTheme.spacingXs,
-        children: [
-          for (final option in options)
-            ChoiceChip(
-              label: Text(option.title),
-              selected: state.value == option.value,
-              onSelected: (selected) {
-                // An optional choice can be cleared by tapping it again.
-                final value = selected
-                    ? option.value
-                    : (field.isRequired ? option.value : null);
-                state.didChange(value);
-                setState(() => _choices[field.name] = value);
-              },
-            ),
-        ],
-      ),
-    ),
-  );
-
-  Widget _choiceDropdown(
-    AcpStringElicitationField field,
-    List<AcpElicitationOption> options,
-  ) => _Labeled(
-    field: field,
-    child: DropdownButtonFormField<String>(
-      autovalidateMode: AutovalidateMode.onUserInteraction,
-      initialValue: _choices[field.name],
-      isExpanded: true,
-      hint: const Text('Choose one'),
-      items: [
-        if (!field.isRequired)
-          const DropdownMenuItem<String>(child: Text('No answer')),
-        for (final option in options)
-          DropdownMenuItem<String>(
-            value: option.value,
-            child: Text(option.title, overflow: TextOverflow.ellipsis),
-          ),
+        LengthLimitingTextInputFormatter(32),
       ],
-      onChanged: (value) => setState(() => _choices[field.name] = value),
-      validator: field.validate,
-    ),
-  );
+    );
+  }
 
-  Widget _multiSelect(AcpMultiSelectElicitationField field) {
-    final min = field.minItems;
-    final max = field.maxItems;
-    return FormField<Set<String>>(
-      autovalidateMode: AutovalidateMode.onUserInteraction,
-      initialValue: _selections[field.name],
-      validator: (value) {
-        final selected = value ?? const <String>{};
-        if (selected.isEmpty && !field.isRequired) return null;
-        return field.validate([
-          for (final option in field.options)
-            if (selected.contains(option.value)) option.value,
-        ]);
+  static String? _constraintHint(AcpElicitationField field) => switch (field) {
+    AcpMultiSelectElicitationField(:final minItems, :final maxItems) =>
+      switch ((minItems, maxItems)) {
+        (final low?, final high?) when low == high => 'Choose $low.',
+        (final low?, final high?) when low > 0 => 'Choose $low to $high.',
+        (final low?, null) when low > 0 => 'Choose at least $low.',
+        (_, final high?) => 'Choose up to $high.',
+        _ => 'Choose all that apply.',
       },
-      builder: (state) => _Labeled(
-        field: field,
-        hint: switch ((min, max)) {
-          (final low?, final high?) when low == high => 'Choose $low',
-          (final low?, final high?) => 'Choose $low to $high',
-          (final low?, null) when low > 0 => 'Choose at least $low',
-          (_, final high?) => 'Choose up to $high',
-          _ => 'Choose any',
-        },
-        error: state.errorText,
-        child: Wrap(
-          spacing: FluttyTheme.spacingSm,
-          runSpacing: FluttyTheme.spacingXs,
-          children: [
-            for (final option in field.options)
-              FilterChip(
-                label: Text(option.title),
-                selected: state.value?.contains(option.value) ?? false,
-                onSelected: (selected) {
-                  final next = {...?state.value};
-                  selected ? next.add(option.value) : next.remove(option.value);
-                  state.didChange(next);
-                  setState(() => _selections[field.name] = next);
-                },
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _unsupported(AcpUnsupportedElicitationField field) {
-    final scheme = Theme.of(context).colorScheme;
-    return _Labeled(
-      field: field,
-      child: AcpElicitationNotice(
-        icon: Icons.block,
-        color: field.isRequired ? scheme.error : null,
-        text: field.isRequired
-            ? 'MonkeySSH can’t show this required field.'
-            : 'MonkeySSH can’t show this field. It will be left out.',
-      ),
-    );
-  }
-
-  static String? _lengthHint(AcpStringElicitationField field) =>
-      switch ((field.minLength, field.maxLength)) {
-        (final low?, final high?) when low > 0 => '$low to $high characters',
-        (final low?, null) when low > 0 => 'At least $low characters',
-        (_, final high?) => 'Up to $high characters',
+    AcpNumberElicitationField(:final minimum, :final maximum) => switch ((
+      minimum,
+      maximum,
+    )) {
+      (final low?, final high?) => 'From $low to $high.',
+      (final low?, null) => '$low or more.',
+      (null, final high?) => '$high or less.',
+      _ => field.integer ? 'A whole number.' : null,
+    },
+    AcpStringElicitationField(
+      options: null,
+      :final minLength,
+      :final maxLength,
+    ) =>
+      switch ((minLength, maxLength)) {
+        (final low?, final high?) when low > 0 => '$low to $high characters.',
+        (final low?, null) when low > 0 => 'At least $low characters.',
+        (_, final high?) => 'Up to $high characters.',
         _ => null,
-      };
+      },
+    _ => null,
+  };
+
+  static TextStyle? _promptStyle(BuildContext context) {
+    final theme = Theme.of(context);
+    return theme.textTheme.titleLarge?.copyWith(
+      fontSize: 19,
+      fontWeight: FontWeight.w600,
+      height: 1.35,
+      letterSpacing: -0.2,
+      color: theme.colorScheme.onSurface,
+    );
+  }
 }
 
-/// Choices up to this count render as chips; more fall back to a menu.
-const _chipLimit = 6;
+/// Questions with more options than this get a filter box.
+const _filterThreshold = 8;
 
-/// A field label with an optional constraint hint, description, and error,
-/// wrapped around the field's control.
-class _Labeled extends StatelessWidget {
-  const _Labeled({
-    required this.field,
-    required this.child,
-    this.hint,
-    this.error,
+class _SheetHeader extends StatelessWidget {
+  const _SheetHeader({required this.agentLabel, required this.onClose});
+
+  final String agentLabel;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final mono = FluttyTheme.displayMono(
+      fontSize: 15,
+      color: scheme.onSurface,
+      letterSpacing: -0.2,
+    );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(FluttyTheme.spacingLg, 0, 8, 4),
+      child: Row(
+        children: [
+          ExcludeSemantics(
+            child: CursorBlock(color: scheme.onSurface, size: 9),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Semantics(
+              header: true,
+              child: Text.rich(
+                TextSpan(
+                  children: [
+                    TextSpan(text: agentLabel),
+                    TextSpan(
+                      text: ' asks',
+                      style: mono.copyWith(
+                        fontWeight: FontWeight.w400,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+                style: mono,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: 'Answer later',
+            icon: const Icon(Icons.close),
+            color: scheme.onSurfaceVariant,
+            onPressed: onClose,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+enum _TabState { open, answered, invalid, review }
+
+class _QuestionTab extends StatelessWidget {
+  const _QuestionTab({
+    required this.label,
+    required this.semanticsLabel,
+    required this.state,
+    required this.current,
+    required this.onTap,
+    super.key,
   });
 
-  final AcpElicitationField field;
-  final Widget child;
-  final String? hint;
+  final String label;
+  final String semanticsLabel;
+  final _TabState state;
+  final bool current;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final (icon, iconColor, status) = switch (state) {
+      _TabState.answered => (Icons.check_rounded, scheme.onSurface, 'answered'),
+      _TabState.invalid => (
+        Icons.error_outline,
+        scheme.error,
+        'needs an answer',
+      ),
+      _TabState.review => (
+        Icons.checklist_rounded,
+        scheme.onSurfaceVariant,
+        null,
+      ),
+      _TabState.open => (
+        Icons.radio_button_unchecked,
+        scheme.onSurfaceVariant,
+        'not answered',
+      ),
+    };
+    return Semantics(
+      button: true,
+      selected: current,
+      label: [
+        semanticsLabel,
+        if (label != semanticsLabel) label,
+        ?status,
+      ].join(', '),
+      excludeSemantics: true,
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 6),
+        child: Material(
+          color: current ? scheme.surfaceContainerHighest : Colors.transparent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+            side: BorderSide(
+              color: current ? scheme.outline : Colors.transparent,
+            ),
+          ),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(icon, size: 15, color: iconColor),
+                  const SizedBox(width: 6),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 150),
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: FluttyTheme.monoStyle.copyWith(
+                        fontSize: 12.5,
+                        fontWeight: current ? FontWeight.w600 : FontWeight.w500,
+                        color: current
+                            ? scheme.onSurface
+                            : scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ReviewRow extends StatelessWidget {
+  const _ReviewRow({
+    required this.label,
+    required this.summary,
+    required this.error,
+    required this.first,
+    required this.last,
+    required this.onTap,
+  });
+
+  final String label;
+  final AcpElicitationAnswerSummary summary;
   final String? error;
+  final bool first;
+  final bool last;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        _FieldLabel(field: field, hint: hint),
-        const SizedBox(height: FluttyTheme.spacingSm),
-        child,
-        if (error != null)
-          Padding(
-            padding: const EdgeInsets.only(top: FluttyTheme.spacingXs),
-            child: Text(
-              error!,
-              style: theme.textTheme.bodySmall?.copyWith(color: scheme.error),
+    final answer = summary.answer;
+    final note = summary.note;
+    final status = error ?? answer ?? 'No answer';
+    return Semantics(
+      button: true,
+      label: [label, status, if (note != null) 'Note: $note'].join('. '),
+      hint: 'Edit',
+      excludeSemantics: true,
+      onTap: onTap,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.vertical(
+          top: first
+              ? const Radius.circular(FluttyTheme.radiusMd)
+              : Radius.zero,
+          bottom: last
+              ? const Radius.circular(FluttyTheme.radiusMd)
+              : Radius.zero,
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 6, 12),
+          child: LayoutBuilder(
+            builder: (context, constraints) => Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SizedBox(
+                  width: (constraints.maxWidth * 0.32).clamp(72, 128),
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: Text(
+                      label,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: FluttyTheme.monoStyle.copyWith(
+                        fontSize: 12.5,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (error case final message?)
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.only(top: 1),
+                              child: Icon(
+                                Icons.error_outline,
+                                size: 16,
+                                color: scheme.error,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                message,
+                                style: theme.textTheme.bodyMedium?.copyWith(
+                                  color: scheme.error,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        )
+                      else
+                        Text(
+                          answer ?? 'No answer',
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            fontSize: 15,
+                            height: 1.35,
+                            fontWeight: answer == null
+                                ? FontWeight.w400
+                                : FontWeight.w600,
+                            color: answer == null
+                                ? scheme.onSurfaceVariant
+                                : scheme.onSurface,
+                          ),
+                        ),
+                      if (note != null) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          'Note: $note',
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                Icon(
+                  Icons.chevron_right,
+                  size: 20,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ],
             ),
           ),
-      ],
+        ),
+      ),
     );
   }
 }
 
+class _ErrorLine extends StatelessWidget {
+  const _ErrorLine(this.message);
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Semantics(
+        liveRegion: true,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(Icons.error_outline, size: 16, color: scheme.error),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                message,
+                style: theme.textTheme.bodySmall?.copyWith(color: scheme.error),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// A form field's label, with its description and constraint hint.
 class _FieldLabel extends StatelessWidget {
-  const _FieldLabel({required this.field, this.hint});
+  const _FieldLabel({
+    required this.field,
+    required this.markOptional,
+    this.hint,
+  });
 
   final AcpElicitationField field;
+  final bool markOptional;
   final String? hint;
 
   @override
@@ -633,19 +1365,21 @@ class _FieldLabel extends StatelessWidget {
             TextSpan(
               text: field.label,
               children: [
-                if (field.isRequired)
+                // Only the minority is marked: optional fields, when some
+                // are required.
+                if (markOptional && !field.isRequired)
                   TextSpan(
-                    text: '  required',
-                    style: FluttyTheme.monoStyle.copyWith(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w500,
+                    text: '  optional',
+                    style: theme.textTheme.bodySmall?.copyWith(
                       color: scheme.onSurfaceVariant,
+                      fontWeight: FontWeight.w400,
                     ),
                   ),
               ],
             ),
-            style: theme.textTheme.labelLarge?.copyWith(
+            style: theme.textTheme.titleSmall?.copyWith(
               color: scheme.onSurface,
+              fontWeight: FontWeight.w600,
             ),
           ),
         ),
@@ -662,4 +1396,101 @@ class _FieldLabel extends StatelessWidget {
       ],
     );
   }
+}
+
+/// Every page stays mounted (so text, focus, and scroll positions survive
+/// paging) and the stack keeps the height of the tallest one, so the sheet
+/// does not jump between questions. Hidden pages take no input, focus, or
+/// semantics.
+class _PageStack extends StatelessWidget {
+  const _PageStack({
+    required this.current,
+    required this.direction,
+    required this.pages,
+  });
+
+  final int current;
+  final int direction;
+  final List<Widget> pages;
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    fit: StackFit.passthrough,
+    alignment: Alignment.topCenter,
+    children: [
+      for (final (index, page) in pages.indexed)
+        Visibility(
+          key: ValueKey(index),
+          visible: index == current,
+          maintainState: true,
+          maintainAnimation: true,
+          maintainSize: true,
+          child: _PageEntrance(
+            active: index == current,
+            direction: direction,
+            child: page,
+          ),
+        ),
+    ],
+  );
+}
+
+/// Slides the incoming page a few pixels in the direction of travel while it
+/// fades in. Reduced motion shows it at once.
+class _PageEntrance extends StatefulWidget {
+  const _PageEntrance({
+    required this.active,
+    required this.direction,
+    required this.child,
+  });
+
+  final bool active;
+  final int direction;
+  final Widget child;
+
+  @override
+  State<_PageEntrance> createState() => _PageEntranceState();
+}
+
+class _PageEntranceState extends State<_PageEntrance>
+    with SingleTickerProviderStateMixin {
+  late final _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 200),
+    value: 1,
+  );
+
+  @override
+  void didUpdateWidget(_PageEntrance oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active && !oldWidget.active) {
+      if (MediaQuery.disableAnimationsOf(context)) {
+        _controller.value = 1;
+      } else {
+        unawaited(_controller.forward(from: 0));
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: _controller,
+    child: widget.child,
+    builder: (context, child) {
+      final t = Curves.easeOutCubic.transform(_controller.value);
+      return Opacity(
+        opacity: t,
+        child: Transform.translate(
+          offset: Offset((1 - t) * 20 * widget.direction, 0),
+          child: child,
+        ),
+      );
+    },
+  );
 }
