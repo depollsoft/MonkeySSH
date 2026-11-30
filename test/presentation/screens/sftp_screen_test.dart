@@ -3,16 +3,21 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:drift/native.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
+import 'package:monkeyssh/presentation/screens/remote_markdown_viewer_screen.dart';
+import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
 import 'package:monkeyssh/presentation/screens/sftp_browser_view.dart';
 import 'package:monkeyssh/presentation/screens/sftp_screen.dart';
 
@@ -139,8 +144,10 @@ Widget _buildSftpTestApp({
   RemoteFileService? remoteFileService,
   MonetizationService? monetizationService,
   NavigatorObserver? observer,
+  List<Override> overrides = const [],
 }) => ProviderScope(
   overrides: [
+    ...overrides,
     sftpBrowserViewStoreProvider.overrideWithValue(
       MemorySftpBrowserViewStore(),
     ),
@@ -290,6 +297,117 @@ class _PendingSelectionResult {
 }
 
 const _pendingResult = _PendingSelectionResult();
+
+/// A 2x2 PNG that decodes, unlike [_onePixelPngBytes], whose zlib checksum
+/// is wrong.
+final _decodablePngBytes = base64Decode(
+  'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGP4z8DwH4QZYAwAR8oH+WdZbrcAAAAASUVORK5CYII=',
+);
+
+const _markdownReadme = '''
+# Project
+
+Read [the guide](docs/guide.md), browse [the docs folder](docs/), see
+[the screenshot](docs/shot.png), or try [a missing page](missing.md).
+
+Also [the rooted guide](/docs/guide.md).
+''';
+
+SftpFileAttrs _directoryAttrs() =>
+    SftpFileAttrs(mode: const SftpFileMode.value(1 << 14));
+
+SftpName _directoryEntry(String name) =>
+    SftpName(filename: name, longname: name, attr: _directoryAttrs());
+
+/// A host whose home holds `README.md`, `notes.txt` and a `docs` folder.
+class _MarkdownHost {
+  _MarkdownHost(this.sftp);
+
+  final _MockSftpClient sftp;
+
+  /// Paths opened for reading, in order.
+  final opened = <String>[];
+
+  void file(String path, List<int> bytes) {
+    final data = Uint8List.fromList(bytes);
+    final remote = MockSftpFile();
+    when(() => sftp.open(path)).thenAnswer((_) async {
+      opened.add(path);
+      return remote;
+    });
+    when(() => remote.readBytes(length: any(named: 'length')))
+        .thenAnswer((_) async => data);
+    when(remote.stat).thenAnswer((_) async => _fileAttrs(size: data.length));
+    when(remote.close).thenAnswer((_) async {});
+    when(() => sftp.stat(path))
+        .thenAnswer((_) async => _fileAttrs(size: data.length));
+  }
+
+  void directory(String path, List<SftpName> entries) {
+    when(() => sftp.stat(path)).thenAnswer((_) async => _directoryAttrs());
+    when(() => sftp.listdir(path)).thenAnswer((_) async => entries);
+  }
+}
+
+Future<_MarkdownHost> _pumpMarkdownBrowser(
+  WidgetTester tester, {
+  String readme = _markdownReadme,
+}) async {
+  final sshClient = ClosableMockSshClient();
+  final host = _MarkdownHost(_MockSftpClient());
+  final session = _sftpSession(sshClient);
+  addTearDown(session.close);
+  // The editor reads the host's font and theme settings.
+  final db = AppDatabase.forTesting(NativeDatabase.memory());
+  addTearDown(db.close);
+  when(sshClient.sftp).thenAnswer((_) async => host.sftp);
+  when(() => host.sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
+  final readmeBytes = utf8.encode(readme);
+  host
+    ..directory('/home/demo', [
+      _directoryEntry('docs'),
+      _fileEntry('README.md', size: readmeBytes.length),
+      _fileEntry('notes.txt', size: 5),
+    ])
+    ..file('/home/demo/README.md', readmeBytes)
+    ..file('/home/demo/notes.txt', utf8.encode('notes'))
+    ..directory('/home/demo/docs', [
+      _fileEntry('guide.md', size: 30),
+      _fileEntry('shot.png', size: _decodablePngBytes.length),
+    ])
+    ..file(
+      '/home/demo/docs/guide.md',
+      utf8.encode('# Guide\n\nSet it up, then [browse this folder](./).\n'),
+    )
+    ..file('/home/demo/docs/shot.png', _decodablePngBytes);
+
+  await tester.pumpWidget(
+    _buildSftpTestApp(
+      session: session,
+      overrides: [databaseProvider.overrideWithValue(db)],
+      child: const SftpScreen(hostId: 1, connectionId: 7),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return host;
+}
+
+/// Unmounts the browser and lets the database's timers finish.
+Future<void> _tearDownMarkdownBrowser(WidgetTester tester) async {
+  await tester.pumpWidget(const SizedBox.shrink());
+  await tester.pump(const Duration(seconds: 1));
+}
+
+Future<void> _openReadme(WidgetTester tester) async {
+  await tester.tap(find.text('README.md'));
+  await tester.pumpAndSettle();
+  expect(find.byType(RemoteMarkdownViewerScreen), findsOneWidget);
+}
+
+Future<void> _tapLink(WidgetTester tester, String text) async {
+  await tester.tapOnText(find.textRange.ofSubstring(text));
+  await tester.pumpAndSettle();
+}
 
 Future<_MockSftpClient> _pumpCrashlyticsBrowser(
   WidgetTester tester, {
@@ -1739,5 +1857,346 @@ void main() {
         }
       });
     }
+  });
+
+  group('SFTP Markdown documents', () {
+    setUpAll(() {
+      registerFallbackValue(SftpFileOpenMode.read);
+      registerFallbackValue(SftpFileAttrs());
+    });
+
+    testWidgets(
+      'tapping a Markdown file opens it rendered, not in the editor',
+      (tester) async {
+        final host = await _pumpMarkdownBrowser(tester);
+
+        await _openReadme(tester);
+
+        expect(find.byType(RemoteTextEditorScreen), findsNothing);
+        expect(find.text('Project'), findsOneWidget);
+        expect(find.text('# Project'), findsNothing);
+        expect(find.text('~'), findsOneWidget, reason: 'the running head');
+        expect(host.opened, ['/home/demo/README.md']);
+
+        await tester.tap(findTooltip('Close'));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(RemoteMarkdownViewerScreen), findsNothing);
+        expect(find.text('README.md'), findsOneWidget);
+        await _tearDownMarkdownBrowser(tester);
+      },
+    );
+
+    testWidgets('the options sheet offers View for Markdown files only', (
+      tester,
+    ) async {
+      await _pumpMarkdownBrowser(tester);
+
+      await tester.tap(findTooltip('More actions for notes.txt'));
+      await tester.pumpAndSettle();
+      expect(find.text('Edit'), findsOneWidget);
+      expect(find.text('View'), findsNothing);
+      await tester.tapAt(const Offset(20, 20));
+      await tester.pumpAndSettle();
+
+      await tester.tap(findTooltip('More actions for README.md'));
+      await tester.pumpAndSettle();
+      expect(find.text('Edit'), findsOneWidget);
+      expect(find.text('View'), findsOneWidget);
+
+      await tester.tap(find.text('View'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(RemoteMarkdownViewerScreen), findsOneWidget);
+      expect(find.text('Project'), findsOneWidget);
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('a link to another Markdown file opens it with a Back button', (
+      tester,
+    ) async {
+      await _pumpMarkdownBrowser(tester);
+      await _openReadme(tester);
+
+      await _tapLink(tester, 'the guide');
+
+      // The first document stays beneath the second, offstage.
+      expect(
+        find.byType(RemoteMarkdownViewerScreen, skipOffstage: false),
+        findsNWidgets(2),
+      );
+      expect(
+        find.descendant(
+          of: find.byType(AppBar),
+          matching: find.text('guide.md'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Guide'), findsOneWidget);
+      expect(find.text('~/docs'), findsOneWidget);
+      expect(find.byType(BackButton), findsOneWidget);
+      expect(findTooltip('Close'), findsNothing);
+
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(RemoteMarkdownViewerScreen), findsOneWidget);
+      expect(find.text('Project'), findsOneWidget);
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('a link to a folder returns to the browser and lists it', (
+      tester,
+    ) async {
+      final host = await _pumpMarkdownBrowser(tester);
+      await _openReadme(tester);
+
+      await _tapLink(tester, 'the docs folder');
+
+      expect(find.byType(RemoteMarkdownViewerScreen), findsNothing);
+      expect(find.text('guide.md'), findsOneWidget);
+      expect(find.text('shot.png'), findsOneWidget);
+      expect(find.text('README.md'), findsNothing);
+      verify(() => host.sftp.listdir('/home/demo/docs')).called(1);
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('a folder link from a linked document closes both', (
+      tester,
+    ) async {
+      final host = await _pumpMarkdownBrowser(tester);
+      await _openReadme(tester);
+      await _tapLink(tester, 'the guide');
+      expect(
+        find.byType(RemoteMarkdownViewerScreen, skipOffstage: false),
+        findsNWidgets(2),
+      );
+
+      await _tapLink(tester, 'browse this folder');
+
+      expect(
+        find.byType(RemoteMarkdownViewerScreen, skipOffstage: false),
+        findsNothing,
+      );
+      expect(find.text('guide.md'), findsOneWidget);
+      expect(find.text('README.md'), findsNothing);
+      verify(() => host.sftp.listdir('/home/demo/docs')).called(1);
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('a folder link in the editor preview keeps the editor open', (
+      tester,
+    ) async {
+      await _pumpMarkdownBrowser(tester);
+      await _openReadme(tester);
+      await tester.tap(find.widgetWithText(TextButton, 'Edit'));
+      await tester.pumpAndSettle();
+      await tester.tap(findTooltip('Preview'));
+      await tester.pumpAndSettle();
+
+      await _tapLink(tester, 'the docs folder');
+
+      expect(
+        find.text('Close the editor to open "~/docs" in the browser'),
+        findsOneWidget,
+      );
+      expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('a link to a missing file says nothing is there', (
+      tester,
+    ) async {
+      await _pumpMarkdownBrowser(tester);
+      await _openReadme(tester);
+
+      await _tapLink(tester, 'a missing page');
+
+      expect(find.text('Nothing at "missing.md" on this host'), findsOneWidget);
+      expect(find.byType(RemoteMarkdownViewerScreen), findsOneWidget);
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('a /-rooted link missing on the host opens from the git root', (
+      tester,
+    ) async {
+      final host = await _pumpMarkdownBrowser(tester);
+      host.directory('/home/demo/.git', const []);
+      await _openReadme(tester);
+
+      await _tapLink(tester, 'the rooted guide');
+
+      // The first document stays beneath the second, offstage.
+      expect(
+        find.byType(RemoteMarkdownViewerScreen, skipOffstage: false),
+        findsNWidgets(2),
+      );
+      expect(find.text('Guide'), findsOneWidget);
+      verify(() => host.sftp.stat('/docs/guide.md')).called(1);
+      expect(host.opened.last, '/home/demo/docs/guide.md');
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('a /-rooted link with no git root says nothing is there', (
+      tester,
+    ) async {
+      await _pumpMarkdownBrowser(tester);
+      await _openReadme(tester);
+
+      await _tapLink(tester, 'the rooted guide');
+
+      expect(
+        find.text('Nothing at "../../docs/guide.md" on this host'),
+        findsOneWidget,
+      );
+      expect(find.byType(RemoteMarkdownViewerScreen), findsOneWidget);
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('a link to an image previews it like a tap in the browser', (
+      tester,
+    ) async {
+      final host = await _pumpMarkdownBrowser(tester);
+      await _openReadme(tester);
+
+      await _tapLink(tester, 'the screenshot');
+
+      expect(find.text('/home/demo/docs/shot.png'), findsOneWidget);
+      expect(host.opened.last, '/home/demo/docs/shot.png');
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('images in the document load over SFTP', (tester) async {
+      final host = await _pumpMarkdownBrowser(
+        tester,
+        readme: '# Project\n\n![The screenshot](docs/shot.png)\n',
+      );
+
+      await _openReadme(tester);
+
+      expect(host.opened, ['/home/demo/README.md', '/home/demo/docs/shot.png']);
+      expect(find.byType(Image), findsOneWidget);
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('Edit opens the editor with a Markdown preview', (
+      tester,
+    ) async {
+      final host = await _pumpMarkdownBrowser(tester);
+      await _openReadme(tester);
+
+      await tester.tap(find.widgetWithText(TextButton, 'Edit'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
+      expect(find.text('Edit /home/demo/README.md'), findsOneWidget);
+      expect(host.opened, ['/home/demo/README.md', '/home/demo/README.md']);
+
+      await tester.tap(findTooltip('Preview'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Edit /home/demo/README.md'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(RemoteTextEditorScreen),
+          matching: find.text('Project'),
+        ),
+        findsOneWidget,
+      );
+
+      await tester.tap(findTooltip('Close editor'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(RemoteTextEditorScreen), findsNothing);
+      expect(find.byType(RemoteMarkdownViewerScreen), findsOneWidget);
+      // Nothing was saved, so the viewer did not read the file again.
+      expect(host.opened, hasLength(2));
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('a refresh reads the document\'s images again', (tester) async {
+      final host = await _pumpMarkdownBrowser(
+        tester,
+        readme: '# Project\n\nFirst paragraph.\n\n![shot](docs/shot.png)\n',
+      );
+      await _openReadme(tester);
+      const shot = '/home/demo/docs/shot.png';
+      expect(host.opened.where((path) => path == shot), hasLength(1));
+
+      await tester.fling(
+        find.text('First paragraph.'),
+        const Offset(0, 400),
+        1000,
+      );
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+
+      expect(host.opened.where((path) => path == shot), hasLength(2));
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('closing an editor-only preview forgets its images', (
+      tester,
+    ) async {
+      final host = await _pumpMarkdownBrowser(
+        tester,
+        readme: '# Project\n\n![shot](docs/shot.png)\n',
+      );
+      const shot = '/home/demo/docs/shot.png';
+
+      for (var round = 1; round <= 2; round++) {
+        await tester.tap(findTooltip('More actions for README.md'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Edit'));
+        await tester.pumpAndSettle();
+        await tester.tap(findTooltip('Preview'));
+        await tester.pumpAndSettle();
+        expect(host.opened.where((path) => path == shot), hasLength(round));
+
+        await tester.tap(findTooltip('Close editor'));
+        await tester.pumpAndSettle();
+        expect(find.byType(RemoteTextEditorScreen), findsNothing);
+      }
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('a stalled image read gives its load slot back', (
+      tester,
+    ) async {
+      final host = await _pumpMarkdownBrowser(
+        tester,
+        readme:
+            '# Project\n\n'
+            '![a](docs/s1.png) ![b](docs/s2.png) '
+            '![c](docs/s3.png) ![d](docs/s4.png)\n\n'
+            '![shot](docs/shot.png)\n',
+      );
+      for (var i = 1; i <= 4; i++) {
+        when(() => host.sftp.open('/home/demo/docs/s$i.png'))
+            .thenAnswer((_) => Completer<SftpFile>().future);
+      }
+      const shot = '/home/demo/docs/shot.png';
+
+      await _openReadme(tester);
+      await tester.pump(const Duration(seconds: 5));
+      expect(host.opened, isNot(contains(shot)));
+
+      await tester.pump(const Duration(seconds: 30));
+      await tester.pump();
+      expect(host.opened, contains(shot));
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('editing a text file has no Preview toggle', (tester) async {
+      await _pumpMarkdownBrowser(tester);
+
+      await tester.tap(find.text('notes.txt'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
+      expect(findTooltip('Preview'), findsNothing);
+      await _tearDownMarkdownBrowser(tester);
+    });
   });
 }

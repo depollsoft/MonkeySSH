@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -30,15 +31,20 @@ import '../../domain/services/ssh_error_policy.dart';
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/telemetry_service.dart';
 import '../../domain/services/terminal_theme_service.dart';
+import '../../domain/services/web_image_fetcher.dart';
+import '../widgets/bounded_image_decode.dart';
 import '../widgets/brand_empty_state.dart';
 import '../widgets/brand_error_state.dart';
 import '../widgets/brand_list_skeleton.dart';
 import '../widgets/connection_preview_snippet.dart';
 import '../widgets/delete_confirmation_dialog.dart';
+import '../widgets/markdown_document_view.dart';
 import '../widgets/syntax_highlight_controller.dart';
 import '../widgets/syntax_highlight_language.dart';
 import '../widgets/syntax_highlight_theme.dart';
 import '../widgets/system_vertical_bar.dart';
+import 'remote_markdown_targets.dart';
+import 'remote_markdown_viewer_screen.dart';
 import 'remote_text_editor_conflict.dart';
 import 'remote_text_editor_screen.dart';
 import 'sftp_batch_operations.dart';
@@ -48,6 +54,7 @@ import 'sftp_browser_view.dart';
 export 'sftp_browser_logic.dart';
 
 part 'sftp_screen_batch_actions.dart';
+part 'sftp_screen_markdown.dart';
 
 const _requestedPathLookupTimeout = Duration(seconds: 5);
 const _sftpFileRowExtentEstimate = 64.0;
@@ -285,6 +292,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   bool _isBatchSelecting = false;
   List<RemoteFileSelection>? _movingFiles;
   SftpBatchProgress? _batchProgress;
+  final _markdownImageCache = _MarkdownImageCache();
+  int _openEditorCount = 0;
+  // Rendered documents and Markdown editor previews open right now; the
+  // image cache empties when the last one closes.
+  int _markdownSessionCount = 0;
 
   bool get _isSelectionMode => widget.selectionConstraints != null;
 
@@ -979,6 +991,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         await _previewImageFile(file);
       case SftpFileTapIntent.previewVideo:
         await _previewVideoFile(file);
+      case SftpFileTapIntent.readMarkdown:
+        await _openMarkdownFile(file);
       case SftpFileTapIntent.edit:
         await _editTextFile(file);
     }
@@ -1774,6 +1788,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         unawaited(_previewImageFile(file));
       case SftpFileTapIntent.previewVideo:
         unawaited(_previewVideoFile(file));
+      case SftpFileTapIntent.readMarkdown:
+        unawaited(_openMarkdownFile(file));
       case SftpFileTapIntent.edit:
         // Saving could collide with the running batch, as in the options
         // sheet, where Edit waits too.
@@ -1842,6 +1858,15 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                       case SftpPreviewKind.video:
                         unawaited(_previewVideoFile(file));
                     }
+                  },
+                ),
+              if (!file.attr.isDirectory && isMarkdownFileName(file.filename))
+                ListTile(
+                  leading: const Icon(Icons.article_outlined),
+                  title: const Text('View'),
+                  onTap: () {
+                    Navigator.pop(context);
+                    unawaited(_openMarkdownFile(file));
                   },
                 ),
               if (!file.attr.isDirectory)
@@ -2418,7 +2443,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
   }
 
-  Future<void> _previewImageFile(SftpName file) async {
+  Future<void> _previewImageFile(SftpName file, {String? directory}) async {
     if (_sftp == null) {
       return;
     }
@@ -2431,7 +2456,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       return;
     }
 
-    final remotePath = joinRemotePath(_currentPath, file.filename);
+    final remotePath = joinRemotePath(directory ?? _currentPath, file.filename);
     try {
       final bytes = await _readFileBytes(remotePath, maxSftpPreviewBytes + 1);
 
@@ -2440,6 +2465,17 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       );
       if (loadedMessage != null) {
         _showMessage(loadedMessage);
+        return;
+      }
+
+      final isSvg = isSvgFileName(file.filename);
+      // A small file can declare a bitmap too big to decode in one piece.
+      final pixelSize = isSvg ? null : await readEncodedImageSize(bytes);
+      final decodeSize = pixelSize == null
+          ? null
+          : boundedImageDecodeSize(pixelSize);
+      if (pixelSize != null && decodeSize == null) {
+        _showMessage('Image is too large to preview here');
         return;
       }
 
@@ -2453,7 +2489,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           builder: (context) => _RemoteImageViewerScreen(
             remotePath: remotePath,
             bytes: bytes,
-            isSvg: isSvgFileName(file.filename),
+            isSvg: isSvg,
+            decodeSize: decodeSize,
           ),
         ),
       );
@@ -2472,13 +2509,13 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
   }
 
-  Future<void> _previewVideoFile(SftpName file) async {
+  Future<void> _previewVideoFile(SftpName file, {String? directory}) async {
     final sftp = _sftp;
     if (sftp == null) {
       return;
     }
 
-    final remotePath = joinRemotePath(_currentPath, file.filename);
+    final remotePath = joinRemotePath(directory ?? _currentPath, file.filename);
     final downloadTarget = (sftp: sftp, remotePath: remotePath);
     final knownSize = file.attr.size;
     if (!isRemoteVideoPreviewSizeAllowed(knownSize)) {
@@ -2697,9 +2734,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     return error.toString().replaceFirst(RegExp('^Exception: '), '');
   }
 
-  Future<void> _editTextFile(SftpName file) async {
+  /// Opens [file] in the editor and returns whether it saved, over the
+  /// file or as a copy. [directory] defaults to the browser's folder.
+  Future<bool> _editTextFile(SftpName file, {String? directory}) async {
     if (_sftp == null) {
-      return;
+      return false;
     }
 
     final preflightMessage = resolveSftpTextEditBlockMessage(
@@ -2707,10 +2746,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     );
     if (preflightMessage != null) {
       _showMessage(preflightMessage);
-      return;
+      return false;
     }
 
-    final directory = _currentPath;
+    directory ??= _currentPath;
     final remotePath = joinRemotePath(directory, file.filename);
     final editSession = RemoteFileEditSession(
       remotePath: remotePath,
@@ -2729,7 +2768,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       );
       if (loadedMessage != null) {
         _showMessage(loadedMessage);
-        return;
+        return false;
       }
       editSession.accept(snapshot);
 
@@ -2739,7 +2778,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           detectedLanguage != null && bytes.length <= syntaxHighlightSizeLimit;
 
       if (!mounted) {
-        return;
+        return false;
       }
       final brightness = Theme.of(context).brightness;
       final navigator = Navigator.of(context);
@@ -2793,7 +2832,14 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
       if (!mounted) {
         controller.dispose();
-        return;
+        return false;
+      }
+      // Folder links in the editor's preview check this: leaving the editor
+      // to open a folder would skip its unsaved-changes guard.
+      _openEditorCount++;
+      final previewBuilder = _markdownPreviewBuilder(remotePath);
+      if (previewBuilder != null) {
+        _markdownSessionCount++;
       }
       final result = await navigator.push<Object?>(
         MaterialPageRoute(
@@ -2822,16 +2868,25 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
             terminalTheme: editorTheme,
             fontFamily: fontFamily,
             initialFontSize: initialFontSize,
+            previewBuilder: previewBuilder,
           ),
         ),
       );
+      _openEditorCount--;
+      if (previewBuilder != null) {
+        _endMarkdownSession();
+      }
       controller.dispose();
       if (result != true && result is! RemoteEditorSavedCopy) {
-        return;
+        return false;
       }
 
-      await _loadDirectory(_currentPath);
-      if (result is RemoteEditorSavedCopy && mounted) {
+      if (directory == _currentPath) {
+        await _loadDirectory(_currentPath);
+      }
+      if (result is RemoteEditorSavedCopy &&
+          mounted &&
+          directory == _currentPath) {
         // Highlighting keeps the copy in view even when the filter or the
         // hidden-file setting would leave it out.
         _highlightFile(directory, result.fileName);
@@ -2841,6 +2896,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
             ? 'Saved your edits as "${result.fileName}"'
             : 'Saved "${file.filename}"',
       );
+      return true;
     } on Object catch (e) {
       if (e is! Exception && !isExpectedSshOperationError(e)) {
         rethrow;
@@ -2850,6 +2906,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         eventName: 'edit_failed',
         error: e,
       );
+      return false;
     }
   }
 
@@ -3848,11 +3905,15 @@ class _RemoteImageViewerScreen extends StatelessWidget {
     required this.remotePath,
     required this.bytes,
     required this.isSvg,
+    this.decodeSize,
   });
 
   final String remotePath;
   final Uint8List bytes;
   final bool isSvg;
+
+  /// Bounded decode size for a raster image.
+  final ImagePixelSize? decodeSize;
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -3880,6 +3941,8 @@ class _RemoteImageViewerScreen extends StatelessWidget {
               : Image.memory(
                   bytes,
                   fit: BoxFit.contain,
+                  cacheWidth: decodeSize?.width,
+                  cacheHeight: decodeSize?.height,
                   errorBuilder: (context, error, stackTrace) => Text(
                     'Could not render image preview',
                     style: Theme.of(context).textTheme.bodyMedium

@@ -58,6 +58,7 @@ class AcpCodeBlock extends StatefulWidget {
     this.language,
     this.onCopy,
     this.onTapPath,
+    this.fadeOverflow = false,
   });
 
   /// The code to display.
@@ -71,6 +72,10 @@ class AcpCodeBlock extends StatefulWidget {
 
   /// Opens detected remote paths within the literal block text.
   final ValueChanged<String>? onTapPath;
+
+  /// Fades the edge a long line runs off, so a clipped line reads as
+  /// "scroll for more".
+  final bool fadeOverflow;
 
   @override
   State<AcpCodeBlock> createState() => _AcpCodeBlockState();
@@ -155,17 +160,84 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
                 FluttyTheme.spacingMd,
                 FluttyTheme.spacingMd,
               ),
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: AcpPathText(
-                  text: widget.code,
-                  style: baseStyle,
-                  spans: _spans,
-                  onTapPath: widget.onTapPath,
+              child: _HorizontalOverflowFade(
+                enabled: widget.fadeOverflow,
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: AcpPathText(
+                    text: widget.code,
+                    style: baseStyle,
+                    spans: _spans,
+                    onTapPath: widget.onTapPath,
+                  ),
                 ),
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Fades whichever edge of a horizontal scroll view has more content past it.
+class _HorizontalOverflowFade extends StatefulWidget {
+  const _HorizontalOverflowFade({required this.enabled, required this.child});
+
+  final bool enabled;
+  final Widget child;
+
+  @override
+  State<_HorizontalOverflowFade> createState() =>
+      _HorizontalOverflowFadeState();
+}
+
+class _HorizontalOverflowFadeState extends State<_HorizontalOverflowFade> {
+  static const _fadeWidth = 24.0;
+
+  bool _before = false;
+  bool _after = false;
+
+  bool _update(ScrollMetrics metrics) {
+    if (metrics.axis != Axis.horizontal) {
+      return false;
+    }
+    final before = metrics.extentBefore > 0.5;
+    final after = metrics.extentAfter > 0.5;
+    if (before != _before || after != _after) {
+      setState(() {
+        _before = before;
+        _after = after;
+      });
+    }
+    return false;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.enabled) {
+      return widget.child;
+    }
+    return NotificationListener<ScrollMetricsNotification>(
+      onNotification: (notification) => _update(notification.metrics),
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (notification) => _update(notification.metrics),
+        child: ShaderMask(
+          blendMode: BlendMode.dstIn,
+          shaderCallback: (bounds) {
+            final width = bounds.width <= 0 ? 1.0 : bounds.width;
+            final stop = (_fadeWidth / width).clamp(0.0, 0.5);
+            return LinearGradient(
+              colors: [
+                if (_before) Colors.transparent else Colors.black,
+                Colors.black,
+                Colors.black,
+                if (_after) Colors.transparent else Colors.black,
+              ],
+              stops: [0, stop, 1 - stop, 1],
+            ).createShader(bounds);
+          },
+          child: widget.child,
         ),
       ),
     );
