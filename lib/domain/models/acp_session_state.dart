@@ -275,7 +275,17 @@ final class AcpPendingWrite {
 }
 
 /// Last announcement for a child admitted on this connection.
-typedef AcpChildActivity = ({String status, String? title});
+///
+/// `title` and `description` are the parent's labels. `canCancel` mirrors
+/// the child's current `capabilities.cancel`; `stopping` is set once the user
+/// asked it to stop, until it reports that it stopped.
+typedef AcpChildActivity = ({
+  String status,
+  String? title,
+  String? description,
+  bool canCancel,
+  bool stopping,
+});
 
 /// Live tool metadata retained independently of its transcript row.
 @immutable

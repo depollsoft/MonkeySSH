@@ -1,9 +1,12 @@
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/acp_terminal_display.dart';
-import '../../domain/models/acp_timeline.dart' as domain show AcpToolCallEntry;
+import '../../domain/models/acp_timeline.dart'
+    as domain
+    show AcpActivityRecord, AcpToolCallEntry;
 import '../../domain/models/acp_timeline.dart'
     show acpChildSessionId, acpScopedToolId;
 import '../../domain/models/acp_updates.dart' show AcpToolTerminal;
+import 'acp_subagent_presentation.dart';
 import 'acp_timeline.dart';
 
 /// Where the user can inspect or act on an activity.
@@ -94,8 +97,10 @@ class AcpOngoingItem {
     this.phase,
     this.title,
     this.detail,
-    this.target,
-  );
+    this.target, {
+    this.sessionId,
+    this.stop = AcpSubagentStop.unavailable,
+  });
 
   /// Entity represented by the row.
   final AcpActivityKind kind;
@@ -111,6 +116,12 @@ class AcpOngoingItem {
 
   /// Destination selected by tapping the item.
   final AcpActivityTarget target;
+
+  /// The child session a subagent row stands for.
+  final String? sessionId;
+
+  /// Whether this subagent can be stopped from its row.
+  final AcpSubagentStop stop;
 }
 
 /// Summarizes confirmed work, keeping plan progress outside execution counts.
@@ -128,6 +139,7 @@ String acpActivitySummary(List<AcpOngoingItem> items) {
   if (live.length == 1 && live.first.kind == AcpActivityKind.subagent) {
     final child = live.first;
     final verb = switch (child.phase) {
+      _ when child.stop == AcpSubagentStop.stopping => 'is stopping',
       AcpActivityPhase.needsInput => 'needs input',
       AcpActivityPhase.queued => 'is queued',
       _ => 'is running',
@@ -224,6 +236,21 @@ List<AcpOngoingItem> acpOngoingActivity(
           ))
             entry.toolCallId,
   };
+  final announced = {
+    if (session.childStates.isNotEmpty || session.liveTools.isNotEmpty)
+      for (final record
+          in session.timeline.entries.whereType<domain.AcpActivityRecord>())
+        if (record.kind == 'child') record.id: record.fields,
+  };
+  AcpSubagentLabel labelFor(String child) {
+    final live = session.childStates[child];
+    final fields = announced[child];
+    return acpSubagentLabel(
+      live?.title ?? fields?['title'],
+      live?.description ?? fields?['description'],
+    );
+  }
+
   final childRows = <String, ({String title, AcpActivityEntryTarget target})>{};
   final toolRows =
       <
@@ -244,7 +271,7 @@ List<AcpOngoingItem> acpOngoingActivity(
         final label = switch (owner) {
           AcpStatusEntry(:final message) => message,
           AcpToolCallEntry(:final toolCall) => toolCall.title,
-          _ => session.childStates[child]?.title ?? 'Subagent',
+          _ => child == null ? 'Subagent' : labelFor(child).name,
         };
         if (child != null) {
           childRows[child] = (
@@ -298,9 +325,13 @@ List<AcpOngoingItem> acpOngoingActivity(
       continue;
     }
     final row = childRows[child.key];
-    final title = child.value.title ?? row?.title ?? 'Subagent';
+    final label = labelFor(child.key);
+    final title = label.named ? label.name : row?.title ?? label.name;
     final waiting = status == 'requires_action';
-    final detail = waiting ? 'Subagent · Needs input' : 'Subagent · Running';
+    final detail = acpSubagentDetail(
+      label,
+      waiting ? 'Needs input' : 'Running',
+    );
     work.add(
       AcpOngoingItem(
         AcpActivityKind.subagent,
@@ -308,6 +339,8 @@ List<AcpOngoingItem> acpOngoingActivity(
         title,
         detail,
         row?.target ?? AcpActivityDetailsTarget(title, detail),
+        sessionId: child.key,
+        stop: acpSubagentStop(child.value),
       ),
     );
   }
@@ -328,7 +361,9 @@ List<AcpOngoingItem> acpOngoingActivity(
     final subagent = row?.subagent ?? false;
     final owner =
         row?.owner ??
-        session.childStates[tool.sessionId]?.title ??
+        (tool.sessionId == session.key.acpSessionId
+            ? null
+            : labelFor(tool.sessionId).name) ??
         (subagent ? 'Subagent' : 'Tool');
     final detail = '$owner · ${queued ? "Queued" : "Running"}';
     work.add(

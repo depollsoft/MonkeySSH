@@ -4,6 +4,7 @@ import 'acp_attachment_picker_adapters_cases.dart';
 import 'acp_elicitation_questions_cases.dart';
 import 'acp_resumable_sessions_cases.dart';
 import 'acp_slash_command_cases.dart';
+import 'acp_subagent_presentation_cases.dart';
 import 'acp_timeline_cases.dart';
 import 'acp_timeline_mapper_cases.dart';
 import 'acp_tool_presentation_mapper_cases.dart';
@@ -17,6 +18,7 @@ void registerPresentationModelsAcpPresentationModelsTests() {
   registerAcpElicitationQuestionsTests();
   registerAcpResumableSessionsTests();
   registerAcpSlashCommandTests();
+  registerAcpSubagentPresentationTests();
   registerAcpTimelineTests();
   registerAcpTimelineMapperTests();
   registerAcpToolPresentationMapperTests();

@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_ongoing_activity.dart';
+import 'acp_subagent_controls.dart';
 
 /// Thumb-reachable overview of the work still visible to this ACP client.
 class AcpOngoingActivityBar extends StatefulWidget {
@@ -11,6 +12,7 @@ class AcpOngoingActivityBar extends StatefulWidget {
     required this.items,
     required this.onSelect,
     required this.maxDetailHeight,
+    this.onStop,
     super.key,
   });
 
@@ -22,6 +24,9 @@ class AcpOngoingActivityBar extends StatefulWidget {
 
   /// Available vertical space for the scrollable list.
   final double maxDetailHeight;
+
+  /// Stops the subagent with this child session ID; null hides Stop.
+  final ValueChanged<String>? onStop;
 
   @override
   State<AcpOngoingActivityBar> createState() => _AcpOngoingActivityBarState();
@@ -164,6 +169,15 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                               ],
                             ),
                           ),
+                          if ((item.sessionId, widget.onStop) case (
+                            final child?,
+                            final onStop?,
+                          ))
+                            AcpSubagentStopButton(
+                              name: item.title,
+                              stop: item.stop,
+                              onStop: () => onStop(child),
+                            ),
                           Icon(
                             Icons.chevron_right,
                             size: 16,

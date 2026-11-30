@@ -61,6 +61,7 @@ import '../controllers/system_keyboard_visibility_controller.dart';
 import '../models/acp_attachment_picker_adapters.dart';
 import '../models/acp_ongoing_activity.dart';
 import '../models/acp_resumable_sessions.dart';
+import '../models/acp_subagent_presentation.dart';
 import '../models/acp_timeline.dart' as ui;
 import '../models/acp_timeline_mapper.dart';
 import '../models/acp_transcript_markdown.dart';
@@ -85,6 +86,7 @@ import '../widgets/acp_resource_text_sheet.dart';
 import '../widgets/acp_session_presentation.dart';
 import '../widgets/acp_session_switcher.dart';
 import '../widgets/acp_status_entry.dart';
+import '../widgets/acp_subagent_controls.dart';
 import '../widgets/acp_terminal_output.dart';
 import '../widgets/acp_transcript_export_sheet.dart';
 import '../widgets/acp_transcript_search_bar.dart';
@@ -987,8 +989,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         .whereType<domain.AcpActivityRecord>()
         .where((record) => record.kind == 'child' && record.id == id)
         .firstOrNull;
-    final title = child?.fields['title'];
-    return acpPermissionTitleText(title is String ? title : null) ?? 'Subagent';
+    final live = session.childStates[id];
+    final label = acpSubagentLabel(
+      live?.title ?? child?.fields['title'],
+      live?.description ?? child?.fields['description'],
+    );
+    return acpPermissionTitleText(label.name) ?? 'Subagent';
   }
 
   List<AcpPermissionPrompt> _prompts(
@@ -1396,7 +1402,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                 (id) => ref
                     .read(acpSessionManagerProvider)
                     .terminalDisplay(_key, id, childSessionId: child),
-            child: child,
+            child: AcpSubagentActions(
+              onStop: _stopSubagent,
+              onOpen: _openSubagent,
+              child: child,
+            ),
           ),
         ),
       ),
@@ -2066,11 +2076,42 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       ),
       maxDetailHeight: height,
       onSelect: _selectActivity,
+      onStop: _stopSubagent,
     );
     final changes = manager.terminalActivity(session.key);
     return changes == null
         ? buildBar()
         : ListenableBuilder(listenable: changes, builder: (_, _) => buildBar());
+  }
+
+  void _stopSubagent(String child) {
+    final key = _key;
+    unawaited(() async {
+      try {
+        await ref.read(acpSessionManagerProvider).cancelSubagent(key, child);
+      } on Object {
+        if (mounted && _key == key) _showSnack('Couldn’t stop the subagent.');
+      }
+    }());
+  }
+
+  /// Brings a linked subagent's announcement into view, or describes it when
+  /// its entry is no longer loaded.
+  void _openSubagent(String child) {
+    final target = acpSubagentEntryTarget(_lastEntries ?? const [], child);
+    if (target != null) return _selectActivity(target);
+    final session = ref
+        .read(acpSessionManagerProvider)
+        .state
+        .byKeyValue(_key.value);
+    final live = session?.childStates[child];
+    final label = acpSubagentLabel(live?.title, live?.description);
+    _selectActivity(
+      AcpActivityDetailsTarget(
+        label.name,
+        acpSubagentDetail(label, acpSubagentStateLabel(live?.status)),
+      ),
+    );
   }
 
   void _selectActivity(AcpActivityTarget target) {

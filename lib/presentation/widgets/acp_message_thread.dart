@@ -6,6 +6,7 @@ import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
+import '../../domain/models/acp_timeline.dart' show acpChildSessionId;
 import '../../domain/models/mcp_ui.dart';
 import '../models/acp_timeline.dart';
 import 'acp_audio_player.dart';
@@ -17,6 +18,7 @@ import 'acp_mcp_app_card.dart';
 import 'acp_plan.dart';
 import 'acp_resource_chip.dart';
 import 'acp_status_entry.dart';
+import 'acp_subagent_controls.dart';
 import 'acp_terminal_output.dart';
 import 'acp_thought.dart';
 import 'acp_thread_projection.dart';
@@ -1474,6 +1476,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           key: ValueKey('acp-subagent-transcript-${subagent.launchToolCallId}'),
           name: entry.message,
           detail: entry.detail,
+          sessionId: acpChildSessionId(entry.groupId),
+          stop: entry.stop,
           expanded: expanded!,
           onTap: () => _toggleDisclosure(_collapsedTranscripts, subagent.id),
         );
@@ -2200,12 +2204,16 @@ class _SubagentHeader extends StatelessWidget {
     required this.expanded,
     required this.onTap,
     this.detail,
+    this.sessionId,
+    this.stop = AcpSubagentStop.unavailable,
     super.key,
   });
   final String name;
   final String? detail;
   final bool expanded;
   final VoidCallback onTap;
+  final String? sessionId;
+  final AcpSubagentStop stop;
 
   @override
   Widget build(BuildContext context) {
@@ -2247,6 +2255,15 @@ class _SubagentHeader extends StatelessWidget {
                   ],
                 ),
               ),
+              if (sessionId case final child?)
+                AcpSubagentStopButton(
+                  name: name,
+                  stop: stop,
+                  onStop: switch (AcpSubagentActions.maybeOf(context)?.onStop) {
+                    final onStop? => () => onStop(child),
+                    null => null,
+                  },
+                ),
               Icon(
                 expanded ? Icons.expand_less : Icons.expand_more,
                 color: scheme.onSurfaceVariant,

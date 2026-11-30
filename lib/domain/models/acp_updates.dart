@@ -527,6 +527,9 @@ sealed class AcpToolContent implements AcpExtensible {
         'resource_link' => AcpToolContentBlock.fromJson(json),
         'diff' => AcpToolDiff.fromJson(json),
         'terminal' => AcpToolTerminal.fromJson(json),
+        'session'
+            when AcpJson.identifier(json, 'sessionId')?.isNotEmpty ?? false =>
+          AcpToolSessionReference.fromJson(json),
         _ => AcpUnknownToolContent.fromJson(json),
       };
 
@@ -635,6 +638,37 @@ final class AcpToolTerminal extends AcpToolContent {
 
   /// Client terminal identifier.
   final String terminalId;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// A display-only link from a tool call to a session it operates on, such as
+/// a subagent it launched, messages or waits on. It grants no controls.
+final class AcpToolSessionReference extends AcpToolContent {
+  /// Creates a session reference.
+  const AcpToolSessionReference({
+    required this.sessionId,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a session reference.
+  factory AcpToolSessionReference.fromJson(AcpJsonMap json) =>
+      AcpToolSessionReference(
+        sessionId: AcpJson.identifier(json, 'sessionId') ?? '',
+        meta: AcpJson.meta(json),
+        extensions: AcpJson.extensions(json, const ['type', 'sessionId']),
+      );
+
+  @override
+  String get type => 'session';
+
+  /// The referenced session.
+  final String sessionId;
 
   @override
   final AcpJsonMap meta;
