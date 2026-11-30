@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -124,6 +126,9 @@ final class _Calls {
   final accepted = <(String, Map<String, Object?>?)>[];
   final opened = <Uri>[];
   Exception? acceptError;
+  // Hold an answer or a browser launch until the test completes them.
+  Completer<void>? acceptGate;
+  Completer<bool>? openGate;
 }
 
 Widget _host(
@@ -141,6 +146,7 @@ Widget _host(
           elicitations: items,
           awaiting: awaiting,
           onAccept: (key, content) async {
+            await calls.acceptGate?.future;
             if (calls.acceptError case final error?) throw error;
             calls.log.add('accept:$key');
             calls.accepted.add((key, content));
@@ -150,7 +156,7 @@ Widget _host(
           onOpenUrl: (url) async {
             calls.log.add('open');
             calls.opened.add(url);
-            return true;
+            return await calls.openGate?.future ?? true;
           },
           onDismissAwaiting: (id) => calls.log.add('stop:$id'),
         ),
@@ -401,6 +407,91 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pumpAndSettle();
     expect(calls.accepted.single.$2, {'migration': 'None of the above'});
+  });
+
+  testWidgets('Enter activates a focused control instead of sending', (
+    tester,
+  ) async {
+    final calls = _Calls();
+    await tester.pumpWidget(_host(calls, items: [_codexQuestion()]));
+    await tester.tap(find.text('Answer'));
+    await tester.pumpAndSettle();
+    await _tap(tester, _tile('Online'));
+    // Tab reaches the close button first; Enter closes rather than sends.
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.text('Send answer'), findsNothing);
+    expect(calls.log, isEmpty);
+  });
+
+  testWidgets('closing during the pattern check sends nothing', (tester) async {
+    final calls = _Calls();
+    final slug = _item('s:slug', {
+      'sessionId': 's',
+      'mode': 'form',
+      'message': 'Name the branch',
+      'requestedSchema': {
+        'type': 'object',
+        'properties': {
+          'slug': {'type': 'string', 'title': 'Slug', 'pattern': r'^[a-z-]+$'},
+        },
+      },
+    });
+    await tester.pumpWidget(_host(calls, items: [slug]));
+    await tester.tap(find.text('Answer'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'fix-payments');
+    await tester.tap(find.text('Send'));
+    await tester.pump();
+    // The check finishes while the closing sheet is still animating out.
+    await tester.tap(findTooltip('Answer later'));
+    await tester.pump();
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 300)),
+    );
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(calls.log, isEmpty);
+  });
+
+  testWidgets('a send that fails after the sheet closed still says so', (
+    tester,
+  ) async {
+    final calls = _Calls()..acceptGate = Completer<void>();
+    await tester.pumpWidget(_host(calls, items: [_codexQuestion()]));
+    await tester.tap(find.text('Answer'));
+    await tester.pumpAndSettle();
+    await _tap(tester, _tile('Online'));
+    await tester.tap(find.text('Send answer'));
+    await tester.pump();
+    await tester.tap(findTooltip('Answer later'));
+    await tester.pumpAndSettle();
+
+    calls.acceptError = Exception('socket closed');
+    calls.acceptGate!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Couldn’t send your answer. Try again.'), findsOneWidget);
+  });
+
+  testWidgets('an accepted link is not reported as withdrawn', (tester) async {
+    final calls = _Calls()..openGate = Completer<bool>();
+    await tester.pumpWidget(
+      _host(calls, items: [_url('https://auth.example.com/x')]),
+    );
+    await tester.tap(find.text('Review link'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Open in browser'));
+    await tester.pump();
+    expect(calls.log, ['accept:s:url', 'open']);
+
+    // The answered request leaves while the browser is still opening.
+    await tester.pumpWidget(_host(calls, items: const []));
+    await tester.pumpAndSettle();
+    calls.openGate!.complete(true);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('withdrew'), findsNothing);
   });
 
   testWidgets('URL consent shows warnings and opens only after accepting', (

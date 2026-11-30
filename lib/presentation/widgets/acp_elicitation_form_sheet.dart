@@ -185,6 +185,11 @@ class _AcpElicitationFormSheetState extends State<AcpElicitationFormSheet> {
     });
     final mismatched = await _draft.request.patternMismatches(content);
     if (!mounted) return;
+    if (!_isCurrent) {
+      // Closed while the patterns were checked: send nothing.
+      setState(() => _sending = false);
+      return;
+    }
     if (mismatched.isNotEmpty) {
       _draft.setPatternErrors(mismatched);
       setState(() => _sending = false);
@@ -202,8 +207,13 @@ class _AcpElicitationFormSheetState extends State<AcpElicitationFormSheet> {
 
   Future<void> _decline() => _deliver(const AcpElicitationFormDeclined());
 
+  /// Whether the sheet is the top route: not closing, not withdrawn, and
+  /// not covered by a picker.
+  bool get _isCurrent => ModalRoute.isCurrentOf(context) ?? false;
+
   Future<void> _deliver(AcpElicitationFormOutcome outcome) async {
     if (_sending && outcome is AcpElicitationFormDeclined) return;
+    if (!_isCurrent) return;
     setState(() {
       _sending = true;
       _sendError = null;
@@ -212,9 +222,7 @@ class _AcpElicitationFormSheetState extends State<AcpElicitationFormSheet> {
     if (!mounted) return;
     if (error == null) {
       // A withdrawal may have closed the sheet while the answer was sent.
-      if (ModalRoute.of(context)?.isCurrent ?? false) {
-        Navigator.of(context).pop(outcome);
-      }
+      if (_isCurrent) Navigator.of(context).pop(outcome);
       return;
     }
     setState(() {
@@ -242,6 +250,9 @@ class _AcpElicitationFormSheetState extends State<AcpElicitationFormSheet> {
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.enter ||
         key == LogicalKeyboardKey.numpadEnter) {
+      if (FocusManager.instance.primaryFocus != node) {
+        return KeyEventResult.ignored;
+      }
       _primary();
       return KeyEventResult.handled;
     }
@@ -360,7 +371,7 @@ class _AcpElicitationFormSheetState extends State<AcpElicitationFormSheet> {
             // screen keeps the field and the actions in view.
             maxHeight: constraints.maxHeight * (keyboardUp ? 1 : 0.9),
           ),
-          child: Focus(
+          child: FocusScope(
             autofocus: true,
             onKeyEvent: _onKey,
             child: Column(
@@ -639,8 +650,8 @@ class _AcpElicitationFormSheetState extends State<AcpElicitationFormSheet> {
                   label: question.shortLabel,
                   summary: _draft.summarize(question),
                   error:
-                      errors.containsKey(question.field.name) ||
-                      errors.containsKey(question.companion?.name),
+                      errors[question.field.name] ??
+                      errors[question.companion?.name],
                   first: index == 0,
                   last: index == _questions.length - 1,
                   onTap: _sending ? null : () => _goTo(index),
@@ -1176,7 +1187,7 @@ class _ReviewRow extends StatelessWidget {
 
   final String label;
   final AcpElicitationAnswerSummary summary;
-  final bool error;
+  final String? error;
   final bool first;
   final bool last;
   final VoidCallback? onTap;
@@ -1187,7 +1198,7 @@ class _ReviewRow extends StatelessWidget {
     final scheme = theme.colorScheme;
     final answer = summary.answer;
     final note = summary.note;
-    final status = error ? 'Needs an answer' : answer ?? 'No answer';
+    final status = error ?? answer ?? 'No answer';
     return Semantics(
       button: true,
       label: [label, status, if (note != null) 'Note: $note'].join('. '),
@@ -1231,20 +1242,26 @@ class _ReviewRow extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      if (error)
+                      if (error case final message?)
                         Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Icon(
-                              Icons.error_outline,
-                              size: 16,
-                              color: scheme.error,
+                            Padding(
+                              padding: const EdgeInsets.only(top: 1),
+                              child: Icon(
+                                Icons.error_outline,
+                                size: 16,
+                                color: scheme.error,
+                              ),
                             ),
                             const SizedBox(width: 6),
-                            Text(
-                              'Needs an answer',
-                              style: theme.textTheme.bodyMedium?.copyWith(
-                                color: scheme.error,
-                                fontWeight: FontWeight.w600,
+                            Expanded(
+                              child: Text(
+                                message,
+                                style: theme.textTheme.bodyMedium?.copyWith(
+                                  color: scheme.error,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                             ),
                           ],

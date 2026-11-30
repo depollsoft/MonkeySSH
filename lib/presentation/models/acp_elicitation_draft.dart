@@ -50,11 +50,13 @@ final class AcpElicitationDraft extends ChangeNotifier {
       }
       if (question.companion case final companion?) {
         _addController(companion.name, companion.defaultValue ?? '');
-        // A default "other" answer starts out chosen, so it is visible.
+        // A default "other" answer starts out chosen, so it is visible and
+        // sent. Beside a default pick it is a note instead.
+        final role = question.companionRole;
         if ((companion.defaultValue ?? '').isNotEmpty &&
-            question.companionRole != AcpCompanionRole.note &&
-            _choices[field.name] == null &&
-            (_selections[field.name]?.isEmpty ?? true)) {
+            (role == AcpCompanionRole.otherAnswer ||
+                (role == AcpCompanionRole.otherOrNote &&
+                    _choices[field.name] == null))) {
           _others.add(field.name);
         }
       }

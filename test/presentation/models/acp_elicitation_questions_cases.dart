@@ -187,6 +187,44 @@ void registerAcpElicitationQuestionsTests() {
       });
     });
 
+    test('default "other" answers start chosen and are sent', () {
+      final draft = AcpElicitationDraft(
+        _form({
+          'question_0': {
+            'type': 'array',
+            'title': 'Platforms',
+            'description': 'Which platforms?',
+            'items': {
+              'anyOf': [
+                {'const': 'iOS', 'title': 'iOS'},
+              ],
+            },
+            'default': ['iOS'],
+          },
+          'question_0_custom': {..._custom, 'default': 'Linux'},
+          'question_1': {
+            'type': 'string',
+            'title': 'Store',
+            'description': 'Which store?',
+            ..._oneOf(['Redis']),
+            'default': 'Redis',
+          },
+          'question_1_custom': {..._custom, 'default': 'Use the cluster'},
+        }),
+      );
+      addTearDown(draft.release);
+      final [platforms, store] = draft.questionnaire.questions;
+      expect(draft.isOtherChosen(platforms), isTrue);
+      // Beside a default pick, the default text is a note.
+      expect(draft.isOtherChosen(store), isFalse);
+      expect(draft.content(), {
+        'question_0': ['iOS'],
+        'question_0_custom': 'Linux',
+        'question_1': 'Redis',
+        'question_1_custom': 'Use the cluster',
+      });
+    });
+
     test('a required choice must be picked and its note travels with it', () {
       final draft = AcpElicitationDraft(_codex());
       addTearDown(draft.release);

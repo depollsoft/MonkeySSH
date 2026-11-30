@@ -113,7 +113,11 @@ class _AcpElicitationSurfaceState extends State<AcpElicitationSurface> {
     for (final key in [..._drafts.keys]) {
       if (!live.contains(key)) _drafts.remove(key)!.release();
     }
-    _answered.retainWhere(live.contains);
+    // A request answered from an open sheet keeps its marker until that
+    // sheet's review finishes, so it is not reported as withdrawn.
+    _answered.removeWhere(
+      (key) => !live.contains(key) && !_openSheets.containsKey(key),
+    );
   }
 
   @override
@@ -140,18 +144,25 @@ class _AcpElicitationSurfaceState extends State<AcpElicitationSurface> {
     return _drafts[key] = AcpElicitationDraft(form);
   }
 
-  /// Answers from a card: failures show as a snackbar.
-  Future<bool> _resolve(String key, Future<void> Function() action) async {
-    final failure = await _answer(key, action);
-    if (failure != null) _showMessage(failure);
-    return failure == null;
-  }
+  /// Answers from a card or the link sheet; a failure shows as a snackbar.
+  Future<bool> _resolve(String key, Future<void> Function() action) async =>
+      await _answer(key, action) == null;
 
   /// Runs [action] for request [key]. Completes with `null` on success, or
   /// with a message saying what went wrong.
-  Future<String?> _answer(String key, Future<void> Function() action) async {
+  ///
+  /// A failure from an open answer sheet ([fromSheet]) is shown in the
+  /// sheet, and again as a snackbar if the sheet then closes along with the
+  /// request. Any other failure, including one that lands after its sheet
+  /// closed, shows as a snackbar at once.
+  Future<String?> _answer(
+    String key,
+    Future<void> Function() action, {
+    bool fromSheet = false,
+  }) async {
     if (_resolving.contains(key)) return 'Already sending an answer.';
-    setState(() => _resolving.add(key));
+    _resolving.add(key);
+    if (mounted) setState(() {});
     _answered.add(key);
     _failures.remove(key);
     try {
@@ -162,17 +173,30 @@ class _AcpElicitationSurfaceState extends State<AcpElicitationSurface> {
       // StateError.
       // ignore: avoid_catching_errors
     } on StateError {
-      return _fail(key, 'The agent is no longer waiting for this request.');
+      return _fail(
+        key,
+        'The agent is no longer waiting for this request.',
+        fromSheet: fromSheet,
+      );
     } on Object {
-      return _fail(key, 'Couldn’t send your answer. Try again.');
+      return _fail(
+        key,
+        'Couldn’t send your answer. Try again.',
+        fromSheet: fromSheet,
+      );
     } finally {
       if (mounted) setState(() => _resolving.remove(key));
     }
   }
 
-  String _fail(String key, String message) {
+  String _fail(String key, String message, {required bool fromSheet}) {
     _answered.remove(key);
-    return _failures[key] = message;
+    if (fromSheet && _openSheets.containsKey(key)) {
+      _failures[key] = message;
+    } else {
+      _showMessage(message);
+    }
+    return message;
   }
 
   Future<void> _review(AcpSessionElicitation item) async {
@@ -190,6 +214,7 @@ class _AcpElicitationSurfaceState extends State<AcpElicitationSurface> {
             withdrawn: withdrawn.future,
             onSend: (outcome) => _answer(
               key,
+              fromSheet: true,
               () => switch (outcome) {
                 AcpElicitationFormSubmitted(:final content) => widget.onAccept(
                   key,
@@ -233,6 +258,7 @@ class _AcpElicitationSurfaceState extends State<AcpElicitationSurface> {
     } finally {
       _openSheets.remove(key);
       _failures.remove(key);
+      if (withdrawn.isCompleted) _answered.remove(key);
       // The card reflects the draft, such as Continue for a started one.
       if (mounted) setState(() {});
     }
