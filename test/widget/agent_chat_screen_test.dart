@@ -264,12 +264,15 @@ void main() {
 
       await tester.pumpWidget(_wrap(manager, connectOnMount: false));
       await settleLayout();
-      expect(find.text('Watch CI'), findsNothing);
+      expect(find.text('Watch CI'), findsOneWidget);
       final panel = find.byType(AcpOngoingActivityBar);
       await tester.tap(find.text('1 subagent · 2 running'));
       await settleLayout();
       await tester.tap(
-        find.descendant(of: panel, matching: find.text('Watch CI')),
+        find.descendant(
+          of: panel,
+          matching: find.text('Reconnect review · Running'),
+        ),
       );
       await settleLayout();
       expect(find.text('Subagent · Working'), findsOneWidget);
@@ -307,6 +310,7 @@ void main() {
       await tester.pageBack();
       await settleLayout();
       expect(find.text('Review complete'), findsNothing);
+      expect(find.text('Watch CI'), findsNothing);
       await tester.tap(find.text('1 subagent'));
       await settleLayout();
       expect(
@@ -417,7 +421,14 @@ void main() {
     for (final title in ['Reconnect review', 'Watch CI']) {
       await tester.tap(find.text('1 subagent · 1 running · 1 queued'));
       await tester.pumpAndSettle();
-      await tester.tap(find.descendant(of: panel, matching: find.text(title)));
+      await tester.tap(
+        find.descendant(
+          of: panel,
+          matching: find.text(
+            title == 'Watch CI' ? 'Reconnect review · Queued' : title,
+          ),
+        ),
+      );
       await tester.pumpAndSettle();
       expect(find.textContaining('has been trimmed'), findsOneWidget);
       if (title == 'Reconnect review') {

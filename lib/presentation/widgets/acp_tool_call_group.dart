@@ -8,6 +8,7 @@ import '../../app/theme.dart';
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
 import 'acp_diff.dart' show legibleDiffColor;
+import 'acp_live_tool_ticker.dart';
 import 'acp_terminal_output.dart';
 import 'acp_tool_call.dart';
 import 'acp_tool_call_summary.dart';
@@ -361,11 +362,10 @@ class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
                           thickness: 1,
                           color: surfaces.divider,
                         ),
-                        _CollapsedLiveTicker(
+                        AcpLiveToolTicker(
                           active: active,
                           additionalActiveCount: summary.additionalActiveCount,
                           isRunning: summary.isRunning,
-                          accentColor: primaryText,
                         ),
                       ],
                     ],
@@ -441,106 +441,6 @@ class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
                     )
                   : const SizedBox(width: double.infinity),
             ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _CollapsedLiveTicker extends StatelessWidget {
-  const _CollapsedLiveTicker({
-    required this.active,
-    required this.additionalActiveCount,
-    required this.isRunning,
-    required this.accentColor,
-  });
-
-  final AcpToolCall active;
-  final int additionalActiveCount;
-  final bool isRunning;
-  final Color accentColor;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final surfaces = AcpToolSurfaces.of(context);
-    final monoStyle = AcpChatTypography.monoStyleOf(context);
-    final header = acpToolCallHeaderText(
-      active,
-      target: acpToolCallCompactTarget(active),
-    );
-    final tickerTint = isRunning ? accentColor : surfaces.mutedText;
-    final detailStyle = monoStyle.copyWith(
-      color: surfaces.mutedText,
-      fontSize: 11,
-    );
-    return ColoredBox(
-      color: surfaces.subHeader,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        child: Row(
-          children: [
-            Icon(active.kind.icon, size: 13, color: tickerTint),
-            const SizedBox(width: 6),
-            Expanded(
-              // A reason keeps all the room it needs; the detail after it
-              // only fills what is left.
-              child: header.headlineIsReason
-                  ? Text.rich(
-                      TextSpan(
-                        text: header.headline,
-                        children: [
-                          if (header.detail case final detail?)
-                            TextSpan(text: ' · $detail', style: detailStyle),
-                        ],
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodySmall
-                          ?.copyWith(color: scheme.onSurface),
-                    )
-                  : Row(
-                      crossAxisAlignment: CrossAxisAlignment.baseline,
-                      textBaseline: TextBaseline.alphabetic,
-                      children: [
-                        Flexible(
-                          flex: 2,
-                          child: Text(
-                            header.headline,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: monoStyle.copyWith(
-                              color: scheme.onSurface,
-                              fontSize: 11.5,
-                            ),
-                          ),
-                        ),
-                        if (header.detail case final detail?)
-                          Flexible(
-                            flex: 3,
-                            child: Text(
-                              ' · $detail',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: detailStyle,
-                            ),
-                          ),
-                      ],
-                    ),
-            ),
-            if (additionalActiveCount > 0) ...[
-              const SizedBox(width: 6),
-              Flexible(
-                flex: 0,
-                child: Text(
-                  '+$additionalActiveCount',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: monoStyle.copyWith(fontSize: 11, color: tickerTint),
-                ),
-              ),
-            ],
           ],
         ),
       ),

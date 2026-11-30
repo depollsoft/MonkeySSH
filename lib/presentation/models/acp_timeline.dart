@@ -142,6 +142,13 @@ final class AcpThoughtEntry extends AcpTimelineEntry {
   List<Object?> get props => [id, parentToolCallId, markdown, status, title];
 }
 
+/// A child’s first running tool (or first queued tool) and concurrent work.
+typedef AcpSubagentToolActivity = ({
+  AcpToolCall call,
+  int additionalCount,
+  bool running,
+});
+
 /// A nested transcript emitted by a subagent launched from a tool call.
 final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
   /// Creates a nested transcript related to [launchToolCallId].
@@ -151,10 +158,14 @@ final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
     required List<AcpTimelineEntry> entries,
     this.owner,
     this.sessionId,
+    this.toolActivity,
   }) : entries = List.unmodifiable(entries);
 
   /// ACP workspace used by this agent's relative paths and terminals.
   final String? sessionId;
+
+  /// Confirmed work shown beneath this subagent's summary.
+  final AcpSubagentToolActivity? toolActivity;
 
   /// Tool call that launched the subagent.
   final String launchToolCallId;
@@ -198,7 +209,14 @@ final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
   final List<AcpTimelineEntry> entries;
 
   @override
-  List<Object?> get props => [id, launchToolCallId, owner, entries, sessionId];
+  List<Object?> get props => [
+    id,
+    launchToolCallId,
+    owner,
+    entries,
+    sessionId,
+    toolActivity,
+  ];
 }
 
 /// Subagent windows in launch order, including nested delegations.

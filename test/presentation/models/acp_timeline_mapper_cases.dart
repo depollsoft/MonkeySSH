@@ -492,6 +492,61 @@ void registerAcpTimelineMapperTests() {
       },
     );
 
+    test('subagent activity prefers running tools, counts siblings, and clears after replay or disconnect', () {
+      final builder = AcpTimelineBuilder();
+      for (final id in ['queue', 'first', 'second', 'historical']) {
+        builder.apply(
+          AcpToolCallUpdate(
+            toolCallId: id,
+            title: id,
+            status: AcpToolStatus.inProgress,
+          ),
+          childSessionId: 'worker',
+        );
+      }
+      final live = {
+        for (final id in ['queue', 'first', 'second'])
+          acpScopedToolId('worker', id): AcpLiveTool(
+            sessionId: 'worker',
+            title: id,
+            status: id == 'queue' ? 'pending' : 'in_progress',
+          ),
+        'root': AcpLiveTool(
+          sessionId: 'session',
+          title: 'Root work',
+          status: 'in_progress',
+        ),
+      };
+      final state = _state(timeline: builder.snapshot())
+          .copyWith(liveTools: live);
+      p.AcpSubagentToolActivity? activity(AcpSessionState state) =>
+          mapAcpSessionTimeline(state)
+              .whereType<p.AcpSubagentTranscriptEntry>()
+              .single
+              .toolActivity;
+      expect(activity(state)?.call.title, 'first');
+      expect(activity(state)?.additionalCount, 2);
+      expect(activity(state)?.running, isTrue);
+      final queued = state.copyWith(
+        liveTools: {
+          acpScopedToolId('worker', 'queue'):
+              live[acpScopedToolId('worker', 'queue')]!,
+        },
+      );
+      expect(activity(queued)?.call.title, 'queue');
+      expect(activity(queued)?.running, isFalse);
+      expect(activity(state.copyWith(liveTools: const {})), isNull);
+      expect(activity(state.copyWith(attached: false)), isNull);
+      expect(
+        activity(
+          state.copyWith(
+            childStates: {'worker': (title: 'Worker', status: 'idle')},
+          ),
+        ),
+        isNull,
+      );
+    });
+
     test('recovers Pi image blocks retained only in raw tool output', () {
       const imageData = 'aGk=';
       final rawOutput = <String, Object?>{
