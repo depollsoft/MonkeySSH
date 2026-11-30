@@ -91,6 +91,14 @@ class _GatedBridgesManager extends FakeAcpSessionManager {
   }
 }
 
+class _FailingRecentsManager extends FakeAcpSessionManager {
+  _FailingRecentsManager() : super(isProUnlocked: true);
+
+  @override
+  Future<List<AcpRecentSessionRef>> loadRecentSessions() async =>
+      throw StateError('database closed');
+}
+
 /// Registers tests for [NativeAcpWindowPreloader].
 void registerPresentationControllersNativeAcpWindowPreloaderTests() {
   group('native_acp_window_preloader', () {
@@ -435,6 +443,31 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
         expect(stillWanted(), isFalse);
       },
     );
+
+    test('skips a window whose recent sessions cannot be read', () async {
+      final failing = _FailingRecentsManager()
+        ..remoteBridges = [_bridge('a', sessionId: ''), _bridge('b')];
+      addTearDown(failing.dispose);
+      final checked = NativeAcpWindowPreloader(
+        manager: failing,
+        canPreload: (_) => true,
+        autoApprovePermissions: () => true,
+        foregroundOpen: () => null,
+        waitForFrame: () async {},
+        pause: Duration.zero,
+        deviceLabel: () => 'iPhone',
+        diagnostics: const NoopDiagnosticsLogger(),
+      );
+      addTearDown(checked.dispose);
+      checked.update(
+        hostId: _hostId,
+        connectionId: 1,
+        windows: [_nativeWindow(1, 'a'), _nativeWindow(2, 'b')],
+        fallbackWorkingDirectory: '/fallback',
+      );
+      await pumpEventQueue();
+      expect([for (final call in failing.reconnects) call.bridgeId], ['b']);
+    });
 
     test('stops when disposed', () async {
       final opening = Completer<void>();

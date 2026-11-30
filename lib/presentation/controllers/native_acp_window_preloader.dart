@@ -269,12 +269,21 @@ class NativeAcpWindowPreloader {
     final bridgeSessionId = bridge.sessionId?.trim();
     AcpRecentSessionRef? recent;
     if ((bridgeSessionId?.isEmpty ?? true) && tracked == null) {
-      recent = (await _manager.loadRecentSessions()).firstWhereOrNull(
-        (candidate) =>
-            candidate.hostId == hostId &&
-            candidate.bridgeId == bridgeId &&
-            candidate.providerId == providerId,
-      );
+      try {
+        recent = (await _manager.loadRecentSessions()).firstWhereOrNull(
+          (candidate) =>
+              candidate.hostId == hostId &&
+              candidate.bridgeId == bridgeId &&
+              candidate.providerId == providerId,
+        );
+      } on Object catch (error) {
+        // Without its session id the window is left for the user to open.
+        _diagnostics.debug(
+          'acp.window',
+          'preload_recents_failed',
+          fields: {'hostId': hostId, 'errorType': error.runtimeType},
+        );
+      }
       if (!_isCurrent(generation)) return false;
     }
     final acpSessionId = (bridgeSessionId?.isNotEmpty ?? false)
