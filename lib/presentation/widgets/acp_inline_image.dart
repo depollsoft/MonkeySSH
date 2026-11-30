@@ -35,6 +35,35 @@ const int kAcpMaxImageDecodePixels = 4096 * 4096; // ~16.7 MP
 /// any decode is attempted.
 const int kAcpMaxDecodableSourcePixels = 100 * 1000 * 1000; // 100 MP
 
+/// The title the full-screen viewer shows for [image]: its label, else the
+/// file name from its URI, else "Image".
+///
+/// A literal remote path is split on `/` as written, the same way the image
+/// is read, because parsing it as a URI would percent-decode the name and
+/// throw on an escape that is not UTF-8.
+String acpImageViewerTitle(AcpImageContent image) {
+  final label = image.label?.trim();
+  if (label != null && label.isNotEmpty) {
+    return label;
+  }
+  final uri = image.uri?.trim();
+  if (uri == null || uri.isEmpty || uri.startsWith('data:')) {
+    return 'Image';
+  }
+  String? name;
+  if (uri.startsWith('/') || uri.startsWith('~')) {
+    name = uri.split('/').lastWhere((s) => s.isNotEmpty, orElse: () => '');
+  } else {
+    try {
+      final segments = Uri.parse(uri).pathSegments;
+      name = segments.lastWhere((s) => s.isNotEmpty, orElse: () => '');
+    } on FormatException {
+      name = null;
+    }
+  }
+  return name == null || name.isEmpty ? 'Image' : name;
+}
+
 const int _acpInlineImageCacheBudgetBytes = 32 * 1024 * 1024;
 const int _acpInlineDataImageWorkerThresholdChars = 64 * 1024;
 const int _acpInlineImageSizeMemoryEntries = 512;

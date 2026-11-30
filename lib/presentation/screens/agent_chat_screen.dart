@@ -1128,7 +1128,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     unawaited(
       ImageViewerScreen.open(
         context,
-        title: _imageViewerTitle(image),
+        title: acpImageViewerTitle(image),
         child: LayoutBuilder(
           builder: (context, constraints) => AcpInlineImage(
             image: image,
@@ -1141,23 +1141,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         ),
       ),
     );
-  }
-
-  /// The image's label or file name, as the SFTP viewer shows its path.
-  static String _imageViewerTitle(ui.AcpImageContent image) {
-    final label = image.label?.trim();
-    if (label != null && label.isNotEmpty) {
-      return label;
-    }
-    final uri = image.uri;
-    if (uri != null && !uri.startsWith('data:')) {
-      final segments = Uri.tryParse(uri)?.pathSegments ?? const <String>[];
-      final name = segments.lastWhere((s) => s.isNotEmpty, orElse: () => '');
-      if (name.isNotEmpty) {
-        return name;
-      }
-    }
-    return 'Image';
   }
 
   void _openMarkdownLink(String text, String? href, String title) =>
