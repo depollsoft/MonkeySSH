@@ -4,11 +4,14 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/presentation/widgets/scroll_anchoring_sliver_list.dart';
 
-/// A row whose height its test changes, as an image does when it loads.
+/// A row whose box heights its test changes, as an image does when it loads.
 class _Row {
   _Row(this.height);
 
   double height;
+
+  /// A second box beside the first, in the same line.
+  double? beside;
 }
 
 void main() {
@@ -42,14 +45,24 @@ void main() {
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
                             Text('Row $index'),
-                            ScrollAnchoredBox(
-                              child: LayoutBuilder(
-                                builder: (context, constraints) => SizedBox(
-                                  height: constraints.maxWidth < 300
-                                      ? rows[index].height * 2
-                                      : rows[index].height,
-                                ),
-                              ),
+                            Wrap(
+                              children: [
+                                for (final height in [
+                                  rows[index].height,
+                                  ?rows[index].beside,
+                                ])
+                                  ScrollAnchoredBox(
+                                    child: LayoutBuilder(
+                                      builder: (context, constraints) =>
+                                          SizedBox(
+                                            width: 100,
+                                            height: constraints.maxWidth < 300
+                                                ? height * 2
+                                                : height,
+                                          ),
+                                    ),
+                                  ),
+                              ],
                             ),
                           ],
                         ),
@@ -103,6 +116,28 @@ void main() {
     expect(topOf(tester, 'Row 5'), before);
   });
 
+  testWidgets('a box growing beside a taller one moves nothing', (
+    tester,
+  ) async {
+    rows[2].beside = 40;
+    await pumpList(tester);
+    controller.jumpTo(450);
+    await tester.pump();
+    final before = topOf(tester, 'Row 5');
+
+    // The line stays as tall as the first box, so nothing after it moves.
+    setRows(() => rows[2].beside = 90);
+    await tester.pump();
+    expect(topOf(tester, 'Row 5'), before);
+    expect(controller.offset, 450);
+
+    // Past the first box, the line grows by what the second box adds.
+    setRows(() => rows[2].beside = 160);
+    await tester.pump();
+    expect(topOf(tester, 'Row 5'), before);
+    expect(controller.offset, 450 + 60);
+  });
+
   testWidgets('a box growing in view moves the rows after it', (tester) async {
     await pumpList(tester);
     controller.jumpTo(450);
@@ -135,14 +170,16 @@ void main() {
     controller.jumpTo(450);
     await tester.pump();
 
-    // Row 4 grows in the same frame as a jump that leaves it far above the
-    // cache area, so the list lays it out and then drops it.
-    setRows(() => rows[4].height = 300);
-    controller.jumpTo(2000);
+    // Row 2 grows in the same frame as a jump that leaves it above the cache
+    // area, so the list lays it out and then drops it. Row 7 starts 98 px
+    // into the viewport at offset 700.
+    setRows(() => rows[2].height = 200);
+    controller.jumpTo(700);
     await tester.pump();
 
-    expect(controller.offset, 2200);
-    expect(find.text('Row 4'), findsNothing);
+    expect(find.text('Row 2'), findsNothing);
+    expect(controller.offset, 800);
+    expect(topOf(tester, 'Row 7'), 98);
   });
 
   testWidgets('keeps the content under a dragging finger', (tester) async {

@@ -26,6 +26,7 @@ import 'package:monkeyssh/presentation/widgets/acp_thought.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
 
+import '../helpers/test_png.dart';
 import 'acp_attachment_strip_cases.dart';
 import 'acp_concurrency_choice_cases.dart';
 import 'acp_config_option_controls_cases.dart';
@@ -1164,13 +1165,16 @@ void main() {}
         testWidgets('from the header, before the bitmap decodes', (
           tester,
         ) async {
-          await pumpLoose(tester, AcpImageContent(bytes: buildPng(400, 800)));
+          await pumpLoose(
+            tester,
+            AcpImageContent(bytes: buildTestPng(400, 800)),
+          );
           await settleImage(tester);
           expect(find.byType(Image), findsOneWidget);
           // Scaled down to the 260 px height limit, never up.
           expect(imageSize(tester), const Size(130, 260));
 
-          await pumpLoose(tester, AcpImageContent(bytes: buildPng(40, 20)));
+          await pumpLoose(tester, AcpImageContent(bytes: buildTestPng(40, 20)));
           await settleImage(tester);
           expect(imageSize(tester), const Size(40, 20));
         });
@@ -1180,7 +1184,7 @@ void main() {}
           await pumpLoose(
             tester,
             image,
-            resolver: (_) async => buildPng(400, 800),
+            resolver: (_) async => buildTestPng(400, 800),
           );
           await settleImage(tester);
           expect(imageSize(tester), const Size(130, 260));
@@ -1210,7 +1214,7 @@ void main() {}
         testWidgets('and shows an in-memory image it showed at once', (
           tester,
         ) async {
-          final image = AcpImageContent(bytes: buildPng(400, 800));
+          final image = AcpImageContent(bytes: buildTestPng(400, 800));
           await pumpLoose(tester, image);
           await settleImage(tester);
 
@@ -1219,6 +1223,32 @@ void main() {}
           expect(find.byType(CircularProgressIndicator), findsNothing);
           expect(find.byType(Image), findsOneWidget);
           expect(imageSize(tester), const Size(130, 260));
+        });
+
+        testWidgets('until the bitmap fails, then shows the error row', (
+          tester,
+        ) async {
+          // The header is readable but the pixel data is not, and the image
+          // box is too small for the error row.
+          await pumpLoose(tester, AcpImageContent(bytes: buildPng(40, 20)));
+          await settleImage(tester);
+          expect(imageSize(tester), const Size(40, 20));
+
+          for (
+            var attempt = 0;
+            attempt < 100 && find.byType(Image).evaluate().isNotEmpty;
+            attempt++
+          ) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 10)),
+            );
+            await tester.pump();
+          }
+
+          expect(find.byType(Image), findsNothing);
+          expect(find.text('Image failed to load'), findsOneWidget);
+          expect(imageSize(tester).height, greaterThan(20));
+          expect(tester.takeException(), isNull);
         });
       });
 

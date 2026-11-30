@@ -1452,7 +1452,10 @@ void main() {
     Finder reading() =>
         find.textContaining('Reading line', findRichText: true).first;
 
-    Future<ScrollController> pumpThread(WidgetTester tester) async {
+    Future<ScrollController> pumpThread(
+      WidgetTester tester, {
+      String shots = '![shot](/tmp/shot.png)',
+    }) async {
       pending = {};
       final controller = ScrollController();
       addTearDown(controller.dispose);
@@ -1470,7 +1473,7 @@ void main() {
               entries: [
                 AcpAssistantMessageEntry(
                   id: 'shots',
-                  markdown: 'Screenshot:\n\n![shot](/tmp/shot.png)\n\n$below',
+                  markdown: 'Screenshot:\n\n$shots\n\n$below',
                 ),
                 AcpAssistantMessageEntry(
                   id: 'later',
@@ -1486,16 +1489,21 @@ void main() {
         ),
       );
       await tester.pump();
-      expect(pending.keys, ['/tmp/shot.png']);
-      // Scroll the screenshot's placeholder out above the viewport.
-      final shotBottom = tester.getBottomLeft(find.byType(AcpInlineImage)).dy;
+      expect(pending, isNotEmpty);
+      // Scroll the screenshots' placeholders out above the viewport.
+      final shotBottom = tester
+          .getBottomLeft(find.byType(AcpInlineImage).first)
+          .dy;
       final threadTop = tester.getTopLeft(find.byType(AcpMessageThread)).dy;
       controller.jumpTo(shotBottom - threadTop + 40);
       await tester.pump();
-      expect(
-        tester.getBottomLeft(find.byType(AcpInlineImage)).dy,
-        lessThan(threadTop),
-      );
+      for (final shot in find.byType(AcpInlineImage).evaluate()) {
+        final box = shot.renderObject! as RenderBox;
+        expect(
+          box.localToGlobal(Offset(0, box.size.height)).dy,
+          lessThan(threadTop),
+        );
+      }
       return controller;
     }
 
@@ -1512,6 +1520,39 @@ void main() {
         tester.getSize(find.byType(AcpInlineImage)).height,
         moreOrLessEquals(260),
       );
+      expect(tester.getTopLeft(reading()).dy, moreOrLessEquals(before));
+    });
+
+    testWidgets('keeps the reader\'s place when it loads beside a taller '
+        'one', (tester) async {
+      // Images in one paragraph share a line, so the shorter one moves
+      // nothing after it when it loads.
+      await pumpThread(
+        tester,
+        shots: '![tall](/tmp/tall.png) ![short](/tmp/short.png)',
+      );
+      expect(
+        pending.keys,
+        unorderedEquals(['/tmp/tall.png', '/tmp/short.png']),
+      );
+      pending['/tmp/tall.png']!.complete(buildTestPng(100, 400));
+      for (var frame = 0; frame < 4; frame++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      final before = tester.getTopLeft(reading()).dy;
+      final images = find.byType(AcpInlineImage);
+      final tall = tester.getRect(images.first);
+      expect(tester.getSize(images.last).height, lessThan(tall.height));
+
+      // From the 120 px placeholder to 200 px, still shorter than its
+      // neighbour, so the line keeps its height.
+      pending['/tmp/short.png']!.complete(buildTestPng(200, 200));
+      for (var frame = 0; frame < 4; frame++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+
+      expect(tester.getSize(images.last), const Size(200, 200));
+      expect(tester.getRect(images.first), tall);
       expect(tester.getTopLeft(reading()).dy, moreOrLessEquals(before));
     });
 

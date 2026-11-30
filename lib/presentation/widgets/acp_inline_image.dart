@@ -705,18 +705,30 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
     );
   }
 
-  Widget _buildImage(ColorScheme scheme) => Image.memory(
-    _bytes!,
-    fit: BoxFit.contain,
-    cacheWidth: _decodeWidth,
-    cacheHeight: _decodeHeight,
-    errorBuilder: (context, error, stack) => _buildPlaceholder(
-      scheme,
-      icon: Icons.broken_image_outlined,
-      label: 'Image failed to load',
-      isError: true,
-    ),
-  );
+  Widget _buildImage(ColorScheme scheme) {
+    final generation = _generation;
+    return Image.memory(
+      _bytes!,
+      fit: BoxFit.contain,
+      cacheWidth: _decodeWidth,
+      cacheHeight: _decodeHeight,
+      errorBuilder: (context, error, stack) {
+        // The header was readable but the bitmap is not. The box is sized for
+        // the image, which can be too small for the error row, so leave the
+        // ready state and let the error placeholder take its own size.
+        _failDecodeAfterFrame(generation);
+        return const SizedBox.shrink();
+      },
+    );
+  }
+
+  void _failDecodeAfterFrame(int generation) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_isCurrent(generation) && _state == _ImageState.ready) {
+        _set(_ImageState.error);
+      }
+    });
+  }
 
   Widget _buildPlaceholder(
     ColorScheme scheme, {
