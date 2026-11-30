@@ -9,6 +9,7 @@ import 'package:flutter/scheduler.dart';
 import '../../domain/models/acp_recent_session.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/models/tmux_state.dart';
+import '../../domain/services/acp_device_label.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 
@@ -34,6 +35,10 @@ const Duration nativeAcpPreloadPause = Duration(milliseconds: 250);
 /// preempts the one in flight (see [AcpSessionManager.reconnectSession]),
 /// which is tried again afterwards.
 ///
+/// A window whose input another device held until it went quiet is left to
+/// the user: an attach takes a stale lease without asking, and that device's
+/// chat would turn read-only when it wakes although nobody opened it here.
+///
 /// Each window is attached at most once per connection. A window this
 /// connection already had live is left alone once it detaches, so an
 /// explicit detach or an auth lock is not undone; a new connection starts
@@ -51,6 +56,7 @@ class NativeAcpWindowPreloader {
     required Future<void>? Function() foregroundOpen,
     NativeAcpFrameWait waitForFrame = _endOfFrame,
     Duration pause = nativeAcpPreloadPause,
+    String Function() deviceLabel = currentAcpDeviceLabel,
     DiagnosticsLogger? diagnostics,
   }) : _manager = manager,
        _canPreload = canPreload,
@@ -58,6 +64,7 @@ class NativeAcpWindowPreloader {
        _foregroundOpen = foregroundOpen,
        _waitForFrame = waitForFrame,
        _pause = pause,
+       _deviceLabel = deviceLabel,
        _diagnostics = diagnostics ?? DiagnosticsLogService.instance {
     _stateSubscription = _manager.states.listen(_recordLiveSessions);
   }
@@ -68,6 +75,7 @@ class NativeAcpWindowPreloader {
   final Future<void>? Function() _foregroundOpen;
   final NativeAcpFrameWait _waitForFrame;
   final Duration _pause;
+  final String Function() _deviceLabel;
   Timer? _pauseTimer;
   Completer<void>? _pauseDone;
   final DiagnosticsLogger _diagnostics;
@@ -230,6 +238,8 @@ class NativeAcpWindowPreloader {
       if (bridge == null || !_canResume(bridge)) {
         // A gone bridge needs the user: reopening it starts a new process.
         _handled.add(_identity(window));
+      } else if (_wouldTakeAnotherDevicesInput(bridge)) {
+        _handled.add(_identity(window));
       } else {
         targets.add((window, bridge));
       }
@@ -260,6 +270,8 @@ class NativeAcpWindowPreloader {
     final acpSessionId = (bridgeSessionId?.isNotEmpty ?? false)
         ? bridgeSessionId!
         : tracked?.key.acpSessionId ?? recent?.acpSessionId;
+    // The app may have locked or gone to the background during the lookups.
+    if (!_canPreload(_connectionId!)) return false;
     _handled.add(identity);
     if (acpSessionId == null || acpSessionId.isEmpty) return true;
 
@@ -299,7 +311,9 @@ class NativeAcpWindowPreloader {
           fields: {'hostId': hostId},
         );
       case AcpSessionLaunchFailed(error: acpBackgroundReconnectPreempted):
-        // A user request went first. Try again once it is done.
+        // A request for another window went first. Try again once it is
+        // done. One for this window supersedes the attach instead, so a
+        // detach or an app lock is not undone.
         if (_isCurrent(generation)) _handled.remove(identity);
         _diagnostics.debug(
           'acp.window',
@@ -334,6 +348,15 @@ class NativeAcpWindowPreloader {
     final recency = bridgeB.lastActivity.compareTo(bridgeA.lastActivity);
     if (recency != 0) return recency;
     return windowA.index.compareTo(windowB.index);
+  }
+
+  /// Whether attaching would take the input from another device that went
+  /// quiet. A stale lease of this device's own earlier connection is taken
+  /// back; device labels are coarse, so one of a pair of the same kind of
+  /// device can be mistaken for the other.
+  bool _wouldTakeAnotherDevicesInput(MonkeyMuxAcpBridgeMetadata bridge) {
+    final writer = bridge.writer;
+    return writer != null && writer.stale && writer.label != _deviceLabel();
   }
 
   static bool _canResume(MonkeyMuxAcpBridgeMetadata bridge) =>

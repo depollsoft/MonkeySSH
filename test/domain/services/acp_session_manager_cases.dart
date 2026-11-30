@@ -77,6 +77,10 @@ class _FakeAcpServer implements AcpTransport {
   /// When true, `session/close` is recorded but never answered.
   bool holdClose = false;
 
+  /// Called right after `session/load` is answered, before the client reads
+  /// the reply.
+  void Function()? onLoadReplied;
+
   final bool supportsResume;
 
   /// Advertises `agentCapabilities.auth.logout`.
@@ -317,6 +321,7 @@ class _FakeAcpServer implements AcpTransport {
           break;
         }
         _reply(id, <String, Object?>{});
+        onLoadReplied?.call();
       case 'authenticate':
         final params = (message['params']! as Map).cast<String, Object?>();
         authenticatedMethodIds.add(params['methodId']! as String);
@@ -2714,6 +2719,12 @@ void registerDomainServicesAcpSessionManagerTests() {
           acpBackgroundReconnectPreempted,
         );
 
+        Matcher isSuperseded() => isA<AcpSessionLaunchFailed>().having(
+          (result) => result.error,
+          'error',
+          acpBackgroundReconnectSuperseded,
+        );
+
         Future<AcpSessionKey> start(AcpSessionManager target) async {
           final result = await target.startNewSession(
             hostId: 1,
@@ -2828,6 +2839,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           () async {
             isPro = true;
             final first = await startCopilot();
+            final other = await startCopilot();
             await manager.detachSession(first);
             final connectsBefore = connector.connectTakeOvers.length;
             final startGate = Completer<void>();
@@ -2840,7 +2852,7 @@ void registerDomainServicesAcpSessionManagerTests() {
             );
             final background = reconnect(manager, first, background: true);
             // A request queued after it preempts it before its turn comes.
-            final stopping = manager.stopSession(first);
+            final stopping = manager.stopSession(other);
             startGate.complete();
 
             expect(await starting, isA<AcpSessionLaunchStarted>());
@@ -2850,6 +2862,92 @@ void registerDomainServicesAcpSessionManagerTests() {
             expect(connector.connectTakeOvers.length, connectsBefore + 1);
           },
         );
+
+        test('a request after the load reply still yields', () async {
+          isPro = true;
+          void Function()? afterLoadReply;
+          final custom = _FakeConnector(
+            serverFactory: (_, bridgeId) => _FakeAcpServer()
+              ..onLoadReplied = bridgeId == 'bridge-1'
+                  ? () => afterLoadReply?.call()
+                  : null,
+          );
+          final original = buildManagerWith(custom);
+          final first = await start(original);
+          final second = await start(original);
+          await original.dispose();
+
+          final restored = buildManagerWith(custom);
+          expect(
+            await reconnect(restored, second),
+            isA<AcpSessionLaunchStarted>(),
+          );
+          // The reply is already on its way when the user's request closes
+          // the transport, so the load itself succeeds.
+          afterLoadReply = () {
+            afterLoadReply = null;
+            unawaited(restored.detachSession(second));
+          };
+          final background = reconnect(restored, first, background: true);
+
+          expect(await background, isPreempted());
+          expect(afterLoadReply, isNull);
+          expect(restored.state.byKeyValue(first.value), isNull);
+        });
+
+        test('a request for the same window supersedes it', () async {
+          isPro = true;
+          final loadGate = Completer<void>();
+          addTearDown(() {
+            if (!loadGate.isCompleted) loadGate.complete();
+          });
+          final custom = _FakeConnector(
+            serverFactory: (_, _) =>
+                _FakeAcpServer(loadResponseGate: loadGate.future),
+          );
+          final target = buildManagerWith(custom);
+          final first = await start(target);
+          await target.detachSession(first);
+          custom.skippedHistoricalReplay = true;
+
+          final background = reconnect(target, first, background: true);
+          await _pump();
+          await target.detachSession(first);
+          expect(await background, isSuperseded());
+          expect(
+            target.state.byKeyValue(first.value)!.status,
+            AcpConnectionStatus.detached,
+          );
+        });
+
+        test('cancelling stops every background reconnect for good', () async {
+          isPro = true;
+          final loadGate = Completer<void>();
+          addTearDown(() {
+            if (!loadGate.isCompleted) loadGate.complete();
+          });
+          final custom = _FakeConnector(
+            serverFactory: (_, _) =>
+                _FakeAcpServer(loadResponseGate: loadGate.future),
+          );
+          final target = buildManagerWith(custom);
+          final first = await start(target);
+          await target.detachSession(first);
+          custom.skippedHistoricalReplay = true;
+
+          final background = reconnect(target, first, background: true);
+          await _pump();
+          target.cancelBackgroundReconnects();
+          expect(await background, isSuperseded());
+          expect(target.state.byKeyValue(first.value)!.isLive, isFalse);
+
+          // A reconnect started afterwards is unaffected.
+          loadGate.complete();
+          expect(
+            await reconnect(target, first, background: true),
+            isA<AcpSessionLaunchStarted>(),
+          );
+        });
 
         test('background reconnects do not preempt each other', () async {
           isPro = true;

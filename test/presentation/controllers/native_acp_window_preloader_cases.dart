@@ -34,6 +34,7 @@ MonkeyMuxAcpBridgeMetadata _bridge(
   int ageSeconds = 0,
   int pendingRequestCount = 0,
   bool reportsCwd = true,
+  MonkeyMuxAcpLeaseHolder? writer,
   MonkeyMuxAcpProviderState state = MonkeyMuxAcpProviderState.running,
 }) => MonkeyMuxAcpBridgeMetadata(
   id: id,
@@ -54,6 +55,7 @@ MonkeyMuxAcpBridgeMetadata _bridge(
   ).subtract(Duration(seconds: ageSeconds)),
   startedAt: DateTime(2026, 11, 29),
   nextSequence: 1,
+  writer: writer,
 );
 
 AcpSessionState _session(
@@ -94,6 +96,7 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
         foregroundOpen: () => foregroundOpen(),
         waitForFrame: () async {},
         pause: Duration.zero,
+        deviceLabel: () => 'iPhone',
         diagnostics: const NoopDiagnosticsLogger(),
       );
     });
@@ -177,6 +180,32 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
       expect(manager.reconnects.single.cwd, '/recent');
     });
 
+    test('leaves the input of another device that went quiet', () async {
+      MonkeyMuxAcpLeaseHolder holder(String label, {required bool stale}) =>
+          MonkeyMuxAcpLeaseHolder(
+            label: label,
+            lastActiveAt: DateTime(2026, 11, 29),
+            stale: stale,
+          );
+      manager.remoteBridges = [
+        _bridge('ipad-quiet', writer: holder('iPad', stale: true)),
+        _bridge('ipad-active', writer: holder('iPad', stale: false)),
+        _bridge('own-quiet', writer: holder('iPhone', stale: true)),
+      ];
+      update([
+        _nativeWindow(1, 'ipad-quiet'),
+        _nativeWindow(2, 'ipad-active'),
+        _nativeWindow(3, 'own-quiet'),
+      ]);
+      await pumpEventQueue();
+
+      // An active holder keeps its input; this device gets a read-only view.
+      expect(
+        reconnectedBridges(),
+        unorderedEquals(['ipad-active', 'own-quiet']),
+      );
+    });
+
     test('reattaches a session this connection has not had live', () async {
       manager
         ..remoteBridges = [_bridge('parked', sessionId: '', reportsCwd: false)]
@@ -230,6 +259,40 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
       update([_nativeWindow(1, 'a'), _nativeWindow(2, 'b')]);
       await pumpEventQueue();
       expect(reconnectedBridges(), ['a', 'a', 'a', 'b']);
+    });
+
+    test('does not retry a window the user acted on', () async {
+      manager
+        ..remoteBridges = [_bridge('a')]
+        ..reconnectSessionResults.add(
+          const AcpSessionLaunchFailed(null, acpBackgroundReconnectSuperseded),
+        );
+      update([_nativeWindow(1, 'a')]);
+      await pumpEventQueue();
+      update([_nativeWindow(1, 'a')]);
+      await pumpEventQueue();
+      expect(reconnectedBridges(), ['a']);
+    });
+
+    test('checks again before attaching after its lookups', () async {
+      var checks = 0;
+      preloader.dispose();
+      preloader = NativeAcpWindowPreloader(
+        manager: manager,
+        // Allowed when the pass starts; locked by the time lookups finish.
+        canPreload: (_) => ++checks <= 2,
+        autoApprovePermissions: () => true,
+        foregroundOpen: () => null,
+        waitForFrame: () async {},
+        pause: Duration.zero,
+        deviceLabel: () => 'iPhone',
+        diagnostics: const NoopDiagnosticsLogger(),
+      );
+      manager.remoteBridges = [_bridge('a')];
+      update([_nativeWindow(1, 'a')]);
+      await pumpEventQueue();
+      expect(checks, 3);
+      expect(manager.reconnects, isEmpty);
     });
 
     test('attaches each window once per connection', () async {

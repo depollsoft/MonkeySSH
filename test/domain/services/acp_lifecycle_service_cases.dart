@@ -20,6 +20,13 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import '../../helpers/acp_test_fakes.dart';
 import '../../support/fake_acp_session_manager.dart';
 
+class _CancelRecordingAcpSessionManager extends FakeAcpSessionManager {
+  int backgroundCancels = 0;
+
+  @override
+  void cancelBackgroundReconnects() => backgroundCancels++;
+}
+
 class _RecordingAcpNotificationService extends LocalNotificationService {
   final calls =
       <
@@ -159,6 +166,23 @@ void registerDomainServicesAcpLifecycleServiceTests() {
     });
 
     group('auth lock cleanup', () {
+      test('cancels background attaches before detaching', () async {
+        final recording = _CancelRecordingAcpSessionManager();
+        final notifications = _RecordingAcpNotificationService();
+        final locking = AcpLifecycleService(
+          sessionManager: recording,
+          hasActiveSshSession: (_) => true,
+          notificationService: notifications,
+          diagnostics: const NoopDiagnosticsLogger(),
+        );
+        addTearDown(locking.dispose);
+        addTearDown(recording.dispose);
+        addTearDown(notifications.dispose);
+
+        await locking.handleAuthLocked();
+        expect(recording.backgroundCancels, 1);
+      });
+
       test(
         'detaches every live session without stopping remote bridges',
         () async {

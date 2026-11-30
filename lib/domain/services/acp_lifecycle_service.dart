@@ -125,6 +125,9 @@ class AcpLifecycleService {
   /// can no longer see. Foreground lifecycle events never auto-reconnect an
   /// auth-detached session; the user must unlock and open it explicitly.
   Future<void> handleAuthLocked() async {
+    // A background attach still being prepared would otherwise attach after
+    // the live sessions below are detached.
+    _sessionManager.cancelBackgroundReconnects();
     final live = _sessionManager.state.sessions
         .where((session) => session.isLive)
         .toList(growable: false);
