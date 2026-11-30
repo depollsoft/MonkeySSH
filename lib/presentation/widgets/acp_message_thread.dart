@@ -24,6 +24,7 @@ import 'acp_tool_call.dart';
 import 'acp_tool_call_group.dart';
 import 'acp_usage.dart';
 import 'acp_user_prompt.dart';
+import 'scroll_anchoring_sliver_list.dart';
 import 'viewport_end_anchored_scroll_physics.dart';
 
 export 'acp_thread_projection.dart' show acpUserPromptSummary;
@@ -1740,7 +1741,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                           horizontal: _gutter(constraints.maxWidth),
                         ),
                       ),
-                      sliver: SliverList(
+                      // An image that loads above the viewport keeps the
+                      // reader's place instead of pushing the lines down.
+                      sliver: ScrollAnchoringSliverList(
                         key: _sliverListKey,
                         delegate: SliverChildBuilderDelegate(
                           _buildListChild,

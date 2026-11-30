@@ -1144,6 +1144,84 @@ void main() {}
         );
       });
 
+      group('keeps its size', () {
+        Future<void> pumpLoose(
+          WidgetTester tester,
+          AcpImageContent image, {
+          AcpImageResolver? resolver,
+        }) => tester.pumpWidget(
+          wrap(
+            Align(
+              alignment: Alignment.topLeft,
+              child: AcpInlineImage(image: image, resolver: resolver),
+            ),
+          ),
+        );
+
+        Size imageSize(WidgetTester tester) =>
+            tester.getSize(find.byType(AcpInlineImage));
+
+        testWidgets('from the header, before the bitmap decodes', (
+          tester,
+        ) async {
+          await pumpLoose(tester, AcpImageContent(bytes: buildPng(400, 800)));
+          await settleImage(tester);
+          expect(find.byType(Image), findsOneWidget);
+          // Scaled down to the 260 px height limit, never up.
+          expect(imageSize(tester), const Size(130, 260));
+
+          await pumpLoose(tester, AcpImageContent(bytes: buildPng(40, 20)));
+          await settleImage(tester);
+          expect(imageSize(tester), const Size(40, 20));
+        });
+
+        testWidgets('while a file image it showed loads again', (tester) async {
+          final image = AcpImageContent(uri: 'file:///tmp/shot.png');
+          await pumpLoose(
+            tester,
+            image,
+            resolver: (_) async => buildPng(400, 800),
+          );
+          await settleImage(tester);
+          expect(imageSize(tester), const Size(130, 260));
+
+          await tester.pumpWidget(wrap(const SizedBox.shrink()));
+          final reload = Completer<Uint8List?>();
+          await pumpLoose(
+            tester,
+            AcpImageContent(uri: 'file:///tmp/shot.png'),
+            resolver: (_) => reload.future,
+          );
+          await tester.pump();
+          expect(find.byType(CircularProgressIndicator), findsOneWidget);
+          expect(imageSize(tester), const Size(130, 260));
+
+          // An image it has not shown yet keeps the generic placeholder.
+          await pumpLoose(
+            tester,
+            AcpImageContent(uri: 'file:///tmp/other.png'),
+            resolver: (_) => Completer<Uint8List?>().future,
+          );
+          await tester.pump();
+          expect(imageSize(tester), const Size(360, 120));
+          reload.complete(null);
+        });
+
+        testWidgets('and shows an in-memory image it showed at once', (
+          tester,
+        ) async {
+          final image = AcpImageContent(bytes: buildPng(400, 800));
+          await pumpLoose(tester, image);
+          await settleImage(tester);
+
+          await tester.pumpWidget(wrap(const SizedBox.shrink()));
+          await pumpLoose(tester, image);
+          expect(find.byType(CircularProgressIndicator), findsNothing);
+          expect(find.byType(Image), findsOneWidget);
+          expect(imageSize(tester), const Size(130, 260));
+        });
+      });
+
       testWidgets('stale resolver completion cannot overwrite a newer image', (
         tester,
       ) async {

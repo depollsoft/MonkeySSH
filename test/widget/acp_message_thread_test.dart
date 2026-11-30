@@ -1,5 +1,6 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/rendering.dart';
@@ -23,6 +24,7 @@ import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
 import 'package:monkeyssh/presentation/widgets/viewport_end_anchored_scroll_physics.dart';
 
 import '../helpers/tap_selectable_text.dart';
+import '../helpers/test_png.dart';
 
 // A tiny valid 1x1 PNG.
 final _pngBytes = Uint8List.fromList([
@@ -1438,6 +1440,217 @@ void main() {
       expect(controller.offset, lessThan(tail));
     },
   );
+
+  group('an image loading above the viewport', () {
+    setUp(clearAcpInlineImageCache);
+
+    late Map<String, Completer<Uint8List?>> pending;
+
+    Future<Uint8List?> resolve(AcpImageContent image) =>
+        pending.putIfAbsent(image.uri!, Completer<Uint8List?>.new).future;
+
+    Finder reading() =>
+        find.textContaining('Reading line', findRichText: true).first;
+
+    Future<ScrollController> pumpThread(WidgetTester tester) async {
+      pending = {};
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      final below = List.generate(
+        16,
+        (index) => 'Paragraph $index under the screenshot.',
+      ).join('\n\n');
+      await tester.pumpWidget(
+        wrap(
+          SizedBox(
+            height: 600,
+            child: AcpMessageThread(
+              controller: controller,
+              imageResolver: resolve,
+              entries: [
+                AcpAssistantMessageEntry(
+                  id: 'shots',
+                  markdown: 'Screenshot:\n\n![shot](/tmp/shot.png)\n\n$below',
+                ),
+                AcpAssistantMessageEntry(
+                  id: 'later',
+                  markdown: [
+                    'Reading line.',
+                    for (var index = 0; index < 40; index++)
+                      'Later paragraph $index.',
+                  ].join('\n\n'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(pending.keys, ['/tmp/shot.png']);
+      // Scroll the screenshot's placeholder out above the viewport.
+      final shotBottom = tester.getBottomLeft(find.byType(AcpInlineImage)).dy;
+      final threadTop = tester.getTopLeft(find.byType(AcpMessageThread)).dy;
+      controller.jumpTo(shotBottom - threadTop + 40);
+      await tester.pump();
+      expect(
+        tester.getBottomLeft(find.byType(AcpInlineImage)).dy,
+        lessThan(threadTop),
+      );
+      return controller;
+    }
+
+    testWidgets('keeps the reader\'s place when it loads', (tester) async {
+      await pumpThread(tester);
+      final before = tester.getTopLeft(reading()).dy;
+
+      pending['/tmp/shot.png']!.complete(buildTestPng(400, 800));
+      for (var frame = 0; frame < 6; frame++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+
+      expect(
+        tester.getSize(find.byType(AcpInlineImage)).height,
+        moreOrLessEquals(260),
+      );
+      expect(tester.getTopLeft(reading()).dy, moreOrLessEquals(before));
+    });
+
+    testWidgets('keeps the dragged content under the finger', (tester) async {
+      await pumpThread(tester);
+      final gesture = await tester.startGesture(
+        tester.getCenter(find.byType(AcpMessageThread)),
+      );
+      await gesture.moveBy(const Offset(0, -30));
+      await tester.pump();
+      await gesture.moveBy(const Offset(0, -20));
+      await tester.pump();
+      final dragged = tester.getTopLeft(reading()).dy;
+
+      pending['/tmp/shot.png']!.complete(buildTestPng(400, 800));
+      await tester.pump();
+      await tester.pump();
+      expect(tester.getTopLeft(reading()).dy, moreOrLessEquals(dragged));
+
+      await gesture.moveBy(const Offset(0, -20));
+      await tester.pump();
+      expect(tester.getTopLeft(reading()).dy, moreOrLessEquals(dragged - 20));
+      await gesture.up();
+      await tester.pump();
+    });
+
+    testWidgets('a drag up from the end through many images stays with the '
+        'finger', (tester) async {
+      // The transcript in the report: screenshots in several messages that
+      // load, unmount and mount again while the reader drags up from the end.
+      final requests = <String, Completer<Uint8List?>>{};
+      final sizes = <String, (int, int)>{};
+      Future<Uint8List?> resolveAgain(AcpImageContent image) {
+        final completer = Completer<Uint8List?>();
+        requests[image.uri!] = completer;
+        return completer.future;
+      }
+
+      final entries = <AcpTimelineEntry>[];
+      for (var message = 0; message < 4; message++) {
+        final parts = <String>['Message $message start.'];
+        for (var image = 0; image < 3; image++) {
+          final uri = '/tmp/m$message-i$image.png';
+          sizes[uri] = (300 + 97 * image, 200 + 211 * ((message + image) % 4));
+          parts
+            ..add('![shot $message $image]($uri)')
+            ..add('Paragraph $message.$image after the shot.');
+        }
+        entries.add(
+          AcpAssistantMessageEntry(
+            id: 'm$message',
+            markdown: parts.join('\n\n'),
+          ),
+        );
+      }
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(
+        wrap(
+          SizedBox(
+            height: 600,
+            child: AcpMessageThread(
+              controller: controller,
+              imageResolver: resolveAgain,
+              entries: entries,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      for (var frame = 0; frame < 12; frame++) {
+        controller.jumpTo(controller.position.maxScrollExtent);
+        await tester.pump();
+      }
+      final thread = tester.getRect(find.byType(AcpMessageThread));
+
+      // Loads only images out of view, so every visible line must move with
+      // the finger alone.
+      void loadImagesOutOfView() {
+        for (final element in find.byType(AcpInlineImage).evaluate()) {
+          final uri = (element.widget as AcpInlineImage).image.uri!;
+          final request = requests[uri];
+          if (request == null || request.isCompleted) continue;
+          final box = element.renderObject! as RenderBox;
+          final top = box.localToGlobal(Offset.zero).dy;
+          if (top + box.size.height < thread.top || top > thread.bottom) {
+            final (width, height) = sizes[uri]!;
+            request.complete(buildTestPng(width, height));
+          }
+        }
+      }
+
+      Map<String, double> visibleParagraphs() => {
+        for (final element
+            in find.textContaining('Paragraph', findRichText: true).evaluate())
+          if (element.widget case EditableText(:final controller))
+            if ((element.renderObject! as RenderBox).localToGlobal(Offset.zero)
+                case Offset(:final dy)
+                when dy > thread.top + 40 && dy < thread.bottom - 40)
+              controller.text: dy,
+      };
+
+      final gesture = await tester.startGesture(thread.center);
+      await gesture.moveBy(const Offset(0, 30));
+      await tester.pump();
+      var loadsWhileDragging = 0;
+      var checked = 0;
+      for (var frame = 0; frame < 200; frame++) {
+        final before = visibleParagraphs();
+        final loaded = requests.values.where((r) => r.isCompleted).length;
+        loadImagesOutOfView();
+        if (requests.values.where((r) => r.isCompleted).length > loaded) {
+          loadsWhileDragging++;
+        }
+        await gesture.moveBy(const Offset(0, 12));
+        await tester.pump(const Duration(milliseconds: 16));
+        await tester.pump(const Duration(milliseconds: 1));
+        final after = visibleParagraphs();
+        for (final MapEntry(:key, :value) in before.entries) {
+          final moved = after[key];
+          if (moved == null) continue;
+          checked++;
+          expect(
+            moved - value,
+            moreOrLessEquals(12, epsilon: 0.01),
+            reason: 'frame $frame: "$key" moved ${moved - value}',
+          );
+        }
+        if (controller.offset <= controller.position.minScrollExtent) break;
+      }
+      await gesture.up();
+      expect(loadsWhileDragging, greaterThan(4));
+      expect(checked, greaterThan(100));
+      for (final request in requests.values) {
+        if (!request.isCompleted) request.complete(null);
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  });
 
   testWidgets('underfilled last-image tail remains scrollable', (tester) async {
     final controller = ScrollController();
