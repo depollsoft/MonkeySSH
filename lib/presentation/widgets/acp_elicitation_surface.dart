@@ -89,41 +89,58 @@ class AcpElicitationSurface extends StatefulWidget {
   State<AcpElicitationSurface> createState() => _AcpElicitationSurfaceState();
 }
 
+/// A sheet open for one request, and what came of it.
+final class _OpenReview {
+  _OpenReview(this.request);
+
+  /// The request the sheet shows. A later request under the same key is a
+  /// different request.
+  final AcpElicitationRequest request;
+
+  /// Completes when [request] leaves while its sheet is open.
+  final withdrawn = Completer<void>();
+
+  /// Whether an answer from this review reached the agent.
+  bool answered = false;
+
+  /// A failure shown in the sheet, shown again if the sheet then closes
+  /// along with the request.
+  String? failure;
+
+  /// Whether a failure was already shown as a snackbar.
+  bool failureShown = false;
+}
+
 class _AcpElicitationSurfaceState extends State<AcpElicitationSurface> {
   final _resolving = <String>{};
-  // Open sheets by request key; completing one closes its sheet unanswered.
-  final _openSheets = <String, Completer<void>>{};
+  // Open sheets by request key.
+  final _reviews = <String, _OpenReview>{};
   // Answers in progress by request key, kept while a request is pending.
   final _drafts = <String, AcpElicitationDraft>{};
-  // Requests answered from a sheet, so their disappearance is not reported
-  // as a withdrawal.
-  final _answered = <String>{};
-  // Why the last answer from a sheet failed, by request key.
-  final _failures = <String, String>{};
 
   @override
   void didUpdateWidget(AcpElicitationSurface oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final live = {for (final item in widget.elicitations) item.requestKey};
-    for (final entry in _openSheets.entries) {
-      if (!live.contains(entry.key) && !entry.value.isCompleted) {
-        entry.value.complete();
+    final live = {
+      for (final item in widget.elicitations) item.requestKey: item.request,
+    };
+    for (final MapEntry(:key, value: review) in _reviews.entries) {
+      if (!identical(live[key], review.request) &&
+          !review.withdrawn.isCompleted) {
+        review.withdrawn.complete();
       }
     }
     for (final key in [..._drafts.keys]) {
-      if (!live.contains(key)) _drafts.remove(key)!.release();
+      if (!identical(live[key], _drafts[key]!.request)) {
+        _drafts.remove(key)!.release();
+      }
     }
-    // A request answered from an open sheet keeps its marker until that
-    // sheet's review finishes, so it is not reported as withdrawn.
-    _answered.removeWhere(
-      (key) => !live.contains(key) && !_openSheets.containsKey(key),
-    );
   }
 
   @override
   void dispose() {
-    for (final withdrawn in _openSheets.values) {
-      if (!withdrawn.isCompleted) withdrawn.complete();
+    for (final review in _reviews.values) {
+      if (!review.withdrawn.isCompleted) review.withdrawn.complete();
     }
     for (final draft in _drafts.values) {
       draft.release();
@@ -137,6 +154,13 @@ class _AcpElicitationSurfaceState extends State<AcpElicitationSurface> {
         null => widget.agentLabel,
       };
 
+  AcpElicitationRequest? _liveRequest(String key) {
+    for (final item in widget.elicitations) {
+      if (item.requestKey == key) return item.request;
+    }
+    return null;
+  }
+
   AcpElicitationDraft _draftFor(String key, AcpFormElicitation form) {
     final existing = _drafts[key];
     if (existing != null && identical(existing.request, form)) return existing;
@@ -145,11 +169,14 @@ class _AcpElicitationSurfaceState extends State<AcpElicitationSurface> {
   }
 
   /// Answers from a card or the link sheet; a failure shows as a snackbar.
-  Future<bool> _resolve(String key, Future<void> Function() action) async =>
-      await _answer(key, action) == null;
+  Future<bool> _resolve(
+    String key,
+    AcpElicitationRequest request,
+    Future<void> Function() action,
+  ) async => await _answer(key, request, action) == null;
 
-  /// Runs [action] for request [key]. Completes with `null` on success, or
-  /// with a message saying what went wrong.
+  /// Runs [action] to answer [request], pending under [key]. Completes with
+  /// `null` on success, or with a message saying what went wrong.
   ///
   /// A failure from an open answer sheet ([fromSheet]) is shown in the
   /// sheet, and again as a snackbar if the sheet then closes along with the
@@ -157,16 +184,32 @@ class _AcpElicitationSurfaceState extends State<AcpElicitationSurface> {
   /// closed, shows as a snackbar at once.
   Future<String?> _answer(
     String key,
+    AcpElicitationRequest request,
     Future<void> Function() action, {
     bool fromSheet = false,
   }) async {
+    // A sheet or card left over from an earlier request under the same key
+    // must not answer the new one.
+    if (!identical(_liveRequest(key), request)) {
+      return _fail(
+        key,
+        request,
+        'The agent is no longer waiting for this request.',
+        fromSheet: fromSheet,
+      );
+    }
     if (_resolving.contains(key)) return 'Already sending an answer.';
     _resolving.add(key);
     if (mounted) setState(() {});
-    _answered.add(key);
-    _failures.remove(key);
+    final review = _reviews[key];
+    if (review != null && identical(review.request, request)) {
+      review.failure = null;
+    }
     try {
       await action();
+      if (review != null && identical(review.request, request)) {
+        review.answered = true;
+      }
       unawaited(HapticFeedback.selectionClick());
       return null;
       // The manager reports a request whose session or request is gone as a
@@ -175,37 +218,51 @@ class _AcpElicitationSurfaceState extends State<AcpElicitationSurface> {
     } on StateError {
       return _fail(
         key,
+        request,
         'The agent is no longer waiting for this request.',
         fromSheet: fromSheet,
       );
     } on Object {
       return _fail(
         key,
+        request,
         'Couldn’t send your answer. Try again.',
         fromSheet: fromSheet,
       );
     } finally {
-      if (mounted) setState(() => _resolving.remove(key));
+      _resolving.remove(key);
+      if (mounted) setState(() {});
     }
   }
 
-  String _fail(String key, String message, {required bool fromSheet}) {
-    _answered.remove(key);
-    if (fromSheet && _openSheets.containsKey(key)) {
-      _failures[key] = message;
+  String _fail(
+    String key,
+    AcpElicitationRequest request,
+    String message, {
+    required bool fromSheet,
+  }) {
+    final review = _reviews[key];
+    final ownReview = review != null && identical(review.request, request)
+        ? review
+        : null;
+    if (fromSheet && ownReview != null) {
+      ownReview.failure = message;
     } else {
       _showMessage(message);
+      ownReview?.failureShown = true;
     }
     return message;
   }
 
   Future<void> _review(AcpSessionElicitation item) async {
     final key = item.requestKey;
-    if (_resolving.contains(key) || _openSheets.containsKey(key)) return;
-    final withdrawn = _openSheets[key] = Completer<void>();
+    final request = item.request;
+    if (_resolving.contains(key) || _reviews.containsKey(key)) return;
+    final review = _reviews[key] = _OpenReview(request);
+    final withdrawn = review.withdrawn;
     final agent = _agentFor(item);
     try {
-      switch (item.request) {
+      switch (request) {
         case final AcpFormElicitation form:
           await showAcpElicitationFormSheet(
             context,
@@ -214,6 +271,7 @@ class _AcpElicitationSurfaceState extends State<AcpElicitationSurface> {
             withdrawn: withdrawn.future,
             onSend: (outcome) => _answer(
               key,
+              request,
               fromSheet: true,
               () => switch (outcome) {
                 AcpElicitationFormSubmitted(:final content) => widget.onAccept(
@@ -235,30 +293,31 @@ class _AcpElicitationSurfaceState extends State<AcpElicitationSurface> {
           switch (outcome) {
             case AcpElicitationUrlOutcome.open:
               // Consent is sent first; the page opens only once it is.
-              if (await _resolve(key, () => widget.onAccept(key, null))) {
+              if (await _resolve(
+                key,
+                request,
+                () => widget.onAccept(key, null),
+              )) {
                 await _open(link.url);
               }
             case AcpElicitationUrlOutcome.decline:
-              await _resolve(key, () => widget.onDecline(key));
+              await _resolve(key, request, () => widget.onDecline(key));
             case null:
               // Closed without deciding: the request stays on its card.
               break;
           }
       }
       if (mounted && withdrawn.isCompleted) {
-        // The request left while its sheet was open: either an answer from
-        // the sheet failed and took it along, or the agent withdrew it.
-        final failure = _failures.remove(key);
-        if (failure != null) {
+        // The request left while its sheet was open: an answer from the
+        // sheet failed and took it along, or the agent withdrew it.
+        if (review.failure case final failure?) {
           _showMessage(failure);
-        } else if (!_answered.contains(key)) {
+        } else if (!review.answered && !review.failureShown) {
           _showMessage('$agent withdrew this request.');
         }
       }
     } finally {
-      _openSheets.remove(key);
-      _failures.remove(key);
-      if (withdrawn.isCompleted) _answered.remove(key);
+      if (identical(_reviews[key], review)) _reviews.remove(key);
       // The card reflects the draft, such as Continue for a started one.
       if (mounted) setState(() {});
     }
@@ -332,10 +391,12 @@ class _AcpElicitationSurfaceState extends State<AcpElicitationSurface> {
               onReview: () => _review(item),
               onDecline: () => _resolve(
                 item.requestKey,
+                item.request,
                 () => widget.onDecline(item.requestKey),
               ),
               onCancel: () => _resolve(
                 item.requestKey,
+                item.request,
                 () => widget.onCancel(item.requestKey),
               ),
             ),

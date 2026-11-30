@@ -55,10 +55,12 @@ AcpSessionElicitation _url(String url, {String key = 's:url'}) => _item(key, {
 
 /// Claude Code's AskUserQuestion with two questions, as its ACP adapter
 /// sends it.
-AcpSessionElicitation _claudeQuestions() => _item('s:ask', {
+AcpSessionElicitation _claudeQuestions({
+  String message = 'Please answer the following questions.',
+}) => _item('s:ask', {
   'sessionId': 's',
   'mode': 'form',
-  'message': 'Please answer the following questions.',
+  'message': message,
   'requestedSchema': {
     'type': 'object',
     'properties': {
@@ -492,6 +494,94 @@ void main() {
     calls.openGate!.complete(true);
     await tester.pumpAndSettle();
     expect(find.textContaining('withdrew'), findsNothing);
+  });
+
+  testWidgets('shortcuts keep working after a page change', (tester) async {
+    final calls = _Calls();
+    await tester.pumpWidget(_host(calls, items: [_claudeQuestions()]));
+    await tester.tap(find.text('Answer'));
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.digit1);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.digit2);
+    await tester.pumpAndSettle();
+    expect(tester.widget<AcpChoiceTile>(_tile('Android')).selected, isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(calls.accepted.single.$2, {
+      'question_0': 'Redis',
+      'question_1': ['Android'],
+    });
+  });
+
+  testWidgets('a failed link answer is not also reported as withdrawn', (
+    tester,
+  ) async {
+    final calls = _Calls()..acceptGate = Completer<void>();
+    await tester.pumpWidget(
+      _host(calls, items: [_url('https://auth.example.com/x')]),
+    );
+    await tester.tap(find.text('Review link'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Open in browser'));
+    await tester.pump();
+
+    // The request leaves while the answer is in flight, then the send fails.
+    await tester.pumpWidget(_host(calls, items: const []));
+    await tester.pump();
+    calls.acceptError = Exception('socket closed');
+    calls.acceptGate!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Couldn’t send your answer. Try again.'), findsOneWidget);
+    // Snackbars queue, so look again once the first one is gone.
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('withdrew'), findsNothing);
+  });
+
+  testWidgets('a new request under a reused key replaces the old sheet', (
+    tester,
+  ) async {
+    final calls = _Calls();
+    await tester.pumpWidget(_host(calls, items: [_form()]));
+    await tester.tap(find.text('Answer'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, 'old/branch');
+
+    await tester.pumpWidget(_host(calls, items: [_form()]));
+    await tester.pumpAndSettle();
+    expect(find.text('Send'), findsNothing);
+    expect(find.text('Claude Code withdrew this request.'), findsOneWidget);
+
+    // The new request starts from its own defaults. (Wait out the snackbar
+    // covering the card first.)
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Answer'));
+    await tester.pumpAndSettle();
+    expect(find.text('refactor/payments'), findsOneWidget);
+    expect(find.text('old/branch'), findsNothing);
+  });
+
+  testWidgets('a long introduction opens without crowding out the answers', (
+    tester,
+  ) async {
+    final calls = _Calls();
+    await tester.pumpWidget(
+      _host(calls, items: [_claudeQuestions(message: 'Some context. ' * 280)]),
+    );
+    await tester.tap(find.text('Answer'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('Some context.'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(_tile('Redis'), findsOneWidget);
+    expect(
+      find.widgetWithText(FilledButton, 'Next').hitTestable(),
+      findsOneWidget,
+    );
   });
 
   testWidgets('URL consent shows warnings and opens only after accepting', (

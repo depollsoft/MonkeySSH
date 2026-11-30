@@ -1685,15 +1685,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                                     setState(_unread.dismissDigest),
                               ),
                             ),
-                          if (prompts.isNotEmpty ||
-                              session.pendingElicitations.isNotEmpty ||
-                              session.awaitingElicitations.isNotEmpty)
-                            _buildPendingPanel(
-                              session,
-                              prompts,
-                              toolTitles,
-                              gutter: gutter,
-                            ),
+                          // Mounted even when empty (it then has no
+                          // height): the elicitation surface must outlive its
+                          // last request to report how that request ended.
+                          _buildPendingPanel(
+                            session,
+                            prompts,
+                            toolTitles,
+                            gutter: gutter,
+                          ),
                           // Search sits just above the composer, in thumb reach.
                           // In a short chat (a phone with its keyboard up) the
                           // composer folds away while the search field has

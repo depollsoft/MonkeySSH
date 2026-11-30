@@ -1662,6 +1662,49 @@ void main() {
     expect(manager.declinedElicitations, ['s:elicit-1']);
   });
 
+  testWidgets('says when the last pending question is withdrawn', (
+    tester,
+  ) async {
+    final session = fakeAcpSession(
+      pendingElicitations: [
+        AcpSessionElicitation(
+          requestKey: 's:elicit-1',
+          requestedAt: DateTime(2026),
+          request: AcpElicitationRequest.parse(
+            const {
+              'sessionId': 'session-1',
+              'mode': 'form',
+              'message': 'Which strategy?',
+              'requestedSchema': {
+                'type': 'object',
+                'properties': {
+                  'note': {'type': 'string', 'title': 'Note'},
+                },
+              },
+            },
+            formSupported: true,
+            urlSupported: true,
+          ),
+        ),
+      ],
+    );
+    final manager = FakeAcpSessionManager(sessions: [session]);
+    await tester.pumpWidget(_wrap(manager));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Answer'));
+    await tester.pumpAndSettle();
+
+    // With nothing left pending, the panel has no height but stays mounted,
+    // so the surface can still say what happened.
+    manager.emit(
+      AcpSessionManagerState(
+        sessions: [session.copyWith(pendingElicitations: const [])],
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Copilot CLI withdrew this request.'), findsOneWidget);
+  });
+
   testWidgets('working tree changes quote a hunk into the draft', (
     tester,
   ) async {

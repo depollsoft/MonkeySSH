@@ -94,6 +94,9 @@ class _AcpElicitationFormSheetState extends State<AcpElicitationFormSheet> {
   final _filters = <String, TextEditingController>{};
   final _otherFocus = <String, FocusNode>{};
   final _tabKeys = <int, GlobalKey>{};
+  // The sheet's own scope: the shortcut handler sits on it, and focus parks
+  // on it whenever nothing inside has focus.
+  final _scope = FocusScopeNode(debugLabel: 'Answer sheet');
 
   AcpElicitationDraft get _draft => widget.draft;
   AcpElicitationQuestionnaire get _questionnaire => _draft.questionnaire;
@@ -122,6 +125,7 @@ class _AcpElicitationFormSheetState extends State<AcpElicitationFormSheet> {
     for (final focus in _otherFocus.values) {
       focus.dispose();
     }
+    _scope.dispose();
     super.dispose();
   }
 
@@ -131,7 +135,7 @@ class _AcpElicitationFormSheetState extends State<AcpElicitationFormSheet> {
 
   void _goTo(int page) {
     if (page == _page || page < 0 || page >= _pageCount) return;
-    FocusManager.instance.primaryFocus?.unfocus();
+    _parkFocus();
     setState(() => _direction = page > _page ? 1 : -1);
     _draft.page = page;
     final announcement = page == _questions.length
@@ -159,6 +163,19 @@ class _AcpElicitationFormSheetState extends State<AcpElicitationFormSheet> {
         );
       }
     });
+  }
+
+  /// Moves focus off any text box onto the sheet's scope, which closes the
+  /// keyboard and keeps the number and Enter shortcuts working.
+  void _parkFocus() {
+    final focused = FocusManager.instance.primaryFocus;
+    if (focused == _scope) return;
+    if (focused != null && focused.ancestors.contains(_scope)) {
+      // An unfocused node hands focus to its nearest enclosing scope.
+      focused.unfocus();
+    } else {
+      _scope.requestFocus();
+    }
   }
 
   void _primary() {
@@ -372,6 +389,7 @@ class _AcpElicitationFormSheetState extends State<AcpElicitationFormSheet> {
             maxHeight: constraints.maxHeight * (keyboardUp ? 1 : 0.9),
           ),
           child: FocusScope(
+            node: _scope,
             autofocus: true,
             onKeyEvent: _onKey,
             child: Column(
@@ -1057,6 +1075,10 @@ class _IntroState extends State<_Intro> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final style = theme.textTheme.bodyMedium?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+      height: 1.4,
+    );
     return Padding(
       padding: const EdgeInsets.fromLTRB(
         FluttyTheme.spacingLg,
@@ -1067,15 +1089,24 @@ class _IntroState extends State<_Intro> {
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: () => setState(() => _expanded = !_expanded),
-        child: Text(
-          widget.text,
-          maxLines: _expanded ? null : 2,
-          overflow: _expanded ? null : TextOverflow.ellipsis,
-          style: theme.textTheme.bodyMedium?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
-            height: 1.4,
-          ),
-        ),
+        child: _expanded
+            // Opened, a long message scrolls within a fixed share of the
+            // screen so the questions and actions stay in view.
+            ? ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(context).height * 0.22,
+                ),
+                child: SingleChildScrollView(
+                  primary: false,
+                  child: Text(widget.text, style: style),
+                ),
+              )
+            : Text(
+                widget.text,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: style,
+              ),
       ),
     );
   }
