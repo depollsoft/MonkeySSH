@@ -2032,7 +2032,10 @@ void registerDomainServicesMonkeymuxServiceTests() {
           final service = MonkeyMuxService(
             installer: installer,
             agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
-            controlResponseTimeout: const Duration(milliseconds: 80),
+            // Only the probe may time out: the requests the test answers get a
+            // deadline load cannot reach.
+            controlResponseTimeout: const Duration(seconds: 30),
+            lowPriorityControlResponseTimeout: const Duration(milliseconds: 80),
           )..watchWindowChanges(session, 'work');
           // The server runs run_command asynchronously, so a slow probe never
           // blocks other traffic. Its timeout used to recycle the whole channel
@@ -2044,7 +2047,12 @@ void registerDomainServicesMonkeymuxServiceTests() {
             priority: SshExecPriority.low,
           );
           final windows = service.listWindows(session, 'work');
-          await pumpEventQueue();
+          // Flush microtasks only: a timer turn here would let the probe's
+          // deadline fire before the window list answer marks the channel
+          // live, however slowly the test runs.
+          for (var turn = 0; turn < 100 && requests.length < 2; turn++) {
+            await Future<void>.value();
+          }
           expect(requests, hasLength(2));
           _respondToWindowListRequest(
             stdoutController,
