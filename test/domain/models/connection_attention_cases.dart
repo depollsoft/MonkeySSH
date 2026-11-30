@@ -16,6 +16,7 @@ MonkeyMuxAcpBridgeMetadata bridge({
   String? sessionId,
   int pending = 0,
   int inFlight = 0,
+  int activeSubagents = 0,
   int clients = 0,
   int? permissions,
   int? questions,
@@ -31,6 +32,7 @@ MonkeyMuxAcpBridgeMetadata bridge({
   clientCount: clients,
   pendingRequestCount: pending,
   inFlightTurnCount: inFlight,
+  activeSubagentCount: activeSubagents,
   lastActivity: DateTime(2026, 1, 1, 12),
   startedAt: DateTime(2026),
   nextSequence: 1,
@@ -627,6 +629,65 @@ void registerDomainModelsConnectionAttentionTests() {
         expect(
           nativeTurnState(
             session: fakeAcpSession(status: AcpConnectionStatus.detached),
+          ),
+          NativeTurnState.unknown,
+        );
+      });
+
+      test('an attached agent works while its subagents do', () {
+        AcpSessionState withChild(String status) => fakeAcpSession().copyWith(
+          childStates: {
+            'child-1': (
+              status: status,
+              title: 'Explore',
+              description: null,
+              canCancel: false,
+              stopping: false,
+            ),
+          },
+        );
+        // The prompt returned, but a subagent still runs or waits.
+        expect(
+          nativeTurnState(session: withChild('running'), bridge: bridge()),
+          NativeTurnState.running,
+        );
+        expect(
+          nativeTurnState(session: withChild('requires_action')),
+          NativeTurnState.running,
+        );
+        expect(
+          nativeTurnState(session: withChild('idle'), bridge: bridge()),
+          NativeTurnState.idle,
+        );
+        expect(
+          nativeTurnState(session: withChild('unknown')),
+          NativeTurnState.idle,
+        );
+      });
+
+      test('a detached agent works while the host reports subagents', () {
+        final detached = fakeAcpSession(status: AcpConnectionStatus.detached);
+        expect(
+          nativeTurnState(
+            session: detached,
+            bridge: bridge(activeSubagents: 2),
+          ),
+          NativeTurnState.running,
+        );
+        expect(
+          nativeTurnState(bridge: bridge(activeSubagents: 1)),
+          NativeTurnState.running,
+        );
+        expect(
+          nativeTurnState(session: detached, bridge: bridge()),
+          NativeTurnState.idle,
+        );
+        expect(
+          nativeTurnState(
+            bridge: bridge(
+              activeSubagents: 1,
+              state: MonkeyMuxAcpProviderState.exited,
+            ),
           ),
           NativeTurnState.unknown,
         );

@@ -540,7 +540,15 @@ void registerAcpTimelineMapperTests() {
       expect(
         activity(
           state.copyWith(
-            childStates: {'worker': (title: 'Worker', status: 'idle')},
+            childStates: {
+              'worker': (
+                title: 'Worker',
+                status: 'idle',
+                description: null,
+                canCancel: false,
+                stopping: false,
+              ),
+            },
           ),
         ),
         isNull,

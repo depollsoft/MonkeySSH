@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 
+import 'acp_session_activity.dart';
 import 'acp_session_state.dart';
 import 'monkeymux_acp_bridge.dart';
 import 'terminal_program_status.dart';
@@ -278,10 +279,11 @@ AttentionReason? terminalWindowAttentionReason(
 
 /// Turn state of a native agent as reported by the app or the host.
 enum NativeTurnState {
-  /// A prompt turn is in flight.
+  /// The agent works: a prompt turn is in flight, or a subagent still runs
+  /// after its turn ended.
   running,
 
-  /// No prompt turn is in flight.
+  /// The agent waits for the next prompt.
   idle,
 
   /// Neither the local session nor the host reported a turn state.
@@ -290,8 +292,10 @@ enum NativeTurnState {
 
 /// Resolves whether a native agent is working.
 ///
-/// An attached [session] knows its own prompt status. Otherwise the host's
-/// [bridge] metadata counts in-flight client requests (`inFlightTurnCount`).
+/// An attached [session] knows its own prompt status and the subagents it
+/// announced ([AcpSessionActiveWork.hasActiveWork]). Otherwise the host's
+/// [bridge] metadata counts in-flight client requests (`inFlightTurnCount`)
+/// and the subagents the agent reports working (`activeSubagentCount`).
 NativeTurnState nativeTurnState({
   AcpSessionState? session,
   MonkeyMuxAcpBridgeMetadata? bridge,
@@ -300,14 +304,14 @@ NativeTurnState nativeTurnState({
     if (session.status != AcpConnectionStatus.ready) {
       return NativeTurnState.unknown;
     }
-    return session.promptStatus == AcpPromptStatus.idle
-        ? NativeTurnState.idle
-        : NativeTurnState.running;
+    return session.hasActiveWork
+        ? NativeTurnState.running
+        : NativeTurnState.idle;
   }
   if (bridge == null || bridge.state != MonkeyMuxAcpProviderState.running) {
     return NativeTurnState.unknown;
   }
-  return bridge.inFlightTurnCount > 0
+  return bridge.inFlightTurnCount > 0 || bridge.activeSubagentCount > 0
       ? NativeTurnState.running
       : NativeTurnState.idle;
 }

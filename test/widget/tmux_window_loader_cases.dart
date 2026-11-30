@@ -204,6 +204,37 @@ void registerTmuxWindowLoaderTests() {
       });
     });
 
+    test('a window snapshot does not complete an empty reload', () {
+      // The reload replies [] while a snapshot for @1 arrives. Replaying it
+      // onto the empty reply would pass off a partial list as complete.
+      fakeAsync((async) {
+        var calls = 0;
+        final pending = Completer<List<TmuxWindow>>();
+        const cached = [
+          TmuxWindow(index: 1, name: 'one', isActive: true, id: '@1'),
+          TmuxWindow(index: 2, name: 'two', isActive: false, id: '@2'),
+        ];
+        final state = _LoaderState(() {
+          calls++;
+          return calls == 1 ? pending.future : Future.value(cached);
+        })..windows = cached;
+        unawaited(state.loader.load());
+        state.loader.recordSnapshot(
+          const TmuxWindowSnapshotEvent(
+            TmuxWindow(index: 1, name: 'renamed', isActive: true, id: '@1'),
+          ),
+        );
+        pending.complete(const []);
+        async.flushMicrotasks();
+        expect(state.windows!.map((w) => w.id), ['@1', '@2']);
+        expect(state.loader.lastResultAuthoritative, isFalse);
+        async.elapse(const Duration(seconds: 2));
+        expect(calls, 2, reason: 'the empty reply must still be retried');
+        expect(state.loader.lastResultAuthoritative, isTrue);
+        state.loader.dispose();
+      });
+    });
+
     test('recovers from a transient empty window reload', () {
       fakeAsync((async) {
         var calls = 0;

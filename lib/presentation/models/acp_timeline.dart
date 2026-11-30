@@ -36,6 +36,52 @@ enum AcpStatusSeverity {
   error,
 }
 
+/// Whether a subagent's work can be stopped from the chat.
+enum AcpSubagentStop {
+  /// Not working, or the agent does not let the client cancel this child.
+  unavailable,
+
+  /// Working and advertising `cancel`.
+  available,
+
+  /// A stop was sent and the child has not reported that it stopped.
+  stopping,
+}
+
+/// A tool call's display-only link to another session, such as a subagent
+/// it launched or waits on.
+final class AcpSessionLink extends Equatable {
+  /// Creates a link to [sessionId].
+  const AcpSessionLink({
+    required this.sessionId,
+    this.title,
+    this.role,
+    this.liveState,
+    this.isSubagent = false,
+  });
+
+  /// The referenced session, for navigation. Shown only when nothing
+  /// human-readable names it.
+  final String sessionId;
+
+  /// The parent's title for the session, else its description; null when
+  /// neither is known.
+  final String? title;
+
+  /// The parent's description when it differs from [title].
+  final String? role;
+
+  /// Live state confirmed on this connection: `running`, `idle`,
+  /// `requires_action` or `unknown`; null when unconfirmed.
+  final String? liveState;
+
+  /// Whether this is an announced child with an entry in the transcript.
+  final bool isSubagent;
+
+  @override
+  List<Object?> get props => [sessionId, title, role, liveState, isSubagent];
+}
+
 /// A single, ordered item in a rendered ACP conversation timeline.
 ///
 /// The [id] is a stable identifier assigned by the controller layer so that
@@ -66,10 +112,15 @@ final class AcpUserPromptEntry extends AcpTimelineEntry {
     required List<AcpPromptPart> parts,
     this.queued = false,
     this.localMessageId,
+    this.startedAt,
   }) : parts = List.unmodifiable(parts);
 
   /// Whether this prompt is waiting behind an active turn.
   final bool queued;
+
+  /// When this client sent the prompt or saw it arrive live; null for
+  /// history.
+  final DateTime? startedAt;
 
   /// Stable queue identifier for a prompt submitted from this device.
   final String? localMessageId;
@@ -78,7 +129,7 @@ final class AcpUserPromptEntry extends AcpTimelineEntry {
   final List<AcpPromptPart> parts;
 
   @override
-  List<Object?> get props => [id, parts, queued, localMessageId];
+  List<Object?> get props => [id, parts, queued, localMessageId, startedAt];
 }
 
 /// A chunk of assistant Markdown text.
@@ -91,10 +142,14 @@ final class AcpAssistantMessageEntry extends AcpTimelineEntry {
     this.status = AcpStreamStatus.complete,
     this.audio = const [],
     this.mcpUiAttachments = const [],
+    this.startedAt,
   });
 
   /// The raw Markdown produced by the assistant.
   final String markdown;
+
+  /// When the message started arriving live; null for history.
+  final DateTime? startedAt;
 
   /// Whether more Markdown is still streaming into this entry.
   final AcpStreamStatus status;
@@ -113,6 +168,7 @@ final class AcpAssistantMessageEntry extends AcpTimelineEntry {
     status,
     audio,
     mcpUiAttachments,
+    startedAt,
   ];
 }
 
@@ -127,10 +183,14 @@ final class AcpThoughtEntry extends AcpTimelineEntry {
     super.parentToolCallId,
     this.status = AcpStreamStatus.complete,
     this.title,
+    this.startedAt,
   });
 
   /// The reasoning content as Markdown.
   final String markdown;
+
+  /// When the thought started arriving live; null for history.
+  final DateTime? startedAt;
 
   /// Whether the thought is still streaming.
   final AcpStreamStatus status;
@@ -139,7 +199,14 @@ final class AcpThoughtEntry extends AcpTimelineEntry {
   final String? title;
 
   @override
-  List<Object?> get props => [id, parentToolCallId, markdown, status, title];
+  List<Object?> get props => [
+    id,
+    parentToolCallId,
+    markdown,
+    status,
+    title,
+    startedAt,
+  ];
 }
 
 /// A child’s first running tool (or first queued tool) and concurrent work.
@@ -321,6 +388,7 @@ final class AcpStatusEntry extends AcpTimelineEntry {
     this.body,
     this.severity = AcpStatusSeverity.info,
     this.detail,
+    this.stop = AcpSubagentStop.unavailable,
   });
 
   /// Short state label on a child-session announcement.
@@ -328,6 +396,9 @@ final class AcpStatusEntry extends AcpTimelineEntry {
 
   /// Group receiving child-session output.
   final String? groupId;
+
+  /// Whether the subagent this entry announces can be stopped.
+  final AcpSubagentStop stop;
 
   /// Expandable user-visible content for this activity.
   final AcpAssistantMessageEntry? body;
@@ -351,6 +422,7 @@ final class AcpStatusEntry extends AcpTimelineEntry {
     groupId,
     subagentStatus,
     body,
+    stop,
   ];
 }
 
@@ -695,6 +767,8 @@ final class AcpCommandToolPresentation extends AcpToolPresentation {
     this.interrupted = false,
     this.isLiveOutput = false,
     this.outputTruncated = false,
+    this.runsInBackground = false,
+    this.outputPath,
   });
 
   /// Command line executed by the tool (never logged).
@@ -733,6 +807,13 @@ final class AcpCommandToolPresentation extends AcpToolPresentation {
 
   /// Whether earlier output was dropped to stay within memory limits.
   final bool outputTruncated;
+
+  /// Whether the agent moved the command to the background, so it can run
+  /// on after its call completes.
+  final bool runsInBackground;
+
+  /// Remote file a background command writes its output to (never logged).
+  final String? outputPath;
 
   static final RegExp _ansiEscape = RegExp(
     '\x1B\\[[0-?]*[ -/]*[@-~]'
@@ -796,6 +877,8 @@ final class AcpCommandToolPresentation extends AcpToolPresentation {
     interrupted,
     isLiveOutput,
     outputTruncated,
+    runsInBackground,
+    outputPath,
   ];
 }
 
@@ -1128,7 +1211,9 @@ class AcpToolCall extends Equatable {
     List<McpUiAttachment> mcpUiAttachments = const [],
     List<String> terminalIds = const [],
     this.omittedTerminalCount = 0,
-  }) : locations = List.unmodifiable(locations),
+    List<AcpSessionLink> sessionLinks = const [],
+  }) : sessionLinks = List.unmodifiable(sessionLinks),
+       locations = List.unmodifiable(locations),
        diffs = List.unmodifiable(diffs),
        images = List.unmodifiable(images),
        audio = List.unmodifiable(audio),
@@ -1217,6 +1302,9 @@ class AcpToolCall extends Equatable {
   /// but not rendered.
   final int omittedTerminalCount;
 
+  /// Sessions this tool call operates on, in content order.
+  final List<AcpSessionLink> sessionLinks;
+
   @override
   List<Object?> get props => [
     id,
@@ -1242,6 +1330,7 @@ class AcpToolCall extends Equatable {
     mcpUiAttachments,
     terminalIds,
     omittedTerminalCount,
+    sessionLinks,
   ];
 }
 

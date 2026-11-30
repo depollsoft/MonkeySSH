@@ -20,6 +20,8 @@ import 'package:monkeyssh/presentation/screens/remote_markdown_viewer_screen.dar
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
 import 'package:monkeyssh/presentation/screens/sftp_browser_view.dart';
 import 'package:monkeyssh/presentation/screens/sftp_screen.dart';
+import 'package:monkeyssh/presentation/widgets/brand_list_skeleton.dart';
+import 'package:monkeyssh/presentation/widgets/zoomable_image_viewer.dart';
 
 import '../../helpers/mocks.dart';
 import '../../helpers/test_fixtures.dart';
@@ -843,6 +845,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('/home/demo/picture.png'), findsOneWidget);
+      expect(find.byType(ZoomableImageViewer), findsOneWidget);
       verify(() => sftp.open('/home/demo/picture.png')).called(1);
     });
 
@@ -1065,6 +1068,175 @@ void main() {
         await tester.pumpWidget(const SizedBox.shrink());
       });
     }
+
+    testWidgets('a refresh during a failing reconnect clears the bar', (
+      tester,
+    ) async {
+      final ssh = ClosableMockSshClient();
+      final sftp = _MockSftpClient();
+      final monetization = createMockMonetizationService(
+        state: proMonetizationState,
+      );
+      final session = SshSession(
+        connectionId: 7,
+        hostId: 1,
+        client: ssh,
+        config: const SshConnectionConfig(
+          hostname: 'demo.example.com',
+          port: 22,
+          username: 'demo',
+        ),
+      );
+      addTearDown(session.close);
+      when(() => monetization.currentState).thenReturn(proMonetizationState);
+      var opens = 0;
+      final replacementOpened = Completer<SftpClient>();
+      when(ssh.sftp).thenAnswer(
+        (_) => opens++ == 0 ? Future.value(sftp) : replacementOpened.future,
+      );
+      when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
+      when(() => sftp.listdir('/home/demo'))
+          .thenAnswer((_) async => [_fileEntry('notes.txt')]);
+      await tester.pumpWidget(
+        _buildSftpTestApp(
+          session: session,
+          monetizationService: monetization,
+          child: const SftpScreen(hostId: 1, connectionId: 7),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      when(() => sftp.listdir('/home/demo'))
+          .thenThrow(TimeoutException('listing stalled'));
+      await tester.tap(findTooltip('Refresh'));
+      await tester.pump();
+      await tester.pump();
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+
+      // A second refresh while the replacement client is still opening.
+      await tester.tap(findTooltip('Refresh'));
+      await tester.pump();
+      await tester.pump();
+
+      replacementOpened.completeError(const SocketException('unreachable'));
+      await tester.pumpAndSettle();
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    for (final pull in [false, true]) {
+      testWidgets(
+        pull
+            ? 'a failed pull-to-refresh reconnects without adding the bar'
+            : 'the refresh bar stays up while a failed refresh reconnects',
+        (tester) async {
+          final ssh = ClosableMockSshClient();
+          final sftp = _MockSftpClient();
+          final replacement = _MockSftpClient();
+          final monetization = createMockMonetizationService(
+            state: proMonetizationState,
+          );
+          final session = SshSession(
+            connectionId: 7,
+            hostId: 1,
+            client: ssh,
+            config: const SshConnectionConfig(
+              hostname: 'demo.example.com',
+              port: 22,
+              username: 'demo',
+            ),
+          );
+          addTearDown(session.close);
+          when(() => monetization.currentState)
+              .thenReturn(proMonetizationState);
+          var opens = 0;
+          final replacementOpened = Completer<SftpClient>();
+          when(ssh.sftp).thenAnswer(
+            (_) => opens++ == 0 ? Future.value(sftp) : replacementOpened.future,
+          );
+          when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
+          when(() => sftp.listdir('/home/demo'))
+              .thenAnswer((_) async => [_fileEntry('notes.txt')]);
+          when(() => replacement.absolute('.'))
+              .thenAnswer((_) async => '/home/demo');
+          final replacementListing = Completer<List<SftpName>>();
+          when(() => replacement.listdir('/home/demo'))
+              .thenAnswer((_) => replacementListing.future);
+          await tester.pumpWidget(
+            _buildSftpTestApp(
+              session: session,
+              monetizationService: monetization,
+              child: const SftpScreen(hostId: 1, connectionId: 7),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(find.text('notes.txt'), findsOneWidget);
+
+          when(() => sftp.listdir('/home/demo'))
+              .thenThrow(TimeoutException('listing stalled'));
+          if (pull) {
+            // The callback the pull gesture runs once the indicator arms.
+            unawaited(
+              tester
+                  .widget<RefreshIndicator>(find.byType(RefreshIndicator))
+                  .onRefresh(),
+            );
+            await tester.pump();
+            await tester.pump();
+          } else {
+            await tester.tap(findTooltip('Refresh'));
+            await tester.pump();
+            await tester.pump();
+          }
+
+          // The listing failed and the replacement client is still opening.
+          expect(opens, 2);
+          expect(find.text('notes.txt'), findsOneWidget);
+          expect(
+            find.byType(LinearProgressIndicator),
+            pull ? findsNothing : findsOneWidget,
+          );
+
+          // The replacement client is listing the directory again.
+          replacementOpened.complete(replacement);
+          await tester.pump();
+          await tester.pump();
+          expect(
+            find.byType(LinearProgressIndicator),
+            pull ? findsNothing : findsOneWidget,
+          );
+
+          replacementListing.complete([_fileEntry('notes.txt')]);
+          await tester.pumpAndSettle();
+          expect(find.byType(LinearProgressIndicator), findsNothing);
+          expect(find.text('notes.txt'), findsOneWidget);
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+      );
+    }
+
+    testWidgets('refreshing the open directory keeps its rows on screen', (
+      tester,
+    ) async {
+      final sftp = await _pumpCrashlyticsBrowser(tester);
+      expect(find.text('notes.txt'), findsOneWidget);
+
+      final refreshed = Completer<List<SftpName>>();
+      when(() => sftp.listdir('/home/demo'))
+          .thenAnswer((_) => refreshed.future);
+      await tester.tap(findTooltip('Refresh'));
+      await tester.pump();
+
+      expect(find.text('notes.txt'), findsOneWidget);
+      expect(find.byType(BrandListSkeleton), findsNothing);
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+
+      refreshed.complete([_fileEntry('notes.txt'), _fileEntry('todo.txt')]);
+      await tester.pumpAndSettle();
+      expect(find.text('todo.txt'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
 
     testWidgets('a directory holding only . and .. shows the empty state', (
       tester,

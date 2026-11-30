@@ -98,7 +98,7 @@ class AcpUsageView extends StatelessWidget {
             child: LinearProgressIndicator(
               value: fraction,
               minHeight: 4,
-              backgroundColor: scheme.surfaceContainerHighest,
+              backgroundColor: scheme.outlineVariant,
               valueColor: AlwaysStoppedAnimation<Color>(scheme.primary),
             ),
           ),

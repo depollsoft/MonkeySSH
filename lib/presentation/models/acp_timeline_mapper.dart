@@ -13,6 +13,7 @@ library;
 import 'dart:convert';
 
 import '../../domain/models/acp_attachment.dart';
+import '../../domain/models/acp_background_work.dart' as d;
 import '../../domain/models/acp_content.dart' as d;
 import '../../domain/models/acp_protocol.dart' as d;
 import '../../domain/models/acp_session_state.dart' as d;
@@ -20,6 +21,7 @@ import '../../domain/models/acp_timeline.dart' as d;
 import '../../domain/models/acp_updates.dart' as d;
 import '../../domain/models/mcp_ui.dart';
 import '../widgets/syntax_highlight_language.dart';
+import 'acp_subagent_presentation.dart';
 import 'acp_timeline.dart';
 import 'acp_tool_presentation_mapper.dart';
 
@@ -33,6 +35,9 @@ const int kAcpMapperMaxDiffSourceChars = 128 * 1024;
 /// Maximum characters of an embedded text resource kept for in-app viewing.
 const int kAcpMapperMaxResourceTextChars = 64 * 1024;
 
+/// Most session links one tool call renders.
+const int _maxSessionLinks = 8;
+
 final Expando<List<AcpTimelineEntry>> _sharedTimelineMappings =
     Expando<List<AcpTimelineEntry>>('ACP presentation timeline');
 final Expando<_CachedTimelinePreview> _sharedTimelinePreviews =
@@ -41,6 +46,8 @@ final Expando<_CachedMappedEntry> _sharedStableEntryMappings =
     Expando<_CachedMappedEntry>('ACP stable timeline entry');
 final Expando<_CachedMappedEntry> _sharedStreamingEntryMappings =
     Expando<_CachedMappedEntry>('ACP streaming timeline entry');
+final Expando<_CachedMappedEntry> _sharedBackgroundEntryMappings =
+    Expando<_CachedMappedEntry>('ACP background command entry');
 
 // The builder reuses tool-content and image objects across successive entry
 // snapshots (status updates, appended chunks), so expensive per-object work
@@ -142,7 +149,14 @@ String? buildAcpConversationPreview(
       if (lines.length >= maxLines) return;
       final entry = source[index];
       if (entry is AcpSubagentTranscriptEntry) {
-        collectNewestFirst(entry.entries, prefix: 'Subagent · ');
+        final name = switch (entry.owner) {
+          AcpStatusEntry(:final message) when message != 'Subagent' => message,
+          _ => null,
+        };
+        collectNewestFirst(
+          entry.entries,
+          prefix: name == null ? 'Subagent · ' : '$name · ',
+        );
         if (entry.owner case final owner?) {
           collectNewestFirst([owner], prefix: prefix);
         }
@@ -197,33 +211,47 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
   final domainEntries = state.timeline.entries;
   final streamingTailOrder = _streamingTailOrder(state, domainEntries);
 
+  final announced = {
+    for (final child in domainEntries.whereType<d.AcpActivityRecord>())
+      if (child.kind == 'child') child.id: child.fields,
+  };
   final participants = {
     state.key.acpSessionId: 'Main agent',
-    for (final child in domainEntries.whereType<d.AcpActivityRecord>())
-      if (child.kind == 'child')
-        child.id: switch (child.fields['title']) {
-          final String title when title.trim().isNotEmpty => title.trim(),
-          _ => 'Subagent',
-        },
+    for (final child in announced.entries)
+      child.key: acpSubagentLabel(
+        child.value['title'],
+        child.value['description'],
+      ).name,
   };
   for (final entry in domainEntries) {
     final mapped = switch (entry) {
       d.AcpActivityRecord(kind: 'child') => _mapActivity(
         entry,
-        liveState: state.childStates[entry.id]?.status,
+        live: state.childStates[entry.id],
       ),
       d.AcpActivityRecord(kind: 'message') => _mapActivity(
         entry,
         participants: participants,
       ),
       d.AcpToolCallEntry()
-          when entry.content.any(
-            (item) => item is d.AcpUnknownToolContent && item.type == 'session',
-          ) =>
-        _mapToolCall(entry, participants: participants),
+          when entry.content.any((item) => item is d.AcpToolSessionReference) =>
+        _mapToolCall(
+          entry,
+          sessions: (
+            root: state.key.acpSessionId,
+            announced: announced,
+            live: state.childStates,
+          ),
+          inBackground: state.backgroundWork.commands.containsKey(
+            entry.toolCallId,
+          ),
+        ),
       _ => _mapTimelineEntryCached(
         entry,
         streaming: entry.order == streamingTailOrder,
+        inBackground:
+            entry is d.AcpToolCallEntry &&
+            state.backgroundWork.commands.containsKey(entry.toolCallId),
       ),
     };
     if (mapped != null) entries.add(mapped);
@@ -256,8 +284,11 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
 AcpTimelineEntry? _mapTimelineEntryCached(
   d.AcpTimelineEntry entry, {
   required bool streaming,
+  bool inBackground = false,
 }) {
-  final mappings = streaming
+  final mappings = inBackground
+      ? _sharedBackgroundEntryMappings
+      : streaming
       ? _sharedStreamingEntryMappings
       : _sharedStableEntryMappings;
   final cached = mappings[entry];
@@ -266,7 +297,7 @@ AcpTimelineEntry? _mapTimelineEntryCached(
   final mapped = switch (entry) {
     d.AcpActivityRecord() => _mapActivity(entry),
     d.AcpMessageEntry() => _mapMessage(entry, streaming: streaming),
-    d.AcpToolCallEntry() => _mapToolCall(entry),
+    d.AcpToolCallEntry() => _mapToolCall(entry, inBackground: inBackground),
   };
   mappings[entry] = _CachedMappedEntry(mapped);
   return mapped;
@@ -274,7 +305,7 @@ AcpTimelineEntry? _mapTimelineEntryCached(
 
 AcpTimelineEntry? _mapActivity(
   d.AcpActivityRecord record, {
-  String? liveState,
+  d.AcpChildActivity? live,
   Map<String, String> participants = const {},
 }) {
   final id = acpPresentationEntryId(record);
@@ -294,18 +325,16 @@ AcpTimelineEntry? _mapActivity(
         : AcpPlanEntry(id: id, parentToolCallId: parent, plan: plan);
   }
   if (record.kind == 'child') {
-    final title = fields['title'];
-    final status = _subagentStatusLabel(liveState);
+    final label = acpSubagentLabel(fields['title'], fields['description']);
+    final status = acpSubagentStateLabel(live?.status);
     return AcpStatusEntry(
       id: id,
       parentToolCallId: parent,
       groupId: d.acpChildGroup(record.id),
       subagentStatus: status,
-      message: title is String && title.trim().isNotEmpty ? title : 'Subagent',
-      detail: [
-        ?status,
-        if (fields['description'] case final String description) description,
-      ].nonNulls.join(' · '),
+      message: label.name,
+      detail: [status, label.role].nonNulls.join(' · '),
+      stop: acpSubagentStop(live),
     );
   }
   final label = record.kind == 'message'
@@ -339,14 +368,6 @@ AcpTimelineEntry? _mapActivity(
               as AcpAssistantMessageEntry?,
   );
 }
-
-String? _subagentStatusLabel(String? status) => switch (status) {
-  'running' => 'Working',
-  'idle' => 'Idle',
-  'requires_action' => 'Needs input',
-  'unknown' => 'Activity unknown',
-  _ => null,
-};
 
 // A transcript can replay a tool that was running when the session ended.
 // Only the live registry confirms work. Use the mapped row for richer titles
@@ -418,9 +439,13 @@ List<AcpSubagentTranscriptEntry> acpSessionSubagents(
         toolActivity: liveActivity[group],
         owner: AcpStatusEntry(
           id: 'retained-$group',
-          message: child.value.title ?? 'Subagent',
-          subagentStatus: _subagentStatusLabel(child.value.status),
+          message: acpSubagentLabel(
+            child.value.title,
+            child.value.description,
+          ).name,
+          subagentStatus: acpSubagentStateLabel(child.value.status),
           detail: 'The earlier transcript for this subagent has been trimmed.',
+          stop: acpSubagentStop(child.value),
         ),
         entries: const [],
       ),
@@ -493,8 +518,12 @@ List<AcpTimelineEntry> _nestSubagentEntries(
               ? null
               : AcpStatusEntry(
                   id: 'retained-$parent',
-                  message: child.title ?? 'Subagent',
-                  subagentStatus: _subagentStatusLabel(child.status),
+                  message: acpSubagentLabel(
+                    child.title,
+                    child.description,
+                  ).name,
+                  subagentStatus: acpSubagentStateLabel(child.status),
+                  stop: acpSubagentStop(child),
                 ),
           entries: [
             for (final child in orphaned) groupEntry(child, 0, childId),
@@ -515,7 +544,8 @@ int? _streamingTailOrder(
 ) {
   final active =
       state.promptStatus == d.AcpPromptStatus.streaming ||
-      state.promptStatus == d.AcpPromptStatus.sending;
+      state.promptStatus == d.AcpPromptStatus.sending ||
+      state.backgroundWork.agentTurn;
   if (!active) {
     return null;
   }
@@ -549,6 +579,7 @@ AcpTimelineEntry? _mapMessage(
         parentToolCallId: entry.parentToolCallId,
         queued: entry.queued,
         localMessageId: entry.isLocalPrompt ? entry.messageId : null,
+        startedAt: entry.startedAt,
       );
     case d.AcpMessageRole.agent:
       final entryId = acpPresentationEntryId(entry);
@@ -572,6 +603,7 @@ AcpTimelineEntry? _mapMessage(
         status: status,
         audio: _audioFromContent(entry.content),
         mcpUiAttachments: mcpUiAttachments,
+        startedAt: entry.startedAt,
       );
     case d.AcpMessageRole.thought:
       return AcpThoughtEntry(
@@ -579,6 +611,7 @@ AcpTimelineEntry? _mapMessage(
         markdown: _markdownFromContent(entry.content),
         parentToolCallId: entry.parentToolCallId,
         status: status,
+        startedAt: entry.startedAt,
       );
   }
 }
@@ -748,9 +781,17 @@ String _backtickFence(String text, {required int minimum}) {
 String _markdownLinkText(String text) =>
     text.replaceAllMapped(RegExp(r'[\\\[\]]'), (m) => '\\${m[0]}');
 
+/// Maps a tool call. [inBackground] marks a command confirmed still running
+/// after its call completed.
 AcpToolCallEntry _mapToolCall(
   d.AcpToolCallEntry entry, {
-  Map<String, String> participants = const {},
+  ({
+    String root,
+    Map<String, Map<String, Object?>> announced,
+    Map<String, d.AcpChildActivity> live,
+  })?
+  sessions,
+  bool inBackground = false,
 }) {
   final rawMcpUiAttachments = entry.mcpUiAttachments.isNotEmpty
       ? entry.mcpUiAttachments
@@ -781,6 +822,7 @@ AcpToolCallEntry _mapToolCall(
   final resources = <AcpResourceRef>[];
   final terminalIds = <String>{};
   final omittedTerminalIds = <String>{};
+  final sessionLinks = <String, AcpSessionLink>{};
   for (final content in entry.content) {
     switch (content) {
       case d.AcpToolDiff():
@@ -820,16 +862,42 @@ AcpToolCallEntry _mapToolCall(
         }
       case d.AcpToolTerminal(:final terminalId):
         if (terminalId.isEmpty || terminalIds.contains(terminalId)) continue;
+        // A terminal the agent announced in `_meta.terminal_info` is a display
+        // terminal: the agent runs the command and streams its output into
+        // the tool call's `_meta`, which the command presentation shows. Only
+        // other terminals are ones this client runs through `terminal/create`.
+        if (terminalId == entry.streamedTerminalId) continue;
         if (terminalIds.length < kAcpToolMaxTerminals) {
           terminalIds.add(terminalId);
         } else {
           omittedTerminalIds.add(terminalId);
         }
-      case d.AcpUnknownToolContent(:final type, :final raw):
-        if (type == 'session' && raw['sessionId'] is String) {
-          final target = participants[raw['sessionId']] ?? raw['sessionId'];
-          outputBlocks.add('Session: $target');
+      case d.AcpToolSessionReference(:final sessionId):
+        if (sessions == null || sessionLinks.length >= _maxSessionLinks) {
+          continue;
         }
+        sessionLinks.putIfAbsent(sessionId, () {
+          if (sessionId == sessions.root) {
+            return AcpSessionLink(sessionId: sessionId, title: 'Main agent');
+          }
+          final live = sessions.live[sessionId];
+          final fields = sessions.announced[sessionId];
+          if (fields == null && live == null) {
+            return AcpSessionLink(sessionId: sessionId);
+          }
+          final label = acpSubagentLabel(
+            live?.title ?? fields?['title'],
+            live?.description ?? fields?['description'],
+          );
+          return AcpSessionLink(
+            sessionId: sessionId,
+            title: label.named ? label.name : null,
+            role: label.role,
+            liveState: live?.status,
+            isSubagent: true,
+          );
+        });
+      case d.AcpUnknownToolContent():
         break;
     }
   }
@@ -881,7 +949,10 @@ AcpToolCallEntry _mapToolCall(
       : contentOutputIsStructured;
 
   final mappedKind = _mapToolKind(entry.toolKind);
-  final mappedStatus = _mapToolStatus(entry.status);
+  final background = d.acpBackgroundCommandFacts(entry);
+  final mappedStatus = inBackground
+      ? AcpToolStatus.running
+      : _mapToolStatus(entry.status);
   final resolvedName = resolveAcpToolName(entry);
   final resolvedTitle = (entry.title?.isNotEmpty ?? false)
       ? entry.title!
@@ -957,6 +1028,7 @@ AcpToolCallEntry _mapToolCall(
     maxToolTextChars: kAcpMapperMaxToolTextChars,
     promotedReason: extractedReason.reason,
     consumedReasonKey: extractedReason.consumedInputKey,
+    background: background,
   );
   final isStreaming =
       mappedStatus == AcpToolStatus.pending ||
@@ -980,13 +1052,20 @@ AcpToolCallEntry _mapToolCall(
       reason: extractedReason.reason,
       startedAt: entry.startedAt,
       updatedAt: entry.updatedAt,
-      completedAt: entry.completedAt,
+      // A background command's call completes when it detaches; it ends at
+      // its terminal exit, the call's last update.
+      completedAt: inBackground
+          ? null
+          : (background?.exited ?? false)
+          ? entry.updatedAt ?? entry.completedAt
+          : entry.completedAt,
       isStreaming: isStreaming,
       presentation: presentation,
       resources: resources,
       mcpUiAttachments: mcpUiAttachments,
       terminalIds: terminalIdList,
       omittedTerminalCount: omittedTerminalIds.length,
+      sessionLinks: sessionLinks.values.toList(growable: false),
       locations: mappedLocations,
       diffs: diffs,
       images: images,

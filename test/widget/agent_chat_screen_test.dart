@@ -5,6 +5,7 @@ import 'dart:convert';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -13,6 +14,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
+import 'package:monkeyssh/domain/models/acp_background_work.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
 import 'package:monkeyssh/domain/models/acp_native_preview.dart';
@@ -26,6 +28,8 @@ import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/git_working_tree.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
+import 'package:monkeyssh/domain/models/terminal_theme.dart';
+import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/acp_concurrency_policy.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
@@ -43,9 +47,11 @@ import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
+import 'package:monkeyssh/presentation/widgets/image_viewer_screen.dart';
 import 'package:monkeyssh/presentation/widgets/scroll_edge_fade.dart';
 import 'package:monkeyssh/presentation/widgets/system_bottom_inset.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_pinch_zoom_gesture_handler.dart';
+import 'package:monkeyssh/presentation/widgets/zoomable_image_viewer.dart';
 
 import '../helpers/keyboard_visibility_channel.dart';
 import '../helpers/mocks.dart';
@@ -55,6 +61,16 @@ import '../support/fake_acp_session_manager.dart';
 import '../support/fake_git_working_tree_service.dart';
 
 class _FakeSftpClient extends Fake implements SftpClient {}
+
+class _SubagentStopManager extends FakeAcpSessionManager {
+  _SubagentStopManager({super.sessions});
+
+  final stoppedSubagents = <String>[];
+
+  @override
+  Future<void> cancelSubagent(AcpSessionKey key, String childSessionId) async =>
+      stoppedSubagents.add(childSessionId);
+}
 
 class _ChildWorkspaceManager extends FakeAcpSessionManager {
   _ChildWorkspaceManager(List<AcpSessionState> sessions)
@@ -87,6 +103,7 @@ Widget _wrap(
   EdgeInsets mediaViewInsets = EdgeInsets.zero,
   ValueListenable<double>? keyboardInset,
   List<Override> overrides = const [],
+  ThemeData? theme,
 }) {
   final ssh = MockSshService();
   final launchPreferences = MockHostCliLaunchPreferencesService();
@@ -153,6 +170,7 @@ Widget _wrap(
       ...overrides,
     ],
     child: MaterialApp(
+      theme: theme,
       home: keyboardInset == null
           ? media(mediaViewInsets)
           : ValueListenableBuilder<double>(
@@ -247,7 +265,15 @@ void main() {
         'status': 'in_progress',
       });
       final session = fakeAcpSession(timeline: timeline.snapshot()).copyWith(
-        childStates: {'scout': (status: 'running', title: 'Reconnect review')},
+        childStates: {
+          'scout': (
+            status: 'running',
+            title: 'Reconnect review',
+            description: null,
+            canCancel: false,
+            stopping: false,
+          ),
+        },
         liveTools: {
           acpScopedToolId('scout', 'watch'): AcpLiveTool(
             sessionId: 'scout',
@@ -315,7 +341,13 @@ void main() {
             session.copyWith(
               timeline: timeline.snapshot(),
               childStates: {
-                'scout': (status: 'idle', title: 'Reconnect review'),
+                'scout': (
+                  status: 'idle',
+                  title: 'Reconnect review',
+                  description: null,
+                  canCancel: false,
+                  stopping: false,
+                ),
               },
               liveTools: const {},
             ),
@@ -370,6 +402,125 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('a session link opens its subagent and Stop reaches the '
+      'manager', (tester) async {
+    FluttyTheme.debugUseSystemFonts = true;
+    addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+    final timeline = AcpTimelineBuilder();
+    void add(Map<String, Object?> update, [String? child]) {
+      timeline.apply(AcpSessionUpdate.fromJson(update), childSessionId: child);
+    }
+
+    add({
+      'sessionUpdate': 'subagent_update',
+      'sessionId': 'scout',
+      'title': 'Reconnect review',
+      'description': 'general-purpose',
+    });
+    add({
+      'sessionUpdate': 'tool_call',
+      'toolCallId': 'read',
+      'title': 'Read notes',
+      'status': 'completed',
+    }, 'scout');
+    add({
+      'sessionUpdate': 'tool_call',
+      'toolCallId': 'wait',
+      'title': 'Wait for review',
+      'status': 'completed',
+      'content': [
+        {'type': 'session', 'sessionId': 'scout'},
+      ],
+    });
+    final session = fakeAcpSession(timeline: timeline.snapshot()).copyWith(
+      childStates: {
+        'scout': (
+          status: 'running',
+          title: 'Reconnect review',
+          description: 'general-purpose',
+          canCancel: true,
+          stopping: false,
+        ),
+      },
+    );
+    final manager = _SubagentStopManager(sessions: [session]);
+    addTearDown(manager.dispose);
+    await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.widgetWithText(TextButton, 'Stop'));
+    expect(manager.stoppedSubagents, ['scout']);
+
+    // The activity bar lists the subagent with the same Stop.
+    final panel = find.byType(AcpOngoingActivityBar);
+    await tester.tap(
+      find.descendant(of: panel, matching: find.textContaining('1 subagent')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(
+        of: panel,
+        matching: find.widgetWithText(TextButton, 'Stop'),
+      ),
+    );
+    expect(manager.stoppedSubagents, ['scout', 'scout']);
+
+    // The tool card's session link opens the subagent's own window.
+    expect(find.text('Read notes'), findsNothing);
+    await tester.tap(find.text('Subagent · general-purpose · Working').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Read notes'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a subagent request names it by its title, else its '
+      'description', (tester) async {
+    for (final (fields, owner) in [
+      (
+        {'title': 'probe subagent', 'description': 'general-purpose'},
+        'probe subagent',
+      ),
+      ({'description': 'Explore'}, 'Explore'),
+      (<String, Object?>{}, 'Subagent'),
+    ]) {
+      final timeline = AcpTimelineBuilder()
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'scout',
+            ...fields,
+          }),
+        );
+      final manager = FakeAcpSessionManager(
+        sessions: [
+          fakeAcpSession(
+            timeline: timeline.snapshot(),
+            pendingPermissions: [
+              AcpPendingPermission(
+                requestKey: 'req-1',
+                sessionId: 'scout',
+                toolCallId: 'tool-1',
+                title: 'Bash',
+                options: const [
+                  AcpPermissionOption(
+                    id: 'allow-1',
+                    name: 'Allow once',
+                    kind: AcpPermissionOptionKind.allowOnce,
+                  ),
+                ],
+                requestedAt: DateTime(2026),
+              ),
+            ],
+          ),
+        ],
+      );
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+      await tester.pumpAndSettle();
+      expect(find.text('$owner · Allow Bash?'), findsOneWidget);
+    }
+  });
 
   testWidgets(
     'subagent follows streamed replies after scrolling back to the end',
@@ -510,7 +661,15 @@ void main() {
     FluttyTheme.debugUseSystemFonts = true;
     addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
     final session = fakeAcpSession().copyWith(
-      childStates: {'scout': (status: 'running', title: 'Reconnect review')},
+      childStates: {
+        'scout': (
+          status: 'running',
+          title: 'Reconnect review',
+          description: null,
+          canCancel: false,
+          stopping: false,
+        ),
+      },
       liveTools: {
         acpScopedToolId('scout', 'watch'): AcpLiveTool(
           sessionId: 'scout',
@@ -889,6 +1048,56 @@ void main() {
     expect(find.text('google/Gemini Pro'), findsOneWidget);
   });
 
+  testWidgets('selector captions stay legible on every terminal theme', (
+    tester,
+  ) async {
+    final session = fakeAcpSession(
+      configOptions: const [
+        AcpSelectConfigOption(
+          id: 'model',
+          name: 'Model',
+          currentValue: 'sonnet',
+          category: 'model',
+          options: [
+            AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+            AcpConfigValue(value: 'opus', name: 'Opus'),
+          ],
+        ),
+      ],
+    );
+    final themes = [
+      FluttyTheme.dark,
+      for (final terminalTheme in TerminalThemes.all)
+        FluttyTheme.fromTerminalTheme(
+          terminalTheme,
+          brightness: terminalTheme.isDark ? Brightness.dark : Brightness.light,
+        ),
+    ];
+    for (final theme in themes) {
+      await tester.pumpWidget(
+        _wrap(
+          FakeAcpSessionManager(sessions: [session]),
+          embedded: true,
+          theme: theme,
+        ),
+      );
+      await tester.pumpAndSettle();
+      final caption = tester.widget<Text>(find.text('model'));
+      final pill = theme.colorScheme.surfaceContainerHighest;
+      expect(
+        contrastRatio(Color.alphaBlend(caption.style!.color!, pill), pill),
+        greaterThanOrEqualTo(3),
+      );
+      if (identical(theme, themes.first)) {
+        // The app's own dark theme keeps the faded caption as designed.
+        expect(
+          caption.style!.color,
+          theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
+        );
+      }
+    }
+  });
+
   testWidgets(
     'keeps session controls reachable in a scrollable row at 320 px',
     (tester) async {
@@ -979,10 +1188,21 @@ void main() {
           reason: '$label should be visible before scrolling',
         );
       }
+      // Each pill names what it selects in a small caption above its value,
+      // inside the same 40 px pill.
       expect(find.text('Model'), findsNothing);
       expect(find.text('Effort'), findsNothing);
-      expect(find.text('Mode'), findsNothing);
-      expect(find.text('Permission'), findsNothing);
+      for (final caption in ['model', 'effort']) {
+        final captionText = find.text(caption);
+        expect(captionText.hitTestable(), findsOneWidget);
+        final style = tester.widget<Text>(captionText).style!;
+        expect(style.fontFamily, FluttyTheme.monoStyle.fontFamily);
+        expect(style.fontSize, lessThan(12));
+      }
+      expect(
+        tester.getRect(find.text('model')).bottom,
+        lessThanOrEqualTo(tester.getRect(find.text('Sonnet')).top),
+      );
       final permissionPill = find.byKey(const ValueKey('permission-mode-pill'));
       final modelPill = find.byKey(
         const ValueKey('acp-quick-selector-pill-Model'),
@@ -1015,7 +1235,16 @@ void main() {
         modelDecoration.color,
         Theme.of(selectorContext).colorScheme.surfaceContainerHighest,
       );
-      expect(modelDecoration.border, isNull);
+      // Light themes raise the pill on the composer's own white, so only
+      // they draw its edge.
+      expect(
+        modelDecoration.border,
+        Theme.of(selectorContext).brightness == Brightness.light
+            ? Border.all(
+                color: Theme.of(selectorContext).colorScheme.outlineVariant,
+              )
+            : isNull,
+      );
       expect(modelDecoration.borderRadius, BorderRadius.circular(12));
       final modelLabel = tester.widget<Text>(find.text('Sonnet'));
       expect(
@@ -1028,6 +1257,20 @@ void main() {
       expect(modelLabel.style?.height, greaterThanOrEqualTo(1.3));
       expect(modelLabel.style?.fontWeight, FontWeight.w600);
       expect(MediaQuery.of(selectorContext).textScaler.scale(14), 14);
+      final semantics = tester.ensureSemantics();
+      expect(
+        tester.getSemantics(
+          find.ancestor(of: modelPill, matching: find.byType(Semantics)).first,
+        ),
+        isSemantics(
+          label: 'Model: Sonnet',
+          isButton: true,
+          hasEnabledState: true,
+          isEnabled: true,
+          hasTapAction: true,
+        ),
+      );
+      semantics.dispose();
 
       // Scroll the actual selector viewport so lazy children must be built and
       // revealed, rather than counting cached children outside the viewport.
@@ -1154,14 +1397,18 @@ void main() {
     await tester.pumpWidget(_wrap(manager));
     await tester.pumpAndSettle();
 
-    // The pill names itself until a tier is chosen: Copilot does not report
+    // The pill asks for a tier until one is chosen: Copilot does not report
     // the tier in use.
     final pill = find.byKey(
       const ValueKey('acp-quick-selector-pill-Fusion tier'),
     );
     expect(find.text('Copilot Fusion'), findsOneWidget);
     expect(
-      find.descendant(of: pill, matching: find.text('Fusion tier')),
+      find.descendant(of: pill, matching: find.text('fusion tier')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: pill, matching: find.text('Choose')),
       findsOneWidget,
     );
 
@@ -1341,30 +1588,28 @@ void main() {
     inlineImage.onTap!(inlineImage.image);
     await tester.pumpAndSettle();
 
-    expect(find.byType(InteractiveViewer), findsOneWidget);
-    final interactive = tester.widget<InteractiveViewer>(
-      find.byType(InteractiveViewer),
-    );
-    expect(interactive.minScale, 0.5);
-    expect(interactive.maxScale, 8);
-    expect(interactive.panEnabled, isTrue);
-    expect(interactive.scaleEnabled, isTrue);
-    expect(interactive.clipBehavior, Clip.none);
-    final dialog = tester.widget<Dialog>(find.byType(Dialog));
-    expect(dialog.backgroundColor, Colors.black);
+    // The same viewer as SFTP image previews.
+    expect(find.byType(ImageViewerScreen), findsOneWidget);
+    expect(find.byType(ZoomableImageViewer), findsOneWidget);
+    expect(find.text('Image'), findsOneWidget);
+    // Dark chrome: the title must render white even though the app theme
+    // gives app bar titles their own color.
+    final title = tester.renderObject<RenderParagraph>(find.text('Image'));
+    expect(title.text.style?.color, Colors.white);
     final viewerImage = tester
         .widgetList<AcpInlineImage>(find.byType(AcpInlineImage))
         .last;
     expect(viewerImage.showFrame, isFalse);
-    expect(findTooltip('Close image'), findsOneWidget);
     final viewerSize = tester.getSize(
-      find.byKey(const ValueKey('acp-image-viewer')),
+      find.byKey(const ValueKey('image-viewer')),
     );
     expect(viewerSize.width, greaterThan(0));
     expect(viewerSize.height, greaterThan(0));
+    expect(viewerImage.maxWidth, viewerSize.width);
+    expect(viewerImage.maxHeight, viewerSize.height);
     final zoomImage = tester.widget<Image>(
       find.descendant(
-        of: find.byType(InteractiveViewer),
+        of: find.byType(ZoomableImageViewer),
         matching: find.byType(Image),
       ),
     );
@@ -1500,12 +1745,18 @@ void main() {
         fakeAcpSession(
           modelState: const AcpModelState(
             currentModelId: 'sonnet',
-            availableModels: [AcpModelInfo(id: 'sonnet', name: longModel)],
+            availableModels: [
+              AcpModelInfo(id: 'sonnet', name: longModel),
+              AcpModelInfo(id: 'haiku', name: 'Haiku'),
+            ],
           ),
           modeState: mode != null
               ? AcpSessionModeState(
                   currentModeId: 'mode',
-                  availableModes: [AcpSessionMode(id: 'mode', name: mode)],
+                  availableModes: [
+                    AcpSessionMode(id: 'mode', name: mode),
+                    const AcpSessionMode(id: 'ask', name: 'Ask'),
+                  ],
                 )
               : morePills
               ? const AcpSessionModeState(
@@ -1593,6 +1844,51 @@ void main() {
 
       expect(tester.getSize(find.text(longModel)).width, 110);
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('a light pill row whose labels share the room fits exactly', (
+      tester,
+    ) async {
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      var checked = 0;
+      // Widths at which the model label grows past 110 pt but not to full.
+      for (var width = 440.0; width <= 760; width += 20) {
+        final size = Size(width, 800);
+        await tester.binding.setSurfaceSize(size);
+        await tester.pumpWidget(
+          _wrap(
+            FakeAcpSessionManager(sessions: [modelSession(morePills: true)]),
+            size: size,
+            embedded: true,
+          ),
+        );
+        await tester.pumpAndSettle();
+        final context = tester.element(find.text(longModel));
+        expect(Theme.of(context).brightness, Brightness.light);
+        final label = tester.widget<Text>(find.text(longModel));
+        final full = (TextPainter(
+          text: TextSpan(
+            text: longModel,
+            style: DefaultTextStyle.of(context).style.merge(label.style),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout()).width;
+        final shown = tester.getSize(find.text(longModel)).width;
+        if (shown <= 110.5 || shown >= full - 0.5) continue;
+        checked++;
+        final row = tester.state<ScrollableState>(
+          find.descendant(
+            of: find.byKey(const ValueKey('acp-composer-controls')),
+            matching: find.byType(Scrollable),
+          ),
+        );
+        expect(
+          row.position.maxScrollExtent,
+          closeTo(0, 0.5),
+          reason: 'the pills fill a $width pt row without overflowing it',
+        );
+      }
+      expect(checked, greaterThan(0));
     });
 
     testWidgets('a pill row wider than its box fades where it scrolls', (
@@ -2435,6 +2731,29 @@ void main() {
       isEmpty,
       reason: 'embedded status progress belongs to terminal chrome only',
     );
+  });
+
+  testWidgets('a turn the agent starts on its own shows the running cursor', (
+    tester,
+  ) async {
+    final idle = fakeAcpSession(timeline: fakeAcpTimeline('Monitor event'));
+    final manager = FakeAcpSessionManager(sessions: [idle]);
+    await tester.pumpWidget(_wrap(manager, embedded: true));
+    await tester.pump();
+    final cursor = find.byKey(const ValueKey('acp-running-cursor'));
+    expect(cursor, findsNothing);
+
+    manager.emit(
+      AcpSessionManagerState(
+        sessions: [
+          idle.copyWith(backgroundWork: AcpBackgroundWork(agentTurn: true)),
+        ],
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(cursor, findsOneWidget);
+    expect(find.byType(AcpComposer), findsOneWidget);
   });
 
   testWidgets('running cursor stays beside the final usage detail', (

@@ -15,6 +15,7 @@ import 'acp_markdown_paths.dart';
 import 'acp_mcp_app_card.dart';
 import 'acp_path_text.dart';
 import 'acp_resource_chip.dart';
+import 'acp_subagent_controls.dart';
 import 'acp_terminal_output.dart';
 import 'acp_tool_call_summary.dart';
 import 'acp_tool_chrome.dart';
@@ -309,7 +310,11 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
             ],
             Flexible(
               child: Text(
-                'running',
+                switch (call.presentation) {
+                  AcpCommandToolPresentation(runsInBackground: true) =>
+                    'in background',
+                  _ => 'running',
+                },
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: monoStyle.copyWith(fontSize: 11, color: primaryText),
@@ -758,6 +763,16 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
       mainAxisSize: MainAxisSize.min,
       children: [
         header,
+        if (call.sessionLinks.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+              FluttyTheme.spacingSm,
+              0,
+              FluttyTheme.spacingSm,
+              FluttyTheme.spacingSm,
+            ),
+            child: AcpSessionLinks(links: call.sessionLinks),
+          ),
         if (call.images.isNotEmpty)
           Padding(
             padding: const EdgeInsets.fromLTRB(

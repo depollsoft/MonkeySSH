@@ -300,6 +300,8 @@ class AcpThoughtView extends StatefulWidget {
     this.revealToken,
     this.onTapLink,
     this.imageResolver,
+    this.trailing,
+    this.trailingActions,
   });
 
   /// The thought entry to render.
@@ -317,6 +319,13 @@ class AcpThoughtView extends StatefulWidget {
 
   /// Optional image resolver forwarded to the inner Markdown.
   final AcpImageResolver? imageResolver;
+
+  /// Shown at the end of the header, before the chevron: the thought's
+  /// time, which opens its actions. The header stays one line.
+  final Widget? trailing;
+
+  /// The thought's actions, shown before [trailing] while it is open.
+  final Widget? trailingActions;
 
   @override
   State<AcpThoughtView> createState() => _AcpThoughtViewState();
@@ -401,42 +410,61 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
                   minHeight: AcpCardMetrics.minRowHeight,
                 ),
                 child: Padding(
+                  // The actions' 32 px targets plus this padding make the
+                  // same 44 px row as a header without them.
                   padding: const EdgeInsets.symmetric(
                     horizontal: AcpCardMetrics.inset,
                     vertical: AcpCardMetrics.rowVerticalPadding,
                   ),
-                  child: Row(
-                    children: [
-                      AcpCardLeading(
-                        child: Icon(
-                          Icons.psychology_outlined,
-                          size: AcpCardMetrics.leadingExtent,
+                  child: LayoutBuilder(
+                    builder: (context, header) => Row(
+                      children: [
+                        AcpCardLeading(
+                          child: Icon(
+                            Icons.psychology_outlined,
+                            size: AcpCardMetrics.leadingExtent,
+                            color: mutedForeground,
+                          ),
+                        ),
+                        const SizedBox(width: AcpCardMetrics.leadingGap),
+                        Expanded(
+                          child: Text(
+                            headerLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style:
+                                (theme.textTheme.labelMedium ??
+                                        const TextStyle(fontSize: 12))
+                                    .copyWith(
+                                      color: mutedForeground,
+                                      fontStyle: FontStyle.italic,
+                                      fontWeight: FontWeight.w400,
+                                    ),
+                          ),
+                        ),
+                        if (widget.trailing case final trailing?)
+                          // At most a share of the header, so a long time at a
+                          // large text size shortens instead of overflowing.
+                          ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxWidth: header.maxWidth * .6,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                ?widget.trailingActions,
+                                Flexible(child: trailing),
+                              ],
+                            ),
+                          ),
+                        const SizedBox(width: FluttyTheme.spacingXs),
+                        Icon(
+                          _expanded ? Icons.expand_less : Icons.expand_more,
+                          size: AcpCardMetrics.disclosureSize,
                           color: mutedForeground,
                         ),
-                      ),
-                      const SizedBox(width: AcpCardMetrics.leadingGap),
-                      Expanded(
-                        child: Text(
-                          headerLabel,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style:
-                              (theme.textTheme.labelMedium ??
-                                      const TextStyle(fontSize: 12))
-                                  .copyWith(
-                                    color: mutedForeground,
-                                    fontStyle: FontStyle.italic,
-                                    fontWeight: FontWeight.w400,
-                                  ),
-                        ),
-                      ),
-                      const SizedBox(width: FluttyTheme.spacingXs),
-                      Icon(
-                        _expanded ? Icons.expand_less : Icons.expand_more,
-                        size: AcpCardMetrics.disclosureSize,
-                        color: mutedForeground,
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),

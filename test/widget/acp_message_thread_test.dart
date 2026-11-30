@@ -2181,19 +2181,31 @@ void main() {
     );
     final button = find.widgetWithText(TextButton, 'Steer now');
     expect(button, findsOneWidget);
-    expect(tester.getSize(button).height, greaterThanOrEqualTo(44));
+    expect(tester.getSize(button).height, greaterThanOrEqualTo(48));
     final prompt = find.widgetWithText(AcpUserPromptView, 'Steer now');
-    final header = find.descendant(
-      of: prompt,
-      matching: find.byType(OverflowBar),
-    );
     final card = tester.getRect(prompt);
-    final inset = tester.getRect(header).left - card.left;
-    expect(tester.getRect(button).right, card.right - inset);
-    expect(
-      tester.getCenter(find.text('queued')).dy,
-      tester.getCenter(button).dy,
+    final badge = tester.getRect(
+      find
+          .ancestor(
+            of: find.text('queued'),
+            matching: find.byType(DecoratedBox),
+          )
+          .first,
     );
+    final inset = badge.left - card.left;
+    // The button has no fill, so its label is what lines up with the inset.
+    expect(tester.getRect(find.text('Steer now')).right, card.right - inset);
+    expect(badge.center.dy, tester.getCenter(button).dy);
+    // The button's touch target is the header: no card padding stacks on it,
+    // and the message follows the badge as closely as the badge follows the
+    // card's top edge.
+    expect(tester.getRect(button).top, moreOrLessEquals(card.top, epsilon: 1));
+    final message = tester.getRect(
+      find.descendant(of: prompt, matching: find.text('follow up')),
+    );
+    expect(message.top, moreOrLessEquals(tester.getRect(button).bottom));
+    expect(badge.top - card.top, lessThanOrEqualTo(inset));
+    expect(message.top - badge.bottom, lessThanOrEqualTo(inset));
     await tester.tap(button);
     expect(steered, 'local-2');
     await tester.pumpWidget(
@@ -2201,6 +2213,138 @@ void main() {
     );
     expect(find.text('steering…'), findsOneWidget);
     expect(button, findsNothing);
+    // Losing the button does not make the card jump.
+    expect(
+      tester
+          .getRect(find.widgetWithText(AcpUserPromptView, 'follow up'))
+          .height,
+      moreOrLessEquals(card.height, epsilon: 1),
+    );
+  });
+
+  group('queued header keeps its height when steering starts', () {
+    final entries = [
+      AcpUserPromptEntry(
+        id: 'msg',
+        localMessageId: 'local',
+        queued: true,
+        parts: const [AcpTextPart('follow up')],
+      ),
+    ];
+    Widget thread({
+      required double width,
+      double textScale = 1,
+      String? steering,
+    }) => MediaQuery(
+      data: MediaQueryData(
+        size: Size(width, 800),
+        textScaler: TextScaler.linear(textScale),
+        disableAnimations: true,
+      ),
+      child: MaterialApp(
+        theme: FluttyTheme.dark,
+        home: Scaffold(
+          body: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: width,
+              child: AcpMessageThread(
+                entries: entries,
+                // As AgentChatScreen wires it: the callback stays while a
+                // steer is in flight, and Steer is disabled instead.
+                onSteerQueuedPrompt: (_) {},
+                canSteerQueuedPrompt: steering == null,
+                steeringMessageId: steering,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    final prompt = find.byType(AcpUserPromptView);
+    final button = find.widgetWithText(TextButton, 'Steer now');
+    bool wrapped(WidgetTester tester) =>
+        tester.getRect(button).top >=
+        tester.getRect(find.text('queued').hitTestable()).bottom;
+
+    Future<void> expectSteadyWhenSteering(
+      WidgetTester tester, {
+      required double width,
+      double textScale = 1,
+    }) async {
+      final queued = tester.getRect(prompt);
+      await tester.pumpWidget(
+        thread(width: width, textScale: textScale, steering: 'local'),
+      );
+      expect(find.text('steering…').hitTestable(), findsOneWidget);
+      expect(find.text('Steer now').hitTestable(), findsNothing);
+      // Hidden from screen readers too, not only from taps.
+      final semantics = tester.ensureSemantics();
+      await tester.pump();
+      expect(find.semantics.byLabel('Steer now'), findsNothing);
+      semantics.dispose();
+      expect(
+        tester.getRect(prompt).height,
+        moreOrLessEquals(queued.height, epsilon: 0.5),
+      );
+    }
+
+    testWidgets('when wrapped at a narrow width and large text', (
+      tester,
+    ) async {
+      await tester.pumpWidget(thread(width: 220, textScale: 2));
+      expect(wrapped(tester), isTrue);
+      await expectSteadyWhenSteering(tester, width: 220, textScale: 2);
+    });
+
+    testWidgets('when the queued header only just fits on one row', (
+      tester,
+    ) async {
+      // Narrowest width at which the queued header stays on one row.
+      var width = 200.0;
+      for (; width < 480; width++) {
+        await tester.pumpWidget(thread(width: width));
+        if (!wrapped(tester)) break;
+      }
+      expect(width, lessThan(480));
+      await expectSteadyWhenSteering(tester, width: width);
+    });
+  });
+
+  testWidgets('other queued prompts keep a disabled Steer while one steers', (
+    tester,
+  ) async {
+    final entries = [
+      for (final id in ['a', 'b'])
+        AcpUserPromptEntry(
+          id: id,
+          localMessageId: 'local-$id',
+          queued: true,
+          parts: [AcpTextPart('follow up $id')],
+        ),
+    ];
+    Widget thread({String? steering}) => wrap(
+      AcpMessageThread(
+        entries: entries,
+        onSteerQueuedPrompt: (_) {},
+        canSteerQueuedPrompt: steering == null,
+        steeringMessageId: steering,
+      ),
+    );
+    await tester.pumpWidget(thread());
+    final other = find.widgetWithText(AcpUserPromptView, 'follow up b');
+    final before = tester.getRect(other);
+    await tester.pumpWidget(thread(steering: 'local-a'));
+    final otherButton = find.descendant(
+      of: other,
+      matching: find.byWidgetPredicate((widget) => widget is TextButton),
+    );
+    expect(tester.widget<TextButton>(otherButton).onPressed, isNull);
+    expect(
+      find.descendant(of: other, matching: find.text('Steer now')),
+      findsOneWidget,
+    );
+    expect(tester.getRect(other).height, before.height);
   });
 
   testWidgets('dispatches each entry type', (tester) async {
