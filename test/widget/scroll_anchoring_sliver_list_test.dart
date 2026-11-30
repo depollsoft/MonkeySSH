@@ -10,7 +10,10 @@ class _Row {
 
   double height;
 
-  /// A second box beside the first, in the same line.
+  /// The width of each box.
+  double width = 100;
+
+  /// A second box beside the first, in the same line when both fit.
   double? beside;
 }
 
@@ -45,7 +48,9 @@ void main() {
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
                             Text('Row $index'),
+                            // Centred in the line, as Markdown images are.
                             Wrap(
+                              crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
                                 for (final height in [
                                   rows[index].height,
@@ -55,7 +60,7 @@ void main() {
                                     child: LayoutBuilder(
                                       builder: (context, constraints) =>
                                           SizedBox(
-                                            width: 100,
+                                            width: rows[index].width,
                                             height: constraints.maxWidth < 300
                                                 ? height * 2
                                                 : height,
@@ -136,6 +141,83 @@ void main() {
     await tester.pump();
     expect(topOf(tester, 'Row 5'), before);
     expect(controller.offset, 450 + 60);
+  });
+
+  testWidgets('a box that moves above the edge in its line moves nothing', (
+    tester,
+  ) async {
+    // Row 3's line is 200 px from 356; the short box is centred in it, from
+    // 436, below the edge at 420.
+    rows[3]
+      ..height = 200
+      ..beside = 40;
+    await pumpList(tester);
+    controller.jumpTo(420);
+    await tester.pump();
+    final before = topOf(tester, 'Row 4');
+
+    // Grown to 120 px it is centred from 396, above the edge, but the line
+    // keeps its height.
+    setRows(() => rows[3].beside = 120);
+    await tester.pump();
+
+    expect(topOf(tester, 'Row 4'), before);
+    expect(controller.offset, 420);
+  });
+
+  testWidgets('boxes that come to share a line keep the visible rows', (
+    tester,
+  ) async {
+    // Two 200 px boxes take a line each in the 300 px row.
+    rows[2]
+      ..width = 200
+      ..beside = 100;
+    await pumpList(tester);
+    controller.jumpTo(450);
+    await tester.pump();
+    final before = topOf(tester, 'Row 4');
+
+    // Narrower, they fit on one line, and the row loses 100 px without
+    // either box changing height.
+    setRows(() => rows[2].width = 120);
+    await tester.pump();
+
+    expect(topOf(tester, 'Row 4'), before);
+    expect(controller.offset, 350);
+  });
+
+  testWidgets('a large shrink above keeps the place past the cache area', (
+    tester,
+  ) async {
+    rows[3].height = 1200;
+    await pumpList(tester);
+    controller.jumpTo(1400);
+    await tester.pump();
+    final before = topOf(tester, 'Row 4');
+
+    // Row 4 moves 1100 px up, out past the cache area, before the list
+    // corrects the offset.
+    setRows(() => rows[3].height = 100);
+    await tester.pump();
+
+    expect(topOf(tester, 'Row 4'), before);
+    expect(controller.offset, 300);
+  });
+
+  testWidgets('a large growth above keeps the place past the cache area', (
+    tester,
+  ) async {
+    await pumpList(tester);
+    controller.jumpTo(450);
+    await tester.pump();
+    final before = topOf(tester, 'Row 4');
+
+    // Row 4 moves 1900 px down, past the area the list lays out.
+    setRows(() => rows[3].height = 2000);
+    await tester.pump();
+
+    expect(topOf(tester, 'Row 4'), before);
+    expect(controller.offset, 2350);
   });
 
   testWidgets('a box growing in view moves the rows after it', (tester) async {

@@ -12,13 +12,15 @@ import 'package:flutter/widgets.dart';
 /// including mid-drag.
 ///
 /// Before each layout the list picks an anchor, the way a browser's scroll
-/// anchoring does: the first box, in paint order, that starts at or below the
-/// leading edge of the viewport. When a [ScrollAnchoredBox] whose top is
-/// above that edge changes size, the list moves the scroll offset by however
-/// far the anchor moved. Measuring the anchor, rather than adding up the size
-/// changes, keeps the place when a change moves nothing after it, such as an
-/// image growing beside a taller one in the same row. A box at or below the
-/// edge moves the content after it as before, since the reader sees it.
+/// anchoring does: the first block that starts at or below the leading edge
+/// of the viewport. When a [ScrollAnchoredBox] that started above that edge
+/// changes size, the list moves the scroll offset by however far the anchor
+/// moved. Measuring the anchor, rather than adding up the size changes,
+/// keeps the place when a change moves nothing after it, such as an image
+/// growing beside a taller one in the same line, or moves it without changing
+/// height, such as images that now fit on one line. A box that started at or
+/// below the edge moves the content after it as before, since the reader sees
+/// it.
 ///
 /// Only a vertical list that grows down anchors. Size changes caused by new
 /// constraints, such as a width change, are left to the scroll physics.
@@ -77,35 +79,29 @@ class _RenderScrollAnchoredBox extends RenderProxyBox {
     final sameConstraints = constraints == _laidOutConstraints;
     _laidOutConstraints = constraints;
     _laidOutSize = size;
-    if (previous == null || !sameConstraints) return;
-    if ((size.height - previous.height).abs() <= precisionErrorTolerance) {
-      return;
-    }
+    // A width change alone can move what follows: boxes that share a line
+    // may now fit on one, or no longer do.
+    if (previous == null || !sameConstraints || previous == size) return;
     _RenderScrollAnchoringSliverList._report(this);
   }
 }
 
-/// A box that one [ScrollAnchoredBox] resized during a list layout.
-final class _Resize {
-  const _Resize({required this.box, required this.item, required this.index});
-
-  final RenderBox box;
-
-  /// The list child that holds [box].
-  final RenderBox item;
-
-  /// The index [item] had when [box] reported.
-  final int index;
-}
-
-/// The box the list keeps in place, and where it was before a layout.
+/// The block the list keeps in place, and where it was before a layout.
 final class _Anchor {
-  const _Anchor({required this.box, required this.item, required this.top});
+  const _Anchor({
+    required this.box,
+    required this.item,
+    required this.itemOffset,
+    required this.top,
+  });
 
   final RenderBox box;
 
   /// The list child that holds [box], or [box] itself.
   final RenderBox item;
+
+  /// The scroll offset of [item].
+  final double itemOffset;
 
   /// The scroll offset of the top of [box].
   final double top;
@@ -118,7 +114,14 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
   /// skips picking an anchor.
   final _boxes = <_RenderScrollAnchoredBox>{};
   bool _layingOut = false;
-  final _resizes = <_Resize>[];
+
+  /// Whether a box that started above the leading edge of the viewport
+  /// changed size in this layout.
+  bool _resizedAboveEdge = false;
+
+  /// The anchor of the layout in progress, and how far it moved.
+  _Anchor? _anchor;
+  double? _anchorShift;
 
   /// The nearest anchoring list above [box], with the list child that holds
   /// it. A box under a nested scrollable has none: that scrollable may absorb
@@ -138,20 +141,49 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
     return null;
   }
 
-  /// Records a resize for the list that is laying out [box], if any.
+  /// Records a resize of [box] for the list laying it out, if any.
+  ///
+  /// It runs in the box's own layout, before the box's ancestors place it
+  /// again, so the offsets read here are where the box was: what the reader
+  /// saw, not where centring in a line or other changes move it now.
   static void _report(RenderBox box) {
     final enclosing = _enclosing(box);
     if (enclosing == null) return;
-    final (:list, :item) = enclosing;
-    final parentData = item.parentData;
-    if (!list._layingOut ||
-        item is! RenderBox ||
-        parentData is! SliverMultiBoxAdaptorParentData) {
-      return;
+    enclosing.list._noteResize(box, enclosing.item);
+  }
+
+  void _noteResize(RenderBox box, RenderObject item) {
+    if (!_layingOut || _resizedAboveEdge || item is! RenderBox) return;
+    final itemOffset = childScrollOffset(item);
+    final inItem = _offsetWithin(box, item);
+    if (itemOffset == null || inItem == null) return;
+    if (itemOffset + inItem < constraints.scrollOffset) {
+      _resizedAboveEdge = true;
     }
-    list._resizes.add(
-      _Resize(box: box, item: item, index: parentData.index ?? 0),
-    );
+  }
+
+  /// How far down [box] is placed inside [ancestor], from the offsets its
+  /// parents last gave it. It reads no sizes, so it is safe in a layout.
+  static double? _offsetWithin(RenderObject box, RenderObject ancestor) {
+    var dy = 0.0;
+    var node = box;
+    while (node != ancestor) {
+      switch (node.parentData) {
+        case final BoxParentData parentData:
+          dy += parentData.offset.dy;
+        case final TextParentData parentData:
+          final offset = parentData.offset;
+          if (offset == null) return null;
+          dy += offset.dy;
+        default:
+          // Proxies paint their child where they paint themselves.
+          break;
+      }
+      final parent = node.parent;
+      if (parent == null) return null;
+      node = parent;
+    }
+    return dy;
   }
 
   bool get _anchors =>
@@ -161,113 +193,152 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
 
   @override
   void performLayout() {
-    _Anchor? anchor;
+    _anchor = null;
+    _anchorShift = null;
+    _resizedAboveEdge = false;
     if (_boxes.isNotEmpty && _anchors) {
-      // Reading the positions of descendants is allowed in a layout callback.
-      invokeLayoutCallback<SliverConstraints>((_) => anchor = _findAnchor());
+      // Reading the sizes of descendants is allowed in a layout callback.
+      invokeLayoutCallback<SliverConstraints>((_) => _anchor = _findAnchor());
     }
     _layingOut = true;
     try {
       super.performLayout();
     } finally {
       _layingOut = false;
+      _anchor = null;
     }
-    if (_resizes.isEmpty) return;
-    final resizes = List.of(_resizes);
-    _resizes.clear();
-    final kept = anchor;
+    final shift = _anchorShift;
+    _anchorShift = null;
     // The list asked for its own correction before placing every child.
-    if (kept == null || geometry?.scrollOffsetCorrection != null) return;
-    var correction = 0.0;
-    invokeLayoutCallback<SliverConstraints>((_) {
-      if (!resizes.any(_isAboveEdge)) return;
-      final top = _topOf(kept.box, kept.item);
-      if (top != null) correction = top - kept.top;
-    });
-    if (correction.abs() > precisionErrorTolerance) {
-      geometry = SliverGeometry(scrollOffsetCorrection: correction);
+    if (shift == null || geometry?.scrollOffsetCorrection != null) return;
+    if (shift.abs() > precisionErrorTolerance) {
+      geometry = SliverGeometry(scrollOffsetCorrection: shift);
     }
   }
 
+  /// Measures the anchor once every child is placed and before the children
+  /// outside the cache area are dropped, which a large shrink above the
+  /// anchor can do to the anchor itself.
   @override
-  void detach() {
-    _resizes.clear();
-    super.detach();
+  void collectGarbage(int leadingGarbage, int trailingGarbage) {
+    final anchor = _anchor;
+    if (_layingOut &&
+        _resizedAboveEdge &&
+        anchor != null &&
+        _anchorShift == null) {
+      invokeLayoutCallback<SliverConstraints>((_) {
+        _anchorShift = _displacement(anchor, trailingGarbage);
+      });
+    }
+    super.collectGarbage(leadingGarbage, trailingGarbage);
   }
 
-  /// The first box that starts at or below the leading edge of the viewport,
-  /// in the layout the list has before this one.
+  /// The first block that starts at or below the leading edge of the
+  /// viewport, in the layout the list has before this one.
   _Anchor? _findAnchor() {
     final edge = constraints.scrollOffset;
     for (var item = firstChild; item != null; item = childAfter(item)) {
       final offset = childScrollOffset(item);
       if (offset == null || !item.hasSize) return null;
       if (offset >= edge - precisionErrorTolerance) {
-        return _Anchor(box: item, item: item, top: offset);
+        return _anchorAt(item, item, offset);
       }
       if (offset + paintExtentOf(item) > edge) {
-        final inner = _firstBoxBelow(
-          item,
-          item,
-          Matrix4.identity(),
-          edge - offset,
-        );
-        if (inner != null) {
-          return _Anchor(box: inner.$1, item: item, top: offset + inner.$2);
-        }
+        final inner = _firstBlockBelow(item, Matrix4.identity(), edge - offset);
+        if (inner != null) return _anchorAt(inner.$1, item, offset + inner.$2);
       }
     }
     return null;
   }
 
-  /// The first descendant of [node] whose top, relative to [item], is at or
-  /// below [edge], with that top. [toItem] maps [node] into [item].
+  _Anchor _anchorAt(RenderBox box, RenderBox item, double top) => _Anchor(
+    box: box,
+    item: item,
+    itemOffset: childScrollOffset(item)!,
+    top: top,
+  );
+
+  /// The first descendant block of [node] whose top, relative to the list
+  /// child, is at or below [edge], with that top. [toItem] maps [node] into
+  /// the list child.
   ///
   /// Content inside the child that holds the edge comes before the children
-  /// after it, so that child is searched first.
-  static (RenderBox, double)? _firstBoxBelow(
-    RenderBox item,
+  /// after it, so that child is searched first. A node whose children share
+  /// a line, such as images side by side, is one block: where each sits in
+  /// the line depends on its neighbours, not on the content above.
+  static (RenderBox, double)? _firstBlockBelow(
     RenderBox node,
     Matrix4 toItem,
     double edge, {
     int depth = 0,
   }) {
     if (depth > 64 || node is RenderAbstractViewport) return null;
-    RenderBox? holder;
-    Matrix4? holderToItem;
-    var holderTop = double.negativeInfinity;
-    RenderBox? next;
-    var nextTop = double.infinity;
+    final children = <(RenderBox, Matrix4, double)>[];
+    var sharesLine = false;
+    var previousBottom = double.negativeInfinity;
     node.visitChildren((child) {
-      if (child is! RenderBox || !child.hasSize) return;
+      if (sharesLine || child is! RenderBox || !child.hasSize) return;
       final childToItem = toItem.clone();
       node.applyPaintTransform(child, childToItem);
       final top = MatrixUtils.transformPoint(childToItem, Offset.zero).dy;
       if (!top.isFinite) return;
-      if (top >= edge - precisionErrorTolerance) {
-        if (next == null || top < nextTop) {
-          next = child;
-          nextTop = top;
-        }
-      } else if (top >= holderTop) {
-        holder = child;
-        holderToItem = childToItem;
-        holderTop = top;
+      if (top < previousBottom - precisionErrorTolerance) {
+        sharesLine = true;
+        return;
       }
+      previousBottom = top + child.size.height;
+      children.add((child, childToItem, top));
     });
-    final edgeHolder = holder;
-    if (edgeHolder != null) {
-      final inner = _firstBoxBelow(
-        item,
-        edgeHolder,
-        holderToItem!,
-        edge,
-        depth: depth + 1,
-      );
-      if (inner != null) return inner;
+    if (sharesLine) return null;
+    for (var index = 0; index < children.length; index++) {
+      final (child, childToItem, top) = children[index];
+      if (top >= edge - precisionErrorTolerance) return (child, top);
+      final holdsEdge =
+          index + 1 == children.length ||
+          children[index + 1].$3 >= edge - precisionErrorTolerance;
+      if (holdsEdge) {
+        final inner = _firstBlockBelow(
+          child,
+          childToItem,
+          edge,
+          depth: depth + 1,
+        );
+        if (inner != null) return inner;
+      }
     }
-    final after = next;
-    return after == null ? null : (after, nextTop);
+    return null;
+  }
+
+  /// How far [anchor] moved in this layout.
+  ///
+  /// The last [trailingGarbage] children lie past the cache area, which a
+  /// large growth above the anchor can push it into. The layout did not
+  /// reach them, so they keep their old offsets and sizes; they follow the
+  /// last child it placed.
+  double? _displacement(_Anchor anchor, int trailingGarbage) {
+    final reached = childCount - trailingGarbage;
+    var index = 0;
+    double? reachedEnd;
+    var skipped = 0.0;
+    for (var child = firstChild; child != null; child = childAfter(child)) {
+      if (index < reached) {
+        if (identical(child, anchor.item)) {
+          final top = _topOf(anchor.box, anchor.item);
+          return top == null ? null : top - anchor.top;
+        }
+        final offset = childScrollOffset(child);
+        if (offset == null) return null;
+        reachedEnd = offset + paintExtentOf(child);
+      } else {
+        if (reachedEnd == null) return null;
+        if (identical(child, anchor.item)) {
+          return reachedEnd + skipped - anchor.itemOffset;
+        }
+        skipped += paintExtentOf(child);
+      }
+      index++;
+    }
+    return null;
   }
 
   /// The scroll offset of the top of [box], which [item] holds, when [item]
@@ -292,14 +363,5 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
       Offset.zero,
     ).dy;
     return top.isFinite ? itemOffset + top : null;
-  }
-
-  /// Whether a resized box starts above the leading edge of the viewport.
-  bool _isAboveEdge(_Resize resize) {
-    final top = _topOf(resize.box, resize.item);
-    if (top != null) return top < constraints.scrollOffset;
-    // Laid out before the cache area, then dropped: entirely above.
-    final first = firstChild;
-    return first != null && resize.index < indexOf(first);
   }
 }
