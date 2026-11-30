@@ -1395,6 +1395,56 @@ void registerDomainModelsAcpTimelineTests() {
         expect(entry.completedAt, now);
       });
 
+      test('appends _meta.terminal_output_delta chunks and lets a later whole terminal_output replace them', () {
+        AcpToolCallEntry apply(
+          AcpTimelineBuilder builder,
+          Map<String, Object?> meta,
+        ) =>
+            builder
+                    .apply(AcpToolCallUpdate(toolCallId: 'cmd-1', meta: meta))!
+                    .entries
+                    .single
+                as AcpToolCallEntry;
+        final builder = AcpTimelineBuilder()
+          ..apply(
+            const AcpToolCallUpdate(
+              toolCallId: 'cmd-1',
+              isInitial: true,
+              title: 'Run tests',
+              toolKind: AcpToolKind.execute,
+              status: AcpToolStatus.inProgress,
+              meta: {
+                'terminal_info': {'terminal_id': 'cmd-1'},
+              },
+            ),
+          );
+        apply(builder, const {
+          'terminal_output_delta': {'terminal_id': 'cmd-1', 'data': 'line 1\n'},
+        });
+        var entry = apply(builder, const {
+          'terminal_output_delta': {'terminal_id': 'cmd-1', 'data': 'line 2\n'},
+        });
+        expect(entry.streamedTerminalOutput, 'line 1\nline 2\n');
+        expect(entry.streamedTerminalOutputFromDeltas, isTrue);
+        expect(entry.meta.containsKey('terminal_output_delta'), isFalse);
+
+        // Claude Code's tool result repeats the whole output, also the end the
+        // last poll missed.
+        entry = apply(builder, const {
+          'terminal_output': {
+            'terminal_id': 'cmd-1',
+            'data': 'line 1\nline 2\nline 3\n',
+          },
+        });
+        expect(entry.streamedTerminalOutput, 'line 1\nline 2\nline 3\n');
+
+        // A background command's notice is appended as a delta.
+        entry = apply(builder, const {
+          'terminal_output_delta': {'terminal_id': 'cmd-1', 'data': 'done\n'},
+        });
+        expect(entry.streamedTerminalOutput, 'line 1\nline 2\nline 3\ndone\n');
+      });
+
       test('clips oversized _meta.terminal_output to the bounded tail without splitting surrogates', () {
         final builder = AcpTimelineBuilder(
           limits: const AcpTimelineLimits(maxTotalBytes: 1024 * 1024),

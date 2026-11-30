@@ -711,6 +711,11 @@ AcpToolCallEntry _mapToolCall(
         }
       case d.AcpToolTerminal(:final terminalId):
         if (terminalId.isEmpty || terminalIds.contains(terminalId)) continue;
+        // A terminal the agent announced in `_meta.terminal_info` is a display
+        // terminal: the agent runs the command and streams its output into
+        // the tool call's `_meta`, which the command presentation shows. Only
+        // other terminals are ones this client runs through `terminal/create`.
+        if (terminalId == entry.streamedTerminalId) continue;
         if (terminalIds.length < kAcpToolMaxTerminals) {
           terminalIds.add(terminalId);
         } else {
