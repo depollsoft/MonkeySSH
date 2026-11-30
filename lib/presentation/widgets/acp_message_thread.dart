@@ -10,6 +10,7 @@ import '../../domain/models/acp_timeline.dart' show acpChildSessionId;
 import '../../domain/models/mcp_ui.dart';
 import '../models/acp_timeline.dart';
 import 'acp_audio_player.dart';
+import 'acp_entry_fork_actions.dart';
 import 'acp_inline_image.dart';
 import 'acp_markdown.dart';
 import 'acp_markdown_paths.dart';
@@ -201,6 +202,7 @@ class AcpMessageThread extends StatefulWidget {
     this.childNavigation,
     this.initialTargetAtTop = false,
     this.onTargetAtTopChanged,
+    this.forkActions,
   });
 
   /// The ordered timeline entries to render.
@@ -302,6 +304,9 @@ class AcpMessageThread extends StatefulWidget {
   /// reader scrolls away from it, so an owner can restore it with
   /// [initialTargetAtTop]. It can be called during a build.
   final ValueChanged<bool>? onTargetAtTopChanged;
+
+  /// Fork actions offered under the top-level entries that have a cursor.
+  final AcpEntryForkActions? forkActions;
 
   @override
   State<AcpMessageThread> createState() => _AcpMessageThreadState();
@@ -1634,6 +1639,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             : null,
       );
     }
+    if (threadChild.depth == 0) {
+      content = _withForkActions(absoluteIndex, threadChild, content);
+    }
     // Always wrapped so moving the highlight never remounts a child's state.
     final highlightActive =
         focus != null &&
@@ -1670,6 +1678,28 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         absoluteIndex,
         _SubagentRails(depth: threadChild.depth, gap: gap, child: content),
       ),
+    );
+  }
+
+  /// Puts the fork actions of a top-level entry under its last row. Every
+  /// row keeps the wrapper, so a cursor arriving never remounts the row.
+  Widget _withForkActions(int absoluteIndex, AcpThreadChild row, Widget child) {
+    final forkActions = widget.forkActions;
+    if (forkActions == null) return child;
+    final next = absoluteIndex + 1 < _threadChildren.length
+        ? _threadChildren[absoluteIndex + 1]
+        : null;
+    final last =
+        row.subagent == null &&
+        (next == null || next.entryIndex > row.lastEntryIndex);
+    final actions = last
+        ? forkActions.forRow(row.toolGroupEntries ?? [row.entry])
+        : const <AcpForkAction>[];
+    return AcpEntryForkActionsRow(
+      actions: actions,
+      onFork: forkActions.onFork,
+      alignEnd: row.entry is AcpUserPromptEntry,
+      child: child,
     );
   }
 

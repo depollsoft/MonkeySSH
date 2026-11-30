@@ -243,6 +243,8 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
             'session': {
               'notices': {},
               'compaction': {},
+              'promptSuggestions': {},
+              'cursors': {},
               'configOptions': {'boolean': {}},
             },
             'auth': {'terminal': true},

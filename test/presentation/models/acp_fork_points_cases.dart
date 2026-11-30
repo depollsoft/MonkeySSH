@@ -1,0 +1,145 @@
+// ignore_for_file: public_member_api_docs
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart' as d;
+import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/presentation/models/acp_fork_points.dart';
+import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
+
+void _apply(
+  d.AcpTimelineBuilder builder,
+  Map<String, Object?> update, {
+  String? child,
+}) => builder.apply(AcpSessionUpdate.fromJson(update), childSessionId: child);
+
+Map<String, Object?> _chunk(String kind, String id, String text) => {
+  'sessionUpdate': kind,
+  'messageId': id,
+  'content': {'type': 'text', 'text': text},
+};
+
+Map<String, Object?> _cursor(
+  String id,
+  String type,
+  String entityId,
+  String position, {
+  bool fork = true,
+}) => {
+  'sessionUpdate': 'cursor_update',
+  'cursorId': id,
+  'anchor': {
+    'type': type,
+    switch (type) {
+      'tool_call' => 'toolCallId',
+      'compaction' => 'compactionId',
+      _ => 'messageId',
+    }: entityId,
+    'position': position,
+  },
+  'capabilities': fork ? {'fork': <String, Object?>{}} : <String, Object?>{},
+};
+
+/// Registers fork point mapping tests.
+void registerPresentationModelsAcpForkPointsTests() {
+  group('acpForkPoints', () {
+    late d.AcpTimelineBuilder builder;
+
+    String idOf(bool Function(d.AcpTimelineEntry entry) test) =>
+        acpPresentationEntryId(builder.snapshot().entries.firstWhere(test));
+
+    setUp(() {
+      builder = d.AcpTimelineBuilder();
+      _apply(builder, _chunk('user_message_chunk', 'u1', 'Hello'));
+      _apply(builder, _chunk('agent_message_chunk', 'a1', 'Hi'));
+      _apply(builder, {
+        'sessionUpdate': 'tool_call',
+        'toolCallId': 't1',
+        'title': 'Read file',
+      });
+      _apply(builder, {
+        'sessionUpdate': 'compaction_update',
+        'compactionId': 'k1',
+        'status': 'completed',
+      });
+      _apply(builder, _chunk('agent_thought_chunk', 'th1', 'Thinking'));
+    });
+
+    test('places fork cursors on the entries they are anchored to', () {
+      _apply(builder, _cursor('c-user', 'user_message', 'u1', 'before'));
+      _apply(builder, _cursor('c-agent', 'agent_message', 'a1', 'after'));
+      _apply(builder, _cursor('c-tool', 'tool_call', 't1', 'after'));
+      _apply(builder, _cursor('c-compact', 'compaction', 'k1', 'after'));
+      _apply(builder, _cursor('c-thought', 'agent_thought', 'th1', 'before'));
+      final points = acpForkPoints(builder.snapshot());
+
+      final user =
+          points[idOf((e) => e is d.AcpMessageEntry && e.messageId == 'u1')]!;
+      expect(user.single.cursorId, 'c-user');
+      expect(user.single.label, 'Fork before this message');
+
+      final agent =
+          points[idOf((e) => e is d.AcpMessageEntry && e.messageId == 'a1')]!;
+      expect(agent.single.label, 'Fork after this message');
+
+      expect(
+        points[idOf((e) => e is d.AcpToolCallEntry)]!.single.label,
+        'Fork after this tool call',
+      );
+      expect(
+        points[idOf((e) => e is d.AcpActivityRecord)]!.single.label,
+        'Fork after this compaction',
+      );
+      expect(
+        points[idOf((e) => e is d.AcpMessageEntry && e.messageId == 'th1')]!
+            .single
+            .label,
+        'Fork before this thought',
+      );
+    });
+
+    test('leaves out cursors it cannot place or fork at', () {
+      _apply(
+        builder,
+        _cursor('c-noFork', 'user_message', 'u1', 'before', fork: false),
+      );
+      _apply(builder, _cursor('c-missing', 'agent_message', 'gone', 'after'));
+      _apply(builder, _cursor('c-side', 'agent_message', 'a1', 'middle'));
+      _apply(builder, _cursor('c-kind', 'terminal', 'a1', 'after'));
+      // The wrong type for an existing id does not match it either.
+      _apply(builder, _cursor('c-type', 'user_message', 'a1', 'after'));
+      expect(acpForkPoints(builder.snapshot()), isEmpty);
+    });
+
+    test('ignores entries nested under a subagent', () {
+      _apply(
+        builder,
+        _chunk('agent_message_chunk', 'nested', 'From a child'),
+        child: 'child-1',
+      );
+      _apply(builder, _cursor('c-nested', 'agent_message', 'nested', 'after'));
+      expect(acpForkPoints(builder.snapshot()), isEmpty);
+    });
+
+    test('keeps one point per side, before first', () {
+      _apply(builder, _cursor('c-old', 'agent_message', 'a1', 'after'));
+      _apply(builder, _cursor('c-new', 'agent_message', 'a1', 'after'));
+      _apply(builder, _cursor('c-before', 'agent_message', 'a1', 'before'));
+      final points = acpForkPoints(builder.snapshot()).values.single;
+      expect(
+        [for (final point in points) point.cursorId],
+        ['c-before', 'c-new'],
+      );
+    });
+
+    test('drops a point once the agent clears its fork capability', () {
+      _apply(builder, _cursor('c1', 'agent_message', 'a1', 'after'));
+      expect(acpForkPoints(builder.snapshot()), hasLength(1));
+      _apply(builder, {
+        'sessionUpdate': 'cursor_update',
+        'cursorId': 'c1',
+        'capabilities': null,
+      });
+      expect(acpForkPoints(builder.snapshot()), isEmpty);
+    });
+  });
+}

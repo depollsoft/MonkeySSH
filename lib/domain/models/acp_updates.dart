@@ -78,17 +78,21 @@ final class AcpPromptSuggestion implements AcpExtensible {
   /// Parses a suggestion; returns `null` when it carries no usable content.
   ///
   /// Agents may only send `text` and `resource_link` blocks to a client that
-  /// advertised `session.promptSuggestions: {}`, so other block types are
-  /// dropped rather than echoed back in a prompt.
+  /// advertised `session.promptSuggestions: {}`. A suggestion with any other
+  /// block is skipped whole, since dropping a block changes what the prompt
+  /// asks for, and so is one whose only content is blank text.
   static AcpPromptSuggestion? tryFromJson(AcpJsonMap json) {
-    final blocks = <AcpContentBlock>[
-      for (final block in AcpJson.objectList(
-        json['prompt'],
-        AcpContentBlock.fromJson,
-      ))
-        if (block is AcpTextContent || block is AcpResourceLinkContent) block,
-    ];
-    if (blocks.isEmpty) return null;
+    final blocks = AcpJson.objectList(json['prompt'], AcpContentBlock.fromJson);
+    if (blocks.isEmpty ||
+        blocks.any(
+          (block) =>
+              block is! AcpTextContent && block is! AcpResourceLinkContent,
+        ) ||
+        blocks.every(
+          (block) => block is AcpTextContent && block.text.trim().isEmpty,
+        )) {
+      return null;
+    }
     return AcpPromptSuggestion(
       prompt: List<AcpContentBlock>.unmodifiable(blocks),
       meta: AcpJson.meta(json),
@@ -185,7 +189,8 @@ final class AcpCursorAnchor {
     return AcpCursorAnchor(
       type: type,
       entityId: entityId,
-      position: AcpJson.string(json, 'position') ?? 'after',
+      // Kept verbatim: a missing or unknown side cannot be placed.
+      position: AcpJson.string(json, 'position') ?? '',
     );
   }
 
@@ -195,7 +200,8 @@ final class AcpCursorAnchor {
   /// The message, tool call or compaction id the cursor is anchored to.
   final String entityId;
 
-  /// `before` or `after` the entity; future values are kept verbatim.
+  /// `before` or `after` the entity; future values are kept verbatim, and
+  /// a missing one is empty.
   final String position;
 
   /// Whether the history before the cursor includes the anchored entity.
