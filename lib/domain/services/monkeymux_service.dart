@@ -1241,7 +1241,6 @@ class MonkeyMuxService implements RemoteMultiplexerService {
       sessionName,
       {'type': 'run_command', 'command': command},
       priority: priority,
-      useWorkspaceChannel: true,
     );
     return TerminalClientCommandResult(
       output: response.data ?? '',
@@ -1281,7 +1280,6 @@ class MonkeyMuxService implements RemoteMultiplexerService {
         'cwd': cwd,
       },
       priority: priority,
-      useWorkspaceChannel: true,
     );
     return TerminalClientCommandResult(
       output: response.data ?? '',
@@ -1524,7 +1522,10 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     Map<String, Object?> command, {
     SshExecPriority priority = SshExecPriority.normal,
     bool forceOneShot = false,
-    bool useWorkspaceChannel = false,
+    // Commands for the attached workspace share its control connection, even
+    // before the window list subscribes: a one-shot helper costs an exec
+    // channel, a helper process and a hello per request.
+    bool useWorkspaceChannel = true,
   }) async {
     final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
     final observer =

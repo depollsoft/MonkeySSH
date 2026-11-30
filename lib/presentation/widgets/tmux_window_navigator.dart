@@ -333,6 +333,7 @@ Future<TmuxNavigatorAction?> showTmuxNavigator({
   String? tmuxExtraFlags,
   String? scopeWorkingDirectory,
   AcpSessionKey? activeNativeAcpSessionKey,
+  List<TmuxWindow>? initialWindows,
 }) {
   final focusActiveWindow = hardwareKeyboardOverlaysTakeFocus;
   return showModalBottomSheet<TmuxNavigatorAction>(
@@ -352,6 +353,7 @@ Future<TmuxNavigatorAction?> showTmuxNavigator({
         scopeWorkingDirectory: scopeWorkingDirectory,
         focusActiveWindow: focusActiveWindow,
         activeNativeAcpSessionKey: activeNativeAcpSessionKey,
+        initialWindows: initialWindows,
       ),
     ),
   );
@@ -966,6 +968,7 @@ class _TmuxNavigatorSheet extends ConsumerStatefulWidget {
     this.scopeWorkingDirectory,
     this.focusActiveWindow = false,
     this.activeNativeAcpSessionKey,
+    this.initialWindows,
   });
 
   final SshSession session;
@@ -983,6 +986,10 @@ class _TmuxNavigatorSheet extends ConsumerStatefulWidget {
 
   /// The native session that fills the viewport, if any.
   final AcpSessionKey? activeNativeAcpSessionKey;
+
+  /// The window list the terminal already shows. The sheet renders it on its
+  /// first frame and refreshes behind it instead of opening on a spinner.
+  final List<TmuxWindow>? initialWindows;
 
   @override
   ConsumerState<_TmuxNavigatorSheet> createState() =>
@@ -1018,15 +1025,36 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
 
   late MuxWindowProjection _projection;
 
-  AcpSessionManagerState get _watchedAcpManagerState {
+  /// This host's open native mux windows. Only a change to one of them
+  /// rebuilds the sheet: the manager republishes untouched sessions as the
+  /// same objects, so another host's chat streaming leaves the list equal.
+  List<AcpSessionState> _watchHostMuxSessions() {
+    final hostId = widget.session.hostId;
     final manager = ref.watch(acpSessionManagerProvider);
-    return ref.watch(acpSessionManagerStateProvider).asData?.value ??
-        manager.state;
+    return ref
+        .watch(
+          acpSessionManagerStateProvider.select(
+            (state) => _IdenticalItems(
+              (state.asData?.value ?? manager.state).sessions
+                  .where(
+                    (session) =>
+                        session.key.hostId == hostId && session.isOpenMuxWindow,
+                  )
+                  .toList(growable: false),
+            ),
+          ),
+        )
+        .items;
   }
 
   @override
   void initState() {
     super.initState();
+    final initialWindows = widget.initialWindows;
+    if (initialWindows != null && initialWindows.isNotEmpty) {
+      _windows = initialWindows;
+      _isLoadingWindows = false;
+    }
     unawaited(_loadPreferredLaunchTool());
     _subscribeToWindowChanges();
     _windowLoader.load();
@@ -1239,13 +1267,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     _projection = MuxWindowProjection(
       _windows ?? const [],
       widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux
-          ? _watchedAcpManagerState.sessions
-                .where(
-                  (session) =>
-                      session.key.hostId == widget.session.hostId &&
-                      session.isOpenMuxWindow,
-                )
-                .toList()
+          ? _watchHostMuxSessions()
           : const [],
       liveOrphansOnly: true,
     );
@@ -1804,6 +1826,28 @@ class _TmuxNewWindowMenuItem extends StatelessWidget {
       Flexible(child: Text(label)),
     ],
   );
+}
+
+/// A list that equals another holding the same objects in the same order.
+@immutable
+class _IdenticalItems<T> {
+  const _IdenticalItems(this.items);
+
+  final List<T> items;
+
+  @override
+  bool operator ==(Object other) {
+    if (other is! _IdenticalItems<T> || other.items.length != items.length) {
+      return false;
+    }
+    for (var i = 0; i < items.length; i++) {
+      if (!identical(items[i], other.items[i])) return false;
+    }
+    return true;
+  }
+
+  @override
+  int get hashCode => Object.hashAll(items.map(identityHashCode));
 }
 
 /// Projects tracked sessions once, keeping synthetic window numbers stable.

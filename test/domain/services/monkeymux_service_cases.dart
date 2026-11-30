@@ -2282,6 +2282,80 @@ void registerDomainServicesMonkeymuxServiceTests() {
       });
     });
 
+    group('MonkeyMux workspace control channel', () {
+      setUpAll(() {
+        registerFallbackValue(Uint8List(0));
+        registerFallbackValue(SshExecPriority.normal);
+      });
+
+      test('workspace commands share one control channel before anything '
+          'subscribes', () async {
+        final client = MockSshClient();
+        final installer = _MockMonkeyMuxInstaller();
+        final session = _buildSession(client, connectionId: 9301)
+          ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+          ..remoteMuxSessionName = 'work';
+        final stdoutController = StreamController<Uint8List>();
+        final controlSession = _buildSilentControlSession(stdoutController);
+        when(() => controlSession.write(any())).thenAnswer((invocation) {
+          final data = invocation.positionalArguments.single as List<int>;
+          for (final line in const LineSplitter().convert(utf8.decode(data))) {
+            final request = jsonDecode(line) as Map<String, Object?>;
+            final response = switch (request['type']) {
+              'list_windows' => {
+                'id': request['id'],
+                'type': 'window_list',
+                'status': 'ok',
+                'windows': [_fakeWindowJson],
+              },
+              'query_active_context' => {
+                'id': request['id'],
+                'type': 'active_context',
+                'status': 'ok',
+                'currentPath': '/home/tester/project',
+                'currentCommand': 'zsh',
+              },
+              _ => {'id': request['id'], 'type': 'ok', 'status': 'ok'},
+            };
+            scheduleMicrotask(
+              () => stdoutController.add(
+                Uint8List.fromList(utf8.encode('${jsonEncode(response)}\n')),
+              ),
+            );
+          }
+        });
+        when(
+          () => installer.ensureInstalled(
+            session,
+            priority: any(named: 'priority'),
+          ),
+        ).thenAnswer((_) async => _fakeInstallation);
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => controlSession);
+        final service = MonkeyMuxService(
+          installer: installer,
+          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+        );
+        addTearDown(() async {
+          await service.clearCache(session.connectionId);
+          await stdoutController.close();
+        });
+
+        final results = await Future.wait<Object?>([
+          service.listWindows(session, 'work'),
+          service.currentPaneContext(session, 'work'),
+          service.selectWindow(session, 'work', 0),
+        ]);
+
+        expect(results[0], isA<List<TmuxWindow>>());
+        expect(
+          (results[1]! as TmuxPaneContext).currentPath,
+          '/home/tester/project',
+        );
+        verify(() => client.execute(any(), pty: any(named: 'pty'))).called(1);
+      });
+    });
+
     group('MonkeyMux push control', () {
       setUpAll(() => registerFallbackValue(Uint8List(0)));
 

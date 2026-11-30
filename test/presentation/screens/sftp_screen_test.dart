@@ -20,6 +20,7 @@ import 'package:monkeyssh/presentation/screens/remote_markdown_viewer_screen.dar
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
 import 'package:monkeyssh/presentation/screens/sftp_browser_view.dart';
 import 'package:monkeyssh/presentation/screens/sftp_screen.dart';
+import 'package:monkeyssh/presentation/widgets/brand_list_skeleton.dart';
 import 'package:monkeyssh/presentation/widgets/zoomable_image_viewer.dart';
 
 import '../../helpers/mocks.dart';
@@ -1067,6 +1068,27 @@ void main() {
         await tester.pumpWidget(const SizedBox.shrink());
       });
     }
+
+    testWidgets('refreshing the open directory keeps its rows on screen', (
+      tester,
+    ) async {
+      final sftp = await _pumpCrashlyticsBrowser(tester);
+      expect(find.text('notes.txt'), findsOneWidget);
+
+      final refreshed = Completer<List<SftpName>>();
+      when(() => sftp.listdir('/home/demo'))
+          .thenAnswer((_) => refreshed.future);
+      await tester.tap(findTooltip('Refresh'));
+      await tester.pump();
+
+      expect(find.text('notes.txt'), findsOneWidget);
+      expect(find.byType(BrandListSkeleton), findsNothing);
+
+      refreshed.complete([_fileEntry('notes.txt'), _fileEntry('todo.txt')]);
+      await tester.pumpAndSettle();
+      expect(find.text('todo.txt'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
 
     testWidgets('a directory holding only . and .. shows the empty state', (
       tester,

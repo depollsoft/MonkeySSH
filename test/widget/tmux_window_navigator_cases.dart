@@ -840,6 +840,7 @@ void registerTmuxWindowNavigatorTests() {
         FakeAcpSessionManager? acpManager,
         bool fromKeyboardShortcut = false,
         AcpSessionKey? activeNativeAcpSessionKey,
+        List<TmuxWindow>? initialWindows,
       }) async {
         final resolvedAcpManager = acpManager ?? FakeAcpSessionManager();
         addTearDown(resolvedAcpManager.dispose);
@@ -876,6 +877,7 @@ void registerTmuxWindowNavigatorTests() {
                         isProUser: isProUser,
                         startClisInYoloMode: startClisInYoloMode,
                         activeNativeAcpSessionKey: activeNativeAcpSessionKey,
+                        initialWindows: initialWindows,
                       );
                       unawaited(
                         (fromKeyboardShortcut
@@ -2318,6 +2320,56 @@ void registerTmuxWindowNavigatorTests() {
           ),
         );
       });
+
+      testWidgets(
+        'renders the terminal window snapshot before its refresh returns',
+        (tester) async {
+          const tmuxSessionName = 'main';
+          const cached = <TmuxWindow>[
+            TmuxWindow(index: 0, name: 'cached-shell', isActive: true),
+            TmuxWindow(index: 1, name: 'cached-editor', isActive: false),
+          ];
+          final refresh = Completer<List<TmuxWindow>>();
+
+          when(() => tmuxService.detectInstalledAgentTools(session))
+              .thenAnswer((_) async => const <AgentLaunchTool>{});
+          when(() => tmuxService.listWindows(session, tmuxSessionName))
+              .thenAnswer((_) => refresh.future);
+          when(
+            () => discoveryService.discoverSessionsStream(
+              session,
+              workingDirectory: any(named: 'workingDirectory'),
+              maxPerTool: any(named: 'maxPerTool'),
+              toolName: any(named: 'toolName'),
+            ),
+          ).thenAnswer(
+            (_) => Stream<DiscoveredSessionsResult>.value(
+              DiscoveredSessionsResult(sessions: const <ToolSessionInfo>[]),
+            ),
+          );
+
+          await pumpNavigatorHost(
+            tester,
+            tmuxSessionName: tmuxSessionName,
+            initialWindows: cached,
+          );
+          await tester.tap(find.text('Open'));
+          await tester.pump();
+
+          expect(find.textContaining('cached-shell'), findsWidgets);
+          expect(find.textContaining('cached-editor'), findsWidgets);
+          expect(find.byType(CircularProgressIndicator), findsNothing);
+
+          refresh.complete(const <TmuxWindow>[
+            TmuxWindow(index: 0, name: 'cached-shell', isActive: true),
+            TmuxWindow(index: 1, name: 'fresh-editor', isActive: false),
+          ]);
+          await tester.pumpAndSettle();
+
+          expect(find.textContaining('fresh-editor'), findsWidgets);
+          expect(find.textContaining('cached-editor'), findsNothing);
+        },
+      );
 
       testWidgets(
         'stops showing an indefinite spinner after repeated empties',

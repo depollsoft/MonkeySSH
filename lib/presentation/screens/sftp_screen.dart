@@ -620,7 +620,13 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       );
     }
 
-    setState(() => _isLoading = true);
+    // Refreshing the directory on screen keeps its rows and scroll position
+    // until the new listing replaces them, instead of flashing a skeleton.
+    final refreshingInPlace =
+        path == _currentPath && !_isLoading && _error == null;
+    if (!refreshingInPlace) {
+      setState(() => _isLoading = true);
+    }
 
     try {
       final items = await withSftpOperationTimeout(_sftp!.listdir(path));
