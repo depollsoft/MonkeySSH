@@ -8,6 +8,8 @@ import '../models/acp_timeline.dart';
 import 'acp_inline_image.dart';
 import 'acp_markdown.dart';
 import 'acp_markdown_data_images.dart';
+import 'acp_tool_chrome.dart'
+    show AcpCardFrame, AcpCardLeading, AcpCardMetrics, AcpToolSurfaces;
 
 const int _streamingSentenceSplitThreshold = 60;
 const int _minStreamingSentenceLength = 8;
@@ -382,11 +384,11 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
     return Semantics(
       container: true,
       label: semanticsLabel,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: background,
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-        ),
+      // The same outline as the tool cards around it, in their quieter
+      // divider tone, so the transcript's cards share one silhouette.
+      child: AcpCardFrame(
+        color: background,
+        borderColor: AcpToolSurfaces.of(context).divider,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
@@ -394,41 +396,48 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
             InkWell(
               onTap: () => setState(() => _expanded = !_expanded),
               borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: FluttyTheme.spacingSm,
-                  vertical: FluttyTheme.spacingSm,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(
+                  minHeight: AcpCardMetrics.minRowHeight,
                 ),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.psychology_outlined,
-                      size: 16,
-                      color: mutedForeground,
-                    ),
-                    const SizedBox(width: FluttyTheme.spacingSm),
-                    Expanded(
-                      child: Text(
-                        headerLabel,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style:
-                            (theme.textTheme.labelMedium ??
-                                    const TextStyle(fontSize: 12))
-                                .copyWith(
-                                  color: mutedForeground,
-                                  fontStyle: FontStyle.italic,
-                                  fontWeight: FontWeight.w400,
-                                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: AcpCardMetrics.inset,
+                    vertical: AcpCardMetrics.rowVerticalPadding,
+                  ),
+                  child: Row(
+                    children: [
+                      AcpCardLeading(
+                        child: Icon(
+                          Icons.psychology_outlined,
+                          size: AcpCardMetrics.leadingExtent,
+                          color: mutedForeground,
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: FluttyTheme.spacingXs),
-                    Icon(
-                      _expanded ? Icons.expand_less : Icons.expand_more,
-                      size: 18,
-                      color: mutedForeground,
-                    ),
-                  ],
+                      const SizedBox(width: AcpCardMetrics.leadingGap),
+                      Expanded(
+                        child: Text(
+                          headerLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style:
+                              (theme.textTheme.labelMedium ??
+                                      const TextStyle(fontSize: 12))
+                                  .copyWith(
+                                    color: mutedForeground,
+                                    fontStyle: FontStyle.italic,
+                                    fontWeight: FontWeight.w400,
+                                  ),
+                        ),
+                      ),
+                      const SizedBox(width: FluttyTheme.spacingXs),
+                      Icon(
+                        _expanded ? Icons.expand_less : Icons.expand_more,
+                        size: AcpCardMetrics.disclosureSize,
+                        color: mutedForeground,
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -437,10 +446,10 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
               child: _expanded
                   ? Padding(
                       padding: const EdgeInsets.fromLTRB(
-                        FluttyTheme.spacingSm,
+                        AcpCardMetrics.inset,
                         0,
-                        FluttyTheme.spacingSm,
-                        FluttyTheme.spacingSm,
+                        AcpCardMetrics.inset,
+                        AcpCardMetrics.inset,
                       ),
                       child: DefaultTextStyle.merge(
                         style: TextStyle(color: mutedForeground),

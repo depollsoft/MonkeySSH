@@ -436,7 +436,8 @@ void main() {
         );
         await tester.pump();
         expect(find.text('+2 -1'), findsOneWidget);
-        expect(find.byType(DecoratedBox), findsOneWidget);
+        // The card frame's fill and outline; the tally adds no pill.
+        expect(find.byType(DecoratedBox), findsNWidgets(2));
 
         await tester.pumpWidget(
           wrap(

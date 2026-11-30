@@ -1758,8 +1758,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                               composerVisible &&
                               constraints.maxHeight >= 220)
                             Padding(
+                              // The transcript cards' edges, which the
+                              // composer below shares.
                               padding: EdgeInsets.symmetric(
-                                horizontal: gutter + FluttyTheme.spacingSm,
+                                horizontal:
+                                    gutter + kAcpMessageThreadPadding.left,
                               ),
                               child: _buildOngoingActivity(
                                 session,

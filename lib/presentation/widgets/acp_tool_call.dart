@@ -540,6 +540,24 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
       fontWeight: FontWeight.w400,
     );
 
+    final headlineStyle = theme.textTheme.bodyMedium?.copyWith(
+      color: scheme.onSurface,
+      fontSize: 13,
+      fontWeight: FontWeight.w600,
+    );
+    // A wrapped headline keeps the icon and the trailing status on its first
+    // line instead of centering them on the whole block.
+    final firstLineHeight = wrapHeadline
+        ? acpLineHeight(context, headlineStyle)
+        : null;
+    Widget onFirstLine(Widget child, AlignmentGeometry alignment) =>
+        firstLineHeight == null
+        ? child
+        : SizedBox(
+            height: firstLineHeight,
+            child: Align(alignment: alignment, child: child),
+          );
+
     final headerRow = LayoutBuilder(
       builder: (context, constraints) {
         final trailingMaxWidth =
@@ -547,9 +565,21 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
             ? constraints.maxWidth * 0.48
             : double.infinity;
         return Row(
+          crossAxisAlignment: firstLineHeight == null
+              ? CrossAxisAlignment.center
+              : CrossAxisAlignment.start,
           children: [
-            Icon(call.kind.icon, size: 15, color: kindColor),
-            const SizedBox(width: 8),
+            onFirstLine(
+              AcpCardLeading(
+                child: Icon(
+                  call.kind.icon,
+                  size: AcpCardMetrics.leadingExtent,
+                  color: kindColor,
+                ),
+              ),
+              Alignment.center,
+            ),
+            const SizedBox(width: AcpCardMetrics.leadingGap),
             Expanded(
               // A reason keeps all the room it needs; the detail after it
               // only fills what is left.
@@ -567,11 +597,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
                       ),
                       maxLines: wrapHeadline ? null : 1,
                       overflow: wrapHeadline ? null : TextOverflow.ellipsis,
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        color: scheme.onSurface,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                      ),
+                      style: headlineStyle,
                     )
                   : Row(
                       crossAxisAlignment: CrossAxisAlignment.baseline,
@@ -607,64 +633,67 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
                     ),
             ),
             const SizedBox(width: 6),
-            ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: trailingMaxWidth),
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.centerRight,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (diffTally != null) ...[
-                      _buildHeaderDiffTally(
-                        brightness: theme.brightness,
-                        scheme: scheme,
-                        surfaceBackground: surfaceBackground,
-                        monoStyle: monoStyle,
-                        additions: diffStats.additions,
-                        deletions: diffStats.deletions,
-                      ),
-                      const SizedBox(width: 6),
-                    ],
-                    if (presentationMeta != null) ...[
-                      presentationMeta,
-                      const SizedBox(width: 6),
-                    ],
-                    if (call.startedAt != null) ...[
-                      AcpToolElapsedLabel(
-                        startedAt: call.startedAt!,
-                        completedAt: call.completedAt,
-                        active: active,
-                        style: monoStyle.copyWith(
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w500,
-                          color: active ? primaryText : surfaces.mutedText,
-                          fontFeatures: const [FontFeature.tabularFigures()],
+            onFirstLine(
+              ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: trailingMaxWidth),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerRight,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (diffTally != null) ...[
+                        _buildHeaderDiffTally(
+                          brightness: theme.brightness,
+                          scheme: scheme,
+                          surfaceBackground: surfaceBackground,
+                          monoStyle: monoStyle,
+                          additions: diffStats.additions,
+                          deletions: diffStats.deletions,
                         ),
+                        const SizedBox(width: 6),
+                      ],
+                      if (presentationMeta != null) ...[
+                        presentationMeta,
+                        const SizedBox(width: 6),
+                      ],
+                      if (call.startedAt != null) ...[
+                        AcpToolElapsedLabel(
+                          startedAt: call.startedAt!,
+                          completedAt: call.completedAt,
+                          active: active,
+                          style: monoStyle.copyWith(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w500,
+                            color: active ? primaryText : surfaces.mutedText,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                      ],
+                      _buildStatusIndicator(
+                        context,
+                        scheme,
+                        surfaces,
+                        primaryText,
+                        errorText,
+                        monoStyle,
+                        call,
+                        expanded: expanded,
                       ),
-                      const SizedBox(width: 6),
+                      if (hasDisclosure) ...[
+                        const SizedBox(width: 4),
+                        Icon(
+                          expanded ? Icons.expand_less : Icons.expand_more,
+                          size: AcpCardMetrics.disclosureSize,
+                          color: surfaces.mutedText,
+                        ),
+                      ],
                     ],
-                    _buildStatusIndicator(
-                      context,
-                      scheme,
-                      surfaces,
-                      primaryText,
-                      errorText,
-                      monoStyle,
-                      call,
-                      expanded: expanded,
-                    ),
-                    if (hasDisclosure) ...[
-                      const SizedBox(width: 4),
-                      Icon(
-                        expanded ? Icons.expand_less : Icons.expand_more,
-                        size: 18,
-                        color: surfaces.mutedText,
-                      ),
-                    ],
-                  ],
+                  ),
                 ),
               ),
+              Alignment.centerRight,
             ),
           ],
         );
@@ -679,10 +708,15 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
             : BorderRadius.circular(FluttyTheme.radiusSm),
         child: ConstrainedBox(
           constraints: BoxConstraints(
-            minHeight: hasDisclosure || !widget.grouped ? 44 : 36,
+            minHeight: hasDisclosure || !widget.grouped
+                ? AcpCardMetrics.minRowHeight
+                : 36,
           ),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            padding: const EdgeInsets.symmetric(
+              horizontal: AcpCardMetrics.inset,
+              vertical: AcpCardMetrics.rowVerticalPadding,
+            ),
             child: detailOnOwnLine
                 ? Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -691,7 +725,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
                       headerRow,
                       Padding(
                         padding: const EdgeInsets.only(
-                          left: 23,
+                          left: AcpCardMetrics.textIndent,
                           top: 2,
                           bottom: 1,
                         ),
@@ -826,24 +860,14 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
 
     final surface = widget.grouped
         ? body
-        : DecoratedBox(
-            decoration: BoxDecoration(
-              color: surfaceBackground,
-              borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-              border: Border.all(
-                color: switch (status) {
-                  AcpToolStatus.failed => scheme.error.withValues(alpha: 0.65),
-                  AcpToolStatus.running => scheme.primary.withValues(
-                    alpha: 0.55,
-                  ),
-                  _ => surfaces.border,
-                },
-              ),
-            ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(FluttyTheme.radiusSm - 1),
-              child: body,
-            ),
+        : AcpCardFrame(
+            color: surfaceBackground,
+            borderColor: switch (status) {
+              AcpToolStatus.failed => scheme.error.withValues(alpha: 0.65),
+              AcpToolStatus.running => scheme.primary.withValues(alpha: 0.55),
+              _ => surfaces.border,
+            },
+            child: body,
           );
 
     final semanticLabel = <String>[

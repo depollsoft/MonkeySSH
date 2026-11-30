@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart'
     show contrastRatio, legibleColor;
 import 'acp_chat_typography.dart';
@@ -126,6 +127,99 @@ final class AcpToolSurfaces {
   /// Secondary label color guaranteed WCAG AA (>= 4.5:1) on both [header] and
   /// [body].
   final Color mutedText;
+}
+
+/// Geometry shared by the chat's tool cards, tool groups, thoughts, and the
+/// rows inside them, so their leading icons, text, and disclosure chevrons
+/// sit in the same columns down the transcript.
+abstract final class AcpCardMetrics {
+  /// Horizontal inset of a card row's content from the card's edge.
+  static const double inset = 10;
+
+  /// Square box every leading icon is centered in, whatever its glyph size.
+  static const double leadingExtent = 16;
+
+  /// Gap between the leading box and the text after it.
+  static const double leadingGap = 8;
+
+  /// Indent of a card's text column from the card's content inset.
+  static const double textIndent = leadingExtent + leadingGap;
+
+  /// Size of the expand/collapse chevron at a row's trailing edge.
+  static const double disclosureSize = 18;
+
+  /// Minimum height of a tappable card header row.
+  static const double minRowHeight = 44;
+
+  /// Vertical padding of a card header row.
+  static const double rowVerticalPadding = 6;
+}
+
+/// The height of one line of [style] at the ambient text scale.
+double acpLineHeight(BuildContext context, TextStyle? style) {
+  final painter = TextPainter(
+    text: TextSpan(text: 'Ag', style: style),
+    textDirection: TextDirection.ltr,
+    textScaler: MediaQuery.textScalerOf(context),
+    maxLines: 1,
+  )..layout();
+  final height = painter.height;
+  painter.dispose();
+  return height;
+}
+
+/// Centers [child] in the shared [AcpCardMetrics.leadingExtent] box.
+class AcpCardLeading extends StatelessWidget {
+  /// Creates a leading icon slot.
+  const AcpCardLeading({required this.child, super.key});
+
+  /// The icon or indicator to center.
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => SizedBox.square(
+    dimension: AcpCardMetrics.leadingExtent,
+    child: Center(child: child),
+  );
+}
+
+/// The rounded, hairline-bordered frame of a tool card.
+///
+/// The border is painted over [child], so full-bleed sections inside the
+/// card (an expanded body's tinted background) cannot cover it.
+class AcpCardFrame extends StatelessWidget {
+  /// Creates a card frame.
+  const AcpCardFrame({
+    required this.color,
+    required this.borderColor,
+    required this.child,
+    super.key,
+  });
+
+  /// Card background.
+  final Color color;
+
+  /// Hairline border color.
+  final Color borderColor;
+
+  /// Card contents.
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final radius = BorderRadius.circular(FluttyTheme.radiusSm);
+    return DecoratedBox(
+      position: DecorationPosition.foreground,
+      decoration: BoxDecoration(
+        borderRadius: radius,
+        border: Border.all(color: borderColor),
+      ),
+      child: DecoratedBox(
+        decoration: BoxDecoration(color: color, borderRadius: radius),
+        child: ClipRRect(borderRadius: radius, child: child),
+      ),
+    );
+  }
 }
 
 /// Formats a tool-call duration in a compact, terminal-native mono string.
@@ -415,11 +509,14 @@ class AcpToolLiveActivityRow extends StatelessWidget {
     return ColoredBox(
       color: surfaces.body,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        padding: const EdgeInsets.symmetric(
+          horizontal: AcpCardMetrics.inset,
+          vertical: 8,
+        ),
         child: Row(
           children: [
-            CursorBlock(color: activeSignal, size: 11.5),
-            const SizedBox(width: 8),
+            AcpCardLeading(child: CursorBlock(color: activeSignal, size: 11.5)),
+            const SizedBox(width: AcpCardMetrics.leadingGap),
             Flexible(
               child: Text(
                 label,
