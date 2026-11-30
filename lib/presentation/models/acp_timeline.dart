@@ -112,10 +112,15 @@ final class AcpUserPromptEntry extends AcpTimelineEntry {
     required List<AcpPromptPart> parts,
     this.queued = false,
     this.localMessageId,
+    this.startedAt,
   }) : parts = List.unmodifiable(parts);
 
   /// Whether this prompt is waiting behind an active turn.
   final bool queued;
+
+  /// When this client sent the prompt or saw it arrive live; null for
+  /// history.
+  final DateTime? startedAt;
 
   /// Stable queue identifier for a prompt submitted from this device.
   final String? localMessageId;
@@ -124,7 +129,7 @@ final class AcpUserPromptEntry extends AcpTimelineEntry {
   final List<AcpPromptPart> parts;
 
   @override
-  List<Object?> get props => [id, parts, queued, localMessageId];
+  List<Object?> get props => [id, parts, queued, localMessageId, startedAt];
 }
 
 /// A chunk of assistant Markdown text.
@@ -137,10 +142,14 @@ final class AcpAssistantMessageEntry extends AcpTimelineEntry {
     this.status = AcpStreamStatus.complete,
     this.audio = const [],
     this.mcpUiAttachments = const [],
+    this.startedAt,
   });
 
   /// The raw Markdown produced by the assistant.
   final String markdown;
+
+  /// When the message started arriving live; null for history.
+  final DateTime? startedAt;
 
   /// Whether more Markdown is still streaming into this entry.
   final AcpStreamStatus status;
@@ -159,6 +168,7 @@ final class AcpAssistantMessageEntry extends AcpTimelineEntry {
     status,
     audio,
     mcpUiAttachments,
+    startedAt,
   ];
 }
 
@@ -173,10 +183,14 @@ final class AcpThoughtEntry extends AcpTimelineEntry {
     super.parentToolCallId,
     this.status = AcpStreamStatus.complete,
     this.title,
+    this.startedAt,
   });
 
   /// The reasoning content as Markdown.
   final String markdown;
+
+  /// When the thought started arriving live; null for history.
+  final DateTime? startedAt;
 
   /// Whether the thought is still streaming.
   final AcpStreamStatus status;
@@ -185,7 +199,14 @@ final class AcpThoughtEntry extends AcpTimelineEntry {
   final String? title;
 
   @override
-  List<Object?> get props => [id, parentToolCallId, markdown, status, title];
+  List<Object?> get props => [
+    id,
+    parentToolCallId,
+    markdown,
+    status,
+    title,
+    startedAt,
+  ];
 }
 
 /// A nested transcript emitted by a subagent launched from a tool call.

@@ -7,8 +7,10 @@ import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_json.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
@@ -22,7 +24,9 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 
 /// A small ACP agent: answers setup, records `session/fork` params, and
 /// pushes session updates on demand or while it answers `session/load`.
-class _Agent implements AcpTransport {
+/// Frames go out decoded, as a MonkeyMux bridge delivers them, so a test can
+/// mark one as replayed.
+class _Agent implements AcpDecodedTransport {
   _Agent({
     this.replayOnLoad = const <Map<String, Object?>>[],
     this.afterLoad = const <Map<String, Object?>>[],
@@ -30,10 +34,9 @@ class _Agent implements AcpTransport {
 
   final List<Map<String, Object?>> replayOnLoad;
 
-  /// Live updates sent right after the `session/load` response, in the same
-  /// transport read.
+  /// Live updates sent right after the `session/load` response.
   final List<Map<String, Object?>> afterLoad;
-  final _incoming = StreamController<List<int>>(sync: true);
+  final _frames = StreamController<AcpDecodedFrame>();
   Map<String, Object?>? initializeParams;
   final forkParams = <Map<String, Object?>>[];
 
@@ -43,7 +46,10 @@ class _Agent implements AcpTransport {
   bool closed = false;
 
   @override
-  Stream<List<int>> get incoming => _incoming.stream;
+  Stream<List<int>> get incoming => const Stream<List<int>>.empty();
+
+  @override
+  Stream<AcpDecodedFrame> get incomingFrames => _frames.stream;
 
   @override
   Future<void> write(List<int> bytes) async {
@@ -92,25 +98,38 @@ class _Agent implements AcpTransport {
     }
   }
 
-  void push(String sessionId, Map<String, Object?> update) => _push({
+  void push(
+    String sessionId,
+    Map<String, Object?> update, {
+    bool replayed = false,
+  }) => _push({
     'jsonrpc': '2.0',
     'method': 'session/update',
     'params': {'sessionId': sessionId, 'update': update},
-  });
+  }, replayed: replayed);
 
   void _reply(Object id, Object? result) =>
       _push({'jsonrpc': '2.0', 'id': id, 'result': result});
 
-  void _push(Map<String, Object?> message) {
+  void _push(Map<String, Object?> message, {bool replayed = false}) {
     if (closed) return;
-    _incoming.add(utf8.encode('${jsonEncode(message)}\n'));
+    final encoded = jsonEncode(message);
+    _frames.add(
+      AcpDecodedFrame(
+        message: AcpJson.immutableObject(
+          (jsonDecode(encoded)! as Map).cast<String, Object?>(),
+        ),
+        byteLength: utf8.encode(encoded).length,
+        isReplay: replayed,
+      ),
+    );
   }
 
   @override
   Future<void> close() async {
     if (closed) return;
     closed = true;
-    await _incoming.close();
+    await _frames.close();
   }
 }
 
@@ -244,13 +263,17 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
     late _Connector connector;
     late AcpSessionManager manager;
 
-    AcpSessionManager build(_Connector custom) {
+    AcpSessionManager build(
+      _Connector custom, {
+      DateTime Function() clock = DateTime.now,
+    }) {
       final built = AcpSessionManager(
         connector: custom,
         recentSessions: recentSessions,
         isProUnlocked: () => true,
         diagnostics: const NoopDiagnosticsLogger(),
         detachedTurnPollInterval: const Duration(milliseconds: 10),
+        clock: clock,
       );
       addTearDown(built.dispose);
       return built;
@@ -581,6 +604,80 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
       final cursors = manager.state.byKeyValue(key.value)!.timeline.cursors;
       expect(cursors.canFork('c1'), isFalse);
       expect(cursors['c1']!.anchor?.entityId, 'm1');
+    });
+
+    test('times live messages and leaves loaded history untimed', () async {
+      final time = DateTime(2026, 11, 29, 21, 42);
+      final replaying = _Connector(
+        () => _Agent(
+          replayOnLoad: [
+            {
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'old',
+              'content': {'type': 'text', 'text': 'From history'},
+            },
+          ],
+        ),
+      )..bridges.add('replay-bridge');
+      final timed = build(replaying, clock: () => time);
+      final launched = await timed.reconnectSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        bridgeId: 'replay-bridge',
+        acpSessionId: 'stored',
+        cwd: '/repo',
+      );
+      final key = (launched as AcpSessionLaunchStarted).key;
+      replaying.agents['replay-bridge']!.push(key.acpSessionId, {
+        'sessionUpdate': 'agent_message_chunk',
+        'messageId': 'new',
+        'content': {'type': 'text', 'text': 'Live reply'},
+      });
+      await _pump();
+
+      final messages = {
+        for (final entry
+            in timed.state
+                .byKeyValue(key.value)!
+                .timeline
+                .entries
+                .whereType<AcpMessageEntry>())
+          entry.messageId: entry.startedAt,
+      };
+      expect(messages, {'old': null, 'new': time});
+    });
+
+    test('leaves a bridge-replayed message untimed', () async {
+      final time = DateTime(2026, 11, 29, 21, 42);
+      final timed = build(connector, clock: () => time);
+      final result = await timed.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/repo',
+      );
+      final key = (result as AcpSessionLaunchStarted).key;
+      connector.agents[key.bridgeId]!
+        ..push(key.acpSessionId, {
+          'sessionUpdate': 'agent_message_chunk',
+          'messageId': 'replayed',
+          'content': {'type': 'text', 'text': 'Sent while away'},
+        }, replayed: true)
+        ..push(key.acpSessionId, {
+          'sessionUpdate': 'agent_message_chunk',
+          'messageId': 'live',
+          'content': {'type': 'text', 'text': 'Live reply'},
+        });
+      await _pump();
+      final messages = {
+        for (final entry
+            in timed.state
+                .byKeyValue(key.value)!
+                .timeline
+                .entries
+                .whereType<AcpMessageEntry>())
+          entry.messageId: entry.startedAt,
+      };
+      expect(messages, {'replayed': null, 'live': time});
     });
   });
 }

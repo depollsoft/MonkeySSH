@@ -467,6 +467,7 @@ AcpTimelineEntry? _mapMessage(
         parentToolCallId: entry.parentToolCallId,
         queued: entry.queued,
         localMessageId: entry.isLocalPrompt ? entry.messageId : null,
+        startedAt: entry.startedAt,
       );
     case d.AcpMessageRole.agent:
       final entryId = acpPresentationEntryId(entry);
@@ -490,6 +491,7 @@ AcpTimelineEntry? _mapMessage(
         status: status,
         audio: _audioFromContent(entry.content),
         mcpUiAttachments: mcpUiAttachments,
+        startedAt: entry.startedAt,
       );
     case d.AcpMessageRole.thought:
       return AcpThoughtEntry(
@@ -497,6 +499,7 @@ AcpTimelineEntry? _mapMessage(
         markdown: _markdownFromContent(entry.content),
         parentToolCallId: entry.parentToolCallId,
         status: status,
+        startedAt: entry.startedAt,
       );
   }
 }

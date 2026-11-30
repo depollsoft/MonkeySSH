@@ -146,6 +146,7 @@ final class AcpMessageEntry extends AcpTimelineEntry {
     this.parentToolCallId,
     this.queued = false,
     this.droppedSize = 0,
+    this.startedAt,
     List<AcpContentBlock> content = const <AcpContentBlock>[],
   }) : content = List<AcpContentBlock>.unmodifiable(content);
 
@@ -163,6 +164,10 @@ final class AcpMessageEntry extends AcpTimelineEntry {
 
   /// Whether this local user prompt is waiting behind an active turn.
   final bool queued;
+
+  /// When this client sent the prompt, or saw the message's first chunk
+  /// arrive live. Null for replayed or loaded history, which carries no time.
+  final DateTime? startedAt;
 
   /// Ordered content blocks accumulated for this message.
   final List<AcpContentBlock> content;
@@ -232,6 +237,7 @@ final class AcpMessageEntry extends AcpTimelineEntry {
       parentToolCallId: parentToolCallId,
       queued: queued,
       droppedSize: droppedSize,
+      startedAt: startedAt,
       content: merged == null
           ? [...content, block]
           : [...content.sublist(0, content.length - 1), merged],
@@ -262,6 +268,7 @@ final class AcpMessageEntry extends AcpTimelineEntry {
           parentToolCallId == other.parentToolCallId &&
           queued == other.queued &&
           droppedSize == other.droppedSize &&
+          startedAt == other.startedAt &&
           const ListEquality<AcpContentBlock>().equals(content, other.content);
 
   @override
@@ -272,6 +279,7 @@ final class AcpMessageEntry extends AcpTimelineEntry {
     parentToolCallId,
     queued,
     droppedSize,
+    startedAt,
     const ListEquality<AcpContentBlock>().hash(content),
   );
 }
@@ -1108,6 +1116,8 @@ class AcpTimelineBuilder {
         order: queued ? -1 : _nextOrder++,
         messageId: messageId,
         queued: queued,
+        // A prompt this client sends is always live.
+        startedAt: _clock(),
         content: content,
       ),
     );
@@ -1188,6 +1198,7 @@ class AcpTimelineBuilder {
         order: _nextOrder++,
         messageId: messageId,
         droppedSize: queued.droppedSize,
+        startedAt: queued.startedAt,
         content: queued.content,
       );
       _entries.add(sent);
@@ -1235,7 +1246,11 @@ class AcpTimelineBuilder {
   }) {
     switch (update) {
       case AcpContentChunkUpdate():
-        _applyContentChunk(update, childSessionId);
+        _applyContentChunk(
+          update,
+          childSessionId,
+          live: recordTimestamps ?? _recordTimestamps,
+        );
         _enforceLimits();
         return createSnapshot ? snapshot() : null;
       case AcpToolCallUpdate():
@@ -1463,7 +1478,11 @@ class AcpTimelineBuilder {
     );
   }
 
-  void _applyContentChunk(AcpContentChunkUpdate update, String? child) {
+  void _applyContentChunk(
+    AcpContentChunkUpdate update,
+    String? child, {
+    required bool live,
+  }) {
     final role = _roleFor(update.kind);
     if (role == null) return;
     final messageId = update.messageId;
@@ -1553,6 +1572,7 @@ class AcpTimelineBuilder {
         order: _nextOrder++,
         messageId: messageId,
         parentToolCallId: parentToolCallId,
+        startedAt: live ? _clock() : null,
         content: [block],
       ),
     );
@@ -1916,6 +1936,7 @@ class AcpTimelineBuilder {
       droppedSize:
           entry.droppedSize +
           math.max(0, acpContentSize(entry.content) - acpContentSize(content)),
+      startedAt: entry.startedAt,
       content: content,
     );
   }

@@ -77,7 +77,7 @@ import '../widgets/acp_composer.dart';
 import '../widgets/acp_config_option_controls.dart';
 import '../widgets/acp_connection_support.dart';
 import '../widgets/acp_elicitation_surface.dart';
-import '../widgets/acp_entry_fork_actions.dart';
+import '../widgets/acp_entry_actions.dart';
 import '../widgets/acp_inline_image.dart';
 import '../widgets/acp_markdown_paths.dart';
 import '../widgets/acp_mcp_app_actions.dart';
@@ -2081,8 +2081,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                           unread.earlierHistoryUnavailable,
                     ),
               unreadJumpSerial: _unread.jumpSerial,
-              forkActions: AcpEntryForkActions(
-                points: _forkPointsOf(session),
+              entryActions: AcpEntryActions(
+                forkPoints: _forkPointsOf(session),
+                onCopy: _copyToClipboard,
                 onFork: (point) => unawaited(_forkAt(point)),
               ),
             ),
