@@ -418,6 +418,24 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
       expect(reconnectedBridges(), ['a']);
     });
 
+    test(
+      'lets the manager ask again whether an attach is still wanted',
+      () async {
+        manager.remoteBridges = [_bridge('a')];
+        update([_nativeWindow(1, 'a')]);
+        await pumpEventQueue();
+        final stillWanted = manager.reconnectStillWanted.single!;
+        expect(stillWanted(), isTrue);
+
+        // The app went to the background while the attach waited its turn.
+        canPreload = false;
+        expect(stillWanted(), isFalse);
+        canPreload = true;
+        preloader.dispose();
+        expect(stillWanted(), isFalse);
+      },
+    );
+
     test('stops when disposed', () async {
       final opening = Completer<void>();
       foregroundOpen = () => opening.isCompleted ? null : opening.future;

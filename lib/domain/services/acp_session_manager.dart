@@ -406,6 +406,12 @@ class AcpSessionManager {
   /// running either way, and a preload never starts one for a window whose
   /// bridge has gone.
   ///
+  /// A background preload's [stillWanted], when given, is asked again once
+  /// the preload reaches the front of the lane; if it says no, the preload
+  /// returns [acpBackgroundReconnectPreempted] without attaching, so a
+  /// request queued before the app went to the background never connects
+  /// while it is there.
+  ///
   /// [chooseAuthentication] behaves as in [startNewSession]; background
   /// preloads omit it and keep failing with an authentication-required error.
   ///
@@ -428,6 +434,7 @@ class AcpSessionManager {
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
     bool takeOver = false,
+    bool Function()? stillWanted,
   }) {
     final bridge = AcpBridgeKey(host: AcpHostKey(hostId), bridgeId: bridgeId);
     final background = selectOnSuccess ? null : _BackgroundReconnect(bridge);
@@ -455,6 +462,7 @@ class AcpSessionManager {
         workspace: workspace,
         takeOver: takeOver,
         background: background,
+        stillWanted: stillWanted,
       ),
       background: background != null,
     );
@@ -480,6 +488,7 @@ class AcpSessionManager {
     required AcpSessionWorkspaceOptions? workspace,
     required bool takeOver,
     required _BackgroundReconnect? background,
+    bool Function()? stillWanted,
   }) async {
     final selectOnSuccess = background == null;
     if (selectOnSuccess) _telemetry.featureOpened();
@@ -500,6 +509,9 @@ class AcpSessionManager {
     AcpSessionLaunchFailed preemptedResult() =>
         AcpSessionLaunchFailed(key, background!.error);
     if (preempted()) return preemptedResult();
+    if (background != null && !(stillWanted?.call() ?? true)) {
+      return AcpSessionLaunchFailed(key, acpBackgroundReconnectPreempted);
+    }
     // Never undo a detach the user or the app lock asked for, even one that
     // ran while this reconnect waited in the lane.
     final detachReason = existing?.state.detachReason;
@@ -1263,6 +1275,7 @@ class AcpSessionManager {
   }) => _serialize(
     () => _requireController(key).detach(reason),
     supersedes: key.bridge,
+    supersedeReason: reason,
   );
 
   /// Explicitly stops the remote bridge for [key] and releases resources.
@@ -2483,15 +2496,14 @@ class AcpSessionManager {
     Future<T> Function() action, {
     bool background = false,
     AcpBridgeKey? supersedes,
+    AcpDetachReason supersedeReason = AcpDetachReason.user,
     AcpBridgeKey? adopts,
   }) {
     if (adopts != null) _adoptBackgroundReconnects(adopts);
     if (!background) {
       for (final reconnect in _backgroundReconnects.toList()) {
         reconnect.preempt(
-          supersede: reconnect.bridge == supersedes
-              ? AcpDetachReason.user
-              : null,
+          supersede: reconnect.bridge == supersedes ? supersedeReason : null,
         );
       }
     }
@@ -3629,7 +3641,9 @@ class _SessionController {
           caps.loadSession) {
         final historyLoad = Stopwatch()..start();
         final result = await _loadExistingSession(existingSessionId, workspace);
-        _needsInitialHistory = false;
+        // A load given up after its reply kept none of the replay, so the
+        // next attach loads it again.
+        _needsInitialHistory = _historyLoadAbandoned;
         if (result != null) {
           _clearHistoryUnavailableWarning();
           _applySetupResult(result);
@@ -3805,6 +3819,9 @@ class _SessionController {
       return null;
     } finally {
       await _drainHistoryReplayNotifications();
+      // The bridge counts what it delivered as received, so the next attach
+      // gets none of it again unless it loads the history.
+      if (!loaded) _needsInitialHistory = true;
       // Some live providers acknowledge load with only setup/usage. Keep
       // the conversation the bridge delivered in that case.
       if (loaded &&

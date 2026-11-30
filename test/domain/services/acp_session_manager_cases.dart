@@ -2744,6 +2744,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           AcpSessionManager target,
           AcpSessionKey key, {
           bool background = false,
+          bool Function()? stillWanted,
         }) => target.reconnectSession(
           hostId: key.hostId,
           providerId: key.providerId,
@@ -2751,6 +2752,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           acpSessionId: key.acpSessionId,
           cwd: '/repo',
           selectOnSuccess: !background,
+          stillWanted: stillWanted,
         );
 
         test('a user request closes a background history load', () async {
@@ -2987,6 +2989,80 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(restored.state.byKeyValue(first.value), isNull);
         });
 
+        test('a load given up after its reply is loaded again next time', () async {
+          isPro = true;
+          void Function()? afterLoadReply;
+          final custom = _FakeConnector(
+            serverFactory: (_, _) =>
+                _FakeAcpServer()..onLoadReplied = () => afterLoadReply?.call(),
+          );
+          final target = buildManagerWith(custom);
+          final first = await start(target);
+          await target.detachSession(
+            first,
+            reason: AcpDetachReason.connectionLost,
+          );
+          // The bridge skipped output, so this attach loads the history.
+          custom.skippedHistoricalReplay = true;
+          afterLoadReply = () {
+            afterLoadReply = null;
+            unawaited(target.detachSession(first));
+          };
+          expect(
+            await reconnect(target, first, background: true),
+            isSuperseded(),
+          );
+          expect(afterLoadReply, isNull);
+
+          // Nothing else asks for the history now, but the replay was dropped.
+          custom.skippedHistoricalReplay = false;
+          expect(
+            await reconnect(target, first),
+            isA<AcpSessionLaunchStarted>(),
+          );
+          expect(custom.servers[first.bridgeId]!.loadRequests, hasLength(1));
+        });
+
+        test('a background attach that is no longer wanted when its turn '
+            'comes does not connect', () async {
+          isPro = true;
+          final loadGate = Completer<void>();
+          addTearDown(() {
+            if (!loadGate.isCompleted) loadGate.complete();
+          });
+          final custom = _FakeConnector(
+            serverFactory: (_, bridgeId) => _FakeAcpServer(
+              loadResponseGate: bridgeId == 'bridge-2' ? loadGate.future : null,
+            ),
+          );
+          final original = buildManagerWith(custom);
+          final first = await start(original);
+          final second = await start(original);
+          await original.dispose();
+          final restored = buildManagerWith(custom);
+
+          // The user's open holds the lane while the attach waits behind it.
+          final opening = reconnect(restored, second);
+          await _pump();
+          var wanted = true;
+          final background = reconnect(
+            restored,
+            first,
+            background: true,
+            stillWanted: () => wanted,
+          );
+          await _pump();
+          wanted = false;
+          loadGate.complete();
+          expect(await opening, isA<AcpSessionLaunchStarted>());
+          expect(await background, isPreempted());
+          expect(
+            custom.connectionAcknowledgements[first.bridgeId],
+            hasLength(1),
+          );
+          expect(restored.state.byKeyValue(first.value), isNull);
+        });
+
         test('a request for the same window supersedes it', () async {
           isPro = true;
           final loadGate = Completer<void>();
@@ -3163,6 +3239,32 @@ void registerDomainServicesAcpSessionManagerTests() {
             throwsA(isA<AcpConnectionClosedException>()),
           );
           expect(connector.stoppedBridges, [first.bridgeId, second.bridgeId]);
+        });
+
+        test('a lost connection that supersedes a background attach leaves '
+            'it to reattach', () async {
+          isPro = true;
+          final loadGate = Completer<void>();
+          addTearDown(() {
+            if (!loadGate.isCompleted) loadGate.complete();
+          });
+          final (restored, _, first) = await restoredWithHeldLoad(loadGate);
+          final background = reconnect(restored, first, background: true);
+          await _pump();
+
+          await restored.detachSession(
+            first,
+            reason: AcpDetachReason.connectionLost,
+          );
+          expect(await background, isSuperseded());
+          final parked = restored.state.byKeyValue(first.value)!;
+          expect(parked.status, AcpConnectionStatus.detached);
+          expect(parked.detachReason, AcpDetachReason.connectionLost);
+          loadGate.complete();
+          expect(
+            await reconnect(restored, first, background: true),
+            isA<AcpSessionLaunchStarted>(),
+          );
         });
 
         test('a background reconnect leaves a session the user detached '

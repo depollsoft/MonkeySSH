@@ -282,7 +282,8 @@ class NativeAcpWindowPreloader {
         : tracked?.key.acpSessionId ?? recent?.acpSessionId;
     // The app may have locked or gone to the background during the lookups,
     // and the user may have opened or detached this window meanwhile.
-    if (!_canPreload(_connectionId!)) return false;
+    final connectionId = _connectionId!;
+    if (!_canPreload(connectionId)) return false;
     if (!_needsAttach(bridgeId, providerId)) {
       _handled.add(identity);
       return true;
@@ -309,6 +310,9 @@ class NativeAcpWindowPreloader {
         autoApprovePermissions: _autoApprovePermissions(),
         selectOnSuccess: false,
         knownRemoteBridge: bridge,
+        // Asked again once the lane is free: the app can go to the
+        // background while a user's request holds it.
+        stillWanted: () => _isCurrent(generation) && _canPreload(connectionId),
       );
     } on Object catch (error) {
       _diagnostics.debug(
