@@ -688,6 +688,11 @@ func TestConPtyCursorQueryIsAnsweredFromScreenModel(t *testing.T) {
 				[]byte("\x1b]7501;?\x1b\\"),
 			)) + "\x1b[5;10R",
 		},
+		{
+			name:   "after a read that ends inside a character",
+			chunks: []string{"\xc3", "\x9bc\x1b[5;10H" + cursorPositionQuery},
+			report: "\x1b[5;10R",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

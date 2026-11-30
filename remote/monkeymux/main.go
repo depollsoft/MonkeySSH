@@ -16047,7 +16047,10 @@ func (w *muxWindow) leadingCursorQueriesLocked(chunk []byte, extended bool, toGr
 			parser.observe(chunk[start : start+1])
 			start++
 		}
-		if !parser.isGround() || w.completesTerminalQueryLocked(chunk[:start]) {
+		// Completing a character ends no sequence.
+		if !parser.isGround() ||
+			(w.terminalOutputState != terminalOutputParserGround &&
+				w.completesTerminalQueryLocked(chunk[:start])) {
 			return nil
 		}
 	}
@@ -16097,6 +16100,8 @@ func (w *muxWindow) completesTerminalQueryLocked(rest []byte) bool {
 		}
 	}
 	sequence := append(append([]byte(nil), tail[start:]...), rest...)
+	// A query MonkeyMux answers itself counts too: its reply is queued after
+	// the chunk's cursor reports, which would overtake it.
 	_, isQuery, incomplete, recognized := terminalQuerySequenceAtWithUtf8Prefix(sequence, 0, 0)
 	return !recognized || incomplete || isQuery
 }
