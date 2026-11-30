@@ -235,6 +235,22 @@ void main() {
       expect(stopwatch.elapsed, lessThan(const Duration(milliseconds: 400)));
     });
 
+    test('a chunk just before the deadline does not extend it', () async {
+      final body = StreamController<List<int>>();
+      addTearDown(body.close);
+      Timer(const Duration(milliseconds: 40), () => body.add([1]));
+      final stopwatch = Stopwatch()..start();
+      expect(
+        await fetchWebImageBytes(
+          _image,
+          client: _stream(body.stream),
+          timeout: const Duration(milliseconds: 60),
+        ),
+        isNull,
+      );
+      expect(stopwatch.elapsed, lessThan(const Duration(milliseconds: 95)));
+    });
+
     test('gives up when the body stalls', () async {
       final body = StreamController<List<int>>();
       addTearDown(body.close);

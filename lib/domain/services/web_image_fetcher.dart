@@ -23,6 +23,9 @@ Future<Uint8List?> fetchWebImageBytes(
   }
   final ownedClient = client == null ? http.Client() : null;
   final activeClient = client ?? ownedClient!;
+  // One deadline covers the request and the whole body, so neither a slow
+  // answer nor a body that trickles in can hold a load slot past it.
+  final elapsed = Stopwatch()..start();
   try {
     final request = http.Request('GET', uri)
       ..headers['Accept'] = 'image/*,*/*;q=0.5';
@@ -42,20 +45,54 @@ Future<Uint8List?> fetchWebImageBytes(
     if (declaredLength != null && declaredLength > maxBytes) {
       return null;
     }
-    // A server that trickles bytes would reset a per-chunk timeout forever,
-    // so the whole body shares one deadline.
-    final elapsed = Stopwatch()..start();
-    final builder = BytesBuilder(copy: false);
-    await for (final chunk in response.stream.timeout(timeout)) {
-      builder.add(chunk);
-      if (builder.length > maxBytes || elapsed.elapsed > timeout) {
-        return null;
-      }
-    }
-    return builder.takeBytes();
+    return await _readBody(
+      response.stream,
+      maxBytes: maxBytes,
+      remaining: timeout - elapsed.elapsed,
+    );
   } on Exception {
     return null;
   } finally {
     ownedClient?.close();
   }
+}
+
+/// Collects [body], or null when it runs past [maxBytes] or [remaining].
+/// The subscription is cancelled as soon as either limit is hit.
+Future<Uint8List?> _readBody(
+  Stream<List<int>> body, {
+  required int maxBytes,
+  required Duration remaining,
+}) {
+  if (remaining <= Duration.zero) {
+    return Future.value();
+  }
+  final result = Completer<Uint8List?>();
+  final builder = BytesBuilder(copy: false);
+  late final StreamSubscription<List<int>> subscription;
+  Timer? deadline;
+  void finish(Uint8List? bytes) {
+    deadline?.cancel();
+    if (!result.isCompleted) {
+      result.complete(bytes);
+    }
+  }
+
+  subscription = body.listen(
+    (chunk) {
+      builder.add(chunk);
+      if (builder.length > maxBytes) {
+        unawaited(subscription.cancel());
+        finish(null);
+      }
+    },
+    onError: (Object _) => finish(null),
+    onDone: () => finish(builder.takeBytes()),
+    cancelOnError: true,
+  );
+  deadline = Timer(remaining, () {
+    unawaited(subscription.cancel());
+    finish(null);
+  });
+  return result.future;
 }

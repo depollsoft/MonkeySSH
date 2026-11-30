@@ -273,6 +273,27 @@ void main() {
       });
     }
 
+    test('keeps spaces and backslashes in a rooted file name', () {
+      expect(
+        resolveMarkdownRemotePath(
+          '/docs/two  spaces.md',
+          documentPath: _document,
+        ),
+        '/docs/two  spaces.md',
+      );
+      expect(
+        resolveMarkdownRemotePath(
+          r'/docs/back\slash.md',
+          documentPath: _document,
+        ),
+        r'/docs/back\slash.md',
+      );
+      expect(
+        resolveMarkdownRemotePath('/docs/../a.md', documentPath: _document),
+        '/a.md',
+      );
+    });
+
     test('resolves links and images from a Windows drive path', () {
       const document = 'C:/Users/demo/README.md';
       expect(

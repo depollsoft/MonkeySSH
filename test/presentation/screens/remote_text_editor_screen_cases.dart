@@ -961,6 +961,72 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         ),
       );
 
+      testWidgets(
+        'a save closes the editor, not a page a preview link opened',
+        (tester) async {
+          final controller = TextEditingController(text: '# Saved');
+          addTearDown(controller.dispose);
+          final navigatorKey = GlobalKey<NavigatorState>();
+          final saving = Completer<void>();
+          Object? editorResult;
+          await tester.pumpWidget(
+            MaterialApp(
+              navigatorKey: navigatorKey,
+              home: Builder(
+                builder: (context) => Scaffold(
+                  body: TextButton(
+                    onPressed: () async {
+                      editorResult = await Navigator.of(context).push<Object?>(
+                        MaterialPageRoute(
+                          builder: (context) =>
+                              buildRemoteTextEditorScreenForTesting(
+                                onSave: (_) => saving.future,
+                                fileName: 'README.md',
+                                controller: controller,
+                                previewBuilder: _previewText,
+                              ),
+                        ),
+                      );
+                    },
+                    child: const Text('open'),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.tap(find.text('open'));
+          await tester.pumpAndSettle();
+          await tester.enterText(find.byType(TextField), '# Edited');
+          await tester.pump();
+
+          await tester.tap(find.widgetWithText(TextButton, 'Save'));
+          await tester.pump();
+          // A link in the preview opens another page while the save runs.
+          unawaited(
+            navigatorKey.currentState!.push<void>(
+              MaterialPageRoute(
+                builder: (context) => const Scaffold(body: Text('linked page')),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          saving.complete();
+          await tester.pumpAndSettle();
+
+          expect(editorResult, isTrue);
+          expect(find.text('linked page'), findsOneWidget);
+          expect(
+            find.byType(RemoteTextEditorScreen, skipOffstage: false),
+            findsNothing,
+          );
+
+          navigatorKey.currentState!.pop();
+          await tester.pumpAndSettle();
+          expect(find.text('open'), findsOneWidget);
+        },
+      );
+
       testWidgets('shows the unsaved text in place of the source', (
         tester,
       ) async {

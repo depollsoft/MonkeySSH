@@ -487,8 +487,17 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
 
   void _popAfterSave(Object result) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && !_hasUnsavedChanges) {
-        Navigator.of(context).pop(result);
+      if (!mounted || _hasUnsavedChanges) {
+        return;
+      }
+      // A link in the preview can open a page above the editor while it
+      // saves; close the editor's own route, not whatever is on top.
+      final route = ModalRoute.of(context);
+      final navigator = Navigator.of(context);
+      if (route == null || route.isCurrent) {
+        navigator.pop(result);
+      } else {
+        navigator.removeRoute(route, result);
       }
     });
   }

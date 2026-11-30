@@ -176,7 +176,9 @@ String resolveMarkdownRemotePath(
   required String documentPath,
 }) {
   if (relativeOrAbsolute.startsWith('/')) {
-    return normalizeSftpAbsolutePath(relativeOrAbsolute) ?? relativeOrAbsolute;
+    // Collapses `.` and `..` only; a file name keeps its spaces and
+    // backslashes.
+    return joinRemotePath('/', relativeOrAbsolute);
   }
   return joinRemotePath(parentSftpPath(documentPath), relativeOrAbsolute);
 }
