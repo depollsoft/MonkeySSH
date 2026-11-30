@@ -1084,6 +1084,133 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(fork.key.acpSessionId, isNot(key.acpSessionId));
       });
 
+      group('no slow session work holds up another window', () {
+        Future<AcpSessionKey> started(AcpSessionManager target) async =>
+            ((await target.startNewSession(
+              hostId: 1,
+              providerId: AcpBuiltinProviderIds.copilotCli,
+              cwd: '/repo',
+            )) as AcpSessionLaunchStarted).key;
+
+        test('a stored session loading on a new bridge', () async {
+          isPro = true;
+          final loadGate = Completer<void>();
+          final slow = _FakeConnector(
+            serverFactory: (_, _) =>
+                _FakeAcpServer(loadResponseGate: loadGate.future),
+          );
+          final target = buildManagerWith(slow);
+          // Released before dispose, so a regression fails instead of hanging.
+          addTearDown(() => loadGate.isCompleted ? null : loadGate.complete());
+          final resuming = target.resumeProviderSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            acpSessionId: 'stored-1',
+            cwd: '/repo',
+          );
+          await waitFor(
+            () => slow.servers.values.any(
+              (server) => server.methods.contains('session/load'),
+            ),
+          );
+
+          await started(target).timeout(const Duration(seconds: 2));
+
+          loadGate.complete();
+          expect(await resuming, isA<AcpSessionLaunchStarted>());
+        });
+
+        test('a detached session reattaching in place', () async {
+          isPro = true;
+          final loadGate = Completer<void>();
+          var slowLoads = false;
+          final slow = _FakeConnector(
+            serverFactory: (_, _) => _FakeAcpServer(
+              supportsResume: false,
+              loadResponseGate: slowLoads ? loadGate.future : null,
+            ),
+          );
+          final target = buildManagerWith(slow);
+          addTearDown(() => loadGate.isCompleted ? null : loadGate.complete());
+          final detached = await started(target);
+          await target.detachSession(detached);
+          slowLoads = true;
+          final reattaching = target.reconnectSession(
+            hostId: 1,
+            providerId: detached.providerId,
+            bridgeId: detached.bridgeId,
+            acpSessionId: detached.acpSessionId,
+            cwd: '/repo',
+          );
+          await waitFor(
+            () => slow.servers[detached.bridgeId]!.methods.contains(
+              'session/load',
+            ),
+          );
+
+          await started(target).timeout(const Duration(seconds: 2));
+
+          loadGate.complete();
+          expect(await reattaching, isA<AcpSessionLaunchStarted>());
+        });
+
+        test('a bridge that is slow to start', () async {
+          isPro = true;
+          final startGate = Completer<void>();
+          final slow = _FakeConnector();
+          final target = buildManagerWith(slow);
+          addTearDown(
+            () => startGate.isCompleted ? null : startGate.complete(),
+          );
+          final detached = await started(target);
+          await target.detachSession(detached);
+          slow.startGate = startGate.future;
+          final starting = target.startNewSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            cwd: '/repo',
+          );
+          await _pump();
+
+          final reattached = await target
+              .reconnectSession(
+                hostId: 1,
+                providerId: detached.providerId,
+                bridgeId: detached.bridgeId,
+                acpSessionId: detached.acpSessionId,
+                cwd: '/repo',
+              )
+              .timeout(const Duration(seconds: 2));
+          expect(reattached, isA<AcpSessionLaunchStarted>());
+
+          startGate.complete();
+          expect(await starting, isA<AcpSessionLaunchStarted>());
+        });
+
+        test('while a launch is starting, its slot counts against the free '
+            'limit', () async {
+          final startGate = Completer<void>();
+          final slow = _FakeConnector()..startGate = startGate.future;
+          final target = buildManagerWith(slow);
+          final starting = target.startNewSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            cwd: '/repo',
+          );
+          await _pump();
+
+          final second = await target.startNewSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            cwd: '/repo',
+          );
+          expect(second, isA<AcpSessionLaunchBlocked>());
+
+          startGate.complete();
+          expect(await starting, isA<AcpSessionLaunchStarted>());
+        });
+      });
+
       test('disposing during setup fails the launch and stops its fresh '
           'bridge', () async {
         build();

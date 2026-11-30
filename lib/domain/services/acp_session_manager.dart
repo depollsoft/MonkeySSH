@@ -212,9 +212,16 @@ class AcpSessionManager {
       LinkedHashMap<String, String>();
   static const _maxSuccessorKeys = 32;
 
-  // New sessions whose setup runs outside the lifecycle queue, until it ends.
-  final Map<_SessionController, Future<void>> _setups =
-      <_SessionController, Future<void>>{};
+  // Session work running outside the lifecycle queue (agent setup, history
+  // loads, reattaches, forks), by bridge key. An operation on one of these
+  // bridges waits for it before entering the queue; nothing else does.
+  final Map<String, Set<Future<void>>> _bridgeWork =
+      <String, Set<Future<void>>>{};
+
+  // Concurrency slots taken by launches between their concurrency check and
+  // the moment their session is tracked.
+  final Set<String> _reservedSlots = <String>{};
+  var _nextReservation = 0;
   final StreamController<AcpSessionManagerState> _stateController =
       StreamController<AcpSessionManagerState>.broadcast();
 
@@ -338,69 +345,72 @@ class AcpSessionManager {
     AcpSessionWorkspaceOptions? workspace,
     ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
-    // A new session published early finishes setup outside the queue, so a
-    // launch or reconnect elsewhere does not wait for this agent to start.
-    Future<AcpSessionLaunchResult>? setup;
-    final staged = await _serialize(() async {
-      _telemetry.featureOpened();
-      final launch = await _resolveLaunch(
-        providerId,
-        launchCommandOverride: launchCommandOverride,
-      );
-      if (launch is _LaunchError) {
-        return AcpSessionLaunchFailed(null, launch.error);
-      }
-      final resolved = _withProviderLabel(
-        launch as _ResolvedLaunch,
-        providerLabelOverride,
-      );
-      // A home-folder agent starts new sessions in ~; a resumed session keeps
-      // the folder it was created in.
-      final workingDirectory = await _resolveWorkingDirectory(
-        hostId,
-        resolved.startsInHomeDirectory && existingSessionId == null ? '~' : cwd,
-      );
-      if (workingDirectory.error case final error?) {
-        return AcpSessionLaunchFailed(null, error);
-      }
-      final resolvedWorkspace = await _resolveWorkspace(
-        hostId,
-        cwd: workingDirectory.value!,
-        options: workspace,
-      );
-      if (resolvedWorkspace.error case final error?) {
-        return AcpSessionLaunchFailed(null, error);
-      }
+    if (_disposed) throw const AcpConnectionClosedException();
+    _telemetry.featureOpened();
+    // Resolving changes nothing here, so it happens outside the queue.
+    final launch = await _resolveLaunch(
+      providerId,
+      launchCommandOverride: launchCommandOverride,
+    );
+    if (launch is _LaunchError) {
+      return AcpSessionLaunchFailed(null, launch.error);
+    }
+    final resolved = _withProviderLabel(
+      launch as _ResolvedLaunch,
+      providerLabelOverride,
+    );
+    // A home-folder agent starts new sessions in ~; a resumed session keeps
+    // the folder it was created in.
+    final workingDirectory = await _resolveWorkingDirectory(
+      hostId,
+      resolved.startsInHomeDirectory && existingSessionId == null ? '~' : cwd,
+    );
+    if (workingDirectory.error case final error?) {
+      return AcpSessionLaunchFailed(null, error);
+    }
+    final resolvedWorkspace = await _resolveWorkspace(
+      hostId,
+      cwd: workingDirectory.value!,
+      options: workspace,
+    );
+    if (resolvedWorkspace.error case final error?) {
+      return AcpSessionLaunchFailed(null, error);
+    }
 
-      try {
-        await _stopAll(replace);
-      } on Object catch (error) {
-        return AcpSessionLaunchFailed(null, _mapBridgeError(error));
-      }
+    return _runOnBridges<AcpSessionLaunchResult>(
+      [for (final key in replace) key.bridge],
+      () async {
+        try {
+          await _stopAll(replace);
+        } on Object catch (error) {
+          return _Done(AcpSessionLaunchFailed(null, _mapBridgeError(error)));
+        }
 
-      final decision = _evaluate(
-        existingSessionId == null ? '\u0000new' : '\u0000resume',
-      );
-      if (decision is AcpConcurrencyRequiresChoice) {
-        return AcpSessionLaunchBlocked(decision);
-      }
+        final decision = _evaluate(
+          existingSessionId == null ? '\u0000new' : '\u0000resume',
+        );
+        if (decision is AcpConcurrencyRequiresChoice) {
+          return _Done(AcpSessionLaunchBlocked(decision));
+        }
 
-      return _startBridgeAndSession(
-        hostId: hostId,
-        launch: resolved,
-        cwd: workingDirectory.value!,
-        confirmInstall: confirmInstall,
-        chooseAuthentication: chooseAuthentication,
-        existingSessionId: existingSessionId,
-        autoApprovePermissions: autoApprovePermissions,
-        workspace: resolvedWorkspace.value!,
-        onSessionPublished: onSessionPublished,
-        releaseQueue: existingSessionId == null
-            ? (pending) => setup = pending
-            : null,
-      );
-    });
-    return setup ?? staged;
+        // The bridge start, the agent's setup and any history load run
+        // outside the queue, holding this slot until the session is tracked.
+        return _Continue(
+          _startBridgeAndSession(
+            hostId: hostId,
+            launch: resolved,
+            cwd: workingDirectory.value!,
+            confirmInstall: confirmInstall,
+            chooseAuthentication: chooseAuthentication,
+            existingSessionId: existingSessionId,
+            autoApprovePermissions: autoApprovePermissions,
+            workspace: resolvedWorkspace.value!,
+            onSessionPublished: onSessionPublished,
+            reservation: _reserveSlot(),
+          ),
+        );
+      },
+    );
   }
 
   /// Reconnects to an existing remote bridge and resumes/loads its ACP session.
@@ -431,9 +441,8 @@ class AcpSessionManager {
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
     bool takeOver = false,
-  }) => _serialize(() async {
-    // A new session still being set up on this bridge shares its attachment.
-    await _awaitBridgeSetups(hostId, bridgeId);
+  }) async {
+    if (_disposed) throw const AcpConnectionClosedException();
     if (selectOnSuccess) _telemetry.featureOpened();
     final key = AcpSessionKey.of(
       hostId: hostId,
@@ -441,12 +450,39 @@ class AcpSessionManager {
       bridgeId: bridgeId,
       acpSessionId: acpSessionId,
     );
-    final existing = _controllers[key.value];
-    if (existing != null && existing.state.isLive) {
-      if (selectOnSuccess) _select(key.value);
-      return AcpSessionLaunchStarted(key);
+    final snapshot = _controllers[key.value];
+    if (snapshot != null && snapshot.state.isLive) {
+      // Already attached, or still opening: nothing to resolve.
+      return _runOnBridges([key.bridge], () async {
+        final existing = _controllers[key.value];
+        if (existing != null && existing.state.isLive) {
+          if (selectOnSuccess) _select(key.value);
+          return _Done(AcpSessionLaunchStarted(key));
+        }
+        return _Continue(
+          reconnectSession(
+            hostId: hostId,
+            providerId: providerId,
+            bridgeId: bridgeId,
+            acpSessionId: acpSessionId,
+            cwd: cwd,
+            confirmInstall: confirmInstall,
+            chooseAuthentication: chooseAuthentication,
+            launchCommandOverride: launchCommandOverride,
+            providerLabelOverride: providerLabelOverride,
+            autoApprovePermissions: autoApprovePermissions,
+            selectOnSuccess: selectOnSuccess,
+            knownRemoteBridge: knownRemoteBridge,
+            replace: replace,
+            workspace: workspace,
+            takeOver: takeOver,
+          ),
+        );
+      });
     }
 
+    // Resolving and looking up the bridge change nothing here, so they
+    // happen outside the queue.
     final launch = await _resolveLaunch(
       providerId,
       launchCommandOverride: launchCommandOverride,
@@ -462,13 +498,13 @@ class AcpSessionManager {
       return AcpSessionLaunchFailed(key, launch.error);
     }
     final deferredLaunchError = launch is _LaunchError ? launch.error : null;
-    var resolved = launch is _ResolvedLaunch
+    final resolvedLaunch = launch is _ResolvedLaunch
         ? _withProviderLabel(launch, providerLabelOverride)
         : _ResolvedLaunch(
             providerId: providerId,
             label:
                 providerLabelOverride ??
-                existing?._providerLabel ??
+                snapshot?._providerLabel ??
                 'Coding agent',
             argv: const <String>[],
           );
@@ -486,7 +522,7 @@ class AcpSessionManager {
       cwd: resolvedCwd,
       options:
           workspace ??
-          existing?._workspace.options ??
+          snapshot?._workspace.options ??
           await _recentWorkspaceFor(key),
       trustAbsolute: true,
     );
@@ -496,26 +532,21 @@ class AcpSessionManager {
     final reconnectWorkspace = resolvedWorkspace.value!;
 
     MonkeyMuxAcpBridgeMetadata? remoteBridge;
-    var bridgeLookedUp = false;
-    Future<AcpSessionLaunchFailed?> lookUpBridge() async {
-      bridgeLookedUp = true;
-      if (knownRemoteBridge?.id == bridgeId) {
-        remoteBridge = knownRemoteBridge;
-        return null;
-      }
-      final List<MonkeyMuxAcpBridgeMetadata> remoteBridges;
+    AcpSessionLaunchFailed? lookupFailure;
+    if (knownRemoteBridge?.id == bridgeId) {
+      remoteBridge = knownRemoteBridge;
+    } else {
       try {
-        remoteBridges = await _connector.listBridges(
+        final remoteBridges = await _connector.listBridges(
           hostId,
           confirmInstall: confirmInstall,
         );
+        remoteBridge = remoteBridges.firstWhereOrNull(
+          (bridge) => bridge.id == bridgeId,
+        );
       } on Object catch (error) {
-        return AcpSessionLaunchFailed(key, _mapBridgeError(error));
+        lookupFailure = AcpSessionLaunchFailed(key, _mapBridgeError(error));
       }
-      remoteBridge = remoteBridges.firstWhereOrNull(
-        (bridge) => bridge.id == bridgeId,
-      );
-      return null;
     }
 
     bool bridgeCanResume() {
@@ -534,7 +565,7 @@ class AcpSessionManager {
     if (deferredLaunchError != null) {
       // This custom agent cannot start a new process, so its bridge must
       // still be running. Find out before ending the sessions in [replace].
-      if (await lookUpBridge() case final failure?) return failure;
+      if (lookupFailure != null) return lookupFailure;
       if (!bridgeCanResume()) {
         return AcpSessionLaunchFailed(
           key,
@@ -543,144 +574,175 @@ class AcpSessionManager {
       }
     }
 
-    try {
-      await _stopAll(replace);
-    } on Object catch (error) {
-      return AcpSessionLaunchFailed(key, _mapBridgeError(error));
-    }
-
-    final decision = _evaluate(key.value);
-    if (decision is AcpConcurrencyRequiresChoice) {
-      return AcpSessionLaunchBlocked(decision);
-    }
-
-    if (!bridgeLookedUp) {
-      if (await lookUpBridge() case final failure?) return failure;
-    }
-    if (!bridgeCanResume()) {
-      if (!selectOnSuccess) {
-        return AcpSessionLaunchFailed(key, bridgeExpired);
-      }
-      if (deferredLaunchError != null) {
-        return AcpSessionLaunchFailed(key, deferredLaunchError);
-      }
-      if (existing != null) {
-        _controllers.remove(key.value);
-        await existing.disposeLocal();
-        _emit();
-      }
-      _diagnostics.info(
-        'acp.manager',
-        'resume_bridge_recreated',
-        fields: {'hostId': hostId, 'bridgeId': bridgeId},
-      );
-      final restarted = await _startBridgeAndSession(
-        hostId: hostId,
-        launch: resolved,
-        cwd: resolvedCwd,
-        confirmInstall: confirmInstall,
-        chooseAuthentication: chooseAuthentication,
-        existingSessionId: acpSessionId,
-        autoApprovePermissions: autoApprovePermissions,
-        workspace: reconnectWorkspace,
-      );
-      if (restarted is AcpSessionLaunchStarted) {
-        await _recentSessions.remove(key);
-      }
-      return restarted;
-    }
-
-    final liveBridge = remoteBridge!;
-    if (deferredLaunchError != null && existing == null) {
-      // Show the label the running agent was started with.
-      final bridgeLabel = liveBridge.provider.trim();
-      if (providerLabelOverride == null && bridgeLabel.isNotEmpty) {
-        resolved = _ResolvedLaunch(
-          providerId: providerId,
-          label: bridgeLabel,
-          argv: const <String>[],
-        );
-      }
-    }
-
-    final heldElsewhere = existing?.isHeldElsewhere ?? false;
-    final holder = liveBridge.writer;
-    if (existing != null &&
-        heldElsewhere &&
-        !takeOver &&
-        holder != null &&
-        !holder.stale &&
-        _liveAttachment(key.bridge) == null) {
-      // Still held by a live device: keep the frozen view, with its
-      // transcript and whether this device lost the chat, and refresh only
-      // who holds it. When a sibling session here already took the input
-      // back, this one reopens on that attachment instead.
-      existing.refreshRemoteWriter(holder);
-      if (selectOnSuccess) {
-        _select(key.value);
-      } else {
-        _emit();
-      }
-      return AcpSessionLaunchStarted(key);
-    }
-
-    // Re-attach an existing (detached) controller in place when possible.
-    if (existing != null && !heldElsewhere) {
-      // Re-send this workspace on the reattached session's load/resume.
-      existing
-        ..updateWorkingDirectory(resolvedCwd)
-        .._workspace = reconnectWorkspace;
-      try {
-        await existing.reconnect(
-          remoteBridge: liveBridge,
-          chooseAuthentication: chooseAuthentication,
-        );
-      } on _LaunchException catch (error) {
-        // Another device took the input while this one was detached: the
-        // session stays open read-only, offering to take it back.
-        if (!existing.isHeldElsewhere) {
-          _emit();
-          return AcpSessionLaunchFailed(
-            error.key ?? key,
-            error.error,
-            terminalAuthentication: error.terminalAuthentication,
-          );
+    return _runOnBridges(
+      [key.bridge, for (final other in replace) other.bridge],
+      () async {
+        // Another operation may have opened or closed it meanwhile.
+        final existing = _controllers[key.value];
+        if (existing != null && existing.state.isLive) {
+          if (selectOnSuccess) _select(key.value);
+          return _Done(AcpSessionLaunchStarted(key));
         }
-        // Publish the read-only state that history-replay holding deferred.
-        existing._commitPublishedState();
-      }
-      if (selectOnSuccess) {
-        _select(key.value);
-      } else {
-        _emit();
-      }
-      if (selectOnSuccess && !existing.isHeldElsewhere) {
-        await _recordRecent(existing.state);
-      }
-      return AcpSessionLaunchStarted(key);
-    }
 
-    // Another device held the input. Open afresh like any device joining a
-    // live bridge: its pending requests replay to the new attachment, and the
-    // history the frozen view is missing reloads. The frozen view stays until
-    // the new attach is ready, and comes back if it fails or finds the input
-    // still held.
-    return _attachAndOpen(
-      hostId: hostId,
-      launch: resolved,
-      bridgeId: bridgeId,
-      cwd: resolvedCwd,
-      existingSessionId: acpSessionId,
-      confirmInstall: null,
-      chooseAuthentication: chooseAuthentication,
-      autoApprovePermissions: autoApprovePermissions,
-      workspace: reconnectWorkspace,
-      liveBridge: liveBridge,
-      selectOnSuccess: selectOnSuccess,
-      takeOver: takeOver,
-      replacing: heldElsewhere ? existing : null,
+        try {
+          await _stopAll(replace);
+        } on Object catch (error) {
+          return _Done(AcpSessionLaunchFailed(key, _mapBridgeError(error)));
+        }
+
+        final decision = _evaluate(key.value);
+        if (decision is AcpConcurrencyRequiresChoice) {
+          return _Done(AcpSessionLaunchBlocked(decision));
+        }
+
+        if (lookupFailure != null) return _Done(lookupFailure);
+        if (!bridgeCanResume()) {
+          if (!selectOnSuccess) {
+            return _Done(AcpSessionLaunchFailed(key, bridgeExpired));
+          }
+          if (deferredLaunchError != null) {
+            return _Done(AcpSessionLaunchFailed(key, deferredLaunchError));
+          }
+          if (existing != null) {
+            _controllers.remove(key.value);
+            _emit();
+          }
+          _diagnostics.info(
+            'acp.manager',
+            'resume_bridge_recreated',
+            fields: {'hostId': hostId, 'bridgeId': bridgeId},
+          );
+          // The new bridge and its history load run outside the queue,
+          // holding this session's slot until the new one is tracked.
+          final reservation = _reserveSlot();
+          final pending = () async {
+            await existing?.disposeLocal();
+            final restarted = await _startBridgeAndSession(
+              hostId: hostId,
+              launch: resolvedLaunch,
+              cwd: resolvedCwd,
+              confirmInstall: confirmInstall,
+              chooseAuthentication: chooseAuthentication,
+              existingSessionId: acpSessionId,
+              autoApprovePermissions: autoApprovePermissions,
+              workspace: reconnectWorkspace,
+              reservation: reservation,
+            );
+            if (restarted is AcpSessionLaunchStarted) {
+              await _recentSessions.remove(key);
+            }
+            return restarted;
+          }();
+          _trackBridgeWork(key.bridge, pending);
+          return _Continue(pending);
+        }
+
+        final liveBridge = remoteBridge!;
+        var resolved = resolvedLaunch;
+        if (deferredLaunchError != null && existing == null) {
+          // Show the label the running agent was started with.
+          final bridgeLabel = liveBridge.provider.trim();
+          if (providerLabelOverride == null && bridgeLabel.isNotEmpty) {
+            resolved = _ResolvedLaunch(
+              providerId: providerId,
+              label: bridgeLabel,
+              argv: const <String>[],
+            );
+          }
+        }
+
+        final heldElsewhere = existing?.isHeldElsewhere ?? false;
+        final holder = liveBridge.writer;
+        if (existing != null &&
+            heldElsewhere &&
+            !takeOver &&
+            holder != null &&
+            !holder.stale &&
+            _liveAttachment(key.bridge) == null) {
+          // Still held by a live device: keep the frozen view, with its
+          // transcript and whether this device lost the chat, and refresh
+          // only who holds it. When a sibling session here already took the
+          // input back, this one reopens on that attachment instead.
+          existing.refreshRemoteWriter(holder);
+          if (selectOnSuccess) {
+            _select(key.value);
+          } else {
+            _emit();
+          }
+          return _Done(AcpSessionLaunchStarted(key));
+        }
+
+        // Re-attach an existing (detached) controller in place when
+        // possible. Its history load runs outside the queue.
+        if (existing != null && !heldElsewhere) {
+          final selectedBefore = _selectedKeyValue;
+          final pending = () async {
+            // Re-send this workspace on the reattached session's load/resume.
+            existing
+              ..updateWorkingDirectory(resolvedCwd)
+              .._workspace = reconnectWorkspace;
+            try {
+              await existing.reconnect(
+                remoteBridge: liveBridge,
+                chooseAuthentication: chooseAuthentication,
+              );
+            } on _LaunchException catch (error) {
+              // Another device took the input while this one was detached:
+              // the session stays open read-only, offering to take it back.
+              if (!existing.isHeldElsewhere) {
+                _emit();
+                return AcpSessionLaunchFailed(
+                  error.key ?? key,
+                  error.error,
+                  terminalAuthentication: error.terminalAuthentication,
+                );
+              }
+              // Publish the read-only state that history-replay holding
+              // deferred.
+              existing._commitPublishedState();
+            }
+            // A session selected while this one reattached stays selected.
+            if (selectOnSuccess &&
+                (_selectedKeyValue == selectedBefore ||
+                    _selectedKeyValue == null)) {
+              _select(key.value);
+            } else {
+              _emit();
+            }
+            if (selectOnSuccess && !existing.isHeldElsewhere) {
+              await _recordRecent(existing.state);
+            }
+            return AcpSessionLaunchStarted(key);
+          }();
+          _trackBridgeWork(key.bridge, pending);
+          return _Continue(pending);
+        }
+
+        // Another device held the input. Open afresh like any device joining
+        // a live bridge: its pending requests replay to the new attachment,
+        // and the history the frozen view is missing reloads. The frozen view
+        // stays until the new attach is ready, and comes back if it fails or
+        // finds the input still held.
+        return _Continue(
+          _attachAndOpen(
+            hostId: hostId,
+            launch: resolved,
+            bridgeId: bridgeId,
+            cwd: resolvedCwd,
+            existingSessionId: acpSessionId,
+            confirmInstall: null,
+            chooseAuthentication: chooseAuthentication,
+            autoApprovePermissions: autoApprovePermissions,
+            workspace: reconnectWorkspace,
+            liveBridge: liveBridge,
+            selectOnSuccess: selectOnSuccess,
+            takeOver: takeOver,
+            replacing: heldElsewhere ? existing : null,
+          ),
+        );
+      },
     );
-  });
+  }
 
   /// Refreshes who holds [key]'s input while this device shows it read-only.
   ///
@@ -1092,23 +1154,24 @@ class AcpSessionManager {
   /// agent that refused the session may keep the credentials it started
   /// with, and reattaching would reach that same process. Best effort; a
   /// bridge that is already gone needs nothing.
-  Future<void> stopUnusedBridge(AcpSessionKey key) => _serialize(() async {
-    await _awaitSetups([key]);
-    final inUse = _controllers.values.any(
-      (controller) =>
-          controller.bridgeKey == key.bridge && controller.state.isLive,
-    );
-    if (inUse) return;
-    try {
-      await _connector.stopBridge(key.hostId, key.bridgeId);
-    } on Object catch (error) {
-      _diagnostics.warning(
-        'acp.manager',
-        'sign_in_bridge_stop_failed',
-        fields: {'hostId': key.hostId, 'errorType': error.runtimeType},
-      );
-    }
-  });
+  Future<void> stopUnusedBridge(AcpSessionKey key) =>
+      _runOnBridges<void>([key.bridge], () async {
+        final inUse = _controllers.values.any(
+          (controller) =>
+              controller.bridgeKey == key.bridge && controller.state.isLive,
+        );
+        if (inUse) return const _Done(null);
+        try {
+          await _connector.stopBridge(key.hostId, key.bridgeId);
+        } on Object catch (error) {
+          _diagnostics.warning(
+            'acp.manager',
+            'sign_in_bridge_stop_failed',
+            fields: {'hostId': key.hostId, 'errorType': error.runtimeType},
+          );
+        }
+        return const _Done(null);
+      });
 
   /// Restarts [key]'s agent after a `terminal` sign-in finished outside the
   /// ACP connection.
@@ -1121,15 +1184,18 @@ class AcpSessionManager {
   /// bridge, stopping it would end that session too, so the session is only
   /// marked signed in.
   Future<AcpSessionLaunchResult> restartAfterSignIn(AcpSessionKey key) =>
-      _serialize(() async {
-        await _awaitSetups([key]);
-        return _restartAfterSignIn(_currentKey(key));
-      });
+      _runOnBridges(
+        [key.bridge],
+        // The session may have been named while its setup was awaited.
+        () => _restartAfterSignIn(_currentKey(key)),
+      );
 
-  Future<AcpSessionLaunchResult> _restartAfterSignIn(AcpSessionKey key) async {
+  Future<_LaneStep<AcpSessionLaunchResult>> _restartAfterSignIn(
+    AcpSessionKey key,
+  ) async {
     final controller = _controllers[key.value];
     if (controller == null) {
-      return AcpSessionLaunchFailed(key, _untrackedSessionError);
+      return _Done(AcpSessionLaunchFailed(key, _untrackedSessionError));
     }
     final shared = _controllers.values.any(
       (other) => !identical(other, controller) && other.bridgeKey == key.bridge,
@@ -1148,7 +1214,7 @@ class AcpSessionManager {
     }
     if (shared || launch == null || launch.argv.isEmpty) {
       controller.clearAuthenticationRequired();
-      return AcpSessionLaunchStarted(key);
+      return _Done(AcpSessionLaunchStarted(key));
     }
     final cwd = controller._cwd;
     final workspace = controller._workspace;
@@ -1156,26 +1222,34 @@ class AcpSessionManager {
     try {
       await _stopAll([key]);
     } on Object catch (error) {
-      return AcpSessionLaunchFailed(key, _mapBridgeError(error));
+      return _Done(AcpSessionLaunchFailed(key, _mapBridgeError(error)));
     }
     _diagnostics.info(
       'acp.manager',
       'restart_after_sign_in',
       fields: {'hostId': key.hostId},
     );
-    final restarted = await _startBridgeAndSession(
-      hostId: key.hostId,
-      launch: launch,
-      cwd: cwd,
-      confirmInstall: null,
-      existingSessionId: key.acpSessionId,
-      autoApprovePermissions: autoApprove,
-      workspace: workspace,
-    );
-    if (restarted is AcpSessionLaunchStarted) {
-      await _recentSessions.remove(key);
-    }
-    return restarted;
+    // The stopped session's slot passes to the restarted one.
+    final reservation = _reserveSlot();
+    final restart = launch;
+    final pending = () async {
+      final restarted = await _startBridgeAndSession(
+        hostId: key.hostId,
+        launch: restart,
+        cwd: cwd,
+        confirmInstall: null,
+        existingSessionId: key.acpSessionId,
+        autoApprovePermissions: autoApprove,
+        workspace: workspace,
+        reservation: reservation,
+      );
+      if (restarted is AcpSessionLaunchStarted) {
+        await _recentSessions.remove(key);
+      }
+      return restarted;
+    }();
+    _trackBridgeWork(key.bridge, pending);
+    return _Continue(pending);
   }
 
   /// Ends the agent's signed-in state through [key] when the agent advertises
@@ -1191,14 +1265,18 @@ class AcpSessionManager {
   }
 
   /// Detaches locally from [key] while leaving the remote bridge running.
-  Future<void> detachSession(AcpSessionKey key) => _serialize(() async {
-    await _awaitSetups([key]);
-    return _requireController(key).detach();
-  });
+  Future<void> detachSession(AcpSessionKey key) =>
+      _runOnBridges<void>([key.bridge], () async {
+        await _requireController(key).detach();
+        return const _Done(null);
+      });
 
   /// Explicitly stops the remote bridge for [key] and releases resources.
   Future<void> stopSession(AcpSessionKey key) =>
-      _serialize(() => _stopAll([key]));
+      _runOnBridges<void>([key.bridge], () async {
+        await _stopAll([key]);
+        return const _Done(null);
+      });
 
   /// Releases every local session owned by a MonkeyMux window that is about to
   /// be closed. The mux close command owns remote bridge termination; tearing
@@ -1207,40 +1285,45 @@ class AcpSessionManager {
   Future<void> releaseSessionsForClosingMuxWindow({
     required int hostId,
     required String bridgeId,
-  }) => _serialize(() async {
-    await _awaitBridgeSetups(hostId, bridgeId);
-    final keys = _controllers.values
-        .where(
-          (controller) =>
-              controller.state.key.hostId == hostId &&
-              controller.state.key.bridgeId == bridgeId,
-        )
-        .map((controller) => controller.state.key)
-        .toList(growable: false);
-    return _stopAll(keys, stopRemoteBridges: false);
-  });
+  }) => _runOnBridges<void>(
+    [AcpBridgeKey(host: AcpHostKey(hostId), bridgeId: bridgeId)],
+    () async {
+      final keys = _controllers.values
+          .where(
+            (controller) =>
+                controller.state.key.hostId == hostId &&
+                controller.state.key.bridgeId == bridgeId,
+          )
+          .map((controller) => controller.state.key)
+          .toList(growable: false);
+      await _stopAll(keys, stopRemoteBridges: false);
+      return const _Done(null);
+    },
+  );
 
   /// Closes the ACP session on the agent (when supported) and stops the bridge.
-  Future<void> closeSession(AcpSessionKey key) => _serialize(() async {
-    await _awaitSetups([key]);
-    final controller = _controllerFor(key);
-    if (controller == null) return;
-    await controller.closeRemoteSession();
-    await _stopAll([controller.state.key]);
-  });
+  Future<void> closeSession(AcpSessionKey key) =>
+      _runOnBridges<void>([key.bridge], () async {
+        final controller = _controllerFor(key);
+        if (controller == null) return const _Done(null);
+        await controller.closeRemoteSession();
+        await _stopAll([controller.state.key]);
+        return const _Done(null);
+      });
 
   /// Deletes the stored ACP session (when supported), stops the bridge, and
   /// removes the recent-session reference.
-  Future<void> deleteSession(AcpSessionKey key) => _serialize(() async {
-    await _awaitSetups([key]);
-    final current = _currentKey(key);
-    final controller = _controllers[current.value];
-    if (controller != null) {
-      await controller.deleteRemoteSession();
-    }
-    await _stopAll([current]);
-    await _recentSessions.remove(current);
-  });
+  Future<void> deleteSession(AcpSessionKey key) =>
+      _runOnBridges<void>([key.bridge], () async {
+        final current = _currentKey(key);
+        final controller = _controllers[current.value];
+        if (controller != null) {
+          await controller.deleteRemoteSession();
+        }
+        await _stopAll([current]);
+        await _recentSessions.remove(current);
+        return const _Done(null);
+      });
 
   /// Forks [key] into a new ACP session on the same bridge, when supported.
   ///
@@ -1250,26 +1333,41 @@ class AcpSessionManager {
   Future<AcpSessionLaunchResult> forkSession(
     AcpSessionKey key, {
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
-  }) => _serialize(() async {
-    await _awaitSetups([key]);
-    // The session may have been named while its setup was awaited.
-    final controller = _controllerFor(key);
-    if (controller == null) {
-      return AcpSessionLaunchFailed(
-        key,
-        const AcpSessionError(
-          kind: AcpSessionErrorKind.unknown,
-          message: 'Session is not tracked.',
-        ),
-      );
-    }
-    if (replace.isNotEmpty) await _stopAll(replace);
-    final decision = _evaluate('\u0000fork');
-    if (decision is AcpConcurrencyRequiresChoice) {
-      return AcpSessionLaunchBlocked(decision);
-    }
-    return controller.fork();
-  });
+  }) => _runOnBridges(
+    [key.bridge, for (final other in replace) other.bridge],
+    () async {
+      // The session may have been named while its setup was awaited.
+      final controller = _controllerFor(key);
+      if (controller == null) {
+        return _Done(
+          AcpSessionLaunchFailed(
+            key,
+            const AcpSessionError(
+              kind: AcpSessionErrorKind.unknown,
+              message: 'Session is not tracked.',
+            ),
+          ),
+        );
+      }
+      if (replace.isNotEmpty) await _stopAll(replace);
+      final decision = _evaluate('\u0000fork');
+      if (decision is AcpConcurrencyRequiresChoice) {
+        return _Done(AcpSessionLaunchBlocked(decision));
+      }
+      // The fork's setup runs outside the queue, holding its slot until the
+      // forked session is tracked.
+      final reservation = _reserveSlot();
+      final pending = () async {
+        try {
+          return await controller.fork();
+        } finally {
+          reservation.release();
+        }
+      }();
+      _trackBridgeWork(controller.bridgeKey, pending);
+      return _Continue(pending);
+    },
+  );
 
   /// Lists stored sessions that [key]'s running agent reports, newest first.
   ///
@@ -1338,19 +1436,19 @@ class AcpSessionManager {
     String? cwd,
     List<String>? additionalDirectories,
     String? title,
-  }) => _serialize(() async {
-    await _awaitSetups([key]);
+  }) => _runOnBridges(
+    [key.bridge],
     // The session may have been named while its setup was awaited.
-    return _resumeSessionInPlace(
+    () => _resumeSessionInPlace(
       _currentKey(key),
       acpSessionId: acpSessionId,
       cwd: cwd,
       additionalDirectories: additionalDirectories,
       title: title,
-    );
-  });
+    ),
+  );
 
-  Future<AcpSessionLaunchResult> _resumeSessionInPlace(
+  Future<_LaneStep<AcpSessionLaunchResult>> _resumeSessionInPlace(
     AcpSessionKey key, {
     required String acpSessionId,
     String? cwd,
@@ -1359,9 +1457,11 @@ class AcpSessionManager {
   }) async {
     final current = _controllers[key.value];
     if (current == null) {
-      return AcpSessionLaunchFailed(key, _untrackedSessionError);
+      return _Done(AcpSessionLaunchFailed(key, _untrackedSessionError));
     }
-    if (acpSessionId == key.acpSessionId) return AcpSessionLaunchStarted(key);
+    if (acpSessionId == key.acpSessionId) {
+      return _Done(AcpSessionLaunchStarted(key));
+    }
     final alreadyOpen = _controllers.values
         .where(
           (other) =>
@@ -1374,13 +1474,17 @@ class AcpSessionManager {
         .firstOrNull;
     if (alreadyOpen != null) {
       _select(alreadyOpen.state.key.value);
-      return AcpSessionLaunchStarted(alreadyOpen.state.key);
+      return _Done(AcpSessionLaunchStarted(alreadyOpen.state.key));
     }
-    AcpSessionLaunchFailed refuse(AcpSessionErrorKind kind, String message) =>
-        AcpSessionLaunchFailed(
-          key,
-          AcpSessionError(kind: kind, message: message),
-        );
+    _Done<AcpSessionLaunchResult> refuse(
+      AcpSessionErrorKind kind,
+      String message,
+    ) => _Done(
+      AcpSessionLaunchFailed(
+        key,
+        AcpSessionError(kind: kind, message: message),
+      ),
+    );
 
     final state = current.state;
     if (!state.isLive ||
@@ -1411,89 +1515,95 @@ class AcpSessionManager {
     // go through the lifecycle queue, so one sent during the awaits below
     // would start a turn the handoff then cuts off.
     current._replacementSessionId = acpSessionId;
-    AcpSessionLaunchResult result;
-    try {
-      final workingDirectory = await _resolveWorkingDirectory(
-        key.hostId,
-        cwd == null || cwd.trim().isEmpty ? state.cwd : cwd,
-      );
-      if (workingDirectory.error case final error?) {
-        return AcpSessionLaunchFailed(key, error);
-      }
-      final workspace = await _resolveWorkspace(
-        key.hostId,
-        cwd: workingDirectory.value!,
-        options: AcpSessionWorkspaceOptions(
-          mcpServerIds: current._workspace.mcpServerIds,
-          additionalDirectories:
-              additionalDirectories ?? current._workspace.additionalDirectories,
-        ),
-      );
-      if (workspace.error case final error?) {
-        return AcpSessionLaunchFailed(key, error);
-      }
-      if (!identical(_controllers[key.value], current)) {
-        return AcpSessionLaunchFailed(key, _untrackedSessionError);
-      }
+    // The load runs outside the queue; operations on this bridge wait for it.
+    final pending = () async {
+      AcpSessionLaunchResult result;
+      try {
+        final workingDirectory = await _resolveWorkingDirectory(
+          key.hostId,
+          cwd == null || cwd.trim().isEmpty ? state.cwd : cwd,
+        );
+        if (workingDirectory.error case final error?) {
+          return AcpSessionLaunchFailed(key, error);
+        }
+        final workspace = await _resolveWorkspace(
+          key.hostId,
+          cwd: workingDirectory.value!,
+          options: AcpSessionWorkspaceOptions(
+            mcpServerIds: current._workspace.mcpServerIds,
+            additionalDirectories:
+                additionalDirectories ??
+                current._workspace.additionalDirectories,
+          ),
+        );
+        if (workspace.error case final error?) {
+          return AcpSessionLaunchFailed(key, error);
+        }
+        if (!identical(_controllers[key.value], current)) {
+          return AcpSessionLaunchFailed(key, _untrackedSessionError);
+        }
 
-      result = await _attachAndOpen(
-        hostId: key.hostId,
-        launch: _ResolvedLaunch(
-          providerId: key.providerId,
-          label: current._providerLabel,
-          argv: current._launchArgv,
-        ),
-        bridgeId: key.bridgeId,
-        cwd: workingDirectory.value!,
-        existingSessionId: acpSessionId,
-        confirmInstall: null,
-        autoApprovePermissions: current._autoApprovePermissions,
-        workspace: workspace.value!,
-        replacing: current,
-        loadStoredSession: true,
-      );
-    } finally {
-      // After a failed load this session takes prompts again.
-      current._endReplacement();
-    }
-    if (result is! AcpSessionLaunchStarted) {
-      // Nothing will show or answer what the abandoned load asked for.
-      await current.attachment.capabilityService?.closeSession(acpSessionId);
-    }
-    if (result case AcpSessionLaunchStarted(key: final resumedKey)) {
-      final resumed = _controllers[resumedKey.value];
-      // Carry over an ask/auto-approve change made while it loaded.
-      await resumed?.setAutoApprovePermissions(
-        enabled: current._autoApprovePermissions,
-      );
-      final hint = title?.trim();
-      if (resumed != null &&
-          hint != null &&
-          hint.isNotEmpty &&
-          (resumed.state.title?.trim().isEmpty ?? true)) {
-        resumed._update((s) => s.copyWith(title: hint));
-        await _recordRecent(resumed.state);
+        result = await _attachAndOpen(
+          hostId: key.hostId,
+          launch: _ResolvedLaunch(
+            providerId: key.providerId,
+            label: current._providerLabel,
+            argv: current._launchArgv,
+          ),
+          bridgeId: key.bridgeId,
+          cwd: workingDirectory.value!,
+          existingSessionId: acpSessionId,
+          confirmInstall: null,
+          autoApprovePermissions: current._autoApprovePermissions,
+          workspace: workspace.value!,
+          replacing: current,
+          loadStoredSession: true,
+        );
+      } finally {
+        // After a failed load this session takes prompts again.
+        current._endReplacement();
       }
-      // The replaced conversation has no view left. Drop its pending
-      // requests, and let an agent that can close sessions free it. The
-      // close is written to the connection now, ahead of any later load of
-      // the same session, but its answer is not awaited: the caller still
-      // holds the replaced key and must not wait on an optional request.
-      await current.attachment.capabilityService?.closeSession(
-        key.acpSessionId,
-      );
-      unawaited(
-        current.closeRemoteSession().catchError((Object _) {
-          // Best effort: the stored session is loaded either way.
-        }),
-      );
-      _diagnostics.info(
-        'acp.manager',
-        'session_resumed_in_place',
-        fields: {'hostId': key.hostId, 'bridgeId': key.bridgeId},
-      );
-    }
-    return result;
+      if (result is! AcpSessionLaunchStarted) {
+        // Nothing will show or answer what the abandoned load asked for.
+        await current.attachment.capabilityService?.closeSession(acpSessionId);
+      }
+      if (result case AcpSessionLaunchStarted(key: final resumedKey)) {
+        final resumed = _controllers[resumedKey.value];
+        // Carry over an ask/auto-approve change made while it loaded.
+        await resumed?.setAutoApprovePermissions(
+          enabled: current._autoApprovePermissions,
+        );
+        final hint = title?.trim();
+        if (resumed != null &&
+            hint != null &&
+            hint.isNotEmpty &&
+            (resumed.state.title?.trim().isEmpty ?? true)) {
+          resumed._update((s) => s.copyWith(title: hint));
+          await _recordRecent(resumed.state);
+        }
+        // The replaced conversation has no view left. Drop its pending
+        // requests, and let an agent that can close sessions free it. The
+        // close is written to the connection now, ahead of any later load of
+        // the same session, but its answer is not awaited: the caller still
+        // holds the replaced key and must not wait on an optional request.
+        await current.attachment.capabilityService?.closeSession(
+          key.acpSessionId,
+        );
+        unawaited(
+          current.closeRemoteSession().catchError((Object _) {
+            // Best effort: the stored session is loaded either way.
+          }),
+        );
+        _diagnostics.info(
+          'acp.manager',
+          'session_resumed_in_place',
+          fields: {'hostId': key.hostId, 'bridgeId': key.bridgeId},
+        );
+      }
+      return result;
+    }();
+    _trackBridgeWork(key.bridge, pending);
+    return _Continue(pending);
   }
 
   /// Loads persisted recent sessions.
@@ -1576,7 +1686,37 @@ class AcpSessionManager {
     required _ResolvedWorkspace workspace,
     AcpAuthenticationChooser? chooseAuthentication,
     ValueChanged<AcpSessionKey>? onSessionPublished,
-    ValueSetter<Future<AcpSessionLaunchResult>>? releaseQueue,
+    _SlotReservation? reservation,
+  }) async {
+    try {
+      return await _startBridgeAndOpen(
+        hostId: hostId,
+        launch: launch,
+        cwd: cwd,
+        confirmInstall: confirmInstall,
+        existingSessionId: existingSessionId,
+        autoApprovePermissions: autoApprovePermissions,
+        workspace: workspace,
+        chooseAuthentication: chooseAuthentication,
+        onSessionPublished: onSessionPublished,
+        reservation: reservation,
+      );
+    } finally {
+      reservation?.release();
+    }
+  }
+
+  Future<AcpSessionLaunchResult> _startBridgeAndOpen({
+    required int hostId,
+    required _ResolvedLaunch launch,
+    required String cwd,
+    required MonkeyMuxInstallConfirmation? confirmInstall,
+    required String? existingSessionId,
+    required bool autoApprovePermissions,
+    required _ResolvedWorkspace workspace,
+    required AcpAuthenticationChooser? chooseAuthentication,
+    required ValueChanged<AcpSessionKey>? onSessionPublished,
+    required _SlotReservation? reservation,
   }) async {
     final startedAt = _clock();
     final sessionId =
@@ -1630,7 +1770,7 @@ class AcpSessionManager {
       autoApprovePermissions: autoApprovePermissions,
       workspace: workspace,
       onSessionPublished: onSessionPublished,
-      releaseQueue: releaseQueue,
+      reservation: reservation,
     );
   }
 
@@ -1652,7 +1792,7 @@ class AcpSessionManager {
     _SessionController? replacing,
     bool loadStoredSession = false,
     ValueChanged<AcpSessionKey>? onSessionPublished,
-    ValueSetter<Future<AcpSessionLaunchResult>>? releaseQueue,
+    _SlotReservation? reservation,
   }) async {
     final bridgeKey = AcpBridgeKey(
       host: AcpHostKey(hostId),
@@ -1778,6 +1918,8 @@ class AcpSessionManager {
       } else {
         _emit();
       }
+      // Tracked now, the session counts against the limit itself.
+      reservation?.release();
       if (onSessionPublished != null) {
         try {
           onSessionPublished(controller.state.key);
@@ -1787,19 +1929,16 @@ class AcpSessionManager {
         }
       }
     }
-    // Set when this setup finishes outside the lifecycle queue.
-    var outsideQueue = false;
-
     Future<AcpSessionLaunchResult> finishOpen() async {
       try {
         final key = await openFuture;
         if (_disposed) throw const AcpConnectionClosedException();
         final previousPublishedKey = provisionalKeyValue;
-        // Outside the queue another session may have been selected meanwhile;
-        // that selection stands.
+        // Setup runs outside the queue, so another session may have been
+        // selected meanwhile; that selection stands.
         final select =
             selectOnSuccess &&
-            (!outsideQueue ||
+            (previousPublishedKey == null ||
                 _selectedKeyValue == null ||
                 _selectedKeyValue == previousPublishedKey);
         if (previousPublishedKey != null && previousPublishedKey != key.value) {
@@ -1871,48 +2010,11 @@ class AcpSessionManager {
       }
     }
 
-    if (releaseQueue != null && provisionalKeyValue != null) {
-      // The new session is tracked and counts against the concurrency
-      // limit, so the queue can move on while the agent sets it up. A stop,
-      // detach or close of this session waits for the setup instead.
-      outsideQueue = true;
-      final setup = finishOpen();
-      final settled = setup.then<void>((_) {});
-      _setups[controller] = settled;
-      unawaited(
-        settled.whenComplete(() {
-          if (identical(_setups[controller], settled)) {
-            _setups.remove(controller);
-          }
-        }),
-      );
-      releaseQueue(setup);
-      // The caller returns [setup]; this only frees the queue.
-      return AcpSessionLaunchStarted(controller.state.key);
-    }
-    return finishOpen();
-  }
-
-  /// Waits until each session among [keys] still being set up outside the
-  /// lifecycle queue has an outcome, so a stop or detach acts on that and
-  /// not on a half-open session.
-  Future<void> _awaitSetups(Iterable<AcpSessionKey> keys) async {
-    final pending = <Future<void>>[
-      for (final key in keys)
-        if (_controllerFor(key) case final controller?) ?_setups[controller],
-    ];
-    if (pending.isNotEmpty) await Future.wait(pending);
-  }
-
-  /// Like [_awaitSetups], for every session on one bridge.
-  Future<void> _awaitBridgeSetups(int hostId, String bridgeId) async {
-    final pending = <Future<void>>[
-      for (final MapEntry(key: controller, value: setup) in _setups.entries)
-        if (controller.state.key.hostId == hostId &&
-            controller.state.key.bridgeId == bridgeId)
-          setup,
-    ];
-    if (pending.isNotEmpty) await Future.wait(pending);
+    // The rest is the agent's setup or history load. Callers run it outside
+    // the queue; operations on this bridge wait for it.
+    final setup = finishOpen();
+    _trackBridgeWork(bridgeKey, setup);
+    return setup;
   }
 
   /// The shared attachment for [bridgeKey], unless its transport has ended
@@ -2004,7 +2106,6 @@ class AcpSessionManager {
     List<AcpSessionKey> requested, {
     bool stopRemoteBridges = true,
   }) async {
-    await _awaitSetups(requested);
     final keys = [for (final key in requested) _currentKey(key)];
     try {
       for (final key in keys) {
@@ -2117,7 +2218,7 @@ class AcpSessionManager {
 
   AcpConcurrencyDecision _evaluate(String candidateKeyValue) =>
       _policy.evaluate(
-        currentLiveSessionKeys: liveSessionKeyValues,
+        currentLiveSessionKeys: {...liveSessionKeyValues, ..._reservedSlots},
         candidateSessionKey: candidateKeyValue,
         isProUnlocked: _isProUnlocked(),
       );
@@ -2430,6 +2531,71 @@ class AcpSessionManager {
         return action();
       });
 
+  /// Runs [step] in the lifecycle queue once no session work outside the
+  /// queue is running on [bridges].
+  ///
+  /// The queue holds only [step]'s decisions. A step that goes on to load or
+  /// set up a session returns [_Continue] with that work already started:
+  /// the queue moves on, and the returned future follows the work. So a slow
+  /// agent never holds up an operation on another window. Waiting for a busy
+  /// bridge happens outside the queue, and a step that finds new work on its
+  /// bridges once inside waits again.
+  Future<T> _runOnBridges<T>(
+    Iterable<AcpBridgeKey> bridges,
+    Future<_LaneStep<T>> Function() step,
+  ) async {
+    final keys = {for (final bridge in bridges) bridge.value};
+    while (true) {
+      await _awaitBridgeWork(keys);
+      final outcome = await _serialize<_LaneStep<T>?>(
+        () async => _hasBridgeWork(keys) ? null : step(),
+      );
+      switch (outcome) {
+        case null:
+          continue;
+        case _Done<T>(:final value):
+          return value;
+        case _Continue<T>(:final pending):
+          return pending;
+      }
+    }
+  }
+
+  /// Records [work] running on [bridge] outside the lifecycle queue.
+  void _trackBridgeWork(AcpBridgeKey bridge, Future<Object?> work) {
+    final settled = work.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    final running = _bridgeWork.putIfAbsent(
+      bridge.value,
+      () => <Future<void>>{},
+    )..add(settled);
+    unawaited(
+      settled.whenComplete(() {
+        running.remove(settled);
+        if (running.isEmpty && identical(_bridgeWork[bridge.value], running)) {
+          _bridgeWork.remove(bridge.value);
+        }
+      }),
+    );
+  }
+
+  bool _hasBridgeWork(Set<String> bridges) =>
+      bridges.any(_bridgeWork.containsKey);
+
+  Future<void> _awaitBridgeWork(Set<String> bridges) async {
+    final pending = [for (final bridge in bridges) ...?_bridgeWork[bridge]];
+    if (pending.isNotEmpty) await Future.wait(pending);
+  }
+
+  /// Takes a concurrency slot for a launch whose session is not tracked yet.
+  _SlotReservation _reserveSlot() {
+    final value = '\u0000reserved:${_nextReservation++}';
+    _reservedSlots.add(value);
+    return _SlotReservation(this, value);
+  }
+
   AcpSessionError _mapBridgeError(Object error) {
     if (error is AntigravityAcpUnavailable) {
       return AcpSessionError(
@@ -2511,6 +2677,34 @@ class AcpSessionManager {
       message: 'Failed to start the agent session.',
     );
   }
+}
+
+/// What a lifecycle-queue step decided: a result now, or work it started
+/// that runs on outside the queue.
+sealed class _LaneStep<T> {
+  const _LaneStep();
+}
+
+final class _Done<T> extends _LaneStep<T> {
+  const _Done(this.value);
+
+  final T value;
+}
+
+final class _Continue<T> extends _LaneStep<T> {
+  const _Continue(this.pending);
+
+  final Future<T> pending;
+}
+
+/// A concurrency slot held for a launch until its session is tracked.
+final class _SlotReservation {
+  _SlotReservation(this._manager, this._value);
+
+  final AcpSessionManager _manager;
+  final String _value;
+
+  void release() => _manager._reservedSlots.remove(_value);
 }
 
 /// A reference-counted attachment to one remote bridge (one writer client).
