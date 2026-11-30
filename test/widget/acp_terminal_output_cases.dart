@@ -95,6 +95,32 @@ void registerWidgetAcpTerminalOutputTests() {
       expect(terminalCursor, findsNothing);
     });
 
+    testWidgets(
+      'shows exited badge and semantics when exited without exit code or signal',
+      (tester) async {
+        final semantics = tester.ensureSemantics();
+        final display = ValueNotifier<AcpTerminalDisplay?>(
+          const AcpTerminalDisplay(
+            terminalId: 'term-no-code',
+            command: 'sleep 1',
+            output: 'done\n',
+            exited: true,
+          ),
+        );
+        addTearDown(display.dispose);
+        await tester.pumpWidget(_wrap(AcpTerminalOutputView(display: display)));
+        await tester.pump();
+
+        expect(find.text('exited'), findsOneWidget);
+        expect(find.byType(CursorBlock), findsNothing);
+        expect(
+          tester.getSemantics(find.byType(AcpTerminalOutputView)).label,
+          contains('Terminal output, exited'),
+        );
+        semantics.dispose();
+      },
+    );
+
     testWidgets('says how many terminals a tool call did not render', (
       tester,
     ) async {

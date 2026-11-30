@@ -170,8 +170,35 @@ void registerAcpTranscriptSearchTests() {
       ];
       expect(searchAcpTranscript(entries, 'alpha_crate').matches, hasLength(1));
       expect(searchAcpTranscript(entries, 'beta_unused').matches, hasLength(1));
-      expect(searchAcpTranscript(entries, 'cargo test').matches, isNotEmpty);
+      expect(searchAcpTranscript(entries, 'cargo test').matches, hasLength(1));
     });
+
+    test(
+      'deduplicates identical rawOutput and command presentation fields',
+      () {
+        final entries = <AcpTimelineEntry>[
+          AcpToolCallEntry(
+            id: 'tool-dedupe',
+            toolCall: AcpToolCall(
+              id: 'cmd-dedupe',
+              title: 'Run tests',
+              subject: 'dart test',
+              rawOutput: 'unique_marker_42\n',
+              presentation: const AcpCommandToolPresentation(
+                command: 'dart test',
+                streamedOutput: 'unique_marker_42\n',
+                stdout: 'unique_marker_42',
+              ),
+            ),
+          ),
+        ];
+        expect(
+          searchAcpTranscript(entries, 'unique_marker_42').matches,
+          hasLength(1),
+        );
+        expect(searchAcpTranscript(entries, 'dart test').matches, hasLength(1));
+      },
+    );
 
     test('finds a phrase split across virtual segments', () {
       final entries = [

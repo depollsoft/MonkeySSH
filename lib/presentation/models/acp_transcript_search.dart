@@ -490,26 +490,39 @@ String _promptText(List<AcpPromptPart> parts) => [
 
 String _toolText(AcpToolCall call) {
   final presentation = call.presentation;
-  return _joinNonEmpty([
-    call.title,
-    call.name,
-    call.subject,
-    call.reason,
-    call.rawInput,
-    call.rawOutput,
-    if (presentation is AcpCommandToolPresentation) ...[
-      presentation.command,
-      presentation.streamedOutput,
-      presentation.stdout,
-      presentation.stderr,
-    ],
-    for (final location in call.locations) location.path,
-    for (final diff in call.diffs) ...[diff.path, diff.unifiedDiff],
-    for (final resource in call.resources) ...[
-      resource.displayName,
-      resource.text,
-    ],
-  ]);
+  final parts = <String>[];
+  final seen = <String>{};
+  void addUnique(String? value) {
+    if (value == null || value.isEmpty) return;
+    final key = value.trim();
+    if (key.isEmpty || !seen.add(key)) return;
+    parts.add(value);
+  }
+
+  addUnique(call.title);
+  addUnique(call.name);
+  addUnique(call.subject);
+  addUnique(call.reason);
+  addUnique(call.rawInput);
+  addUnique(call.rawOutput);
+  if (presentation is AcpCommandToolPresentation) {
+    addUnique(presentation.command);
+    addUnique(presentation.streamedOutput);
+    addUnique(presentation.stdout);
+    addUnique(presentation.stderr);
+  }
+  for (final location in call.locations) {
+    addUnique(location.path);
+  }
+  for (final diff in call.diffs) {
+    addUnique(diff.path);
+    addUnique(diff.unifiedDiff);
+  }
+  for (final resource in call.resources) {
+    addUnique(resource.displayName);
+    addUnique(resource.text);
+  }
+  return parts.join('\n');
 }
 
 /// Masks inline payloads, including the rest of a base64 payload wrapped

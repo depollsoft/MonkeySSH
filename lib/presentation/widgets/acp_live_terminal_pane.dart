@@ -27,6 +27,7 @@ final class AcpTerminalExitBadge {
   /// `null` while the command is still running.
   static AcpTerminalExitBadge? resolve({
     required bool running,
+    bool exited = false,
     int? exitCode,
     String? signal,
     bool released = false,
@@ -59,6 +60,13 @@ final class AcpTerminalExitBadge {
               label: 'exit $exitCode',
               failed: true,
             );
+    }
+    if (exited) {
+      return const AcpTerminalExitBadge(
+        icon: Icons.check_circle_outline,
+        label: 'exited',
+        failed: false,
+      );
     }
     if (released) {
       return const AcpTerminalExitBadge(

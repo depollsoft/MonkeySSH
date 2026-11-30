@@ -195,13 +195,15 @@ class _AcpTerminalOutputViewState extends State<AcpTerminalOutputView> {
     final running = !display.exited && !display.released;
     final exit = AcpTerminalExitBadge.resolve(
       running: running,
+      exited: display.exited,
       exitCode: display.exited ? display.exitCode : null,
       signal: display.exited ? display.signal : null,
       released: display.released,
     );
     return Semantics(
       container: true,
-      label: 'Terminal output, ${exit?.label ?? 'running'}',
+      label:
+          'Terminal output, ${exit?.label ?? (running ? 'running' : 'exited')}',
       child: AcpLiveTerminalPane(
         command: display.command,
         stdout: display.output,
