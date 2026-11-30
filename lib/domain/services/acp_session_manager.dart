@@ -76,6 +76,15 @@ final class AcpSessionLaunchBlocked extends AcpSessionLaunchResult {
   final AcpConcurrencyRequiresChoice decision;
 }
 
+/// The error of a background reconnect that gave way to a user request.
+///
+/// See [AcpSessionManager.reconnectSession]. Retrying later is safe.
+const acpBackgroundReconnectPreempted = AcpSessionError(
+  kind: AcpSessionErrorKind.cancelled,
+  message: 'The background attach gave way to another request.',
+  retryable: true,
+);
+
 /// The requested launch failed with a safe, categorized error.
 @immutable
 final class AcpSessionLaunchFailed extends AcpSessionLaunchResult {
@@ -210,6 +219,10 @@ class AcpSessionManager {
   // Serializes lifecycle mutations so concurrency decisions always observe a
   // consistent live-session set.
   final _mutationQueue = SerialTaskQueue();
+
+  // Background reconnects queued or running on [_mutationQueue].
+  final Set<_BackgroundReconnect> _backgroundReconnects =
+      <_BackgroundReconnect>{};
 
   String? _selectedKeyValue;
   AcpSessionManagerState _state = AcpSessionManagerState();
@@ -372,6 +385,12 @@ class AcpSessionManager {
   /// If the session is already live and attached, it is simply selected unless
   /// [selectOnSuccess] is false for a background preload.
   ///
+  /// A background preload yields to the user: any other lifecycle request
+  /// made while it is queued or running preempts it. It then returns
+  /// [AcpSessionLaunchFailed] with [AcpSessionErrorKind.cancelled] and
+  /// leaves the session as it found it; the remote bridge keeps running.
+  /// It never starts a bridge for a window whose bridge has gone.
+  ///
   /// [chooseAuthentication] behaves as in [startNewSession]; background
   /// preloads omit it and keep failing with an authentication-required error.
   ///
@@ -394,7 +413,53 @@ class AcpSessionManager {
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
     bool takeOver = false,
-  }) => _serialize(() async {
+  }) {
+    final background = selectOnSuccess ? null : _BackgroundReconnect();
+    if (background != null) _backgroundReconnects.add(background);
+    final result = _serialize(
+      () => _reconnectSession(
+        hostId: hostId,
+        providerId: providerId,
+        bridgeId: bridgeId,
+        acpSessionId: acpSessionId,
+        cwd: cwd,
+        confirmInstall: confirmInstall,
+        chooseAuthentication: chooseAuthentication,
+        launchCommandOverride: launchCommandOverride,
+        providerLabelOverride: providerLabelOverride,
+        autoApprovePermissions: autoApprovePermissions,
+        knownRemoteBridge: knownRemoteBridge,
+        replace: replace,
+        workspace: workspace,
+        takeOver: takeOver,
+        background: background,
+      ),
+      background: background != null,
+    );
+    if (background == null) return result;
+    return result.whenComplete(() => _backgroundReconnects.remove(background));
+  }
+
+  /// Body of [reconnectSession]; runs on the lifecycle lane. A null
+  /// [background] is a foreground open that selects the session.
+  Future<AcpSessionLaunchResult> _reconnectSession({
+    required int hostId,
+    required String providerId,
+    required String bridgeId,
+    required String acpSessionId,
+    required String cwd,
+    required MonkeyMuxInstallConfirmation? confirmInstall,
+    required AcpAuthenticationChooser? chooseAuthentication,
+    required AcpLaunchCommand? launchCommandOverride,
+    required String? providerLabelOverride,
+    required bool autoApprovePermissions,
+    required MonkeyMuxAcpBridgeMetadata? knownRemoteBridge,
+    required List<AcpSessionKey> replace,
+    required AcpSessionWorkspaceOptions? workspace,
+    required bool takeOver,
+    required _BackgroundReconnect? background,
+  }) async {
+    final selectOnSuccess = background == null;
     if (selectOnSuccess) _telemetry.featureOpened();
     final key = AcpSessionKey.of(
       hostId: hostId,
@@ -407,6 +472,14 @@ class AcpSessionManager {
       if (selectOnSuccess) _select(key.value);
       return AcpSessionLaunchStarted(key);
     }
+    // A background reconnect checks at each step whether a user request
+    // has preempted it, until it starts attaching.
+    bool preempted() => background?.preempted ?? false;
+    final preemptedResult = AcpSessionLaunchFailed(
+      key,
+      acpBackgroundReconnectPreempted,
+    );
+    if (preempted()) return preemptedResult;
 
     final launch = await _resolveLaunch(
       providerId,
@@ -504,6 +577,7 @@ class AcpSessionManager {
       }
     }
 
+    if (preempted()) return preemptedResult;
     try {
       await _stopAll(replace);
     } on Object catch (error) {
@@ -551,6 +625,7 @@ class AcpSessionManager {
       return restarted;
     }
 
+    if (preempted()) return preemptedResult;
     final liveBridge = remoteBridge!;
     if (deferredLaunchError != null && existing == null) {
       // Show the label the running agent was started with.
@@ -595,6 +670,7 @@ class AcpSessionManager {
         await existing.reconnect(
           remoteBridge: liveBridge,
           chooseAuthentication: chooseAuthentication,
+          background: background,
         );
       } on _LaunchException catch (error) {
         // Another device took the input while this one was detached: the
@@ -640,8 +716,9 @@ class AcpSessionManager {
       selectOnSuccess: selectOnSuccess,
       takeOver: takeOver,
       replacing: heldElsewhere ? existing : null,
+      background: background,
     );
-  });
+  }
 
   /// Refreshes who holds [key]'s input while this device shows it read-only.
   ///
@@ -1567,13 +1644,15 @@ class AcpSessionManager {
     bool takeOver = false,
     _SessionController? replacing,
     bool loadStoredSession = false,
+    _BackgroundReconnect? background,
   }) async {
     final bridgeKey = AcpBridgeKey(
       host: AcpHostKey(hostId),
       bridgeId: bridgeId,
     );
+    final sharedAttachment = _liveAttachment(bridgeKey);
     final attachment =
-        _liveAttachment(bridgeKey) ??
+        sharedAttachment ??
         _BridgeAttachment(
           bridgeKey: bridgeKey,
           providerId: launch.providerId,
@@ -1590,6 +1669,11 @@ class AcpSessionManager {
           ),
         );
     _attachments[bridgeKey.value] = attachment;
+    // Only a transport this open made is its own to close; a shared one
+    // carries other sessions.
+    if (sharedAttachment == null) {
+      background?.onAbort(attachment.closeForPreemption);
+    }
 
     final controller = _SessionController(
       manager: this,
@@ -1692,6 +1776,8 @@ class AcpSessionManager {
         }
       }
       final key = await openFuture;
+      // The session is live now; a later request must not close it.
+      background?.clearAbort();
       if (_disposed) throw const AcpConnectionClosedException();
       final previousPublishedKey = provisionalKeyValue;
       if (previousPublishedKey != null &&
@@ -1732,25 +1818,39 @@ class AcpSessionManager {
         );
       }
       return AcpSessionLaunchStarted(key);
-    } on _LaunchException catch (error) {
-      if (await keepHeldController() case final held?) return held;
-      discardProvisionalController();
-      await controller.disposeLocal();
-      await _maybeStopOrphanBridge(
-        startedBridge: startedBridge,
-        hostId: hostId,
-        bridgeId: bridgeId,
-      );
-      _telemetry.failure(category: error.error.kind.name);
-      return AcpSessionLaunchFailed(
-        error.key,
-        error.error,
-        terminalAuthentication: error.terminalAuthentication,
-      );
     } on Object catch (error) {
+      final preempted = background?.preempted ?? false;
+      background?.clearAbort();
       if (await keepHeldController() case final held?) return held;
       discardProvisionalController();
+      if (preempted) {
+        // The user's request closed this transport. The agent still owns its
+        // pending requests, so leave them for the next attachment to answer.
+        await controller.disposeLocal(permanent: false);
+        _diagnostics.debug(
+          'acp.manager',
+          'background_open_preempted',
+          fields: {'hostId': hostId, 'bridgeId': bridgeId},
+        );
+        return AcpSessionLaunchFailed(
+          error is _LaunchException ? error.key : null,
+          acpBackgroundReconnectPreempted,
+        );
+      }
       await controller.disposeLocal();
+      if (error is _LaunchException) {
+        await _maybeStopOrphanBridge(
+          startedBridge: startedBridge,
+          hostId: hostId,
+          bridgeId: bridgeId,
+        );
+        _telemetry.failure(category: error.error.kind.name);
+        return AcpSessionLaunchFailed(
+          error.key,
+          error.error,
+          terminalAuthentication: error.terminalAuthentication,
+        );
+      }
       final mapped = _mapBridgeError(error);
       await _maybeStopOrphanBridge(
         startedBridge: startedBridge,
@@ -2246,11 +2346,25 @@ class AcpSessionManager {
     if (!_stateController.isClosed) _stateController.add(_state);
   }
 
-  Future<T> _serialize<T>(Future<T> Function() action) =>
-      _mutationQueue.run(() {
-        if (_disposed) throw const AcpConnectionClosedException();
-        return action();
-      });
+  /// Runs [action] on the lifecycle lane.
+  ///
+  /// A foreground action first preempts every background reconnect, queued
+  /// or running, so a user's request never waits behind a speculative
+  /// history load. A [background] action preempts nothing.
+  Future<T> _serialize<T>(
+    Future<T> Function() action, {
+    bool background = false,
+  }) {
+    if (!background) {
+      for (final reconnect in _backgroundReconnects.toList()) {
+        reconnect.preempt();
+      }
+    }
+    return _mutationQueue.run(() {
+      if (_disposed) throw const AcpConnectionClosedException();
+      return action();
+    });
+  }
 
   AcpSessionError _mapBridgeError(Object error) {
     if (error is AntigravityAcpUnavailable) {
@@ -2332,6 +2446,41 @@ class AcpSessionManager {
       kind: AcpSessionErrorKind.unknown,
       message: 'Failed to start the agent session.',
     );
+  }
+}
+
+/// One background reconnect, which any foreground lifecycle request
+/// preempts.
+///
+/// Background reconnects share the lifecycle lane with user requests, and a
+/// history load can hold it for seconds. Preempting one that has not attached
+/// yet makes it return at its next check. One that is attaching closes the
+/// transport it opened, so its requests fail and the lane frees at once.
+final class _BackgroundReconnect {
+  bool _preempted = false;
+  void Function()? _abort;
+
+  bool get preempted => _preempted;
+
+  /// Sets how to stop the attach in flight. Runs [abort] at once when this
+  /// reconnect was already preempted.
+  void onAbort(void Function() abort) {
+    if (_preempted) {
+      abort();
+    } else {
+      _abort = abort;
+    }
+  }
+
+  /// Forgets the abort once the attach has finished either way.
+  void clearAbort() => _abort = null;
+
+  void preempt() {
+    if (_preempted) return;
+    _preempted = true;
+    final abort = _abort;
+    _abort = null;
+    abort?.call();
   }
 }
 
@@ -2433,6 +2582,11 @@ class _BridgeAttachment {
     _refCount = 0;
     await _close(permanent: true);
   }
+
+  /// Closes the transport under a preempted background open so its
+  /// in-flight requests fail and the open unwinds. Leases are released as
+  /// usual afterwards; the remote bridge and its pending requests survive.
+  void closeForPreemption() => unawaited(_close(permanent: false));
 
   Future<void> _close({required bool permanent}) =>
       _closeFuture ??= _performClose(permanent: permanent);
@@ -4676,11 +4830,17 @@ class _SessionController {
   /// cancels any stale subscriptions before resubscribing, balances the
   /// attachment lease, and surfaces failures as a typed [_LaunchException]
   /// after recording safe error state — it never throws a raw error.
+  ///
+  /// A preempted [background] reconnect closes the transport it opened and
+  /// returns the session to the status and error it had before.
   Future<void> reconnect({
     required MonkeyMuxAcpBridgeMetadata remoteBridge,
     AcpAuthenticationChooser? chooseAuthentication,
+    _BackgroundReconnect? background,
   }) async {
-    final wasDetached = _state.status == AcpConnectionStatus.detached;
+    final previousStatus = _state.status;
+    final previousError = _state.error;
+    final wasDetached = previousStatus == AcpConnectionStatus.detached;
     _stopDetachedTurnMonitor();
     // Captured before this controller's own lease is released: a solo
     // (non-forked) session's soft detach closes its bridge attachment, which
@@ -4741,6 +4901,7 @@ class _SessionController {
         capabilityService: priorCapabilityService,
       );
       _manager._attachments[bridgeKey.value] = target;
+      background?.onAbort(target.closeForPreemption);
     }
     _acquireLease(target);
 
@@ -4784,6 +4945,8 @@ class _SessionController {
           clearError: true,
         ),
       );
+      // The session is live now; a later request must not close it.
+      background?.clearAbort();
       if (detachedTurnRunning) {
         _startDetachedTurnMonitor();
       } else {
@@ -4791,12 +4954,30 @@ class _SessionController {
       }
       _manager._telemetry.reconnectOutcome(succeeded: true);
     } on Object catch (error) {
-      final mapped = error is _LaunchException
-          ? error.error
-          : _mapClientError(error);
+      final preempted = background?.preempted ?? false;
+      background?.clearAbort();
       // Finding the input held by another device is not a failure; the
       // transport state already made this session read-only.
       final heldElsewhere = isHeldElsewhere;
+      if (preempted && !heldElsewhere) {
+        // Stop listening to the closed transport before restoring, so its
+        // closing state cannot overwrite the restored one.
+        _stopDetachedTurnMonitor();
+        await _cancelSubscriptions();
+        await _releaseLease();
+        _update(
+          (s) => s.copyWith(
+            status: previousStatus,
+            attached: false,
+            error: previousError,
+            clearError: previousError == null,
+          ),
+        );
+        throw _LaunchException(_key, acpBackgroundReconnectPreempted);
+      }
+      final mapped = error is _LaunchException
+          ? error.error
+          : _mapClientError(error);
       if (!heldElsewhere) {
         _update(
           (s) => s.copyWith(

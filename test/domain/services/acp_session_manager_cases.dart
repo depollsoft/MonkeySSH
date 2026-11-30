@@ -2707,6 +2707,166 @@ void registerDomainServicesAcpSessionManagerTests() {
         },
       );
 
+      group('background reconnect preemption', () {
+        Matcher isPreempted() => isA<AcpSessionLaunchFailed>().having(
+          (result) => result.error,
+          'error',
+          acpBackgroundReconnectPreempted,
+        );
+
+        Future<AcpSessionKey> start(AcpSessionManager target) async {
+          final result = await target.startNewSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            cwd: '/repo',
+          );
+          return (result as AcpSessionLaunchStarted).key;
+        }
+
+        Future<AcpSessionLaunchResult> reconnect(
+          AcpSessionManager target,
+          AcpSessionKey key, {
+          bool background = false,
+        }) => target.reconnectSession(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          cwd: '/repo',
+          selectOnSuccess: !background,
+        );
+
+        test('a user request closes a background history load', () async {
+          isPro = true;
+          final loadGate = Completer<void>();
+          addTearDown(() {
+            if (!loadGate.isCompleted) loadGate.complete();
+          });
+          final custom = _FakeConnector(
+            serverFactory: (_, bridgeId) => _FakeAcpServer(
+              loadResponseGate: bridgeId == 'bridge-1' ? loadGate.future : null,
+            ),
+          );
+          final original = buildManagerWith(custom);
+          final first = await start(original);
+          final second = await start(original);
+          await original.dispose();
+
+          final telemetry = _RecordingTelemetrySink();
+          final restored = buildManagerWith(custom, telemetry: telemetry);
+          final background = reconnect(restored, first, background: true);
+          await _pump();
+          final firstServer = custom.servers[first.bridgeId]!;
+          expect(firstServer.loadRequests, hasLength(1));
+          // Its chat shell is already there while history loads.
+          expect(restored.state.byKeyValue(first.value)!.isLive, isTrue);
+
+          // The user's open does not wait for the held history load.
+          expect(
+            await reconnect(restored, second),
+            isA<AcpSessionLaunchStarted>(),
+          );
+          expect(loadGate.isCompleted, isFalse);
+          expect(await background, isPreempted());
+          expect(firstServer.closed, isTrue);
+          expect(custom.stoppedBridges, isEmpty);
+          expect(restored.state.byKeyValue(first.value), isNull);
+          expect(restored.state.selectedKey, second.value);
+          expect(restored.liveSessionKeyValues, {second.value});
+          expect(
+            telemetry.events.where((event) => event.startsWith('failure:')),
+            isEmpty,
+          );
+        });
+
+        test(
+          'a preempted reattach leaves a detached session detached',
+          () async {
+            isPro = true;
+            final loadGate = Completer<void>();
+            addTearDown(() {
+              if (!loadGate.isCompleted) loadGate.complete();
+            });
+            final custom = _FakeConnector(
+              serverFactory: (_, _) =>
+                  _FakeAcpServer(loadResponseGate: loadGate.future),
+            );
+            final target = buildManagerWith(custom);
+            final first = await start(target);
+            final second = await start(target);
+            await target.detachSession(first);
+            // The bridge cannot replay what this view missed, so the reattach
+            // loads the history again.
+            custom.skippedHistoricalReplay = true;
+
+            final background = reconnect(target, first, background: true);
+            await _pump();
+            expect(
+              target.state.byKeyValue(first.value)!.status,
+              AcpConnectionStatus.connecting,
+            );
+            await target.detachSession(second);
+            expect(await background, isPreempted());
+            final parked = target.state.byKeyValue(first.value)!;
+            expect(parked.status, AcpConnectionStatus.detached);
+            expect(parked.error, isNull);
+            expect(parked.isLive, isFalse);
+            expect(custom.stoppedBridges, isEmpty);
+
+            loadGate.complete();
+            expect(
+              await reconnect(target, first, background: true),
+              isA<AcpSessionLaunchStarted>(),
+            );
+            expect(target.state.byKeyValue(first.value)!.isLive, isTrue);
+            expect(target.state.selectedKey, second.value);
+          },
+        );
+
+        test(
+          'a queued background reconnect yields before connecting',
+          () async {
+            isPro = true;
+            final first = await startCopilot();
+            await manager.detachSession(first);
+            final connectsBefore = connector.connectTakeOvers.length;
+            final startGate = Completer<void>();
+            connector.startGate = startGate.future;
+
+            final starting = manager.startNewSession(
+              hostId: 1,
+              providerId: AcpBuiltinProviderIds.copilotCli,
+              cwd: '/repo',
+            );
+            final background = reconnect(manager, first, background: true);
+            // A request queued after it preempts it before its turn comes.
+            final stopping = manager.stopSession(first);
+            startGate.complete();
+
+            expect(await starting, isA<AcpSessionLaunchStarted>());
+            expect(await background, isPreempted());
+            await stopping;
+            // Only the new session connected.
+            expect(connector.connectTakeOvers.length, connectsBefore + 1);
+          },
+        );
+
+        test('background reconnects do not preempt each other', () async {
+          isPro = true;
+          final first = await startCopilot();
+          final second = await startCopilot();
+          await manager.detachSession(first);
+          await manager.detachSession(second);
+
+          final results = await Future.wait([
+            reconnect(manager, first, background: true),
+            reconnect(manager, second, background: true),
+          ]);
+          expect(results, everyElement(isA<AcpSessionLaunchStarted>()));
+          expect(manager.liveSessionKeyValues, {first.value, second.value});
+        });
+      });
+
       test('keeps attachments on separate SSH hosts live', () async {
         isPro = true;
         final first = await startCopilot();

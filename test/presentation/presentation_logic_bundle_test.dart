@@ -4,6 +4,7 @@ import 'browser/browser_file_picker_cases.dart';
 import 'controllers/acp_composer_controller_cases.dart';
 import 'controllers/acp_composer_draft_persistence_cases.dart';
 import 'controllers/acp_sftp_client_cache_cases.dart';
+import 'controllers/native_acp_window_preloader_cases.dart';
 import 'controllers/terminal_session_controller_cases.dart';
 import 'controllers/terminal_visibility_controller_cases.dart';
 import 'models/acp_presentation_models_cases.dart';
@@ -22,6 +23,7 @@ void main() {
   registerPresentationControllersAcpComposerControllerTests();
   registerPresentationControllersAcpComposerDraftPersistenceTests();
   registerPresentationControllersAcpSftpClientCacheTests();
+  registerPresentationControllersNativeAcpWindowPreloaderTests();
   registerPresentationControllersTerminalSessionControllerTests();
   registerPresentationControllersTerminalVisibilityControllerTests();
   registerPresentationModelsAcpPresentationModelsTests();
