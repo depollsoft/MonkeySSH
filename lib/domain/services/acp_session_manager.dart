@@ -4317,7 +4317,7 @@ class _SessionController {
     if (queued == null) return null; // A stale tap after normal dispatch.
     final active = _activePrompt;
     _applyReceivedSessionUpdates();
-    _timelineBuilder.expectSteerEcho(messageId);
+    _timelineBuilder.expectSteerEcho(messageId, queued.content);
     _update((s) => s.copyWith(steeringMessageId: messageId));
     var sent = false;
     var consumed = false;
@@ -4329,10 +4329,17 @@ class _SessionController {
       );
       if (outcome == AcpSteeringOutcome.declined) return outcome;
       consumed = true;
-      if (outcome == AcpSteeringOutcome.injected && active != null) {
-        queued.completer.complete(active.completer.future);
+      if (active != null) {
+        queued.completer.complete(
+          active.completer.future.onError<AcpRemoteException>(
+            (error, stack) => Error.throwWithStackTrace(
+              AcpPromptFailedMidTurnException(error),
+              stack,
+            ),
+          ),
+        );
       } else {
-        // A remotely started turn has no local prompt response to observe.
+        // A reattached turn has no local prompt response to observe.
         queued.completer.complete(
           const AcpPromptResult(stopReason: AcpStopReason('unknown')),
         );
@@ -4396,7 +4403,10 @@ class _SessionController {
         _queuedPromptBytes -= queued.encodedBytes;
         _applyReceivedSessionUpdates();
         final dispatchedTimeline = _timelineBuilder
-            .markLocalUserPromptDispatched(queued.localMessageId);
+            .markLocalUserPromptDispatched(
+              queued.localMessageId,
+              queued.content,
+            );
         // A queued prompt's row may precede the tail of the previous turn.
         final outputAtDispatch = _rootOutputRevision;
         _update(

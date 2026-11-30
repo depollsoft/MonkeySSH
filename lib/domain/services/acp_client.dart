@@ -424,7 +424,6 @@ final class AcpClient {
     );
     return switch (_requireObject(result)['outcome']) {
       'injected' => AcpSteeringOutcome.injected,
-      'startedNewTurn' => AcpSteeringOutcome.startedNewTurn,
       'promptRequired' || 'failed' => AcpSteeringOutcome.declined,
       _ => throw const AcpProtocolException('Unknown steering outcome.'),
     };

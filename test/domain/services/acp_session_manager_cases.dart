@@ -215,6 +215,11 @@ class _FakeAcpServer implements AcpTransport {
         _reply(id, {
           'protocolVersion': 1,
           if (supportsSteering)
+            'agentInfo': {
+              'name': '@agentclientprotocol/codex-acp',
+              'version': '2.4.0',
+            },
+          if (supportsSteering)
             '_meta': {
               'steering': {'supported': true},
             },
@@ -2289,11 +2294,57 @@ void registerDomainServicesAcpSessionManagerTests() {
         },
       );
 
+      test(
+        'an injected steer stays consumed when the original prompt is refused',
+        () async {
+          final server = _FakeAcpServer(supportsSteering: true)
+            ..holdPrompts = true;
+          final local = buildManagerWith(
+            _FakeConnector(serverFactory: (_, _) => server),
+          );
+          final launch = await local.startNewSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.codex,
+            cwd: '/repo',
+          );
+          final key = (launch as AcpSessionLaunchStarted).key;
+          final active = expectLater(
+            local.prompt(key, const [AcpTextContent('active')]),
+            throwsA(isA<AcpRemoteException>()),
+          );
+          final steered = expectLater(
+            local.prompt(key, const [AcpTextContent('adjust')]),
+            throwsA(
+              isA<AcpPromptFailedMidTurnException>().having(
+                (e) => e.cause,
+                'cause',
+                isA<AcpRemoteException>(),
+              ),
+            ),
+          );
+          final id = local.state
+              .byKeyValue(key.value)!
+              .timeline
+              .entries
+              .whereType<AcpMessageEntry>()
+              .last
+              .messageId!;
+          server.steeringGate.complete('injected');
+          expect(
+            await local.steerQueuedPrompt(key, id),
+            AcpSteeringOutcome.injected,
+          );
+          server.failNextPrompt('Agent error');
+          await Future.wait([active, steered]);
+          expect(server.promptInputs, hasLength(1));
+        },
+      );
+
       for (final outcome in [
         'injected',
         'promptRequired',
         'failed',
-        'startedNewTurn',
+        'startedNewTurn', // Unexpected when host-owned fallback was negotiated.
         'unknown',
       ]) {
         test(
@@ -2317,7 +2368,8 @@ void registerDomainServicesAcpSessionManagerTests() {
               AcpImageContent(data: 'AQ==', mimeType: 'image/png'),
             ];
             final third = local.prompt(key, selected);
-            final thirdOutcome = outcome == 'unknown'
+            final thirdOutcome =
+                outcome == 'unknown' || outcome == 'startedNewTurn'
                 ? expectLater(third, throwsA(isA<AcpProtocolException>()))
                 : third.then<void>((_) {});
             List<AcpMessageEntry> messages() => local.state
