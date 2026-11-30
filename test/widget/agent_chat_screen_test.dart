@@ -71,6 +71,7 @@ Widget _wrap(
   AcpSessionKey? routeKey,
   bool hasActiveSshSession = false,
   bool embedded = false,
+  bool showChat = true,
   bool connectOnMount = true,
   double? preferredFontSize,
   String? preferredFontFamily,
@@ -137,7 +138,9 @@ Widget _wrap(
       viewInsets: viewInsets,
     ),
     // The app installs this guard above its navigator.
-    child: PlatformKeyboardInsetMediaQuery(child: chat),
+    child: PlatformKeyboardInsetMediaQuery(
+      child: showChat ? chat : const Text('Terminal viewport'),
+    ),
   );
 
   return ProviderScope(
@@ -360,6 +363,10 @@ void main() {
       await settleLayout();
       expect(find.text('Retained reply'), findsOneWidget);
       expect(find.text('Reconnect review'), findsOneWidget);
+      await tester.pumpWidget(_wrap(manager, showChat: false));
+      await settleLayout();
+      expect(find.text('Terminal viewport'), findsOneWidget);
+      expect(find.text('Reconnect review'), findsNothing);
       expect(tester.takeException(), isNull);
     },
   );

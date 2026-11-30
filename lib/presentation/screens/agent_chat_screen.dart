@@ -267,6 +267,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   var _initialScrollSettled = false;
   var _initialScrollScheduled = false;
   Timer? _initialScrollSettleTimer;
+  final _subagentRoutes = <MaterialPageRoute<void>>[];
   final _transcriptScroll = AcpTranscriptScrollTracker();
   var _connecting = true;
   var _takingOver = false;
@@ -422,6 +423,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   @override
   void dispose() {
+    // A server-driven window switch can remove this chat underneath its routes.
+    // The navigator can be torn down in the same frame.
+    if (_subagentRoutes.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        for (final route in _subagentRoutes.reversed) {
+          if (route.isActive) route.navigator?.removeRoute(route);
+        }
+      });
+    }
     _markChatSeen();
     widget.chatActions?.detach(this);
     _search
@@ -2080,56 +2090,55 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         ? null
         : manager.childWorkingDirectory(key, ownerScope);
     final mcpActions = _mcpAppActions(context).readOnly;
-    unawaited(
-      Navigator.of(context).push<void>(
-        MaterialPageRoute(
-          builder: (context) => AcpSubagentWindow(
-            sessionKey: key,
-            launchId: selectedId,
-            title: selected.title,
-            initiallyFollowTail: windowFocus == null,
-            buildThread: (conversation, followTail, pauseFollowing) =>
-                _withChatZoom(
-                  AcpTerminalOutputScope(
-                    resolver: (id) => manager.terminalDisplay(
-                      key,
-                      id,
-                      childSessionId: ownerScope,
+    final route = MaterialPageRoute<void>(
+      builder: (context) => AcpSubagentWindow(
+        sessionKey: key,
+        launchId: selectedId,
+        title: selected.title,
+        initiallyFollowTail: windowFocus == null,
+        buildThread: (conversation, followTail, pauseFollowing) =>
+            _withChatZoom(
+              AcpTerminalOutputScope(
+                resolver: (id) => manager.terminalDisplay(
+                  key,
+                  id,
+                  childSessionId: ownerScope,
+                ),
+                forSession: (scope) =>
+                    (id) =>
+                        manager.terminalDisplay(key, id, childSessionId: scope),
+                child: Builder(
+                  builder: (context) => AcpMessageThread(
+                    entries: conversation,
+                    maxContentWidth: acpReadingMeasure(context),
+                    followTail: followTail,
+                    onStickyPromptTap: pauseFollowing,
+                    searchFocus: windowFocus,
+                    onOpenSubagent: _openSubagent,
+                    imageResolver: _resolveChatImage,
+                    onTapImage: _openImageViewer,
+                    onTapLink: (_, href, _) =>
+                        _openLink(href, cwd: directory()),
+                    onOpenResource: (resource) =>
+                        _openResource(resource, cwd: directory()),
+                    onOpenLocation: (location) => unawaited(
+                      _openRemotePath(location.path, cwd: directory()),
                     ),
-                    forSession: (scope) =>
-                        (id) => manager.terminalDisplay(
-                          key,
-                          id,
-                          childSessionId: scope,
-                        ),
-                    child: Builder(
-                      builder: (context) => AcpMessageThread(
-                        entries: conversation,
-                        maxContentWidth: acpReadingMeasure(context),
-                        followTail: followTail,
-                        onStickyPromptTap: pauseFollowing,
-                        searchFocus: windowFocus,
-                        onOpenSubagent: _openSubagent,
-                        imageResolver: _resolveChatImage,
-                        onTapImage: _openImageViewer,
-                        onTapLink: (_, href, _) =>
-                            _openLink(href, cwd: directory()),
-                        onOpenResource: (resource) =>
-                            _openResource(resource, cwd: directory()),
-                        onOpenLocation: (location) => unawaited(
-                          _openRemotePath(location.path, cwd: directory()),
-                        ),
-                        onCopyCode: (code) => _copyToClipboard(code, 'Code'),
-                        onCopyResource: (resource) =>
-                            _copyToClipboard(resource.uri, 'Resource'),
-                        mcpAppActions: mcpActions,
-                      ),
-                    ),
+                    onCopyCode: (code) => _copyToClipboard(code, 'Code'),
+                    onCopyResource: (resource) =>
+                        _copyToClipboard(resource.uri, 'Resource'),
+                    mcpAppActions: mcpActions,
                   ),
                 ),
-          ),
-        ),
+              ),
+            ),
       ),
+    );
+    _subagentRoutes.add(route);
+    unawaited(
+      Navigator.of(context)
+          .push(route)
+          .whenComplete(() => _subagentRoutes.remove(route)),
     );
   }
 
