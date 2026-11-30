@@ -313,7 +313,9 @@ void registerWidgetAcpSuggestionsCursorsTests() {
           timeline: _timelineWithCursor(fork: true),
         ),
       );
-      expect(findTooltip('Fork before this message'), findsOneWidget);
+      // The prompt's corner opens its actions.
+      await tester.tap(find.byKey(const ValueKey('acp-entry-corner')).first);
+      await tester.pumpAndSettle();
       await tester.tap(findTooltip('Fork before this message'));
       await tester.pumpAndSettle();
       expect(manager.forkCursorIds, ['before:u1']);
@@ -327,7 +329,9 @@ void registerWidgetAcpSuggestionsCursorsTests() {
           timeline: _timelineWithCursor(fork: false),
         ),
       );
-      expect(findTooltip('Copy message'), findsNWidgets(2));
+      await tester.tap(find.byKey(const ValueKey('acp-entry-corner')).first);
+      await tester.pumpAndSettle();
+      expect(findTooltip('Copy message'), findsOneWidget);
       expect(findTooltip('Fork before this message'), findsNothing);
     });
 
@@ -336,13 +340,13 @@ void registerWidgetAcpSuggestionsCursorsTests() {
         tester,
         fakeAcpSession(timeline: _timelineWithCursor(fork: true)),
       );
-      expect(findTooltip('Copy message'), findsNWidgets(2));
+      await tester.tap(find.byKey(const ValueKey('acp-entry-corner')).first);
+      await tester.pumpAndSettle();
+      expect(findTooltip('Copy message'), findsOneWidget);
       expect(findTooltip('Fork before this message'), findsNothing);
     });
 
-    testWidgets('a tool run offers only the points at its ends', (
-      tester,
-    ) async {
+    testWidgets('a tool run shows no corner', (tester) async {
       FluttyTheme.debugUseSystemFonts = true;
       addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
       AcpToolCallEntry tool(String id) => AcpToolCallEntry(
@@ -376,13 +380,10 @@ void registerWidgetAcpSuggestionsCursorsTests() {
         ),
       );
       await tester.pumpAndSettle();
-      // One rewind icon, at the run's end; never between its tool calls.
-      expect(findTooltip('Fork after these tool calls'), findsOneWidget);
-      expect(findTooltip('Fork before these tool calls'), findsNothing);
-      expect(findTooltip('Fork after this tool call'), findsNothing);
-      await tester.tap(findTooltip('Fork after these tool calls'));
-      await tester.pumpAndSettle();
-      expect(forked, ['c-after']);
+      // Tool rows show no corner; forks live on the messages around them.
+      expect(find.byKey(const ValueKey('acp-entry-corner')), findsNothing);
+      expect(find.byIcon(Icons.history_rounded), findsNothing);
+      expect(forked, isEmpty);
     });
   });
 
@@ -410,8 +411,10 @@ void registerWidgetAcpSuggestionsCursorsTests() {
         tester,
         fakeAcpSession(timeline: _timelineWithCursor(fork: false)),
       );
-      // The prompt's Copy comes first, the reply's second.
-      await tester.tap(findTooltip('Copy message').last);
+      // The prompt's corner comes first, the reply's second.
+      await tester.tap(find.byKey(const ValueKey('acp-entry-corner')).last);
+      await tester.pumpAndSettle();
+      await tester.tap(findTooltip('Copy message'));
       await tester.pumpAndSettle();
       expect(clipboard, 'Done.');
       expect(find.text('Message copied'), findsOneWidget);

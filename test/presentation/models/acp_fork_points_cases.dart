@@ -131,6 +131,42 @@ void registerPresentationModelsAcpForkPointsTests() {
       );
     });
 
+    test('offers a point after a tool call on the prompt that follows', () {
+      final turn = d.AcpTimelineBuilder();
+      _apply(turn, _chunk('agent_message_chunk', 'a1', 'Running it'));
+      _apply(turn, {
+        'sessionUpdate': 'tool_call',
+        'toolCallId': 't9',
+        'title': 'Run tests',
+      });
+      _apply(turn, _chunk('user_message_chunk', 'u9', 'Next'));
+      _apply(turn, _cursor('c-tool', 'tool_call', 't9', 'after'));
+      final points = acpForkPoints(turn.snapshot());
+      final prompt = acpPresentationEntryId(
+        turn.snapshot().entries.firstWhere(
+          (e) => e is d.AcpMessageEntry && e.messageId == 'u9',
+        ),
+      );
+      expect(points[prompt]!.single.cursorId, 'c-tool');
+      expect(points[prompt]!.single.label, 'Fork before this message');
+
+      // Not when something else comes between them.
+      final other = d.AcpTimelineBuilder();
+      _apply(other, {
+        'sessionUpdate': 'tool_call',
+        'toolCallId': 't9',
+        'title': 'Run tests',
+      });
+      _apply(other, _chunk('agent_message_chunk', 'a2', 'Done'));
+      _apply(other, _chunk('user_message_chunk', 'u9', 'Next'));
+      _apply(other, _cursor('c-tool', 'tool_call', 't9', 'after'));
+      expect(acpForkPoints(other.snapshot()).keys, [
+        acpPresentationEntryId(
+          other.snapshot().entries.whereType<d.AcpToolCallEntry>().single,
+        ),
+      ]);
+    });
+
     test('drops a point once the agent clears its fork capability', () {
       _apply(builder, _cursor('c1', 'agent_message', 'a1', 'after'));
       expect(acpForkPoints(builder.snapshot()), hasLength(1));

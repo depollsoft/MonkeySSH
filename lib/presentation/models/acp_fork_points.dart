@@ -115,6 +115,23 @@ Map<String, List<AcpForkPoint>> acpForkPoints(d.AcpTimeline timeline) {
       side: side,
       noun: noun,
     );
+    // The transcript offers forks only on messages and thoughts. A point
+    // after a tool call or compaction is the same position as before the
+    // user's message that directly follows it, so it is offered there too.
+    if (side == AcpForkSide.after &&
+        (anchor.type == 'tool_call' || anchor.type == 'compaction')) {
+      final next = _nextRootEntry(timeline.entries, entry);
+      if (next case d.AcpMessageEntry(role: d.AcpMessageRole.user)) {
+        (bySide[acpPresentationEntryId(next)] ??= {}).putIfAbsent(
+          AcpForkSide.before,
+          () => AcpForkPoint(
+            cursorId: cursor.cursorId,
+            side: AcpForkSide.before,
+            noun: 'message',
+          ),
+        );
+      }
+    }
   }
   return {
     for (final MapEntry(:key, :value) in bySide.entries)
@@ -123,4 +140,23 @@ Map<String, List<AcpForkPoint>> acpForkPoints(d.AcpTimeline timeline) {
         ?value[AcpForkSide.after],
       ]),
   };
+}
+
+/// The root-session entry right after [entry], skipping a subagent's nested
+/// output, which is not on the root timeline.
+d.AcpTimelineEntry? _nextRootEntry(
+  List<d.AcpTimelineEntry> entries,
+  d.AcpTimelineEntry entry,
+) {
+  final index = entries.indexOf(entry);
+  if (index < 0) return null;
+  for (final next in entries.skip(index + 1)) {
+    final nested = switch (next) {
+      d.AcpMessageEntry(:final parentToolCallId) ||
+      d.AcpToolCallEntry(:final parentToolCallId) => parentToolCallId != null,
+      d.AcpActivityRecord(:final scope) => scope != null,
+    };
+    if (!nested) return next;
+  }
+  return null;
 }

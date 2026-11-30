@@ -331,6 +331,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   bool _earlierTranscriptLoadScheduled = false;
   int _earlierTranscriptAnchorGeneration = 0;
   int? _stickyPromptIndex;
+
+  /// The entry whose corner shows its actions; at most one at a time.
+  String? _expandedCorner;
   int? _firstVisibleEntryIndex;
   Timer? _promptNavigationHideTimer;
   bool _promptNavigationVisible = false;
@@ -1004,6 +1007,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             notification.dragDetails != null ||
         notification is UserScrollNotification &&
             notification.direction != ScrollDirection.idle;
+    // Scrolling by hand closes an open corner, like a tap elsewhere.
+    if (userInitiated && _expandedCorner != null) {
+      setState(() => _expandedCorner = null);
+    }
     if (userInitiated) {
       // The user's own scroll wins over a search reveal still seeking.
       _searchRevealGeneration++;
@@ -1414,7 +1421,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     required AcpThreadNavigation navigation,
     AcpSubagentTranscriptEntry? subagent,
     Widget? usageTrailing,
-    Widget? corner,
+    ({Widget toggle, Widget? icons})? corner,
   }) {
     final expanded = subagent == null
         ? null
@@ -1432,7 +1439,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           onOpenResource: navigation.onOpenResource,
           onCopyResource: widget.onCopyResource,
           onTapPath: acpPathTapHandler(navigation.onTapLink),
-          trailing: corner,
+          trailing: corner?.toggle,
+          trailingActions: corner?.icons,
         );
       case AcpAssistantMessageEntry():
         return _AssistantMessage(
@@ -1448,7 +1456,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           revealToken: _searchRevealToken(entry),
           onTapLink: navigation.onTapLink,
           imageResolver: widget.imageResolver,
-          trailing: corner,
+          trailing: corner?.toggle,
+          trailingActions: corner?.icons,
         );
       case AcpPlanEntry():
         return AcpPlanView(
@@ -1623,7 +1632,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         onOpenResource: navigation.onOpenResource,
         onCopyResource: widget.onCopyResource,
         onTapPath: acpPathTapHandler(navigation.onTapLink),
-        trailing: corner,
+        trailing: corner?.toggle,
+        trailingActions: corner?.icons,
       );
     } else if (entry is AcpPlanEntry && threadChild.markdown != null) {
       content = AcpPlanView(
@@ -1669,7 +1679,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         widget.entryActions != null &&
         entry is! AcpUserPromptEntry &&
         entry is! AcpThoughtEntry) {
-      content = AcpTrailingCorner(corner: corner, child: content);
+      content = AcpTrailingCorner(
+        corner: corner?.toggle,
+        actions: corner?.icons,
+        child: content,
+      );
     }
     // Always wrapped so moving the highlight never remounts a child's state.
     final highlightActive =
@@ -1710,9 +1724,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     );
   }
 
-  /// The time and actions for the corner of a top-level entry's last row,
-  /// or null when there is nothing to show there.
-  Widget? _entryCorner(int absoluteIndex, AcpThreadChild row) {
+  /// The time, or marker, for the corner of a top-level entry's last row,
+  /// and the actions it shows while open; null when there is nothing to show.
+  ({Widget toggle, Widget? icons})? _entryCorner(
+    int absoluteIndex,
+    AcpThreadChild row,
+  ) {
     final entryActions = widget.entryActions;
     if (entryActions == null || row.subagent != null) return null;
     final next = absoluteIndex + 1 < _threadChildren.length
@@ -1720,9 +1737,34 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         : null;
     if (next != null && next.entryIndex <= row.lastEntryIndex) return null;
     final corner = entryActions.cornerFor(row.toolGroupEntries ?? [row.entry]);
-    return corner.isEmpty
-        ? null
-        : AcpEntryCornerActions(corner: corner, actions: entryActions);
+    if (corner.isEmpty) return null;
+    final id = row.entry.id;
+    final group = ('acp-entry-corner', id);
+    final expanded = corner.hasActions && _expandedCorner == id;
+    void dismiss() {
+      if (mounted && _expandedCorner == id) {
+        setState(() => _expandedCorner = null);
+      }
+    }
+
+    return (
+      toggle: AcpEntryCornerToggle(
+        corner: corner,
+        actions: entryActions,
+        expanded: expanded,
+        group: group,
+        onToggle: () => setState(() => _expandedCorner = expanded ? null : id),
+        onDismiss: dismiss,
+      ),
+      icons: expanded
+          ? AcpEntryCornerIcons(
+              corner: corner,
+              actions: entryActions,
+              group: group,
+              onDone: dismiss,
+            )
+          : null,
+    );
   }
 
   /// Puts the unread divider above the first row of its entry. Every row
