@@ -492,6 +492,12 @@ final class AcpInitializeResult implements AcpExtensible {
     );
   }
 
+  /// Whether this adapter accepts the ACP v1 mid-turn steering extension.
+  bool get supportsSteering => switch (meta['steering']) {
+    {'supported': true} => true,
+    _ => false,
+  };
+
   /// Negotiated ACP major version.
   final int protocolVersion;
 
@@ -1186,6 +1192,18 @@ final class AcpSessionListResult implements AcpExtensible {
 
   @override
   final AcpJsonMap extensions;
+}
+
+/// How the agent handled a mid-turn message.
+enum AcpSteeringOutcome {
+  /// The active turn accepted the input.
+  injected,
+
+  /// An older adapter consumed the input in a separate turn.
+  startedNewTurn,
+
+  /// The input was not consumed and can be sent normally.
+  declined,
 }
 
 /// Forward-compatible ACP prompt stop reason.

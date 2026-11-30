@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_timeline.dart';
 import 'acp_audio_player.dart';
 import 'acp_chat_typography.dart';
@@ -24,6 +25,8 @@ class AcpUserPromptView extends StatelessWidget {
     this.onOpenResource,
     this.onCopyResource,
     this.onTapPath,
+    this.onSteer,
+    this.steering = false,
     this.parts,
     this.segmentIndex,
     this.segmentCount,
@@ -46,6 +49,12 @@ class AcpUserPromptView extends StatelessWidget {
 
   /// Opens detected remote paths in literal prompt text.
   final ValueChanged<String>? onTapPath;
+
+  /// Offers this prompt to the running turn.
+  final ValueChanged<String>? onSteer;
+
+  /// Whether the steering request is awaiting acknowledgement.
+  final bool steering;
 
   /// Ordered content rendered by this virtual segment.
   final List<AcpPromptPart>? parts;
@@ -98,6 +107,7 @@ class AcpUserPromptView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final badgeColor = scheme.surfaceContainerLow;
     final visibleParts = parts ?? entry.parts;
     final index = segmentIndex;
     final count = segmentCount;
@@ -111,7 +121,7 @@ class AcpUserPromptView extends StatelessWidget {
     return Semantics(
       container: true,
       label: entry.queued && isFirstSegment
-          ? 'Your message, queued$segmentDescription'
+          ? 'Your message, ${steering ? 'steering' : 'queued'}$segmentDescription'
           : 'Your message$segmentDescription',
       child: DecoratedBox(
         decoration: BoxDecoration(
@@ -134,37 +144,62 @@ class AcpUserPromptView extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               if (entry.queued && isFirstSegment) ...[
-                DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: scheme.primaryContainer,
-                    borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: FluttyTheme.spacingSm,
-                      vertical: FluttyTheme.spacingXs,
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.schedule,
-                          size: 13,
-                          color: scheme.onPrimaryContainer,
+                Wrap(
+                  spacing: FluttyTheme.spacingSm,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: badgeColor,
+                        borderRadius: BorderRadius.circular(
+                          FluttyTheme.radiusSm,
                         ),
-                        const SizedBox(width: FluttyTheme.spacingXs),
-                        Text(
-                          'queued',
-                          style: AcpChatTypography.monoStyleOf(context)
-                              .copyWith(
-                                color: scheme.onPrimaryContainer,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                              ),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: FluttyTheme.spacingSm,
+                          vertical: FluttyTheme.spacingXs,
                         ),
-                      ],
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              steering
+                                  ? Icons.turn_right_rounded
+                                  : Icons.schedule,
+                              size: 13,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: FluttyTheme.spacingXs),
+                            Text(
+                              steering ? 'steering…' : 'queued',
+                              style: AcpChatTypography.monoStyleOf(context)
+                                  .copyWith(
+                                    color: scheme.onSurfaceVariant,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
-                  ),
+                    if (onSteer != null &&
+                        entry.localMessageId != null &&
+                        !steering)
+                      TextButton.icon(
+                        onPressed: () => onSteer!(entry.localMessageId!),
+                        style: TextButton.styleFrom(
+                          minimumSize: const Size(44, 44),
+                          foregroundColor: legibleColor(
+                            scheme.primary,
+                            background: scheme.surfaceContainerHighest,
+                          ),
+                        ),
+                        icon: const Icon(Icons.turn_right_rounded, size: 18),
+                        label: const Text('Steer now'),
+                      ),
+                  ],
                 ),
                 const SizedBox(height: FluttyTheme.spacingSm),
               ],

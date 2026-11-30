@@ -34,6 +34,7 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 class _FakeAcpServer implements AcpTransport {
   _FakeAcpServer({
     this.supportsResume = true,
+    this.supportsSteering = false,
     this.supportsLoad = true,
     this.authMethods = const <Map<String, Object?>>[],
     this.failNewSession = false,
@@ -78,6 +79,10 @@ class _FakeAcpServer implements AcpTransport {
   bool holdClose = false;
 
   final bool supportsResume;
+  final bool supportsSteering;
+  final steeringGate = Completer<String>();
+  final steeringRequests = <Map<String, Object?>>[];
+  final promptInputs = <Object?>[];
 
   /// Advertises `agentCapabilities.auth.logout`.
   final bool supportsLogout;
@@ -209,6 +214,10 @@ class _FakeAcpServer implements AcpTransport {
         }
         _reply(id, {
           'protocolVersion': 1,
+          if (supportsSteering)
+            '_meta': {
+              'steering': {'supported': true},
+            },
           'agentCapabilities': {
             'loadSession': supportsLoad,
             if (supportsLogout) 'auth': {'logout': <String, Object?>{}},
@@ -330,7 +339,18 @@ class _FakeAcpServer implements AcpTransport {
       case 'logout':
         authenticated = false;
         _reply(id, <String, Object?>{});
+      case '_session/steering':
+        steeringRequests.add(
+          (message['params']! as Map).cast<String, Object?>(),
+        );
+        // Leave the write path available while the provider decides.
+        unawaited(
+          steeringGate.future.then(
+            (outcome) => _reply(id, {'outcome': outcome}),
+          ),
+        );
       case 'session/prompt':
+        promptInputs.add((message['params']! as Map)['prompt']);
         if (promptRequiresAuthentication && !authenticated) {
           _replyError(id, -32000, 'Authentication required');
         } else if (promptErrorMessage != null) {
@@ -2269,6 +2289,108 @@ void registerDomainServicesAcpSessionManagerTests() {
         },
       );
 
+      for (final outcome in [
+        'injected',
+        'promptRequired',
+        'failed',
+        'startedNewTurn',
+        'unknown',
+      ]) {
+        test(
+          'steering a selected queued prompt handles $outcome without double delivery',
+          () async {
+            final server = _FakeAcpServer(supportsSteering: true)
+              ..holdPrompts = true;
+            final local = buildManagerWith(
+              _FakeConnector(serverFactory: (_, _) => server),
+            );
+            final launch = await local.startNewSession(
+              hostId: 1,
+              providerId: AcpBuiltinProviderIds.codex,
+              cwd: '/repo',
+            );
+            final key = (launch as AcpSessionLaunchStarted).key;
+            final first = local.prompt(key, const [AcpTextContent('active')]);
+            final second = local.prompt(key, const [AcpTextContent('wait')]);
+            const selected = [
+              AcpTextContent('use this'),
+              AcpImageContent(data: 'AQ==', mimeType: 'image/png'),
+            ];
+            final third = local.prompt(key, selected);
+            final thirdOutcome = outcome == 'unknown'
+                ? expectLater(third, throwsA(isA<AcpProtocolException>()))
+                : third.then<void>((_) {});
+            List<AcpMessageEntry> messages() => local.state
+                .byKeyValue(key.value)!
+                .timeline
+                .entries
+                .whereType<AcpMessageEntry>()
+                .where((entry) => entry.role == AcpMessageRole.user)
+                .toList();
+            final id = messages().last.messageId!;
+            final steer = local.steerQueuedPrompt(key, id);
+            await local.steerQueuedPrompt(key, id);
+            await _pump();
+            expect(server.steeringRequests.single, {
+              'sessionId': key.acpSessionId,
+              'prompt': [for (final block in selected) block.toJson()],
+              '_meta': {
+                'steering': {'idleBehavior': 'promptRequired'},
+              },
+            });
+            expect(local.state.byKeyValue(key.value)!.steeringMessageId, id);
+            expect(server.cancelledSessions, isEmpty);
+            if (outcome == 'injected') {
+              server.steeringGate.complete(outcome);
+              expect(await steer, AcpSteeringOutcome.injected);
+              // Codex may echo the steer after more output from the active turn.
+              server.pushUpdate(key.acpSessionId, {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': 'still working'},
+              });
+              for (final block in selected) {
+                server.pushUpdate(key.acpSessionId, {
+                  'sessionUpdate': 'user_message_chunk',
+                  'content': block.toJson(),
+                });
+              }
+              await _pump();
+              expect(
+                local.state.byKeyValue(key.value)!.promptStatus,
+                AcpPromptStatus.streaming,
+              );
+              expect(server.promptInputs, hasLength(1));
+            }
+            server.completeNextPrompt();
+            await first;
+            await _pump();
+            if (outcome != 'injected') {
+              expect(server.promptInputs, hasLength(1));
+              server.steeringGate.complete(outcome);
+              await steer;
+            }
+            await _pump();
+            final declined = outcome == 'promptRequired' || outcome == 'failed';
+            expect(messages().last.queued, declined);
+            expect(server.promptInputs.last, [
+              const AcpTextContent('wait').toJson(),
+            ]);
+            server.completeNextPrompt();
+            await second;
+            if (declined) {
+              await _pump();
+              expect(server.promptInputs.last, [
+                for (final block in selected) block.toJson(),
+              ]);
+              server.completeNextPrompt();
+            }
+            await thirdOutcome;
+            expect(server.promptInputs, hasLength(declined ? 3 : 2));
+            expect(messages(), hasLength(3));
+          },
+        );
+      }
+
       test(
         'queues follow-up prompts and dispatches them sequentially',
         () async {
@@ -2292,6 +2414,12 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(userMessages, hasLength(2));
           expect(userMessages.first.queued, isFalse);
           expect(userMessages.last.queued, isTrue);
+          expect(
+            manager.state.byKeyValue(key.value)!.canSteerQueuedPrompt,
+            isFalse,
+          );
+          await manager.steerQueuedPrompt(key, userMessages.last.messageId!);
+          expect(server.steeringRequests, isEmpty);
 
           server.completeNextPrompt();
           await first;

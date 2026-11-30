@@ -433,6 +433,7 @@ AcpTimelineEntry? _mapMessage(
         parts: parts,
         parentToolCallId: entry.parentToolCallId,
         queued: entry.queued,
+        localMessageId: entry.isLocalPrompt ? entry.messageId : null,
       );
     case d.AcpMessageRole.agent:
       final entryId = acpPresentationEntryId(entry);

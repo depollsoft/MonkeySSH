@@ -31,7 +31,8 @@ import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_authentication.dart';
 import '../../domain/models/acp_content.dart' show AcpTextContent;
 import '../../domain/models/acp_native_preview.dart';
-import '../../domain/models/acp_protocol.dart' show AcpStopReason;
+import '../../domain/models/acp_protocol.dart'
+    show AcpSteeringOutcome, AcpStopReason;
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
@@ -1955,6 +1956,21 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             onNotification: _handleTranscriptScroll,
             child: AcpMessageThread(
               entries: entries,
+              onSteerQueuedPrompt: session.canSteerQueuedPrompt
+                  ? (id) async {
+                      final outcome = await ref
+                          .read(acpSessionManagerProvider)
+                          .steerQueuedPrompt(session.key, id);
+                      if (outcome == AcpSteeringOutcome.declined &&
+                          mounted &&
+                          _key == session.key) {
+                        _showSnack(
+                          'This turn couldn’t take the message. It will send in queue order.',
+                        );
+                      }
+                    }
+                  : null,
+              steeringMessageId: session.steeringMessageId,
               controller: _scroll,
               maxContentWidth: measure,
               followTail: _autoScroll,

@@ -839,6 +839,8 @@ class AcpTimelineBuilder {
   bool _overflowed = false;
   int _nextLocalUserMessageId = 0;
   String? _pendingLocalUserMessageId;
+  // A steer may be echoed after more output from the original turn.
+  final _pendingSteerEchoes = <String>{};
   bool _suppressingUserEcho = false;
   String? _suppressedUserEchoMessageId;
 
@@ -880,9 +882,22 @@ class AcpTimelineBuilder {
   /// This is a turn boundary: a late unlabelled chunk from the previous turn
   /// may have reopened a message, and the new turn must not append to it.
   AcpTimeline markLocalUserPromptDispatched(String messageId) {
+    _pendingSteerEchoes.clear();
     _clearPendingUserEcho();
     _pendingLocalUserMessageId = messageId;
     _openMessages.remove(null);
+    return markLocalUserPromptSent(messageId);
+  }
+
+  /// Allows the provider to echo a steer between chunks of the active reply.
+  void expectSteerEcho(String messageId) => _pendingSteerEchoes.add(messageId);
+
+  /// Stops matching echoes once the provider declines a steer.
+  void forgetSteerEcho(String messageId) =>
+      _pendingSteerEchoes.remove(messageId);
+
+  /// Clears a local prompt's queued flag without rearming echo suppression.
+  AcpTimeline markLocalUserPromptSent(String messageId) {
     final index = _entries.indexWhere(
       (entry) =>
           entry is AcpMessageEntry &&
@@ -1160,6 +1175,30 @@ class AcpTimelineBuilder {
         ? _claudeParentToolUseId(update.meta)
         : acpChildGroup(child);
     final block = update.content;
+    if (parentToolCallId == null &&
+        role == AcpMessageRole.user &&
+        _pendingSteerEchoes.isNotEmpty) {
+      for (final entry in _entries.whereType<AcpMessageEntry>()) {
+        if (!_pendingSteerEchoes.contains(entry.messageId)) continue;
+        final first = entry.content.firstOrNull;
+        final matches = switch ((first, block)) {
+          (AcpTextContent(:final text), AcpTextContent(text: final chunk)) =>
+            chunk.isNotEmpty && text.startsWith(chunk),
+          _ =>
+            first != null &&
+                const DeepCollectionEquality().equals(
+                  first.toJson(),
+                  block.toJson(),
+                ),
+        };
+        if (matches) {
+          _pendingSteerEchoes.remove(entry.messageId);
+          _clearPendingUserEcho();
+          _pendingLocalUserMessageId = entry.messageId;
+          break;
+        }
+      }
+    }
     if (child == null &&
         role == AcpMessageRole.user &&
         _shouldSuppressUserEcho(messageId)) {
@@ -1775,6 +1814,9 @@ class AcpTimelineBuilder {
     while (_entries.length > _limits.maxEntries ||
         (_totalBytes > _limits.maxTotalBytes && _entries.length > 1)) {
       final dropped = _entries.removeAt(0);
+      if (dropped is AcpMessageEntry) {
+        _pendingSteerEchoes.remove(dropped.messageId);
+      }
       _totalBytes -= approximateTimelineEntryBytes(dropped);
       _overflowed = true;
       droppedThisCall = true;
