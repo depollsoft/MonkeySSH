@@ -26,6 +26,8 @@ import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/git_working_tree.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
+import 'package:monkeyssh/domain/models/terminal_theme.dart';
+import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/acp_concurrency_policy.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
@@ -87,6 +89,7 @@ Widget _wrap(
   EdgeInsets mediaViewInsets = EdgeInsets.zero,
   ValueListenable<double>? keyboardInset,
   List<Override> overrides = const [],
+  ThemeData? theme,
 }) {
   final ssh = MockSshService();
   final launchPreferences = MockHostCliLaunchPreferencesService();
@@ -153,6 +156,7 @@ Widget _wrap(
       ...overrides,
     ],
     child: MaterialApp(
+      theme: theme,
       home: keyboardInset == null
           ? media(mediaViewInsets)
           : ValueListenableBuilder<double>(
@@ -887,6 +891,56 @@ void main() {
     expect(find.text('anthropic/Claude Sonnet'), findsNWidgets(2));
     expect(find.text('openai/GPT-5'), findsOneWidget);
     expect(find.text('google/Gemini Pro'), findsOneWidget);
+  });
+
+  testWidgets('selector captions stay legible on every terminal theme', (
+    tester,
+  ) async {
+    final session = fakeAcpSession(
+      configOptions: const [
+        AcpSelectConfigOption(
+          id: 'model',
+          name: 'Model',
+          currentValue: 'sonnet',
+          category: 'model',
+          options: [
+            AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+            AcpConfigValue(value: 'opus', name: 'Opus'),
+          ],
+        ),
+      ],
+    );
+    final themes = [
+      FluttyTheme.dark,
+      for (final terminalTheme in TerminalThemes.all)
+        FluttyTheme.fromTerminalTheme(
+          terminalTheme,
+          brightness: terminalTheme.isDark ? Brightness.dark : Brightness.light,
+        ),
+    ];
+    for (final theme in themes) {
+      await tester.pumpWidget(
+        _wrap(
+          FakeAcpSessionManager(sessions: [session]),
+          embedded: true,
+          theme: theme,
+        ),
+      );
+      await tester.pumpAndSettle();
+      final caption = tester.widget<Text>(find.text('model'));
+      final pill = theme.colorScheme.surfaceContainerHighest;
+      expect(
+        contrastRatio(Color.alphaBlend(caption.style!.color!, pill), pill),
+        greaterThanOrEqualTo(3),
+      );
+      if (identical(theme, themes.first)) {
+        // The app's own dark theme keeps the faded caption as designed.
+        expect(
+          caption.style!.color,
+          theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
+        );
+      }
+    }
   });
 
   testWidgets(

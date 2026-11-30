@@ -39,6 +39,7 @@ import '../../domain/models/acp_terminal_display.dart';
 import '../../domain/models/acp_timeline.dart' as domain;
 import '../../domain/models/acp_updates.dart';
 import '../../domain/models/agent_launch_preset.dart';
+import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_attachment_service.dart';
 import '../../domain/services/acp_composer_draft_store.dart';
@@ -2934,8 +2935,13 @@ class _AcpQuickSelector extends StatefulWidget {
   // field name rather than a second value.
   static TextStyle _captionStyle(ThemeData theme) =>
       FluttyTheme.monoStyle.copyWith(
-        // Faded below the muted ink so the value stays the pill's voice.
-        color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
+        // Faded below the muted ink so the value stays the pill's voice, but
+        // never below 3:1 on the pill, which terminal themes can push it to.
+        color: legibleColor(
+          theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
+          background: theme.colorScheme.surfaceContainerHighest,
+          minimumContrast: 3,
+        ),
         fontSize: 8.5,
         fontWeight: FontWeight.w400,
         height: 1.2,
