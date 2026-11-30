@@ -26,6 +26,7 @@ class AcpUserPromptView extends StatelessWidget {
     this.onCopyResource,
     this.onTapPath,
     this.onSteer,
+    this.steerEnabled = true,
     this.steering = false,
     this.parts,
     this.segmentIndex,
@@ -50,8 +51,14 @@ class AcpUserPromptView extends StatelessWidget {
   /// Opens detected remote paths in literal prompt text.
   final ValueChanged<String>? onTapPath;
 
-  /// Offers this prompt to the running turn.
+  /// Offers this prompt to the running turn. Null when the agent cannot
+  /// steer, which leaves the header without a Steer button.
   final ValueChanged<String>? onSteer;
+
+  /// Whether Steer can be used right now. It is disabled rather than removed
+  /// while it is not, such as while another prompt is steering, so the header
+  /// keeps its layout.
+  final bool steerEnabled;
 
   /// Whether the steering request is awaiting acknowledgement.
   final bool steering;
@@ -223,7 +230,7 @@ class AcpUserPromptView extends StatelessWidget {
                             maintainAnimation: true,
                             maintainState: true,
                             child: TextButton.icon(
-                              onPressed: steering
+                              onPressed: steering || !steerEnabled
                                   ? null
                                   : () => onSteer!(entry.localMessageId!),
                               style: TextButton.styleFrom(

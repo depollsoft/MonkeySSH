@@ -2248,7 +2248,10 @@ void main() {
               width: width,
               child: AcpMessageThread(
                 entries: entries,
+                // As AgentChatScreen wires it: the callback stays while a
+                // steer is in flight, and Steer is disabled instead.
                 onSteerQueuedPrompt: (_) {},
+                canSteerQueuedPrompt: steering == null,
                 steeringMessageId: steering,
               ),
             ),
@@ -2304,6 +2307,42 @@ void main() {
       expect(width, lessThan(480));
       await expectSteadyWhenSteering(tester, width: width);
     });
+  });
+
+  testWidgets('other queued prompts keep a disabled Steer while one steers', (
+    tester,
+  ) async {
+    final entries = [
+      for (final id in ['a', 'b'])
+        AcpUserPromptEntry(
+          id: id,
+          localMessageId: 'local-$id',
+          queued: true,
+          parts: [AcpTextPart('follow up $id')],
+        ),
+    ];
+    Widget thread({String? steering}) => wrap(
+      AcpMessageThread(
+        entries: entries,
+        onSteerQueuedPrompt: (_) {},
+        canSteerQueuedPrompt: steering == null,
+        steeringMessageId: steering,
+      ),
+    );
+    await tester.pumpWidget(thread());
+    final other = find.widgetWithText(AcpUserPromptView, 'follow up b');
+    final before = tester.getRect(other);
+    await tester.pumpWidget(thread(steering: 'local-a'));
+    final otherButton = find.descendant(
+      of: other,
+      matching: find.byWidgetPredicate((widget) => widget is TextButton),
+    );
+    expect(tester.widget<TextButton>(otherButton).onPressed, isNull);
+    expect(
+      find.descendant(of: other, matching: find.text('Steer now')),
+      findsOneWidget,
+    );
+    expect(tester.getRect(other).height, before.height);
   });
 
   testWidgets('dispatches each entry type', (tester) async {
