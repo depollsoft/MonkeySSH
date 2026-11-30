@@ -1294,8 +1294,9 @@ class AcpSessionManager {
     return _serialize(() async {
       final controller = _controllers[key.value];
       if (controller == null) {
-        _throwIfOpenFailedMeanwhile(requested);
-        return;
+        // A stop or close that ran first already ended it.
+        if (requested == null || requested._stopped) return;
+        throw _sessionGoneBeforeRequest;
       }
       await controller.closeRemoteSession();
       await _stopAll([key]);
@@ -1310,24 +1311,22 @@ class AcpSessionManager {
       final controller = _controllers[key.value];
       if (controller != null) {
         await controller.deleteRemoteSession();
-      } else {
-        _throwIfOpenFailedMeanwhile(requested);
+      } else if (requested != null) {
+        // Even a stop leaves what the agent stored.
+        throw _sessionGoneBeforeRequest;
       }
       await _stopAll([key]);
       await _recentSessions.remove(key);
     }, adopts: key.bridge);
   }
 
-  /// A session still opening when a close or delete was asked for is dropped
-  /// if that open fails. Its agent then can't be reached and its bridge isn't
-  /// tracked, so the request fails rather than report a success it didn't
-  /// have.
-  void _throwIfOpenFailedMeanwhile(_SessionController? requested) {
-    if (requested == null) return;
-    throw const AcpConnectionClosedException(
-      'The session closed before the request ran',
-    );
-  }
+  /// A session there when a close or delete was asked for can be gone when
+  /// the request runs, most often because the open it waited for failed. Its
+  /// agent can't be reached then and its bridge isn't tracked, so the request
+  /// fails rather than report a success it didn't have.
+  static const _sessionGoneBeforeRequest = AcpConnectionClosedException(
+    'The session closed before the request ran',
+  );
 
   /// Forks [key] into a new ACP session on the same bridge, when supported.
   ///
@@ -2078,6 +2077,7 @@ class AcpSessionManager {
         }
 
         _controllers.remove(key.value);
+        controller._stopped = true;
         // Cancel only this session's own pending permission/write requests
         // before releasing its lease. A sibling fork keeps its own requests
         // and terminals through the shared capability service.
@@ -2977,6 +2977,9 @@ class _SessionController {
   /// Whether the user opened this session here. Only those are recorded as
   /// recent; a background attach is not, until the user opens it.
   bool openedByUser = true;
+
+  /// Whether a stop, a close or its window's close ended this session.
+  var _stopped = false;
 
   var _backgroundIngest = false;
 

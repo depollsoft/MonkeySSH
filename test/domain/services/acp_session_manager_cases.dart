@@ -3063,6 +3063,28 @@ void registerDomainServicesAcpSessionManagerTests() {
           }
         });
 
+        test('a close queued behind a stop succeeds, and a delete does '
+            'not', () async {
+          isPro = true;
+          final first = await startCopilot();
+          final second = await startCopilot();
+
+          final stopping = manager.stopSession(first);
+          final closing = manager.closeSession(first);
+          await stopping;
+          await closing;
+
+          // A stop leaves what the agent stored, so nothing was deleted.
+          final stoppingSecond = manager.stopSession(second);
+          final deleting = manager.deleteSession(second);
+          await stoppingSecond;
+          await expectLater(
+            deleting,
+            throwsA(isA<AcpConnectionClosedException>()),
+          );
+          expect(connector.stoppedBridges, [first.bridgeId, second.bridgeId]);
+        });
+
         test('a background reconnect leaves a session the user detached '
             'alone', () async {
           isPro = true;
