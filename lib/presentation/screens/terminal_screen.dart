@@ -9697,6 +9697,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!mounted) {
       return;
     }
+    // A window still attaching in the background now belongs to the user;
+    // acting on another window must not cut its history load short.
+    ref.read(acpSessionManagerProvider).adoptBackgroundReconnect(key);
     if (key.hostId != widget.hostId) {
       unawaited(
         context.push<void>(

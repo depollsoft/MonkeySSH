@@ -62,6 +62,7 @@ AcpSessionState _session(
   String bridgeId, {
   required AcpConnectionStatus status,
   bool attached = true,
+  AcpDetachReason? detachReason,
 }) => AcpSessionState(
   key: AcpSessionKey.of(
     hostId: _hostId,
@@ -73,6 +74,7 @@ AcpSessionState _session(
   cwd: '/tracked/$bridgeId',
   status: status,
   attached: attached,
+  detachReason: detachReason,
   createdAt: DateTime(2026, 11, 29),
   lastActivityAt: DateTime(2026, 11, 29),
 );
@@ -204,7 +206,7 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
       expect(reconnectedBridges(), ['own-quiet']);
     });
 
-    test('reattaches a session this connection has not had live', () async {
+    test('reattaches a session the lost connection detached', () async {
       manager
         ..remoteBridges = [_bridge('parked', sessionId: '', reportsCwd: false)]
         ..emit(
@@ -214,6 +216,7 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
                 'parked',
                 status: AcpConnectionStatus.detached,
                 attached: false,
+                detachReason: AcpDetachReason.connectionLost,
               ),
             ],
           ),
@@ -307,30 +310,45 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
       expect(reconnectedBridges(), ['a', 'a']);
     });
 
-    test('leaves alone a window this connection already had live', () async {
-      manager.remoteBridges = [_bridge('a')];
-      update([const TmuxWindow(index: 0, name: 'zsh', isActive: true)]);
-      // Let the state subscription start before the session goes live.
-      await pumpEventQueue();
-      manager.emit(
-        AcpSessionManagerState(
-          sessions: [_session('a', status: AcpConnectionStatus.ready)],
-        ),
-      );
-      await pumpEventQueue();
-      // The user detached it, or the app locked.
-      manager.emit(
-        AcpSessionManagerState(
-          sessions: [
-            _session(
-              'a',
-              status: AcpConnectionStatus.detached,
-              attached: false,
-            ),
-          ],
-        ),
-      );
-      update([_nativeWindow(1, 'a')]);
+    test('leaves a window detached by the user or the lock alone', () async {
+      manager
+        ..remoteBridges = [
+          _bridge('user'),
+          _bridge('lock'),
+          _bridge('failed'),
+          _bridge('held'),
+        ]
+        ..emit(
+          AcpSessionManagerState(
+            sessions: [
+              _session(
+                'user',
+                status: AcpConnectionStatus.detached,
+                attached: false,
+                detachReason: AcpDetachReason.user,
+              ),
+              _session(
+                'lock',
+                status: AcpConnectionStatus.detached,
+                attached: false,
+                detachReason: AcpDetachReason.authLock,
+              ),
+              _session('failed', status: AcpConnectionStatus.failed),
+              // A read-only view of a chat another device holds.
+              _session(
+                'held',
+                status: AcpConnectionStatus.detached,
+                attached: false,
+              ),
+            ],
+          ),
+        );
+      update([
+        _nativeWindow(1, 'user'),
+        _nativeWindow(2, 'lock'),
+        _nativeWindow(3, 'failed'),
+        _nativeWindow(4, 'held'),
+      ]);
       await pumpEventQueue();
       expect(manager.reconnects, isEmpty);
     });

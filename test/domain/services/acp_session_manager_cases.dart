@@ -2914,10 +2914,113 @@ void registerDomainServicesAcpSessionManagerTests() {
           await _pump();
           await target.detachSession(first);
           expect(await background, isSuperseded());
-          expect(
-            target.state.byKeyValue(first.value)!.status,
-            AcpConnectionStatus.detached,
+          final parked = target.state.byKeyValue(first.value)!;
+          expect(parked.status, AcpConnectionStatus.detached);
+          // The user's detach, not the lost connection, so nothing reattaches
+          // it.
+          expect(parked.detachReason, AcpDetachReason.user);
+        });
+
+        Future<(AcpSessionManager, _FakeConnector, AcpSessionKey)>
+        restoredWithHeldLoad(Completer<void> loadGate) async {
+          final custom = _FakeConnector(
+            serverFactory: (_, bridgeId) => _FakeAcpServer(
+              loadResponseGate: bridgeId == 'bridge-1' ? loadGate.future : null,
+            ),
           );
+          final original = buildManagerWith(custom);
+          final first = await start(original);
+          await start(original);
+          await original.dispose();
+          return (buildManagerWith(custom), custom, first);
+        }
+
+        test('stopping a window during its first background load stops '
+            'its agent', () async {
+          isPro = true;
+          final loadGate = Completer<void>();
+          addTearDown(() {
+            if (!loadGate.isCompleted) loadGate.complete();
+          });
+          final (restored, custom, first) = await restoredWithHeldLoad(
+            loadGate,
+          );
+          final background = reconnect(restored, first, background: true);
+          await _pump();
+
+          await restored.stopSession(first);
+          expect(await background, isSuperseded());
+          expect(custom.stoppedBridges, [first.bridgeId]);
+          expect(restored.state.byKeyValue(first.value), isNull);
+        });
+
+        test('detaching a window during its first background load leaves it '
+            'detached', () async {
+          isPro = true;
+          final loadGate = Completer<void>();
+          addTearDown(() {
+            if (!loadGate.isCompleted) loadGate.complete();
+          });
+          final (restored, custom, first) = await restoredWithHeldLoad(
+            loadGate,
+          );
+          final background = reconnect(restored, first, background: true);
+          await _pump();
+
+          await restored.detachSession(first);
+          expect(await background, isSuperseded());
+          final parked = restored.state.byKeyValue(first.value)!;
+          expect(parked.status, AcpConnectionStatus.detached);
+          expect(parked.detachReason, AcpDetachReason.user);
+          expect(parked.isLive, isFalse);
+          expect(custom.stoppedBridges, isEmpty);
+        });
+
+        test('a window the user opened keeps loading when another window is '
+            'acted on', () async {
+          isPro = true;
+          final loadGate = Completer<void>();
+          addTearDown(() {
+            if (!loadGate.isCompleted) loadGate.complete();
+          });
+          final (restored, _, first) = await restoredWithHeldLoad(loadGate);
+          final background = reconnect(restored, first, background: true);
+          await _pump();
+          // The user opened it while its history loads.
+          await restored.selectSession(first);
+
+          final starting = restored.startNewSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            cwd: '/repo',
+          );
+          loadGate.complete();
+          expect(await background, isA<AcpSessionLaunchStarted>());
+          expect(await starting, isA<AcpSessionLaunchStarted>());
+          expect(restored.state.byKeyValue(first.value)!.isLive, isTrue);
+        });
+
+        test('a background attach enters recents only once opened', () async {
+          isPro = true;
+          final (restored, _, first) = await restoredWithHeldLoad(
+            Completer<void>()..complete(),
+          );
+          // Opened on an earlier run; forgotten since.
+          await recentSessions.remove(first);
+          Future<bool> recorded() async => (await recentSessions.list()).any(
+            (recent) => recent.key == first,
+          );
+
+          expect(
+            await reconnect(restored, first, background: true),
+            isA<AcpSessionLaunchStarted>(),
+          );
+          // Title updates from the replayed history do not record it either.
+          await Future<void>.delayed(const Duration(milliseconds: 600));
+          expect(await recorded(), isFalse);
+
+          await restored.selectSession(first);
+          expect(await recorded(), isTrue);
         });
 
         test('cancelling stops every background reconnect for good', () async {

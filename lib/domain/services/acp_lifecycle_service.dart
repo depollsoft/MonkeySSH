@@ -132,7 +132,7 @@ class AcpLifecycleService {
         .where((session) => session.isLive)
         .toList(growable: false);
     for (final session in live) {
-      await _detachSafely(session.key, reason: 'auth_locked');
+      await _detachSafely(session.key, reason: AcpDetachReason.authLock);
     }
   }
 
@@ -149,20 +149,20 @@ class AcpLifecycleService {
       if (_hasActiveSshSession(session.key.hostId)) {
         continue;
       }
-      await _detachSafely(session.key, reason: 'ssh_disconnected');
+      await _detachSafely(session.key, reason: AcpDetachReason.connectionLost);
     }
   }
 
   Future<bool> _detachSafely(
     AcpSessionKey key, {
-    required String reason,
+    required AcpDetachReason reason,
   }) async {
     try {
-      await _sessionManager.detachSession(key);
+      await _sessionManager.detachSession(key, reason: reason);
       _diagnostics.info(
         'acp.lifecycle',
         'auto_detached',
-        fields: {'hostId': key.hostId, 'reason': reason},
+        fields: {'hostId': key.hostId, 'reason': _diagnosticsReason(reason)},
       );
       return true;
     } on Object catch (error) {
@@ -171,13 +171,19 @@ class AcpLifecycleService {
         'auto_detach_failed',
         fields: {
           'hostId': key.hostId,
-          'reason': reason,
+          'reason': _diagnosticsReason(reason),
           'errorType': error.runtimeType,
         },
       );
       return false;
     }
   }
+
+  static String _diagnosticsReason(AcpDetachReason reason) => switch (reason) {
+    AcpDetachReason.authLock => 'auth_locked',
+    AcpDetachReason.connectionLost => 'ssh_disconnected',
+    AcpDetachReason.user => 'user',
+  };
 
   void _onManagerStateChanged(AcpSessionManagerState state) {
     final currentKeyValues = <String>{};

@@ -248,9 +248,16 @@ class FakeAcpSessionManager extends AcpSessionManager {
     stopped.add(key.value);
   }
 
+  /// Reasons passed to [detachSession], in call order.
+  final List<AcpDetachReason> detachReasons = <AcpDetachReason>[];
+
   @override
-  Future<void> detachSession(AcpSessionKey key) async {
+  Future<void> detachSession(
+    AcpSessionKey key, {
+    AcpDetachReason reason = AcpDetachReason.user,
+  }) async {
     detached.add(key.value);
+    detachReasons.add(reason);
   }
 
   @override

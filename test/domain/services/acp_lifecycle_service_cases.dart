@@ -193,7 +193,9 @@ void registerDomainServicesAcpLifecycleServiceTests() {
 
           expect(
             manager.state.sessions.every(
-              (session) => session.status == AcpConnectionStatus.detached,
+              (session) =>
+                  session.status == AcpConnectionStatus.detached &&
+                  session.detachReason == AcpDetachReason.authLock,
             ),
             isTrue,
           );
@@ -243,6 +245,8 @@ void registerDomainServicesAcpLifecycleServiceTests() {
             for (final s in manager.state.sessions) s.key.hostId: s,
           };
           expect(byHost[1]!.status, AcpConnectionStatus.detached);
+          // A lost connection is the one detach a reconnect may undo.
+          expect(byHost[1]!.detachReason, AcpDetachReason.connectionLost);
           expect(byHost[2]!.status, AcpConnectionStatus.ready);
           expect(connector.stoppedBridges, isEmpty);
         },

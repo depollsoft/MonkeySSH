@@ -396,11 +396,15 @@ class AcpSessionManager {
   /// [selectOnSuccess] is false for a background preload.
   ///
   /// A background preload yields to the user: any other lifecycle request
-  /// made while it is queued or running preempts it. It then returns
-  /// [AcpSessionLaunchFailed] with [acpBackgroundReconnectPreempted], or with
-  /// [acpBackgroundReconnectSuperseded] when the request was for the same
-  /// bridge, and leaves the session as it found it; the remote bridge keeps
-  /// running. It never starts a bridge for a window whose bridge has gone.
+  /// made while it is queued or running preempts it, and it returns
+  /// [AcpSessionLaunchFailed] with [acpBackgroundReconnectPreempted],
+  /// leaving the session as it found it. A detach, stop or close of the same
+  /// bridge supersedes it instead ([acpBackgroundReconnectSuperseded]) and
+  /// leaves the session detached for that request to act on. Opening the
+  /// same window, or [selectSession], adopts it: only such a teardown or
+  /// [cancelBackgroundReconnects] stops it then. The remote bridge keeps
+  /// running either way, and a preload never starts one for a window whose
+  /// bridge has gone.
   ///
   /// [chooseAuthentication] behaves as in [startNewSession]; background
   /// preloads omit it and keep failing with an authentication-required error.
@@ -427,7 +431,13 @@ class AcpSessionManager {
   }) {
     final bridge = AcpBridgeKey(host: AcpHostKey(hostId), bridgeId: bridgeId);
     final background = selectOnSuccess ? null : _BackgroundReconnect(bridge);
-    if (background != null) _backgroundReconnects.add(background);
+    if (background != null) {
+      _backgroundReconnects.add(background);
+    } else {
+      // Opening the window that is attaching in the background waits for
+      // that attach instead of starting over.
+      _adoptBackgroundReconnects(bridge);
+    }
     final result = _serialize(
       () => _reconnectSession(
         hostId: hostId,
@@ -447,7 +457,6 @@ class AcpSessionManager {
         background: background,
       ),
       background: background != null,
-      bridge: bridge,
     );
     if (background == null) return result;
     return result.whenComplete(() => _backgroundReconnects.remove(background));
@@ -702,7 +711,9 @@ class AcpSessionManager {
       } else {
         _emit();
       }
-      if (selectOnSuccess && !existing.isHeldElsewhere) {
+      if ((selectOnSuccess || background.adopted) &&
+          !existing.isHeldElsewhere) {
+        existing.openedByUser = true;
         await _recordRecent(existing.state);
       }
       return AcpSessionLaunchStarted(key);
@@ -785,8 +796,15 @@ class AcpSessionManager {
 
   /// Selects [key] as the active session and persists it as last-selected.
   Future<void> selectSession(AcpSessionKey key) async {
-    if (!_controllers.containsKey(key.value)) return;
+    final controller = _controllers[key.value];
+    if (controller == null) return;
+    adoptBackgroundReconnect(key);
     _select(key.value);
+    if (!controller.openedByUser) {
+      // Attached in the background and opened only now.
+      controller.openedByUser = true;
+      await _recordRecent(controller.state);
+    }
     await _recentSessions.setLastSelected(key);
   }
 
@@ -1149,7 +1167,7 @@ class AcpSessionManager {
         fields: {'hostId': key.hostId, 'errorType': error.runtimeType},
       );
     }
-  }, bridge: key.bridge);
+  }, supersedes: key.bridge);
 
   /// Restarts [key]'s agent after a `terminal` sign-in finished outside the
   /// ACP connection.
@@ -1213,7 +1231,7 @@ class AcpSessionManager {
           await _recentSessions.remove(key);
         }
         return restarted;
-      }, bridge: key.bridge);
+      }, supersedes: key.bridge);
 
   /// Ends the agent's signed-in state through [key] when the agent advertises
   /// `auth.logout`.
@@ -1228,12 +1246,19 @@ class AcpSessionManager {
   }
 
   /// Detaches locally from [key] while leaving the remote bridge running.
-  Future<void> detachSession(AcpSessionKey key) =>
-      _serialize(() => _requireController(key).detach(), bridge: key.bridge);
+  ///
+  /// [reason] is recorded on the session; see [AcpSessionState.detachReason].
+  Future<void> detachSession(
+    AcpSessionKey key, {
+    AcpDetachReason reason = AcpDetachReason.user,
+  }) => _serialize(
+    () => _requireController(key).detach(reason),
+    supersedes: key.bridge,
+  );
 
   /// Explicitly stops the remote bridge for [key] and releases resources.
   Future<void> stopSession(AcpSessionKey key) =>
-      _serialize(() => _stopAll([key]), bridge: key.bridge);
+      _serialize(() => _stopAll([key]), supersedes: key.bridge);
 
   /// Releases every local session owned by a MonkeyMux window that is about to
   /// be closed. The mux close command owns remote bridge termination; tearing
@@ -1252,7 +1277,7 @@ class AcpSessionManager {
         .map((controller) => controller.state.key)
         .toList(growable: false);
     return _stopAll(keys, stopRemoteBridges: false);
-  }, bridge: AcpBridgeKey(host: AcpHostKey(hostId), bridgeId: bridgeId));
+  }, supersedes: AcpBridgeKey(host: AcpHostKey(hostId), bridgeId: bridgeId));
 
   /// Closes the ACP session on the agent (when supported) and stops the bridge.
   Future<void> closeSession(AcpSessionKey key) => _serialize(() async {
@@ -1260,7 +1285,7 @@ class AcpSessionManager {
     if (controller == null) return;
     await controller.closeRemoteSession();
     await _stopAll([key]);
-  }, bridge: key.bridge);
+  }, supersedes: key.bridge);
 
   /// Deletes the stored ACP session (when supported), stops the bridge, and
   /// removes the recent-session reference.
@@ -1271,7 +1296,7 @@ class AcpSessionManager {
     }
     await _stopAll([key]);
     await _recentSessions.remove(key);
-  }, bridge: key.bridge);
+  }, supersedes: key.bridge);
 
   /// Forks [key] into a new ACP session on the same bridge, when supported.
   ///
@@ -1505,7 +1530,7 @@ class AcpSessionManager {
       );
     }
     return result;
-  }, bridge: key.bridge);
+  }, supersedes: key.bridge);
 
   /// Loads persisted recent sessions.
   Future<List<AcpRecentSessionRef>> loadRecentSessions() =>
@@ -1686,21 +1711,24 @@ class AcpSessionManager {
       background?.onAbort(attachment.closeForPreemption);
     }
 
-    final controller = _SessionController(
-      manager: this,
-      attachment: attachment,
-      providerLabel: launch.label,
-      launchArgv: launch.argv,
-      cwd: cwd,
-      workspace: workspace,
-      clock: _clock,
-      diagnostics: _diagnostics,
-      autoApprovePermissions: autoApprovePermissions,
-      // A stored session the running agent does not own yet needs the same
-      // history load as one opened on a new bridge.
-      freshBridge: startedBridge || loadStoredSession,
-      detachedTurnPollInterval: _detachedTurnPollInterval,
-    ).._acquireLease(attachment);
+    final controller =
+        _SessionController(
+            manager: this,
+            attachment: attachment,
+            providerLabel: launch.label,
+            launchArgv: launch.argv,
+            cwd: cwd,
+            workspace: workspace,
+            clock: _clock,
+            diagnostics: _diagnostics,
+            autoApprovePermissions: autoApprovePermissions,
+            // A stored session the running agent does not own yet needs the same
+            // history load as one opened on a new bridge.
+            freshBridge: startedBridge || loadStoredSession,
+            detachedTurnPollInterval: _detachedTurnPollInterval,
+          )
+          .._acquireLease(attachment)
+          ..openedByUser = selectOnSuccess;
 
     final selectedKeyBeforeProvisional = _selectedKeyValue;
     String? provisionalKeyValue;
@@ -1817,7 +1845,10 @@ class AcpSessionManager {
       // its transport.
       background?.clearAbort();
       if (replacing != null) await replacing.disposeLocal(permanent: false);
-      if (selectOnSuccess) await _recordRecent(controller.state);
+      if (selectOnSuccess || (background?.adopted ?? false)) {
+        controller.openedByUser = true;
+        await _recordRecent(controller.state);
+      }
       _diagnostics.info(
         'acp.manager',
         'session_open',
@@ -1840,6 +1871,17 @@ class AcpSessionManager {
       final preempted = background?.preempted ?? false;
       background?.clearAbort();
       if (await keepHeldController() case final held?) return held;
+      final parkFor = background?.supersededFor;
+      final published = provisionalKeyValue;
+      if (preempted &&
+          parkFor != null &&
+          published != null &&
+          identical(_controllers[published], controller)) {
+        // A detach, stop or close of this window superseded the attach. Keep
+        // the session, detached, so that request finds and handles it.
+        await controller.parkAfterSupersededOpen(parkFor);
+        return AcpSessionLaunchFailed(controller.state.key, background!.error);
+      }
       discardProvisionalController();
       if (preempted) {
         // The user's request closed this transport. The agent still owns its
@@ -2371,24 +2413,40 @@ class AcpSessionManager {
   /// opens it.
   void cancelBackgroundReconnects() {
     for (final reconnect in _backgroundReconnects.toList()) {
-      reconnect.preempt(supersede: true);
+      reconnect.preempt(supersede: AcpDetachReason.authLock);
+    }
+  }
+
+  /// Lets a background reconnect of [key]'s window finish when the user
+  /// acts on another window, because the user now has this one open.
+  void adoptBackgroundReconnect(AcpSessionKey key) =>
+      _adoptBackgroundReconnects(key.bridge);
+
+  void _adoptBackgroundReconnects(AcpBridgeKey bridge) {
+    for (final reconnect in _backgroundReconnects) {
+      if (reconnect.bridge == bridge) reconnect.adopt();
     }
   }
 
   /// Runs [action] on the lifecycle lane.
   ///
   /// A foreground action first preempts every background reconnect, queued
-  /// or running, so a user's request never waits behind a speculative
-  /// history load. One for the same [bridge] is superseded, so it is not
-  /// tried again. A [background] action preempts nothing.
+  /// or running and not adopted, so a user's request never waits behind a
+  /// speculative history load. A reconnect of the bridge it [supersedes]
+  /// (a detach, stop or close) is stopped even when adopted, and not tried
+  /// again. A [background] action preempts nothing.
   Future<T> _serialize<T>(
     Future<T> Function() action, {
     bool background = false,
-    AcpBridgeKey? bridge,
+    AcpBridgeKey? supersedes,
   }) {
     if (!background) {
       for (final reconnect in _backgroundReconnects.toList()) {
-        reconnect.preempt(supersede: reconnect.bridge == bridge);
+        reconnect.preempt(
+          supersede: reconnect.bridge == supersedes
+              ? AcpDetachReason.user
+              : null,
+        );
       }
     }
     return _mutationQueue.run(() {
@@ -2494,18 +2552,28 @@ final class _BackgroundReconnect {
   final AcpBridgeKey bridge;
 
   bool _preempted = false;
-  bool _superseded = false;
+  AcpDetachReason? _supersededFor;
+  bool _adopted = false;
   bool _aborted = false;
   void Function()? _abort;
 
   bool get preempted => _preempted;
+
+  /// Why a request for this bridge stopped it for good, if one did.
+  AcpDetachReason? get supersededFor => _supersededFor;
+
+  /// Whether the user opened the window, so other windows' requests leave
+  /// it alone.
+  bool get adopted => _adopted;
+
+  void adopt() => _adopted = true;
 
   /// Whether the transport was closed under the attach. A reply that came
   /// before the close can still let it finish, so success checks this too.
   bool get aborted => _aborted;
 
   /// The error a preempted reconnect returns.
-  AcpSessionError get error => _superseded
+  AcpSessionError get error => _supersededFor != null
       ? acpBackgroundReconnectSuperseded
       : acpBackgroundReconnectPreempted;
 
@@ -2523,9 +2591,14 @@ final class _BackgroundReconnect {
   /// Forgets the abort once the attach has finished either way.
   void clearAbort() => _abort = null;
 
-  /// Stops this reconnect; with [supersede], for good.
-  void preempt({bool supersede = false}) {
-    if (supersede) _superseded = true;
+  /// Stops this reconnect unless it was adopted; with [supersede], for good
+  /// and even when adopted.
+  void preempt({AcpDetachReason? supersede}) {
+    if (supersede != null) {
+      _supersededFor ??= supersede;
+    } else if (_adopted) {
+      return;
+    }
     if (_preempted) return;
     _preempted = true;
     final abort = _abort;
@@ -2826,6 +2899,10 @@ class _SessionController {
   AcpSessionState? _publishedState;
   late AcpSessionKey _key;
   var _holdsAttachment = false;
+
+  /// Whether the user opened this session here. Only those are recorded as
+  /// recent; a background attach is not, until the user opens it.
+  bool openedByUser = true;
   var _disposed = false;
 
   /// Current immutable working state.
@@ -4152,6 +4229,8 @@ class _SessionController {
   }
 
   void _scheduleRecentPersistence() {
+    // A session attached in the background enters recents once opened.
+    if (!openedByUser) return;
     _recentPersistTimer?.cancel();
     _recentPersistTimer = Timer(
       const Duration(milliseconds: 500),
@@ -4862,11 +4941,25 @@ class _SessionController {
   /// no lease) is a no-op and never decrements the shared attachment's
   /// reference count a second time. A detached original therefore can never
   /// stop a bridge still used by a fork.
-  Future<void> detach() async {
-    if (!_holdsAttachment) return;
+  Future<void> detach(AcpDetachReason reason) async {
+    if (!_holdsAttachment) {
+      // Already parked, for example by a superseded background attach: keep
+      // the latest reason, so a user's detach is not taken for a lost
+      // connection.
+      if (_state.status == AcpConnectionStatus.detached &&
+          _state.remoteWriter == null &&
+          _state.detachReason != reason) {
+        _update((s) => s.copyWith(detachReason: reason));
+      }
+      return;
+    }
     _stopDetachedTurnMonitor();
     _update(
-      (s) => s.copyWith(status: AcpConnectionStatus.detached, attached: false),
+      (s) => s.copyWith(
+        status: AcpConnectionStatus.detached,
+        attached: false,
+        detachReason: reason,
+      ),
     );
     await _cancelSubscriptions();
     final closed = await _releaseLease();
@@ -4874,6 +4967,23 @@ class _SessionController {
       'acp.session',
       'detached',
       fields: {'bridgeReleased': closed},
+    );
+  }
+
+  /// Leaves a session whose first attach a request for its window
+  /// superseded parked as detached for [reason], without its transport.
+  Future<void> parkAfterSupersededOpen(AcpDetachReason reason) async {
+    _stopDetachedTurnMonitor();
+    await _cancelSubscriptions();
+    await _releaseLease();
+    _historyReplayPublicationHeld = false;
+    _update(
+      (s) => s.copyWith(
+        status: AcpConnectionStatus.detached,
+        attached: false,
+        detachReason: reason,
+        clearError: true,
+      ),
     );
   }
 
@@ -5000,6 +5110,7 @@ class _SessionController {
               ? AcpPromptStatus.streaming
               : AcpPromptStatus.idle,
           clearError: true,
+          clearDetachReason: true,
         ),
       );
       // The session is live now; a later request must not close it.
@@ -5028,6 +5139,8 @@ class _SessionController {
             attached: false,
             error: previousError,
             clearError: previousError == null,
+            // A detach or stop of this window superseded the reattach.
+            detachReason: background!.supersededFor,
           ),
         );
         throw _LaunchException(_key, background!.error);

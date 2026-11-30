@@ -7,6 +7,7 @@ import 'package:collection/collection.dart';
 import 'package:flutter/scheduler.dart';
 
 import '../../domain/models/acp_recent_session.dart';
+import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_device_label.dart';
@@ -42,10 +43,11 @@ const Duration nativeAcpPreloadPause = Duration(milliseconds: 250);
 /// little old by the time the attach lands, so a lease that is still fresh
 /// is skipped too; this device would only get a read-only view of it.
 ///
-/// Each window is attached at most once per connection. A window this
-/// connection already had live is left alone once it detaches, so an
-/// explicit detach or an auth lock is not undone; a new connection starts
-/// over.
+/// A window attaches when this device has no session for it, or when its
+/// session was detached because the host's connection ended. One the user
+/// detached, or the app lock detached, waits for the user, wherever and
+/// whenever that happened. Each window is tried once per preloader and
+/// connection.
 class NativeAcpWindowPreloader {
   /// Creates a preloader for one terminal screen.
   ///
@@ -68,9 +70,7 @@ class NativeAcpWindowPreloader {
        _waitForFrame = waitForFrame,
        _pause = pause,
        _deviceLabel = deviceLabel,
-       _diagnostics = diagnostics ?? DiagnosticsLogService.instance {
-    _stateSubscription = _manager.states.listen(_recordLiveSessions);
-  }
+       _diagnostics = diagnostics ?? DiagnosticsLogService.instance;
 
   final AcpSessionManager _manager;
   final bool Function(int connectionId) _canPreload;
@@ -82,14 +82,13 @@ class NativeAcpWindowPreloader {
   Timer? _pauseTimer;
   Completer<void>? _pauseDone;
   final DiagnosticsLogger _diagnostics;
-  StreamSubscription<AcpSessionManagerState>? _stateSubscription;
 
   int? _hostId;
   int? _connectionId;
   List<TmuxWindow> _windows = const <TmuxWindow>[];
   String _fallbackWorkingDirectory = '~';
 
-  // Windows handled on this connection, by bridge and provider.
+  // Windows tried on this connection, by bridge and provider.
   final Set<(String, String)> _handled = <(String, String)>{};
   var _generation = 0;
   var _running = false;
@@ -98,7 +97,7 @@ class NativeAcpWindowPreloader {
   /// Takes the latest windows of [connectionId] and attaches the native ones
   /// that are not attached yet.
   ///
-  /// A new [connectionId] forgets which windows were handled.
+  /// A new [connectionId] forgets which windows were tried.
   void update({
     required int hostId,
     required int connectionId,
@@ -115,7 +114,6 @@ class NativeAcpWindowPreloader {
     }
     _windows = List<TmuxWindow>.unmodifiable(windows);
     _fallbackWorkingDirectory = fallbackWorkingDirectory;
-    _recordLiveSessions(_manager.state);
     if (_running || _candidates().isEmpty || !_canPreload(connectionId)) {
       return;
     }
@@ -142,29 +140,39 @@ class NativeAcpWindowPreloader {
     _disposed = true;
     _generation++;
     _endPause();
-    unawaited(_stateSubscription?.cancel());
-    _stateSubscription = null;
   }
 
   bool _isCurrent(int generation) => !_disposed && generation == _generation;
 
-  void _recordLiveSessions(AcpSessionManagerState state) {
+  /// Native windows not tried yet that need an attach.
+  List<TmuxWindow> _candidates() {
     final hostId = _hostId;
-    if (hostId == null) return;
-    for (final session in state.sessions) {
-      if (session.key.hostId == hostId && session.isLive) {
-        _handled.add((session.key.bridgeId, session.key.providerId));
-      }
+    if (hostId == null) return const <TmuxWindow>[];
+    final sessions = _manager.state.sessions;
+    bool needsAttach(String bridgeId, String providerId) {
+      final tracked = sessions.where(
+        (session) =>
+            session.key.hostId == hostId &&
+            session.key.bridgeId == bridgeId &&
+            session.key.providerId == providerId,
+      );
+      if (tracked.isEmpty) return true;
+      if (tracked.any((session) => session.isLive)) return false;
+      final session = tracked.first;
+      return session.status == AcpConnectionStatus.detached &&
+          session.remoteWriter == null &&
+          session.detachReason == AcpDetachReason.connectionLost;
     }
-  }
 
-  /// Native windows not handled on this connection.
-  List<TmuxWindow> _candidates() => [
-    for (final window in _windows)
-      if (window.nativeAcpBridgeId case final bridgeId?)
-        if (window.nativeAcpProviderId case final providerId?)
-          if (!_handled.contains((bridgeId, providerId))) window,
-  ];
+    return [
+      for (final window in _windows)
+        if (window.nativeAcpBridgeId case final bridgeId?)
+          if (window.nativeAcpProviderId case final providerId?)
+            if (!_handled.contains((bridgeId, providerId)) &&
+                needsAttach(bridgeId, providerId))
+              window,
+    ];
+  }
 
   Future<void> _run(int generation) async {
     try {
