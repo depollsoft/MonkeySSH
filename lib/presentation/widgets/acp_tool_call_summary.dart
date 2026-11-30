@@ -92,6 +92,44 @@ String? acpToolCallCompactTarget(AcpToolCall call) {
 
 bool _isHighSurrogate(int codeUnit) => codeUnit >= 0xD800 && codeUnit <= 0xDBFF;
 
+/// The text a header for [call] leads with, and the muted detail after it.
+///
+/// A host- or tool-provided reason says what the call is for, so it leads,
+/// and the title (often the raw command) and the compact [target] become the
+/// detail, minus any part that only repeats [shownBelow] (the command an
+/// expanded body already prints). Without a reason the title leads and
+/// [target] is the detail.
+({String headline, String? detail, bool headlineIsReason})
+acpToolCallHeaderText(
+  AcpToolCall call, {
+  required String? target,
+  String? shownBelow,
+}) {
+  final reason = call.reason?.trim();
+  if (reason == null || reason.isEmpty) {
+    return (headline: call.title, detail: target, headlineIsReason: false);
+  }
+  final below = shownBelow?.trim().replaceAll(_whitespaceRun, ' ');
+  bool repeatsBelow(String part) {
+    if (below == null || below.isEmpty) return false;
+    if (part == below) return true;
+    // A compact target may be [below] cut short with an ellipsis.
+    return part.endsWith('…') &&
+        below.startsWith(part.substring(0, part.length - 1));
+  }
+
+  final title = call.title.trim().replaceAll(_whitespaceRun, ' ');
+  final detail = [
+    for (final part in [title, ?target])
+      if (part.isNotEmpty && !repeatsBelow(part)) part,
+  ].join(' · ');
+  return (
+    headline: reason,
+    detail: detail.isEmpty ? null : detail,
+    headlineIsReason: true,
+  );
+}
+
 String? _extractRawInputTarget(String rawInput) {
   final trimmedInput = rawInput.trimLeft();
   if (trimmedInput.startsWith('{')) {

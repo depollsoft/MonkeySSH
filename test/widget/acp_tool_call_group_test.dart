@@ -188,6 +188,30 @@ void main() {
       },
     );
 
+    testWidgets('leads the live ticker with the running call’s reason', (
+      tester,
+    ) async {
+      final entries = [
+        _entry('t1', title: 'Read', rawInput: 'path: lib/a.dart'),
+        AcpToolCallEntry(
+          id: 't2',
+          toolCall: AcpToolCall(
+            id: 't2',
+            title: 'flutter test',
+            kind: AcpToolKind.execute,
+            status: AcpToolStatus.running,
+            subject: 'flutter test',
+            reason: 'Run the widget tests',
+          ),
+        ),
+      ];
+
+      await tester.pumpWidget(_wrap(AcpToolCallGroupView(entries: entries)));
+      await tester.pump();
+
+      expect(find.text('Run the widget tests · flutter test'), findsOneWidget);
+    });
+
     testWidgets('displays failed badge, icon, and error border', (
       tester,
     ) async {
