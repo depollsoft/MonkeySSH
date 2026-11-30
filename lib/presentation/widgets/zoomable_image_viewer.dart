@@ -31,6 +31,7 @@ class ZoomableImageViewer extends StatefulWidget {
     super.key,
     this.maxScale = 8,
     this.doubleTapScale = 2.5,
+    this.semanticLabel,
   }) : assert(maxScale >= 1, 'maxScale must be at least 1'),
        assert(doubleTapScale > 1, 'doubleTapScale must be above 1');
 
@@ -42,6 +43,10 @@ class ZoomableImageViewer extends StatefulWidget {
 
   /// The zoom a double-tap goes to from the fitted size.
   final double doubleTapScale;
+
+  /// Describes the image to screen readers, which can toggle the zoom with
+  /// their activate gesture.
+  final String? semanticLabel;
 
   @override
   State<ZoomableImageViewer> createState() => ZoomableImageViewerState();
@@ -375,9 +380,20 @@ class ZoomableImageViewerState extends State<ZoomableImageViewer>
         .clamp(1.0, widget.maxScale);
   }
 
+  bool get _isZoomed => _scale > 1.01;
+
   void _onDoubleTap() {
     final position = _doubleTapPosition ?? _viewport.center(Offset.zero);
-    if (_scale > 1.01) {
+    _doubleTapPosition = null;
+    _toggleZoom(position);
+  }
+
+  /// Screen readers take double-tap as "activate", so the same zoom toggle
+  /// is offered as the semantic tap action, centered on the viewport.
+  void _onSemanticTap() => _toggleZoom(_viewport.center(Offset.zero));
+
+  void _toggleZoom(Offset position) {
+    if (_isZoomed) {
       _animateTo(
         1,
         _clampOffset(Offset.zero, 1),
@@ -448,25 +464,34 @@ class ZoomableImageViewerState extends State<ZoomableImageViewer>
       }
       final transform = Matrix4.diagonal3Values(_scale, _scale, 1)
         ..setTranslationRaw(_offset.dx, _offset.dy, 0);
-      return Listener(
-        onPointerSignal: _onPointerSignal,
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onScaleStart: _onScaleStart,
-          onScaleUpdate: _onScaleUpdate,
-          onScaleEnd: _onScaleEnd,
-          onDoubleTapDown: (details) =>
-              _doubleTapPosition = details.localPosition,
-          onDoubleTap: _onDoubleTap,
-          child: ClipRect(
-            child: SizedBox.fromSize(
-              size: viewport,
-              child: Transform(
-                transform: transform,
-                child: Center(
-                  child: _ContentSizeReporter(
-                    onSize: _onContentSize,
-                    child: widget.child,
+      return Semantics(
+        container: true,
+        image: true,
+        label: widget.semanticLabel,
+        onTap: _onSemanticTap,
+        onTapHint: _isZoomed ? 'zoom out' : 'zoom in',
+        child: Listener(
+          onPointerSignal: _onPointerSignal,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            // The Semantics above owns the tap action.
+            excludeFromSemantics: true,
+            onScaleStart: _onScaleStart,
+            onScaleUpdate: _onScaleUpdate,
+            onScaleEnd: _onScaleEnd,
+            onDoubleTapDown: (details) =>
+                _doubleTapPosition = details.localPosition,
+            onDoubleTap: _onDoubleTap,
+            child: ClipRect(
+              child: SizedBox.fromSize(
+                size: viewport,
+                child: Transform(
+                  transform: transform,
+                  child: Center(
+                    child: _ContentSizeReporter(
+                      onSize: _onContentSize,
+                      child: widget.child,
+                    ),
                   ),
                 ),
               ),

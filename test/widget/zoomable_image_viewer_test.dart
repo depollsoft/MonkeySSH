@@ -57,6 +57,55 @@ void main() {
     expect(state.offset, Offset.zero);
   });
 
+  testWidgets('a screen reader activation toggles the zoom', (tester) async {
+    final semantics = tester.ensureSemantics();
+    final key = GlobalKey<ZoomableImageViewerState>();
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: Align(
+          alignment: Alignment.topLeft,
+          child: SizedBox.fromSize(
+            size: _viewport,
+            child: ZoomableImageViewer(
+              key: key,
+              semanticLabel: 'photo.png',
+              child: SizedBox.fromSize(size: _content),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    final state = key.currentState!;
+    final node = find.semantics.byLabel('photo.png');
+
+    expect(
+      tester.getSemantics(find.bySemanticsLabel('photo.png')),
+      isSemantics(
+        label: 'photo.png',
+        isImage: true,
+        hasTapAction: true,
+        onTapHint: 'zoom in',
+      ),
+    );
+    tester.semantics.tap(node);
+    await tester.pumpAndSettle();
+    expect(state.scale, 2.5);
+    // Centered on the viewport, as there is no finger position.
+    expect(state.offset.dx, closeTo(200 - 200 * 2.5, 0.01));
+    expect(
+      tester.getSemantics(find.bySemanticsLabel('photo.png')),
+      isSemantics(label: 'photo.png', onTapHint: 'zoom out'),
+    );
+
+    tester.semantics.tap(node);
+    await tester.pumpAndSettle();
+    expect(state.scale, 1);
+    expect(state.offset, Offset.zero);
+    semantics.dispose();
+  });
+
   testWidgets('a drag at fit scale resists and springs back to center', (
     tester,
   ) async {

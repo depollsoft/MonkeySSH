@@ -64,13 +64,10 @@ class ImageViewerScreen extends StatelessWidget {
     body: SafeArea(
       top: false,
       bottom: false,
-      child: Semantics(
-        image: true,
-        label: '$title. Double-tap to zoom.',
-        child: ZoomableImageViewer(
-          key: const ValueKey('image-viewer'),
-          child: child,
-        ),
+      child: ZoomableImageViewer(
+        key: const ValueKey('image-viewer'),
+        semanticLabel: title,
+        child: child,
       ),
     ),
   );
