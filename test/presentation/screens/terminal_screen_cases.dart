@@ -1088,6 +1088,14 @@ const _proMonetizationState = MonetizationState(
   debugUnlocked: false,
 );
 
+const _freeMonetizationState = MonetizationState(
+  billingAvailability: MonetizationBillingAvailability.available,
+  entitlements: MonetizationEntitlements.free(),
+  offers: [],
+  debugUnlockAvailable: false,
+  debugUnlocked: false,
+);
+
 TextEditingValue _editingValue(String text, {required int selectionOffset}) =>
     TextEditingValue(
       text: '$_deleteDetectionMarker$text',
@@ -12218,14 +12226,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               acpSessionManager: acpManager,
               monetizationState: pro
                   ? _proMonetizationState
-                  : const MonetizationState(
-                      billingAvailability:
-                          MonetizationBillingAvailability.available,
-                      entitlements: MonetizationEntitlements.free(),
-                      offers: [],
-                      debugUnlockAvailable: false,
-                      debugUnlocked: false,
-                    ),
+                  : _freeMonetizationState,
             );
             for (
               var attempt = 0;
@@ -12667,17 +12668,20 @@ void registerTerminalScreenTests({required int partIndex}) {
           when(() => tmuxService.prefetchInstalledAgentTools(session))
               .thenAnswer((_) async {});
 
+          // A free user stops the other chat to continue; without Pro no
+          // window attaches in the background.
           await pumpScreen(
             tester,
             tmuxService: tmuxService,
             monkeyMuxService: monkeyMuxService,
             acpSessionManager: acpManager,
+            monetizationState: _freeMonetizationState,
           );
           await tester.pump(const Duration(milliseconds: 100));
           expect(
             acpManager.reconnects,
             isEmpty,
-            reason: 'startup must not speculatively attach native bridges',
+            reason: 'free users get no background attaches',
           );
           await tester.tap(find.byKey(const ValueKey('tmux-sidebar-window-2')));
           for (
