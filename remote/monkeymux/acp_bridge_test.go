@@ -2004,18 +2004,22 @@ func TestAcpProviderExitPublishesExitedState(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer bridge.stop()
-	deadline := time.Now().Add(time.Second)
+	// The bridge records the exited state before it publishes the state
+	// frame, so wait for the frame itself rather than the snapshot.
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		info := bridge.snapshot()
-		if info.State == "exited" {
-			if code := lastPublishedExitCode(bridge); code == nil || *code != 7 {
-				t.Fatalf("exit code = %#v, want 7", code)
+		if code := lastPublishedExitCode(bridge); code != nil {
+			if *code != 7 {
+				t.Fatalf("exit code = %d, want 7", *code)
+			}
+			if state := bridge.snapshot().State; state != "exited" {
+				t.Fatalf("state = %q, want exited", state)
 			}
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("provider did not enter exited state")
+	t.Fatal("provider exit was not published")
 }
 
 func TestAcpProviderCommandUsesPipesNotTerminal(t *testing.T) {

@@ -1,5 +1,6 @@
 // ignore_for_file: public_member_api_docs
 
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -236,6 +237,68 @@ void registerWidgetAcpSuggestionsCursorsTests() {
       // A prompt that would lose its file is not offered at all, so it can
       // never be sent without it.
       expect(find.byType(ActionChip), findsNothing);
+    });
+
+    testWidgets('never offers files that together exceed the send limit', (
+      tester,
+    ) async {
+      await _pumpChat(
+        tester,
+        fakeAcpSession().copyWith(
+          promptSuggestions: [
+            const AcpPromptSuggestion(
+              prompt: [
+                AcpTextContent('Compare '),
+                AcpResourceLinkContent(
+                  name: 'a.bin',
+                  uri: 'file:///repo/a.bin',
+                  size: 40 * 1024 * 1024,
+                ),
+                AcpResourceLinkContent(
+                  name: 'b.bin',
+                  uri: 'file:///repo/b.bin',
+                  size: 40 * 1024 * 1024,
+                ),
+                AcpResourceLinkContent(
+                  name: 'c.bin',
+                  uri: 'file:///repo/c.bin',
+                  size: 40 * 1024 * 1024,
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      // Each file fits, but together they exceed what one prompt can send.
+      expect(find.byType(ActionChip), findsNothing);
+    });
+
+    testWidgets('a screen reader can choose a suggestion', (tester) async {
+      final semantics = tester.ensureSemantics();
+      await _pumpChat(
+        tester,
+        fakeAcpSession().copyWith(
+          promptSuggestions: [
+            const AcpPromptSuggestion(
+              prompt: [AcpTextContent('Run the tests')],
+            ),
+          ],
+        ),
+      );
+      final chip = find.bySemanticsLabel('Suggested prompt: Run the tests');
+      expect(
+        tester
+            .getSemantics(chip)
+            .getSemanticsData()
+            .hasAction(SemanticsAction.tap),
+        isTrue,
+      );
+      tester.semantics.tap(
+        find.semantics.byLabel('Suggested prompt: Run the tests'),
+      );
+      await tester.pumpAndSettle();
+      expect(_draft(tester), 'Run the tests');
+      semantics.dispose();
     });
   });
 

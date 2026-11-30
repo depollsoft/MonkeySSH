@@ -24,13 +24,15 @@ typedef AcpComposerSuggestion = ({
 /// A suggestion's text blocks fill the field and each `resource_link` to a
 /// `file:` URI becomes a remote-file attachment, which is sent back as the
 /// same kind of link. A suggestion with no text, with a link the composer
-/// cannot hold (another scheme, more links than [maxAttachments], or a file
-/// whose reported size exceeds [maxFileBytes]), is skipped whole rather than
-/// offered with part of it missing.
+/// cannot hold (another scheme, more links than [maxAttachments], a file
+/// whose reported size exceeds [maxFileBytes], or reported sizes adding up to
+/// more than [maxTotalBytes]), is skipped whole rather than offered with part
+/// of it missing or as a prompt that could not be sent.
 List<AcpComposerSuggestion> acpComposerSuggestions(
   List<AcpPromptSuggestion> suggestions, {
   required int maxAttachments,
   int? maxFileBytes,
+  int? maxTotalBytes,
   int limit = kAcpMaxOfferedPromptSuggestions,
 }) {
   final result = <AcpComposerSuggestion>[];
@@ -51,7 +53,15 @@ List<AcpComposerSuggestion> acpComposerSuggestions(
       }
       attachments.add(candidate);
     }
-    if (!usable || attachments.length > maxAttachments) continue;
+    final knownBytes = attachments.fold<int>(
+      0,
+      (total, file) => total + (file.sizeBytes ?? 0),
+    );
+    if (!usable ||
+        attachments.length > maxAttachments ||
+        (maxTotalBytes != null && knownBytes > maxTotalBytes)) {
+      continue;
+    }
     result.add((
       suggestion: suggestion,
       text: text,
@@ -100,7 +110,12 @@ bool acpFillComposerWithSuggestion(
 ) {
   if (!composer.isEditable || composer.hasContent) return false;
   final limits = composer.limits;
+  final knownBytes = suggestion.attachments.fold<int>(
+    0,
+    (total, file) => total + (file.sizeBytes ?? 0),
+  );
   if (suggestion.attachments.length > limits.maxCount ||
+      knownBytes > limits.maxTotalBytes ||
       suggestion.attachments.any(
         (file) => (file.sizeBytes ?? 0) > limits.maxFileBytes,
       )) {
@@ -163,8 +178,15 @@ class AcpPromptSuggestionsBar extends StatelessWidget {
               suggestions,
               maxAttachments: composer.limits.maxCount,
               maxFileBytes: composer.limits.maxFileBytes,
+              maxTotalBytes: composer.limits.maxTotalBytes,
             );
       if (offered.isEmpty) return const SizedBox.shrink();
+      void select(AcpComposerSuggestion suggestion) {
+        if (acpFillComposerWithSuggestion(composer, suggestion)) {
+          onSelected(suggestion);
+        }
+      }
+
       return Padding(
         key: const ValueKey('acp-prompt-suggestions'),
         padding: EdgeInsets.fromLTRB(gutter, 0, gutter, FluttyTheme.spacingXs),
@@ -187,20 +209,16 @@ class AcpPromptSuggestionsBar extends StatelessWidget {
                         button: true,
                         label: 'Suggested prompt: ${offered[i].text}',
                         excludeSemantics: true,
+                        // Excluding the chip's own semantics drops its tap
+                        // action, so expose the same selection here.
+                        onTap: () => select(offered[i]),
                         child: ActionChip(
                           label: Text(
                             offered[i].text.replaceAll(RegExp(r'\s+'), ' '),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
-                          onPressed: () {
-                            if (acpFillComposerWithSuggestion(
-                              composer,
-                              offered[i],
-                            )) {
-                              onSelected(offered[i]);
-                            }
-                          },
+                          onPressed: () => select(offered[i]),
                         ),
                       ),
                     ),

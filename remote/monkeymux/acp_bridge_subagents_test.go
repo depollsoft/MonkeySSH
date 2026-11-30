@@ -455,3 +455,47 @@ func TestAcpCaughtUpAttachPrimesRetainedChildState(t *testing.T) {
 		t.Fatalf("after the snapshot: %s", frame.Data)
 	}
 }
+
+func TestAcpBridgeLoadReplayDoesNotRefreshSubagentQuietLimit(t *testing.T) {
+	t.Parallel()
+	bridge, clock := subagentTestBridge()
+	subagentPublish(t, bridge, subagentUpdate("root", "child-a", `{"state":"running"}`))
+	*clock = clock.Add(acpSubagentQuietLimit - time.Minute)
+
+	load := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"root","cwd":"/","mcpServers":[]}}`))
+	if _, ok := bridge.trackClientRequest(load); !ok {
+		t.Fatal("load not tracked")
+	}
+	// The load replays the child's recorded tool traffic: history, not work.
+	subagentPublish(t, bridge, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-a","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}}}`))
+	subagentPublish(t, bridge, json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{}}`))
+
+	*clock = clock.Add(time.Minute)
+	if got := bridge.snapshot().ActiveChildren; got != 0 {
+		t.Fatalf("replayed traffic kept the child active: %d", got)
+	}
+}
+
+func TestAcpAttachSnapshotReportsQuietChildAsUnknown(t *testing.T) {
+	t.Parallel()
+	bridge, clock := subagentTestBridge()
+	subagentPublish(t, bridge, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"worker","capabilities":{"cancel":{}},"state":{"state":"running"}}}}`))
+	*clock = clock.Add(acpSubagentQuietLimit)
+	if got := bridge.snapshot().ActiveChildren; got != 0 {
+		t.Fatalf("quiet child still active: %d", got)
+	}
+
+	peer, reader := attachTestClient(t, bridge, acpWireMessage{LastAck: bridge.snapshot().NextSequence})
+	if hello := readTestAcpFrame(t, reader, peer); hello.Type != "hello" {
+		t.Fatalf("first frame = %s", hello.Type)
+	}
+	frame := readTestAcpFrame(t, reader, peer)
+	if frame.Type != "output" || frame.Sequence != 0 ||
+		!strings.Contains(string(frame.Data), `"sessionId":"worker","capabilities":{"cancel":{}},"state":{"state":"unknown"}`) {
+		t.Fatalf("snapshot = %s %s", frame.Type, frame.Data)
+	}
+	// The retained association itself is unchanged.
+	if got := subagentAssociation(t, bridge, "worker"); !strings.Contains(got, `"state":{"state":"running"}`) {
+		t.Fatalf("association = %s", got)
+	}
+}

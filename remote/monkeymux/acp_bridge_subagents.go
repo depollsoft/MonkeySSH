@@ -192,6 +192,26 @@ func (b *acpBridge) forgetSubagentsLocked() {
 	b.push.settleHeldTurnsLocked(nil)
 }
 
+// acpSubagentUnknownState is the state an attach snapshot reports for a child
+// the bridge stopped counting as active.
+var acpSubagentUnknownState = json.RawMessage(`{"state":"unknown"}`)
+
+// primedChildLocked returns child as an attach snapshot reports it. A child
+// whose last live state is running or requires_action but that the bridge no
+// longer counts as active (silent past acpSubagentQuietLimit) is reported as
+// unknown, so a reconnecting client does not show it working again. Its
+// routing fields and capabilities are kept.
+func (b *acpBridge) primedChildLocked(child acpChildAssociation, now time.Time) acpChildAssociation {
+	if !acpSubagentStateActive(acpSubagentStateName(child.Update.State)) {
+		return child
+	}
+	if activity, ok := b.subagents[child.Update.Child]; ok && b.subagentActiveLocked(activity, now) {
+		return child
+	}
+	child.Update.State = acpSubagentUnknownState
+	return child
+}
+
 // childLiveStateRetainedLocked reports whether a child keeps a live state or
 // capabilities that an attaching client should get.
 func (b *acpBridge) childLiveStateRetainedLocked() bool {

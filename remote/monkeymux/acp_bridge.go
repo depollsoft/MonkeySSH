@@ -667,7 +667,12 @@ func requestAcpBridgeStopAndWait(id string) error {
 			if acpBridgeSocketGone(socket, err) {
 				return nil
 			}
-			return err
+			// A stopping bridge can accept a connection and close it before
+			// it answers. That is the stop in progress, not a failure: keep
+			// waiting for its socket to go.
+			if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+				return err
+			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -1617,8 +1622,11 @@ func (b *acpBridge) publish(
 	}
 	now := b.clock()
 	if len(b.subagents) > 0 && len(envelope.Method) > 0 {
-		// Traffic for a working child shows it is still observed.
-		b.touchSubagentLocked(acpSessionID(envelope.Params), now)
+		// Traffic for a working child shows it is still observed. History a
+		// load replays for it shows nothing about now.
+		if sessionID := acpSessionID(envelope.Params); !b.childInLoadLocked(sessionID) {
+			b.touchSubagentLocked(sessionID, now)
+		}
 	}
 	if retainedChild && !historicalChild {
 		b.observeSubagentLocked(child, now)
@@ -1994,12 +2002,13 @@ func (b *acpBridge) handleAttach(
 		// carries the latest live state and capabilities, which a client that
 		// reconnects lost with the connection, so they go out even to a
 		// client that missed nothing.
+		now := b.clock()
 		for _, child := range b.childAssociations {
 			data, _ := json.Marshal(struct {
 				Version string              `json:"jsonrpc"`
 				Method  string              `json:"method"`
 				Params  acpChildAssociation `json:"params"`
-			}{"2.0", "session/update", child})
+			}{"2.0", "session/update", b.primedChildLocked(child, now)})
 			primed = append(primed, acpWireMessage{Version: acpBridgeProtocolVersion,
 				Type: "output", BridgeID: b.id, Data: data})
 		}
