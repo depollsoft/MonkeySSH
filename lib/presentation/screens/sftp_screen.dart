@@ -252,6 +252,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   int _directoryRequest = 0;
   List<SftpName> _files = [];
   bool _isLoading = true;
+
+  /// A refresh of the directory on screen is in flight; its rows stay up.
+  bool _isRefreshingInPlace = false;
   bool _isConnectingSession = false;
   String? _error;
   final List<String> _pathHistory = ['/'];
@@ -609,6 +612,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     bool showError = true,
     bool allowReconnect = true,
     int? requestGeneration,
+    bool showRefreshProgress = true,
   }) async {
     final request = requestGeneration ?? ++_directoryRequest;
     if (_sftp == null) {
@@ -624,9 +628,14 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     // until the new listing replaces them, instead of flashing a skeleton.
     final refreshingInPlace =
         path == _currentPath && !_isLoading && _error == null;
-    if (!refreshingInPlace) {
-      setState(() => _isLoading = true);
-    }
+    setState(() {
+      if (refreshingInPlace) {
+        // Pull-to-refresh draws its own spinner.
+        _isRefreshingInPlace = showRefreshProgress;
+      } else {
+        _isLoading = true;
+      }
+    });
 
     try {
       final items = await withSftpOperationTimeout(_sftp!.listdir(path));
@@ -675,6 +684,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         showError: showError,
         allowReconnect: allowReconnect,
       );
+    } finally {
+      if (mounted && request == _directoryRequest && _isRefreshingInPlace) {
+        setState(() => _isRefreshingInPlace = false);
+      }
     }
   }
 
@@ -1342,7 +1355,20 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                   );
                 },
               ),
-            Expanded(child: _buildFileList()),
+            Expanded(
+              child: Stack(
+                children: [
+                  Positioned.fill(child: _buildFileList()),
+                  if (_isRefreshingInPlace)
+                    const Positioned(
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      child: LinearProgressIndicator(minHeight: 2),
+                    ),
+                ],
+              ),
+            ),
           ],
         ),
       ),
@@ -1702,7 +1728,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     return RefreshIndicator(
       onRefresh: () async {
         _clearHighlightedFile();
-        await _loadDirectory(_currentPath);
+        await _loadDirectory(_currentPath, showRefreshProgress: false);
       },
       child: ListView.builder(
         controller: _fileListScrollController,

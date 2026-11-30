@@ -1083,10 +1083,12 @@ void main() {
 
       expect(find.text('notes.txt'), findsOneWidget);
       expect(find.byType(BrandListSkeleton), findsNothing);
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
 
       refreshed.complete([_fileEntry('notes.txt'), _fileEntry('todo.txt')]);
       await tester.pumpAndSettle();
       expect(find.text('todo.txt'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
