@@ -745,6 +745,11 @@ class AcpSessionManager {
   Future<void> cancelPrompt(AcpSessionKey key) =>
       _requireController(key).cancelPrompt();
 
+  /// Stops the current work of [key]'s subagent [childSessionId], when that
+  /// child is working and advertises `cancel`. Its parents keep running.
+  Future<void> cancelSubagent(AcpSessionKey key, String childSessionId) =>
+      _requireController(key).cancelSubagent(childSessionId);
+
   /// Sets a generic session configuration option.
   Future<void> setConfigOption(
     AcpSessionKey key, {
@@ -3924,9 +3929,15 @@ class _SessionController {
       final historical = attachment.client.connection.isLoadingSession(
         _key.acpSessionId,
       );
+      // Replayed and loaded state and capabilities are history: only a live
+      // update (including the bridge's unsequenced association snapshot) can
+      // confirm work or permit a cancel.
       if (!historical &&
           !notification.isReplay &&
-          (fields.containsKey('state') || fields.containsKey('title'))) {
+          (fields.containsKey('state') ||
+              fields.containsKey('title') ||
+              fields.containsKey('description') ||
+              fields.containsKey('capabilities'))) {
         final previous = _state.childStates[child];
         final reported = AcpJson.objectField(fields, 'state');
         final state = reported?['state'];
@@ -3937,6 +3948,14 @@ class _SessionController {
           );
           unawaited(attachment.capabilityService?.cancelSessionRequests(child));
         }
+        final status = !fields.containsKey('state')
+            ? previous?.status ?? 'unknown'
+            : switch (state) {
+                'running' => 'running',
+                'idle' => 'idle',
+                'requires_action' => 'requires_action',
+                _ => 'unknown',
+              };
         _state = _state.copyWith(
           childStates: {
             ..._state.childStates,
@@ -3944,14 +3963,17 @@ class _SessionController {
               title: fields.containsKey('title')
                   ? _activityTitle(fields['title'])
                   : previous?.title,
-              status: !fields.containsKey('state')
-                  ? previous?.status ?? 'unknown'
-                  : switch (state) {
-                      'running' => 'running',
-                      'idle' => 'idle',
-                      'requires_action' => 'requires_action',
-                      _ => 'unknown',
-                    },
+              description: fields.containsKey('description')
+                  ? _activityTitle(fields['description'])
+                  : previous?.description,
+              status: status,
+              // Replaced as a whole; only an object `cancel` permits it.
+              canCancel: fields.containsKey('capabilities')
+                  ? (AcpJson.objectField(fields, 'capabilities')?['cancel']
+                        is Map)
+                  : previous?.canCancel ?? false,
+              stopping:
+                  (previous?.stopping ?? false) && _isChildWorking(status),
             ),
           },
         );
@@ -3983,6 +4005,9 @@ class _SessionController {
     }
     _enqueueTimelineUpdate(notification);
   }
+
+  static bool _isChildWorking(String status) =>
+      status == 'running' || status == 'requires_action';
 
   static String? _activityTitle(Object? value) {
     if (value is! String || value.trim().isEmpty) return null;
@@ -4737,6 +4762,48 @@ class _SessionController {
   Future<void> cancelPrompt() async {
     _update((s) => s.copyWith(promptStatus: AcpPromptStatus.cancelling));
     await attachment.client.cancel(_key.acpSessionId);
+  }
+
+  /// Sends `session/cancel` for one working child that advertises `cancel`.
+  /// The child stays marked stopping until it reports that its work stopped.
+  Future<void> cancelSubagent(String child) async {
+    final activity = _state.childStates[child];
+    if (activity == null ||
+        !activity.canCancel ||
+        activity.stopping ||
+        !_isChildWorking(activity.status) ||
+        !_childParents.containsKey(child)) {
+      return;
+    }
+    void mark({required bool stopping}) => _update((s) {
+      final current = s.childStates[child];
+      if (current == null) return s;
+      return s.copyWith(
+        childStates: {
+          ...s.childStates,
+          child: (
+            status: current.status,
+            title: current.title,
+            description: current.description,
+            canCancel: current.canCancel,
+            stopping: stopping && _isChildWorking(current.status),
+          ),
+        },
+      );
+    });
+    mark(stopping: true);
+    try {
+      await attachment.client.cancel(child);
+    } on Object {
+      mark(stopping: false);
+      rethrow;
+    }
+    // Cancelling a session's work answers its pending decisions.
+    attachment.client.cancelBufferedSessionRequests(
+      child,
+      through: attachment.client.receivedRequestCount,
+    );
+    unawaited(attachment.capabilityService?.cancelSessionRequests(child));
   }
 
   Future<void> setAutoApprovePermissions({required bool enabled}) async {

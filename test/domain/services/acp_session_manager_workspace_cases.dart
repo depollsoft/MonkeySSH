@@ -387,7 +387,10 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         );
         expect(state().childStates['child'], (
           title: 'Reconnect review',
+          description: null,
           status: 'running',
+          canCancel: false,
+          stopping: false,
         ));
         child({
           'state': {'state': 'idle'},

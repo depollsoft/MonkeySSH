@@ -55,6 +55,16 @@ import '../support/fake_git_working_tree_service.dart';
 
 class _FakeSftpClient extends Fake implements SftpClient {}
 
+class _SubagentStopManager extends FakeAcpSessionManager {
+  _SubagentStopManager({super.sessions});
+
+  final stoppedSubagents = <String>[];
+
+  @override
+  Future<void> cancelSubagent(AcpSessionKey key, String childSessionId) async =>
+      stoppedSubagents.add(childSessionId);
+}
+
 Widget _wrap(
   FakeAcpSessionManager manager, {
   Size size = const Size(390, 800),
@@ -233,7 +243,15 @@ void main() {
         'status': 'in_progress',
       });
       final session = fakeAcpSession(timeline: timeline.snapshot()).copyWith(
-        childStates: {'scout': (status: 'running', title: 'Reconnect review')},
+        childStates: {
+          'scout': (
+            status: 'running',
+            title: 'Reconnect review',
+            description: null,
+            canCancel: false,
+            stopping: false,
+          ),
+        },
         liveTools: {
           acpScopedToolId('scout', 'watch'): AcpLiveTool(
             sessionId: 'scout',
@@ -276,13 +294,145 @@ void main() {
     },
   );
 
+  testWidgets('a session link reveals its subagent and Stop reaches the '
+      'manager', (tester) async {
+    FluttyTheme.debugUseSystemFonts = true;
+    addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+    final timeline = AcpTimelineBuilder();
+    void add(Map<String, Object?> update, [String? child]) {
+      timeline.apply(AcpSessionUpdate.fromJson(update), childSessionId: child);
+    }
+
+    add({
+      'sessionUpdate': 'subagent_update',
+      'sessionId': 'scout',
+      'title': 'Reconnect review',
+      'description': 'general-purpose',
+    });
+    add({
+      'sessionUpdate': 'tool_call',
+      'toolCallId': 'read',
+      'title': 'Read notes',
+      'status': 'completed',
+    }, 'scout');
+    add({
+      'sessionUpdate': 'tool_call',
+      'toolCallId': 'wait',
+      'title': 'Wait for review',
+      'status': 'completed',
+      'content': [
+        {'type': 'session', 'sessionId': 'scout'},
+      ],
+    });
+    final session = fakeAcpSession(timeline: timeline.snapshot()).copyWith(
+      childStates: {
+        'scout': (
+          status: 'running',
+          title: 'Reconnect review',
+          description: 'general-purpose',
+          canCancel: true,
+          stopping: false,
+        ),
+      },
+    );
+    final manager = _SubagentStopManager(sessions: [session]);
+    addTearDown(manager.dispose);
+    await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.widgetWithText(TextButton, 'Stop'));
+    expect(manager.stoppedSubagents, ['scout']);
+
+    await tester.tap(find.text('Reconnect review (subagent)'));
+    await tester.pumpAndSettle();
+    expect(find.text('Read notes'), findsNothing);
+    await tester.tap(find.text('Subagent · general-purpose · Working'));
+    await tester.pumpAndSettle();
+    expect(find.text('Read notes'), findsOneWidget);
+
+    final panel = find.byType(AcpOngoingActivityBar);
+    await tester.tap(find.text('Reconnect review is running'));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: panel,
+        matching: find.text('Subagent · general-purpose · Running'),
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(
+      find.descendant(
+        of: panel,
+        matching: find.widgetWithText(TextButton, 'Stop'),
+      ),
+    );
+    expect(manager.stoppedSubagents, ['scout', 'scout']);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a subagent request names it by its title, else its '
+      'description', (tester) async {
+    for (final (fields, owner) in [
+      (
+        {'title': 'probe subagent', 'description': 'general-purpose'},
+        'probe subagent',
+      ),
+      ({'description': 'Explore'}, 'Explore'),
+      (<String, Object?>{}, 'Subagent'),
+    ]) {
+      final timeline = AcpTimelineBuilder()
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'scout',
+            ...fields,
+          }),
+        );
+      final manager = FakeAcpSessionManager(
+        sessions: [
+          fakeAcpSession(
+            timeline: timeline.snapshot(),
+            pendingPermissions: [
+              AcpPendingPermission(
+                requestKey: 'req-1',
+                sessionId: 'scout',
+                toolCallId: 'tool-1',
+                title: 'Bash',
+                options: const [
+                  AcpPermissionOption(
+                    id: 'allow-1',
+                    name: 'Allow once',
+                    kind: AcpPermissionOptionKind.allowOnce,
+                  ),
+                ],
+                requestedAt: DateTime(2026),
+              ),
+            ],
+          ),
+        ],
+      );
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+      await tester.pumpAndSettle();
+      expect(find.text('$owner · Allow Bash?'), findsOneWidget);
+    }
+  });
+
   testWidgets('trimmed live activity stays inspectable above the composer', (
     tester,
   ) async {
     FluttyTheme.debugUseSystemFonts = true;
     addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
     final session = fakeAcpSession().copyWith(
-      childStates: {'scout': (status: 'running', title: 'Reconnect review')},
+      childStates: {
+        'scout': (
+          status: 'running',
+          title: 'Reconnect review',
+          description: null,
+          canCancel: false,
+          stopping: false,
+        ),
+      },
       liveTools: {
         acpScopedToolId('scout', 'watch'): AcpLiveTool(
           sessionId: 'scout',

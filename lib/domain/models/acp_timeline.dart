@@ -866,6 +866,7 @@ int _approximateToolContentBytes(AcpToolContent content) =>
             _utf8ByteLength(oldText ?? '') +
             _utf8ByteLength(newText),
       AcpToolTerminal(:final terminalId) => terminalId.length + 16,
+      AcpToolSessionReference(:final sessionId) => sessionId.length + 16,
       AcpUnknownToolContent(:final raw) => _approximateJsonBytes(raw),
     };
 
@@ -2138,7 +2139,7 @@ class AcpTimelineBuilder {
   }
 
   static int _toolContentRank(AcpToolContent content) => switch (content) {
-    AcpToolTerminal() => 0,
+    AcpToolTerminal() || AcpToolSessionReference() => 0,
     AcpToolDiff() => 1,
     AcpToolContentBlock() => 2,
     AcpUnknownToolContent() => 3,

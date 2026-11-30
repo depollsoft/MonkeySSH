@@ -20,6 +20,7 @@ import '../../domain/models/acp_timeline.dart' as d;
 import '../../domain/models/acp_updates.dart' as d;
 import '../../domain/models/mcp_ui.dart';
 import '../widgets/syntax_highlight_language.dart';
+import 'acp_subagent_presentation.dart';
 import 'acp_timeline.dart';
 import 'acp_tool_presentation_mapper.dart';
 
@@ -32,6 +33,9 @@ const int kAcpMapperMaxDiffSourceChars = 128 * 1024;
 
 /// Maximum characters of an embedded text resource kept for in-app viewing.
 const int kAcpMapperMaxResourceTextChars = 64 * 1024;
+
+/// Most session links one tool call renders.
+const int _maxSessionLinks = 8;
 
 final Expando<List<AcpTimelineEntry>> _sharedTimelineMappings =
     Expando<List<AcpTimelineEntry>>('ACP presentation timeline');
@@ -142,7 +146,14 @@ String? buildAcpConversationPreview(
       if (lines.length >= maxLines) return;
       final entry = source[index];
       if (entry is AcpSubagentTranscriptEntry) {
-        collectNewestFirst(entry.entries, prefix: 'Subagent · ');
+        final name = switch (entry.owner) {
+          AcpStatusEntry(:final message) when message != 'Subagent' => message,
+          _ => null,
+        };
+        collectNewestFirst(
+          entry.entries,
+          prefix: name == null ? 'Subagent · ' : '$name · ',
+        );
         if (entry.owner case final owner?) {
           collectNewestFirst([owner], prefix: prefix);
         }
@@ -196,30 +207,38 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
   final domainEntries = state.timeline.entries;
   final streamingTailOrder = _streamingTailOrder(state, domainEntries);
 
+  final announced = {
+    for (final child in domainEntries.whereType<d.AcpActivityRecord>())
+      if (child.kind == 'child') child.id: child.fields,
+  };
   final participants = {
     state.key.acpSessionId: 'Main agent',
-    for (final child in domainEntries.whereType<d.AcpActivityRecord>())
-      if (child.kind == 'child')
-        child.id: switch (child.fields['title']) {
-          final String title when title.trim().isNotEmpty => title.trim(),
-          _ => 'Subagent',
-        },
+    for (final child in announced.entries)
+      child.key: acpSubagentLabel(
+        child.value['title'],
+        child.value['description'],
+      ).name,
   };
   for (final entry in domainEntries) {
     final mapped = switch (entry) {
       d.AcpActivityRecord(kind: 'child') => _mapActivity(
         entry,
-        liveState: state.childStates[entry.id]?.status,
+        live: state.childStates[entry.id],
       ),
       d.AcpActivityRecord(kind: 'message') => _mapActivity(
         entry,
         participants: participants,
       ),
       d.AcpToolCallEntry()
-          when entry.content.any(
-            (item) => item is d.AcpUnknownToolContent && item.type == 'session',
-          ) =>
-        _mapToolCall(entry, participants: participants),
+          when entry.content.any((item) => item is d.AcpToolSessionReference) =>
+        _mapToolCall(
+          entry,
+          sessions: (
+            root: state.key.acpSessionId,
+            announced: announced,
+            live: state.childStates,
+          ),
+        ),
       _ => _mapTimelineEntryCached(
         entry,
         streaming: entry.order == streamingTailOrder,
@@ -269,7 +288,7 @@ AcpTimelineEntry? _mapTimelineEntryCached(
 
 AcpTimelineEntry? _mapActivity(
   d.AcpActivityRecord record, {
-  String? liveState,
+  d.AcpChildActivity? live,
   Map<String, String> participants = const {},
 }) {
   final id = acpPresentationEntryId(record);
@@ -289,22 +308,17 @@ AcpTimelineEntry? _mapActivity(
         : AcpPlanEntry(id: id, parentToolCallId: parent, plan: plan);
   }
   if (record.kind == 'child') {
-    final title = fields['title'];
+    final label = acpSubagentLabel(fields['title'], fields['description']);
     return AcpStatusEntry(
       id: id,
       parentToolCallId: parent,
       groupId: d.acpChildGroup(record.id),
-      message: title is String && title.trim().isNotEmpty ? title : 'Subagent',
+      message: label.name,
       detail: [
-        switch (liveState) {
-          'running' => 'Working',
-          'idle' => 'Idle',
-          'requires_action' => 'Needs input',
-          'unknown' => 'Activity unknown',
-          _ => null,
-        },
-        if (fields['description'] case final String description) description,
+        acpSubagentStateLabel(live?.status),
+        label.role,
       ].nonNulls.join(' · '),
+      stop: acpSubagentStop(live),
     );
   }
   final label = record.kind == 'message'
@@ -636,7 +650,12 @@ String _markdownLinkText(String text) =>
 
 AcpToolCallEntry _mapToolCall(
   d.AcpToolCallEntry entry, {
-  Map<String, String> participants = const {},
+  ({
+    String root,
+    Map<String, Map<String, Object?>> announced,
+    Map<String, d.AcpChildActivity> live,
+  })?
+  sessions,
 }) {
   final rawMcpUiAttachments = entry.mcpUiAttachments.isNotEmpty
       ? entry.mcpUiAttachments
@@ -667,6 +686,7 @@ AcpToolCallEntry _mapToolCall(
   final resources = <AcpResourceRef>[];
   final terminalIds = <String>{};
   final omittedTerminalIds = <String>{};
+  final sessionLinks = <String, AcpSessionLink>{};
   for (final content in entry.content) {
     switch (content) {
       case d.AcpToolDiff():
@@ -711,11 +731,32 @@ AcpToolCallEntry _mapToolCall(
         } else {
           omittedTerminalIds.add(terminalId);
         }
-      case d.AcpUnknownToolContent(:final type, :final raw):
-        if (type == 'session' && raw['sessionId'] is String) {
-          final target = participants[raw['sessionId']] ?? raw['sessionId'];
-          outputBlocks.add('Session: $target');
+      case d.AcpToolSessionReference(:final sessionId):
+        if (sessions == null || sessionLinks.length >= _maxSessionLinks) {
+          continue;
         }
+        sessionLinks.putIfAbsent(sessionId, () {
+          if (sessionId == sessions.root) {
+            return AcpSessionLink(sessionId: sessionId, title: 'Main agent');
+          }
+          final live = sessions.live[sessionId];
+          final fields = sessions.announced[sessionId];
+          if (fields == null && live == null) {
+            return AcpSessionLink(sessionId: sessionId);
+          }
+          final label = acpSubagentLabel(
+            live?.title ?? fields?['title'],
+            live?.description ?? fields?['description'],
+          );
+          return AcpSessionLink(
+            sessionId: sessionId,
+            title: label.named ? label.name : null,
+            role: label.role,
+            liveState: live?.status,
+            isSubagent: true,
+          );
+        });
+      case d.AcpUnknownToolContent():
         break;
     }
   }
@@ -873,6 +914,7 @@ AcpToolCallEntry _mapToolCall(
       mcpUiAttachments: mcpUiAttachments,
       terminalIds: terminalIdList,
       omittedTerminalCount: omittedTerminalIds.length,
+      sessionLinks: sessionLinks.values.toList(growable: false),
       locations: mappedLocations,
       diffs: diffs,
       images: images,

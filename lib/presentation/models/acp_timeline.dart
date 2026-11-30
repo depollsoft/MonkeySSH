@@ -36,6 +36,52 @@ enum AcpStatusSeverity {
   error,
 }
 
+/// Whether a subagent's work can be stopped from the chat.
+enum AcpSubagentStop {
+  /// Not working, or the agent does not let the client cancel this child.
+  unavailable,
+
+  /// Working and advertising `cancel`.
+  available,
+
+  /// A stop was sent and the child has not reported that it stopped.
+  stopping,
+}
+
+/// A tool call's display-only link to another session, such as a subagent
+/// it launched or waits on.
+final class AcpSessionLink extends Equatable {
+  /// Creates a link to [sessionId].
+  const AcpSessionLink({
+    required this.sessionId,
+    this.title,
+    this.role,
+    this.liveState,
+    this.isSubagent = false,
+  });
+
+  /// The referenced session, for navigation. Shown only when nothing
+  /// human-readable names it.
+  final String sessionId;
+
+  /// The parent's title for the session, else its description; null when
+  /// neither is known.
+  final String? title;
+
+  /// The parent's description when it differs from [title].
+  final String? role;
+
+  /// Live state confirmed on this connection: `running`, `idle`,
+  /// `requires_action` or `unknown`; null when unconfirmed.
+  final String? liveState;
+
+  /// Whether this is an announced child with an entry in the transcript.
+  final bool isSubagent;
+
+  @override
+  List<Object?> get props => [sessionId, title, role, liveState, isSubagent];
+}
+
 /// A single, ordered item in a rendered ACP conversation timeline.
 ///
 /// The [id] is a stable identifier assigned by the controller layer so that
@@ -241,10 +287,14 @@ final class AcpStatusEntry extends AcpTimelineEntry {
     this.body,
     this.severity = AcpStatusSeverity.info,
     this.detail,
+    this.stop = AcpSubagentStop.unavailable,
   });
 
   /// Group receiving child-session output.
   final String? groupId;
+
+  /// Whether the subagent this entry announces can be stopped.
+  final AcpSubagentStop stop;
 
   /// Expandable user-visible content for this activity.
   final AcpAssistantMessageEntry? body;
@@ -267,6 +317,7 @@ final class AcpStatusEntry extends AcpTimelineEntry {
     detail,
     groupId,
     body,
+    stop,
   ];
 }
 
@@ -1044,7 +1095,9 @@ class AcpToolCall extends Equatable {
     List<McpUiAttachment> mcpUiAttachments = const [],
     List<String> terminalIds = const [],
     this.omittedTerminalCount = 0,
-  }) : locations = List.unmodifiable(locations),
+    List<AcpSessionLink> sessionLinks = const [],
+  }) : sessionLinks = List.unmodifiable(sessionLinks),
+       locations = List.unmodifiable(locations),
        diffs = List.unmodifiable(diffs),
        images = List.unmodifiable(images),
        audio = List.unmodifiable(audio),
@@ -1133,6 +1186,9 @@ class AcpToolCall extends Equatable {
   /// but not rendered.
   final int omittedTerminalCount;
 
+  /// Sessions this tool call operates on, in content order.
+  final List<AcpSessionLink> sessionLinks;
+
   @override
   List<Object?> get props => [
     id,
@@ -1158,6 +1214,7 @@ class AcpToolCall extends Equatable {
     mcpUiAttachments,
     terminalIds,
     omittedTerminalCount,
+    sessionLinks,
   ];
 }
 
