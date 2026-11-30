@@ -802,6 +802,14 @@ AcpToolCallEntry _mapToolCall(
     diffs: diffs,
     title: resolvedTitle,
   );
+  final extractedReason = extractAcpToolReason(
+    entry,
+    inputMap: inputMap,
+    kind: mappedKind,
+    toolName: resolvedName,
+    title: resolvedTitle,
+    subject: subject,
+  );
   final presentation = buildAcpToolPresentation(
     entry: entry,
     kind: mappedKind,
@@ -817,6 +825,8 @@ AcpToolCallEntry _mapToolCall(
     locations: mappedLocations,
     terminalIds: terminalIdList,
     maxToolTextChars: kAcpMapperMaxToolTextChars,
+    promotedReason: extractedReason.reason,
+    consumedReasonKey: extractedReason.consumedInputKey,
   );
   final isStreaming =
       mappedStatus == AcpToolStatus.pending ||
@@ -837,6 +847,7 @@ AcpToolCallEntry _mapToolCall(
       rawOutputIsStructured: textualDiffs.isEmpty && rawOutputIsStructured,
       name: resolvedName,
       subject: subject,
+      reason: extractedReason.reason,
       startedAt: entry.startedAt,
       updatedAt: entry.updatedAt,
       completedAt: entry.completedAt,

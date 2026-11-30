@@ -439,5 +439,224 @@ void registerAcpToolPresentationMapperTests() {
         containsAll(['state', 'comments']),
       );
     });
+
+    test('extracts tool reason with priority: top-level > _meta > rawInput', () {
+      // 1. Top-level reason takes precedence over _meta and rawInput.
+      final topLevel = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'reason-top',
+          order: 0,
+          title: 'Run tests',
+          toolKind: AcpToolKind.execute,
+          status: AcpToolStatus.completed,
+          reason: 'Verify   login\n  regression',
+          meta: const {'reason': 'Meta reason'},
+          rawInput: const {
+            'command': 'flutter test',
+            'description': 'Input description',
+          },
+        ),
+      );
+      expect(topLevel.reason, 'Verify login regression');
+
+      // 2. _meta top-level reason beats provider-nested _meta and rawInput.
+      final metaTop = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'reason-meta',
+          order: 0,
+          title: 'Search code',
+          toolKind: AcpToolKind.search,
+          status: AcpToolStatus.completed,
+          meta: const {
+            'explanation': 'Locate all ACP update parsers',
+            'claudeCode': {'description': 'Nested description'},
+          },
+          rawInput: const {'pattern': 'AcpSessionUpdate'},
+        ),
+      );
+      expect(metaTop.reason, 'Locate all ACP update parsers');
+
+      // 3. Provider-nested _meta (e.g. _meta.claudeCode.description).
+      final metaNested = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'reason-meta-nested',
+          order: 0,
+          title: 'Edit file',
+          toolKind: AcpToolKind.edit,
+          status: AcpToolStatus.completed,
+          meta: const {
+            'claudeCode': {
+              'toolName': 'Edit',
+              'description': 'Add null check before parsing header',
+            },
+          },
+          rawInput: const {'file_path': 'lib/parser.dart'},
+        ),
+      );
+      expect(metaNested.reason, 'Add null check before parsing header');
+
+      // 4. rawInput across Codex justification, Copilot/MCP toolSummary,
+      // purpose, rationale, intent, summary, and Claude description.
+      final codex = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'reason-codex',
+          order: 0,
+          title: 'Shell',
+          toolKind: AcpToolKind.execute,
+          status: AcpToolStatus.completed,
+          rawInput: const {
+            'command': 'git diff --stat',
+            'justification': 'Inspect uncommitted changes before building',
+          },
+        ),
+      );
+      expect(codex.reason, 'Inspect uncommitted changes before building');
+
+      final copilot = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'reason-copilot',
+          order: 0,
+          title: 'Query PR',
+          name: 'mcp__github__get_pr',
+          toolKind: AcpToolKind.other,
+          status: AcpToolStatus.completed,
+          rawInput: const {
+            'pr': 1071,
+            'toolSummary': 'Check CI status on open pull request',
+          },
+        ),
+      );
+      expect(copilot.reason, 'Check CI status on open pull request');
+      // Consumed reason key is stripped from structured inputs to avoid dupes.
+      final copilotPres =
+          copilot.presentation! as p.AcpStructuredToolPresentation;
+      expect(copilotPres.inputs.map((f) => f.key), ['pr']);
+    });
+
+    test('deduplicates reason against title/subject and ignores non-reason fields', () {
+      // Exact match against title (case-insensitive) -> omitted.
+      final sameAsTitle = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'dedupe-title',
+          order: 0,
+          title: 'Run widget tests',
+          toolKind: AcpToolKind.execute,
+          status: AcpToolStatus.completed,
+          rawInput: const {
+            'command': 'flutter test',
+            'description': '  run widget tests  ',
+          },
+        ),
+      );
+      expect(sameAsTitle.reason, isNull);
+
+      // Substring already present in title -> omitted.
+      final inTitle = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'dedupe-title-sub',
+          order: 0,
+          title: 'Bash: Check git status',
+          toolKind: AcpToolKind.execute,
+          status: AcpToolStatus.completed,
+          rawInput: const {
+            'command': 'git status',
+            'description': 'Check git status',
+          },
+        ),
+      );
+      expect(inTitle.reason, isNull);
+
+      // Exact match against subject -> omitted.
+      final sameAsSubject = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'dedupe-subject',
+          order: 0,
+          title: 'Run command',
+          toolKind: AcpToolKind.execute,
+          status: AcpToolStatus.completed,
+          rawInput: const {
+            'command': 'flutter analyze',
+            'reason': 'flutter analyze',
+          },
+        ),
+      );
+      expect(sameAsSubject.reason, isNull);
+
+      // Non-string / blank reason values are ignored.
+      final invalidTypes = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'invalid-reason',
+          order: 0,
+          title: 'Custom tool',
+          toolKind: AcpToolKind.other,
+          status: AcpToolStatus.completed,
+          meta: const {'reason': 42, 'description': '   '},
+          rawInput: const {'reason': true, 'purpose': '  ', 'id': 'abc'},
+        ),
+      );
+      expect(invalidTypes.reason, isNull);
+
+      // WebFetch prompt is NOT promoted to reason.
+      final webFetch = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'webfetch-prompt',
+          order: 0,
+          title: 'WebFetch',
+          name: 'WebFetch',
+          toolKind: AcpToolKind.fetch,
+          status: AcpToolStatus.completed,
+          rawInput: const {
+            'url': 'https://example.dev/docs',
+            'prompt': 'Extract all API endpoints and parameters',
+          },
+        ),
+      );
+      expect(webFetch.reason, isNull);
+
+      // Long/code-fenced MCP description (e.g. create_issue body) stays in
+      // structured inputs instead of being promoted to reason.
+      final longBody =
+          '## Bug report\n\n```dart\nvoid main() {}\n```\n${'detail ' * 80}';
+      final issueCreate = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'mcp-issue',
+          order: 0,
+          title: 'Create issue',
+          name: 'mcp__github__create_issue',
+          toolKind: AcpToolKind.other,
+          status: AcpToolStatus.completed,
+          rawInput: {'title': 'Fix crash', 'description': longBody},
+        ),
+      );
+      expect(issueCreate.reason, isNull);
+      final issuePres =
+          issueCreate.presentation! as p.AcpStructuredToolPresentation;
+      expect(
+        issuePres.inputs.map((f) => f.key),
+        containsAll(['title', 'description']),
+      );
+
+      // Top-level reason also strips matching duplicate input key in structured
+      // presentation inputs.
+      final topAndInputMatch = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'mcp-top-dedupe',
+          order: 0,
+          title: 'Sync metadata',
+          name: 'mcp__store__sync',
+          toolKind: AcpToolKind.other,
+          status: AcpToolStatus.completed,
+          reason: 'Verify store listing limits',
+          rawInput: const {
+            'platform': 'ios',
+            'description': 'Verify store listing limits',
+          },
+        ),
+      );
+      expect(topAndInputMatch.reason, 'Verify store listing limits');
+      final syncPres =
+          topAndInputMatch.presentation! as p.AcpStructuredToolPresentation;
+      expect(syncPres.inputs.map((f) => f.key), ['platform']);
+    });
   });
 }

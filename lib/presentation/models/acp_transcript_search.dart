@@ -494,6 +494,7 @@ String _toolText(AcpToolCall call) {
     call.title,
     call.name,
     call.subject,
+    call.reason,
     call.rawInput,
     call.rawOutput,
     if (presentation is AcpCommandToolPresentation) ...[

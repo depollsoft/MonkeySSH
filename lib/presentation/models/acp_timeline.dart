@@ -986,6 +986,7 @@ class AcpToolCall extends Equatable {
     this.rawOutputIsStructured = false,
     this.name,
     this.subject,
+    this.reason,
     this.startedAt,
     this.updatedAt,
     this.completedAt,
@@ -1034,6 +1035,10 @@ class AcpToolCall extends Equatable {
   /// Concise single-line subject (command, path, search pattern, URL) extracted
   /// from structured tool data (never logged).
   final String? subject;
+
+  /// Optional host- or tool-provided human-readable reason or intent for
+  /// invoking this tool call (never logged).
+  final String? reason;
 
   /// When this tool call was first observed active live, or `null` for
   /// replayed history without live timing.
@@ -1095,6 +1100,7 @@ class AcpToolCall extends Equatable {
     rawOutputIsStructured,
     name,
     subject,
+    reason,
     startedAt,
     updatedAt,
     completedAt,

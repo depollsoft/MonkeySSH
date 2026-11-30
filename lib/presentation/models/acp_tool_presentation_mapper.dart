@@ -27,8 +27,64 @@ const int kAcpMaxStructuredFields = 32;
 /// Maximum characters kept for one structured field value.
 const int kAcpMaxFieldValueChars = 2048;
 
+/// Maximum characters retained for a host- or tool-provided tool call reason.
+const int kAcpMaxReasonChars = 400;
+
 /// Maximum characters of a JSON string decoded for structured extraction.
 const int _kMaxJsonDecodeChars = 256 * 1024;
+
+final _whitespaceRun = RegExp(r'\s+');
+
+const _metaReasonKeys = <String>[
+  'reason',
+  'explanation',
+  'justification',
+  'description',
+  'toolSummary',
+  'tool_summary',
+  'purpose',
+  'rationale',
+  'intent',
+  'summary',
+];
+
+const _metaProviderNamespaces = <String>[
+  'claudeCode',
+  'codex',
+  'copilot',
+  'opencode',
+  'openCode',
+  'agent',
+  'tool',
+];
+
+const _inputReasonKeys = <String>[
+  'reason',
+  'justification',
+  'explanation',
+  'toolSummary',
+  'tool_summary',
+  'description',
+  'purpose',
+  'rationale',
+  'intent',
+  'summary',
+];
+
+const _ambiguousInputReasonKeys = <String>{'description', 'summary'};
+
+const _allReasonKeyLowerSet = <String>{
+  'reason',
+  'justification',
+  'explanation',
+  'toolsummary',
+  'tool_summary',
+  'description',
+  'purpose',
+  'rationale',
+  'intent',
+  'summary',
+};
 
 final _expandoSynthesizedDiffs =
     Expando<
@@ -189,7 +245,10 @@ String? extractAcpToolSubject(
   return candidate;
 }
 
-String? _subjectFromInput(Map<String, Object?>? inputMap) {
+String? _subjectFromInput(
+  Map<String, Object?>? inputMap, {
+  bool allowDescriptionFallback = false,
+}) {
   if (inputMap == null) return null;
   final command = _extractCommandLine(inputMap);
   if (command != null) return _normalizeSubject(command);
@@ -206,13 +265,163 @@ String? _subjectFromInput(Map<String, Object?>? inputMap) {
     'pattern',
     'query',
     'glob',
-    'description',
   ];
   for (final key in keys) {
     final normalized = _normalizeSubject(inputMap[key]);
     if (normalized != null) return normalized;
   }
+  if (allowDescriptionFallback) {
+    return _normalizeSubject(inputMap['description']);
+  }
   return null;
+}
+
+/// Extracts an optional host- or tool-provided human-readable reason or intent
+/// for [entry], deduplicated against [title] and [subject].
+///
+/// Priority order:
+/// 1. Top-level `tool_call` / `tool_call_update` reason field (`reason`,
+///    `explanation`, `justification`, `description`).
+/// 2. `_meta` top-level and provider-namespaced (`claudeCode`, `codex`,
+///    `copilot`, `opencode`, `agent`, `tool`) reason fields.
+/// 3. `rawInput` reason fields (`reason`, `justification`, `explanation`,
+///    `toolSummary`/`tool_summary`, `description`, `purpose`, `rationale`,
+///    `intent`, `summary`), avoiding long/code-fenced body fields such as
+///    issue descriptions on non-command tools.
+///
+/// Returns both the resolved [reason] and the exact [consumedInputKey] when
+/// sourced from [inputMap], so structured detail views avoid duplicating it.
+({String? reason, String? consumedInputKey}) extractAcpToolReason(
+  d.AcpToolCallEntry entry, {
+  required Map<String, Object?>? inputMap,
+  required AcpToolKind kind,
+  required String? toolName,
+  required String title,
+  required String? subject,
+}) {
+  // 1. Top-level ACP tool_call / tool_call_update reason field.
+  final topLevel = _normalizeReason(entry.reason);
+  if (topLevel != null &&
+      !_isDuplicateReason(topLevel, title: title, subject: subject)) {
+    return (reason: topLevel, consumedInputKey: null);
+  }
+
+  // 2. `_meta` top-level keys, then known provider namespaces in `_meta`.
+  if (entry.meta.isNotEmpty) {
+    final fromMeta = _firstReasonFromMap(
+      entry.meta,
+      _metaReasonKeys,
+      title: title,
+      subject: subject,
+    );
+    if (fromMeta != null) {
+      return (reason: fromMeta.reason, consumedInputKey: null);
+    }
+    for (final namespace in _metaProviderNamespaces) {
+      final nested = AcpJson.objectField(entry.meta, namespace);
+      if (nested == null || nested.isEmpty) continue;
+      final fromNested = _firstReasonFromMap(
+        nested,
+        _metaReasonKeys,
+        title: title,
+        subject: subject,
+      );
+      if (fromNested != null) {
+        return (reason: fromNested.reason, consumedInputKey: null);
+      }
+    }
+  }
+
+  // 3. `rawInput` reason/intent keys.
+  if (inputMap != null && inputMap.isNotEmpty) {
+    final normalizedName = toolName?.trim().toLowerCase() ?? '';
+    final isCommandTool =
+        kind == AcpToolKind.execute ||
+        _commandToolNames.contains(normalizedName) ||
+        _extractCommandLine(inputMap) != null;
+    final fromInput = _firstReasonFromMap(
+      inputMap,
+      _inputReasonKeys,
+      title: title,
+      subject: subject,
+      guardAmbiguousLongValues: !isCommandTool,
+    );
+    if (fromInput != null) {
+      return (reason: fromInput.reason, consumedInputKey: fromInput.key);
+    }
+  }
+
+  return (reason: null, consumedInputKey: null);
+}
+
+({String reason, String key})? _firstReasonFromMap(
+  Map<String, Object?> map,
+  List<String> priorityKeys, {
+  required String title,
+  required String? subject,
+  bool guardAmbiguousLongValues = false,
+}) {
+  final lowerToActual = <String, String>{};
+  for (final key in map.keys) {
+    lowerToActual.putIfAbsent(key.toLowerCase(), () => key);
+  }
+  for (final key in priorityKeys) {
+    final actualKey = map.containsKey(key)
+        ? key
+        : lowerToActual[key.toLowerCase()];
+    if (actualKey == null) continue;
+    final rejectLongOrCodeLike =
+        guardAmbiguousLongValues &&
+        _ambiguousInputReasonKeys.contains(key.toLowerCase());
+    final candidate = _normalizeReason(
+      map[actualKey],
+      rejectLongOrCodeLike: rejectLongOrCodeLike,
+    );
+    if (candidate == null) continue;
+    if (_isDuplicateReason(candidate, title: title, subject: subject)) continue;
+    return (reason: candidate, key: actualKey);
+  }
+  return null;
+}
+
+String? _normalizeReason(Object? value, {bool rejectLongOrCodeLike = false}) {
+  if (value is! String) return null;
+  final trimmed = value.trim();
+  if (trimmed.isEmpty) return null;
+  if (rejectLongOrCodeLike &&
+      (trimmed.length > kAcpMaxReasonChars || trimmed.contains('```'))) {
+    return null;
+  }
+  final collapsed = trimmed.replaceAll(_whitespaceRun, ' ').trim();
+  if (collapsed.isEmpty) return null;
+  return _boundText(collapsed, kAcpMaxReasonChars);
+}
+
+bool _isDuplicateReason(
+  String candidate, {
+  required String title,
+  required String? subject,
+}) {
+  final normalizedCandidate = candidate.toLowerCase();
+  final normalizedTitle = title
+      .trim()
+      .replaceAll(_whitespaceRun, ' ')
+      .toLowerCase();
+  if (normalizedTitle.isNotEmpty &&
+      (normalizedTitle == normalizedCandidate ||
+          normalizedTitle.contains(normalizedCandidate))) {
+    return true;
+  }
+  final normalizedSubject = subject
+      ?.trim()
+      .replaceAll(_whitespaceRun, ' ')
+      .toLowerCase();
+  if (normalizedSubject != null &&
+      normalizedSubject.isNotEmpty &&
+      normalizedSubject == normalizedCandidate) {
+    return true;
+  }
+  return false;
 }
 
 String? _normalizeSubject(Object? value) {
@@ -660,6 +869,8 @@ AcpToolPresentation? buildAcpToolPresentation({
   required List<AcpToolLocation> locations,
   required List<String> terminalIds,
   required int maxToolTextChars,
+  String? promotedReason,
+  String? consumedReasonKey,
 }) {
   final isActive =
       status == AcpToolStatus.pending || status == AcpToolStatus.running;
@@ -764,7 +975,11 @@ AcpToolPresentation? buildAcpToolPresentation({
   }
 
   // 7. Generic / MCP / subagent / other structured tool.
-  final inputs = _extractToolFields(inputMap);
+  final inputs = _extractToolFields(
+    inputMap,
+    consumedReasonKey: consumedReasonKey,
+    promotedReason: promotedReason,
+  );
   final outputFields = _extractToolFields(outputMap, excludeTruncated: true);
   final outputText = selectedRawOutput;
   if (inputs.isEmpty &&
@@ -811,6 +1026,7 @@ AcpCommandToolPresentation _buildCommandPresentation({
   final description = _firstString(inputMap, const [
     'description',
     'explanation',
+    'justification',
     'reason',
   ]);
   final terminalId = terminalIds.firstOrNull ?? entry.streamedTerminalId;
@@ -1273,7 +1489,8 @@ List<AcpBatchToolItem>? _parseBatchPayload(Object? payload) {
             : null);
     final argsMap = asToolJsonMap(map['args']);
     final subject =
-        _subjectFromInput(argsMap) ?? _compactBatchArgs(map['args']);
+        _subjectFromInput(argsMap, allowDescriptionFallback: true) ??
+        _compactBatchArgs(map['args']);
     final detail = _extractBatchDetail(map);
     items.add(
       AcpBatchToolItem(
@@ -1374,17 +1591,27 @@ String? _extractBatchDetail(Map<String, Object?> call) {
 List<AcpToolField> _extractToolFields(
   Map<String, Object?>? map, {
   bool excludeTruncated = false,
+  String? consumedReasonKey,
+  String? promotedReason,
 }) {
   if (map == null || map.isEmpty) return const <AcpToolField>[];
+  final normalizedPromotedReason = promotedReason?.trim().toLowerCase();
   final fields = <AcpToolField>[];
   for (final entry in map.entries) {
     if (fields.length >= kAcpMaxStructuredFields) break;
     if (excludeTruncated && entry.key == '_truncated') continue;
+    if (consumedReasonKey != null && entry.key == consumedReasonKey) continue;
     final value = entry.value;
     if (value == null) continue;
+    final lowerKey = entry.key.toLowerCase();
+    if (normalizedPromotedReason != null &&
+        _allReasonKeyLowerSet.contains(lowerKey) &&
+        value is String) {
+      final normalizedValue = _normalizeReason(value)?.toLowerCase();
+      if (normalizedValue == normalizedPromotedReason) continue;
+    }
     final formatted = _formatFieldValue(value);
     if (formatted.isEmpty) continue;
-    final lowerKey = entry.key.toLowerCase();
     final isPath =
         _pathKeys.contains(lowerKey) ||
         (!formatted.contains('\n') &&

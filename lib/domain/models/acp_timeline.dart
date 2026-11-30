@@ -285,6 +285,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     required this.order,
     this.title,
     this.name,
+    this.reason,
     this.toolKind,
     this.status,
     List<AcpToolContent> content = const <AcpToolContent>[],
@@ -323,6 +324,9 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
 
   /// Latest known machine-readable tool name, such as `Bash`.
   final String? name;
+
+  /// Latest known host-provided human-readable reason or intent (never logged).
+  final String? reason;
 
   /// Latest known tool kind.
   final AcpToolKind? toolKind;
@@ -413,6 +417,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   }) {
     final nextTitle = update.title ?? title;
     final nextName = update.name ?? name;
+    final nextReason = update.reason ?? reason;
     final nextStatus = update.status ?? status;
     final nextContent = update.content == null
         ? content
@@ -492,6 +497,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       order: order,
       title: nextTitle,
       name: nextName,
+      reason: nextReason,
       toolKind: update.toolKind ?? toolKind,
       status: nextStatus,
       content: nextContent,
@@ -529,6 +535,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     order: order,
     title: title,
     name: name,
+    reason: reason,
     toolKind: toolKind,
     status: status ?? this.status,
     content: content,
@@ -559,6 +566,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
           order == other.order &&
           title == other.title &&
           name == other.name &&
+          reason == other.reason &&
           toolKind == other.toolKind &&
           status == other.status &&
           const DeepCollectionEquality().equals(rawInput, other.rawInput) &&
@@ -606,6 +614,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     streamedTerminalOutput,
     streamedTerminalOutputTruncated,
     Object.hash(
+      reason,
       streamedTerminalId,
       streamedTerminalCwd,
       streamedTerminalExitCode,
@@ -898,6 +907,7 @@ int _approximateToolCallBytes(AcpToolCallEntry entry) {
       (entry.parentToolCallId?.length ?? 0) +
       _utf8ByteLength(entry.title ?? '') +
       _utf8ByteLength(entry.name ?? '') +
+      _utf8ByteLength(entry.reason ?? '') +
       _utf8ByteLength(entry.streamedTerminalOutput ?? '') +
       _utf8ByteLength(entry.streamedTerminalId ?? '') +
       _utf8ByteLength(entry.streamedTerminalCwd ?? '') +
@@ -1294,6 +1304,7 @@ class AcpTimelineBuilder {
       order: order,
       title: defaults?.title,
       name: defaults?.name,
+      reason: defaults?.reason,
       toolKind: defaults?.toolKind,
       status: defaults?.status,
       content: defaults?.content ?? const [],
@@ -1896,6 +1907,14 @@ class AcpTimelineBuilder {
       }
       remaining -= utf8.encode(name).length;
     }
+    var reason = entry.reason;
+    if (reason != null) {
+      final reasonBudget = math.min(remaining, 512);
+      if (_utf8ByteLength(reason) > reasonBudget) {
+        reason = _truncateUtf8String(reason, reasonBudget, keepTail: false);
+      }
+      remaining -= _utf8ByteLength(reason);
+    }
     // Terminal references and diffs are what the row renders once oversized raw
     // payloads are trimmed, so admit them before bulkier content blocks. Kept
     // items stay in their original order.
@@ -1966,6 +1985,7 @@ class AcpTimelineBuilder {
       order: entry.order,
       title: title,
       name: name,
+      reason: reason,
       toolKind: entry.toolKind,
       status: entry.status,
       content: [
@@ -2087,6 +2107,11 @@ AcpJsonMap _boundedToolMeta(AcpJsonMap meta, {int maxBytes = 4096}) {
     'claudeCode',
     'terminal_info',
     'terminal_exit',
+    'reason',
+    'explanation',
+    'justification',
+    'description',
+    'summary',
   ]) {
     final value = meta[key];
     if (value == null) continue;

@@ -140,10 +140,13 @@ class _CommandToolBody extends StatelessWidget {
     final theme = Theme.of(context);
     final surfaces = AcpToolSurfaces.of(context);
     final description = presentation.description?.trim();
+    final normalizedTitle = toolCall.title.trim().toLowerCase();
+    final normalizedReason = toolCall.reason?.trim().toLowerCase();
     final showDescription =
         description != null &&
         description.isNotEmpty &&
-        description != toolCall.title;
+        description.toLowerCase() != normalizedTitle &&
+        description.toLowerCase() != normalizedReason;
 
     // If client-run terminals (`terminalIds`) already render the live stream,
     // only show extra metadata (description/cwd/stderr) when present.

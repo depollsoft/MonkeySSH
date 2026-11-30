@@ -442,5 +442,188 @@ void main() {
         expect(subagentToggled, isTrue);
       },
     );
+
+    testWidgets(
+      'displays host-provided reason collapsed (1-line Inter) and expanded (full wrapped) without duplication',
+      (tester) async {
+        final semantics = tester.ensureSemantics();
+        const longReason =
+            'Verify the authentication middleware rejects expired JWT tokens '
+            'and preserves the refresh cookie across redirects';
+        await tester.pumpWidget(
+          _wrap(
+            AcpToolCallView(
+              toolCall: AcpToolCall(
+                id: 'cmd-reason',
+                title: 'Run tests',
+                kind: AcpToolKind.execute,
+                status: AcpToolStatus.completed,
+                subject: 'flutter test test/auth_test.dart',
+                reason: longReason,
+                presentation: const AcpCommandToolPresentation(
+                  command: 'flutter test test/auth_test.dart',
+                  description: longReason,
+                  stdout: '00:01 +8: All tests passed!',
+                  exitCode: 0,
+                ),
+              ),
+            ),
+            width: 340,
+          ),
+        );
+        await tester.pump();
+
+        // Collapsed: reason appears once as a 1-line ellipsized Inter subtitle.
+        final collapsedFinder = find.text(longReason);
+        expect(collapsedFinder, findsOneWidget);
+        final collapsedText = tester.widget<Text>(collapsedFinder);
+        expect(collapsedText.maxLines, 1);
+        expect(collapsedText.overflow, TextOverflow.ellipsis);
+        expect(
+          collapsedText.style?.fontFamily,
+          isNot(contains('JetBrains Mono')),
+        );
+        expect(find.textContaining('All tests passed!'), findsNothing);
+        expect(
+          tester.getSemantics(find.byType(AcpToolCallView)).label,
+          contains(longReason),
+        );
+
+        // Expand: transitions to full wrapped reason band without duplicating
+        // the collapsed subtitle OR AcpCommandToolPresentation.description.
+        await tester.tap(find.text('Run tests'));
+        await tester.pump();
+        final expandedFinder = find.text(longReason);
+        expect(expandedFinder, findsOneWidget);
+        final expandedText = tester.widget<Text>(expandedFinder);
+        expect(expandedText.maxLines, isNull);
+        expect(find.textContaining('All tests passed!'), findsOneWidget);
+        semantics.dispose();
+      },
+    );
+
+    testWidgets(
+      'keeps grouped rows compact with inline reason fallback only when subject is empty',
+      (tester) async {
+        const reasonWithSubject = 'Check for deprecated API usage';
+        const reasonNoSubject = 'Inspect deployment status in staging';
+        await tester.pumpWidget(
+          _wrap(
+            Column(
+              children: [
+                AcpToolCallView(
+                  key: const ValueKey('grouped-with-subject'),
+                  grouped: true,
+                  toolCall: AcpToolCall(
+                    id: 'g-subj',
+                    title: 'Search',
+                    kind: AcpToolKind.search,
+                    status: AcpToolStatus.completed,
+                    subject: 'deprecated',
+                    reason: reasonWithSubject,
+                    presentation: AcpSearchToolPresentation(
+                      pattern: 'deprecated',
+                    ),
+                  ),
+                ),
+                AcpToolCallView(
+                  key: const ValueKey('grouped-no-subject'),
+                  grouped: true,
+                  toolCall: AcpToolCall(
+                    id: 'g-nosubj',
+                    title: 'Deploy check',
+                    status: AcpToolStatus.completed,
+                    reason: reasonNoSubject,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Grouped row with subject stays compact single-line without reason subtitle.
+        expect(find.textContaining(reasonWithSubject), findsNothing);
+        expect(
+          tester
+              .getSize(find.byKey(const ValueKey('grouped-with-subject')))
+              .height,
+          closeTo(44, 0.1),
+        );
+
+        // Grouped row without subject shows reason inline in header as fallback.
+        expect(find.text(' · $reasonNoSubject'), findsOneWidget);
+        expect(
+          tester
+              .getSize(find.byKey(const ValueKey('grouped-no-subject')))
+              .height,
+          closeTo(44, 0.1),
+        );
+
+        // Expanding either grouped row reveals full wrapped reason once.
+        await tester.tap(find.byKey(const ValueKey('grouped-with-subject')));
+        await tester.pump();
+        expect(find.text(reasonWithSubject), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('grouped-no-subject')));
+        await tester.pump();
+        expect(find.text(' · $reasonNoSubject'), findsNothing);
+        expect(find.text(reasonNoSubject), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'keeps cards without reason unchanged and renders reason-only cards cleanly in light & dark',
+      (tester) async {
+        for (final theme in [FluttyTheme.dark, FluttyTheme.light]) {
+          await tester.pumpWidget(
+            _wrap(
+              Column(
+                children: [
+                  AcpToolCallView(
+                    key: const ValueKey('no-reason'),
+                    toolCall: AcpToolCall(
+                      id: 'plain',
+                      title: 'Read file',
+                      kind: AcpToolKind.read,
+                      status: AcpToolStatus.completed,
+                      subject: 'lib/main.dart',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  AcpToolCallView(
+                    key: const ValueKey('reason-only'),
+                    toolCall: AcpToolCall(
+                      id: 'reason-only',
+                      title: 'Ping',
+                      status: AcpToolStatus.completed,
+                      reason: 'Verify remote host availability before starting deployment',
+                    ),
+                  ),
+                ],
+              ),
+              theme: theme,
+              width: 300,
+            ),
+          );
+          await tester.pump();
+
+          expect(
+            tester.getSize(find.byKey(const ValueKey('no-reason'))).height,
+            closeTo(44, 0.1),
+          );
+          // Reason-only card is expandable to reveal the full wrapped reason.
+          await tester.tap(find.byKey(const ValueKey('reason-only')));
+          await tester.pump();
+          final expandedReason = tester.widget<Text>(
+            find.text(
+              'Verify remote host availability before starting deployment',
+            ),
+          );
+          expect(expandedReason.maxLines, isNull);
+          expect(tester.takeException(), isNull);
+        }
+      },
+    );
   });
 }

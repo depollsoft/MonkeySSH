@@ -289,6 +289,25 @@ void registerAcpTranscriptSearchTests() {
     test('ignores blank queries', () {
       expect(searchAcpTranscript(_transcript(), '   ').matches, isEmpty);
     });
+
+    test('searches tool call reasons', () {
+      final entries = <AcpTimelineEntry>[
+        AcpToolCallEntry(
+          id: 'tool-reason',
+          toolCall: AcpToolCall(
+            id: 'tool-reason',
+            title: 'Run tests',
+            subject: 'flutter test',
+            reason: 'Verify OAuth PKCE refresh handling',
+            status: AcpToolStatus.completed,
+          ),
+        ),
+      ];
+      final result = searchAcpTranscript(entries, 'pkce refresh');
+      expect(result.matches, hasLength(1));
+      expect(result.matches.single.source, AcpTranscriptMatchSource.tool);
+      expect(result.matches.single.entryId, 'tool-reason');
+    });
   });
 
   group('AcpTranscriptSearchController', () {

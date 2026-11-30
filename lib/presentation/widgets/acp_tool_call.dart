@@ -170,7 +170,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
           p.outputFields.isNotEmpty || (p.outputText?.isNotEmpty ?? false),
       };
 
-  static bool _hasDetailsFor(AcpToolCall call) =>
+  static bool _hasBodyDetailsFor(AcpToolCall call) =>
       _isActive(call) ||
       (call.rawInput?.isNotEmpty ?? false) ||
       (call.rawOutput?.isNotEmpty ?? false) ||
@@ -180,6 +180,9 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
       call.terminalIds.isNotEmpty ||
       (call.presentation != null &&
           _presentationHasDetails(call.presentation!));
+
+  static bool _hasDetailsFor(AcpToolCall call) =>
+      _hasBodyDetailsFor(call) || (call.reason?.trim().isNotEmpty ?? false);
 
   bool _shouldAutoExpand(AcpToolCall call) {
     if (_isActive(call)) {
@@ -505,6 +508,147 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
     final title = widget.subagentExpanded == null || call.title == 'Subagent'
         ? call.title
         : '${call.title} (subagent)';
+    final reason = call.reason?.trim();
+    final hasReason = reason != null && reason.isNotEmpty;
+    final showCollapsedReason =
+        !widget.grouped &&
+        !expanded &&
+        hasReason &&
+        widget.subagentExpanded != false;
+    final showGroupedReasonFallback =
+        widget.grouped &&
+        !expanded &&
+        _headerPreview == null &&
+        hasReason &&
+        widget.subagentExpanded != false;
+    final hasBodyDetails = _hasBodyDetailsFor(call);
+
+    final headerRow = LayoutBuilder(
+      builder: (context, constraints) {
+        final trailingMaxWidth =
+            constraints.maxWidth.isFinite && constraints.maxWidth > 0
+            ? constraints.maxWidth * 0.48
+            : double.infinity;
+        return Row(
+          children: [
+            Icon(call.kind.icon, size: 15, color: kindColor),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.baseline,
+                textBaseline: TextBaseline.alphabetic,
+                children: [
+                  Flexible(
+                    flex: 2,
+                    child: Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      // No line height: an ellipsized line clips to its
+                      // box, and one shorter than the font cuts off
+                      // descenders.
+                      style: monoStyle.copyWith(
+                        color: scheme.onSurface,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  if (_headerPreview case final target?
+                      when widget.subagentExpanded != false)
+                    Flexible(
+                      flex: 3,
+                      child: Text(
+                        ' · $target',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: monoStyle.copyWith(
+                          color: surfaces.mutedText,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w400,
+                        ),
+                      ),
+                    )
+                  else if (showGroupedReasonFallback)
+                    Flexible(
+                      flex: 3,
+                      child: Text(
+                        ' · $reason',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: surfaces.mutedText,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 6),
+            ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: trailingMaxWidth),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerRight,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (diffTally != null) ...[
+                      _buildHeaderDiffTally(
+                        brightness: theme.brightness,
+                        scheme: scheme,
+                        surfaceBackground: surfaceBackground,
+                        monoStyle: monoStyle,
+                        additions: diffStats.additions,
+                        deletions: diffStats.deletions,
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    if (presentationMeta != null) ...[
+                      presentationMeta,
+                      const SizedBox(width: 6),
+                    ],
+                    if (call.startedAt != null &&
+                        widget.subagentExpanded != false) ...[
+                      AcpToolElapsedLabel(
+                        startedAt: call.startedAt!,
+                        completedAt: call.completedAt,
+                        active: active,
+                        style: monoStyle.copyWith(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w500,
+                          color: active ? primaryText : surfaces.mutedText,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    _buildStatusIndicator(
+                      context,
+                      scheme,
+                      surfaces,
+                      primaryText,
+                      errorText,
+                      monoStyle,
+                      call,
+                      expanded: expanded,
+                    ),
+                    if (hasDisclosure) ...[
+                      const SizedBox(width: 4),
+                      Icon(
+                        expanded ? Icons.expand_less : Icons.expand_more,
+                        size: 18,
+                        color: surfaces.mutedText,
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
 
     final header = ExcludeSemantics(
       child: InkWell(
@@ -518,126 +662,30 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
           ),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final trailingMaxWidth =
-                    constraints.maxWidth.isFinite && constraints.maxWidth > 0
-                    ? constraints.maxWidth * 0.48
-                    : double.infinity;
-                return Row(
-                  children: [
-                    Icon(call.kind.icon, size: 15, color: kindColor),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.baseline,
-                        textBaseline: TextBaseline.alphabetic,
-                        children: [
-                          Flexible(
-                            flex: 2,
-                            child: Text(
-                              title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              // No line height: an ellipsized line clips to its
-                              // box, and one shorter than the font cuts off
-                              // descenders.
-                              style: monoStyle.copyWith(
-                                color: scheme.onSurface,
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
+            child: showCollapsedReason
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      headerRow,
+                      Padding(
+                        padding: const EdgeInsets.only(
+                          left: 23,
+                          top: 2,
+                          bottom: 1,
+                        ),
+                        child: Text(
+                          reason,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: surfaces.mutedText,
                           ),
-                          if (_headerPreview case final target?
-                              when widget.subagentExpanded != false)
-                            Flexible(
-                              flex: 3,
-                              child: Text(
-                                ' · $target',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: monoStyle.copyWith(
-                                  color: surfaces.mutedText,
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w400,
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    ConstrainedBox(
-                      constraints: BoxConstraints(maxWidth: trailingMaxWidth),
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        alignment: Alignment.centerRight,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (diffTally != null) ...[
-                              _buildHeaderDiffTally(
-                                brightness: theme.brightness,
-                                scheme: scheme,
-                                surfaceBackground: surfaceBackground,
-                                monoStyle: monoStyle,
-                                additions: diffStats.additions,
-                                deletions: diffStats.deletions,
-                              ),
-                              const SizedBox(width: 6),
-                            ],
-                            if (presentationMeta != null) ...[
-                              presentationMeta,
-                              const SizedBox(width: 6),
-                            ],
-                            if (call.startedAt != null &&
-                                widget.subagentExpanded != false) ...[
-                              AcpToolElapsedLabel(
-                                startedAt: call.startedAt!,
-                                completedAt: call.completedAt,
-                                active: active,
-                                style: monoStyle.copyWith(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w500,
-                                  color: active
-                                      ? primaryText
-                                      : surfaces.mutedText,
-                                  fontFeatures: const [
-                                    FontFeature.tabularFigures(),
-                                  ],
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                            ],
-                            _buildStatusIndicator(
-                              context,
-                              scheme,
-                              surfaces,
-                              primaryText,
-                              errorText,
-                              monoStyle,
-                              call,
-                              expanded: expanded,
-                            ),
-                            if (hasDisclosure) ...[
-                              const SizedBox(width: 4),
-                              Icon(
-                                expanded
-                                    ? Icons.expand_less
-                                    : Icons.expand_more,
-                                size: 18,
-                                color: surfaces.mutedText,
-                              ),
-                            ],
-                          ],
                         ),
                       ),
-                    ),
-                  ],
-                );
-              },
-            ),
+                    ],
+                  )
+                : headerRow,
           ),
         ),
       ),
@@ -728,29 +776,35 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
             mainAxisSize: MainAxisSize.min,
             children: [
               Divider(height: 1, thickness: 1, color: surfaces.divider),
-              if (hasPresentation)
-                _ToolCallDetails(
-                  toolCall: call,
-                  onOpenLocation: widget.onOpenLocation,
-                  onTapLink: widget.onTapLink,
-                )
-              else
-                ColoredBox(
-                  color: surfaces.body,
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(
-                      FluttyTheme.spacingSm,
-                      FluttyTheme.spacingSm,
-                      FluttyTheme.spacingSm,
-                      FluttyTheme.spacingSm,
-                    ),
-                    child: _ToolCallDetails(
-                      toolCall: call,
-                      onOpenLocation: widget.onOpenLocation,
-                      onTapLink: widget.onTapLink,
+              if (hasReason) ...[
+                _ToolCallReasonBand(reason: reason),
+                if (hasBodyDetails)
+                  Divider(height: 1, thickness: 1, color: surfaces.divider),
+              ],
+              if (hasBodyDetails)
+                if (hasPresentation)
+                  _ToolCallDetails(
+                    toolCall: call,
+                    onOpenLocation: widget.onOpenLocation,
+                    onTapLink: widget.onTapLink,
+                  )
+                else
+                  ColoredBox(
+                    color: surfaces.body,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(
+                        FluttyTheme.spacingSm,
+                        FluttyTheme.spacingSm,
+                        FluttyTheme.spacingSm,
+                        FluttyTheme.spacingSm,
+                      ),
+                      child: _ToolCallDetails(
+                        toolCall: call,
+                        onOpenLocation: widget.onOpenLocation,
+                        onTapLink: widget.onTapLink,
+                      ),
                     ),
                   ),
-                ),
             ],
           ),
         ),
@@ -782,6 +836,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
     final semanticLabel = <String>[
       title,
       if (widget.subagentExpanded != false) ?_headerPreview,
+      if (widget.subagentExpanded != false && hasReason) reason,
       ?diffTally,
       status.label,
     ].join(', ');
@@ -793,6 +848,31 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
       onTap: onHeaderTap,
       label: semanticLabel,
       child: surface,
+    );
+  }
+}
+
+class _ToolCallReasonBand extends StatelessWidget {
+  const _ToolCallReasonBand({required this.reason});
+
+  final String reason;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final surfaces = AcpToolSurfaces.of(context);
+    return ColoredBox(
+      color: surfaces.subHeader,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+        child: Text(
+          reason,
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: surfaces.mutedText,
+            height: 1.4,
+          ),
+        ),
+      ),
     );
   }
 }
@@ -850,15 +930,28 @@ class _ToolCallDetails extends StatelessWidget {
         presentation is AcpEditToolPresentation ||
         presentation is AcpReadToolPresentation ||
         presentation is AcpSearchToolPresentation;
+    final commandBodySuppressed =
+        presentation is AcpCommandToolPresentation &&
+        showsTerminals &&
+        (presentation.primaryOutput?.isEmpty ?? true) &&
+        (presentation.stderr?.isEmpty ?? true) &&
+        (() {
+          final desc = presentation.description?.trim();
+          if (desc == null || desc.isEmpty) return true;
+          final lower = desc.toLowerCase();
+          return lower == toolCall.title.trim().toLowerCase() ||
+              lower == toolCall.reason?.trim().toLowerCase();
+        })();
     final sections = <Widget>[
-      AcpToolPresentationBody(
-        presentation: presentation,
-        toolCall: toolCall,
-        active: active,
-        showsClientTerminals: showsTerminals,
-        onOpenLocation: onOpenLocation,
-        onTapLink: onTapLink,
-      ),
+      if (!commandBodySuppressed)
+        AcpToolPresentationBody(
+          presentation: presentation,
+          toolCall: toolCall,
+          active: active,
+          showsClientTerminals: showsTerminals,
+          onOpenLocation: onOpenLocation,
+          onTapLink: onTapLink,
+        ),
     ];
 
     if (showsTerminals && terminals != null) {

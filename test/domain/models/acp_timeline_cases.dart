@@ -1320,6 +1320,60 @@ void registerDomainModelsAcpTimelineTests() {
         expect(singleFrame.completedAt, isNull);
         expect(singleFrame.updatedAt, clockTime);
       });
+
+      test('parses, merges, and bounds top-level tool call reason fields', () {
+        final fromReason = AcpToolCallUpdate.fromJson(const {
+          'toolCallId': 'r1',
+          'title': 'Run tests',
+          'reason': '  Verify auth middleware changes  ',
+        }, isInitial: true);
+        expect(fromReason.reason, 'Verify auth middleware changes');
+
+        final fromJustification = AcpToolCallUpdate.fromJson(const {
+          'toolCallId': 'r2',
+          'justification': 'Install missing test dependency',
+        });
+        expect(fromJustification.reason, 'Install missing test dependency');
+
+        final fromExplanation = AcpToolCallUpdate.fromJson(const {
+          'toolCallId': 'r3',
+          'explanation': 'Inspect failing layout assertion',
+        });
+        expect(fromExplanation.reason, 'Inspect failing layout assertion');
+
+        final fromDescription = AcpToolCallUpdate.fromJson(const {
+          'toolCallId': 'r4',
+          'description': 'Check repository status',
+        });
+        expect(fromDescription.reason, 'Check repository status');
+
+        final builder = AcpTimelineBuilder()
+          ..apply(fromReason)
+          ..apply(
+            const AcpToolCallUpdate(
+              toolCallId: 'r1',
+              status: AcpToolStatus.completed,
+            ),
+          );
+        final merged = builder.snapshot().entries.single as AcpToolCallEntry;
+        expect(merged.reason, 'Verify auth middleware changes');
+
+        // Oversized reason is bounded when timeline entry limits trigger.
+        final boundedBuilder =
+            AcpTimelineBuilder(
+              limits: const AcpTimelineLimits(maxEntryBytes: 512),
+            )..apply(
+              AcpToolCallUpdate(
+                toolCallId: 'r-big',
+                isInitial: true,
+                title: 'Run',
+                reason: 'x' * 2000,
+              ),
+            );
+        final bounded = _expectBounded(boundedBuilder) as AcpToolCallEntry;
+        expect(bounded.reason, isNotNull);
+        expect(bounded.reason!.length, lessThan(2000));
+      });
     });
   });
 }
