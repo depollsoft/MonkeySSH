@@ -2924,10 +2924,11 @@ class _AcpQuickSelector extends StatefulWidget {
   // field name rather than a second value.
   static TextStyle _captionStyle(ThemeData theme) =>
       FluttyTheme.monoStyle.copyWith(
-        color: theme.colorScheme.onSurfaceVariant,
-        fontSize: 9.5,
-        fontWeight: FontWeight.w500,
-        height: 1.25,
+        // Faded below the muted ink so the value stays the pill's voice.
+        color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
+        fontSize: 8.5,
+        fontWeight: FontWeight.w400,
+        height: 1.2,
       );
 
   /// How wide the labels of [selectors] may grow in a row [rowWidth] wide.
