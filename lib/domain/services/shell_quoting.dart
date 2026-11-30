@@ -43,11 +43,17 @@ const String remoteFastPathPrefix =
 
 /// POSIX command prefix that sources login and interactive shell startup files
 /// quietly and ensures [remoteFastPathPrefix] directories are on `PATH`.
+///
+/// Every dot-source is guarded by `[ -r ... ]` (and shell-specific files by
+/// `BASH_VERSION` / `ZSH_VERSION`) so POSIX `/bin/sh` / `dash` does not abort
+/// on missing dotfiles or incompatible zsh/bash syntax.
 const String remoteProfileSourcingPrefix =
     '$remoteFastPathPrefix'
-    '{ . ~/.profile; . ~/.bash_profile; . ~/.zprofile; } >/dev/null 2>&1; '
+    '{ [ -r ~/.profile ] && . ~/.profile; '
+    r'[ -n "${BASH_VERSION:-}" ] && [ -r ~/.bash_profile ] && . ~/.bash_profile; '
+    r'[ -n "${ZSH_VERSION:-}" ] && [ -r ~/.zprofile ] && . ~/.zprofile; :; } >/dev/null 2>&1; '
     r'case "${SHELL##*/}" in '
-    'zsh) { . ~/.zshrc; } >/dev/null 2>&1;; '
-    'bash) { . ~/.bashrc; } >/dev/null 2>&1;; '
+    r'zsh) [ -n "${ZSH_VERSION:-}" ] && [ -r ~/.zshrc ] && { . ~/.zshrc; :; } >/dev/null 2>&1;; '
+    r'bash) [ -n "${BASH_VERSION:-}" ] && [ -r ~/.bashrc ] && { . ~/.bashrc; :; } >/dev/null 2>&1;; '
     'esac; '
     '$remoteFastPathPrefix';

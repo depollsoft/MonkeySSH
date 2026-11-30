@@ -5987,6 +5987,436 @@ branch refs/heads/main
       expect(result.isIncomplete, isFalse);
     });
   });
+
+  group('recent session discovery regressions', () {
+    test('parseAntigravitySummaryRows parses titles, previews, URIs, and UTC '
+        'timestamps', () {
+      final output = [
+        [
+          'conv-1',
+          'Fix Git Worktree PR',
+          'Preview text',
+          '["file:///Users/demo/Code/Other","file:///Users/demo/Code/MonkeySSH"]',
+          '2026-11-30 03:43:13.447675+00:00',
+        ].join('\x1f'),
+        [
+          'conv-2',
+          '',
+          'Investigate flaky CI',
+          '["file:///Users/demo/Code/My%20Project"]',
+          '2026-11-29 12:00:00+00:00',
+        ].join('\x1f'),
+        [
+          'conv-3',
+          '',
+          '<USER_REQUEST>',
+          '["file:///Users/demo/Code/MonkeySSH"]',
+          '2026-11-29 11:00:00+00:00',
+        ].join('\x1f'),
+        [
+          'conv-4',
+          '',
+          '/model',
+          '["file:///Users/demo/Code/MonkeySSH"]',
+          '2026-11-29 10:00:00+00:00',
+        ].join('\x1f'),
+        'not-a-valid-row',
+      ].join('\n');
+
+      final sessions = parseAntigravitySummaryRows(
+        output,
+        activeWorkingDirectory: '/Users/demo/Code/MonkeySSH',
+      );
+      expect(sessions, hasLength(4));
+      expect(sessions[0].sessionId, 'conv-1');
+      expect(sessions[0].summary, 'Fix Git Worktree PR');
+      expect(sessions[0].workingDirectory, '/Users/demo/Code/MonkeySSH');
+      expect(
+        sessions[0].lastActive,
+        DateTime.parse('2026-11-30 03:43:13.447675+00:00'),
+      );
+
+      expect(sessions[1].sessionId, 'conv-2');
+      expect(sessions[1].summary, 'Investigate flaky CI');
+      expect(sessions[1].workingDirectory, '/Users/demo/Code/My Project');
+
+      expect(sessions[2].sessionId, 'conv-3');
+      expect(sessions[2].summary, isNull);
+
+      expect(sessions[3].sessionId, 'conv-4');
+      expect(sessions[3].summary, isNull);
+    });
+
+    test('Antigravity reads conversation_summaries.db and scopes by '
+        'workspace_uris', () async {
+      final client = MockSshClient();
+      final commands = <String>[];
+      _stubDiscoveryExec(client, (command) async {
+        commands.add(command);
+        if (command.contains('conversation_summaries.db')) {
+          return _buildExecSession(
+            stdout: [
+              [
+                'root-1',
+                'Fix Git Worktree PR',
+                '',
+                '["file:///Users/demo/Code/MonkeySSH"]',
+                '2026-11-30 03:43:13.447675+00:00',
+              ].join('\x1f'),
+              [
+                'root-2',
+                '',
+                'Untitled in same dir',
+                '["file:///Users/demo/Code/MonkeySSH"]',
+                '2026-11-30 02:43:32.024767+00:00',
+              ].join('\x1f'),
+            ].join('\n'),
+          );
+        }
+        return _buildExecSession();
+      });
+
+      final result = await AgentSessionDiscoveryService()
+          .discoverSessionsStream(
+            _buildDiscoverySession(client),
+            workingDirectory: '/Users/demo/Code/MonkeySSH',
+            toolName: 'Antigravity',
+          )
+          .last;
+
+      expect(result.sessions.map((s) => s.sessionId), ['root-1', 'root-2']);
+      expect(result.sessions.first.summary, 'Fix Git Worktree PR');
+      expect(result.sessions.last.summary, 'Untitled in same dir');
+      final dbCommand = commands.singleWhere(
+        (c) => c.contains('conversation_summaries.db'),
+      );
+      expect(dbCommand, contains('nesting_depth = 0'));
+      expect(dbCommand, contains('parent_conversation_id'));
+      expect(dbCommand, contains('file:///Users/demo/Code/MonkeySSH'));
+      expect(
+        commands.where((c) => c.contains('antigravity-cli/conversations')),
+        isEmpty,
+      );
+    });
+
+    for (final windows in [false, true]) {
+      test('Antigravity falls back to conversations/*.db and resolves '
+          'annotations on ${windows ? 'Windows' : 'POSIX'}', () async {
+        final client = MockSshClient();
+        if (windows) {
+          when(() => client.remoteVersion)
+              .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+        }
+        final home = windows ? 'C:/Users/demo' : '/Users/demo';
+        final dbPath = '$home/.gemini/antigravity-cli/conversations/db-conv.db';
+        final annotationPath =
+            '$home/.gemini/antigravity-cli/annotations/db-conv.pbtxt';
+        final commands = <String>[];
+        _stubDecodedDiscoveryExec(client, (command) async {
+          commands.add(command);
+          if (command.contains('conversation_summaries.db')) {
+            return _buildExecSession();
+          }
+          if (command.contains(annotationPath)) {
+            return _buildExecSession(
+              stdout: _remoteSnapshotLine(
+                annotationPath,
+                'title: "SQLite conversation title"\n',
+              ),
+            );
+          }
+          if (command.contains('antigravity-cli') &&
+              !command.contains('history.jsonl')) {
+            return _buildExecSession(
+              stdout: _listedFileLine(dbPath, mtime: 1796000000),
+            );
+          }
+          return _buildExecSession();
+        });
+
+        final result = await AgentSessionDiscoveryService()
+            .discoverSessionsStream(
+              _buildDiscoverySession(client),
+              toolName: 'Antigravity',
+            )
+            .last;
+
+        expect(result.sessions, hasLength(1));
+        expect(result.sessions.single.sessionId, 'db-conv');
+        expect(result.sessions.single.summary, 'SQLite conversation title');
+        expect(commands.any((c) => c.contains('*.db')), isTrue);
+      });
+    }
+
+    test('parseClaudeSessionMetadata extracts cwd, sidechain flag, and '
+        'list-typed user text blocks while skipping tool_result', () {
+      final metadata = parseClaudeSessionMetadata(
+        '{"type":"user","isSidechain":false,"cwd":"/Users/demo/repo",'
+        '"message":{"role":"user","content":[{"type":"tool_result","content":"ok"}]}}\n'
+        '{"type":"user","isSidechain":false,"cwd":"/Users/demo/repo",'
+        '"message":{"role":"user","content":[{"type":"text","text":"Fix native chat"}]}}\n',
+      );
+      expect(metadata.workingDirectory, '/Users/demo/repo');
+      expect(metadata.isSidechain, isFalse);
+      expect(metadata.userSummary, 'Fix native chat');
+
+      final sidechain = parseClaudeSessionMetadata(
+        '{"type":"user","isSidechain":true,"cwd":"/Users/demo/repo",'
+        '"message":{"role":"user","content":"Subagent task"}}\n',
+      );
+      expect(sidechain.isSidechain, isTrue);
+    });
+
+    test(
+      'claudeEncodedProjectDirectoryName encodes paths like Claude Code',
+      () {
+        expect(
+          claudeEncodedProjectDirectoryName('/Users/depoll/Code/MonkeySSH'),
+          '-Users-depoll-Code-MonkeySSH',
+        );
+        expect(
+          claudeEncodedProjectDirectoryName(
+            '/Users/depoll/Code/MonkeySSH.worktrees/fix-bug/',
+          ),
+          '-Users-depoll-Code-MonkeySSH-worktrees-fix-bug',
+        );
+        expect(claudeEncodedProjectDirectoryName(null), isNull);
+      },
+    );
+
+    test('Claude discovery includes recent project JSONLs missing from '
+        'history.jsonl and skips sidechains', () async {
+      final client = MockSshClient();
+      const bucket = '-Users-demo-Code-MonkeySSH';
+      const sdkId = 'b426921a-3fd1-42a3-ae15-b2bb9ed380c8';
+      const sidechainId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+      const sdkPath = '/Users/demo/.claude/projects/$bucket/$sdkId.jsonl';
+      const sidechainPath =
+          '/Users/demo/.claude/projects/$bucket/$sidechainId.jsonl';
+
+      _stubDiscoveryExec(client, (command) async {
+        if (command.contains('.claude/history.jsonl')) {
+          return _buildExecSession();
+        }
+        if (command.contains('SEP=')) {
+          return _buildExecSession(
+            stdout:
+                _remoteSnapshotLine(
+                  sdkPath,
+                  '{"type":"user","isSidechain":false,"cwd":"/Users/demo/Code/MonkeySSH",'
+                  '"message":{"role":"user","content":[{"type":"text","text":"Native Claude chat"}]}}\n'
+                  '{"type":"last-prompt","lastPrompt":"Native Claude chat"}\n',
+                ) +
+                _remoteSnapshotLine(
+                  sidechainPath,
+                  '{"type":"user","isSidechain":true,"cwd":"/Users/demo/Code/MonkeySSH",'
+                  '"message":{"role":"user","content":"Sidechain prompt"}}\n',
+                ),
+          );
+        }
+        if (command.contains(bucket)) {
+          return _buildExecSession(
+            stdout:
+                '1796010269\t2000\t$sdkPath\n'
+                '1796010300\t1000\t$sidechainPath\n',
+          );
+        }
+        return _buildExecSession();
+      });
+
+      final result = await AgentSessionDiscoveryService()
+          .discoverSessionsStream(
+            _buildDiscoverySession(client),
+            workingDirectory: '/Users/demo/Code/MonkeySSH',
+            toolName: 'Claude Code',
+          )
+          .last;
+
+      expect(result.sessions, hasLength(1));
+      expect(result.sessions.single.sessionId, sdkId);
+      expect(result.sessions.single.summary, 'Native Claude chat');
+      expect(
+        result.sessions.single.workingDirectory,
+        '/Users/demo/Code/MonkeySSH',
+      );
+    });
+
+    test('parseCodexRolloutMetadata detects subagent rollouts', () {
+      final guardian = parseCodexRolloutMetadata(
+        '{"timestamp":"2026-11-30T03:24:39Z","type":"session_meta",'
+        '"payload":{"id":"g-1","cwd":"/repo","parent_thread_id":"p-1",'
+        '"source":{"subagent":{"other":"guardian"}}}}\n',
+      );
+      expect(guardian.isSubagent, isTrue);
+
+      final review = parseCodexRolloutMetadata(
+        '{"timestamp":"2026-11-30T03:24:39Z","type":"session_meta",'
+        '"payload":{"id":"r-1","cwd":"/repo","source":{"subagent":"review"}}}\n',
+      );
+      expect(review.isSubagent, isTrue);
+
+      final normal = parseCodexRolloutMetadata(
+        '{"timestamp":"2026-11-30T03:24:39Z","type":"session_meta",'
+        '"payload":{"id":"u-1","cwd":"/repo","source":"vscode"}}\n',
+      );
+      expect(normal.isSubagent, isFalse);
+    });
+
+    test('Codex discovery skips internal subagent rollouts even when indexed', () async {
+      final client = MockSshClient();
+      const root = '/Users/demo/.codex/sessions/2026/11/29';
+      const guardianId = '01a22a7b-b08b-7de3-bca4-604327b4009b';
+      const userId = '01a22a30-e4e0-7dd0-9172-871fbdc21eb5';
+      const guardianPath =
+          '$root/rollout-2026-11-29T19-24-39-$guardianId.jsonl';
+      const userPath = '$root/rollout-2026-11-29T18-02-57-$userId.jsonl';
+
+      _stubDiscoveryExec(client, (command) async {
+        if (command.contains('find ~/.codex/sessions')) {
+          return _buildExecSession(
+            stdout:
+                '1796009432\t4000\t$guardianPath\n'
+                '1796009000\t4000\t$userPath\n',
+          );
+        }
+        if (command.contains('session_index.jsonl')) {
+          return _buildExecSession(
+            stdout:
+                '{"id":"$guardianId","thread_name":"Guardian review","updated_at":"2026-11-30T03:24:39Z"}\n'
+                '{"id":"$userId","thread_name":"Real user session","updated_at":"2026-11-30T02:21:09Z"}\n',
+          );
+        }
+        if (command.contains('SEP=')) {
+          return _buildExecSession(
+            stdout:
+                _remoteSnapshotLine(
+                  guardianPath,
+                  '{"timestamp":"2026-11-30T03:24:39Z","type":"session_meta",'
+                  '"payload":{"id":"$guardianId","cwd":"/repo",'
+                  '"parent_thread_id":"$userId",'
+                  '"source":{"subagent":{"other":"guardian"}}}}\n',
+                ) +
+                _remoteSnapshotLine(
+                  userPath,
+                  '{"timestamp":"2026-11-30T02:21:09Z","type":"session_meta",'
+                  '"payload":{"id":"$userId","cwd":"/repo","source":"vscode"}}\n',
+                ),
+          );
+        }
+        return _buildExecSession();
+      });
+
+      final result = await AgentSessionDiscoveryService()
+          .discoverSessionsStream(
+            _buildDiscoverySession(client),
+            workingDirectory: '/repo',
+            toolName: 'Codex',
+          )
+          .last;
+
+      expect(result.sessions.map((s) => s.sessionId), [userId]);
+      expect(result.sessions.single.summary, 'Real user session');
+    });
+
+    test('preview mode does not hide titled OpenCode, Grok, or Hermes sessions '
+        'behind an untitled newest row', () async {
+      final client = MockSshClient();
+      const grokUntitled =
+          '/Users/demo/.grok/sessions/%2Frepo/grok-untitled/summary.json';
+      const grokTitled =
+          '/Users/demo/.grok/sessions/%2Frepo/grok-titled/summary.json';
+
+      _stubDiscoveryExec(client, (command) async {
+        if (command.contains('__flutty_agent_discovery_env__')) {
+          return _buildExecSession(
+            stdout: _capturedEnvironment({'PATH': '/usr/bin:/bin'}),
+          );
+        }
+        if (command.contains('opencode.db')) {
+          return _buildExecSession(
+            stdout:
+                'oc-empty\x1f\x1f/repo\x1f1796009999000\n'
+                'oc-real\x1fMigration to v2\x1f/repo\x1f1796009000000\n',
+          );
+        }
+        if (command.contains('state.db')) {
+          return _buildExecSession(
+            stdout:
+                'hermes-empty\x1f\x1f/repo\x1f1796009999\n'
+                'hermes-real\x1fDebug build failure\x1f/repo\x1f1796009000\n',
+          );
+        }
+        if (command.contains('summary.json') && command.contains('find ')) {
+          return _buildExecSession(
+            stdout:
+                '1796009999\t$grokUntitled\n'
+                '1796009000\t$grokTitled\n',
+          );
+        }
+        if (command.contains('SEP=') && command.contains('summary.json')) {
+          return _buildExecSession(
+            stdout:
+                _remoteSnapshotLine(
+                  grokUntitled,
+                  jsonEncode({
+                    'info': {'id': 'grok-untitled', 'cwd': '/repo'},
+                    'session_summary': '',
+                    'last_active_at': '2026-11-30T03:00:00Z',
+                  }),
+                ) +
+                _remoteSnapshotLine(
+                  grokTitled,
+                  jsonEncode({
+                    'info': {'id': 'grok-titled', 'cwd': '/repo'},
+                    'generated_title': 'Real Grok session',
+                    'last_active_at': '2026-11-30T02:00:00Z',
+                  }),
+                ),
+          );
+        }
+        return _buildExecSession();
+      });
+
+      final result = await AgentSessionDiscoveryService()
+          .discoverSessionsStream(
+            _buildDiscoverySession(client),
+            workingDirectory: '/repo',
+            maxPerTool: 6,
+          )
+          .last;
+
+      final byTool = {for (final info in result.sessions) info.toolName: info};
+      expect(byTool['OpenCode']?.sessionId, 'oc-real');
+      expect(byTool['OpenCode']?.summary, 'Migration to v2');
+      expect(byTool['Grok Build']?.sessionId, 'grok-titled');
+      expect(byTool['Grok Build']?.summary, 'Real Grok session');
+      expect(byTool['Hermes']?.sessionId, 'hermes-real');
+      expect(byTool['Hermes']?.summary, 'Debug build failure');
+    });
+
+    test('remoteProfileSourcingPrefix survives missing dotfiles and zsh '
+        'syntax in POSIX /bin/sh', () async {
+      final home = await Directory.systemTemp.createTemp('profile-prefix-');
+      addTearDown(() => home.delete(recursive: true));
+      await File('${home.path}/.zshrc').writeAsString('if then fi\n');
+
+      for (final shell in ['/bin/sh', '/bin/bash', '/bin/zsh']) {
+        if (!File(shell).existsSync()) continue;
+        final result = await Process.run(
+          shell,
+          ['-c', '${remoteProfileSourcingPrefix}printf OK'],
+          environment: {
+            'HOME': home.path,
+            'PATH': '/usr/bin:/bin',
+            'SHELL': '/bin/zsh',
+          },
+          includeParentEnvironment: false,
+        );
+        expect(result.exitCode, 0, reason: '$shell: ${result.stderr}');
+        expect(result.stdout, 'OK', reason: shell);
+      }
+    }, skip: Platform.isWindows);
+  });
 }
 
 void _stubDiscoveryExec(
