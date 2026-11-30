@@ -747,6 +747,38 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     });
   }
 
+  /// Asks the server to replay whichever window is active, as selecting it
+  /// would, without naming it.
+  ///
+  /// For a terminal that missed output (it was hidden behind a native chat).
+  /// The server resolves the window when it builds the replay, so a switch it
+  /// processed first is the window replayed, which a window id taken from the
+  /// app's possibly stale window list could undo. Returns false when the
+  /// server is older than the `replay_active_window` command.
+  Future<bool> replayActiveWindow(
+    SshSession session,
+    String sessionName, {
+    Map<int, int>? clientImageSignatures,
+  }) async {
+    if (isAppReviewDemoSession(session)) {
+      return false;
+    }
+    try {
+      await _runControlCommand(session, sessionName, {
+        'type': 'replay_active_window',
+        'clientId': session.monkeyMuxClientId,
+        if (clientImageSignatures != null && clientImageSignatures.isNotEmpty)
+          'haveImageSignatures': {
+            for (final entry in clientImageSignatures.entries)
+              entry.key.toString(): entry.value,
+          },
+      });
+    } on _MonkeyMuxControlCommandException {
+      return false;
+    }
+    return true;
+  }
+
   /// Asks the server to replay specific retained Kitty image transmissions the
   /// client is missing for the active window.
   ///

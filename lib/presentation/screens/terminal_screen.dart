@@ -8996,7 +8996,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           _activeNativeAcpSessionKey != null) {
         return;
       }
-      session.setTerminalParsingPaused(paused: false);
+      _resumeTerminalParsing(session);
       _probeAndForceMuxWindowRefresh();
     });
   }
@@ -9701,7 +9701,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (!mounted || _activeNativeAcpSessionKey != null) {
         return;
       }
-      session?.setTerminalParsingPaused(paused: false);
+      if (session != null) {
+        _resumeTerminalParsing(session);
+      }
       _handleTerminalThemeDependenciesChanged(
         forceRemoteRefresh: true,
         reason: 'native_terminal_restored',
@@ -9721,6 +9723,55 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         }
       });
     }
+  }
+
+  /// Resumes terminal parsing once the terminal is visible again.
+  ///
+  /// Output that arrived while a native viewport hid the terminal was dropped,
+  /// including the replay of a window created or selected from the native
+  /// chat, so the terminal still shows the screen from before. MonkeyMux then
+  /// replays its active window. The server picks the window, not this screen:
+  /// right after a switch the window list can still name the window that was
+  /// left, and selecting that one would switch back to it.
+  void _resumeTerminalParsing(SshSession session) {
+    if (session.setTerminalParsingPaused(paused: false)) {
+      unawaited(_replayActiveMonkeyMuxWindow(session));
+    }
+  }
+
+  Future<void> _replayActiveMonkeyMuxWindow(SshSession session) async {
+    final sessionName = _tmuxSessionName;
+    if (_activeMuxBackend != RemoteMuxBackend.monkeyMux ||
+        sessionName == null) {
+      return;
+    }
+    DiagnosticsLogService.instance.debug(
+      'terminal.replay',
+      'stale_after_native_view',
+      fields: {'connectionId': session.connectionId},
+    );
+    bool replayed;
+    try {
+      replayed = await _monkeyMuxService.replayActiveWindow(
+        session,
+        sessionName,
+        clientImageSignatures: _terminal.heldImageSignatures(),
+      );
+    } on Object catch (error) {
+      DiagnosticsLogService.instance.debug(
+        'terminal.replay',
+        'stale_replay_failed',
+        fields: {
+          'connectionId': session.connectionId,
+          'errorType': error.runtimeType,
+        },
+      );
+      return;
+    }
+    if (!replayed || !mounted || _connectionId != session.connectionId) {
+      return;
+    }
+    _refreshTerminalAfterMonkeyMuxWindowChange(session);
   }
 
   void _persistNativeAcpFocus(AcpSessionKey key) {

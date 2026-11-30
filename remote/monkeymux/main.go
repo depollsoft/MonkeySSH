@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.272"
+	monkeyMuxVersion                  = "0.1.273"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -378,6 +378,7 @@ var capabilities = []string{
 	"native-acp-upgrade-handoff-v1",
 	"push-v1",
 	"client-visibility",
+	"active-window-replay",
 	attachOutputDeliveryCapability,
 	acpControlStreamCapability,
 }
@@ -10473,6 +10474,20 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			return
 		}
 		client.send(controlResponse{ID: request.ID, Type: "window_selected", Status: "ok"})
+	case "replay_active_window":
+		// The app asks for this when its terminal missed output, for example
+		// while a native chat covered it. The window is resolved when the
+		// replay is built, so a switch processed first is the one replayed.
+		s.focusAttachClientByID(request.ClientID, 0, 0, false)
+		clientImages := request.HaveImageSignatures
+		if !s.canUseClientImageSignatures(request.ClientID) {
+			clientImages = nil
+		}
+		if err := s.selectWindowWithSkip("", clientImages); err != nil {
+			client.sendError(request, err)
+			return
+		}
+		client.send(controlResponse{ID: request.ID, Type: "window_replayed", Status: "ok"})
 	case "request_images":
 		served := s.replayRequestedImages(request.ClientID, request.ImageIDs)
 		client.send(controlResponse{
@@ -11472,7 +11487,8 @@ func (s *muxServer) replayRequestedImages(
 
 // selectWindowWithSkip activates a window and streams its reattach replay,
 // omitting retained Kitty images the client reports already holding in
-// clientHas (nil replays every retained image).
+// clientHas (nil replays every retained image). An empty windowID replays
+// the window that is active when the locks are taken.
 func (s *muxServer) selectWindowWithSkip(
 	windowID string,
 	clientHas map[string]uint32,
@@ -11484,6 +11500,9 @@ func (s *muxServer) selectWindowWithSkip(
 	var primary net.Conn
 	s.attachMu.Lock()
 	s.mu.Lock()
+	if windowID == "" {
+		windowID = s.activeID
+	}
 	window := s.windowByIDLocked(windowID)
 	if window == nil || window.closed {
 		s.mu.Unlock()
