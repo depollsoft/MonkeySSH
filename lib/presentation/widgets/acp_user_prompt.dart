@@ -65,6 +65,15 @@ class AcpUserPromptView extends StatelessWidget {
   /// Total virtual segment count, when this prompt is split.
   final int? segmentCount;
 
+  /// Inset of the card's content from its border.
+  static const double _inset = 14;
+
+  /// Height of the queued status row: the Steer button's touch target.
+  static const double _headerHeight = 44;
+
+  /// Padding between the Steer button's label and the edge of its target.
+  static const double _steerLabelInset = 10;
+
   Widget _buildPart(BuildContext context, AcpPromptPart part) {
     switch (part) {
       case AcpTextPart(:final text):
@@ -107,20 +116,57 @@ class AcpUserPromptView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final badgeColor = scheme.surfaceContainerLow;
     final visibleParts = parts ?? entry.parts;
     final index = segmentIndex;
     final count = segmentCount;
     final isFirstSegment = index == null || index == 0;
     final isLastSegment = index == null || count == null || index == count - 1;
     const radius = Radius.circular(FluttyTheme.radiusMd);
+    final showStatus = entry.queued && isFirstSegment;
+    final canSteer =
+        showStatus &&
+        onSteer != null &&
+        entry.localMessageId != null &&
+        !steering;
     final segmentDescription = index != null && count != null
         ? ', part ${index + 1} of $count'
         : '';
 
+    final badge = DecoratedBox(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: FluttyTheme.spacingSm,
+          vertical: FluttyTheme.spacingXs,
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              steering ? Icons.turn_right_rounded : Icons.schedule,
+              size: 13,
+              color: scheme.onSurfaceVariant,
+            ),
+            const SizedBox(width: FluttyTheme.spacingXs),
+            Text(
+              steering ? 'steering…' : 'queued',
+              style: AcpChatTypography.monoStyleOf(context).copyWith(
+                color: scheme.onSurfaceVariant,
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+
     return Semantics(
       container: true,
-      label: entry.queued && isFirstSegment
+      label: showStatus
           ? 'Your message, ${steering ? 'steering' : 'queued'}$segmentDescription'
           : 'Your message$segmentDescription',
       child: DecoratedBox(
@@ -132,84 +178,82 @@ class AcpUserPromptView extends StatelessWidget {
           ),
           border: Border.all(color: scheme.outline),
         ),
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(
-            14,
-            isFirstSegment ? 14 : FluttyTheme.spacingSm,
-            14,
-            isLastSegment ? 14 : FluttyTheme.spacingSm,
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (entry.queued && isFirstSegment) ...[
-                OverflowBar(
-                  alignment: MainAxisAlignment.spaceBetween,
-                  spacing: FluttyTheme.spacingSm,
-                  overflowAlignment: OverflowBarAlignment.end,
-                  children: [
-                    DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: badgeColor,
-                        borderRadius: BorderRadius.circular(
-                          FluttyTheme.radiusSm,
-                        ),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: FluttyTheme.spacingSm,
-                          vertical: FluttyTheme.spacingXs,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              steering
-                                  ? Icons.turn_right_rounded
-                                  : Icons.schedule,
-                              size: 13,
-                              color: scheme.onSurfaceVariant,
-                            ),
-                            const SizedBox(width: FluttyTheme.spacingXs),
-                            Text(
-                              steering ? 'steering…' : 'queued',
-                              style: AcpChatTypography.monoStyleOf(context)
-                                  .copyWith(
-                                    color: scheme.onSurfaceVariant,
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    if (onSteer != null &&
-                        entry.localMessageId != null &&
-                        !steering)
-                      TextButton.icon(
-                        onPressed: () => onSteer!(entry.localMessageId!),
-                        style: TextButton.styleFrom(
-                          minimumSize: const Size(44, 44),
-                          foregroundColor: legibleColor(
-                            scheme.primary,
-                            background: scheme.surfaceContainerHighest,
-                          ),
-                        ),
-                        icon: const Icon(Icons.turn_right_rounded, size: 18),
-                        label: const Text('Steer now'),
-                      ),
-                  ],
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (showStatus)
+              Padding(
+                // The Steer button's touch target is the header: the card adds
+                // no padding around it, and its label ends on the card inset.
+                padding: EdgeInsetsDirectional.only(
+                  start: _inset,
+                  end: canSteer ? _inset - _steerLabelInset : _inset,
                 ),
-                const SizedBox(height: FluttyTheme.spacingSm),
-              ],
-              for (var i = 0; i < visibleParts.length; i++) ...[
-                if (i > 0) const SizedBox(height: FluttyTheme.spacingSm),
-                _buildPart(context, visibleParts[i]),
-              ],
-            ],
-          ),
+                child: canSteer
+                    ? OverflowBar(
+                        alignment: MainAxisAlignment.spaceBetween,
+                        spacing: FluttyTheme.spacingSm,
+                        overflowAlignment: OverflowBarAlignment.end,
+                        children: [
+                          badge,
+                          TextButton.icon(
+                            onPressed: () => onSteer!(entry.localMessageId!),
+                            style: TextButton.styleFrom(
+                              minimumSize: const Size.square(_headerHeight),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: _steerLabelInset,
+                              ),
+                              foregroundColor: legibleColor(
+                                scheme.primary,
+                                background: scheme.surfaceContainerHighest,
+                              ),
+                            ),
+                            icon: const Icon(
+                              Icons.turn_right_rounded,
+                              size: 18,
+                            ),
+                            label: const Text('Steer now'),
+                          ),
+                        ],
+                      )
+                    // Same height without the button, so the card does not
+                    // jump when a steer request is sent.
+                    : ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          minHeight: _headerHeight,
+                        ),
+                        child: Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          heightFactor: 1,
+                          child: badge,
+                        ),
+                      ),
+              ),
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                _inset,
+                showStatus
+                    ? 0
+                    : isFirstSegment
+                    ? _inset
+                    : FluttyTheme.spacingSm,
+                _inset,
+                isLastSegment ? _inset : FluttyTheme.spacingSm,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (var i = 0; i < visibleParts.length; i++) ...[
+                    if (i > 0) const SizedBox(height: FluttyTheme.spacingSm),
+                    _buildPart(context, visibleParts[i]),
+                  ],
+                ],
+              ),
+            ),
+          ],
         ),
       ),
     );

@@ -2181,17 +2181,29 @@ void main() {
     expect(button, findsOneWidget);
     expect(tester.getSize(button).height, greaterThanOrEqualTo(44));
     final prompt = find.widgetWithText(AcpUserPromptView, 'Steer now');
-    final header = find.descendant(
-      of: prompt,
-      matching: find.byType(OverflowBar),
-    );
     final card = tester.getRect(prompt);
-    final inset = tester.getRect(header).left - card.left;
-    expect(tester.getRect(button).right, card.right - inset);
-    expect(
-      tester.getCenter(find.text('queued')).dy,
-      tester.getCenter(button).dy,
+    final badge = tester.getRect(
+      find
+          .ancestor(
+            of: find.text('queued'),
+            matching: find.byType(DecoratedBox),
+          )
+          .first,
     );
+    final inset = badge.left - card.left;
+    // The button has no fill, so its label is what lines up with the inset.
+    expect(tester.getRect(find.text('Steer now')).right, card.right - inset);
+    expect(badge.center.dy, tester.getCenter(button).dy);
+    // The button's touch target is the header: no card padding stacks on it,
+    // and the message follows the badge as closely as the badge follows the
+    // card's top edge.
+    expect(tester.getRect(button).top, moreOrLessEquals(card.top, epsilon: 1));
+    final message = tester.getRect(
+      find.descendant(of: prompt, matching: find.text('follow up')),
+    );
+    expect(message.top, moreOrLessEquals(tester.getRect(button).bottom));
+    expect(badge.top - card.top, lessThanOrEqualTo(inset));
+    expect(message.top - badge.bottom, lessThanOrEqualTo(inset));
     await tester.tap(button);
     expect(steered, 'local-2');
     await tester.pumpWidget(
@@ -2199,6 +2211,13 @@ void main() {
     );
     expect(find.text('steering…'), findsOneWidget);
     expect(button, findsNothing);
+    // Losing the button does not make the card jump.
+    expect(
+      tester
+          .getRect(find.widgetWithText(AcpUserPromptView, 'follow up'))
+          .height,
+      moreOrLessEquals(card.height, epsilon: 1),
+    );
   });
 
   testWidgets('dispatches each entry type', (tester) async {
