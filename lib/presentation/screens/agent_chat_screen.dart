@@ -40,6 +40,7 @@ import '../../domain/models/acp_terminal_display.dart';
 import '../../domain/models/acp_timeline.dart' as domain;
 import '../../domain/models/acp_updates.dart';
 import '../../domain/models/agent_launch_preset.dart';
+import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_attachment_service.dart';
 import '../../domain/services/acp_composer_draft_store.dart';
@@ -96,6 +97,7 @@ import '../widgets/ai_session_picker.dart';
 import '../widgets/brand_error_state.dart';
 import '../widgets/cursor_block.dart';
 import '../widgets/delete_confirmation_dialog.dart';
+import '../widgets/image_viewer_screen.dart';
 import '../widgets/scroll_edge_fade.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/terminal_menu_style.dart';
@@ -1349,56 +1351,18 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   }
 
   void _openImageViewer(ui.AcpImageContent image) {
-    final size = MediaQuery.sizeOf(context);
-    showDialog<void>(
-      context: context,
-      useSafeArea: false,
-      barrierColor: Colors.black,
-      builder: (context) => Dialog.fullscreen(
-        backgroundColor: Colors.black,
-        child: SizedBox(
-          key: const ValueKey('acp-image-viewer'),
-          width: size.width,
-          height: size.height,
-          child: Stack(
-            children: [
-              Positioned.fill(
-                child: InteractiveViewer(
-                  minScale: 0.5,
-                  maxScale: 8,
-                  boundaryMargin: const EdgeInsets.all(96),
-                  clipBehavior: Clip.none,
-                  child: Center(
-                    child: AcpInlineImage(
-                      image: image,
-                      resolver: _resolveChatImage,
-                      maxWidth: size.width,
-                      maxHeight: size.height,
-                      defaultDecodeDimension: kAcpMaxImageDecodeDimension,
-                      showFrame: false,
-                    ),
-                  ),
-                ),
-              ),
-              Positioned(
-                top: 0,
-                right: 0,
-                child: SafeArea(
-                  child: Padding(
-                    padding: const EdgeInsets.all(FluttyTheme.spacingSm),
-                    child: IconButton.filled(
-                      style: IconButton.styleFrom(
-                        backgroundColor: Colors.black54,
-                        foregroundColor: Colors.white,
-                      ),
-                      tooltip: 'Close image',
-                      icon: const Icon(Icons.close),
-                      onPressed: () => Navigator.of(context).pop(),
-                    ),
-                  ),
-                ),
-              ),
-            ],
+    unawaited(
+      ImageViewerScreen.open(
+        context,
+        title: acpImageViewerTitle(image),
+        child: LayoutBuilder(
+          builder: (context, constraints) => AcpInlineImage(
+            image: image,
+            resolver: _resolveChatImage,
+            maxWidth: constraints.maxWidth,
+            maxHeight: constraints.maxHeight,
+            defaultDecodeDimension: kAcpMaxImageDecodeDimension,
+            showFrame: false,
           ),
         ),
       ),
@@ -2201,7 +2165,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             onNotification: _handleTranscriptScroll,
             child: AcpMessageThread(
               entries: entries,
-              onSteerQueuedPrompt: session.canSteerQueuedPrompt
+              // Kept while a steer is in flight, so queued headers keep their
+              // layout; Steer is disabled instead.
+              onSteerQueuedPrompt:
+                  session.initialization?.supportsSteering ?? false
                   ? (id) async {
                       final outcome = await ref
                           .read(acpSessionManagerProvider)
@@ -2215,6 +2182,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                       }
                     }
                   : null,
+              canSteerQueuedPrompt: session.canSteerQueuedPrompt,
               steeringMessageId: session.steeringMessageId,
               controller: _scroll,
               maxContentWidth: measure,
@@ -3157,19 +3125,34 @@ class _AcpQuickSelector extends StatefulWidget {
   /// Widest a label is set while the row is full.
   static const double _labelBaseMaxWidth = 110;
 
-  static const EdgeInsets _padding = EdgeInsets.only(left: 10, right: 6);
-  static const double _chevronSize = 18;
+  static const EdgeInsets _padding = EdgeInsets.only(left: 10, right: 4);
+  static const double _chevronGap = 2;
+  static const double _chevronSize = 16;
 
-  /// The pill's padding and chevron beside its label.
-  static double get _chromeWidth =>
-      _padding.horizontal + FluttyTheme.spacingXs + _chevronSize;
+  /// The pill's edge. The light theme's raised layer is as white as the
+  /// composer, so there the pill takes its edge from a hairline.
+  static Border? _borderOf(ThemeData theme) =>
+      theme.brightness == Brightness.light
+      ? Border.all(color: theme.colorScheme.outlineVariant)
+      : null;
+
+  /// The pill's border, padding and chevron beside its label.
+  static double _chromeWidth(ThemeData theme) =>
+      (_borderOf(theme)?.dimensions.horizontal ?? 0) +
+      _padding.horizontal +
+      _chevronGap +
+      _chevronSize;
 
   static String _labelOf(AcpQuickSelectorData selector) =>
       [...selector.choices, ...selector.hiddenChoices]
           .where((choice) => choice.value == selector.currentValue)
           .firstOrNull
           ?.label ??
-      (selector.currentValue.isEmpty ? selector.label : selector.currentValue);
+      (selector.currentValue.isEmpty ? 'Choose' : selector.currentValue);
+
+  /// What the pill selects, set small above its value: `model`, `effort`.
+  static String _captionOf(AcpQuickSelectorData selector) =>
+      selector.label.toLowerCase();
 
   // Keeps the theme's line height: an ellipsized label clips to its line box,
   // and one shorter than the font cuts off descenders.
@@ -3178,6 +3161,22 @@ class _AcpQuickSelector extends StatefulWidget {
         color: theme.colorScheme.onSurface,
         fontSize: 12,
         fontWeight: FontWeight.w600,
+      );
+
+  // The app's section voice, lowercase mono, so the caption reads as a
+  // field name rather than a second value.
+  static TextStyle _captionStyle(ThemeData theme) =>
+      FluttyTheme.monoStyle.copyWith(
+        // Faded below the muted ink so the value stays the pill's voice, but
+        // never below 3:1 on the pill, which terminal themes can push it to.
+        color: legibleColor(
+          theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
+          background: theme.colorScheme.surfaceContainerHighest,
+          minimumContrast: 3,
+        ),
+        fontSize: 8.5,
+        fontWeight: FontWeight.w400,
+        height: 1.2,
       );
 
   /// How wide the labels of [selectors] may grow in a row [rowWidth] wide.
@@ -3190,23 +3189,37 @@ class _AcpQuickSelector extends StatefulWidget {
     List<AcpQuickSelectorData> selectors, {
     required double rowWidth,
   }) {
-    final style = _labelStyle(Theme.of(context));
+    final theme = Theme.of(context);
+    final style = _labelStyle(theme);
+    final captionStyle = _captionStyle(theme);
     final textScaler = MediaQuery.textScalerOf(context);
-    var used = gap * (selectors.length - 1);
-    // How much wider than the base each cut label is.
-    final overflows = <double>[];
-    for (final selector in selectors) {
+    // A Text merges its style into the inherited one, so measure the same way.
+    final inherited = DefaultTextStyle.of(context).style;
+    double widthOf(String text, TextStyle? style) {
       final painter = TextPainter(
-        text: TextSpan(text: _labelOf(selector), style: style),
+        text: TextSpan(text: text, style: inherited.merge(style)),
         textDirection: Directionality.of(context),
         textScaler: textScaler,
         maxLines: 1,
       )..layout();
-      used += _chromeWidth + math.min(painter.width, _labelBaseMaxWidth);
-      if (painter.width > _labelBaseMaxWidth) {
-        overflows.add(painter.width - _labelBaseMaxWidth);
-      }
+      final width = painter.width;
       painter.dispose();
+      return width;
+    }
+
+    var used = gap * (selectors.length - 1);
+    // How much wider than the base each cut label is.
+    final overflows = <double>[];
+    for (final selector in selectors) {
+      // The pill is as wide as the wider of its caption and its value.
+      final width = math.max(
+        widthOf(_labelOf(selector), style),
+        widthOf(_captionOf(selector), captionStyle),
+      );
+      used += _chromeWidth(theme) + math.min(width, _labelBaseMaxWidth);
+      if (width > _labelBaseMaxWidth) {
+        overflows.add(width - _labelBaseMaxWidth);
+      }
     }
     var room = rowWidth - used;
     if (overflows.isEmpty || !room.isFinite || room <= 0) {
@@ -3445,52 +3458,98 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
             ),
           ],
         ],
-        builder: (context, menuController, _) => Tooltip(
-          message: 'Change ${selector.label.toLowerCase()}',
-          child: InkWell(
-            borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-            onTap: selector.enabled
-                ? () => menuController.isOpen
-                      ? menuController.close()
-                      : menuController.open()
-                : null,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 44),
-              child: Center(
-                child: Ink(
-                  key: ValueKey('acp-quick-selector-pill-${selector.label}'),
-                  height: 40,
-                  decoration: BoxDecoration(
-                    color: scheme.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-                  ),
-                  padding: _AcpQuickSelector._padding,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxWidth: widget.labelMaxWidth,
-                        ),
-                        child: Text(
-                          _AcpQuickSelector._labelOf(selector),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: _AcpQuickSelector._labelStyle(theme)?.copyWith(
-                            color: selector.enabled
-                                ? null
-                                : scheme.onSurface.withValues(alpha: 0.38),
+        builder: (context, menuController, _) => _buildPill(
+          context,
+          theme,
+          onTap: selector.enabled
+              ? () => menuController.isOpen
+                    ? menuController.close()
+                    : menuController.open()
+              : null,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPill(
+    BuildContext context,
+    ThemeData theme, {
+    required VoidCallback? onTap,
+  }) {
+    final scheme = theme.colorScheme;
+    final value = _AcpQuickSelector._labelOf(selector);
+    final disabledColor = scheme.onSurface.withValues(alpha: 0.38);
+    return Semantics(
+      button: true,
+      enabled: selector.enabled,
+      label: '${selector.label}: $value',
+      // The caption and value are read as one label, so the tap that the
+      // excluded InkWell would report is given here.
+      onTap: onTap,
+      excludeSemantics: true,
+      child: Tooltip(
+        message: 'Change ${selector.label.toLowerCase()}',
+        child: InkWell(
+          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 44),
+            child: Center(
+              child: Ink(
+                key: ValueKey('acp-quick-selector-pill-${selector.label}'),
+                height: 40,
+                decoration: BoxDecoration(
+                  color: scheme.surfaceContainerHighest,
+                  border: _AcpQuickSelector._borderOf(theme),
+                  borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+                ),
+                padding: _AcpQuickSelector._padding,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: widget.labelMaxWidth,
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _AcpQuickSelector._captionOf(selector),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: _AcpQuickSelector._captionStyle(theme)
+                                .copyWith(
+                                  color: selector.enabled
+                                      ? null
+                                      : disabledColor,
+                                ),
                           ),
-                        ),
+                          Text(
+                            value,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: _AcpQuickSelector._labelStyle(theme)
+                                ?.copyWith(
+                                  color: selector.enabled
+                                      ? null
+                                      : disabledColor,
+                                ),
+                          ),
+                        ],
                       ),
-                      const SizedBox(width: FluttyTheme.spacingXs),
-                      Icon(
-                        Icons.keyboard_arrow_down_rounded,
-                        size: _AcpQuickSelector._chevronSize,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ],
-                  ),
+                    ),
+                    const SizedBox(width: _AcpQuickSelector._chevronGap),
+                    Icon(
+                      Icons.keyboard_arrow_down_rounded,
+                      size: _AcpQuickSelector._chevronSize,
+                      color: selector.enabled
+                          ? scheme.onSurfaceVariant
+                          : disabledColor,
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -3588,7 +3647,7 @@ class _SessionStatusBanner extends StatelessWidget {
                   value: indeterminateProgress ? null : progressFraction,
                   minHeight: 2,
                   color: statusColor,
-                  backgroundColor: scheme.surfaceContainerHighest,
+                  backgroundColor: scheme.outlineVariant,
                 ),
               ],
             ],

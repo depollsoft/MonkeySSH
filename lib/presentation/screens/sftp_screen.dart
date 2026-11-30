@@ -38,6 +38,7 @@ import '../widgets/brand_error_state.dart';
 import '../widgets/brand_list_skeleton.dart';
 import '../widgets/connection_preview_snippet.dart';
 import '../widgets/delete_confirmation_dialog.dart';
+import '../widgets/image_viewer_screen.dart';
 import '../widgets/markdown_document_view.dart';
 import '../widgets/syntax_highlight_controller.dart';
 import '../widgets/syntax_highlight_language.dart';
@@ -3916,41 +3917,31 @@ class _RemoteImageViewerScreen extends StatelessWidget {
   final ImagePixelSize? decodeSize;
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    backgroundColor: Colors.black,
-    appBar: VerticalBarAppBar(
-      AppBar(
-        title: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Text(remotePath),
-        ),
-      ),
-    ),
-    body: InteractiveViewer(
-      maxScale: 8,
-      minScale: 0.5,
-      child: Center(
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: isSvg
-              ? Container(
-                  color: Colors.white,
-                  padding: const EdgeInsets.all(16),
-                  child: SvgPicture.memory(bytes),
-                )
-              : Image.memory(
-                  bytes,
-                  fit: BoxFit.contain,
-                  cacheWidth: decodeSize?.width,
-                  cacheHeight: decodeSize?.height,
-                  errorBuilder: (context, error, stackTrace) => Text(
-                    'Could not render image preview',
-                    style: Theme.of(context).textTheme.bodyMedium
-                        ?.copyWith(color: Colors.white),
-                  ),
-                ),
-        ),
-      ),
-    ),
+  Widget build(BuildContext context) => ImageViewerScreen(
+    title: remotePath,
+    child: isSvg
+        ? ColoredBox(
+            // SVGs are often transparent and drawn for a light page.
+            color: Colors.white,
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: SvgPicture.memory(bytes),
+            ),
+          )
+        : Image.memory(
+            bytes,
+            fit: BoxFit.contain,
+            cacheWidth: decodeSize?.width,
+            cacheHeight: decodeSize?.height,
+            gaplessPlayback: true,
+            errorBuilder: (context, error, stackTrace) => Padding(
+              padding: const EdgeInsets.all(24),
+              child: Text(
+                'Could not render image preview',
+                style: Theme.of(context).textTheme.bodyMedium
+                    ?.copyWith(color: Colors.white),
+              ),
+            ),
+          ),
   );
 }

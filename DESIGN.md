@@ -16,6 +16,7 @@ colors:
   bg-light: "#F8F9FC"
   surface-light: "#FFFFFF"
   border-light: "#E8E8EF"
+  recessed-light: "#EEF0F6"
 typography:
   display:
     fontFamily: "JetBrains Mono, ui-monospace, monospace"
@@ -201,6 +202,12 @@ saturated signal (teal) plus two functional status hues (red, amber).
 > Light theme equivalents exist (`#F8F9FC` bg, `#FFFFFF` surfaces, `#E8E8EF`
 > borders, `Colors.black87/54` text) and MonkeySSH also supports themes derived
 > entirely from the active terminal palette.
+>
+> Chips, badges, the composer and other fills that sit on cards use the
+> `surfaceContainer`/`Low`/`High` roles. In dark they are Slate Surface, a step
+> below the card; in light they are Recessed (`#EEF0F6`), a step below both the
+> white card and the page. Unbordered fills that must read on the page and on
+> cards alike (inline code, blockquotes, progress tracks) use `outlineVariant`.
 
 ### Tertiary (status)
 - **Alert Red** (`#FF4757`): Errors, destructive actions, failure states.

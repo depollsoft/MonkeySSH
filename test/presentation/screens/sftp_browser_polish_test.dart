@@ -15,6 +15,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/screens/sftp_browser_view.dart';
 import 'package:monkeyssh/presentation/screens/sftp_screen.dart';
+import 'package:path/path.dart' as p;
 
 import '../../helpers/test_fixtures.dart';
 import '../../helpers/tooltip_finder.dart';
@@ -206,6 +207,22 @@ class _Picker extends FilePickerPlatform {
     LinuxOptions linuxOptions = const LinuxOptions(),
     WebOptions webOptions = const WebOptions(),
   }) async => directory;
+
+  // The platform default builds the URI for `defaultTargetPlatform`, which
+  // these tests override, while the app reads it back with the host's path
+  // style. A real picker's URI always matches the host.
+  @override
+  Future<Uri?> pickDirectory({
+    String? dialogTitle,
+    String? initialDirectory,
+    AndroidOptions androidOptions = const AndroidOptions(),
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) async {
+    final picked = directory;
+    return picked == null ? null : Uri.directory(picked);
+  }
 }
 
 ProviderContainer _container(
@@ -756,7 +773,7 @@ void main() {
     // share_plus copies attachments into one folder by base name, so equal
     // names would share the last file twice.
     expect(shared, hasLength(2));
-    final names = shared.map((file) => file.split('/').last).toSet();
+    final names = shared.map(p.basename).toSet();
     expect(names, {'README.md', 'README (2).md'});
     final contents = await tester.runAsync(
       () => Future.wait(shared.map((file) => File(file).readAsString())),

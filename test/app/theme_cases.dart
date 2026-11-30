@@ -164,6 +164,43 @@ void registerThemeTests() {
         );
       });
 
+      test('container fills stay visible on cards and the page', () {
+        final themes = [
+          FluttyTheme.light,
+          FluttyTheme.dark,
+          for (final terminalTheme in TerminalThemes.all)
+            FluttyTheme.fromTerminalTheme(
+              terminalTheme,
+              brightness: terminalTheme.isDark
+                  ? Brightness.dark
+                  : Brightness.light,
+            ),
+        ];
+        for (final theme in themes) {
+          final scheme = theme.colorScheme;
+          // Chips, badges and the composer use these on cards; unset, they
+          // fell back to `surface`, which light themes paint cards with too.
+          for (final fill in [
+            scheme.surfaceContainerLow,
+            scheme.surfaceContainer,
+            scheme.surfaceContainerHigh,
+          ]) {
+            expect(fill, isNot(scheme.surfaceContainerHighest));
+          }
+          if (theme.brightness == Brightness.light) {
+            expect(
+              scheme.surfaceContainerHigh,
+              isNot(theme.scaffoldBackgroundColor),
+            );
+          }
+        }
+        // Dark keeps the tone it already had.
+        expect(
+          FluttyTheme.dark.colorScheme.surfaceContainerHigh,
+          FluttyTheme.dark.colorScheme.surface,
+        );
+      });
+
       test('keeps bottom navigation legible in every built-in theme', () {
         for (final (terminalTheme, brightness) in [
           for (final theme in TerminalThemes.darkThemes)

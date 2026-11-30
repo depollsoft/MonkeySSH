@@ -253,5 +253,64 @@ void registerPresentationScreensAgentChatScreenTests() {
       ]);
       expect(selectors(session).first.choices, hasLength(3));
     });
+
+    test('drops selectors that offer no other choice', () {
+      final session = fakeAcpSession(
+        configOptions: const [
+          AcpSelectConfigOption(
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            currentValue: 'gpt',
+            options: [AcpConfigValue(value: 'gpt', name: 'GPT')],
+          ),
+          AcpSelectConfigOption(
+            id: 'effort',
+            name: 'Reasoning effort',
+            category: 'thought',
+            currentValue: 'high',
+            options: [
+              AcpConfigValue(value: 'low', name: 'Low'),
+              AcpConfigValue(value: 'high', name: 'High'),
+            ],
+          ),
+          // One choice that is not the current value is still a choice.
+          AcpSelectConfigOption(
+            id: 'mode',
+            name: 'Mode',
+            category: 'mode',
+            currentValue: 'unknown',
+            options: [AcpConfigValue(value: 'agent', name: 'Agent')],
+          ),
+        ],
+      );
+      expect(selectors(session).map((item) => item.label), [
+        'Effort',
+        'Mode',
+        'Permission',
+      ]);
+    });
+
+    test('keeps a scoped Pi model selector with only hidden alternatives', () {
+      final session = fakeAcpSession(
+        key: fakeAcpKey(providerId: AcpBuiltinProviderIds.pi),
+        configOptions: const [
+          AcpSelectConfigOption(
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            currentValue: 'anthropic/claude-sonnet',
+            options: [
+              AcpConfigValue(value: 'anthropic/claude-sonnet', name: 'Sonnet'),
+              AcpConfigValue(value: 'openai/gpt-5', name: 'GPT-5'),
+            ],
+          ),
+        ],
+      );
+      final model = selectors(session, scope: ['anthropic/*']).first;
+      expect(model.label, 'Model');
+      expect(model.choices, hasLength(1));
+      expect(model.hiddenChoices, hasLength(1));
+    });
   });
 }
