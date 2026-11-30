@@ -192,6 +192,7 @@ String? buildAcpConversationPreview(
 /// domain [entry], so callers can relate rendered rows to domain entries.
 String acpPresentationEntryId(d.AcpTimelineEntry entry) => switch (entry) {
   d.AcpActivityRecord(:final order) => 'activity-$order',
+  d.AcpMessageEntry() when entry.isLocalPrompt => entry.messageId!,
   d.AcpMessageEntry(:final order) => 'msg-$order',
   d.AcpToolCallEntry(:final toolCallId) => 'tool-$toolCallId',
 };
@@ -201,7 +202,7 @@ String acpPresentationEntryId(d.AcpTimelineEntry entry) => switch (entry) {
 /// The returned list is ordered as: the conversation timeline (user prompts,
 /// assistant Markdown, thoughts, and tool calls in first-seen order), followed
 /// by the latest plan, the latest usage, and finally any terminal status or
-/// error surfaced for the turn.
+/// error surfaced for the turn. Waiting prompts appear below those rows.
 List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
   final entries = <AcpTimelineEntry>[];
   final domainEntries = state.timeline.entries;
@@ -263,6 +264,10 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
   }
 
   entries.addAll(_mapStatuses(state));
+  for (final queued in state.timeline.queuedPrompts) {
+    final prompt = _mapTimelineEntryCached(queued, streaming: false);
+    if (prompt != null) entries.add(prompt);
+  }
 
   return List<AcpTimelineEntry>.unmodifiable(entries);
 }

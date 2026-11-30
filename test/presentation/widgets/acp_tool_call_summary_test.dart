@@ -166,6 +166,71 @@ void main() {
     });
   });
 
+  group('acpToolCallHeaderText', () {
+    test('leads with the title when there is no reason', () {
+      final header = acpToolCallHeaderText(
+        makeCall(title: 'Read file'),
+        target: 'lib/main.dart',
+        shownBelow: 'lib/main.dart',
+      );
+      expect(header.headline, 'Read file');
+      expect(header.detail, 'lib/main.dart');
+      expect(header.headlineIsReason, isFalse);
+    });
+
+    test('leads with the reason and demotes the title and target', () {
+      final header = acpToolCallHeaderText(
+        AcpToolCall(
+          id: 'call-1',
+          title: 'Run tests',
+          reason: 'Check the auth middleware',
+        ),
+        target: 'flutter test',
+      );
+      expect(header.headline, 'Check the auth middleware');
+      expect(header.detail, 'Run tests · flutter test');
+      expect(header.headlineIsReason, isTrue);
+    });
+
+    test('collapses whitespace in a multi-line title', () {
+      final header = acpToolCallHeaderText(
+        AcpToolCall(
+          id: 'call-1',
+          title: 'cat <<EOF > notes.md\nhello\nEOF',
+          reason: 'Write the notes file',
+        ),
+        target: null,
+      );
+      expect(header.detail, 'cat <<EOF > notes.md hello EOF');
+    });
+
+    test('leaves out the parts the body already prints', () {
+      // Claude Code titles a shell call with the command itself.
+      final claude = acpToolCallHeaderText(
+        AcpToolCall(
+          id: 'call-1',
+          title: 'git status --short',
+          reason: 'Show working tree status',
+        ),
+        target: null,
+        shownBelow: '  git status\n--short ',
+      );
+      expect(claude.headline, 'Show working tree status');
+      expect(claude.detail, isNull);
+
+      final titled = acpToolCallHeaderText(
+        AcpToolCall(
+          id: 'call-2',
+          title: 'Run tests',
+          reason: 'Check the auth middleware',
+        ),
+        target: 'flutter test test/a…',
+        shownBelow: 'flutter test test/auth_test.dart',
+      );
+      expect(titled.detail, 'Run tests');
+    });
+  });
+
   group('acpToolCallDiffStats & acpFormatDiffTally', () {
     test('counts additions and deletions while ignoring diff headers', () {
       expect(acpToolCallDiffStats(makeCall()), (additions: 0, deletions: 0));

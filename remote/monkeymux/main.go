@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.273"
+	monkeyMuxVersion                  = "0.1.274"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -378,6 +378,7 @@ var capabilities = []string{
 	"native-acp-upgrade-handoff-v1",
 	"push-v1",
 	"client-visibility",
+	"active-window-replay",
 	attachOutputDeliveryCapability,
 	acpControlStreamCapability,
 }
@@ -1106,7 +1107,22 @@ type muxWindow struct {
 	// escape-sequence replies — be delivered as win32-input-mode key events.
 	// ConPTY's input parser drops raw OSC/DCS sequences, so synthetic replies
 	// written into the window pty must be re-encoded while this mode is on.
-	win32InputMode                       bool
+	win32InputMode bool
+	// splitSequence holds an escape sequence cut off at the end of a ConPTY
+	// window's read until the rest arrives, and splitSequenceBehindQuery
+	// that its read left a query to the terminal; see deliverWindowOutput.
+	// outputMu orders delivering it against later reads.
+	outputMu                 sync.Mutex
+	splitSequence            []byte
+	splitSequenceGeneration  uint64
+	splitSequenceBehindQuery bool
+	// leftQueryToTerminal records that the window's latest output held a
+	// query MonkeyMux did not answer itself.
+	leftQueryToTerminal bool
+	// cursorQueryBarrier marks output that continues a read in which a query
+	// came before it, so its cursor queries are not answered ahead of that
+	// query's reply. handleWindowOutput clears it.
+	cursorQueryBarrier                   bool
 	privateModes                         map[string]bool
 	terminalProgress                     *terminalProgressSnapshot
 	insertModeEnabled                    bool
@@ -7348,12 +7364,145 @@ func (s *muxServer) readWindow(window *muxWindow) {
 		n, err := window.pty.Read(buf)
 		if n > 0 {
 			s.scheduleProcessMetadataRefresh(window)
-			s.handleWindowOutput(window.id, buf[:n])
+			s.deliverWindowOutput(window, buf[:n])
 		}
 		if err != nil {
+			s.flushSplitSequence(window, 0, true)
 			return
 		}
 	}
+}
+
+// conPtySplitSequenceDelay bounds how long an escape sequence cut off at the
+// end of a ConPTY window's read waits for the rest.
+const conPtySplitSequenceDelay = 25 * time.Millisecond
+
+// win32InputModeEnable is how ConPTY turns on win32-input-mode when it starts.
+const win32InputModeEnable = "[?9001h"
+
+// deliverWindowOutput hands a read of the window's pty to handleWindowOutput.
+//
+// MonkeyMux answers a ConPTY window's cursor position queries itself (see
+// conPtyCursorQueriesLocked), but only from output it can scan whole: a query,
+// or the absolute cursor move before it, cut off at the end of a read would
+// otherwise send the query to the terminal, whose answer can come after
+// ConPTY stopped waiting. So an escape sequence cut off at the end of a
+// ConPTY window's read is held until the next read completes it, or briefly
+// if none does, along with whether its read left a query to the terminal.
+func (s *muxServer) deliverWindowOutput(window *muxWindow, chunk []byte) {
+	window.outputMu.Lock()
+	defer window.outputMu.Unlock()
+	data := chunk
+	behindQuery := false
+	if len(window.splitSequence) > 0 {
+		data = append(window.splitSequence, chunk...)
+		behindQuery = window.splitSequenceBehindQuery
+		window.splitSequence = nil
+		window.splitSequenceBehindQuery = false
+	}
+	window.splitSequenceGeneration++
+	s.mu.Lock()
+	conPty := window.win32InputMode
+	s.mu.Unlock()
+	// On Windows every window is a ConPTY one, including before ConPTY's
+	// output turns win32-input-mode on, which a read can also cut off.
+	conPty = conPty || runtime.GOOS == "windows" ||
+		bytes.Contains(data, []byte(win32InputModeEnable))
+	hold := 0
+	if conPty {
+		hold = incompleteEscapeSuffixLength(data)
+	}
+	held := data[len(data)-hold:]
+	data = data[:len(data)-hold]
+	if len(data) > 0 {
+		s.handleWindowOutputContinuing(window, data, behindQuery)
+		s.mu.Lock()
+		// A query before an earlier held sequence still orders this one.
+		behindQuery = behindQuery || window.leftQueryToTerminal
+		s.mu.Unlock()
+	}
+	if hold > 0 {
+		// Only a query the terminal still answers orders what follows.
+		window.splitSequence = append([]byte(nil), held...)
+		window.splitSequenceBehindQuery = behindQuery
+		generation := window.splitSequenceGeneration
+		time.AfterFunc(conPtySplitSequenceDelay, func() {
+			s.flushSplitSequence(window, generation, false)
+		})
+	}
+}
+
+// flushSplitSequence delivers a held sequence that nothing completed: with
+// force, or when generation is still the latest delivery.
+func (s *muxServer) flushSplitSequence(window *muxWindow, generation uint64, force bool) {
+	window.outputMu.Lock()
+	defer window.outputMu.Unlock()
+	if len(window.splitSequence) == 0 ||
+		(!force && window.splitSequenceGeneration != generation) {
+		return
+	}
+	data := window.splitSequence
+	behindQuery := window.splitSequenceBehindQuery
+	window.splitSequence = nil
+	window.splitSequenceBehindQuery = false
+	window.splitSequenceGeneration++
+	s.handleWindowOutputContinuing(window, data, behindQuery)
+}
+
+// handleWindowOutputContinuing handles chunk, which with behindQuery
+// continues a read that held a query ahead of it.
+func (s *muxServer) handleWindowOutputContinuing(window *muxWindow, chunk []byte, behindQuery bool) {
+	if behindQuery {
+		s.mu.Lock()
+		window.cursorQueryBarrier = true
+		s.mu.Unlock()
+	}
+	s.handleWindowOutput(window.id, chunk)
+}
+
+// incompleteEscapeSuffixLength returns the length of a CSI sequence, or a
+// lone ESC, that data ends inside of, or 0.
+func incompleteEscapeSuffixLength(data []byte) int {
+	start := bytes.LastIndexByte(data, 0x1b)
+	if start < 0 || len(data)-start > csiBufferLimitBytes {
+		return 0
+	}
+	tail := data[start+1:]
+	if len(tail) == 0 {
+		return 1
+	}
+	if tail[0] != '[' {
+		return 0
+	}
+	for _, b := range tail[1:] {
+		// Parameter and intermediate bytes; a final byte completes it.
+		if b < 0x20 || b > 0x3f {
+			return 0
+		}
+	}
+	return len(data) - start
+}
+
+// outputHasTerminalQuery reports whether data, whose first leadingUtf8Prefix
+// bytes continue a character from earlier output, holds a query for the
+// terminal.
+func outputHasTerminalQuery(data []byte, leadingUtf8Prefix int) bool {
+	for i := 0; i < len(data); {
+		end, isQuery, incomplete, recognized :=
+			terminalQuerySequenceAtWithUtf8Prefix(data, i, leadingUtf8Prefix)
+		if incomplete {
+			return false
+		}
+		if !recognized {
+			i++
+			continue
+		}
+		if isQuery {
+			return true
+		}
+		i = end
+	}
+	return false
 }
 
 // scheduleProcessMetadataRefresh runs a due metadata refresh off the output
@@ -7457,8 +7606,29 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 	window.lastActivity = now
 	// Found before the chunk moves the output parser state they depend on.
 	var cursorQueries [][2]int
-	if window.terminalOutputForwarding && window.redrawForwardingPaused &&
-		!s.terminalOwesRepliesLocked(windowID) {
+	heldByRedraw := window.terminalOutputForwarding && window.redrawForwardingPaused
+	behindQuery := window.cursorQueryBarrier
+	window.cursorQueryBarrier = false
+	chunkUtf8Prefix := leadingUtf8ContinuationPrefix(chunk, window.queryUtf8Remaining)
+	// ConPTY turns win32-input-mode on as it starts, possibly in the read
+	// that holds its first query.
+	conPtyFrom := -1
+	if window.win32InputMode {
+		conPtyFrom = 0
+	} else if i := bytes.Index(chunk, []byte(win32InputModeEnable)); i >= 0 {
+		conPtyFrom = i
+	}
+	if conPtyFrom >= 0 && !behindQuery {
+		cursorQueries = window.conPtyCursorQueriesLocked(
+			chunk,
+			!s.terminalOwesRepliesLocked(windowID),
+		)
+		// A query before the mode was turned on is left to the terminal, and
+		// so is every one after it.
+		if len(cursorQueries) > 0 && cursorQueries[0][0] < conPtyFrom {
+			cursorQueries = nil
+		}
+	} else if conPtyFrom < 0 && heldByRedraw && !s.terminalOwesRepliesLocked(windowID) {
 		cursorQueries = window.redrawHeldCursorQueriesLocked(chunk)
 	}
 	// Modes are observed before metadata so a `CSI ? 9001 h` arriving in the
@@ -7482,7 +7652,7 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 		cursorQueries,
 	)
 	cursorQueries = cursorQueries[:answered]
-	if answered > 0 {
+	if answered > 0 && heldByRedraw {
 		window.redrawForwardingAnsweredCursor = true
 	}
 	window.outputGeneration++
@@ -7522,6 +7692,8 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 		withoutByteRanges(chunk, cursorQueries),
 		themeHint,
 	)
+	// What is left after every local answer goes to the terminal.
+	window.leftQueryToTerminal = outputHasTerminalQuery(forwarded, chunkUtf8Prefix)
 	programStatusReplies := window.takeProgramStatusRepliesLocked()
 	visibilityReplies := window.takeVisibilityRepliesLocked()
 	kittyClipboardReplies, clipboardDelivery :=
@@ -10302,6 +10474,20 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			return
 		}
 		client.send(controlResponse{ID: request.ID, Type: "window_selected", Status: "ok"})
+	case "replay_active_window":
+		// The app asks for this when its terminal missed output, for example
+		// while a native chat covered it. The window is resolved when the
+		// replay is built, so a switch processed first is the one replayed.
+		s.focusAttachClientByID(request.ClientID, 0, 0, false)
+		clientImages := request.HaveImageSignatures
+		if !s.canUseClientImageSignatures(request.ClientID) {
+			clientImages = nil
+		}
+		if err := s.selectWindowWithSkip("", clientImages); err != nil {
+			client.sendError(request, err)
+			return
+		}
+		client.send(controlResponse{ID: request.ID, Type: "window_replayed", Status: "ok"})
 	case "request_images":
 		served := s.replayRequestedImages(request.ClientID, request.ImageIDs)
 		client.send(controlResponse{
@@ -11301,7 +11487,8 @@ func (s *muxServer) replayRequestedImages(
 
 // selectWindowWithSkip activates a window and streams its reattach replay,
 // omitting retained Kitty images the client reports already holding in
-// clientHas (nil replays every retained image).
+// clientHas (nil replays every retained image). An empty windowID replays
+// the window that is active when the locks are taken.
 func (s *muxServer) selectWindowWithSkip(
 	windowID string,
 	clientHas map[string]uint32,
@@ -11313,6 +11500,9 @@ func (s *muxServer) selectWindowWithSkip(
 	var primary net.Conn
 	s.attachMu.Lock()
 	s.mu.Lock()
+	if windowID == "" {
+		windowID = s.activeID
+	}
 	window := s.windowByIDLocked(windowID)
 	if window == nil || window.closed {
 		s.mu.Unlock()
@@ -15807,22 +15997,88 @@ const extendedCursorPositionQuery = "\x1b[?6n"
 // reply (terminalOwesRepliesLocked), and call this before the chunk is
 // observed.
 func (w *muxWindow) redrawHeldCursorQueriesLocked(chunk []byte) [][2]int {
-	if !w.redrawForwardingPaused ||
-		len(w.redrawForwardingQueryBuffer) > 0 ||
+	if !w.redrawForwardingPaused || w.holdsTerminalQueriesLocked() {
+		return nil
+	}
+	return w.leadingCursorQueriesLocked(chunk, true, false)
+}
+
+// holdsTerminalQueriesLocked reports whether the window holds or queues a
+// query for the terminal, whose reply a local answer must not overtake.
+func (w *muxWindow) holdsTerminalQueriesLocked() bool {
+	return len(w.redrawForwardingQueryBuffer) > 0 ||
 		len(w.secondaryQueryCarry) > 0 ||
 		len(w.attachOscBuffer) > 0 ||
 		len(w.pendingTerminalQueryCarry) > 0 ||
 		len(w.pendingTerminalQueries) > 0 ||
-		len(w.pendingTerminalQueriesInFlight) > 0 ||
-		!w.terminalOutputIsGroundLocked() {
-		return nil
+		len(w.pendingTerminalQueriesInFlight) > 0
+}
+
+// conPtyCursorQueriesLocked returns the byte ranges of the cursor position
+// queries in a ConPTY window's chunk that MonkeyMux answers itself from the
+// screen model. ordered reports that no reply to an earlier query is still to
+// come: the window holds no query for the terminal and none is owed.
+//
+// ConPTY asks the terminal where the cursor is (CSI 6 n) when a program reads
+// its console cursor after output ConPTY passed through without interpreting,
+// which Codex does after every resize. It keeps the program waiting for the
+// answer and gives up after half a second; an answer that arrives later is
+// handed to the program as input, where it can show up as typed text
+// ("[28;35R" in Codex's composer). The terminal's answer is never sooner than
+// a network round trip, and a redraw pause, a reply the terminal still owes,
+// or the window not being shown (whose queries wait until it is) makes it
+// later still. A phone keyboard opening or closing resizes the window several
+// times in a row.
+//
+// ConPTY takes the answer to its own query out of its input, so it cannot be
+// out of order with the program's replies, and an earlier query does not hold
+// a CSI 6 n back. ConPTY never asks with DECXCPR (CSI ? 6 n), so that query is
+// the program's own and is answered locally only when ordered. A program's
+// query may also be waiting behind another in the same output, so the scan
+// stops at the first other query in the chunk. Call this before the chunk is
+// observed.
+func (w *muxWindow) conPtyCursorQueriesLocked(chunk []byte, ordered bool) [][2]int {
+	return w.leadingCursorQueriesLocked(chunk, ordered && !w.holdsTerminalQueriesLocked(), true)
+}
+
+// leadingCursorQueriesLocked returns the byte ranges of the cursor position
+// queries in chunk ahead of every other query. DECXCPR counts as a cursor
+// position query only with extended; otherwise it ends the scan like any
+// other query.
+//
+// The query scanner does not know every string or sequence the screen model
+// is inside, so it starts only between sequences: with toGround, where the
+// window's output parser, carried into chunk, next reaches ground (a read can
+// end inside a control string or sequence); otherwise nothing is returned
+// unless chunk starts there. appendHistoryReportingCursorLocked checks each
+// query in turn.
+func (w *muxWindow) leadingCursorQueriesLocked(chunk []byte, extended bool, toGround bool) [][2]int {
+	start := 0
+	if !w.terminalOutputIsGroundLocked() {
+		if !toGround {
+			return nil
+		}
+		parser := terminalOutputParserSnapshot{
+			state:         w.terminalOutputState,
+			utf8Remaining: w.terminalOutputUtf8Remaining,
+		}
+		for start < len(chunk) && !parser.isGround() {
+			parser.observe(chunk[start : start+1])
+			start++
+		}
+		// Completing a character ends no sequence.
+		if !parser.isGround() ||
+			(w.terminalOutputState != terminalOutputParserGround &&
+				w.completesTerminalQueryLocked(chunk[:start])) {
+			return nil
+		}
 	}
 	leadingUtf8Prefix := leadingUtf8ContinuationPrefix(
 		chunk,
 		w.queryUtf8Remaining,
 	)
 	var queries [][2]int
-	for i := 0; i < len(chunk); {
+	for i := start; i < len(chunk); {
 		end, isQuery, incomplete, recognized :=
 			terminalQuerySequenceAtWithUtf8Prefix(chunk, i, leadingUtf8Prefix)
 		if incomplete {
@@ -15834,7 +16090,7 @@ func (w *muxWindow) redrawHeldCursorQueriesLocked(chunk []byte) [][2]int {
 		}
 		if isQuery {
 			if query := string(chunk[i:end]); query != cursorPositionQuery &&
-				query != extendedCursorPositionQuery {
+				(!extended || query != extendedCursorPositionQuery) {
 				break
 			}
 			queries = append(queries, [2]int{i, end})
@@ -15842,6 +16098,31 @@ func (w *muxWindow) redrawHeldCursorQueriesLocked(chunk []byte) [][2]int {
 		i = end
 	}
 	return queries
+}
+
+// completesTerminalQueryLocked reports whether rest completes a query the
+// window's history ends inside of, or might: one the terminal answers, whose
+// reply a later local answer must not overtake. A sequence that began too
+// long ago to find counts as one.
+func (w *muxWindow) completesTerminalQueryLocked(rest []byte) bool {
+	const lookBehind = 4096
+	tail := w.history[max(0, len(w.history)-lookBehind):]
+	// The sequence's introducer; an ESC that ends a string comes after it.
+	start := len(tail)
+	for {
+		start = bytes.LastIndexByte(tail[:start], 0x1b)
+		if start < 0 {
+			return true
+		}
+		if start+1 < len(tail) && bytes.IndexByte([]byte("[]P_^X"), tail[start+1]) >= 0 {
+			break
+		}
+	}
+	sequence := append(append([]byte(nil), tail[start:]...), rest...)
+	// A query MonkeyMux answers itself counts too: its reply is queued after
+	// the chunk's cursor reports, which would overtake it.
+	_, isQuery, incomplete, recognized := terminalQuerySequenceAtWithUtf8Prefix(sequence, 0, 0)
+	return !recognized || incomplete || isQuery
 }
 
 // terminalOwesRepliesLocked reports whether an attached terminal still owes
@@ -19444,7 +19725,20 @@ func pathFromOsc7(value string) string {
 	if !strings.HasPrefix(parsed.Path, "/") {
 		return ""
 	}
+	if runtime.GOOS == "windows" {
+		return windowsFileURIPath(parsed.Path)
+	}
 	return parsed.Path
+}
+
+// windowsFileURIPath turns the path of a Windows file URI into a native path:
+// file:///C:/Users/me has the path /C:/Users/me, which is C:\Users\me.
+func windowsFileURIPath(path string) string {
+	if len(path) >= 3 && path[0] == '/' && path[2] == ':' &&
+		(path[1] >= 'A' && path[1] <= 'Z' || path[1] >= 'a' && path[1] <= 'z') {
+		path = path[1:]
+	}
+	return filepath.FromSlash(path)
 }
 
 func (s *muxServer) clearAlertsLocked(activeID string) {

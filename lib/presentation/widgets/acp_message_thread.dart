@@ -27,6 +27,7 @@ import 'acp_tool_call.dart';
 import 'acp_tool_call_group.dart';
 import 'acp_usage.dart';
 import 'acp_user_prompt.dart';
+import 'scroll_anchoring_sliver_list.dart';
 import 'viewport_end_anchored_scroll_physics.dart';
 
 export 'acp_thread_projection.dart' show acpUserPromptSummary;
@@ -228,7 +229,7 @@ class AcpMessageThread extends StatefulWidget {
   final ScrollPhysics? physics;
 
   /// Optional live indicator shown inline with a final usage entry, or below
-  /// the last entry when the thread ends with other content.
+  /// the last history entry, above any queued prompts.
   final Widget? footer;
 
   /// Called synchronously before a sticky prompt starts navigating upward.
@@ -323,6 +324,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   int _loadedStartEntryIndex = 0;
   int _initialVisibleChildCount = 1;
   Map<int, int> _firstChildIndexByEntry = const {};
+  int _queueStartChildIndex = 0;
   Map<String, int> _childIndexByKey = const {};
   int _renderStartChildIndex = 0;
   bool _earlierTranscriptLoadScheduled = false;
@@ -629,6 +631,16 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
     _firstChildIndexByEntry = firstChildIndexByEntry;
     _childIndexByKey = childIndexByKey;
+    final firstQueuedEntry =
+        widget.entries.lastIndexWhere(
+          (entry) => entry is! AcpUserPromptEntry || !entry.queued,
+        ) +
+        1;
+    // A tail window can start in the middle of the queue. Its first loaded
+    // prompt gets the cursor only when it is also the first waiting prompt.
+    _queueStartChildIndex = firstQueuedEntry == widget.entries.length
+        ? _threadChildren.length
+        : firstChildIndexByEntry[firstQueuedEntry] ?? -1;
   }
 
   void _scheduleTailAnchor({bool reset = false}) {
@@ -1510,11 +1522,13 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
   }
 
-  bool get _endsWithUsage => switch (_threadChildren.lastOrNull) {
-    AcpThreadChild(depth: 0, entry: AcpUsageEntry(:final usage)) =>
-      usage.hasData,
-    _ => false,
-  };
+  bool get _historyEndsWithUsage =>
+      _queueStartChildIndex > 0 &&
+      switch (_threadChildren[_queueStartChildIndex - 1]) {
+        AcpThreadChild(depth: 0, entry: AcpUsageEntry(:final usage)) =>
+          usage.hasData,
+        _ => false,
+      };
 
   Widget _buildListChild(BuildContext context, int index) {
     if (_hasEarlierTranscript && index == 0) {
@@ -1634,7 +1648,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         navigation: navigation,
         subagent: threadChild.subagent,
         usageTrailing:
-            absoluteIndex == _threadChildren.length - 1 && _endsWithUsage
+            absoluteIndex == _queueStartChildIndex - 1 && _historyEndsWithUsage
             ? widget.footer
             : null,
       );
@@ -1715,6 +1729,13 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (widget.footer != null &&
+            absoluteIndex == _queueStartChildIndex &&
+            !_historyEndsWithUsage)
+          Padding(
+            padding: const EdgeInsets.only(bottom: FluttyTheme.spacingSm),
+            child: Align(alignment: Alignment.centerLeft, child: widget.footer),
+          ),
         if (here)
           _UnreadDivider(
             earlierHistoryUnavailable: divider.earlierHistoryUnavailable,
@@ -1742,7 +1763,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         .length;
     final visibleTranscriptChildCount =
         _threadChildren.length - _renderStartChildIndex;
-    final hasFooterRow = widget.footer != null && !_endsWithUsage;
+    final hasFooterRow =
+        widget.footer != null &&
+        _queueStartChildIndex == _threadChildren.length &&
+        !_historyEndsWithUsage;
     final childCount =
         visibleTranscriptChildCount +
         _leadingWindowChildCount +
@@ -1790,7 +1814,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                           horizontal: _gutter(constraints.maxWidth),
                         ),
                       ),
-                      sliver: SliverList(
+                      // An image that loads above the viewport keeps the
+                      // reader's place instead of pushing the lines down.
+                      sliver: ScrollAnchoringSliverList(
                         key: _sliverListKey,
                         delegate: SliverChildBuilderDelegate(
                           _buildListChild,

@@ -100,6 +100,7 @@ class AcpOngoingItem {
     this.target, {
     this.sessionId,
     this.stop = AcpSubagentStop.unavailable,
+    this.titleIsCommand = false,
   });
 
   /// Entity represented by the row.
@@ -110,6 +111,10 @@ class AcpOngoingItem {
 
   /// User-facing task, command or plan step.
   final String title;
+
+  /// Whether [title] is a raw command, because the tool that started it gave
+  /// no reason, and so is set as code.
+  final bool titleIsCommand;
 
   /// Context and status displayed below the title.
   final String detail;
@@ -169,6 +174,14 @@ List<AcpOngoingItem> acpOngoingActivity(
   final plans = <AcpOngoingItem>[];
   final blockedOwners = <String?>{};
   final blockedTools = <String>{};
+  // A row leads with the reason its tool call gave, when it gave one.
+  late final toolCalls = acpToolCallsById(entries);
+  String? reasonOf(String? toolCallId) {
+    if (toolCallId == null) return null;
+    final reason = toolCalls[toolCallId]?.reason?.trim();
+    return reason == null || reason.isEmpty ? null : reason;
+  }
+
   void decision(String key, String title, String detail, String? owner) {
     blockedOwners.add(owner);
     decisions.add(
@@ -185,7 +198,7 @@ List<AcpOngoingItem> acpOngoingActivity(
   for (final p in session.pendingPermissions) {
     decision(
       'session:${p.sessionId}:${p.requestKey}',
-      p.title ?? 'Review tool request',
+      reasonOf(p.toolCallId) ?? p.title ?? 'Review tool request',
       'Permission',
       p.sessionId,
     );
@@ -225,16 +238,15 @@ List<AcpOngoingItem> acpOngoingActivity(
   }
   final running = terminals.toList(growable: false);
   final terminalIds = {for (final t in running) (t.sessionId, t.terminalId)};
-  final attachedTools = <String>{
+  // The live tool call each running terminal belongs to.
+  final terminalTools = <(String, String), String>{
     if (terminalIds.isNotEmpty)
       for (final entry
           in session.timeline.entries.whereType<domain.AcpToolCallEntry>())
         if (session.liveTools[entry.toolCallId] case final tool?)
-          if (entry.content.whereType<AcpToolTerminal>().any(
-            (reference) =>
-                terminalIds.contains((tool.sessionId, reference.terminalId)),
-          ))
-            entry.toolCallId,
+          for (final reference in entry.content.whereType<AcpToolTerminal>())
+            if (terminalIds.contains((tool.sessionId, reference.terminalId)))
+              (tool.sessionId, reference.terminalId): entry.toolCallId,
   };
   final announced = {
     if (session.childStates.isNotEmpty || session.liveTools.isNotEmpty)
@@ -251,6 +263,7 @@ List<AcpOngoingItem> acpOngoingActivity(
     );
   }
 
+  final attachedTools = terminalTools.values.toSet();
   final childRows = <String, ({String title, AcpActivityEntryTarget target})>{};
   final toolRows =
       <
@@ -286,7 +299,7 @@ List<AcpOngoingItem> acpOngoingActivity(
       case AcpToolCallEntry(:final toolCall):
         if (session.liveTools.containsKey(toolCall.id)) {
           toolRows[toolCall.id] = (
-            title: toolCall.title,
+            title: reasonOf(toolCall.id) ?? toolCall.title,
             owner: ownerLabel,
             subagent: entry.isSubagent,
             target: target,
@@ -377,13 +390,17 @@ List<AcpOngoingItem> acpOngoingActivity(
     );
   }
   for (final terminal in running) {
+    final reason = reasonOf(
+      terminalTools[(terminal.sessionId, terminal.terminalId)],
+    );
     work.add(
       AcpOngoingItem(
         AcpActivityKind.terminal,
         AcpActivityPhase.running,
-        terminal.command,
+        reason ?? terminal.command,
         'Terminal · Running',
         AcpActivityTerminalTarget(terminal),
+        titleIsCommand: reason == null,
       ),
     );
   }

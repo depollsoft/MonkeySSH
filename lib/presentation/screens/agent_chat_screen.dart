@@ -1009,8 +1009,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   List<AcpPermissionPrompt> _prompts(
     AcpSessionState session,
     Map<String, String> toolTitles,
+    List<ui.AcpTimelineEntry> entries,
   ) {
     final manager = ref.read(acpSessionManagerProvider);
+    final toolCalls = session.pendingPermissions.isEmpty
+        ? const <String, ui.AcpToolCall>{}
+        : ui.acpToolCallsById(entries);
     return [
       for (final pending in session.pendingPermissions)
         acpToolPromptFromSession(
@@ -1027,6 +1031,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           toolTitle: pending.sessionId == _resumingSessionId
               ? null
               : toolTitles[pending.toolCallId],
+          reason: pending.sessionId == _resumingSessionId
+              ? null
+              : toolCalls[pending.toolCallId]?.reason,
         ),
       for (final write in session.pendingWrites)
         AcpWritePermissionPrompt(
@@ -1599,7 +1606,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     final activity = acpSessionActivityDisplay(session);
     _queuePreviewPublish(session, entries, activity);
     final toolTitles = _toolTitles(session);
-    final prompts = _prompts(session, toolTitles);
+    final prompts = _prompts(session, toolTitles, entries);
 
     return Scaffold(
       resizeToAvoidBottomInset: !widget.embedded,

@@ -148,7 +148,7 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                                   item.title,
                                   maxLines: 2,
                                   overflow: TextOverflow.ellipsis,
-                                  style: item.kind == AcpActivityKind.terminal
+                                  style: item.titleIsCommand
                                       ? FluttyTheme.monoStyle.copyWith(
                                           fontSize: 13,
                                           color: colors.onSurface,

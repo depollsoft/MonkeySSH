@@ -1330,6 +1330,63 @@ void registerDomainServicesMonkeymuxServiceTests() {
         },
       );
 
+      for (final serverKnowsCommand in [true, false]) {
+        test('replays the active window without naming it '
+            '(server knows the command: $serverKnowsCommand)', () async {
+          final client = MockSshClient();
+          final installer = _MockMonkeyMuxInstaller();
+          final session = _buildSession(client);
+          final output = StreamController<Uint8List>();
+          final control = _buildSilentControlSession(output);
+          final requests = <Map<String, Object?>>[];
+          when(() => control.write(any())).thenAnswer((invocation) {
+            final data = invocation.positionalArguments.single as List<int>;
+            final request =
+                jsonDecode(utf8.decode(data)) as Map<String, Object?>;
+            requests.add(request);
+            scheduleMicrotask(() {
+              if (request['type'] == 'replay_active_window' &&
+                  !serverKnowsCommand) {
+                _respondToControlError(output, request);
+              } else {
+                _respondToWindowListRequest(
+                  output,
+                  request,
+                  terminalBracketedPasteMode: false,
+                );
+              }
+            });
+          });
+          when(() => installer.ensureInstalled(session))
+              .thenAnswer((_) async => _fakeInstallation);
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((_) async => control);
+          final service = MonkeyMuxService(
+            installer: installer,
+            agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+          )..watchWindowChanges(session, 'work');
+          addTearDown(() async {
+            await service.clearCache(session.connectionId);
+            await output.close();
+          });
+
+          final replayed = await service.replayActiveWindow(
+            session,
+            'work',
+            clientImageSignatures: {7: 42},
+          );
+
+          expect(replayed, serverKnowsCommand);
+          final request = requests.singleWhere(
+            (request) => request['type'] == 'replay_active_window',
+          );
+          expect(request['clientId'], session.monkeyMuxClientId);
+          expect(request['haveImageSignatures'], {'7': 42});
+          expect(request, isNot(contains('windowId')));
+          expect(request, isNot(contains('windowIndex')));
+        });
+      }
+
       test('new agent windows carry a command to restore them with', () async {
         final client = MockSshClient();
         final installer = _MockMonkeyMuxInstaller();

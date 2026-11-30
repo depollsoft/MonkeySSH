@@ -1,5 +1,6 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/rendering.dart';
@@ -23,6 +24,7 @@ import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
 import 'package:monkeyssh/presentation/widgets/viewport_end_anchored_scroll_physics.dart';
 
 import '../helpers/tap_selectable_text.dart';
+import '../helpers/test_png.dart';
 
 // A tiny valid 1x1 PNG.
 final _pngBytes = Uint8List.fromList([
@@ -1439,6 +1441,315 @@ void main() {
     },
   );
 
+  group('an image loading above the viewport', () {
+    setUp(clearAcpInlineImageCache);
+
+    late Map<String, Completer<Uint8List?>> pending;
+
+    Future<Uint8List?> resolve(AcpImageContent image) =>
+        pending.putIfAbsent(image.uri!, Completer<Uint8List?>.new).future;
+
+    Finder reading() =>
+        find.textContaining('Reading line', findRichText: true).first;
+
+    Future<ScrollController> pumpThread(
+      WidgetTester tester, {
+      String shots = '![shot](/tmp/shot.png)',
+    }) async {
+      pending = {};
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      final below = List.generate(
+        16,
+        (index) => 'Paragraph $index under the screenshot.',
+      ).join('\n\n');
+      await tester.pumpWidget(
+        wrap(
+          SizedBox(
+            height: 600,
+            child: AcpMessageThread(
+              controller: controller,
+              imageResolver: resolve,
+              entries: [
+                AcpAssistantMessageEntry(
+                  id: 'shots',
+                  markdown: 'Screenshot:\n\n$shots\n\n$below',
+                ),
+                AcpAssistantMessageEntry(
+                  id: 'later',
+                  markdown: [
+                    'Reading line.',
+                    for (var index = 0; index < 40; index++)
+                      'Later paragraph $index.',
+                  ].join('\n\n'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(pending, isNotEmpty);
+      // Scroll the screenshots' placeholders out above the viewport.
+      final shotBottom = tester
+          .getBottomLeft(find.byType(AcpInlineImage).first)
+          .dy;
+      final threadTop = tester.getTopLeft(find.byType(AcpMessageThread)).dy;
+      controller.jumpTo(shotBottom - threadTop + 40);
+      await tester.pump();
+      for (final shot in find.byType(AcpInlineImage).evaluate()) {
+        final box = shot.renderObject! as RenderBox;
+        expect(
+          box.localToGlobal(Offset(0, box.size.height)).dy,
+          lessThan(threadTop),
+        );
+      }
+      return controller;
+    }
+
+    testWidgets('keeps the reader\'s place when it loads', (tester) async {
+      await pumpThread(tester);
+      final before = tester.getTopLeft(reading()).dy;
+
+      pending['/tmp/shot.png']!.complete(buildTestPng(400, 800));
+      for (var frame = 0; frame < 6; frame++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+
+      expect(
+        tester.getSize(find.byType(AcpInlineImage)).height,
+        moreOrLessEquals(260),
+      );
+      expect(tester.getTopLeft(reading()).dy, moreOrLessEquals(before));
+    });
+
+    testWidgets('keeps the reader\'s place when it loads beside a taller '
+        'one', (tester) async {
+      // Images in one paragraph share a line, so the shorter one moves
+      // nothing after it when it loads.
+      await pumpThread(
+        tester,
+        shots: '![tall](/tmp/tall.png) ![short](/tmp/short.png)',
+      );
+      expect(
+        pending.keys,
+        unorderedEquals(['/tmp/tall.png', '/tmp/short.png']),
+      );
+      pending['/tmp/tall.png']!.complete(buildTestPng(100, 400));
+      for (var frame = 0; frame < 4; frame++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      final before = tester.getTopLeft(reading()).dy;
+      final images = find.byType(AcpInlineImage);
+      final tall = tester.getRect(images.first);
+      expect(tester.getSize(images.last).height, lessThan(tall.height));
+
+      // From the 120 px placeholder to 200 px, still shorter than its
+      // neighbour, so the line keeps its height.
+      pending['/tmp/short.png']!.complete(buildTestPng(200, 200));
+      for (var frame = 0; frame < 4; frame++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+
+      expect(tester.getSize(images.last), const Size(200, 200));
+      expect(tester.getRect(images.first), tall);
+      expect(tester.getTopLeft(reading()).dy, moreOrLessEquals(before));
+    });
+
+    testWidgets('keeps the reader\'s place inside the last message', (
+      tester,
+    ) async {
+      pending = {};
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(
+        wrap(
+          SizedBox(
+            height: 600,
+            child: AcpMessageThread(
+              controller: controller,
+              imageResolver: resolve,
+              entries: [
+                AcpAssistantMessageEntry(
+                  id: 'last',
+                  markdown: [
+                    'Screenshot:',
+                    '![shot](/tmp/shot.png)',
+                    for (var index = 0; index < 50; index++)
+                      'Paragraph $index under the screenshot.',
+                    'Reading line.',
+                    for (var index = 0; index < 30; index++)
+                      'Closing paragraph $index.',
+                  ].join('\n\n'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      final threadTop = tester.getTopLeft(find.byType(AcpMessageThread)).dy;
+      // The reading line sits 200 px into the viewport, the screenshot far
+      // above it, in the same message, with nothing after the message.
+      controller.jumpTo(
+        tester.getTopLeft(reading()).dy - threadTop - 200 + controller.offset,
+      );
+      await tester.pump();
+      expect(
+        tester.getBottomLeft(find.byType(AcpInlineImage)).dy,
+        lessThan(threadTop),
+      );
+      final before = tester.getTopLeft(reading()).dy;
+
+      pending['/tmp/shot.png']!.complete(buildTestPng(400, 800));
+      for (var frame = 0; frame < 4; frame++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+
+      expect(
+        tester.getSize(find.byType(AcpInlineImage)).height,
+        moreOrLessEquals(260),
+      );
+      expect(tester.getTopLeft(reading()).dy, moreOrLessEquals(before));
+    });
+
+    testWidgets('keeps the dragged content under the finger', (tester) async {
+      await pumpThread(tester);
+      final gesture = await tester.startGesture(
+        tester.getCenter(find.byType(AcpMessageThread)),
+      );
+      await gesture.moveBy(const Offset(0, -30));
+      await tester.pump();
+      await gesture.moveBy(const Offset(0, -20));
+      await tester.pump();
+      final dragged = tester.getTopLeft(reading()).dy;
+
+      pending['/tmp/shot.png']!.complete(buildTestPng(400, 800));
+      await tester.pump();
+      await tester.pump();
+      expect(tester.getTopLeft(reading()).dy, moreOrLessEquals(dragged));
+
+      await gesture.moveBy(const Offset(0, -20));
+      await tester.pump();
+      expect(tester.getTopLeft(reading()).dy, moreOrLessEquals(dragged - 20));
+      await gesture.up();
+      await tester.pump();
+    });
+
+    testWidgets('a drag up from the end through many images stays with the '
+        'finger', (tester) async {
+      // The transcript in the report: screenshots in several messages that
+      // load, unmount and mount again while the reader drags up from the end.
+      final requests = <String, Completer<Uint8List?>>{};
+      final sizes = <String, (int, int)>{};
+      Future<Uint8List?> resolveAgain(AcpImageContent image) {
+        final completer = Completer<Uint8List?>();
+        requests[image.uri!] = completer;
+        return completer.future;
+      }
+
+      final entries = <AcpTimelineEntry>[];
+      for (var message = 0; message < 4; message++) {
+        final parts = <String>['Message $message start.'];
+        for (var image = 0; image < 3; image++) {
+          final uri = '/tmp/m$message-i$image.png';
+          sizes[uri] = (300 + 97 * image, 200 + 211 * ((message + image) % 4));
+          parts
+            ..add('![shot $message $image]($uri)')
+            ..add('Paragraph $message.$image after the shot.');
+        }
+        entries.add(
+          AcpAssistantMessageEntry(
+            id: 'm$message',
+            markdown: parts.join('\n\n'),
+          ),
+        );
+      }
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(
+        wrap(
+          SizedBox(
+            height: 600,
+            child: AcpMessageThread(
+              controller: controller,
+              imageResolver: resolveAgain,
+              entries: entries,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      for (var frame = 0; frame < 12; frame++) {
+        controller.jumpTo(controller.position.maxScrollExtent);
+        await tester.pump();
+      }
+      final thread = tester.getRect(find.byType(AcpMessageThread));
+
+      // Loads only images out of view, so every visible line must move with
+      // the finger alone.
+      void loadImagesOutOfView() {
+        for (final element in find.byType(AcpInlineImage).evaluate()) {
+          final uri = (element.widget as AcpInlineImage).image.uri!;
+          final request = requests[uri];
+          if (request == null || request.isCompleted) continue;
+          final box = element.renderObject! as RenderBox;
+          final top = box.localToGlobal(Offset.zero).dy;
+          if (top + box.size.height < thread.top || top > thread.bottom) {
+            final (width, height) = sizes[uri]!;
+            request.complete(buildTestPng(width, height));
+          }
+        }
+      }
+
+      Map<String, double> visibleParagraphs() => {
+        for (final element
+            in find.textContaining('Paragraph', findRichText: true).evaluate())
+          if (element.widget case EditableText(:final controller))
+            if ((element.renderObject! as RenderBox).localToGlobal(Offset.zero)
+                case Offset(:final dy)
+                when dy > thread.top + 40 && dy < thread.bottom - 40)
+              controller.text: dy,
+      };
+
+      final gesture = await tester.startGesture(thread.center);
+      await gesture.moveBy(const Offset(0, 30));
+      await tester.pump();
+      var loadsWhileDragging = 0;
+      var checked = 0;
+      for (var frame = 0; frame < 200; frame++) {
+        final before = visibleParagraphs();
+        final loaded = requests.values.where((r) => r.isCompleted).length;
+        loadImagesOutOfView();
+        if (requests.values.where((r) => r.isCompleted).length > loaded) {
+          loadsWhileDragging++;
+        }
+        await gesture.moveBy(const Offset(0, 12));
+        await tester.pump(const Duration(milliseconds: 16));
+        await tester.pump(const Duration(milliseconds: 1));
+        final after = visibleParagraphs();
+        for (final MapEntry(:key, :value) in before.entries) {
+          final moved = after[key];
+          if (moved == null) continue;
+          checked++;
+          expect(
+            moved - value,
+            moreOrLessEquals(12, epsilon: 0.01),
+            reason: 'frame $frame: "$key" moved ${moved - value}',
+          );
+        }
+        if (controller.offset <= controller.position.minScrollExtent) break;
+      }
+      await gesture.up();
+      expect(loadsWhileDragging, greaterThan(4));
+      expect(checked, greaterThan(100));
+      for (final request in requests.values) {
+        if (!request.isCompleted) request.complete(null);
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  });
+
   testWidgets('underfilled last-image tail remains scrollable', (tester) async {
     final controller = ScrollController();
     addTearDown(controller.dispose);
@@ -1810,6 +2121,77 @@ void main() {
     expect(find.text('Steer now'), findsNothing);
     final semantics = tester.getSemantics(find.byType(AcpUserPromptView));
     expect(semantics.label, contains('Your message, queued'));
+  });
+
+  testWidgets('keeps the live cursor above waiting prompts', (tester) async {
+    const cursor = ValueKey('live cursor');
+    final waiting = AcpUserPromptEntry(
+      id: 'waiting',
+      queued: true,
+      parts: const [AcpTextPart('follow up')],
+    );
+    for (final showUsage in [false, true]) {
+      await tester.pumpWidget(
+        wrap(
+          AcpMessageThread(
+            entries: [
+              const AcpAssistantMessageEntry(id: 'reply', markdown: 'Working'),
+              if (showUsage)
+                const AcpUsageEntry(
+                  id: 'usage',
+                  usage: AcpUsage(contextUsedTokens: 10),
+                ),
+              waiting,
+            ],
+            footer: const SizedBox(key: cursor, height: 12),
+          ),
+        ),
+      );
+      expect(
+        tester.getRect(find.byKey(cursor)).bottom,
+        lessThan(tester.getRect(find.byType(AcpUserPromptView)).top),
+      );
+    }
+  });
+
+  testWidgets('shows the cursor only when the first queued prompt is loaded', (
+    tester,
+  ) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    const cursor = ValueKey('live cursor');
+    await tester.pumpWidget(
+      wrap(
+        AcpMessageThread(
+          controller: controller,
+          followTail: true,
+          entries: [
+            for (var i = 0; i < 12; i++)
+              AcpUserPromptEntry(
+                id: 'queued-$i',
+                queued: true,
+                parts: [AcpTextPart('x' * 2048)],
+              ),
+          ],
+          footer: const SizedBox(key: cursor, height: 12),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    controller.jumpTo(controller.position.minScrollExtent);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('queued-4')), findsOneWidget);
+    expect(find.byKey(const ValueKey('queued-0')), findsNothing);
+    expect(find.byKey(cursor), findsNothing);
+    await tester.tap(find.text('Earlier messages'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(cursor), findsOneWidget);
+    expect(
+      tester.getRect(find.byKey(cursor)).bottom,
+      lessThanOrEqualTo(
+        tester.getRect(find.byType(AcpUserPromptView).first).top,
+      ),
+    );
   });
 
   testWidgets('Steer now targets only the selected queued message', (

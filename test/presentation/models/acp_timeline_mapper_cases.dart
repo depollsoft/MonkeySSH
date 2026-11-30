@@ -70,6 +70,58 @@ p.AcpImageContent _mapUserImage(AcpImageContent block) {
 
 void registerAcpTimelineMapperTests() {
   group('acp_timeline_mapper', () {
+    test('pending prompts follow live output until dispatch or steer', () {
+      final builder = AcpTimelineBuilder();
+      void reply(String text) => builder.apply(
+        AcpContentChunkUpdate(
+          kind: 'agent_message_chunk',
+          messageId: 'same-reply',
+          content: AcpTextContent(text),
+        ),
+      );
+      const next = [AcpTextContent('Next turn')];
+      reply('Start');
+      final waiting = builder.appendLocalUserPrompt(next, queued: true);
+      final steer = builder.appendLocalUserPrompt(const [
+        AcpTextContent('Steer'),
+      ], queued: true);
+      reply(' of reply');
+      List<p.AcpTimelineEntry> rows() => mapAcpSessionTimeline(
+        _state(
+          timeline: builder.snapshot(),
+          usage: const AcpUsageUpdate(used: 5, size: 10),
+        ),
+      );
+      expect(rows().map((row) => row.id), ['msg-0', 'usage', waiting, steer]);
+      expect(
+        (rows().first as p.AcpAssistantMessageEntry).markdown,
+        'Start of reply',
+      );
+
+      builder.markLocalUserPromptSent(steer);
+      reply('After steer');
+      expect(rows().map((row) => row.id), [
+        'msg-0',
+        steer,
+        'msg-2',
+        'usage',
+        waiting,
+      ]);
+      expect((rows()[1] as p.AcpUserPromptEntry).queued, isFalse);
+      expect((rows().last as p.AcpUserPromptEntry).queued, isTrue);
+
+      builder.markLocalUserPromptDispatched(waiting, next);
+      reply('Next reply');
+      expect(rows().map((row) => row.id), [
+        'msg-0',
+        steer,
+        'msg-2',
+        waiting,
+        'msg-4',
+        'usage',
+      ]);
+    });
+
     test(
       'one live terminal represents its tool and plan progress stays separate',
       () {
@@ -144,6 +196,87 @@ void registerAcpTimelineMapperTests() {
         );
       },
     );
+
+    test('activity rows lead with the reason their tool call gave', () {
+      AcpLiveTool live(String title) => AcpLiveTool(
+        sessionId: 'session',
+        title: title,
+        status: 'in_progress',
+      );
+      final state =
+          _state(
+            timeline: AcpTimeline(
+              entries: [
+                AcpToolCallEntry(
+                  toolCallId: 'run',
+                  order: 1,
+                  title: 'flutter test',
+                  reason: 'Run the widget tests',
+                  content: const [AcpToolTerminal(terminalId: 'term')],
+                ),
+                AcpToolCallEntry(
+                  toolCallId: 'watch',
+                  order: 2,
+                  title: 'tail -f build.log',
+                  content: const [AcpToolTerminal(terminalId: 'log')],
+                ),
+                AcpToolCallEntry(
+                  toolCallId: 'grep',
+                  order: 3,
+                  title: 'rg -n reason lib',
+                  reason: 'Find where reasons render',
+                ),
+                AcpToolCallEntry(
+                  toolCallId: 'push',
+                  order: 4,
+                  title: 'git push',
+                  reason: 'Publish the branch',
+                ),
+              ],
+            ),
+          ).copyWith(
+            liveTools: {
+              'run': live('flutter test'),
+              'watch': live('tail -f build.log'),
+              'grep': live('rg -n reason lib'),
+            },
+            pendingPermissions: [
+              AcpPendingPermission(
+                requestKey: 'req',
+                sessionId: 'session',
+                toolCallId: 'push',
+                options: const [],
+                requestedAt: DateTime(2026),
+                title: 'git push',
+              ),
+            ],
+          );
+      final items = acpOngoingActivity(
+        state,
+        mapAcpSessionTimeline(state),
+        const [
+          (sessionId: 'session', terminalId: 'term', command: 'flutter test'),
+          (
+            sessionId: 'session',
+            terminalId: 'log',
+            command: 'tail -f build.log',
+          ),
+        ],
+      );
+      expect(
+        [
+          for (final item in items)
+            (item.kind, item.title, item.titleIsCommand),
+        ],
+        [
+          (AcpActivityKind.decision, 'Publish the branch', false),
+          (AcpActivityKind.tool, 'Find where reasons render', false),
+          (AcpActivityKind.terminal, 'Run the widget tests', false),
+          // Without a reason the command is the title, set as code.
+          (AcpActivityKind.terminal, 'tail -f build.log', true),
+        ],
+      );
+    });
 
     test('a partial update after eviction restores the target and keeps the tool name', () {
       final builder = AcpTimelineBuilder(

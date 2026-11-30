@@ -3822,8 +3822,6 @@ class _SessionController {
           })
           // Local prompts continue to use the original builder while loading,
           // so input queued during the replay also keeps its ID and dispatches.
-          // The first prompt accepted while detached can be pending without
-          // the queued display flag. The queue owns delivery state, not the row.
           ..retainPendingPromptsFrom(
             _timelineBuilder,
             pendingMessageIds: {
@@ -4723,11 +4721,9 @@ class _SessionController {
       return Future<AcpPromptResult>.error(const AcpPromptQueueFullException());
     }
 
-    final queuedBehindTurn =
-        _promptActive || _detachedTurnInFlight || _promptQueue.isNotEmpty;
     final localMessageId = _timelineBuilder.appendLocalUserPrompt(
       snapshot,
-      queued: queuedBehindTurn,
+      queued: true,
     );
     final queued = _QueuedAcpPrompt(
       content: snapshot,
@@ -4766,15 +4762,14 @@ class _SessionController {
     _timelineBuilder.expectSteerEcho(messageId, queued.content);
     _update((s) => s.copyWith(steeringMessageId: messageId));
     var sent = false;
-    var consumed = false;
+    AcpSteeringOutcome? outcome = AcpSteeringOutcome.declined;
     try {
-      final outcome = await attachment.client.steer(
+      outcome = await attachment.client.steer(
         sessionId: _key.acpSessionId,
         content: queued.content,
         onSent: () => sent = true,
       );
       if (outcome == AcpSteeringOutcome.declined) return outcome;
-      consumed = true;
       if (active != null) {
         queued.completer.complete(
           active.completer.future.onError<AcpRemoteException>(
@@ -4799,16 +4794,19 @@ class _SessionController {
       }
       // Delivery is ambiguous. The composer offers explicit recovery rather
       // than having the queue automatically send the same content again.
-      consumed = true;
+      outcome = null;
       queued.completer.completeError(error, stack);
       return null;
     } finally {
       AcpTimeline? timeline;
-      if (consumed) {
+      if (outcome != AcpSteeringOutcome.declined) {
         if (_promptQueue.remove(queued)) {
           _queuedPromptBytes -= queued.encodedBytes;
         }
-        timeline = _timelineBuilder.markLocalUserPromptSent(messageId);
+        _applyReceivedSessionUpdates();
+        timeline = outcome == AcpSteeringOutcome.injected
+            ? _timelineBuilder.markLocalUserPromptSent(messageId)
+            : _timelineBuilder.removeLocalUserPrompt(messageId);
       } else {
         _timelineBuilder.forgetSteerEcho(messageId);
         if (!_promptQueue.contains(queued)) {
@@ -4853,7 +4851,6 @@ class _SessionController {
               queued.localMessageId,
               queued.content,
             );
-        // A queued prompt's row may precede the tail of the previous turn.
         final outputAtDispatch = _rootOutputRevision;
         _update(
           (s) => s.copyWith(
