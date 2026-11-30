@@ -1,5 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
+import 'acp_auth_providers_manager_cases.dart';
+import 'acp_model_provider_store_cases.dart';
 import 'acp_session_manager_workspace_cases.dart';
 import 'agent_usage_posix_command_cases.dart';
 import 'app_review_demo_service_cases.dart';
@@ -18,6 +20,8 @@ import 'ssh_transport_perf_cases.dart';
 import 'transfer_intent_service_cases.dart';
 
 void main() {
+  registerDomainServicesAcpAuthProvidersManagerTests();
+  registerDomainServicesAcpModelProviderStoreTests();
   registerDomainServicesAcpSessionManagerWorkspaceTests();
   registerDomainServicesAgentUsagePosixCommandTests();
   registerDomainServicesAppReviewDemoServiceTests();

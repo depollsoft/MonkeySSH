@@ -1278,6 +1278,7 @@ final class AcpAuthAccount implements AcpExtensible {
   /// Creates an account summary.
   const AcpAuthAccount({
     required this.label,
+    this.description,
     this.active,
     this.name,
     this.email,
@@ -1289,6 +1290,7 @@ final class AcpAuthAccount implements AcpExtensible {
   /// Parses an account summary.
   factory AcpAuthAccount.fromJson(AcpJsonMap json) => AcpAuthAccount(
     label: AcpJson.string(json, 'label') ?? '',
+    description: AcpJson.string(json, 'description'),
     active: AcpJson.boolean(json, 'active'),
     name: AcpJson.string(json, 'name'),
     email: AcpJson.string(json, 'email'),
@@ -1296,6 +1298,7 @@ final class AcpAuthAccount implements AcpExtensible {
     meta: AcpJson.meta(json),
     extensions: AcpJson.extensions(json, const [
       'label',
+      'description',
       'active',
       'name',
       'email',
@@ -1305,6 +1308,9 @@ final class AcpAuthAccount implements AcpExtensible {
 
   /// Display label, for example the provider or account kind.
   final String label;
+
+  /// Short text shown with [label], such as the credential source.
+  final String? description;
 
   /// Whether this account is in effect, when the agent says.
   final bool? active;

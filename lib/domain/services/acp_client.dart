@@ -128,7 +128,10 @@ final class AcpClient {
   /// Opaque ids from `elicitation/complete` notifications.
   Stream<String> get elicitationCompletions => _elicitationCompletions.stream;
 
-  /// Unsolicited `auth/status_update` notifications (unstable).
+  /// Unsolicited live `auth/status_update` notifications (unstable).
+  ///
+  /// Snapshots a MonkeyMux bridge replays on attach are dropped: they predate
+  /// the attach, so query [authStatus] after attaching instead.
   Stream<AcpAuthStatus> get authStatusUpdates => _authStatusUpdates.stream;
 
   /// Proxied MCP UI tool lifecycle notifications (`monkeyssh/mcp_ui/tool_event`).
@@ -790,6 +793,9 @@ final class AcpClient {
         }
         return;
       case 'auth/status_update':
+        // A replayed snapshot is history from before this attach and may be
+        // stale. Clients query `auth/status` after attaching instead.
+        if (notification.isReplay) return;
         final params = AcpJson.object(notification.params);
         if (params != null && params['state'] is String) {
           _authStatusUpdates.add(AcpAuthStatus.fromJson(params));
