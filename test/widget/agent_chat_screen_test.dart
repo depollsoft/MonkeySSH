@@ -427,11 +427,16 @@ void main() {
       await tester.pump();
       final editing = tester.state<EditableTextState>(composerField());
       manager.emit(
-        AcpSessionManagerState(sessions: [fakeAcpSession(key: namedKey)]),
+        AcpSessionManagerState(
+          sessions: [fakeAcpSession(key: namedKey)],
+          selectedKey: namedKey.value,
+        ),
       );
       await pumpSetup(tester);
 
       expect(changed, [namedKey]);
+      // Kept selected by the manager, it is the chat to come back to.
+      expect(manager.selected, [namedKey.value]);
       // The same field: what was typed, the caret and the keyboard stay.
       expect(tester.state<EditableTextState>(composerField()), same(editing));
       expect(find.text('still typing'), findsOneWidget);

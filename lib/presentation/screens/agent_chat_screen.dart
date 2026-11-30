@@ -351,7 +351,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         // Reopened under a new session's setup key after setup named it.
         _key = named.key;
         _composer.rebindSession(named.key, session: named);
-        unawaited(manager.selectSession(named.key));
+        _rememberSetupSelection(named.key);
         if (widget.embedded) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted) widget.onSessionChanged?.call(_key);
@@ -433,9 +433,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     setState(() => _key = session.key);
     _composer.rebindSession(session.key, session: session);
     unawaited(_ensureSftpClient());
-    // The chat on screen is the one to come back to, as a reconnect records.
-    unawaited(ref.read(acpSessionManagerProvider).selectSession(session.key));
+    _rememberSetupSelection(session.key);
     if (widget.embedded) widget.onSessionChanged?.call(session.key);
+  }
+
+  /// Records [key] as the chat to come back to, as a reconnect does, when
+  /// the manager kept the selection on it: a session selected elsewhere
+  /// while this one was set up stays selected.
+  void _rememberSetupSelection(AcpSessionKey key) {
+    final manager = ref.read(acpSessionManagerProvider);
+    if (manager.state.selectedKey != key.value) return;
+    unawaited(manager.selectSession(key));
   }
 
   void _attachChatActions(AcpChatActionsController? actions) => actions?.attach(
