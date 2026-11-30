@@ -45,6 +45,73 @@ String _plainText(List<md.Node> nodes) =>
     nodes.map((node) => node.textContent).join('\n');
 
 void main() {
+  group('front matter', () {
+    test('renders leading YAML front matter as a yaml code block', () {
+      expect(_blocks('---\ntitle: Notes\ntags: [a, b]\n---\n\n# Notes'), [
+        r'pre[code{class=language-yaml}["title: Notes\ntags: [a, b]\n"]]',
+        'h1["Notes"]',
+      ]);
+    });
+
+    test('accepts a ... closing fence', () {
+      expect(_blocks('---\ntitle: Notes\n...\nBody'), [
+        r'pre[code{class=language-yaml}["title: Notes\n"]]',
+        'p["Body"]',
+      ]);
+    });
+
+    test('keeps its fields out of the outline', () {
+      final outline = parseMarkdownDocumentOutline(
+        '---\ntitle: Notes\n---\n\n# Notes',
+      );
+      expect(outline.headings.map((h) => h.text), ['Notes']);
+    });
+
+    test('splits outline lines like the renderer, bare CR included', () {
+      final outline = parseMarkdownDocumentOutline(
+        '---\rtitle: Notes\n# Metadata heading\r\n---\n\n# Visible',
+      );
+      expect(outline.headings.map((h) => h.text), ['Visible']);
+    });
+
+    test('leaves a rule that does not open the document alone', () {
+      expect(_blocks('Intro\n\n---\ntitle: x\n---'), [
+        'p["Intro"]',
+        'hr',
+        'h2["title: x"]',
+      ]);
+    });
+
+    test('leaves Markdown between a leading rule and a divider alone', () {
+      const data =
+          '---\n\n# Introduction\n\n![Diagram](diagram.png)\n\n---\n\n'
+          '# Details';
+      expect(_blocks(data), [
+        'hr',
+        'h1["Introduction"]',
+        'p[img{src=diagram.png alt=Diagram}]',
+        'hr',
+        'h1["Details"]',
+      ]);
+      expect(parseMarkdownDocumentOutline(data).headings.map((h) => h.text), [
+        'Introduction',
+        'Details',
+      ]);
+    });
+
+    test('leaves a block that is not a YAML mapping alone', () {
+      expect(_blocks('---\nJust a sentence.\n---'), [
+        'hr',
+        'h2["Just a sentence."]',
+      ]);
+      expect(_blocks('---\n---\nBody'), ['hr', 'hr', 'p["Body"]']);
+    });
+
+    test('leaves an unclosed leading rule alone', () {
+      expect(_blocks('---\nJust text'), ['hr', 'p["Just text"]']);
+    });
+  });
+
   group('slugifyMarkdownHeading', () {
     for (final (text, slug) in [
       ('Installation', 'installation'),
