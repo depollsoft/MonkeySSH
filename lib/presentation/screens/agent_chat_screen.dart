@@ -96,6 +96,7 @@ import '../widgets/cursor_block.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/scroll_edge_fade.dart';
 import '../widgets/system_vertical_bar.dart';
+import '../widgets/terminal_menu_style.dart';
 import '../widgets/terminal_overlay_focus.dart';
 import '../widgets/terminal_pinch_zoom_gesture_handler.dart';
 import '../widgets/terminal_text_style.dart';
@@ -2774,8 +2775,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   }
 }
 
-enum _AcpQuickMenuAction { showAll, showScoped }
-
 class _AcpQuickSelector extends StatefulWidget {
   const _AcpQuickSelector({
     required this.selector,
@@ -2865,10 +2864,18 @@ class _AcpQuickSelector extends StatefulWidget {
 }
 
 class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
-  final _menuKey = GlobalKey<PopupMenuButtonState<Object>>();
+  final _menuController = MenuController();
   var _showAll = false;
+  var _menuOpen = false;
+  AcpComposerSelectorScope? _selectorScope;
 
   AcpQuickSelectorData get selector => widget.selector;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _selectorScope = AcpComposerSelectorScope.maybeOf(context);
+  }
 
   @override
   void didUpdateWidget(covariant _AcpQuickSelector oldWidget) {
@@ -2877,20 +2884,35 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
         selector.label != oldWidget.selector.label) {
       _showAll = false;
     }
+    if (!selector.enabled && _menuController.isOpen) {
+      _menuController.close();
+    }
   }
 
-  Future<void> _onSelected(Object value) async {
-    if (value case final _AcpQuickMenuAction action) {
-      setState(() => _showAll = action == _AcpQuickMenuAction.showAll);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          _menuKey.currentState?.showButtonMenu();
-        }
-      });
-      return;
+  @override
+  void dispose() {
+    if (_menuOpen) {
+      _menuOpen = false;
+      _selectorScope?.onSelectorClosed();
     }
+    super.dispose();
+  }
+
+  void _handleMenuOpen() {
+    if (_menuOpen) return;
+    _menuOpen = true;
+    _selectorScope?.onSelectorOpened();
+  }
+
+  void _handleMenuClose() {
+    if (!_menuOpen) return;
+    _menuOpen = false;
+    _selectorScope?.onSelectorClosed();
+  }
+
+  Future<void> _selectValue(String value) async {
     try {
-      await selector.onSelected(value as String);
+      await selector.onSelected(value);
     } on Object {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -2902,147 +2924,210 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
     }
   }
 
-  PopupMenuItem<Object> _choiceItem(
+  Widget _choiceItem(
     AcpQuickChoice choice,
-    ColorScheme scheme,
-  ) => PopupMenuItem<Object>(
-    value: choice.value,
-    child: Row(
-      children: [
-        SizedBox(
+    ThemeData theme,
+    ButtonStyle itemStyle,
+  ) {
+    final scheme = theme.colorScheme;
+    final hasDescription = (choice.description ?? '').trim().isNotEmpty;
+    return TextFieldTapRegion(
+      child: MenuItemButton(
+        requestFocusOnHover: false,
+        style: itemStyle.copyWith(
+          padding: WidgetStatePropertyAll<EdgeInsetsGeometry>(
+            EdgeInsets.symmetric(
+              horizontal: TerminalMenuStyles.itemHorizontalPadding,
+              vertical: hasDescription ? 8 : 0,
+            ),
+          ),
+        ),
+        leadingIcon: SizedBox(
           width: 24,
           child: choice.value == selector.currentValue
               ? const Icon(Icons.check, size: 18)
               : null,
         ),
-        const SizedBox(width: FluttyTheme.spacingXs),
-        Flexible(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(choice.label),
-              if ((choice.description ?? '').trim().isNotEmpty)
-                Text(
-                  choice.description!,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: scheme.onSurfaceVariant),
+        onPressed: () => unawaited(_selectValue(choice.value)),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              choice.label,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: scheme.onSurface,
+              ),
+            ),
+            if (hasDescription)
+              Text(
+                choice.description!,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
                 ),
-            ],
-          ),
+              ),
+          ],
         ),
-      ],
-    ),
-  );
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final itemStyle = TerminalMenuStyles.itemButtonStyle(context);
     final allChoices = <AcpQuickChoice>[
       ...selector.choices,
       ...selector.hiddenChoices,
     ];
     final hasScope = selector.hiddenChoices.isNotEmpty;
     final visibleChoices = _showAll ? allChoices : selector.choices;
+    final overlayContext = Overlay.maybeOf(context)?.context;
+    final mediaQuery =
+        (overlayContext != null ? MediaQuery.maybeOf(overlayContext) : null) ??
+        MediaQuery.of(context);
+    final maxMenuWidth = math.max<double>(
+      210,
+      math.min<double>(
+        320,
+        mediaQuery.size.width - TerminalMenuStyles.screenMargin * 2,
+      ),
+    );
+    final reservedPadding = EdgeInsets.fromLTRB(
+      TerminalMenuStyles.screenMargin + mediaQuery.padding.left,
+      TerminalMenuStyles.screenMargin + mediaQuery.padding.top,
+      TerminalMenuStyles.screenMargin + mediaQuery.padding.right,
+      TerminalMenuStyles.screenMargin +
+          math.max(mediaQuery.padding.bottom, mediaQuery.viewInsets.bottom),
+    );
     // Ink paints on its nearest Material, clipped only to that Material. A
     // Material of the pill's own keeps the background and splash inside the
     // selector row's viewport; with the screen's, a pill scrolled out of view
     // left its background painted beside the composer.
     return Material(
       type: MaterialType.transparency,
-      child: PopupMenuButton<Object>(
-        key: _menuKey,
-        tooltip: 'Change ${selector.label.toLowerCase()}',
-        enabled: selector.enabled,
-        borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-        onSelected: _onSelected,
-        itemBuilder: (context) => <PopupMenuEntry<Object>>[
-          PopupMenuItem<Object>(
-            enabled: false,
-            height: 36,
-            child: Text(
-              selector.label,
-              style: theme.textTheme.labelMedium?.copyWith(
-                color: scheme.onSurface,
-                fontWeight: FontWeight.w700,
+      child: MenuAnchor(
+        controller: _menuController,
+        childFocusNode: TerminalMenuStyles.anchorFocusNode,
+        animated: true,
+        onOpen: _handleMenuOpen,
+        onClose: _handleMenuClose,
+        alignmentOffset: const Offset(0, TerminalMenuStyles.cascadeGap),
+        reservedPadding: reservedPadding,
+        style: TerminalMenuStyles.menuStyle(
+          context,
+          minimumSize: const Size(210, 0),
+          maximumSize: Size(maxMenuWidth, double.infinity),
+        ).copyWith(alignment: AlignmentDirectional.bottomStart),
+        menuChildren: <Widget>[
+          TextFieldTapRegion(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                TerminalMenuStyles.itemHorizontalPadding,
+                10,
+                TerminalMenuStyles.itemHorizontalPadding,
+                hasScope ? 2 : 6,
+              ),
+              child: Text(
+                selector.label,
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: scheme.onSurface,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
             ),
           ),
           if (hasScope)
-            PopupMenuItem<Object>(
-              enabled: false,
-              height: 28,
-              child: Text(
-                _showAll ? 'All models' : 'Scoped models',
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                  fontWeight: FontWeight.w500,
+            TextFieldTapRegion(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  TerminalMenuStyles.itemHorizontalPadding,
+                  0,
+                  TerminalMenuStyles.itemHorizontalPadding,
+                  6,
+                ),
+                child: Text(
+                  _showAll ? 'All models' : 'Scoped models',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                    fontWeight: FontWeight.w500,
+                  ),
                 ),
               ),
             ),
-          for (final choice in visibleChoices) _choiceItem(choice, scheme),
+          for (final choice in visibleChoices)
+            _choiceItem(choice, theme, itemStyle),
           if (hasScope) ...[
-            const PopupMenuDivider(),
-            PopupMenuItem<Object>(
-              value: _showAll
-                  ? _AcpQuickMenuAction.showScoped
-                  : _AcpQuickMenuAction.showAll,
-              child: Row(
-                children: [
-                  Icon(
-                    _showAll ? Icons.unfold_less : Icons.unfold_more,
-                    size: 18,
-                  ),
-                  const SizedBox(width: FluttyTheme.spacingSm),
-                  Flexible(
-                    child: Text(
-                      _showAll ? 'Show scoped models' : 'Show all models',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ],
+            Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
+            TextFieldTapRegion(
+              child: MenuItemButton(
+                closeOnActivate: false,
+                requestFocusOnHover: false,
+                style: itemStyle,
+                leadingIcon: Icon(
+                  _showAll ? Icons.unfold_less : Icons.unfold_more,
+                  size: 18,
+                ),
+                onPressed: () => setState(() => _showAll = !_showAll),
+                child: Text(
+                  _showAll ? 'Show scoped models' : 'Show all models',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
             ),
           ],
         ],
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 44),
-          child: Center(
-            child: Ink(
-              key: ValueKey('acp-quick-selector-pill-${selector.label}'),
-              height: 40,
-              decoration: BoxDecoration(
-                color: scheme.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-              ),
-              padding: _AcpQuickSelector._padding,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: widget.labelMaxWidth),
-                    child: Text(
-                      _AcpQuickSelector._labelOf(selector),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: _AcpQuickSelector._labelStyle(theme)?.copyWith(
-                        color: selector.enabled
-                            ? null
-                            : scheme.onSurface.withValues(alpha: 0.38),
+        builder: (context, menuController, _) => Tooltip(
+          message: 'Change ${selector.label.toLowerCase()}',
+          child: InkWell(
+            borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+            onTap: selector.enabled
+                ? () => menuController.isOpen
+                      ? menuController.close()
+                      : menuController.open()
+                : null,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 44),
+              child: Center(
+                child: Ink(
+                  key: ValueKey('acp-quick-selector-pill-${selector.label}'),
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+                  ),
+                  padding: _AcpQuickSelector._padding,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: widget.labelMaxWidth,
+                        ),
+                        child: Text(
+                          _AcpQuickSelector._labelOf(selector),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: _AcpQuickSelector._labelStyle(theme)?.copyWith(
+                            color: selector.enabled
+                                ? null
+                                : scheme.onSurface.withValues(alpha: 0.38),
+                          ),
+                        ),
                       ),
-                    ),
+                      const SizedBox(width: FluttyTheme.spacingXs),
+                      Icon(
+                        Icons.keyboard_arrow_down_rounded,
+                        size: _AcpQuickSelector._chevronSize,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: FluttyTheme.spacingXs),
-                  Icon(
-                    Icons.keyboard_arrow_down_rounded,
-                    size: _AcpQuickSelector._chevronSize,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ],
+                ),
               ),
             ),
           ),

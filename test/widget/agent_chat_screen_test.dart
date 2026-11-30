@@ -855,7 +855,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(findTooltip('Change mode'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Ask').last);
+      await tester.tap(find.widgetWithText(MenuItemButton, 'Ask'));
       await tester.pumpAndSettle();
       expect(manager.modeSets, contains('ask'));
 
@@ -3040,4 +3040,78 @@ void main() {
       },
     );
   });
+
+  testWidgets(
+    'opening quick selectors keeps the keyboard open and protects an empty '
+    'composer from collapsing on keyboard dismiss',
+    (tester) async {
+      final keyboard = SystemKeyboardVisibilityController.instance
+        ..debugSetVisible(visible: false);
+      addTearDown(() => keyboard.debugSetVisible(visible: null));
+      final manager = FakeAcpSessionManager(
+        sessions: [
+          fakeAcpSession(
+            configOptions: const [
+              AcpSelectConfigOption(
+                id: 'model',
+                name: 'Model',
+                category: 'model',
+                currentValue: 'sonnet',
+                options: [
+                  AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+                  AcpConfigValue(value: 'opus', name: 'Opus'),
+                ],
+              ),
+            ],
+          ),
+        ],
+      );
+      await tester.pumpWidget(_wrap(manager));
+      await tester.pumpAndSettle();
+
+      final surface = find.byKey(const ValueKey('acp-composer-surface'));
+      final composerField = find.descendant(
+        of: find.byType(AcpComposer),
+        matching: find.byType(TextField),
+      );
+      bool composerFocused() =>
+          tester.widget<TextField>(composerField).focusNode!.hasFocus;
+
+      await _openComposer(tester);
+      keyboard.debugSetVisible(visible: true);
+      await tester.pump();
+      final openHeight = tester.getSize(surface).height;
+      expect(composerFocused(), isTrue);
+      expect(tester.testTextInput.isVisible, isTrue);
+
+      // Opening a quick selector must not drop focus or dismiss the keyboard.
+      await tester.tap(findTooltip('Change model'));
+      await tester.pumpAndSettle();
+      expect(find.text('Opus'), findsOneWidget);
+      expect(composerFocused(), isTrue);
+      expect(tester.testTextInput.isVisible, isTrue);
+
+      // Dismissing the keyboard while inside a selector keeps it expanded.
+      keyboard.debugSetVisible(visible: false);
+      await tester.pumpAndSettle();
+      expect(composerFocused(), isTrue);
+      expect(tester.getSize(surface).height, openHeight);
+      expect(find.text('Opus'), findsOneWidget);
+
+      // Choosing a model applies it while keeping composer focus intact.
+      await tester.tap(find.widgetWithText(MenuItemButton, 'Opus'));
+      await tester.pumpAndSettle();
+      expect(manager.configOptionSets, contains(('model', 'opus')));
+      expect(composerFocused(), isTrue);
+
+      // Reopen the keyboard and dismiss it outside any selector with an empty
+      // draft: the composer now collapses.
+      keyboard.debugSetVisible(visible: true);
+      await tester.pump();
+      keyboard.debugSetVisible(visible: false);
+      await tester.pumpAndSettle();
+      expect(composerFocused(), isFalse);
+      expect(tester.getSize(surface).height, 55);
+    },
+  );
 }
