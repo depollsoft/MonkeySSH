@@ -547,9 +547,11 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
                 ),
               ),
               if (!showHeader && canCopy)
+                // Flush with the edge, as in the header, so the glyph sits on
+                // the chevron column.
                 Positioned(
                   top: 2,
-                  right: 2,
+                  right: 0,
                   child: _CopyIconButton(copied: _copied, onTap: _copyText),
                 ),
               if (!_followTail && widget.running)
