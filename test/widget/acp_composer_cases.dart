@@ -455,6 +455,89 @@ void registerWidgetAcpComposerTests() {
       expect(controller.text, '/debug ');
     });
 
+    testWidgets('keyboard arrows + tab complete the highlighted command', (
+      tester,
+    ) async {
+      final controller = _makeController(
+        _RecordingManager(),
+        session: _session(
+          commands: const [
+            AcpAvailableCommand(name: 'build', description: 'Build'),
+            AcpAvailableCommand(name: 'debug', description: 'Debug'),
+            AcpAvailableCommand(name: 'deploy', description: 'Deploy'),
+          ],
+        ),
+      );
+      addTearDown(controller.dispose);
+      await _pump(tester, controller);
+
+      await tester.tap(find.byType(TextField));
+      await tester.enterText(find.byType(TextField), '/');
+      await tester.pump();
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+
+      expect(controller.text, '/debug ');
+      expect(controller.isSlashActive, isFalse);
+    });
+
+    testWidgets('toolbar arrows, tab and enter drive the slash picker', (
+      tester,
+    ) async {
+      final manager = _RecordingManager();
+      final controller = _makeController(
+        manager,
+        session: _session(
+          commands: const [
+            AcpAvailableCommand(name: 'build', description: 'Build'),
+            AcpAvailableCommand(name: 'debug', description: 'Debug'),
+            AcpAvailableCommand(name: 'deploy', description: 'Deploy'),
+          ],
+        ),
+      );
+      addTearDown(controller.dispose);
+      final focus = AcpComposerFocusController()
+        ..isSendModifierArmed = (() => false);
+      await _pump(tester, controller, focusController: focus);
+
+      await tester.tap(find.byType(TextField));
+      await tester.enterText(find.byType(TextField), '/');
+      await tester.pump();
+
+      // Up wraps from the first command to the last, Down moves back.
+      focus.sendSpecialKey(TerminalKey.arrowUp);
+      await tester.pump();
+      focus.sendSpecialKey(TerminalKey.arrowUp);
+      await tester.pump();
+      focus.sendSpecialKey(TerminalKey.arrowDown);
+      await tester.pump();
+      expect(controller.text, '/');
+      focus.sendSpecialKey(TerminalKey.tab);
+      await tester.pump();
+      expect(controller.text, '/deploy ');
+      expect(controller.isSlashActive, isFalse);
+
+      // Enter accepts too.
+      await tester.enterText(find.byType(TextField), '/');
+      await tester.pump();
+      focus.sendSpecialKey(TerminalKey.arrowDown);
+      await tester.pump();
+      focus.sendSpecialKey(TerminalKey.enter);
+      await tester.pump();
+      expect(controller.text, '/debug ');
+      expect(manager.promptCount, 0);
+
+      // With the picker closed, Tab is text again.
+      focus.sendSpecialKey(TerminalKey.tab);
+      await tester.pump();
+      expect(controller.text, '/debug \t');
+    });
+
     testWidgets('large system paste becomes a removable text chip', (
       tester,
     ) async {
