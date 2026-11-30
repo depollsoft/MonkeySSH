@@ -814,7 +814,7 @@ func TestAcpAdaptiveAttachEchoesDirectForSafeShortReplay(t *testing.T) {
 	}
 }
 
-func TestAcpChildAssociationRetainsOnlyRoutingFields(t *testing.T) {
+func TestAcpChildAssociationRetainsRoutingFieldsAndLiveState(t *testing.T) {
 	b := newTestAcpBridge()
 	raw := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent","update":{"sessionUpdate":"subagent_update","sessionId":"child","title":"private","state":{"state":"running"}}}}`)
 	b.publish("output", raw, "", nil)
@@ -823,7 +823,7 @@ func TestAcpChildAssociationRetainsOnlyRoutingFields(t *testing.T) {
 		t.Fatalf("got %d child associations", len(b.childAssociations))
 	}
 	encoded, err := json.Marshal(b.childAssociations[0])
-	if err != nil || string(encoded) != `{"sessionId":"parent","update":{"sessionUpdate":"subagent_update","sessionId":"child"}}` {
+	if err != nil || string(encoded) != `{"sessionId":"parent","update":{"sessionUpdate":"subagent_update","sessionId":"child","state":{"state":"running"}}}` {
 		t.Fatalf("unexpected routing snapshot %s, %v", encoded, err)
 	}
 }

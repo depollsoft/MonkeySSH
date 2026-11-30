@@ -144,6 +144,7 @@ type acpBridgeInfo struct {
 	ClientCount    int    `json:"clientCount"`
 	PendingRequest int    `json:"pendingRequestCount"`
 	InFlightTurn   int    `json:"inFlightTurnCount"`
+	ActiveChildren int    `json:"activeSubagentCount,omitempty"` // child sessions still working
 	LastActivity   int64  `json:"lastActivityUnix"`
 	StartedAt      int64  `json:"startedAtUnix"`
 	NextSequence   uint64 `json:"nextSequence"`
@@ -276,6 +277,7 @@ type acpBridge struct {
 	cancelledRequests    map[string]struct{}
 	cancelledOrder       []string
 	inFlightTurns        map[string]struct{}
+	subagents            map[string]acpSubagentActivity
 	loadingSessions      map[string]string // request ID to session/load root
 	sessionSetupRequests map[string]string
 	initializeRequestIDs map[string]struct{}
@@ -1013,6 +1015,7 @@ func (b *acpBridge) waitForProvider() {
 	b.cancelledRequests = nil
 	b.cancelledOrder = nil
 	b.inFlightTurns = map[string]struct{}{}
+	b.forgetSubagentsLocked()
 	b.releaseAllPendingReplayLocked()
 	b.mu.Unlock()
 	b.publish("state", nil, "exited", &exitCode)
@@ -1109,15 +1112,20 @@ func (b *acpBridge) waitForProviderOutput() {
 const acpMaxChildrenPerRoot = 256
 
 // Keep just the association, in announcement order, so an evicted transcript
-// cannot orphan a live child request during a pending-only reattachment.
+// cannot orphan a live child request during a pending-only reattachment. The
+// latest live state and capabilities ride along, reduced to their protocol
+// fields, so a client that reconnects sees which children still work and
+// which it can stop.
 type acpChildAssociation struct {
 	root   string
 	Parent string `json:"sessionId"`
 	Update struct {
-		Kind        string          `json:"sessionUpdate"`
-		Child       string          `json:"sessionId"`
-		Cwd         json.RawMessage `json:"cwd,omitempty"`
-		Directories json.RawMessage `json:"additionalDirectories,omitempty"`
+		Kind         string          `json:"sessionUpdate"`
+		Child        string          `json:"sessionId"`
+		Cwd          json.RawMessage `json:"cwd,omitempty"`
+		Directories  json.RawMessage `json:"additionalDirectories,omitempty"`
+		Capabilities json.RawMessage `json:"capabilities,omitempty"`
+		State        json.RawMessage `json:"state,omitempty"`
 	} `json:"update"`
 }
 
@@ -1147,6 +1155,8 @@ func classifySessionUpdate(envelope acpEnvelope) (child *acpChildAssociation, tr
 	if len(association.Update.Directories) > 32768 {
 		association.Update.Directories = json.RawMessage(`[]`)
 	}
+	association.Update.Capabilities = acpSubagentCapabilitiesPatch(association.Update.Capabilities)
+	association.Update.State = acpSubagentStatePatch(association.Update.State)
 	return &association, false
 }
 
@@ -1208,6 +1218,12 @@ func (b *acpBridge) retainChildLocked(child *acpChildAssociation) bool {
 		if child.Update.Directories != nil {
 			known.Update.Directories = child.Update.Directories
 		}
+		if child.Update.Capabilities != nil {
+			known.Update.Capabilities = acpRetainedSubagentField(child.Update.Capabilities)
+		}
+		if child.Update.State != nil {
+			known.Update.State = acpRetainedSubagentField(child.Update.State)
+		}
 		return true
 	}
 	root := child.Parent
@@ -1234,7 +1250,10 @@ func (b *acpBridge) retainChildLocked(child *acpChildAssociation) bool {
 		b.childIndex = make(map[string]int)
 	}
 	b.childIndex[child.Update.Child] = len(b.childAssociations)
-	b.childAssociations = append(b.childAssociations, *child)
+	retained := *child
+	retained.Update.Capabilities = acpRetainedSubagentField(retained.Update.Capabilities)
+	retained.Update.State = acpRetainedSubagentField(retained.Update.State)
+	b.childAssociations = append(b.childAssociations, retained)
 	return true
 }
 
@@ -1585,6 +1604,9 @@ func (b *acpBridge) publish(
 	if historicalChild {
 		child.Update.Cwd = nil
 		child.Update.Directories = nil
+		// A replayed state or capability describes a past run.
+		child.Update.Capabilities = nil
+		child.Update.State = nil
 	}
 	retainedChild := b.retainChildLocked(child)
 	if pendingID != "" &&
@@ -1592,6 +1614,14 @@ func (b *acpBridge) publish(
 			b.pendingReplayBytes+messageBytes > b.maxPendingReplayBytes()) {
 		b.mu.Unlock()
 		return false
+	}
+	now := b.clock()
+	if len(b.subagents) > 0 && len(envelope.Method) > 0 {
+		// Traffic for a working child shows it is still observed.
+		b.touchSubagentLocked(acpSessionID(envelope.Params), now)
+	}
+	if retainedChild && !historicalChild {
+		b.observeSubagentLocked(child, now)
 	}
 	if pendingID != "" {
 		b.pendingRequests[pendingID] = struct{}{}
@@ -1610,7 +1640,9 @@ func (b *acpBridge) publish(
 	if providerResponseID != "" {
 		delete(b.inFlightTurns, providerResponseID)
 		delete(b.loadingSessions, providerResponseID)
-		b.push.observeProviderResponseLocked(providerResponseID)
+		b.push.observeProviderResponseLocked(providerResponseID, func(sessionID string) bool {
+			return b.subagentsBusyLocked(sessionID, now)
+		})
 		if _, ok := b.initializeRequestIDs[providerResponseID]; ok {
 			if len(envelope.Error) == 0 && len(envelope.Result) > 0 && string(envelope.Result) != "null" {
 				b.initializeResult = envelope.Result
@@ -1955,9 +1987,13 @@ func (b *acpBridge) handleAttach(
 		// process's old connection.
 		PreviousAcceptedInputs: b.previousAcceptedInputsLocked(lease),
 	}}
-	if pendingOnly || replayIncomplete || hello.LastAck < b.nextSequence {
+	if pendingOnly || replayIncomplete || hello.LastAck < b.nextSequence ||
+		b.childLiveStateRetainedLocked() {
 		// Unsequenced association snapshots precede the pending RPCs and live
-		// output. Repeating an association does not reset its title or state.
+		// output. Repeating an association does not reset its title; it
+		// carries the latest live state and capabilities, which a client that
+		// reconnects lost with the connection, so they go out even to a
+		// client that missed nothing.
 		for _, child := range b.childAssociations {
 			data, _ := json.Marshal(struct {
 				Version string              `json:"jsonrpc"`
@@ -2458,6 +2494,9 @@ func (b *acpBridge) snapshot() acpBridgeInfo {
 }
 
 func (b *acpBridge) snapshotLocked() acpBridgeInfo {
+	now := b.clock()
+	// A held turn also ends when its last working child goes quiet.
+	b.settleHeldTurnsLocked(now)
 	info := acpBridgeInfo{
 		ID:             b.id,
 		ProviderID:     b.providerID,
@@ -2472,7 +2511,8 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 		LastActivity:   b.lastActivity.Unix(),
 		StartedAt:      b.startedAt.Unix(),
 		NextSequence:   b.nextSequence,
-		Writer:         b.writerInfoLocked(b.clock()),
+		Writer:         b.writerInfoLocked(now),
+		ActiveChildren: b.activeSubagentCountLocked(now),
 
 		PermissionRequests: b.push.permissionRequests,
 		InputRequests:      b.push.inputRequests,
@@ -2491,7 +2531,8 @@ func (b *acpBridge) shouldIdleShutdown(now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return len(b.clients) == 0 && len(b.pendingRequests) == 0 &&
-		len(b.inFlightTurns) == 0 && now.Sub(b.lastActivity) >= acpIdleTimeout
+		len(b.inFlightTurns) == 0 && b.activeSubagentCountLocked(now) == 0 &&
+		now.Sub(b.lastActivity) >= acpIdleTimeout
 }
 
 func (b *acpBridge) stop() {
