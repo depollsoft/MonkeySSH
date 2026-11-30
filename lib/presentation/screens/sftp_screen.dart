@@ -615,6 +615,34 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     bool showRefreshProgress = true,
   }) async {
     final request = requestGeneration ?? ++_directoryRequest;
+    // Every path, including a reconnect started here, ends by clearing the
+    // refresh bar if this is still the latest request.
+    try {
+      return await _loadDirectoryForRequest(
+        path,
+        request: request,
+        nextHistory: nextHistory,
+        rethrowTimeout: rethrowTimeout,
+        showError: showError,
+        allowReconnect: allowReconnect,
+        showRefreshProgress: showRefreshProgress,
+      );
+    } finally {
+      if (mounted && request == _directoryRequest && _isRefreshingInPlace) {
+        setState(() => _isRefreshingInPlace = false);
+      }
+    }
+  }
+
+  Future<bool> _loadDirectoryForRequest(
+    String path, {
+    required int request,
+    required List<String>? nextHistory,
+    required bool rethrowTimeout,
+    required bool showError,
+    required bool allowReconnect,
+    required bool showRefreshProgress,
+  }) async {
     if (_sftp == null) {
       return _reconnectSftpAndLoadDirectory(
         path,
@@ -677,9 +705,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       if (rethrowTimeout && e is TimeoutException) {
         rethrow;
       }
-      // Awaited so the finally below keeps the refresh bar up through a
-      // reconnect, not only the failed listing.
-      return await _handleLoadDirectoryFailure(
+      return _handleLoadDirectoryFailure(
         e,
         path,
         request: request,
@@ -688,10 +714,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         allowReconnect: allowReconnect,
         showRefreshProgress: showRefreshProgress,
       );
-    } finally {
-      if (mounted && request == _directoryRequest && _isRefreshingInPlace) {
-        setState(() => _isRefreshingInPlace = false);
-      }
     }
   }
 

@@ -88,6 +88,11 @@ class TmuxWindowLoader {
   Timer? _retryTimer;
   List<TmuxWindowSnapshotEvent>? _snapshotsDuringFetch;
 
+  /// Whether the result most recently passed to `onChanged` is a list the
+  /// server returned, rather than earlier rows kept over an empty reply.
+  bool get lastResultAuthoritative => _lastResultAuthoritative;
+  bool _lastResultAuthoritative = false;
+
   void _resetRecovery() {
     _retryTimer?.cancel();
     _retryTimer = null;
@@ -182,6 +187,7 @@ class TmuxWindowLoader {
       }
       final shouldRecover =
           !(_currentWindows()?.isNotEmpty ?? false) && _retryAttempts >= 1;
+      _lastResultAuthoritative = error == null && (!isEmpty || acceptEmpty);
       _onChanged(windows, error, shouldRecover: shouldRecover);
       if (_disposed || generation != _generation || acceptEmpty) return;
       if ((isEmpty || error != null) && !(_retryTimer?.isActive ?? false)) {
@@ -1136,7 +1142,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
             : null;
         _isLoadingWindows = false;
       } else {
-        if (windows != null) _markSeedConfirmed();
+        if (_windowLoader.lastResultAuthoritative) _markSeedConfirmed();
         _windows = windows;
         _error = windows == null && shouldRecover
             ? '$_muxLabel did not return any windows yet. Retrying...'
