@@ -1289,23 +1289,45 @@ class AcpSessionManager {
   }, supersedes: AcpBridgeKey(host: AcpHostKey(hostId), bridgeId: bridgeId));
 
   /// Closes the ACP session on the agent (when supported) and stops the bridge.
-  Future<void> closeSession(AcpSessionKey key) => _serialize(() async {
-    final controller = _controllers[key.value];
-    if (controller == null) return;
-    await controller.closeRemoteSession();
-    await _stopAll([key]);
-  }, adopts: key.bridge);
+  Future<void> closeSession(AcpSessionKey key) {
+    final requested = _controllers[key.value];
+    return _serialize(() async {
+      final controller = _controllers[key.value];
+      if (controller == null) {
+        _throwIfOpenFailedMeanwhile(requested);
+        return;
+      }
+      await controller.closeRemoteSession();
+      await _stopAll([key]);
+    }, adopts: key.bridge);
+  }
 
   /// Deletes the stored ACP session (when supported), stops the bridge, and
   /// removes the recent-session reference.
-  Future<void> deleteSession(AcpSessionKey key) => _serialize(() async {
-    final controller = _controllers[key.value];
-    if (controller != null) {
-      await controller.deleteRemoteSession();
-    }
-    await _stopAll([key]);
-    await _recentSessions.remove(key);
-  }, adopts: key.bridge);
+  Future<void> deleteSession(AcpSessionKey key) {
+    final requested = _controllers[key.value];
+    return _serialize(() async {
+      final controller = _controllers[key.value];
+      if (controller != null) {
+        await controller.deleteRemoteSession();
+      } else {
+        _throwIfOpenFailedMeanwhile(requested);
+      }
+      await _stopAll([key]);
+      await _recentSessions.remove(key);
+    }, adopts: key.bridge);
+  }
+
+  /// A session still opening when a close or delete was asked for is dropped
+  /// if that open fails. Its agent then can't be reached and its bridge isn't
+  /// tracked, so the request fails rather than report a success it didn't
+  /// have.
+  void _throwIfOpenFailedMeanwhile(_SessionController? requested) {
+    if (requested == null) return;
+    throw const AcpConnectionClosedException(
+      'The session closed before the request ran',
+    );
+  }
 
   /// Forks [key] into a new ACP session on the same bridge, when supported.
   ///

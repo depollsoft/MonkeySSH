@@ -3016,6 +3016,53 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(restored.state.byKeyValue(first.value), isNull);
         });
 
+        test('closing or deleting a window whose first background load '
+            'fails reports the failure', () async {
+          isPro = true;
+          for (final delete in [false, true]) {
+            final loadGate = Completer<void>();
+            addTearDown(() {
+              if (!loadGate.isCompleted) loadGate.complete();
+            });
+            final custom = _FakeConnector(
+              serverFactory: (_, bridgeId) => _FakeAcpServer(
+                loadResponseGate: bridgeId == 'bridge-1'
+                    ? loadGate.future
+                    : null,
+                loadErrorMessage: bridgeId == 'bridge-1'
+                    ? 'No such session'
+                    : null,
+              ),
+            );
+            final original = buildManagerWith(custom);
+            final first = await start(original);
+            await original.dispose();
+            final restored = buildManagerWith(custom);
+            final background = reconnect(restored, first, background: true);
+            await _pump();
+            expect(restored.state.byKeyValue(first.value), isNotNull);
+
+            // The request waits for the load, which then fails and drops the
+            // session, so nothing can reach the agent.
+            final request = delete
+                ? restored.deleteSession(first)
+                : restored.closeSession(first);
+            final outcome = expectLater(
+              request,
+              throwsA(isA<AcpConnectionClosedException>()),
+            );
+            loadGate.complete();
+            expect(await background, isA<AcpSessionLaunchFailed>());
+            await outcome;
+            expect(custom.stoppedBridges, isEmpty);
+            final recents = await restored.loadRecentSessions();
+            expect(
+              recents.map((recent) => recent.acpSessionId),
+              contains(first.acpSessionId),
+            );
+          }
+        });
+
         test('a background reconnect leaves a session the user detached '
             'alone', () async {
           isPro = true;
