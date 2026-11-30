@@ -125,6 +125,7 @@ class _PromptRecordingManager extends FakeAcpSessionManager {
     bool autoApprovePermissions = false,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     await startGate?.future;
     return super.startNewSession(
@@ -138,6 +139,7 @@ class _PromptRecordingManager extends FakeAcpSessionManager {
       autoApprovePermissions: autoApprovePermissions,
       replace: replace,
       workspace: workspace,
+      onSessionPublished: onSessionPublished,
     );
   }
 }

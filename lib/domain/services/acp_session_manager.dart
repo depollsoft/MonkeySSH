@@ -204,6 +204,13 @@ class AcpSessionManager {
       <String, _SessionController>{};
   final Map<String, _BridgeAttachment> _attachments =
       <String, _BridgeAttachment>{};
+
+  // Provisional keys a session was published under during setup, mapped to
+  // the key that replaced them. A view or composer still holding the old key
+  // for a moment reaches the same session. Bounded: only recent setups.
+  final LinkedHashMap<String, String> _successorKeyValues =
+      LinkedHashMap<String, String>();
+  static const _maxSuccessorKeys = 32;
   final StreamController<AcpSessionManagerState> _stateController =
       StreamController<AcpSessionManagerState>.broadcast();
 
@@ -243,6 +250,14 @@ class AcpSessionManager {
   ///
   /// [workspace] selects MCP servers and additional directories; when it is
   /// `null` (or its server list is), the default MCP servers are attached.
+  ///
+  /// [onSessionPublished] is called as soon as the bridge, and with it its
+  /// MonkeyMux window, exists, with the key the session is tracked under
+  /// while the agent initializes. That key has an empty
+  /// [AcpSessionKey.acpSessionId], since the agent names the session only
+  /// when `session/new` answers. Prompts sent to it wait in the session's
+  /// queue and run once it is ready. The launch result carries the final key,
+  /// and the provisional one keeps resolving to it.
   Future<AcpSessionLaunchResult> startNewSession({
     required int hostId,
     required String providerId,
@@ -254,6 +269,7 @@ class AcpSessionManager {
     bool autoApprovePermissions = false,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
   }) => _launchProviderSession(
     hostId: hostId,
     providerId: providerId,
@@ -265,6 +281,7 @@ class AcpSessionManager {
     autoApprovePermissions: autoApprovePermissions,
     replace: replace,
     workspace: workspace,
+    onSessionPublished: onSessionPublished,
   );
 
   /// Starts a fresh provider bridge and loads/resumes [acpSessionId].
@@ -272,6 +289,9 @@ class AcpSessionManager {
   /// This is used for sessions discovered from an agent's own CLI history,
   /// where the ACP session ID is known but no persistent MonkeyMux bridge has
   /// been created yet. Concurrency and install behavior match [startNewSession].
+  ///
+  /// [onSessionPublished] is called once the bridge exists, with the key the
+  /// session is tracked under while its history loads.
   Future<AcpSessionLaunchResult> resumeProviderSession({
     required int hostId,
     required String providerId,
@@ -284,6 +304,7 @@ class AcpSessionManager {
     bool autoApprovePermissions = false,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
   }) => _launchProviderSession(
     hostId: hostId,
     providerId: providerId,
@@ -296,6 +317,7 @@ class AcpSessionManager {
     replace: replace,
     existingSessionId: acpSessionId,
     workspace: workspace,
+    onSessionPublished: onSessionPublished,
   );
 
   Future<AcpSessionLaunchResult> _launchProviderSession({
@@ -310,6 +332,7 @@ class AcpSessionManager {
     String? providerLabelOverride,
     String? existingSessionId,
     AcpSessionWorkspaceOptions? workspace,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
   }) => _serialize(() async {
     _telemetry.featureOpened();
     final launch = await _resolveLaunch(
@@ -363,6 +386,7 @@ class AcpSessionManager {
       existingSessionId: existingSessionId,
       autoApprovePermissions: autoApprovePermissions,
       workspace: resolvedWorkspace.value!,
+      onSessionPublished: onSessionPublished,
     );
   });
 
@@ -699,6 +723,8 @@ class AcpSessionManager {
   Future<void> selectSession(AcpSessionKey key) async {
     if (!_controllers.containsKey(key.value)) return;
     _select(key.value);
+    // A new session still being set up has no id to come back to.
+    if (key.acpSessionId.isEmpty) return;
     await _recentSessions.setLastSelected(key);
   }
 
@@ -738,7 +764,7 @@ class AcpSessionManager {
   Future<AcpSteeringOutcome?> steerQueuedPrompt(
     AcpSessionKey key,
     String localMessageId,
-  ) async => _controllers[key.value]?.steerQueuedPrompt(localMessageId);
+  ) async => _controllerFor(key)?.steerQueuedPrompt(localMessageId);
 
   /// Cancels the active prompt turn for [key].
   Future<void> cancelPrompt(AcpSessionKey key) =>
@@ -779,7 +805,7 @@ class AcpSessionManager {
 
   /// Current working directory of a child, including inherited parent patches.
   String? childWorkingDirectory(AcpSessionKey key, String child) {
-    final controller = _controllers[key.value];
+    final controller = _controllerFor(key);
     if (controller == null) return null;
     var id = child;
     while (id != key.acpSessionId) {
@@ -793,11 +819,11 @@ class AcpSessionManager {
 
   /// Signals changes to the live terminal list on this session's attachment.
   Listenable? terminalActivity(AcpSessionKey key) =>
-      _controllers[key.value]?.attachment.capabilityService?.terminalActivity;
+      _controllerFor(key)?.attachment.capabilityService?.terminalActivity;
 
   /// Only terminals owned by this conversation or an admitted descendant.
   Iterable<AcpRunningTerminal> runningTerminals(AcpSessionKey key) {
-    final controller = _controllers[key.value];
+    final controller = _controllerFor(key);
     final terminals =
         controller?.attachment.capabilityService?.runningTerminals;
     if (controller == null || terminals == null) return const [];
@@ -816,7 +842,7 @@ class AcpSessionManager {
     String terminalId, {
     String? childSessionId,
   }) {
-    final controller = _controllers[key.value];
+    final controller = _controllerFor(key);
     if (childSessionId != null &&
         controller?._childParents.containsKey(childSessionId) != true) {
       return _unknownTerminalDisplay;
@@ -831,7 +857,7 @@ class AcpSessionManager {
 
   /// Dismisses the notice the user saw, even if another arrives during a tap.
   void dismissNotice(AcpSessionKey key, AcpNoticeUpdate notice) {
-    final controller = _controllers[key.value];
+    final controller = _controllerFor(key);
     if (controller != null && identical(controller.state.notice, notice)) {
       controller._update((s) => s.copyWith(clearNotice: true));
     }
@@ -915,7 +941,7 @@ class AcpSessionManager {
     List<AcpContentBlock> blocks, {
     String? title,
   }) {
-    final controller = _controllers[key.value];
+    final controller = _controllerFor(key);
     if (controller == null) return;
     controller.updateMcpUiModelContext(appId, blocks, title: title);
   }
@@ -923,15 +949,14 @@ class AcpSessionManager {
   /// Clears stored MCP UI model context for [appId] (or all apps when [appId]
   /// is omitted) on [key].
   void clearMcpUiModelContext(AcpSessionKey key, [String? appId]) {
-    final controller = _controllers[key.value];
+    final controller = _controllerFor(key);
     if (controller == null) return;
     controller.clearMcpUiModelContext(appId);
   }
 
   /// Returns active bounded MCP UI model-context entries stored for [key].
   List<McpUiModelContext> mcpUiModelContexts(AcpSessionKey key) =>
-      _controllers[key.value]?.mcpUiModelContexts ??
-      const <McpUiModelContext>[];
+      _controllerFor(key)?.mcpUiModelContexts ?? const <McpUiModelContext>[];
 
   /// Returns all active MCP UI model-context blocks for [key], stamped with
   /// `AcpAnnotations(audience: ['assistant'])` so they can be prepended to the
@@ -1026,7 +1051,7 @@ class AcpSessionManager {
     AcpAuthMethod method, {
     AcpRequestCancellation? cancellation,
   }) async {
-    final controller = _controllers[key.value];
+    final controller = _controllerFor(key);
     if (controller == null) return _untrackedSessionError;
     final error = await controller.authenticateWithMethod(
       method,
@@ -1043,7 +1068,7 @@ class AcpSessionManager {
   AcpTerminalAuthLaunch? terminalAuthenticationLaunch(
     AcpSessionKey key,
     AcpAuthMethod method,
-  ) => _controllers[key.value]?.terminalAuthLaunch(method);
+  ) => _controllerFor(key)?.terminalAuthLaunch(method);
 
   /// Stops [key]'s remote bridge when no live session here uses it, so the
   /// next reconnect starts a fresh agent process.
@@ -1140,7 +1165,7 @@ class AcpSessionManager {
   /// in again, and active-session requests may fail with authentication
   /// errors that surface the sign-in action. Never throws.
   Future<AcpSessionError?> logout(AcpSessionKey key) async {
-    final controller = _controllers[key.value];
+    final controller = _controllerFor(key);
     if (controller == null) return _untrackedSessionError;
     return controller.logout();
   }
@@ -1151,7 +1176,7 @@ class AcpSessionManager {
 
   /// Explicitly stops the remote bridge for [key] and releases resources.
   Future<void> stopSession(AcpSessionKey key) =>
-      _serialize(() => _stopAll([key]));
+      _serialize(() => _stopAll([_currentKey(key)]));
 
   /// Releases every local session owned by a MonkeyMux window that is about to
   /// be closed. The mux close command owns remote bridge termination; tearing
@@ -1174,10 +1199,10 @@ class AcpSessionManager {
 
   /// Closes the ACP session on the agent (when supported) and stops the bridge.
   Future<void> closeSession(AcpSessionKey key) => _serialize(() async {
-    final controller = _controllers[key.value];
+    final controller = _controllerFor(key);
     if (controller == null) return;
     await controller.closeRemoteSession();
-    await _stopAll([key]);
+    await _stopAll([controller.state.key]);
   });
 
   /// Deletes the stored ACP session (when supported), stops the bridge, and
@@ -1232,7 +1257,7 @@ class AcpSessionManager {
     String? cwd,
     Duration timeout = const Duration(seconds: 8),
   }) async {
-    final controller = _controllers[key.value];
+    final controller = _controllerFor(key);
     if (controller == null || !controller.state.isLive) {
       throw StateError('Session is not attached.');
     }
@@ -1501,6 +1526,7 @@ class AcpSessionManager {
     required bool autoApprovePermissions,
     required _ResolvedWorkspace workspace,
     AcpAuthenticationChooser? chooseAuthentication,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     final startedAt = _clock();
     final sessionId =
@@ -1553,6 +1579,7 @@ class AcpSessionManager {
       bridgeStartedAt: startedAt,
       autoApprovePermissions: autoApprovePermissions,
       workspace: workspace,
+      onSessionPublished: onSessionPublished,
     );
   }
 
@@ -1573,6 +1600,7 @@ class AcpSessionManager {
     bool takeOver = false,
     _SessionController? replacing,
     bool loadStoredSession = false,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     final bridgeKey = AcpBridgeKey(
       host: AcpHostKey(hostId),
@@ -1682,12 +1710,15 @@ class AcpSessionManager {
         liveBridge: liveBridge,
         chooseAuthentication: chooseAuthentication,
       );
-      if (existingSessionId != null && replacing == null) {
-        // The reconnect identity is already stable. Publish its connecting
-        // state before session/load replays history so the real conversation
-        // shell can replace the terminal immediately while history rebuilds
-        // atomically off-screen from its final tail. A frozen view being
-        // replaced keeps showing its transcript until the attach is ready.
+      if ((existingSessionId != null || onSessionPublished != null) &&
+          replacing == null) {
+        // Publish the connecting state before setup finishes so the real
+        // conversation shell can replace the terminal immediately. A
+        // reconnect's identity is already stable, and its history rebuilds
+        // atomically off-screen from its final tail. A new session is tracked
+        // under a key without a session id until session/new names it; its
+        // composer queues prompts meanwhile. A frozen view being replaced
+        // keeps showing its transcript until the attach is ready.
         provisionalKeyValue = controller.state.key.value;
         controller._commitPublishedState();
         _controllers[provisionalKeyValue] = controller;
@@ -1696,14 +1727,23 @@ class AcpSessionManager {
         } else {
           _emit();
         }
+        if (onSessionPublished != null) {
+          try {
+            onSessionPublished(controller.state.key);
+          } on Object catch (error, stackTrace) {
+            // A failing listener must not take the launch down with it.
+            Zone.current.handleUncaughtError(error, stackTrace);
+          }
+        }
       }
       final key = await openFuture;
       if (_disposed) throw const AcpConnectionClosedException();
       final previousPublishedKey = provisionalKeyValue;
-      if (previousPublishedKey != null &&
-          previousPublishedKey != key.value &&
-          identical(_controllers[previousPublishedKey], controller)) {
-        _controllers.remove(previousPublishedKey);
+      if (previousPublishedKey != null && previousPublishedKey != key.value) {
+        _recordSuccessor(previousPublishedKey, key.value);
+        if (identical(_controllers[previousPublishedKey], controller)) {
+          _controllers.remove(previousPublishedKey);
+        }
       }
       if (replacing != null) {
         final replacedKeyValue = replacing.state.key.value;
@@ -2216,11 +2256,34 @@ class AcpSessionManager {
   }
 
   _SessionController _requireController(AcpSessionKey key) {
-    final controller = _controllers[key.value];
+    final controller = _controllerFor(key);
     if (controller == null) {
       throw StateError('No ACP session for the requested key.');
     }
     return controller;
+  }
+
+  /// The controller tracked under [key], or under the key it was replaced
+  /// by once its setup named the session.
+  _SessionController? _controllerFor(AcpSessionKey key) {
+    final direct = _controllers[key.value];
+    if (direct != null) return direct;
+    final successor = _successorKeyValues[key.value];
+    return successor == null ? null : _controllers[successor];
+  }
+
+  /// The key [key]'s session is tracked under now: itself, or the key that
+  /// replaced it.
+  AcpSessionKey _currentKey(AcpSessionKey key) =>
+      _controllerFor(key)?.state.key ?? key;
+
+  void _recordSuccessor(String previous, String next) {
+    _successorKeyValues
+      ..remove(previous)
+      ..[previous] = next;
+    while (_successorKeyValues.length > _maxSuccessorKeys) {
+      _successorKeyValues.remove(_successorKeyValues.keys.first);
+    }
   }
 
   void _select(String? keyValue) {

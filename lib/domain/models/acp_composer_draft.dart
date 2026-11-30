@@ -19,6 +19,8 @@ const int kAcpSavedComposerDraftVersion = 2;
 ///
 /// The remote bridge is left out on purpose: a resumed session can come back
 /// on a new bridge with the same ACP session id, and its draft follows it.
+/// A new session still being set up has no id yet, so its draft is kept per
+/// bridge until the session is named and the draft moves to that id.
 @immutable
 final class AcpComposerDraftIdentity {
   /// Creates a draft identity from raw identifiers.
@@ -33,8 +35,12 @@ final class AcpComposerDraftIdentity {
       AcpComposerDraftIdentity(
         hostId: key.hostId,
         providerId: key.providerId,
-        acpSessionId: key.acpSessionId,
+        acpSessionId: key.acpSessionId.isEmpty
+            ? '$_pendingSessionPrefix${key.bridgeId}'
+            : key.acpSessionId,
       );
+
+  static const _pendingSessionPrefix = 'pending-bridge:';
 
   /// Saved host identifier.
   final int hostId;

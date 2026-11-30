@@ -2,6 +2,7 @@
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
@@ -96,6 +97,13 @@ class FakeAcpSessionManager extends AcpSessionManager {
   final List<String> deleted = <String>[];
   final List<String> selected = <String>[];
   final List<({int hostId, String providerId, String cwd})> starts = [];
+
+  /// Published by [startNewSession] as soon as it starts, as the manager does
+  /// once the bridge exists, before the launch completes.
+  AcpSessionState? startSetupState;
+
+  /// Holds [startNewSession] after it published [startSetupState].
+  Completer<void>? startSetupGate;
   final List<AcpLaunchCommand?> startLaunchOverrides = <AcpLaunchCommand?>[];
   final List<bool> startAutoApprovePermissions = <bool>[];
   final List<AcpSessionWorkspaceOptions?> startWorkspaces =
@@ -164,6 +172,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
 
   /// Prompts sent with [prompt], in call order.
   final List<List<AcpContentBlock>> sentPrompts = <List<AcpContentBlock>>[];
+
+  /// The key each of [sentPrompts] was sent to.
+  final List<AcpSessionKey> sentPromptKeys = <AcpSessionKey>[];
 
   /// When set, [prompt] fails with this error.
   Object? promptError;
@@ -396,6 +407,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     bool autoApprovePermissions = false,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     starts.add((hostId: hostId, providerId: providerId, cwd: cwd));
     startLaunchOverrides.add(launchCommandOverride);
@@ -403,6 +415,13 @@ class FakeAcpSessionManager extends AcpSessionManager {
     startWorkspaces.add(workspace);
     startChoosers.add(chooseAuthentication);
     await _askChooser(chooseAuthentication);
+    final setup = startSetupState;
+    if (setup != null) {
+      // The bridge exists: the session is tracked while the agent sets it up.
+      emit(AcpSessionManagerState(sessions: [..._current.sessions, setup]));
+      onSessionPublished?.call(setup.key);
+      await startSetupGate?.future;
+    }
     return startNewSessionResults.isNotEmpty
         ? startNewSessionResults.removeAt(0)
         : startNewSessionResult;
@@ -471,6 +490,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     List<AcpContentBlock> content,
   ) async {
     sentPrompts.add(List<AcpContentBlock>.of(content));
+    sentPromptKeys.add(key);
     final error = promptError;
     if (error != null) {
       // ignore: only_throw_errors

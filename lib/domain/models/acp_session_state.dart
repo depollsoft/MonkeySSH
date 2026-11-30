@@ -527,6 +527,20 @@ final class AcpSessionState {
         AcpConnectionStatus.closed => false,
       };
 
+  /// Whether this is a new session the agent is still setting up, so a prompt
+  /// sent now waits in the session's queue and runs once it is ready.
+  ///
+  /// Such a session has no ACP session id until `session/new` answers.
+  bool get queuesPromptsDuringSetup =>
+      attached &&
+      key.acpSessionId.isEmpty &&
+      switch (status) {
+        AcpConnectionStatus.idle ||
+        AcpConnectionStatus.connecting ||
+        AcpConnectionStatus.initializing => true,
+        _ => false,
+      };
+
   /// The device holding this session's input while this view is read-only,
   /// or null when this device can send.
   MonkeyMuxAcpRemoteWriter? get remoteWriter =>

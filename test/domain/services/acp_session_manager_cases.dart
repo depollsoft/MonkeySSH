@@ -175,6 +175,9 @@ class _FakeAcpServer implements AcpTransport {
   final List<String> methods = <String>[];
   final List<String> newSessionCwds = <String>[];
   final List<String> cancelledSessions = <String>[];
+
+  /// `sessionId` of each `session/prompt` request, in order.
+  final List<Object?> promptSessionIds = <Object?>[];
   final Map<Object, Object?> permissionResponses = <Object, Object?>{};
   final Queue<Object> _heldPromptIds = Queue<Object>();
   bool holdPrompts = false;
@@ -359,6 +362,7 @@ class _FakeAcpServer implements AcpTransport {
         );
       case 'session/prompt':
         promptInputs.add((message['params']! as Map)['prompt']);
+        promptSessionIds.add((message['params']! as Map)['sessionId']);
         if (promptRequiresAuthentication && !authenticated) {
           _replyError(id, -32000, 'Authentication required');
         } else if (promptErrorMessage != null) {
@@ -834,6 +838,129 @@ void registerDomainServicesAcpSessionManagerTests() {
       expect(state.isLive, isTrue);
       expect(connector.startedBridges, hasLength(1));
       expect(manager.state.selectedKey, key.value);
+    });
+
+    group('a new session published while the agent sets it up', () {
+      late Completer<void> newSessionGate;
+      late _FakeConnector gatedConnector;
+      late AcpSessionManager gatedManager;
+      late List<AcpSessionKey> published;
+
+      void build({bool failNewSession = false}) {
+        newSessionGate = Completer<void>();
+        gatedConnector = _FakeConnector(
+          serverFactory: (_, _) => _FakeAcpServer(
+            newResponseGate: newSessionGate.future,
+            failNewSession: failNewSession,
+          ),
+        );
+        gatedManager = buildManagerWith(gatedConnector);
+        published = <AcpSessionKey>[];
+      }
+
+      Future<Future<AcpSessionLaunchResult>> launchUntilPublished() async {
+        final launching = gatedManager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/repo',
+          onSessionPublished: published.add,
+        );
+        for (var turn = 0; turn < 100 && published.isEmpty; turn++) {
+          await _pump();
+        }
+        return launching;
+      }
+
+      test('is tracked under a key without an id as soon as the bridge '
+          'exists, and queues a prompt until session/new answers', () async {
+        build();
+        final launching = await launchUntilPublished();
+
+        final provisional = published.single;
+        expect(provisional.acpSessionId, isEmpty);
+        expect(provisional.bridgeId, gatedConnector.startedBridges.single);
+        final setup = gatedManager.state.byKeyValue(provisional.value)!;
+        expect(setup.queuesPromptsDuringSetup, isTrue);
+        expect(setup.isLive, isTrue);
+        expect(gatedManager.state.selectedKey, provisional.value);
+
+        final prompt = gatedManager.prompt(provisional, const [
+          AcpTextContent('start on this'),
+        ]);
+        await _pump();
+        final server = gatedConnector.servers[provisional.bridgeId]!;
+        expect(server.methods, isNot(contains('session/prompt')));
+        expect(
+          gatedManager.state
+              .byKeyValue(provisional.value)!
+              .timeline
+              .queuedPrompts,
+          hasLength(1),
+        );
+
+        newSessionGate.complete();
+        final result = await launching;
+        expect(result, isA<AcpSessionLaunchStarted>());
+        final key = (result as AcpSessionLaunchStarted).key;
+        expect(key.bridgeId, provisional.bridgeId);
+        expect(key.acpSessionId, isNotEmpty);
+
+        expect((await prompt).stopReason, AcpStopReason.endTurn);
+        expect(server.promptSessionIds, [key.acpSessionId]);
+        final ready = gatedManager.state.byKeyValue(key.value)!;
+        expect(ready.status, AcpConnectionStatus.ready);
+        expect(ready.queuesPromptsDuringSetup, isFalse);
+        expect(gatedManager.state.byKeyValue(provisional.value), isNull);
+        expect(gatedManager.state.selectedKey, key.value);
+      });
+
+      test('keeps the setup key reaching the named session', () async {
+        build();
+        final launching = await launchUntilPublished();
+        newSessionGate.complete();
+        final key = ((await launching) as AcpSessionLaunchStarted).key;
+        final provisional = published.single;
+
+        // A composer still holding the setup key for a moment sends to the
+        // same session.
+        await gatedManager.prompt(provisional, const [AcpTextContent('late')]);
+        final server = gatedConnector.servers[key.bridgeId]!;
+        expect(server.promptSessionIds, [key.acpSessionId]);
+
+        await gatedManager.stopSession(provisional);
+        expect(gatedManager.state.byKeyValue(key.value), isNull);
+        expect(gatedConnector.stoppedBridges, [key.bridgeId]);
+      });
+
+      test('returns a queued prompt unsent when setup fails', () async {
+        build(failNewSession: true);
+        final launching = await launchUntilPublished();
+        final provisional = published.single;
+        final prompt = gatedManager.prompt(provisional, const [
+          AcpTextContent('never runs'),
+        ]);
+        final rejected = expectLater(
+          prompt,
+          throwsA(isA<AcpPromptNotSentException>()),
+        );
+
+        newSessionGate.complete();
+        expect(await launching, isA<AcpSessionLaunchFailed>());
+        await rejected;
+        expect(gatedManager.state.sessions, isEmpty);
+        expect(gatedConnector.stoppedBridges, [provisional.bridgeId]);
+        final server = gatedConnector.servers[provisional.bridgeId]!;
+        expect(server.methods, isNot(contains('session/prompt')));
+      });
+
+      test('does not remember the setup key as the last selection', () async {
+        build();
+        final launching = await launchUntilPublished();
+        await gatedManager.selectSession(published.single);
+        expect(await recentSessions.getLastSelected(), isNull);
+        newSessionGate.complete();
+        await launching;
+      });
     });
 
     test('toggles native YOLO for one live session at runtime', () async {

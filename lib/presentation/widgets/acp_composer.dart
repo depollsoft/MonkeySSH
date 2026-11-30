@@ -1100,6 +1100,8 @@ class _AcpComposerState extends State<AcpComposer>
                                     activity: _controller.activity,
                                     canSend: _controller.canSend,
                                     canCancel: _controller.canCancel,
+                                    queuesUntilReady:
+                                        _controller.queuesUntilReady,
                                     onSend: _handlePrimaryAction,
                                     onStop: _stopActiveTurn,
                                   ),
@@ -1496,6 +1498,7 @@ class _PrimaryActionButton extends StatelessWidget {
     required this.activity,
     required this.canSend,
     required this.canCancel,
+    required this.queuesUntilReady,
     required this.onSend,
     required this.onStop,
   });
@@ -1503,6 +1506,9 @@ class _PrimaryActionButton extends StatelessWidget {
   final AcpComposerActivity activity;
   final bool canSend;
   final bool canCancel;
+
+  /// Whether a message sent now waits for the agent to finish starting.
+  final bool queuesUntilReady;
   final VoidCallback onSend;
   final VoidCallback onStop;
 
@@ -1515,7 +1521,7 @@ class _PrimaryActionButton extends StatelessWidget {
     final enabled = stopping ? canCancel : canSend;
     final label = stopping
         ? 'Stop active turn'
-        : (queueing ? 'Queue message' : 'Send');
+        : (queueing || queuesUntilReady ? 'Queue message' : 'Send');
     return Semantics(
       button: true,
       enabled: enabled,

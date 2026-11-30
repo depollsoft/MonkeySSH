@@ -70,6 +70,7 @@ Widget _wrap(
   AcpChatScrollState? initialScrollState,
   AcpChatScrollChanged? onScrollChanged,
   ValueChanged<AcpSessionKey>? onSessionChanged,
+  VoidCallback? onExitEmbedded,
   SftpClient? sftpClient,
   AcpChatAttachmentActionsBuilder? attachmentActionsBuilder,
   EdgeInsets mediaPadding = EdgeInsets.zero,
@@ -109,6 +110,7 @@ Widget _wrap(
     initialScrollState: initialScrollState,
     onScrollChanged: onScrollChanged,
     onSessionChanged: onSessionChanged,
+    onExitEmbedded: onExitEmbedded,
   );
   // An embedded chat leaves the keyboard to the terminal screen, whose
   // Scaffold shrinks the chat above it.
@@ -275,6 +277,101 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  group('a new session still being set up', () {
+    final setupKey = fakeAcpKey(acpSessionId: '');
+    final namedKey = fakeAcpKey(acpSessionId: 'session-9');
+
+    // The setup banner animates until the agent is ready.
+    Future<void> pumpSetup(WidgetTester tester) async {
+      for (var frame = 0; frame < 5; frame++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+    }
+
+    Finder composerField() => find.descendant(
+      of: find.byType(AcpComposer),
+      matching: find.byType(EditableText),
+    );
+
+    testWidgets('queues a prompt and keeps the composer when setup names '
+        'the session', (tester) async {
+      final manager = FakeAcpSessionManager(
+        sessions: [
+          fakeAcpSession(
+            key: setupKey,
+            status: AcpConnectionStatus.initializing,
+          ),
+        ],
+      );
+      addTearDown(manager.dispose);
+      final changed = <AcpSessionKey>[];
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          routeKey: setupKey,
+          embedded: true,
+          connectOnMount: false,
+          onSessionChanged: changed.add,
+        ),
+      );
+      await pumpSetup(tester);
+
+      expect(find.text('initializing native chat'), findsOneWidget);
+      await tester.enterText(composerField(), 'start on this');
+      await tester.pump();
+      await tester.tap(findTooltip('Queue message'));
+      await pumpSetup(tester);
+      expect(
+        (manager.sentPrompts.single.single as AcpTextContent).text,
+        'start on this',
+      );
+      expect(manager.sentPromptKeys.single, setupKey);
+
+      await tester.enterText(composerField(), 'still typing');
+      await tester.pump();
+      final editing = tester.state<EditableTextState>(composerField());
+      manager.emit(
+        AcpSessionManagerState(sessions: [fakeAcpSession(key: namedKey)]),
+      );
+      await pumpSetup(tester);
+
+      expect(changed, [namedKey]);
+      // The same field: what was typed, the caret and the keyboard stay.
+      expect(tester.state<EditableTextState>(composerField()), same(editing));
+      expect(find.text('still typing'), findsOneWidget);
+      expect(find.text('initializing native chat'), findsNothing);
+      await tester.tap(findTooltip('Send'));
+      await pumpSetup(tester);
+      expect(manager.sentPromptKeys.last, namedKey);
+    });
+
+    testWidgets('returns to the terminal when setup ends without a session', (
+      tester,
+    ) async {
+      final manager = FakeAcpSessionManager(
+        sessions: [
+          fakeAcpSession(key: setupKey, status: AcpConnectionStatus.connecting),
+        ],
+      );
+      addTearDown(manager.dispose);
+      var exits = 0;
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          routeKey: setupKey,
+          embedded: true,
+          connectOnMount: false,
+          onExitEmbedded: () => exits++,
+        ),
+      );
+      await pumpSetup(tester);
+
+      manager.emit(AcpSessionManagerState());
+      await pumpSetup(tester);
+      expect(exits, 1);
+    });
+  });
 
   testWidgets('trimmed live activity stays inspectable above the composer', (
     tester,

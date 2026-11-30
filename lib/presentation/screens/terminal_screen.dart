@@ -27,6 +27,7 @@ import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
 import '../../data/repositories/port_forward_repository.dart';
 import '../../data/repositories/snippet_repository.dart';
+import '../../domain/models/acp_composer_draft.dart';
 import '../../domain/models/acp_native_preview.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_recent_session.dart';
@@ -51,6 +52,7 @@ import '../../domain/models/terminal_progress.dart';
 import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/models/tmux_state.dart';
+import '../../domain/services/acp_composer_draft_store.dart';
 import '../../domain/services/acp_launch_profile_service.dart';
 import '../../domain/services/acp_notification_target.dart';
 import '../../domain/services/acp_session_manager.dart';
@@ -880,6 +882,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   // keyboard's input connection and a chat's in-flight work.
   final _terminalInputKey = GlobalKey();
   final _nativeAgentViewKeys = <String, GlobalKey>{};
+  // Bridges of new native sessions whose window the user closed while the
+  // agent was still being set up, so the launch ending is not an error.
+  final _nativeAcpBridgesClosedDuringSetup = <String>{};
   final _tmuxBarKey = GlobalKey<_TmuxExpandableBarState>();
 
   late Terminal _terminal;
@@ -8851,6 +8856,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               )
               .map((nativeSession) => nativeSession.key)
               .toList(growable: false);
+          if (closingKeys.any((key) => key.acpSessionId.isEmpty)) {
+            _nativeAcpBridgesClosedDuringSetup.add(bridgeId);
+          }
 
           // The mux close owns remote bridge termination. Keep every local
           // controller and concurrency lease until that close is confirmed so
@@ -9111,6 +9119,27 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ? workingDirectory!.trim()
         : (_workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~');
 
+    // The chat replaces the starting view as soon as the bridge, and with it
+    // the MonkeyMux window, exists. The agent then initializes behind a
+    // usable composer while this launch finishes in the background, so the
+    // navigator and the window bar stay free to switch windows.
+    AcpSessionKey? publishedKey;
+    final handedOff = Completer<void>();
+    // The starting view the chat replaces; a relaunch shows its own.
+    var startingViewGeneration = launchGeneration;
+    void handOff(AcpSessionKey key) {
+      final previous = publishedKey;
+      publishedKey = key;
+      // A relaunch after sign-in keeps what was typed into the failed chat.
+      if (previous != null) _moveNativeAcpSetupDraft(previous, key);
+      _handOffNativeAcpLaunch(
+        session,
+        key,
+        launchGeneration: startingViewGeneration,
+      );
+      if (!handedOff.isCompleted) handedOff.complete();
+    }
+
     Future<AcpSessionLaunchResult> launch({
       List<AcpSessionKey> replace = const <AcpSessionKey>[],
     }) => resumeSessionId == null
@@ -9128,6 +9157,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             ),
             autoApprovePermissions: _startClisInYoloMode,
             replace: replace,
+            onSessionPublished: handOff,
           )
         : manager.resumeProviderSession(
             hostId: session.hostId,
@@ -9151,76 +9181,237 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 : AcpSessionWorkspaceOptions(
                     additionalDirectories: additionalDirectories,
                   ),
+            onSessionPublished: handOff,
           );
 
-    var result = await runAcpLaunchWithConcurrencyResolution(
-      context,
-      ref,
-      launch: (replace) => launch(replace: replace),
-    );
-    if (!mounted || result == null) {
-      return;
-    }
-    if (result case AcpSessionLaunchFailed(
-      terminalAuthentication: final terminalSignIn?,
-    )) {
-      final signedIn = await runAcpTerminalSignIn(context, ref, terminalSignIn);
-      if (!mounted) return;
-      // The login ran out-of-band: relaunch so the agent starts fresh.
-      if (signedIn) result = await launch();
-      if (!mounted) return;
-    }
-    switch (result) {
-      case AcpSessionLaunchStarted(:final key):
-        _openNativeAcpSession(key);
-      case AcpSessionLaunchFailed(:final error):
-        // Offer the CLI sign-in only for a sign-in failure: a launch that
-        // failed for any other reason (a bad flag, a crash) is not fixed by
-        // signing in, and the offer hides the real error.
-        final authCommand =
-            error.kind == AcpSessionErrorKind.authenticationRequired
-            ? await resolveAcpTerminalAuthCommand(
-                monkeyMux: _monkeyMuxService,
-                providerId: providerId,
-                session: session,
-              )
-            : null;
+    Future<void> finishLaunch() async {
+      var result = await runAcpLaunchWithConcurrencyResolution(
+        context,
+        ref,
+        launch: (replace) => launch(replace: replace),
+      );
+      if (!mounted || result == null) {
+        return;
+      }
+      if (result case AcpSessionLaunchFailed(
+        terminalAuthentication: final terminalSignIn?,
+      )) {
+        _leaveFailedNativeAcpLaunch(publishedKey);
+        final signedIn = await runAcpTerminalSignIn(
+          context,
+          ref,
+          terminalSignIn,
+        );
         if (!mounted) return;
-        final unlocksCursorKeychain =
-            providerId == AcpBuiltinProviderIds.cursorAgent &&
-            error.kind == AcpSessionErrorKind.authenticationRequired;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(error.message),
-            action: authCommand == null
-                ? null
-                : SnackBarAction(
-                    label: unlocksCursorKeychain
-                        ? 'Unlock keychain'
-                        : 'Copy sign-in',
-                    onPressed: () {
-                      if (unlocksCursorKeychain) {
+        // The login ran out-of-band: relaunch so the agent starts fresh.
+        if (signedIn) {
+          final relaunch = _beginNativeAcpRelaunch(
+            session,
+            providerId: providerId,
+            resuming: resumeSessionId != null,
+          );
+          startingViewGeneration = relaunch;
+          try {
+            result = await launch();
+          } finally {
+            _finishNativeAcpLaunch(session, relaunch);
+          }
+        }
+        if (!mounted) return;
+      }
+      switch (result) {
+        case AcpSessionLaunchStarted(:final key):
+          final published = publishedKey;
+          if (published == null) {
+            _openNativeAcpSession(key);
+          } else {
+            _nativeAcpBridgesClosedDuringSetup.remove(published.bridgeId);
+            // Whoever switched away meanwhile stays where they are.
+            _adoptNativeAcpSessionKey(published, key);
+          }
+        case AcpSessionLaunchFailed(:final error):
+          final closedByUser =
+              publishedKey != null &&
+              _nativeAcpBridgesClosedDuringSetup.remove(publishedKey!.bridgeId);
+          _leaveFailedNativeAcpLaunch(publishedKey);
+          // Closing the window during setup ended the launch on purpose.
+          if (closedByUser) return;
+          // Offer the CLI sign-in only for a sign-in failure: a launch that
+          // failed for any other reason (a bad flag, a crash) is not fixed by
+          // signing in, and the offer hides the real error.
+          final authCommand =
+              error.kind == AcpSessionErrorKind.authenticationRequired
+              ? await resolveAcpTerminalAuthCommand(
+                  monkeyMux: _monkeyMuxService,
+                  providerId: providerId,
+                  session: session,
+                )
+              : null;
+          if (!mounted) return;
+          final unlocksCursorKeychain =
+              providerId == AcpBuiltinProviderIds.cursorAgent &&
+              error.kind == AcpSessionErrorKind.authenticationRequired;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(error.message),
+              action: authCommand == null
+                  ? null
+                  : SnackBarAction(
+                      label: unlocksCursorKeychain
+                          ? 'Unlock keychain'
+                          : 'Copy sign-in',
+                      onPressed: () {
+                        if (unlocksCursorKeychain) {
+                          unawaited(
+                            _createTmuxWindow(
+                              session,
+                              command: authCommand.argv.join(' '),
+                              name: 'Unlock keychain',
+                              workingDirectory: workingDirectory,
+                            ),
+                          );
+                          return;
+                        }
                         unawaited(
-                          _createTmuxWindow(
-                            session,
-                            command: authCommand.argv.join(' '),
-                            name: 'Unlock keychain',
-                            workingDirectory: workingDirectory,
+                          Clipboard.setData(
+                            ClipboardData(text: authCommand.argv.join(' ')),
                           ),
                         );
-                        return;
-                      }
-                      unawaited(
-                        Clipboard.setData(
-                          ClipboardData(text: authCommand.argv.join(' ')),
-                        ),
-                      );
-                    },
-                  ),
-          ),
-        );
-      case AcpSessionLaunchBlocked():
+                      },
+                    ),
+            ),
+          );
+        case AcpSessionLaunchBlocked():
+          _leaveFailedNativeAcpLaunch(publishedKey);
+      }
     }
+
+    final finishing = finishLaunch();
+    await Future.any<void>([finishing, handedOff.future]);
+    if (!handedOff.isCompleted) return;
+    // The chat is showing; whatever happens next is reported by the launch
+    // itself. Only an unexpected failure is left to log here.
+    unawaited(
+      finishing.catchError((Object error) {
+        DiagnosticsLogService.instance.warning(
+          'acp.launch',
+          'background_finish_failed',
+          fields: {
+            'connectionId': session.connectionId,
+            'errorType': error.runtimeType,
+          },
+        );
+        _leaveFailedNativeAcpLaunch(publishedKey);
+      }, test: (error) => error is Exception),
+    );
+  }
+
+  /// Shows the starting view again for a launch restarted after a terminal
+  /// sign-in, and returns its generation.
+  int _beginNativeAcpRelaunch(
+    SshSession session, {
+    required String providerId,
+    required bool resuming,
+  }) {
+    final provider = acpBuiltinProviders
+        .where((candidate) => candidate.id == providerId)
+        .firstOrNull;
+    final generation = ++_nativeAcpLaunchGeneration;
+    _beginNativeAcpLaunch(
+      session,
+      _NativeAcpLaunchState(
+        generation: generation,
+        providerId: providerId,
+        providerLabel: provider?.label ?? 'Native agent',
+        phase: _NativeAcpLaunchPhase.startingSession,
+        resuming: resuming,
+        startedAt: DateTime.now(),
+      ),
+    );
+    return generation;
+  }
+
+  /// Shows the chat of a launch whose session was just published, while the
+  /// agent initializes. With [launchGeneration], only when the launch's
+  /// starting view is still on screen: a user who moved on stays there, and
+  /// the new window waits in the window bar.
+  void _handOffNativeAcpLaunch(
+    SshSession session,
+    AcpSessionKey key, {
+    int? launchGeneration,
+  }) {
+    if (!mounted || !identical(session, _activeSession())) return;
+    if (launchGeneration != null &&
+        _nativeAcpLaunchState?.generation != launchGeneration) {
+      return;
+    }
+    DiagnosticsLogService.instance.info(
+      'acp.launch',
+      'chat_handed_off',
+      fields: {'connectionId': session.connectionId},
+    );
+    // Like a window opened from the bar: leaving it for the terminal does
+    // not reopen it when the window list next refreshes.
+    _autoOpenedNativeAcpBridgeId = key.bridgeId;
+    _openNativeAcpSession(key);
+  }
+
+  /// Moves everything kept for a chat shown under [from], a session that
+  /// was still being set up, to the key [to] its setup gave it.
+  ///
+  /// The open chat keeps its view, and with it the composer and keyboard.
+  /// A chat the user left meanwhile stays closed.
+  void _adoptNativeAcpSessionKey(AcpSessionKey from, AcpSessionKey to) {
+    if (!mounted || from == to) return;
+    final viewKey = _nativeAgentViewKeys.remove(from.value);
+    if (viewKey != null) {
+      _nativeAgentViewKeys.putIfAbsent(to.value, () => viewKey);
+    }
+    final scroll = _nativeAcpScrollStates.remove(from.value);
+    if (scroll != null) {
+      _nativeAcpScrollStates.putIfAbsent(to.value, () => scroll);
+    }
+    // A mounted chat moved its own draft when it followed the new key.
+    if (viewKey?.currentState == null) _moveNativeAcpSetupDraft(from, to);
+    if (_activeNativeAcpSessionKey == from) {
+      setState(() => _activeNativeAcpSessionKey = to);
+      _persistNativeAcpFocus(to);
+    }
+  }
+
+  /// Carries an unsent draft typed into a chat during its session's setup
+  /// over to the key that session continues under.
+  void _moveNativeAcpSetupDraft(AcpSessionKey from, AcpSessionKey to) {
+    if (!mounted) return;
+    final store = ref.read(acpComposerDraftStoreProvider);
+    final fromIdentity = AcpComposerDraftIdentity.of(from);
+    final toIdentity = AcpComposerDraftIdentity.of(to);
+    if (fromIdentity == toIdentity) return;
+    final known = store.peek(fromIdentity);
+    if (known == null || !known.writable || known.draft.isEmpty) return;
+    unawaited(store.move(fromIdentity, toIdentity, known.draft));
+  }
+
+  /// Returns to the terminal when the chat on screen belonged to a launch
+  /// that ended without a session.
+  void _leaveFailedNativeAcpLaunch(AcpSessionKey? publishedKey) {
+    if (!mounted || publishedKey == null) return;
+    if (_activeNativeAcpSessionKey == publishedKey) _showTerminalViewport();
+  }
+
+  /// Follows an embedded chat to another session: a fork, or the key a new
+  /// session's setup gave the one it shows.
+  void _handleEmbeddedNativeSessionChanged(AcpSessionKey key) {
+    final active = _activeNativeAcpSessionKey;
+    if (active != null &&
+        active.acpSessionId.isEmpty &&
+        active.hostId == key.hostId &&
+        active.providerId == key.providerId &&
+        active.bridgeId == key.bridgeId) {
+      _adoptNativeAcpSessionKey(active, key);
+      return;
+    }
+    _openNativeAcpSession(key);
   }
 
   Future<void> _openServerOwnedNativeAcpWindow(
@@ -9877,14 +10068,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       bridgeId: key.bridgeId,
       acpSessionId: key.acpSessionId,
       embedded: true,
-      connectOnMount: _nativeAcpReconnectOwnedKeyValue != key.value,
+      // A new session still being set up belongs to its launch.
+      connectOnMount:
+          _nativeAcpReconnectOwnedKeyValue != key.value &&
+          key.acpSessionId.isNotEmpty,
       composerFocusController: _nativeComposerFocusController,
       chatActions: _nativeChatActions,
       preferredFontSize: fontSize,
       preferredFontFamily: fontFamily,
       onFontSizeCommitted: _commitNativeAgentFontSize,
       onExitEmbedded: _showTerminalViewport,
-      onSessionChanged: _openNativeAcpSession,
+      onSessionChanged: _handleEmbeddedNativeSessionChanged,
       onPreviewChanged: _updateNativeAcpPreview,
       onNativePreviewChanged: _updateNativeAcpPreviewSnapshot,
       initialScrollState: _nativeAcpScrollStates[key.value],

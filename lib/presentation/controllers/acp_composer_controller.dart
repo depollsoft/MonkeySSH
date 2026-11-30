@@ -331,11 +331,21 @@ class AcpComposerController extends ChangeNotifier {
   /// Whether the session is connected and ready to accept a prompt.
   bool get isSessionReady => _session?.status == AcpConnectionStatus.ready;
 
+  /// Whether a new session is still being set up and will run what is sent
+  /// now once it is ready.
+  bool get queuesUntilReady => _session?.queuesPromptsDuringSetup ?? false;
+
   /// Whether the primary action can send or queue the current draft right now.
+  ///
+  /// While a new session is set up, a draft is queued for when it is ready.
+  /// Attachments wait until the agent has said what content it accepts,
+  /// since that decides how they are sent.
   bool get canSend =>
       _sendState == _SendState.idle &&
       hasContent &&
-      isSessionReady &&
+      (isSessionReady ||
+          (queuesUntilReady &&
+              (_attachments.isEmpty || _session!.initialization != null))) &&
       !_sendingPaused;
 
   /// Whether sending is held while the chat hands over to another session.
@@ -479,6 +489,8 @@ class AcpComposerController extends ChangeNotifier {
     return recoveryChanged ||
         commandsChanged ||
         previous?.status != session?.status ||
+        (previous?.initialization == null) !=
+            (session?.initialization == null) ||
         previous?.promptStatus != session?.promptStatus ||
         previousPrompt?.image != prompt?.image ||
         previousPrompt?.audio != prompt?.audio ||

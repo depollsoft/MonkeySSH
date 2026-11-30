@@ -341,6 +341,22 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       controller: _composer,
       store: ref.read(acpComposerDraftStoreProvider),
     )..start();
+    if (_key.acpSessionId.isEmpty) {
+      final named = _sessionIn(manager.state);
+      if (named == null) {
+        // Its setup ended without a session; there is nothing to wait for.
+        _connecting = false;
+      } else if (_isSetupSuccessor(named.key)) {
+        // Reopened under a new session's setup key after setup named it.
+        _key = named.key;
+        _composer.rebindSession(named.key, session: named);
+        if (widget.embedded) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) widget.onSessionChanged?.call(_key);
+          });
+        }
+      }
+    }
     _scroll.addListener(_onScroll);
     _search.addListener(_onSearchChanged);
     _attachChatActions(widget.chatActions);
@@ -372,6 +388,51 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       oldWidget.chatActions?.detach(this);
       _attachChatActions(widget.chatActions);
     }
+    // The shell moved this view to the key a new session's setup gave it.
+    final widgetKey = AcpSessionKey.of(
+      hostId: widget.hostId,
+      providerId: widget.providerId,
+      bridgeId: widget.bridgeId,
+      acpSessionId: widget.acpSessionId,
+    );
+    if (widgetKey != _key && _isSetupSuccessor(widgetKey)) {
+      _key = widgetKey;
+      _composer.rebindSession(
+        widgetKey,
+        session: ref
+            .read(acpSessionManagerProvider)
+            .state
+            .byKeyValue(widgetKey.value),
+      );
+    }
+  }
+
+  /// Whether [key] names the session this view was opened for while that
+  /// new session was still being set up without an id. Its bridge was
+  /// started for it alone.
+  bool _isSetupSuccessor(AcpSessionKey key) =>
+      _key.acpSessionId.isEmpty &&
+      key.acpSessionId.isNotEmpty &&
+      key.hostId == _key.hostId &&
+      key.providerId == _key.providerId &&
+      key.bridgeId == _key.bridgeId;
+
+  /// The session this view shows, found under the key its setup gave it
+  /// once a new session is named.
+  AcpSessionState? _sessionIn(AcpSessionManagerState state) =>
+      state.byKeyValue(_key.value) ??
+      (_key.acpSessionId.isEmpty
+          ? state.sessions.where((s) => _isSetupSuccessor(s.key)).firstOrNull
+          : null);
+
+  /// Moves this view, its draft and queued prompts to the key setup gave
+  /// [session], keeping the composer mounted so typing carries on.
+  void _followSetupKey(AcpSessionState session) {
+    if (!_isSetupSuccessor(session.key)) return;
+    setState(() => _key = session.key);
+    _composer.rebindSession(session.key, session: session);
+    unawaited(_ensureSftpClient());
+    if (widget.embedded) widget.onSessionChanged?.call(session.key);
   }
 
   void _attachChatActions(AcpChatActionsController? actions) => actions?.attach(
@@ -512,6 +573,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     if (existing != null && existing.isLive) {
       unawaited(manager.selectSession(_key));
       unawaited(_ensureSftpClient());
+      return;
+    }
+    // A new session still being set up belongs to its launch, and has no
+    // id to reconnect to.
+    if (_key.acpSessionId.isEmpty) {
+      setState(() => _connecting = false);
       return;
     }
     setState(() {
@@ -1336,15 +1403,33 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     }
 
     final sessionProvider = acpSessionManagerStateProvider.select(
-      (state) => state.asData?.value.byKeyValue(_key.value),
+      (state) => switch (state.asData?.value) {
+        final state? => _sessionIn(state),
+        null => null,
+      },
     );
     ref.listen<AcpSessionState?>(sessionProvider, (previousSession, session) {
+      if (session != null && session.key != _key) {
+        _followSetupKey(session);
+      }
+      if (session == null &&
+          previousSession != null &&
+          _key.acpSessionId.isEmpty) {
+        // The new session's setup failed, so there is no conversation to
+        // show; its launch reports why.
+        setState(() => _connecting = false);
+        if (widget.embedded) widget.onExitEmbedded?.call();
+      }
       _composer.updateSession(session);
       _syncClientCommands();
       if (!identical(previousSession?.timeline, session?.timeline)) {
         _scheduleAutoScroll();
       }
-      if (session != null && session.status == AcpConnectionStatus.ready) {
+      // A new session being set up takes attachments once the agent says
+      // what it accepts, so open SFTP for their uploads already.
+      if (session != null &&
+          (session.status == AcpConnectionStatus.ready ||
+              session.queuesPromptsDuringSetup)) {
         unawaited(_ensureSftpClient());
       }
     });
@@ -2640,13 +2725,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   /// Offers `/resume` once the agent is known to load stored sessions.
   void _syncClientCommands() {
-    final capabilities = ref
+    final session = ref
         .read(acpSessionManagerProvider)
         .state
-        .byKeyValue(_key.value)
-        ?.capabilities;
+        .byKeyValue(_key.value);
+    // Loading a stored session needs this one set up first.
     final canResume =
-        capabilities != null && acpAgentResumesStoredSessions(capabilities);
+        session != null &&
+        !session.queuesPromptsDuringSetup &&
+        acpAgentResumesStoredSessions(session.capabilities);
     _composer.setClientCommands(canResume ? const [_resumeCommand] : const [], (
       command,
     ) {
