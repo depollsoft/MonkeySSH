@@ -828,7 +828,7 @@ func TestAcpChildAssociationRetainsRoutingFieldsAndLiveState(t *testing.T) {
 		t.Fatalf("got %d child associations", len(b.childAssociations))
 	}
 	encoded, err := json.Marshal(b.childAssociations[0])
-	if err != nil || string(encoded) != `{"sessionId":"parent","update":{"sessionUpdate":"subagent_update","sessionId":"child","state":{"state":"running"}}}` {
+	if err != nil || string(encoded) != `{"sessionId":"parent","update":{"sessionUpdate":"subagent_update","sessionId":"child","state":{"state":"running"},"title":"private"}}` {
 		t.Fatalf("unexpected routing snapshot %s, %v", encoded, err)
 	}
 }

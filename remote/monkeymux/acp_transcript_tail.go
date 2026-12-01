@@ -38,11 +38,30 @@ type acpTranscriptState struct {
 	bytes   int
 	serial  uint64
 	loads   map[string]*acpTranscriptLoad
+	// loadOrder numbers loads as they start, so the newest of overlapping
+	// loads can own what they replay.
+	loadOrder uint64
 	// steering holds forwarded steers until the provider says whether it
 	// injected them; one it declined is sent again as a prompt.
 	steering map[string]struct{}
+	// prompts holds forwarded prompts until the provider answers them. One it
+	// rejects before any output did not run, and the client takes it back.
+	prompts map[string]*acpTranscriptPrompt
+	// echoing is the prompt whose echo the provider is streaming.
+	echoing *acpTranscriptEcho
 	// sessions interns session IDs so entries share one copy of each.
 	sessions map[string]string
+}
+
+type acpTranscriptPrompt struct {
+	sessionID string
+	output    bool
+}
+
+type acpTranscriptEcho struct {
+	requestID string
+	sessionID string
+	text      string
 }
 
 type acpTranscriptEntry struct {
@@ -58,6 +77,9 @@ type acpTranscriptEntry struct {
 	requestID string
 	prompt    bool
 	echoed    bool
+	// messageID and text identify a prompt block in the provider's echo.
+	messageID string
+	text      string
 	// chunk is the parsed form of the newest entry while deltas still merge.
 	chunk *acpTextChunk
 	// sealed stops later deltas merging in, across a load's start or end.
@@ -70,6 +92,7 @@ type acpTranscriptEntry struct {
 type acpTranscriptLoad struct {
 	id        string
 	serial    uint64
+	order     uint64
 	sessionID string
 	// newSession is a session/new, which starts an empty conversation.
 	newSession    bool
@@ -138,12 +161,32 @@ func (b *acpBridge) startTranscriptLoadLocked(id, method string, params json.Raw
 	if b.transcript.loads == nil {
 		b.transcript.loads = make(map[string]*acpTranscriptLoad)
 	}
+	b.transcript.loadOrder++
 	b.transcript.loads[id] = &acpTranscriptLoad{
 		id:         id,
 		serial:     b.transcript.serial,
+		order:      b.transcript.loadOrder,
 		sessionID:  acpSessionID(params),
 		newSession: method == "session/new",
 	}
+}
+
+// stagedLoadLocked returns the in-flight load that replayed entry, if any.
+// Until that load succeeds its entries are not the conversation.
+func (b *acpBridge) stagedLoadLocked(entry *acpTranscriptEntry) *acpTranscriptLoad {
+	if entry.load != nil && b.transcript.loads[entry.load.id] == entry.load {
+		return entry.load
+	}
+	return nil
+}
+
+// acpPromptRunError reports an error response after which the client keeps
+// its prompt even without output: a cancelled turn ran.
+func acpPromptRunError(raw json.RawMessage) bool {
+	var failure struct {
+		Code int `json:"code"`
+	}
+	return json.Unmarshal(raw, &failure) == nil && failure.Code == -32800
 }
 
 // finishTranscriptRequestLocked runs on the provider's response to a
@@ -156,6 +199,15 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 			Outcome string `json:"outcome"`
 		}
 		if !succeeded || json.Unmarshal(response.Result, &result) != nil || result.Outcome != "injected" {
+			b.forgetTranscriptRequestLocked(id)
+		}
+		return
+	}
+	if prompt, ok := b.transcript.prompts[id]; ok {
+		delete(b.transcript.prompts, id)
+		// Like the client, drop a prompt the provider rejected before it
+		// produced any output; one that ran stays above its output.
+		if !succeeded && !prompt.output && !acpPromptRunError(response.Error) {
 			b.forgetTranscriptRequestLocked(id)
 		}
 		return
@@ -174,6 +226,9 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 		})
 		return
 	}
+	// The load's session state is now current, and replaces what it staged
+	// alongside.
+	b.compactSessionStateLocked()
 	// A new conversation has a new session ID, which no earlier entry names.
 	// A load that replayed nothing leaves the earlier entries as the only
 	// copy of its conversation.
@@ -210,26 +265,43 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 	}
 	var replaying *acpTranscriptLoad
 	if b.childInLoadLocked(sessionID) {
+		// Notifications do not say which load they answer. When loads of one
+		// session overlap, the newest owns the replay: if it fails, an older
+		// one that saw nothing keeps the earlier history rather than both
+		// copies going.
 		for _, load := range b.transcript.loads {
 			if load.newSession || !b.sessionInTreeLocked(sessionID, load.sessionID) {
 				continue
 			}
-			replaying = load
-			// Session state and plans describe the session now, not its
-			// history, so a load that sends only them replayed nothing.
-			if acpConversationKind(kind) {
-				load.sawTranscript = true
+			if replaying == nil || load.order > replaying.order {
+				replaying = load
 			}
 		}
-	} else if kind == "user_message_chunk" {
-		b.matchPromptEchoLocked(sessionID)
+		// Session state and plans describe the session now, not its history,
+		// so a load that sends only them replayed nothing.
+		if replaying != nil && acpConversationKind(kind) {
+			replaying.sawTranscript = true
+		}
+	} else {
+		switch kind {
+		case "user_message_chunk":
+			b.matchPromptEchoLocked(sessionID, data)
+		case "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update":
+			for _, prompt := range b.transcript.prompts {
+				if prompt.sessionID == sessionID {
+					prompt.output = true
+				}
+			}
+		}
 	}
 	sessionID = b.transcript.internSession(sessionID)
 	if acpSessionStateKind(kind) {
-		// Only the newest of each kind of session state is current.
+		// Only the newest of each kind of session state is current. A load's
+		// state stays staged beside the committed one until the load succeeds.
 		for index := len(b.transcript.entries) - 1; index >= 0; index-- {
 			entry := b.transcript.entries[index]
-			if entry.kind == kind && entry.sessionID == sessionID {
+			if entry.kind == kind && entry.sessionID == sessionID && b.stagedLoadLocked(entry) == replaying {
+				data = acpMergeSessionState(kind, entry.data, data)
 				b.transcript.bytes -= entry.bytes
 				b.transcript.entries = slices.Delete(b.transcript.entries, index, index+1)
 				break
@@ -276,10 +348,82 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 func acpConversationKind(kind string) bool {
 	switch kind {
 	case "user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call",
-		"tool_call_update", "compaction_update", "compaction_summary_chunk", "session_message_chunk":
+		"tool_call_update", "compaction_update", "compaction_summary_chunk", "session_message",
+		"session_message_chunk":
 		return true
 	}
 	return false
+}
+
+// compactSessionStateLocked keeps the newest committed entry of each kind of
+// session state per session, once a load's staged state is committed.
+func (b *acpBridge) compactSessionStateLocked() {
+	type key struct{ kind, sessionID string }
+	newest := make(map[key]*acpTranscriptEntry)
+	for index := len(b.transcript.entries) - 1; index >= 0; index-- {
+		entry := b.transcript.entries[index]
+		if !acpSessionStateKind(entry.kind) || b.stagedLoadLocked(entry) != nil {
+			continue
+		}
+		k := key{entry.kind, entry.sessionID}
+		if kept, ok := newest[k]; ok {
+			// The newer entry absorbs what it did not replace.
+			merged := acpMergeSessionState(entry.kind, entry.data, kept.data)
+			b.transcript.bytes += len(merged) - len(kept.data)
+			kept.bytes += len(merged) - len(kept.data)
+			kept.data = merged
+			continue
+		}
+		newest[k] = entry
+	}
+	b.removeTranscriptEntriesLocked(func(_ int, entry *acpTranscriptEntry) bool {
+		if !acpSessionStateKind(entry.kind) || b.stagedLoadLocked(entry) != nil {
+			return false
+		}
+		return newest[key{entry.kind, entry.sessionID}] != entry
+	})
+}
+
+// acpMergeSessionState returns the state newer leaves current after older.
+// Most session state replaces what came before, but session_info_update is a
+// patch: a field it leaves out, such as the title, keeps its earlier value,
+// while an explicit null still clears it.
+func acpMergeSessionState(kind string, older, newer json.RawMessage) json.RawMessage {
+	if kind != "session_info_update" {
+		return newer
+	}
+	var oldEnvelope, oldParams, oldUpdate map[string]json.RawMessage
+	var envelope, params, update map[string]json.RawMessage
+	if json.Unmarshal(older, &oldEnvelope) != nil ||
+		json.Unmarshal(oldEnvelope["params"], &oldParams) != nil ||
+		json.Unmarshal(oldParams["update"], &oldUpdate) != nil ||
+		json.Unmarshal(newer, &envelope) != nil ||
+		json.Unmarshal(envelope["params"], &params) != nil ||
+		json.Unmarshal(params["update"], &update) != nil {
+		return newer
+	}
+	changed := false
+	for field, value := range oldUpdate {
+		if _, ok := update[field]; !ok {
+			update[field] = value
+			changed = true
+		}
+	}
+	if !changed {
+		return newer
+	}
+	var err error
+	if params["update"], err = json.Marshal(update); err != nil {
+		return newer
+	}
+	if envelope["params"], err = json.Marshal(params); err != nil {
+		return newer
+	}
+	merged, err := json.Marshal(envelope)
+	if err != nil {
+		return newer
+	}
+	return merged
 }
 
 // acpEncodedTextLen is the length of text once encoded as a JSON string,
@@ -366,23 +510,109 @@ func (e *acpTranscriptEntry) encoded() json.RawMessage {
 	return e.data
 }
 
-// matchPromptEchoLocked marks the newest prompt forwarded to sessionID as
-// echoed by the provider, whose echo is in the transcript in its place.
-func (b *acpBridge) matchPromptEchoLocked(sessionID string) {
-	for index := len(b.transcript.entries) - 1; index >= 0; index-- {
-		entry := b.transcript.entries[index]
-		if entry.prompt && entry.sessionID == sessionID {
-			entry.echoed = true
-			if entry.requestID != "" {
-				// Every block of that prompt is echoed together.
-				for _, other := range b.transcript.entries[:index] {
-					if other.prompt && other.requestID == entry.requestID {
-						other.echoed = true
-					}
-				}
+// acpUserChunkIdentity returns the message ID and text of a user message
+// chunk, either of which may be empty.
+func acpUserChunkIdentity(data json.RawMessage) (messageID, text string) {
+	var notification struct {
+		Params struct {
+			Update struct {
+				MessageID string `json:"messageId"`
+				Content   struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"update"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(data, &notification) != nil {
+		return "", ""
+	}
+	update := notification.Params.Update
+	if update.Content.Type == "text" {
+		text = update.Content.Text
+	}
+	return update.MessageID, text
+}
+
+// promptTextLocked is the text of every block of the prompt requestID sent.
+func (b *acpBridge) promptTextLocked(requestID string) string {
+	var text strings.Builder
+	for _, entry := range b.transcript.entries {
+		if entry.prompt && entry.requestID == requestID {
+			text.WriteString(entry.text)
+		}
+	}
+	return text.String()
+}
+
+// matchPromptEchoLocked marks the prompt forwarded to sessionID that the
+// provider is echoing, whose echo is in the transcript in its place.
+//
+// A steer can be forwarded before the provider echoes the prompt it steers,
+// so the echo is matched as the client matches it: by message ID, else by
+// content. An echo can stream in pieces; later pieces continue the match.
+func (b *acpBridge) matchPromptEchoLocked(sessionID string, data json.RawMessage) {
+	messageID, text := acpUserChunkIdentity(data)
+	var candidates []*acpTranscriptEntry
+	seen := make(map[string]bool)
+	for _, entry := range b.transcript.entries {
+		if !entry.prompt || entry.sessionID != sessionID || seen[entry.requestID] {
+			continue
+		}
+		seen[entry.requestID] = true
+		candidates = append(candidates, entry)
+	}
+	mark := func(requestID string) {
+		// Every block of that prompt is echoed together.
+		for _, entry := range b.transcript.entries {
+			if entry.prompt && entry.requestID == requestID {
+				entry.echoed = true
 			}
+		}
+	}
+	if messageID != "" {
+		for _, entry := range candidates {
+			if entry.messageID == messageID {
+				mark(entry.requestID)
+				b.transcript.echoing = nil
+				return
+			}
+		}
+	}
+	var fallback, starts *acpTranscriptEntry
+	for _, entry := range candidates {
+		if entry.echoed {
+			continue
+		}
+		if fallback == nil {
+			fallback = entry
+		}
+		if text != "" && strings.HasPrefix(b.promptTextLocked(entry.requestID), text) {
+			starts = entry
+			break
+		}
+	}
+	// The pieces of one echo arrive back to back. One continues the echo in
+	// progress when it extends that prompt's text, or starts no other prompt.
+	if echoing := b.transcript.echoing; echoing != nil && echoing.sessionID == sessionID &&
+		len(b.transcript.entries) > 0 {
+		last := b.transcript.entries[len(b.transcript.entries)-1]
+		contiguous := !last.prompt && last.kind == "user_message_chunk" && last.sessionID == sessionID
+		if contiguous && (starts == nil ||
+			(text != "" && strings.HasPrefix(b.promptTextLocked(echoing.requestID), echoing.text+text))) {
+			echoing.text += text
 			return
 		}
+	}
+	b.transcript.echoing = nil
+	// Without a content match, echoes arrive in the order the prompts were
+	// sent.
+	if starts == nil {
+		starts = fallback
+	}
+	if starts != nil {
+		mark(starts.requestID)
+		b.transcript.echoing = &acpTranscriptEcho{starts.requestID, sessionID, text}
 	}
 }
 
@@ -420,7 +650,14 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 			b.transcript.steering = make(map[string]struct{})
 		}
 		b.transcript.steering[id] = struct{}{}
+	} else {
+		if b.transcript.prompts == nil {
+			b.transcript.prompts = make(map[string]*acpTranscriptPrompt)
+		}
+		b.transcript.prompts[id] = &acpTranscriptPrompt{sessionID: prompt.SessionID}
 	}
+	var messageIDText string
+	_ = json.Unmarshal(messageID, &messageIDText)
 	sessionID := b.transcript.internSession(prompt.SessionID)
 	remaining := acpPromptTranscriptMaxBytes
 	for _, block := range prompt.Prompt {
@@ -440,6 +677,13 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 			continue
 		}
 		remaining -= len(data)
+		var content struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(block, &content) != nil || content.Type != "text" {
+			content.Text = ""
+		}
 		b.addTranscriptEntryLocked(&acpTranscriptEntry{
 			sequence:  b.nextSequence,
 			sessionID: sessionID,
@@ -447,15 +691,21 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 			data:      data,
 			requestID: id,
 			prompt:    true,
+			messageID: messageIDText,
+			text:      content.Text,
 		})
 	}
 }
 
 // forgetTranscriptRequestLocked drops what a request recorded when it never
-// reached the provider.
+// reached the provider, or that the provider rejected without running.
 func (b *acpBridge) forgetTranscriptRequestLocked(id string) {
 	delete(b.transcript.loads, id)
 	delete(b.transcript.steering, id)
+	delete(b.transcript.prompts, id)
+	if b.transcript.echoing != nil && b.transcript.echoing.requestID == id {
+		b.transcript.echoing = nil
+	}
 	b.removeTranscriptEntriesLocked(func(_ int, entry *acpTranscriptEntry) bool {
 		return entry.prompt && entry.requestID == id
 	})
@@ -465,9 +715,13 @@ func (b *acpBridge) forgetTranscriptRequestLocked(id string) {
 // conversation since each session's last history replay, its current session
 // state, and the prompts the provider did not echo, in the order they
 // happened.
+//
+// What a load still in flight has replayed is left out: until the load
+// succeeds the earlier history is the conversation, and a view sent both
+// could not take back the partial copy if the load failed.
 func (b *acpBridge) appendTranscriptTailLocked(frames []acpWireMessage) []acpWireMessage {
 	for _, entry := range b.transcript.entries {
-		if entry.echoed {
+		if entry.echoed || b.stagedLoadLocked(entry) != nil {
 			continue
 		}
 		frames = append(frames, acpWireMessage{

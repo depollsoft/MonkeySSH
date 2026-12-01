@@ -550,3 +550,171 @@ func TestAcpTranscriptBoundsSessionState(t *testing.T) {
 		t.Fatalf("session state holds %d bytes, over the %d budget", total, acpTranscriptTailMaxBytes)
 	}
 }
+
+// readTranscriptTailData attaches as a fresh view and returns the raw
+// notifications of the transcript it receives before replay_end.
+func readTranscriptTailData(t *testing.T, bridge *acpBridge) []string {
+	t.Helper()
+	peer, reader := attachTestClient(t, bridge, acpWireMessage{
+		ReplayMode:   "pending",
+		Capabilities: []string{"transcript_tail"},
+	})
+	if hello := readTestAcpFrame(t, reader, peer); hello.Type != "hello" {
+		t.Fatalf("hello = %s", hello.Type)
+	}
+	var data []string
+	for {
+		frame := readTestAcpFrame(t, reader, peer)
+		if frame.Type == "replay_end" {
+			return data
+		}
+		if frame.Type == "pending" {
+			data = append(data, string(frame.Data))
+		}
+	}
+}
+
+func transcriptTestPrompt(t *testing.T, bridge *acpBridge, method string, id int, text string) {
+	t.Helper()
+	trackTranscriptTestRequest(t, bridge, fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":%d,"method":%q,"params":{"sessionId":"root","prompt":[{"type":"text","text":%q}]}}`,
+		id,
+		method,
+		text,
+	))
+}
+
+func TestAcpTranscriptMatchesADelayedEchoToItsPrompt(t *testing.T) {
+	bridge := newTestAcpBridge()
+	transcriptTestPrompt(t, bridge, "session/prompt", 1, "original")
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "working"))
+	transcriptTestPrompt(t, bridge, "_session/steering", 2, "steer")
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":2,"result":{"outcome":"injected"}}`)
+	// The provider echoes the original prompt only after the steer went out.
+	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "original"))
+	assertTranscriptTail(t, readTranscriptTail(t, bridge),
+		transcriptTestUpdate{"agent_message_chunk", "working"},
+		transcriptTestUpdate{"user_message_chunk", "steer"},
+		transcriptTestUpdate{"user_message_chunk", "original"},
+	)
+}
+
+func TestAcpTranscriptFollowsAnEchoStreamedInPieces(t *testing.T) {
+	bridge := newTestAcpBridge()
+	transcriptTestPrompt(t, bridge, "session/prompt", 1, "hello world")
+	transcriptTestPrompt(t, bridge, "_session/steering", 2, "hello there")
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":2,"result":{"outcome":"injected"}}`)
+	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "hello"))
+	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", " world"))
+	assertTranscriptTail(t, readTranscriptTail(t, bridge),
+		transcriptTestUpdate{"user_message_chunk", "hello there"},
+		transcriptTestUpdate{"user_message_chunk", "hello world"},
+	)
+}
+
+func TestAcpTranscriptDropsPromptsRejectedBeforeOutput(t *testing.T) {
+	bridge := newTestAcpBridge()
+	transcriptTestPrompt(t, bridge, "session/prompt", 1, "rejected")
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Authentication required"}}`)
+	transcriptTestPrompt(t, bridge, "session/prompt", 2, "ran")
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "partial"))
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Internal error"}}`)
+	transcriptTestPrompt(t, bridge, "session/prompt", 3, "cancelled")
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":3,"error":{"code":-32800,"message":"Request cancelled"}}`)
+	assertTranscriptTail(t, readTranscriptTail(t, bridge),
+		transcriptTestUpdate{"user_message_chunk", "ran"},
+		transcriptTestUpdate{"agent_message_chunk", "partial"},
+		transcriptTestUpdate{"user_message_chunk", "cancelled"},
+	)
+}
+
+func TestAcpTranscriptTailOmitsAnUnfinishedLoad(t *testing.T) {
+	bridge := newTestAcpBridge()
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "original"))
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":5,"method":"session/load","params":{"sessionId":"root"}}`)
+	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "question"))
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "replayed"))
+	assertTranscriptTail(t, readTranscriptTail(t, bridge),
+		transcriptTestUpdate{"agent_message_chunk", "original"},
+	)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":5,"result":{}}`)
+	assertTranscriptTail(t, readTranscriptTail(t, bridge),
+		transcriptTestUpdate{"user_message_chunk", "question"},
+		transcriptTestUpdate{"agent_message_chunk", "replayed"},
+	)
+}
+
+func TestAcpTranscriptFailedLoadKeepsCommittedSessionState(t *testing.T) {
+	bridge := newTestAcpBridge()
+	mode := func(id string) string {
+		return fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"current_mode_update","currentModeId":%q}}}`, id)
+	}
+	publishTranscriptTest(t, bridge, mode("code"))
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":5,"method":"session/load","params":{"sessionId":"root"}}`)
+	publishTranscriptTest(t, bridge, mode("plan"))
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"failed"}}`)
+	if got := readTranscriptTailData(t, bridge); fmt.Sprint(got) != fmt.Sprint([]string{mode("code")}) {
+		t.Fatalf("transcript = %v", got)
+	}
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":6,"method":"session/load","params":{"sessionId":"root"}}`)
+	publishTranscriptTest(t, bridge, mode("ask"))
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":6,"result":{}}`)
+	if got := readTranscriptTailData(t, bridge); fmt.Sprint(got) != fmt.Sprint([]string{mode("ask")}) {
+		t.Fatalf("transcript = %v", got)
+	}
+}
+
+func TestAcpTranscriptOverlappingLoadsOfOneSessionKeepOneCopy(t *testing.T) {
+	for _, failed := range []int{1, 2} {
+		bridge := newTestAcpBridge()
+		publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "original"))
+		for id := 1; id <= 2; id++ {
+			trackTranscriptTestRequest(t, bridge, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"session/load","params":{"sessionId":"root"}}`, id))
+		}
+		publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "replayed"))
+		for id := 1; id <= 2; id++ {
+			response := `{"jsonrpc":"2.0","id":%d,"result":{}}`
+			if id == failed {
+				response = `{"jsonrpc":"2.0","id":%d,"error":{"code":-32603,"message":"failed"}}`
+			}
+			publishTranscriptTest(t, bridge, fmt.Sprintf(response, id))
+		}
+		// The newer load owns the replay: if it failed, the older one replayed
+		// nothing and the original history stays.
+		want := "replayed"
+		if failed == 2 {
+			want = "original"
+		}
+		assertTranscriptTail(t, readTranscriptTail(t, bridge),
+			transcriptTestUpdate{"agent_message_chunk", want},
+		)
+	}
+}
+
+func TestAcpTranscriptKeepsCompleteSessionMessages(t *testing.T) {
+	bridge := newTestAcpBridge()
+	message := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"session_message","messageId":"m1","senderSessionId":"a","recipientSessionId":"root","content":[{"type":"text","text":"hi"}]}}}`
+	publishTranscriptTest(t, bridge, message)
+	if got := readTranscriptTailData(t, bridge); fmt.Sprint(got) != fmt.Sprint([]string{message}) {
+		t.Fatalf("transcript = %v", got)
+	}
+}
+
+func TestAcpTranscriptMergesSessionInfoPatches(t *testing.T) {
+	bridge := newTestAcpBridge()
+	info := func(fields string) string {
+		return fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"session_info_update",%s}}}`, fields)
+	}
+	publishTranscriptTest(t, bridge, info(`"title":"Plan","updatedAt":"1"`))
+	publishTranscriptTest(t, bridge, info(`"updatedAt":"2"`))
+	want := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"session_info_update","title":"Plan","updatedAt":"2"}}}`
+	if got := readTranscriptTailData(t, bridge); fmt.Sprint(got) != fmt.Sprint([]string{want}) {
+		t.Fatalf("transcript = %v", got)
+	}
+	// An explicit null clears the title.
+	publishTranscriptTest(t, bridge, info(`"title":null`))
+	want = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"session_info_update","title":null,"updatedAt":"2"}}}`
+	if got := readTranscriptTailData(t, bridge); fmt.Sprint(got) != fmt.Sprint([]string{want}) {
+		t.Fatalf("transcript = %v", got)
+	}
+}
