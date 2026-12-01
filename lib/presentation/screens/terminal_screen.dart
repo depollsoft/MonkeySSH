@@ -1952,8 +1952,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // Reading the service registers it, so chats started from here get the
     // handoff tools when the setting is on.
     _agentHandoffSubscription = ref
-        .read(acpHandoffServiceProvider)
-        .events
+        .read(acpHandoffEventsProvider)
         .listen(_onAgentHandoffEvent);
     _uploadProgressListenable = Listenable.merge([
       _pasteUploadProgress,
@@ -9838,13 +9837,20 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Open',
           onPressed: () {
             if (!mounted) return;
-            final window = _tmuxBarKey.currentState?.currentWindowsSnapshot
+            final window = _currentTmuxWindowsSnapshot
                 ?.where((window) => window.nativeAcpBridgeId == bridgeId)
                 .firstOrNull;
-            if (window == null) return;
+            final providerId = window?.nativeAcpProviderId;
+            if (window == null || providerId == null) return;
             unawaited(
               _handleTmuxAction(
-                TmuxSwitchWindowAction(window.index, windowId: window.id),
+                TmuxOpenAcpWindowAction(
+                  windowIndex: window.index,
+                  windowId: window.id,
+                  bridgeId: bridgeId,
+                  providerId: providerId,
+                  workingDirectory: window.currentPath,
+                ),
               ),
             );
           },
