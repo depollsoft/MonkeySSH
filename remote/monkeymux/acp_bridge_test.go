@@ -954,7 +954,9 @@ func TestAcpFreshAttachSkipsHistoricalReplayButKeepsPending(t *testing.T) {
 		t.Fatalf("fresh attach hello = %#v", hello)
 	}
 	if association.Type != "output" || association.Sequence != 0 ||
-		!bytes.Contains(association.Data, []byte(`"cwd":"/repo/work"`)) || bytes.Contains(association.Data, []byte("Old title")) {
+		!bytes.Contains(association.Data, []byte(`"cwd":"/repo/work"`)) ||
+		// The title names the child for a view that does not load history.
+		!bytes.Contains(association.Data, []byte(`"title":"Old title"`)) {
 		t.Fatalf("fresh attach child routing = %#v", association)
 	}
 	if pending.Type != "pending" || pending.Sequence != 0 ||
