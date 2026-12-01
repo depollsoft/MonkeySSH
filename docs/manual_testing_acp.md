@@ -160,6 +160,34 @@ Use a real agent that has earlier sessions on the host (Claude Code or Codex).
 5. Reopen the session from Recents and confirm it keeps the same servers and
    directories.
 
+## Agent handoff
+
+Needs a MonkeyMux host with two agents installed, for example Claude and
+Codex, and **Settings → agents → Agent handoff** turned on (it is off by
+default). Chats started before the setting was turned on do not have the tools.
+
+1. Open a Claude native chat and ask it to hand a small task to Codex, such as
+   "have Codex review calc.py and tell me what it found".
+2. A banner names the handoff. A Codex window appears in the window bar but
+   the view stays on Claude's chat. **Open** on the banner shows the Codex
+   chat, where the task is its first message.
+3. Codex works like any other chat: answer a permission request in it, or
+   write to it. With YOLO mode on for the host it starts without asking, as a
+   chat started from the new-window menu does.
+4. When Codex finishes, Claude gets its final message: in the tool's result if
+   Claude chose to wait, otherwise as a new `[MonkeySSH]` message in Claude's
+   chat. Send Claude something while Codex is still working and confirm the
+   result message waits its turn behind it.
+5. Ask Claude to follow up with Codex ("ask it to also check the tests"). The
+   same Codex chat gets the message and keeps its context.
+6. Ask Claude to hand a task to an agent that is not installed. It is told
+   which agents are available and no window opens.
+7. Put the app in the background, wait a minute and ask nothing. An agent that
+   tries to hand off while the app is away is told MonkeySSH is not connected
+   and carries on by itself; nothing starts later on reconnect.
+8. Ask the Codex chat that was opened by a handoff to hand a task to another
+   agent. It has no handoff tools.
+
 ## Audio
 
 Audio attachments appear only for agents that advertise
