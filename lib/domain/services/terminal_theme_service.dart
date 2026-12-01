@@ -22,6 +22,7 @@ class TerminalAppThemeOverride {
     required this.owner,
     this.lightThemeId,
     this.darkThemeId,
+    this.previewTheme,
   });
 
   /// Identity token used so screens only clear overrides they created.
@@ -33,17 +34,28 @@ class TerminalAppThemeOverride {
   /// Dark terminal theme ID for the foreground terminal connection.
   final String? darkThemeId;
 
+  /// Theme being previewed in the terminal's theme picker.
+  ///
+  /// Carried whole, and used in place of both IDs, because a previewed theme
+  /// may not be installed yet and so cannot be looked up by ID.
+  final TerminalThemeData? previewTheme;
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is TerminalAppThemeOverride &&
           identical(owner, other.owner) &&
           lightThemeId == other.lightThemeId &&
-          darkThemeId == other.darkThemeId;
+          darkThemeId == other.darkThemeId &&
+          previewTheme == other.previewTheme;
 
   @override
-  int get hashCode =>
-      Object.hash(identityHashCode(owner), lightThemeId, darkThemeId);
+  int get hashCode => Object.hash(
+    identityHashCode(owner),
+    lightThemeId,
+    darkThemeId,
+    previewTheme,
+  );
 }
 
 /// Notifier for the active terminal connection app-theme override.

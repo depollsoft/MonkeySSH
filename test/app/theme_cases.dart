@@ -271,6 +271,30 @@ void registerThemeTests() {
         expect(theme.colorScheme.onSurface, overrideTheme.foreground);
       });
 
+      test('builds app theme from a previewed theme that is not installed', () {
+        const terminalThemeSettings = TerminalThemeSettings(
+          lightThemeId: TerminalThemes.defaultLightThemeId,
+          darkThemeId: TerminalThemes.defaultDarkThemeId,
+        );
+        final previewTheme = TerminalThemes.tokyoNightNight.copyWith(
+          id: 'not-installed',
+          background: const Color(0xFF123456),
+        );
+
+        final theme = buildTerminalAppTheme(
+          brightness: Brightness.dark,
+          terminalThemeSettings: terminalThemeSettings,
+          terminalThemes: TerminalThemes.all,
+          terminalAppThemeOverride: TerminalAppThemeOverride(
+            owner: const Object(),
+            darkThemeId: TerminalThemes.dracula.id,
+            previewTheme: previewTheme,
+          ),
+        );
+
+        expect(theme.scaffoldBackgroundColor, previewTheme.background);
+      });
+
       test('uses Flutter predictive back transitions on Android', () {
         const terminalThemeSettings = TerminalThemeSettings(
           lightThemeId: TerminalThemes.defaultLightThemeId,
