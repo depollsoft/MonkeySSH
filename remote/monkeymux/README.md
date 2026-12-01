@@ -179,6 +179,49 @@ pipes on every platform—never a POSIX PTY or Windows ConPTY.
 (elicitation) requests and completed prompt turns, plus how many permission and
 input requests are pending right now. Push notifications use them; see below.
 
+### Agent handoff
+
+An agent in one native chat can give a task to another agent on the same
+machine. The bridge hello advertises `agent_handoff`. A client that wants its
+session's agent to have the tools adds this entry to the `mcpServers` of
+`session/new`, `session/load`, `session/resume` or `session/fork`:
+
+```json
+{"name":"monkeyssh","command":"monkeymux:agent-handoff","args":["SCOPE"],"env":[]}
+```
+
+`SCOPE` is 8 to 64 characters of `A-Z a-z 0-9 _ -` that the client picks to
+tell its sessions apart. The bridge replaces the entry with
+`monkeymux mcp-handoff --socket BRIDGE_SOCKET --scope SCOPE`, a stdio MCP
+server, before the request reaches the provider; an entry it cannot honor is
+removed, so the marker itself is never run. The server offers `list_agents`,
+`delegate_task`, `task_status`, `task_send` and `task_cancel`.
+
+The server keeps no state and starts nothing. Each tool call opens a connection
+to the bridge, and the bridge sends it to the client holding the writer lease
+as an unsequenced `output` frame, so a call is never replayed later:
+
+```json
+{"jsonrpc":"2.0","method":"monkeyssh/handoff/call","params":{"callId":"...","scope":"SCOPE","tool":"delegate_task","arguments":{}}}
+```
+
+The client answers with two `input` notifications, which the bridge keeps for
+itself: `monkeyssh/handoff/ack` with the `callId` as soon as it has the call,
+and `monkeyssh/handoff/result` with `callId`, `text` and an optional
+`isError`. Until the ack, the bridge sends the call again every second, to
+whichever client is the writer then, so a client must ignore a `callId` it
+already has. A call nobody acknowledges within 10 seconds fails with a message
+telling the agent the app is not connected, and an acknowledged call is given
+55 seconds for its result, which keeps it under the 60 second limit some agents
+put on MCP calls. A call ends when the agent cancels it or its MCP server
+exits. MonkeyMux never starts an agent or answers a call by itself: the client
+decides what a task is, opens the other agent as an ordinary native window and
+passes results back.
+
+`start_acp_bridge` takes `"background":true` to create that window without
+making it the active one, so a chat an agent opened does not replace what the
+user is looking at. A session's first window is always active.
+
 ### Push notifications
 
 When the app opts in, it registers each device with the `push_register`

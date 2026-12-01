@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.275"
+	monkeyMuxVersion                  = "0.1.276"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -697,6 +697,9 @@ type controlMessage struct {
 	Stream   string `json:"stream,omitempty"`
 	BridgeID string `json:"bridgeId,omitempty"`
 	Bytes    int    `json:"bytes,omitempty"`
+	// Background starts start_acp_bridge's window without making it the
+	// active one, for a chat an agent opened rather than the user.
+	Background bool `json:"background,omitempty"`
 }
 
 type controlResponse struct {
@@ -1498,6 +1501,8 @@ func main() {
 		acpCommand(os.Args[2:])
 	case "mcp-proxy":
 		mcpProxyCommand(os.Args[2:])
+	case handoffSubcommand:
+		handoffMcpCommand(os.Args[2:])
 	case "pi-agent":
 		piAgentCommand(os.Args[2:])
 	case "agent-launch":
@@ -6984,6 +6989,9 @@ type createWindowOptions struct {
 	// programResume starts the window with a command reported through
 	// OSC 7577 instead of command.
 	programResume *programResumeState
+	// background leaves the active window as it is, for a window nobody
+	// asked to look at. The first window of a session is always active.
+	background bool
 }
 
 func newWindowAgentTool(
@@ -7035,6 +7043,7 @@ func (s *muxServer) createWindowWithStarter(
 	var foregroundProcessGroup int
 	var refreshPendingFocus bool
 	var refreshPendingResize bool
+	var background bool
 	cwd := resolveStartupDirectory(options.cwd)
 
 	shell := defaultShellPath()
@@ -7218,10 +7227,13 @@ func (s *muxServer) createWindowWithStarter(
 	if window.setCellPixelSize(s.cellWidthPx, s.cellHeightPx) {
 		window.reportCellPixelSize()
 	}
-	if s.activeID != "" && s.activeID != window.id {
-		s.lastActiveID = s.activeID
+	background = options.background && s.activeID != ""
+	if !background {
+		if s.activeID != "" && s.activeID != window.id {
+			s.lastActiveID = s.activeID
+		}
+		s.activeID = window.id
 	}
-	s.activeID = window.id
 	s.refreshWindowVisibilityLocked()
 	// Seed the Kitty image cache from any restored history so an image shown
 	// before a server restart can still be replayed on the next reattach.
@@ -7230,21 +7242,25 @@ func (s *muxServer) createWindowWithStarter(
 	}
 	s.clearAlertsLocked(window.id)
 	var imageFollowUp []byte
-	replay, imageFollowUp = s.replayBytesWithImageFollowUpLocked(window, nil)
-	foregroundProcessGroup = window.foregroundProcessGroupLocked()
+	if !background {
+		replay, imageFollowUp = s.replayBytesWithImageFollowUpLocked(window, nil)
+		foregroundProcessGroup = window.foregroundProcessGroupLocked()
+	}
 	snapshots = s.snapshotsLocked()
 	addedSnapshot = snapshotByID(snapshots, window.id)
 	refreshPendingFocus =
-		s.pendingFocusRefreshConn != nil &&
+		!background && s.pendingFocusRefreshConn != nil &&
 			s.pendingFocusRefreshConn == s.attachConn
 	refreshPendingResize =
-		s.pendingResizeWidth > 0 && s.pendingResizeHeight > 0
+		!background && s.pendingResizeWidth > 0 && s.pendingResizeHeight > 0
 	s.mu.Unlock()
 
 	// attachMu has been held since before activation, as in
 	// selectWindowWithSkip, so a concurrent selection cannot publish another
-	// window's screen between this activation and its replay.
-	redrew := s.broadcastAttachReplayAndResizeLocked(replay, imageFollowUp, window)
+	// window's screen between this activation and its replay. A background
+	// window is not shown, so attached terminals keep the screen they have.
+	redrew := !background &&
+		s.broadcastAttachReplayAndResizeLocked(replay, imageFollowUp, window)
 	s.attachMu.Unlock()
 	if refreshPendingFocus || refreshPendingResize {
 		s.refreshPendingClientViewport(refreshPendingFocus, refreshPendingResize)
@@ -7278,11 +7294,13 @@ func (s *muxServer) createWindowWithStarter(
 		Session: s.session,
 		Windows: snapshots,
 	})
-	s.broadcast(controlResponse{
-		Type:    "active_window_changed",
-		Session: s.session,
-		Windows: snapshots,
-	})
+	if !background {
+		s.broadcast(controlResponse{
+			Type:    "active_window_changed",
+			Session: s.session,
+			Windows: snapshots,
+		})
+	}
 	return window, nil
 }
 
@@ -10982,6 +11000,7 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 			args:                windowArgs,
 			nativeAcpBridgeID:   bridgeID,
 			nativeAcpProviderID: request.ProviderID,
+			background:          request.Background,
 		})
 		if err != nil {
 			_ = stopNativeAcpBridgeForWindow(bridgeID)

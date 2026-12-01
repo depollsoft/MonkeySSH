@@ -1351,6 +1351,10 @@ func (b *acpBridge) wrapSingleMcpServer(raw json.RawMessage) (json.RawMessage, *
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return raw, nil, false
 	}
+	if isHandoffMcpServer(fields) {
+		// MonkeyMux's own server: it has no UI resources to proxy.
+		return raw, nil, false
+	}
 	var transportType string
 	if rawType, ok := fields["type"]; ok {
 		_ = json.Unmarshal(rawType, &transportType)

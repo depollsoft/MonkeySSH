@@ -297,6 +297,7 @@ type acpBridge struct {
 	push                 acpBridgePushSignals
 	socketPath           string
 	mcpUi                *mcpUiBridgeState
+	handoff              *handoffBridgeState
 	stopOnce             sync.Once
 	done                 chan struct{}
 }
@@ -1882,6 +1883,10 @@ func (b *acpBridge) handleConnection(conn net.Conn) {
 		b.handleMcpProxyConnection(conn, reader, first)
 		return
 	}
+	if first.Type == handoffHelloFrameType {
+		b.handleHandoffConnection(conn, reader, first)
+		return
+	}
 	if first.Type != "hello" || first.Version != acpBridgeProtocolVersion ||
 		(first.BridgeID != "" && first.BridgeID != b.id) {
 		_ = writeAcpWireFrame(conn, acpWireMessage{
@@ -1969,7 +1974,7 @@ func (b *acpBridge) handleAttach(
 			BridgeID:     b.id,
 			ClientID:     clientID,
 			Bridge:       &snapshot,
-			Capabilities: []string{acpWriterLeaseCapability},
+			Capabilities: acpBridgeCapabilities(),
 			Writer:       b.lastWriterInfoLocked(now),
 			// Read after any displacement above, which records the
 			// same process's old connection.
@@ -2008,7 +2013,7 @@ func (b *acpBridge) handleAttach(
 		CanSend:      canSend,
 		Bridge:       &snapshot,
 		ReplayMode:   replayMode,
-		Capabilities: []string{acpWriterLeaseCapability},
+		Capabilities: acpBridgeCapabilities(),
 		// Read after the displacement above, which records the same
 		// process's old connection.
 		PreviousAcceptedInputs: b.previousAcceptedInputsLocked(lease),
@@ -2151,6 +2156,9 @@ func (b *acpBridge) handleAttach(
 				})
 				continue
 			}
+			if b.handleHandoffClientMessage(message.Data) {
+				continue
+			}
 			envelope := parseAcpEnvelope(message.Data)
 			if b.handleMcpUiClientRequest(client, message.Data, envelope) {
 				continue
@@ -2178,7 +2186,7 @@ func (b *acpBridge) handleAttach(
 			requestID, trackedRequest := b.trackClientRequest(envelope)
 			if isAcpSessionSetupMethod(envelope.method) {
 				providerData, rollbackMcpServers = b.rewriteSessionMcpServers(
-					message.Data,
+					b.rewriteHandoffMcpServers(message.Data),
 					envelope.method,
 					requestID,
 				)
