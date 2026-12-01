@@ -337,7 +337,8 @@ func TestAcpTranscriptSteerEchoKeepsOtherPrompts(t *testing.T) {
 	}
 	prompt(1, "original")
 	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "working"))
-	prompt(2, "steer")
+	transcriptTestPrompt(t, bridge, "_session/steering", 2, "steer")
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":2,"result":{"outcome":"injected"}}`)
 	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", " more"))
 	// The provider echoes only the steer, after more of the first turn.
 	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "steer"))
@@ -587,15 +588,15 @@ func transcriptTestPrompt(t *testing.T, bridge *acpBridge, method string, id int
 func TestAcpTranscriptMatchesADelayedEchoToItsPrompt(t *testing.T) {
 	bridge := newTestAcpBridge()
 	transcriptTestPrompt(t, bridge, "session/prompt", 1, "original")
-	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "working"))
 	transcriptTestPrompt(t, bridge, "_session/steering", 2, "steer")
 	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":2,"result":{"outcome":"injected"}}`)
 	// The provider echoes the original prompt only after the steer went out.
 	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "original"))
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "working"))
 	assertTranscriptTail(t, readTranscriptTail(t, bridge),
 		transcriptTestUpdate{"user_message_chunk", "original"},
-		transcriptTestUpdate{"agent_message_chunk", "working"},
 		transcriptTestUpdate{"user_message_chunk", "steer"},
+		transcriptTestUpdate{"agent_message_chunk", "working"},
 	)
 }
 
@@ -871,4 +872,76 @@ func TestAcpTranscriptEchoProgressIsPerSession(t *testing.T) {
 		!strings.Contains(got[1], `"text":"hello world"`) || !strings.Contains(got[2], `"text":"other"`) {
 		t.Fatalf("transcript = %v", got)
 	}
+}
+
+func transcriptTestSessionUpdate(sessionID, kind, messageID, text string) string {
+	return fmt.Sprintf(
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":%q,"update":{"sessionUpdate":%q,"messageId":%q,"content":{"type":"text","text":%q}}}}`,
+		sessionID,
+		kind,
+		messageID,
+		text,
+	)
+}
+
+func TestAcpTranscriptKeepsExpectingASteerThatFillsTheEchoBudget(t *testing.T) {
+	bridge := newTestAcpBridge()
+	large := strings.Repeat("a", acpPromptEchoesMaxBytes/2+1)
+	transcriptTestPrompt(t, bridge, "session/prompt", 1, large)
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "working"))
+	steer := strings.Repeat("b", acpPromptEchoesMaxBytes/2+1)
+	transcriptTestPrompt(t, bridge, "_session/steering", 2, steer)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":2,"result":{"outcome":"injected"}}`)
+	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", steer[:1000]))
+	// Both prompts are too large to keep, and the steer's echo is left out.
+	assertTranscriptTail(t, readTranscriptTail(t, bridge),
+		transcriptTestUpdate{"agent_message_chunk", "working"},
+	)
+}
+
+func TestAcpTranscriptFreesEchoSlotsOnceEchoesComplete(t *testing.T) {
+	bridge := newTestAcpBridge()
+	for index := range acpTranscriptSessionsMax + 1 {
+		session := fmt.Sprintf("session-%d", index)
+		text := fmt.Sprintf("prompt-%d", index)
+		trackTranscriptTestRequest(t, bridge, fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":%d,"method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":%q}]}}`,
+			index,
+			session,
+			text,
+		))
+		publishTranscriptTest(t, bridge, transcriptTestSessionUpdate(session, "user_message_chunk", "m", text))
+		publishTranscriptTest(t, bridge, transcriptTestSessionUpdate(session, "agent_message_chunk", "a", "done"))
+	}
+	bridge.mu.Lock()
+	slots := len(bridge.transcript.echoes)
+	bridge.mu.Unlock()
+	last := fmt.Sprintf(`"text":"prompt-%d"`, acpTranscriptSessionsMax)
+	count := 0
+	for _, data := range readTranscriptTailData(t, bridge) {
+		if strings.Contains(data, last) {
+			count++
+		}
+	}
+	if slots != 0 || count != 1 {
+		t.Fatalf("echo slots = %d, last prompt appears %d times", slots, count)
+	}
+}
+
+func TestAcpTranscriptSuppressesEchoesContentMatchingMisses(t *testing.T) {
+	bridge := newTestAcpBridge()
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"root","prompt":[{"type":"text","text":"hello "},{"type":"text","text":"world"}]}}`)
+	// Adjacent blocks echoed as one chunk, then a trailing newline with the
+	// same message ID.
+	publishTranscriptTest(t, bridge, transcriptTestSessionUpdate("root", "user_message_chunk", "echo", "hello world"))
+	publishTranscriptTest(t, bridge, transcriptTestSessionUpdate("root", "user_message_chunk", "echo", "\n"))
+	publishTranscriptTest(t, bridge, transcriptTestSessionUpdate("root", "agent_message_chunk", "reply", "hi"))
+	// After the agent answered, a user chunk is no longer the prompt's echo.
+	publishTranscriptTest(t, bridge, transcriptTestSessionUpdate("root", "user_message_chunk", "other", "later"))
+	assertTranscriptTail(t, readTranscriptTail(t, bridge),
+		transcriptTestUpdate{"user_message_chunk", "hello "},
+		transcriptTestUpdate{"user_message_chunk", "world"},
+		transcriptTestUpdate{"agent_message_chunk", "hi"},
+		transcriptTestUpdate{"user_message_chunk", "later"},
+	)
 }

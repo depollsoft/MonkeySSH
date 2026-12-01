@@ -265,6 +265,8 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 					prompt.output = true
 				}
 			}
+			// The agent answered: a later user chunk is not the prompt's echo.
+			b.clearPendingPromptEchoLocked(sessionID)
 		}
 	}
 	if !inLoad && kind == "user_message_chunk" && b.consumePromptEchoLocked(sessionID, data) {

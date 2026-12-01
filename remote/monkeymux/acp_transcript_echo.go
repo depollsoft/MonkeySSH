@@ -88,80 +88,127 @@ type acpSessionEchoes struct {
 	expected []*acpPromptEcho
 	// ambiguous holds the candidates an echo so far continues equally.
 	ambiguous []*acpPromptEcho
+	// pending is the turn's prompt while its echo may still arrive in a form
+	// content matching misses, such as adjacent text blocks echoed as one
+	// chunk. The first user chunk after it is taken for its echo, and so is
+	// any later one with the same message ID, until the agent responds.
+	pending      string
+	suppressing  bool
+	suppressedID string
+}
+
+func (e *acpSessionEchoes) idle() bool { return len(e.expected) == 0 && e.pending == "" }
+
+func withoutPromptEcho(list []*acpPromptEcho, requestID string) []*acpPromptEcho {
+	kept := list[:0]
+	for _, echo := range list {
+		if echo.requestID != requestID {
+			kept = append(kept, echo)
+		}
+	}
+	clear(list[len(kept):])
+	return kept
+}
+
+// storeSessionEchoesLocked keeps echoes registered while it still expects
+// anything, and frees the session's slot once it does not.
+func (b *acpBridge) storeSessionEchoesLocked(sessionID string, echoes *acpSessionEchoes) {
+	if echoes.idle() {
+		delete(b.transcript.echoes, sessionID)
+		return
+	}
+	if b.transcript.echoes == nil {
+		b.transcript.echoes = make(map[string]*acpSessionEchoes)
+	}
+	b.transcript.echoes[sessionID] = echoes
 }
 
 // expectPromptEchoLocked starts waiting for the echo of a forwarded prompt.
 // A prompt starts a turn, and echoes of earlier turns are no longer expected;
 // a steer joins the turn's.
 func (b *acpBridge) expectPromptEchoLocked(sessionID, requestID string, steer bool, blocks []json.RawMessage) {
-	echo := &acpPromptEcho{requestID: requestID}
-	for _, raw := range blocks {
-		block, ok := parseAcpEchoBlock(raw)
-		if !ok {
-			return
-		}
-		echo.blocks = append(echo.blocks, block)
-		echo.bytes += len(raw)
-	}
-	if len(echo.blocks) == 0 {
-		return
-	}
 	echoes := b.transcript.echoes[sessionID]
 	if echoes == nil {
 		if len(b.transcript.echoes) >= acpTranscriptSessionsMax {
 			return
 		}
-		if b.transcript.echoes == nil {
-			b.transcript.echoes = make(map[string]*acpSessionEchoes)
-		}
 		echoes = &acpSessionEchoes{}
-		b.transcript.echoes[sessionID] = echoes
 	}
 	if !steer {
-		echoes.expected = nil
-		echoes.ambiguous = nil
+		*echoes = acpSessionEchoes{pending: requestID}
 	}
-	bytes := echo.bytes
-	for _, expected := range echoes.expected {
-		bytes += expected.bytes
+	echo := &acpPromptEcho{requestID: requestID}
+	for _, raw := range blocks {
+		block, ok := parseAcpEchoBlock(raw)
+		if !ok {
+			echo.blocks = nil
+			break
+		}
+		echo.blocks = append(echo.blocks, block)
+		echo.bytes += len(raw)
 	}
-	for len(echoes.expected) > 0 && bytes > acpPromptEchoesMaxBytes {
-		bytes -= echoes.expected[0].bytes
-		b.forgetPromptEchoLocked(sessionID, echoes.expected[0].requestID)
+	if len(echo.blocks) > 0 {
+		bytes := echo.bytes
+		for _, expected := range echoes.expected {
+			bytes += expected.bytes
+		}
+		for len(echoes.expected) > 0 && bytes > acpPromptEchoesMaxBytes {
+			oldest := echoes.expected[0].requestID
+			bytes -= echoes.expected[0].bytes
+			echoes.expected = withoutPromptEcho(echoes.expected, oldest)
+			echoes.ambiguous = withoutPromptEcho(echoes.ambiguous, oldest)
+		}
+		echoes.expected = append(echoes.expected, echo)
 	}
-	echoes.expected = append(echoes.expected, echo)
+	b.storeSessionEchoesLocked(sessionID, echoes)
 }
 
 // forgetPromptEchoLocked stops waiting for a request's echo, as the client
-// does once the provider declines a steer.
+// does once the provider declines a steer or rejects a prompt.
 func (b *acpBridge) forgetPromptEchoLocked(sessionID, requestID string) {
 	echoes := b.transcript.echoes[sessionID]
 	if echoes == nil {
 		return
 	}
-	without := func(list []*acpPromptEcho) []*acpPromptEcho {
-		kept := list[:0]
-		for _, echo := range list {
-			if echo.requestID != requestID {
-				kept = append(kept, echo)
-			}
+	echoes.expected = withoutPromptEcho(echoes.expected, requestID)
+	echoes.ambiguous = withoutPromptEcho(echoes.ambiguous, requestID)
+	if echoes.pending == requestID {
+		echoes.pending, echoes.suppressing, echoes.suppressedID = "", false, ""
+	}
+	b.storeSessionEchoesLocked(sessionID, echoes)
+}
+
+// clearPendingPromptEchoLocked ends the fallback for the turn's prompt once
+// the agent responds in sessionID, as the client does on agent output or a
+// tool call.
+func (b *acpBridge) clearPendingPromptEchoLocked(sessionID string) {
+	echoes := b.transcript.echoes[sessionID]
+	if echoes == nil || echoes.pending == "" {
+		return
+	}
+	b.clearPendingEchoLocked(echoes)
+	b.storeSessionEchoesLocked(sessionID, echoes)
+}
+
+func (b *acpBridge) clearPendingEchoLocked(echoes *acpSessionEchoes) {
+	pending := echoes.pending
+	echoes.pending, echoes.suppressing, echoes.suppressedID = "", false, ""
+	for _, echo := range echoes.ambiguous {
+		if echo.requestID == pending {
+			return
 		}
-		return kept
 	}
-	echoes.expected = without(echoes.expected)
-	echoes.ambiguous = without(echoes.ambiguous)
-	if len(echoes.expected) == 0 {
-		delete(b.transcript.echoes, sessionID)
-	}
+	echoes.expected = withoutPromptEcho(echoes.expected, pending)
 }
 
 // consumePromptEchoLocked reports whether a user_message_chunk the provider
 // sent for sessionID echoes a forwarded prompt, advancing that echo.
 func (b *acpBridge) consumePromptEchoLocked(sessionID string, data json.RawMessage) bool {
 	echoes := b.transcript.echoes[sessionID]
-	if echoes == nil || len(echoes.expected) == 0 {
+	if echoes == nil {
 		return false
 	}
+	defer b.storeSessionEchoesLocked(sessionID, echoes)
 	var notification struct {
 		Params struct {
 			Update struct {
@@ -183,9 +230,24 @@ func (b *acpBridge) consumePromptEchoLocked(sessionID string, data json.RawMessa
 		// A subagent's prompt, not the user's.
 		return false
 	}
+	shouldSuppress := func(remoteID string) bool {
+		if echoes.pending == "" {
+			return false
+		}
+		if !echoes.suppressing {
+			echoes.suppressing = true
+			echoes.suppressedID = remoteID
+			return true
+		}
+		if echoes.suppressedID == remoteID {
+			return true
+		}
+		b.clearPendingEchoLocked(echoes)
+		return false
+	}
 	chunk, ok := parseAcpEchoBlock(update.Content)
 	if !ok {
-		return false
+		return shouldSuppress(update.MessageID)
 	}
 	matching := func(candidates []*acpPromptEcho) []*acpPromptEcho {
 		var matches []*acpPromptEcho
@@ -197,12 +259,19 @@ func (b *acpBridge) consumePromptEchoLocked(sessionID string, data json.RawMessa
 		return matches
 	}
 	commit := func(echo *acpPromptEcho) {
-		for index, expected := range echoes.expected {
-			if expected.requestID == echo.requestID {
-				echoes.expected[index] = echo
+		echoes.ambiguous = nil
+		if echo.complete() {
+			echoes.expected = withoutPromptEcho(echoes.expected, echo.requestID)
+		} else {
+			for index, expected := range echoes.expected {
+				if expected.requestID == echo.requestID {
+					echoes.expected[index] = echo
+				}
 			}
 		}
-		echoes.ambiguous = nil
+		if echo.requestID == echoes.pending {
+			shouldSuppress(echo.remoteID)
+		}
 	}
 	record := func(matches []*acpPromptEcho) {
 		allComplete := true
@@ -241,10 +310,9 @@ func (b *acpBridge) consumePromptEchoLocked(sessionID string, data json.RawMessa
 		}
 		commit(chosen)
 	}
-	fresh := matching(echoes.expected)
-	if len(fresh) == 0 {
-		return false
+	if fresh := matching(echoes.expected); len(fresh) > 0 {
+		record(fresh)
+		return true
 	}
-	record(fresh)
-	return true
+	return shouldSuppress(update.MessageID)
 }
