@@ -187,11 +187,13 @@ void registerThemeTests() {
           ]) {
             expect(fill, isNot(scheme.surfaceContainerHighest));
           }
-          if (theme.brightness == Brightness.light) {
-            expect(
-              scheme.surfaceContainerHigh,
-              isNot(theme.scaffoldBackgroundColor),
-            );
+          // The composer and the activity and unread bars sit on the page.
+          for (final fill in [
+            scheme.surfaceContainerLow,
+            scheme.surfaceContainer,
+            scheme.surfaceContainerHigh,
+          ]) {
+            expect(fill, isNot(theme.scaffoldBackgroundColor));
           }
         }
         // Dark keeps the tone it already had.
