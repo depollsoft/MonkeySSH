@@ -4379,6 +4379,98 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(await recorded(), isTrue);
         });
 
+        test('a background reattach leaves recents alone until the session is '
+            'opened again', () async {
+          isPro = true;
+          final loadGate = heldGate()..complete();
+          final (target, _, first) = await detachedWithHeldReload(loadGate);
+          // Another session is the one on screen.
+          await start(target);
+          // Let recents writes from the earlier activity land first.
+          await Future<void>.delayed(const Duration(milliseconds: 600));
+          await recentSessions.remove(first);
+          Future<bool> recorded() async => (await recentSessions.list()).any(
+            (recent) => recent.key == first,
+          );
+
+          expect(
+            await reconnect(target, first, background: true),
+            isA<AcpSessionLaunchStarted>(),
+          );
+          // Title updates from the reloaded history do not record it.
+          await Future<void>.delayed(const Duration(milliseconds: 600));
+          expect(await recorded(), isFalse);
+
+          target.adoptBackgroundReconnect(first);
+          await _pump();
+          expect(await recorded(), isTrue);
+        });
+
+        test('a failed first background attach shows its error in a chat that '
+            'opened it, and a detach queued behind it ends quietly', () async {
+          isPro = true;
+          for (final opened in [false, true]) {
+            final loadGate = heldGate();
+            final custom = _FakeConnector(
+              serverFactory: (_, bridgeId) => _FakeAcpServer(
+                loadResponseGate: bridgeId == 'bridge-1'
+                    ? loadGate.future
+                    : null,
+                loadErrorMessage: bridgeId == 'bridge-1'
+                    ? 'No such session'
+                    : null,
+              ),
+            );
+            final original = buildManagerWith(custom);
+            final first = await start(original);
+            await original.dispose();
+            final restored = buildManagerWith(custom);
+            final background = reconnect(restored, first, background: true);
+            await _pump();
+            Future<void>? detaching;
+            if (opened) {
+              restored.adoptBackgroundReconnect(first);
+              detaching = restored.detachSession(first);
+            }
+            loadGate.complete();
+            expect(await background, isA<AcpSessionLaunchFailed>());
+            await detaching;
+            expect(restored.state.byKeyValue(first.value), isNull);
+            expect(
+              restored.setupFailure(first),
+              opened ? isNotNull : isNull,
+              reason: 'opened: $opened',
+            );
+          }
+        });
+
+        test('a background attach of a window being closed does not '
+            'connect', () async {
+          isPro = true;
+          final first = await startCopilot();
+          await manager.detachSession(
+            first,
+            reason: AcpDetachReason.connectionLost,
+          );
+          final connectsBefore = connector.connectTakeOvers.length;
+          final keep = manager.closingMuxWindow(
+            hostId: first.hostId,
+            bridgeId: first.bridgeId,
+          );
+          expect(
+            await reconnect(manager, first, background: true),
+            isCancelled(),
+          );
+          expect(connector.connectTakeOvers.length, connectsBefore);
+
+          // The close failed and the window stays.
+          keep();
+          expect(
+            await reconnect(manager, first, background: true),
+            isA<AcpSessionLaunchStarted>(),
+          );
+        });
+
         test('a background attach opened mid-load enters recents once '
             'ready', () async {
           isPro = true;

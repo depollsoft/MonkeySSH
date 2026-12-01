@@ -7,6 +7,7 @@ import 'package:collection/collection.dart';
 import 'package:flutter/scheduler.dart';
 
 import '../../domain/models/acp_recent_session.dart';
+import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/models/tmux_state.dart';
@@ -299,6 +300,15 @@ class NativeAcpWindowPreloader {
     }
     _handled.add(identity);
     if (acpSessionId == null || acpSessionId.isEmpty) return true;
+    // An attach the user watched fail shows its error and Retry in the chat;
+    // trying again is theirs.
+    final key = AcpSessionKey.of(
+      hostId: hostId,
+      providerId: providerId,
+      bridgeId: bridgeId,
+      acpSessionId: acpSessionId,
+    );
+    if (_manager.setupFailure(key) != null) return true;
 
     final cwd =
         _firstNonEmpty([
@@ -320,8 +330,12 @@ class NativeAcpWindowPreloader {
         selectOnSuccess: false,
         knownRemoteBridge: bridge,
         // Asked again just before attaching: the app can lock or go to the
-        // background while the manager looks the bridge up.
-        stillWanted: () => _isCurrent(generation) && _canPreload(connectionId),
+        // background, or the window close, while the manager looks the
+        // bridge up.
+        stillWanted: () =>
+            _isCurrent(generation) &&
+            _canPreload(connectionId) &&
+            _windows.any((listed) => _identity(listed) == identity),
       );
     } on Object catch (error) {
       _diagnostics.debug(

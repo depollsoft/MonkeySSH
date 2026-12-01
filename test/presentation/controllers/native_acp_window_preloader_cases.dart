@@ -439,10 +439,36 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
         canPreload = false;
         expect(stillWanted(), isFalse);
         canPreload = true;
+        // The window closed while the attach waited.
+        update(const <TmuxWindow>[]);
+        expect(stillWanted(), isFalse);
+        update([_nativeWindow(1, 'a')]);
+        expect(stillWanted(), isTrue);
         preloader.dispose();
         expect(stillWanted(), isFalse);
       },
     );
+
+    test('leaves a window whose attach the user watched fail to the user', () {
+      manager
+        ..remoteBridges = [_bridge('a'), _bridge('b')]
+        ..setupFailures[AcpSessionKey.of(
+          hostId: _hostId,
+          providerId: _provider,
+          bridgeId: 'a',
+          acpSessionId: 'session-a',
+        ).value] = const AcpSetupFailure(
+          error: AcpSessionError(
+            kind: AcpSessionErrorKind.transport,
+            message: 'closed',
+          ),
+          providerLabel: 'Copilot CLI',
+        );
+      update([_nativeWindow(1, 'a'), _nativeWindow(2, 'b')]);
+      return pumpEventQueue().then((_) {
+        expect(reconnectedBridges(), ['b']);
+      });
+    });
 
     test('skips a window whose recent sessions cannot be read', () async {
       final failing = _FailingRecentsManager()

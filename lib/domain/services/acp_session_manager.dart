@@ -843,11 +843,12 @@ class AcpSessionManager {
 
       if (background != null) {
         // Never undo a detach the user or the lock asked for, even one that
-        // ran while this waited.
+        // ran while this waited, or attach a window the user is closing.
         final reason = existing?.state.detachReason;
-        if (existing?.state.status == AcpConnectionStatus.detached &&
-            reason != null &&
-            reason != AcpDetachReason.connectionLost) {
+        if (_closedWindowBridges.contains(key.bridge.value) ||
+            (existing?.state.status == AcpConnectionStatus.detached &&
+                reason != null &&
+                reason != AcpDetachReason.connectionLost)) {
           return _Done(
             AcpSessionLaunchFailed(key, acpBackgroundReconnectCancelled),
           );
@@ -955,6 +956,14 @@ class AcpSessionManager {
             ? null
             : _reserveSlot();
         _notifyPublished(onSessionPublished, key);
+        // Like staying detached, a background reattach leaves recents alone
+        // until the user opens the session again; one they are looking at
+        // counts as open.
+        if (background != null &&
+            !background.adopted &&
+            _selectedKeyValue != key.value) {
+          existing.openedByUser = false;
+        }
         final pending = () async {
           // Re-send this workspace on the reattached session's load/resume.
           existing
@@ -1788,7 +1797,10 @@ class AcpSessionManager {
     // Nothing queued is sent once a detach is asked for, even when the
     // session's setup finishes first; reopening it sends the rest.
     final held = _holdDispatch([key]);
+    final requested = _controllerFor(key) != null;
     return _runOnBridges<void>([key.bridge], () async {
+      // Its first attach failed while this waited: nothing is left attached.
+      if (requested && _controllerFor(key) == null) return const _Done(null);
       final controller = _requireController(key);
       // A lock detach that waited for a load is moot once the app unlocked.
       if (reason == AcpDetachReason.authLock && !_appLocked) {
@@ -2747,7 +2759,9 @@ class AcpSessionManager {
             AcpBridgeKey(host: AcpHostKey(hostId), bridgeId: bridgeId).value,
           ) ||
           !(startedBridge ||
-              (onSessionPublished != null && reattachedId != null))) {
+              (onSessionPublished != null && reattachedId != null) ||
+              // A background attach the user opened shows in a chat too.
+              (background?.adopted ?? false))) {
         return;
       }
       // Nothing queued during setup reached the agent: it goes back to the
