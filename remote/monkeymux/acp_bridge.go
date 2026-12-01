@@ -1131,7 +1131,32 @@ type acpChildAssociation struct {
 		Directories  json.RawMessage `json:"additionalDirectories,omitempty"`
 		Capabilities json.RawMessage `json:"capabilities,omitempty"`
 		State        json.RawMessage `json:"state,omitempty"`
+		// Display only: a view that reconnects without a load still names
+		// the child.
+		Title       json.RawMessage `json:"title,omitempty"`
+		Description json.RawMessage `json:"description,omitempty"`
 	} `json:"update"`
+}
+
+const (
+	acpChildTitleMaxBytes       = 4096
+	acpChildDescriptionMaxBytes = 16384
+)
+
+// acpChildDisplayField keeps a title or description that is a string or
+// null within max bytes, and drops anything else.
+func acpChildDisplayField(raw json.RawMessage, max int) json.RawMessage {
+	if raw == nil || len(raw) > max {
+		return nil
+	}
+	if string(raw) == "null" {
+		return raw
+	}
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		return nil
+	}
+	return raw
 }
 
 // classifySessionUpdate returns the child a session/update announces, or, for
@@ -1147,7 +1172,7 @@ func classifySessionUpdate(envelope acpEnvelope) (child *acpChildAssociation, tr
 	switch association.Update.Kind {
 	case "user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update",
 		"plan", "plan_update", "plan_removed", "compaction_update", "compaction_summary_chunk",
-		"session_message_chunk":
+		"session_message", "session_message_chunk":
 		return nil, association.Update.Kind, association.Parent
 	case "available_commands_update", "current_mode_update", "current_model_update",
 		"config_option_update", "session_info_update", "usage_update":
@@ -1170,6 +1195,8 @@ func classifySessionUpdate(envelope acpEnvelope) (child *acpChildAssociation, tr
 	}
 	association.Update.Capabilities = acpSubagentCapabilitiesPatch(association.Update.Capabilities)
 	association.Update.State = acpSubagentStatePatch(association.Update.State)
+	association.Update.Title = acpChildDisplayField(association.Update.Title, acpChildTitleMaxBytes)
+	association.Update.Description = acpChildDisplayField(association.Update.Description, acpChildDescriptionMaxBytes)
 	return &association, "", ""
 }
 
@@ -1236,6 +1263,13 @@ func (b *acpBridge) retainChildLocked(child *acpChildAssociation) bool {
 		}
 		if child.Update.State != nil {
 			known.Update.State = acpRetainedSubagentField(child.Update.State)
+		}
+		// Like the client, an update keeps the title or description it omits.
+		if child.Update.Title != nil {
+			known.Update.Title = child.Update.Title
+		}
+		if child.Update.Description != nil {
+			known.Update.Description = child.Update.Description
 		}
 		return true
 	}
@@ -1627,6 +1661,12 @@ func (b *acpBridge) publish(
 		// A replayed state or capability describes a past run.
 		child.Update.Capabilities = nil
 		child.Update.State = nil
+		// A known child keeps its current title and description: a load that
+		// fails must not leave its history's labels behind.
+		if _, known := b.childIndex[child.Update.Child]; known {
+			child.Update.Title = nil
+			child.Update.Description = nil
+		}
 	}
 	retainedChild := b.retainChildLocked(child)
 	if pendingID != "" &&
@@ -2016,10 +2056,10 @@ func (b *acpBridge) handleAttach(
 	if pendingOnly || replayIncomplete || hello.LastAck < b.nextSequence ||
 		b.childLiveStateRetainedLocked() {
 		// Unsequenced association snapshots precede the pending RPCs and live
-		// output. Repeating an association does not reset its title; it
-		// carries the latest live state and capabilities, which a client that
-		// reconnects lost with the connection, so they go out even to a
-		// client that missed nothing.
+		// output. Repeating an association repeats the child's latest title
+		// and description, and carries the latest live state and
+		// capabilities, which a client that reconnects lost with the
+		// connection, so they go out even to a client that missed nothing.
 		now := b.clock()
 		for _, child := range b.childAssociations {
 			data, _ := json.Marshal(struct {

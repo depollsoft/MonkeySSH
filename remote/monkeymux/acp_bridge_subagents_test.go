@@ -375,16 +375,16 @@ func TestAcpChildAssociationKeepsLatestLiveStateAndCapabilities(t *testing.T) {
 	bridge, _ := subagentTestBridge()
 	subagentPublish(t, bridge, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child","title":"Explore","capabilities":{"cancel":{}},"state":{"state":"running"}}}}`))
 	const prefix = `{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child"`
-	if got := subagentAssociation(t, bridge, "child"); got != prefix+`,"capabilities":{"cancel":{}},"state":{"state":"running"}}}` {
+	if got := subagentAssociation(t, bridge, "child"); got != prefix+`,"capabilities":{"cancel":{}},"state":{"state":"running"},"title":"Explore"}}` {
 		t.Fatalf("association = %s", got)
 	}
 	// Omitted fields keep their values; present ones replace them whole.
 	subagentPublish(t, bridge, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child","state":{"state":"idle","stopReason":"error","error":{"code":1,"message":"private"}}}}}`))
-	if got := subagentAssociation(t, bridge, "child"); got != prefix+`,"capabilities":{"cancel":{}},"state":{"state":"idle","stopReason":"error"}}}` {
+	if got := subagentAssociation(t, bridge, "child"); got != prefix+`,"capabilities":{"cancel":{}},"state":{"state":"idle","stopReason":"error"},"title":"Explore"}}` {
 		t.Fatalf("association = %s", got)
 	}
 	subagentPublish(t, bridge, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child","capabilities":{},"state":null}}}`))
-	if got := subagentAssociation(t, bridge, "child"); got != prefix+`}}` {
+	if got := subagentAssociation(t, bridge, "child"); got != prefix+`,"title":"Explore"}}` {
 		t.Fatalf("association = %s", got)
 	}
 }
