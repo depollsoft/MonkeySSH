@@ -4023,10 +4023,12 @@ void registerDomainServicesAcpSessionManagerTests() {
             final first = await startCopilot();
             final second = await startCopilot();
             await manager.detachSession(first);
+            manager.setAppLocked(locked: true);
             await manager.detachSession(
               second,
               reason: AcpDetachReason.authLock,
             );
+            manager.setAppLocked(locked: false);
 
             // SSH cleanup that arrives after the user's detach.
             for (final key in [first, second]) {
@@ -4397,9 +4399,10 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(await recorded(), isTrue);
         });
 
-        test('the app lock stops background reconnects for good', () async {
+        test('nothing stays attached in the background behind the app '
+            'lock', () async {
           isPro = true;
-          // One still looking its bridge up never connects.
+          // One still looking its bridge up does not connect.
           final first = await startCopilot();
           await manager.detachSession(
             first,
@@ -4410,10 +4413,11 @@ void registerDomainServicesAcpSessionManagerTests() {
           final connectsBefore = connector.connectTakeOvers.length;
           final waiting = reconnect(manager, first, background: true);
           await _pump();
-          manager.cancelBackgroundReconnects();
+          manager.setAppLocked(locked: true);
           listGate.complete();
-          expect(await waiting, isCancelled());
+          expect(await waiting, isDeferred());
           expect(connector.connectTakeOvers.length, connectsBefore);
+          manager.setAppLocked(locked: false);
 
           // One loading history finishes at full speed and detaches.
           for (final firstAttach in [false, true]) {
@@ -4423,7 +4427,7 @@ void registerDomainServicesAcpSessionManagerTests() {
                 : await detachedWithHeldReload(loadGate);
             final background = reconnect(target, key, background: true);
             await _pump();
-            target.cancelBackgroundReconnects();
+            target.setAppLocked(locked: true);
             expect(custom.backgroundIngest[key.bridgeId], [true, false]);
             loadGate.complete();
             expect(await background, isCancelled());
@@ -4433,6 +4437,7 @@ void registerDomainServicesAcpSessionManagerTests() {
             expect(custom.stoppedBridges, isEmpty);
 
             // Only the user reopens it after the lock.
+            target.setAppLocked(locked: false);
             expect(
               await reconnect(target, key, background: true),
               isCancelled(),
@@ -4444,21 +4449,64 @@ void registerDomainServicesAcpSessionManagerTests() {
           }
         });
 
-        test('a window opened after the lock cancelled its background load '
-            'stays attached', () async {
+        test('a load that outlasts the lock stays attached', () async {
           isPro = true;
           final loadGate = heldGate();
           final (restored, _, first) = await restoredWithHeldLoad(loadGate);
           final background = reconnect(restored, first, background: true);
           await _pump();
+          restored.setAppLocked(locked: true);
+          // The lock's own detach waits for the load.
+          final lockDetach = restored.detachSession(
+            first,
+            reason: AcpDetachReason.authLock,
+          );
+          // The user unlocked, and perhaps opened the window, before the load
+          // finished.
           restored
-            ..cancelBackgroundReconnects()
-            // The user unlocked and opened it before the load finished.
+            ..setAppLocked(locked: false)
             ..adoptBackgroundReconnect(first);
           loadGate.complete();
           expect(await background, isA<AcpSessionLaunchStarted>());
-          expect(restored.state.byKeyValue(first.value)!.isLive, isTrue);
+          await lockDetach;
+          final session = restored.state.byKeyValue(first.value)!;
+          expect(session.isLive, isTrue);
+          expect(session.detachReason, isNull);
         });
+
+        test(
+          'a reattach a lost connection breaks is left to reattach',
+          () async {
+            isPro = true;
+            final loadGate = heldGate();
+            final (target, custom, first) = await detachedWithHeldReload(
+              loadGate,
+            );
+            final background = reconnect(target, first, background: true);
+            await _pump();
+
+            // The host's connection drops: the lifecycle's detach waits for the
+            // load, which then fails on the closed transport.
+            final detaching = target.detachSession(
+              first,
+              reason: AcpDetachReason.connectionLost,
+            );
+            await custom.servers[first.bridgeId]!.close();
+            expect(await background, isA<AcpSessionLaunchFailed>());
+            await detaching;
+            final parked = target.state.byKeyValue(first.value)!;
+            expect(parked.status, AcpConnectionStatus.detached);
+            expect(parked.detachReason, AcpDetachReason.connectionLost);
+            expect(parked.error, isNull);
+
+            // Back on the connection, it reattaches in the background.
+            loadGate.complete();
+            expect(
+              await reconnect(target, first, background: true),
+              isA<AcpSessionLaunchStarted>(),
+            );
+          },
+        );
 
         test(
           'background reconnects of different windows both attach',

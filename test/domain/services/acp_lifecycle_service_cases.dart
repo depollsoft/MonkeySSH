@@ -21,11 +21,11 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import '../../helpers/acp_test_fakes.dart';
 import '../../support/fake_acp_session_manager.dart';
 
-class _CancelRecordingAcpSessionManager extends FakeAcpSessionManager {
-  int backgroundCancels = 0;
+class _LockRecordingAcpSessionManager extends FakeAcpSessionManager {
+  final locks = <bool>[];
 
   @override
-  void cancelBackgroundReconnects() => backgroundCancels++;
+  void setAppLocked({required bool locked}) => locks.add(locked);
 }
 
 class _RecordingAcpNotificationService extends LocalNotificationService {
@@ -167,8 +167,8 @@ void registerDomainServicesAcpLifecycleServiceTests() {
     });
 
     group('auth lock cleanup', () {
-      test('cancels background attaches before detaching', () async {
-        final recording = _CancelRecordingAcpSessionManager();
+      test('tells the manager when the app locks and unlocks', () async {
+        final recording = _LockRecordingAcpSessionManager();
         final notifications = _RecordingAcpNotificationService();
         final locking = AcpLifecycleService(
           sessionManager: recording,
@@ -181,7 +181,9 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         addTearDown(notifications.dispose);
 
         await locking.handleAuthLocked();
-        expect(recording.backgroundCancels, 1);
+        expect(recording.locks, [true]);
+        locking.handleAuthUnlocked();
+        expect(recording.locks, [true, false]);
       });
 
       test(

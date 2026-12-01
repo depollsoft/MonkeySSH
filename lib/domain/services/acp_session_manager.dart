@@ -82,8 +82,9 @@ final class AcpSessionLaunchBlocked extends AcpSessionLaunchResult {
   final AcpConcurrencyRequiresChoice decision;
 }
 
-/// The error of a background reconnect whose caller no longer wanted it when
-/// its turn came; see `stillWanted` on [AcpSessionManager.reconnectSession].
+/// The error of a background reconnect that was not wanted when its turn
+/// came: the app was locked, or `stillWanted` on
+/// [AcpSessionManager.reconnectSession] said no.
 ///
 /// Retrying later is safe.
 const acpBackgroundReconnectDeferred = AcpSessionError(
@@ -93,7 +94,7 @@ const acpBackgroundReconnectDeferred = AcpSessionError(
 );
 
 /// The error of a background reconnect of a session the user or the app lock
-/// detached, or one [AcpSessionManager.cancelBackgroundReconnects] stopped.
+/// detached, including one the lock detached as its load ended.
 ///
 /// It should not be retried: the user opens the window when they want it.
 const acpBackgroundReconnectCancelled = AcpSessionError(
@@ -277,6 +278,9 @@ class AcpSessionManager {
 
   // Background reconnects from their call until they return.
   final Set<_BackgroundAttach> _backgroundAttaches = <_BackgroundAttach>{};
+
+  // Whether the app is locked; see [setAppLocked].
+  var _appLocked = false;
 
   // Setups of sessions already open in a chat that failed, by the key the
   // chat showed, with what starting them again needs. Bounded: recent only.
@@ -577,10 +581,11 @@ class AcpSessionManager {
   /// that bridge, such as the user opening the window or a detach, stop or
   /// close of it; see [adoptBackgroundReconnect]. Its session enters recents
   /// only once the user opens it. It never reattaches a session the user or
-  /// the app lock detached ([acpBackgroundReconnectCancelled]), never starts a
-  /// bridge for a window whose bridge has gone, and when [stillWanted] is
-  /// given, asks it again just before attaching: if it says no, the preload
-  /// returns [acpBackgroundReconnectDeferred] without attaching.
+  /// the app lock detached ([acpBackgroundReconnectCancelled]), and never
+  /// starts a bridge for a window whose bridge has gone. Just before
+  /// attaching it returns [acpBackgroundReconnectDeferred] instead if the app
+  /// is locked or [stillWanted], when given, says no. See [setAppLocked] for
+  /// a lock that comes while it loads.
   Future<AcpSessionLaunchResult> reconnectSession({
     required int hostId,
     required String providerId,
@@ -837,18 +842,18 @@ class AcpSessionManager {
       if (_bridgeEpoch(key.bridge) != epoch) return _Continue(again());
 
       if (background != null) {
-        // Nothing attaches behind the app lock, or undoes a detach the user
-        // or the lock asked for, even one that ran while this waited.
+        // Never undo a detach the user or the lock asked for, even one that
+        // ran while this waited.
         final reason = existing?.state.detachReason;
-        if (background.cancelled ||
-            (existing?.state.status == AcpConnectionStatus.detached &&
-                reason != null &&
-                reason != AcpDetachReason.connectionLost)) {
+        if (existing?.state.status == AcpConnectionStatus.detached &&
+            reason != null &&
+            reason != AcpDetachReason.connectionLost) {
           return _Done(
             AcpSessionLaunchFailed(key, acpBackgroundReconnectCancelled),
           );
         }
-        if (!(stillWanted?.call() ?? true)) {
+        // Nothing attaches behind the app lock.
+        if (_appLocked || !(stillWanted?.call() ?? true)) {
           return _Done(
             AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred),
           );
@@ -978,9 +983,7 @@ class AcpSessionManager {
             // deferred.
             existing._commitPublishedState();
           }
-          if (background != null &&
-              background.lockedOut &&
-              !existing.isHeldElsewhere) {
+          if (background != null && _appLocked && !existing.isHeldElsewhere) {
             // The app locked while this reattached, perhaps before the
             // lock saw it live: it stays detached like the others.
             await existing.detach(AcpDetachReason.authLock);
@@ -1116,14 +1119,19 @@ class AcpSessionManager {
     await _recordRecent(controller.state);
   }
 
-  /// Stops every background reconnect for an app lock, after which no
-  /// session may be attached until the user opens it. One that has not
-  /// attached yet returns [acpBackgroundReconnectCancelled] without
-  /// attaching. One loading history finishes at full speed and then detaches
-  /// its session, unless the user opened it meanwhile.
-  void cancelBackgroundReconnects() {
+  /// Tells the manager whether the app is locked.
+  ///
+  /// While it is, no background reconnect attaches. One loading history when
+  /// the lock comes finishes at full speed, and if the app is still locked
+  /// then, detaches its session for the lock, since the lock's own detaches
+  /// cover only sessions that were live. A lock detach that waited for a load
+  /// and runs once the app is unlocked again does nothing: the user can see
+  /// that session now.
+  void setAppLocked({required bool locked}) {
+    _appLocked = locked;
+    if (!locked) return;
     for (final attach in _backgroundAttaches) {
-      attach.cancel();
+      attach.hurry();
     }
   }
 
@@ -1771,6 +1779,8 @@ class AcpSessionManager {
   /// Detaches locally from [key] while leaving the remote bridge running.
   ///
   /// [reason] is recorded on the session; see [AcpSessionState.detachReason].
+  /// An [AcpDetachReason.authLock] detach does nothing unless the app is
+  /// locked ([setAppLocked]) when it runs.
   Future<void> detachSession(
     AcpSessionKey key, {
     AcpDetachReason reason = AcpDetachReason.user,
@@ -1779,7 +1789,12 @@ class AcpSessionManager {
     // session's setup finishes first; reopening it sends the rest.
     final held = _holdDispatch([key]);
     return _runOnBridges<void>([key.bridge], () async {
-      await _requireController(key).detach(reason);
+      final controller = _requireController(key);
+      // A lock detach that waited for a load is moot once the app unlocked.
+      if (reason == AcpDetachReason.authLock && !_appLocked) {
+        return const _Done(null);
+      }
+      await controller.detach(reason);
       return const _Done(null);
     }).whenComplete(() => _releaseDispatch(held));
   }
@@ -2867,7 +2882,7 @@ class AcpSessionManager {
         if (controller._backgroundIngest) {
           controller.setBackgroundIngest(background: false);
         }
-        if (background != null && background.lockedOut) {
+        if (background != null && _appLocked) {
           // The app locked while this attached: it stays detached like the
           // others.
           await controller.detach(AcpDetachReason.authLock);
@@ -3713,7 +3728,7 @@ final class _SlotReservation {
 /// Its history load runs as work on its bridge like any other, so it holds up
 /// nothing else. It is paced to leave the UI room until anything waits for
 /// it ([hurry]): the user opening its window ([adopt]), another request for
-/// its bridge, or the app lock ([cancel]).
+/// its bridge, or the app lock.
 final class _BackgroundAttach {
   _BackgroundAttach(this.bridge);
 
@@ -3721,23 +3736,15 @@ final class _BackgroundAttach {
   final AcpBridgeKey bridge;
 
   var _adopted = false;
-  var _cancelled = false;
   void Function()? _liftPacing;
 
   /// Whether the user opened the window while it attached.
   bool get adopted => _adopted;
 
-  /// Whether an app lock cancelled it.
-  bool get cancelled => _cancelled;
-
-  /// Whether the app lock cancelled it and the user hasn't opened its window
-  /// since, so its session must not stay attached.
-  bool get lockedOut => _cancelled && !_adopted;
-
   /// Whether to pace the history load starting now. If so, [lift] ends the
   /// pacing once anything waits for the load.
   bool pace(void Function() lift) {
-    if (_adopted || _cancelled) return false;
+    if (_adopted) return false;
     _liftPacing = lift;
     return true;
   }
@@ -3751,11 +3758,6 @@ final class _BackgroundAttach {
 
   void adopt() {
     _adopted = true;
-    hurry();
-  }
-
-  void cancel() {
-    _cancelled = true;
     hurry();
   }
 }
@@ -6611,13 +6613,30 @@ class _SessionController {
   /// stop a bridge still used by a fork.
   Future<void> detach(AcpDetachReason reason) async {
     if (!_holdsAttachment) {
+      if (_state.remoteWriter != null) return;
+      if (_state.status == AcpConnectionStatus.failed) {
+        // A reattach the lost connection broke before this detach ran ended
+        // for the same reason; leave it to reattach with the connection.
+        final kind = _state.error?.kind;
+        if (reason == AcpDetachReason.connectionLost &&
+            (kind == AcpSessionErrorKind.transport ||
+                kind == AcpSessionErrorKind.timeout)) {
+          _update(
+            (s) => s.copyWith(
+              status: AcpConnectionStatus.detached,
+              detachReason: reason,
+              clearError: true,
+            ),
+          );
+        }
+        return;
+      }
       // Already detached. A detach by the user or the lock replaces the
       // reason. A lost connection only fills in a missing one, so cleanup
       // that arrives late never makes a window the user detached look like
       // one to reattach.
       final current = _state.detachReason;
       if (_state.status == AcpConnectionStatus.detached &&
-          _state.remoteWriter == null &&
           current != reason &&
           (reason != AcpDetachReason.connectionLost || current == null)) {
         _update((s) => s.copyWith(detachReason: reason));

@@ -127,9 +127,9 @@ class AcpLifecycleService {
   /// can no longer see. Foreground lifecycle events never auto-reconnect an
   /// auth-detached session; the user must unlock and open it explicitly.
   Future<void> handleAuthLocked() async {
-    // A background attach the list below misses, because it isn't live yet,
-    // would otherwise stay attached behind the lock.
-    _sessionManager.cancelBackgroundReconnects();
+    // Also covers a background attach the list below misses because it
+    // isn't live yet.
+    _sessionManager.setAppLocked(locked: true);
     final live = _sessionManager.state.sessions
         .where((session) => session.isLive)
         .toList(growable: false);
@@ -140,6 +140,13 @@ class AcpLifecycleService {
         _detachSafely(session.key, reason: AcpDetachReason.authLock),
     ]);
   }
+
+  /// Call when the app unlocks.
+  ///
+  /// A lock detach still waiting for a session's load then does nothing, and
+  /// background attaches may run again. Sessions the lock detached stay
+  /// detached until the user opens them.
+  void handleAuthUnlocked() => _sessionManager.setAppLocked(locked: false);
 
   /// Call whenever the set of currently connected SSH hosts may have
   /// changed (for example after [SshService] active-session changes).
@@ -430,7 +437,7 @@ final acpSshConnectivityWatcherProvider = Provider<void>((ref) {
 });
 
 /// Reacts to auth-state transitions into `locked` by detaching every live
-/// ACP session locally.
+/// ACP session locally, and tells the lifecycle when the app unlocks.
 ///
 /// Kept as its own provider for the same reason as
 /// [acpSshConnectivityWatcherProvider].
@@ -439,6 +446,8 @@ final acpAuthLockWatcherProvider = Provider<void>((ref) {
   ref.listen<AuthState>(authStateProvider, (previous, next) {
     if (next == AuthState.locked && previous != AuthState.locked) {
       unawaited(service.handleAuthLocked());
+    } else if (previous == AuthState.locked && next != AuthState.locked) {
+      service.handleAuthUnlocked();
     }
   });
 });
