@@ -850,17 +850,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         case AcpSessionLaunchStarted(:final key):
           final keyChanged = key != _key;
           setState(() {
-            _key = key;
+            if (keyChanged) _moveTo(key, manager.state.byKeyValue(key.value));
             _connecting = false;
           });
-          if (keyChanged) {
-            _composer.rebindSession(
-              key,
-              session: manager.state.byKeyValue(key.value),
-            );
-            if (widget.embedded) {
-              widget.onSessionChanged?.call(key);
-            }
+          if (keyChanged && widget.embedded) {
+            widget.onSessionChanged?.call(key);
           }
           unawaited(manager.selectSession(key));
           unawaited(_ensureSftpClient());
@@ -2824,10 +2818,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         switch (restarted) {
           case AcpSessionLaunchStarted(key: final next):
             if (next != _key) {
-              setState(() => _key = next);
-              _composer.rebindSession(
-                next,
-                session: manager.state.byKeyValue(next.value),
+              setState(
+                () => _moveTo(next, manager.state.byKeyValue(next.value)),
               );
               if (widget.embedded) widget.onSessionChanged?.call(next);
             }

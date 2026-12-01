@@ -248,7 +248,23 @@ class AcpComposerDraftStore {
   /// it. A read of [from] still in flight is waited for, so edits merged
   /// into it come along, and a draft no longer kept in memory is read back.
   /// A draft already under [to] stays first.
+  ///
+  /// Moves run one after another, so a session that moves twice (a retried
+  /// setup, then its id) finds the first move done.
   Future<void> follow(
+    AcpComposerDraftIdentity from,
+    AcpComposerDraftIdentity to,
+  ) {
+    final following = _following.then((_) => _follow(from, to));
+    _following = following.catchError((Object error) {
+      _log('follow_failed', error);
+    });
+    return following;
+  }
+
+  Future<void> _following = Future<void>.value();
+
+  Future<void> _follow(
     AcpComposerDraftIdentity from,
     AcpComposerDraftIdentity to,
   ) async {

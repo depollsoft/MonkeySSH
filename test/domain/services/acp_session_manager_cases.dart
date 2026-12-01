@@ -1220,6 +1220,51 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(gatedManager.setupFailure(kept), isNotNull);
       });
 
+      test('nothing queued is sent once its window is closing, even when '
+          'setup finishes first, unless the window stays open', () async {
+        build();
+        final launching = await launchUntilPublished();
+        final closing = published.single;
+        final notSent = expectLater(
+          gatedManager.prompt(closing, const [AcpTextContent('never mind')]),
+          throwsA(isA<AcpPromptNotSentException>()),
+        );
+        await _pump();
+        gatedManager.closingMuxWindow(
+          hostId: closing.hostId,
+          bridgeId: closing.bridgeId,
+        );
+        answerNewSession(closing);
+        final key = ((await launching) as AcpSessionLaunchStarted).key;
+        await _pump();
+        final server = gatedConnector.servers[key.bridgeId]!;
+        expect(server.promptSessionIds, isEmpty);
+
+        await gatedManager.releaseSessionsForClosingMuxWindow(
+          hostId: key.hostId,
+          bridgeId: key.bridgeId,
+        );
+        await notSent;
+        expect(server.promptSessionIds, isEmpty);
+
+        final relaunching = await launchUntilPublished();
+        final kept = published.last;
+        final sent = gatedManager.prompt(kept, const [
+          AcpTextContent('go ahead'),
+        ]);
+        await _pump();
+        gatedManager.closingMuxWindow(
+          hostId: kept.hostId,
+          bridgeId: kept.bridgeId,
+        )();
+        answerNewSession(kept);
+        final keptKey = ((await relaunching) as AcpSessionLaunchStarted).key;
+        expect((await sent).stopReason, AcpStopReason.endTurn);
+        expect(gatedConnector.servers[keptKey.bridgeId]!.promptSessionIds, [
+          keptKey.acpSessionId,
+        ]);
+      });
+
       test('a retry with no chat open carries what was handed back to the '
           'new start', () async {
         var servers = 0;

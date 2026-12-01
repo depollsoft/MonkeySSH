@@ -36,6 +36,7 @@ import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/presentation/controllers/acp_open_chats.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_chat_typography.dart';
@@ -2242,6 +2243,12 @@ void main() {
     expect(find.textContaining('Recovered session'), findsOneWidget);
     expect(find.byType(AcpComposer), findsOneWidget);
     expect(find.text('Reconnect'), findsNothing);
+    // Registered as on screen under the key it shows now.
+    final openChats = ProviderScope.containerOf(
+      tester.element(find.byType(AgentChatScreen)),
+    ).read(acpOpenChatsProvider);
+    expect(openChats.contains(resumedKey), isTrue);
+    expect(openChats.contains(oldKey), isFalse);
     expect(manager.selected, contains(resumedKey.value));
     expect(manager.selected, isNot(contains(oldKey.value)));
     expect(manager.reconnects, hasLength(1));

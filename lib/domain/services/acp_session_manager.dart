@@ -1646,7 +1646,8 @@ class AcpSessionManager {
   Future<void> stopSession(AcpSessionKey key) => _stopSessions([key]);
 
   /// Notes that the user is closing [bridgeId]'s MonkeyMux window, before
-  /// the close is sent. A setup on it that fails from now on ended on
+  /// the close is sent. Nothing queued in its sessions is sent from now on,
+  /// even if a setup finishes first, and a setup on it that fails ended on
   /// purpose: no chat shows it as failed and nothing reports it, wherever
   /// it was started. Call the returned function if the window stays open.
   VoidCallback closingMuxWindow({
@@ -1663,7 +1664,21 @@ class AcpSessionManager {
     while (_closedWindowBridges.length > _maxSetupFailures) {
       _closedWindowBridges.remove(_closedWindowBridges.first);
     }
-    return () => _closedWindowBridges.remove(value);
+    // Held until its sessions are released with the window.
+    final held = [
+      for (final controller in _controllers.values.toSet())
+        if (controller.bridgeKey.value == value) controller,
+    ];
+    for (final controller in held) {
+      controller._dispatchHolds++;
+    }
+    var withdrawn = false;
+    return () {
+      if (withdrawn) return;
+      withdrawn = true;
+      _closedWindowBridges.remove(value);
+      _releaseDispatch(held);
+    };
   }
 
   /// Releases every local session owned by a MonkeyMux window that is about to

@@ -894,6 +894,34 @@ void registerDomainServicesAcpComposerDraftStoreTests() {
           expect((await store().open(setup)).draft.isEmpty, isTrue);
         });
 
+        test('moves twice in order when a retried setup then gets its '
+            'id', () async {
+          const failed = AcpComposerDraftIdentity(
+            hostId: 1,
+            providerId: 'builtin:copilot-cli',
+            acpSessionId: 'pending-bridge:bridge-0',
+          );
+          await store().save(
+            failed,
+            AcpComposerDraftSnapshot(text: 'typed before the retry'),
+          );
+          final gate = settings.readGate = Completer<void>();
+          final draftStore = store();
+
+          final first = draftStore.follow(failed, setup);
+          final second = draftStore.follow(setup, _identity);
+          gate.complete();
+          await Future.wait([first, second]);
+          await draftStore.pruneExpired();
+
+          expect(
+            (await store().open(_identity)).draft.text,
+            'typed before the retry',
+          );
+          expect((await store().open(setup)).draft.isEmpty, isTrue);
+          expect((await store().open(failed)).draft.isEmpty, isTrue);
+        });
+
         test('stays put when the draft under the id could not be '
             'read', () async {
           await store().save(
