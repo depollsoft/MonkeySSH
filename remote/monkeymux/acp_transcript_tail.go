@@ -534,17 +534,6 @@ func acpUserChunkIdentity(data json.RawMessage) (messageID, text string) {
 	return update.MessageID, text
 }
 
-// promptTextLocked is the text of every block of the prompt requestID sent.
-func (b *acpBridge) promptTextLocked(requestID string) string {
-	var text strings.Builder
-	for _, entry := range b.transcript.entries {
-		if entry.prompt && entry.requestID == requestID {
-			text.WriteString(entry.text)
-		}
-	}
-	return text.String()
-}
-
 // matchPromptEchoLocked marks the prompt forwarded to sessionID that the
 // provider is echoing, whose echo is in the transcript in its place.
 //
@@ -553,14 +542,26 @@ func (b *acpBridge) promptTextLocked(requestID string) string {
 // content. An echo can stream in pieces; later pieces continue the match.
 func (b *acpBridge) matchPromptEchoLocked(sessionID string, data json.RawMessage) {
 	messageID, text := acpUserChunkIdentity(data)
+	// One pass collects each prompt sent to sessionID and its text.
 	var candidates []*acpTranscriptEntry
-	seen := make(map[string]bool)
+	texts := make(map[string]*strings.Builder)
 	for _, entry := range b.transcript.entries {
-		if !entry.prompt || entry.sessionID != sessionID || seen[entry.requestID] {
+		if !entry.prompt || entry.sessionID != sessionID {
 			continue
 		}
-		seen[entry.requestID] = true
-		candidates = append(candidates, entry)
+		promptText, seen := texts[entry.requestID]
+		if !seen {
+			promptText = &strings.Builder{}
+			texts[entry.requestID] = promptText
+			candidates = append(candidates, entry)
+		}
+		promptText.WriteString(entry.text)
+	}
+	promptText := func(requestID string) string {
+		if text, ok := texts[requestID]; ok {
+			return text.String()
+		}
+		return ""
 	}
 	mark := func(requestID string) {
 		// Every block of that prompt is echoed together.
@@ -587,7 +588,7 @@ func (b *acpBridge) matchPromptEchoLocked(sessionID string, data json.RawMessage
 		if fallback == nil {
 			fallback = entry
 		}
-		if text != "" && strings.HasPrefix(b.promptTextLocked(entry.requestID), text) {
+		if text != "" && strings.HasPrefix(promptText(entry.requestID), text) {
 			starts = entry
 			break
 		}
@@ -599,7 +600,7 @@ func (b *acpBridge) matchPromptEchoLocked(sessionID string, data json.RawMessage
 		last := b.transcript.entries[len(b.transcript.entries)-1]
 		contiguous := !last.prompt && last.kind == "user_message_chunk" && last.sessionID == sessionID
 		if contiguous && (starts == nil ||
-			(text != "" && strings.HasPrefix(b.promptTextLocked(echoing.requestID), echoing.text+text))) {
+			(text != "" && strings.HasPrefix(promptText(echoing.requestID), echoing.text+text))) {
 			echoing.text += text
 			return
 		}
