@@ -4508,6 +4508,43 @@ void registerDomainServicesAcpSessionManagerTests() {
           },
         );
 
+        test('a detach queued before a lost connection breaks the reattach '
+            'keeps its reason', () async {
+          isPro = true;
+          for (final reason in [
+            AcpDetachReason.user,
+            AcpDetachReason.authLock,
+          ]) {
+            final loadGate = heldGate();
+            final (target, custom, first) = await detachedWithHeldReload(
+              loadGate,
+            );
+            final background = reconnect(target, first, background: true);
+            await _pump();
+
+            target.setAppLocked(locked: reason == AcpDetachReason.authLock);
+            final detaching = target.detachSession(first, reason: reason);
+            final lost = target.detachSession(
+              first,
+              reason: AcpDetachReason.connectionLost,
+            );
+            await custom.servers[first.bridgeId]!.close();
+            expect(await background, isA<AcpSessionLaunchFailed>());
+            await detaching;
+            await lost;
+            final parked = target.state.byKeyValue(first.value)!;
+            expect(parked.status, AcpConnectionStatus.detached);
+            expect(parked.detachReason, reason);
+
+            loadGate.complete();
+            target.setAppLocked(locked: false);
+            expect(
+              await reconnect(target, first, background: true),
+              isCancelled(),
+            );
+          }
+        });
+
         test(
           'background reconnects of different windows both attach',
           () async {

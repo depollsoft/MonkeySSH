@@ -6615,12 +6615,13 @@ class _SessionController {
     if (!_holdsAttachment) {
       if (_state.remoteWriter != null) return;
       if (_state.status == AcpConnectionStatus.failed) {
-        // A reattach the lost connection broke before this detach ran ended
-        // for the same reason; leave it to reattach with the connection.
+        // A reattach that failed on its transport before this detach ran,
+        // most often because the connection was lost, ends detached for this
+        // detach's reason: a lost connection leaves it to reattach with the
+        // connection, and a user or lock detach queued first still counts.
         final kind = _state.error?.kind;
-        if (reason == AcpDetachReason.connectionLost &&
-            (kind == AcpSessionErrorKind.transport ||
-                kind == AcpSessionErrorKind.timeout)) {
+        if (kind == AcpSessionErrorKind.transport ||
+            kind == AcpSessionErrorKind.timeout) {
           _update(
             (s) => s.copyWith(
               status: AcpConnectionStatus.detached,
