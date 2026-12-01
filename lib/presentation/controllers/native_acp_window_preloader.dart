@@ -335,7 +335,11 @@ class NativeAcpWindowPreloader {
         stillWanted: () =>
             _isCurrent(generation) &&
             _canPreload(connectionId) &&
-            _windows.any((listed) => _identity(listed) == identity),
+            _windows.any(
+              (listed) =>
+                  listed.nativeAcpBridgeId == bridgeId &&
+                  listed.nativeAcpProviderId == providerId,
+            ),
       );
     } on Object catch (error) {
       _diagnostics.debug(

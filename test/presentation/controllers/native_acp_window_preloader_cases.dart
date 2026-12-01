@@ -439,10 +439,11 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
         canPreload = false;
         expect(stillWanted(), isFalse);
         canPreload = true;
-        // The window closed while the attach waited.
-        update(const <TmuxWindow>[]);
+        // The window closed while the attach waited; a shell window stays.
+        const shell = TmuxWindow(index: 0, name: 'shell', isActive: true);
+        update(const [shell]);
         expect(stillWanted(), isFalse);
-        update([_nativeWindow(1, 'a')]);
+        update([shell, _nativeWindow(1, 'a')]);
         expect(stillWanted(), isTrue);
         preloader.dispose();
         expect(stillWanted(), isFalse);
