@@ -205,18 +205,22 @@ as an unsequenced `output` frame, so a call is never replayed later:
 {"jsonrpc":"2.0","method":"monkeyssh/handoff/call","params":{"callId":"...","scope":"SCOPE","tool":"delegate_task","arguments":{}}}
 ```
 
-The client answers with two `input` notifications, which the bridge keeps for
-itself: `monkeyssh/handoff/ack` with the `callId` as soon as it has the call,
-and `monkeyssh/handoff/result` with `callId`, `text` and an optional
-`isError`. Until the ack, the bridge sends the call again every second, to
-whichever client is the writer then, so a client must ignore a `callId` it
-already has. A call nobody acknowledges within 10 seconds fails with a message
-telling the agent the app is not connected, and an acknowledged call is given
-55 seconds for its result, which keeps it under the 60 second limit some agents
-put on MCP calls. A call ends when the agent cancels it or its MCP server
-exits. MonkeyMux never starts an agent or answers a call by itself: the client
-decides what a task is, opens the other agent as an ordinary native window and
-passes results back.
+The client first claims the call with an `input` request,
+`monkeyssh/handoff/ack` with the `callId`, which the bridge keeps for itself
+and answers `{"pending":true}` while the call is still waiting. A client must
+not carry out a call whose claim comes back `false`: it read the call late (an
+app that was suspended), after the agent was already told the call had failed.
+The answer is the notification `monkeyssh/handoff/result` with `callId`, `text`
+and an optional `isError`.
+
+Until a call is claimed, the bridge sends it again every second, to whichever
+client is the writer then, so a client must ignore a `callId` it already has.
+A call nobody claims within 10 seconds fails with a message telling the agent
+the app is not connected, and a claimed call is given 55 seconds for its
+result, which keeps it under the 60 second limit some agents put on MCP calls.
+A call ends when the agent cancels it or its MCP server exits. MonkeyMux never
+starts an agent or answers a call by itself: the client decides what a task is,
+opens the other agent as an ordinary native window and passes results back.
 
 `start_acp_bridge` takes `"background":true` to create that window without
 making it the active one, so a chat an agent opened does not replace what the

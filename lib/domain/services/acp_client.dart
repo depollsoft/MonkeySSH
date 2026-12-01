@@ -141,16 +141,25 @@ final class AcpClient {
 
   /// Agent handoff tool calls the bridge relays (`monkeyssh/handoff/call`).
   ///
-  /// The bridge repeats a call until it is acknowledged, so the same call id
-  /// can arrive more than once.
+  /// The bridge repeats a call until it is claimed, so the same call id can
+  /// arrive more than once.
   Stream<AcpHandoffCall> get handoffCalls => _handoffCalls.stream;
 
-  /// Tells the bridge the handoff call [callId] was received, so it stops
-  /// repeating it and waits for [answerHandoffCall].
-  Future<void> acknowledgeHandoffCall(String callId) => connection.notify(
-    kAcpHandoffAckMethod,
-    params: <String, Object?>{'callId': callId},
-  );
+  /// Claims the handoff call [callId], so the bridge stops repeating it and
+  /// waits for [answerHandoffCall]. Returns whether the bridge is still
+  /// waiting for it: a call read late, after the agent was told it failed,
+  /// must not be carried out.
+  Future<bool> claimHandoffCall(
+    String callId, {
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    final result = await connection.request(
+      kAcpHandoffAckMethod,
+      params: <String, Object?>{'callId': callId},
+      timeout: timeout,
+    );
+    return result is Map && result['pending'] == true;
+  }
 
   /// Answers the handoff call [callId].
   Future<void> answerHandoffCall(String callId, AcpHandoffAnswer answer) =>

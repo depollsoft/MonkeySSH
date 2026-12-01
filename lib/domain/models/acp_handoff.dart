@@ -10,7 +10,7 @@ const kAcpAgentHandoffCapability = 'agent_handoff';
 /// Bridge notification carrying one handoff tool call for this client.
 const kAcpHandoffCallMethod = 'monkeyssh/handoff/call';
 
-/// Client notification telling the bridge a call was received.
+/// Client request claiming a call; the bridge answers `{"pending": bool}`.
 const kAcpHandoffAckMethod = 'monkeyssh/handoff/ack';
 
 /// Client notification carrying a call's answer.

@@ -1743,6 +1743,24 @@ touch "$HOME/installed"
     channel = _TestChannel(
       onWrite: (value) {
         final message = jsonDecode(value) as Map<String, dynamic>;
+        final data = message['data'];
+        if (message['type'] == 'input' &&
+            data is Map &&
+            data['method'] == kAcpHandoffAckMethod) {
+          // The bridge answers a claim directly, like the call itself.
+          channel.addText(
+            _frame({
+              'version': 1,
+              'type': 'output',
+              'bridgeId': _bridgeId,
+              'data': {
+                'jsonrpc': '2.0',
+                'id': data['id'],
+                'result': {'pending': true},
+              },
+            }),
+          );
+        }
         if (message['type'] != 'hello') return;
         channel
           ..addText(
@@ -1795,7 +1813,7 @@ touch "$HOME/installed"
     expect(call.tool, 'delegate_task');
     expect(call.arguments, {'agent': 'codex', 'task': 'Review'});
 
-    await client.acknowledgeHandoffCall('call-1');
+    expect(await client.claimHandoffCall('call-1'), isTrue);
     await client.answerHandoffCall(
       'call-1',
       const AcpHandoffAnswer.error('Codex is not installed.'),
@@ -1808,6 +1826,7 @@ touch "$HOME/installed"
     expect(inputs, [
       {
         'jsonrpc': '2.0',
+        'id': isNotNull,
         'method': kAcpHandoffAckMethod,
         'params': {'callId': 'call-1'},
       },

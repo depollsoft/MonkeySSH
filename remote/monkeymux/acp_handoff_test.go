@@ -173,6 +173,28 @@ func readHandoffTestCall(t *testing.T, conn net.Conn, reader *bufio.Reader) hand
 	}
 }
 
+// takeHandoffTestCall acknowledges callID as a request and returns whether
+// the bridge says the call is still waiting.
+func takeHandoffTestCall(t *testing.T, conn net.Conn, reader *bufio.Reader, callID string) bool {
+	t.Helper()
+	ack, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "ack-" + callID,
+		"method": handoffMethodAck, "params": map[string]any{"callId": callID}})
+	writeMcpUiClientInput(t, conn, string(ack))
+	for {
+		frame := readMcpUiWireFrame(t, conn, reader, 5*time.Second)
+		var answer struct {
+			ID     string `json:"id"`
+			Result struct {
+				Pending bool `json:"pending"`
+			} `json:"result"`
+		}
+		if frame.Type == "output" && json.Unmarshal(frame.Data, &answer) == nil &&
+			answer.ID == "ack-"+callID {
+			return answer.Result.Pending
+		}
+	}
+}
+
 func TestHandoffCallReachesWriterAndReturnsItsAnswer(t *testing.T) {
 	bridge, lines, sockPath := newMcpUiTestBridge(t)
 	conn, reader, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
@@ -210,9 +232,9 @@ func TestHandoffCallReachesWriterAndReturnsItsAnswer(t *testing.T) {
 		!strings.Contains(string(call.Params.Arguments), `"review"`) {
 		t.Fatalf("call = %#v", call)
 	}
-	ack, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": handoffMethodAck,
-		"params": map[string]any{"callId": call.Params.CallID}})
-	writeMcpUiClientInput(t, conn, string(ack))
+	if !takeHandoffTestCall(t, conn, reader, call.Params.CallID) {
+		t.Fatal("bridge reported a waiting call as gone")
+	}
 	result, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": handoffMethodResult,
 		"params": map[string]any{"callId": call.Params.CallID, "text": "started t1"}})
 	writeMcpUiClientInput(t, conn, string(result))
@@ -294,9 +316,9 @@ func TestHandoffTakenCallTimesOutWithoutAnAnswer(t *testing.T) {
 			handoffCallRequest{CallID: "1", Tool: "task_status"})
 	}()
 	call := readHandoffTestCall(t, conn, reader)
-	ack, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": handoffMethodAck,
-		"params": map[string]any{"callId": call.Params.CallID}})
-	writeMcpUiClientInput(t, conn, string(ack))
+	if !takeHandoffTestCall(t, conn, reader, call.Params.CallID) {
+		t.Fatal("bridge reported a waiting call as gone")
+	}
 	select {
 	case outcome := <-outcomes:
 		if outcome.Text != handoffTimedOutText || !outcome.IsError {
@@ -305,6 +327,25 @@ func TestHandoffTakenCallTimesOutWithoutAnAnswer(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("call did not time out")
 	}
+}
+
+func TestHandoffCallReadLateIsReportedGone(t *testing.T) {
+	setHandoffTestTimeouts(t, 150*time.Millisecond, time.Second, 20*time.Millisecond)
+	bridge, lines, sockPath := newMcpUiTestBridge(t)
+	bridge.ensureHandoffState().registerScope(handoffTestScope)
+	// The client is attached and is sent the call, but answers only after
+	// the bridge has given up on it, like an app that was suspended.
+	conn, reader, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
+	outcome := callHandoffBridge(context.Background(), sockPath, handoffTestScope,
+		handoffCallRequest{CallID: "1", Tool: "delegate_task"})
+	if !outcome.IsError || outcome.Text != handoffNotConnectedText {
+		t.Fatalf("outcome = %#v", outcome)
+	}
+	call := readHandoffTestCall(t, conn, reader)
+	if takeHandoffTestCall(t, conn, reader, call.Params.CallID) {
+		t.Fatal("bridge reported a call it gave up on as still waiting")
+	}
+	assertNoProviderLine(t, lines, 100*time.Millisecond)
 }
 
 func TestHandoffRefusesUnknownScope(t *testing.T) {

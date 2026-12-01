@@ -97,9 +97,13 @@ type handoffCallOutcome struct {
 
 type handoffPendingCall struct {
 	notification json.RawMessage
-	acked        chan struct{}
-	ackOnce      sync.Once
-	outcome      chan handoffCallOutcome
+	// acked closes once a client has taken the call. taken and gone are
+	// guarded by the bridge state's mu: a call is either taken by a client
+	// or given up on, never both.
+	acked   chan struct{}
+	taken   bool
+	gone    bool
+	outcome chan handoffCallOutcome
 }
 
 type handoffBridgeState struct {
@@ -321,9 +325,22 @@ func (b *acpBridge) runHandoffCall(
 	state.mu.Unlock()
 	defer func() {
 		state.mu.Lock()
+		call.gone = true
 		delete(state.calls, callID)
 		state.mu.Unlock()
 	}()
+	// giveUp ends a call no client took. A client that takes it at the same
+	// moment wins, and the call goes on to wait for its answer.
+	giveUp := func() bool {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		if call.taken {
+			return false
+		}
+		call.gone = true
+		delete(state.calls, callID)
+		return true
+	}
 
 	// A client that attaches while the call waits gets it on the next tick;
 	// the client drops a call it has already taken.
@@ -341,7 +358,10 @@ func (b *acpBridge) runHandoffCall(
 		case <-ticker.C:
 			b.deliverHandoffCall(call)
 		case <-attach.C:
-			return failed(handoffNotConnectedText)
+			if giveUp() {
+				return failed(handoffNotConnectedText)
+			}
+			acked = true
 		case <-ctx.Done():
 			return failed("cancelled")
 		case <-b.done:
@@ -373,10 +393,14 @@ func (b *acpBridge) deliverHandoffCall(call *handoffPendingCall) {
 	}
 }
 
-// handleHandoffClientMessage takes the client's handoff notifications, which
-// are for the bridge and never reach the provider.
-func (b *acpBridge) handleHandoffClientMessage(raw json.RawMessage) bool {
+// handleHandoffClientMessage takes the client's handoff messages, which are
+// for the bridge and never reach the provider. An ack sent as a request is
+// answered with whether the call is still waiting, so a client that read the
+// call late (an app that was suspended, say) does not act on one the agent
+// was already told had failed.
+func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json.RawMessage) bool {
 	var message struct {
+		ID     json.RawMessage    `json:"id"`
 		Method string             `json:"method"`
 		Params handoffCallOutcome `json:"params"`
 	}
@@ -390,25 +414,36 @@ func (b *acpBridge) handleHandoffClientMessage(raw json.RawMessage) bool {
 	b.mu.Lock()
 	state := b.handoff
 	b.mu.Unlock()
-	if state == nil {
+	var call *handoffPendingCall
+	if state != nil {
+		state.mu.Lock()
+		call = state.calls[message.Params.CallID]
+		if call != nil && call.gone {
+			call = nil
+		}
+		if call != nil && !call.taken {
+			call.taken = true
+			close(call.acked)
+		}
+		state.mu.Unlock()
+	}
+	if message.Method == handoffMethodAck {
+		if len(message.ID) > 0 && string(message.ID) != "null" {
+			result, _ := json.Marshal(map[string]bool{"pending": call != nil})
+			b.enqueueDirectOutput(client, buildMcpUiJSONRPCResult(message.ID, result))
+		}
 		return true
 	}
-	state.mu.Lock()
-	call := state.calls[message.Params.CallID]
-	state.mu.Unlock()
 	if call == nil {
 		return true
 	}
-	call.ackOnce.Do(func() { close(call.acked) })
-	if message.Method == handoffMethodResult {
-		outcome := message.Params
-		if len(outcome.Text) > handoffMaxResultBytes {
-			outcome.Text = strings.ToValidUTF8(outcome.Text[:handoffMaxResultBytes], "")
-		}
-		select {
-		case call.outcome <- outcome:
-		default:
-		}
+	outcome := message.Params
+	if len(outcome.Text) > handoffMaxResultBytes {
+		outcome.Text = strings.ToValidUTF8(outcome.Text[:handoffMaxResultBytes], "")
+	}
+	select {
+	case call.outcome <- outcome:
+	default:
 	}
 	return true
 }

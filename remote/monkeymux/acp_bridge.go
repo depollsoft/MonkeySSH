@@ -2156,7 +2156,7 @@ func (b *acpBridge) handleAttach(
 				})
 				continue
 			}
-			if b.handleHandoffClientMessage(message.Data) {
+			if b.handleHandoffClientMessage(client, message.Data) {
 				continue
 			}
 			envelope := parseAcpEnvelope(message.Data)

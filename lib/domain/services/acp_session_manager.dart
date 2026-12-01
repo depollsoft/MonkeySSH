@@ -4089,9 +4089,25 @@ class _SessionController {
   }
 
   Future<void> _answerHandoffCall(AcpHandoffCall call) async {
+    try {
+      if (!await attachment.client.claimHandoffCall(call.callId)) {
+        // The agent was already told this call failed.
+        _diagnostics.info('acp.handoff', 'call_expired');
+        return;
+      }
+    } on Object catch (error) {
+      // Nothing was started. The bridge sends the call again if it is still
+      // waiting, for example after a reconnect.
+      _seenHandoffCalls.remove(call.callId);
+      _diagnostics.warning(
+        'acp.handoff',
+        'claim_failed',
+        fields: {'errorType': error.runtimeType},
+      );
+      return;
+    }
     AcpHandoffAnswer answer;
     try {
-      await attachment.client.acknowledgeHandoffCall(call.callId);
       final host = _manager.handoffHost;
       answer = host == null
           ? const AcpHandoffAnswer.error(

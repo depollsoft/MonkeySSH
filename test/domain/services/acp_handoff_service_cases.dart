@@ -53,12 +53,14 @@ void registerDomainServicesAcpHandoffServiceTests() {
     late AcpSessionManager manager;
     late _Agents agents;
     late List<_Prompt> prompts;
+    late Set<String> expiredCalls;
     var enabled = true;
     var callCounter = 0;
 
     setUp(() {
       database = AppDatabase.forTesting(NativeDatabase.memory());
       prompts = [];
+      expiredCalls = {};
       enabled = true;
       callCounter = 0;
       agents = _Agents();
@@ -66,6 +68,13 @@ void registerDomainServicesAcpHandoffServiceTests() {
         supportsAgentHandoff: true,
         transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
           onRequest: (wire, id, method, params) {
+            if (method == kAcpHandoffAckMethod) {
+              // The bridge says whether the call is still waiting.
+              wire.reply(id, {
+                'pending': !expiredCalls.contains(params['callId']),
+              });
+              return true;
+            }
             if (method != 'session/prompt') return false;
             final blocks = (params['prompt']! as List).cast<Map>();
             prompts.add((
@@ -146,11 +155,9 @@ void registerDomainServicesAcpHandoffServiceTests() {
       final params = answer();
       expect(params, isNotNull, reason: 'no answer for $tool');
       expect(
-        wire.notifications.where(
-          (notification) =>
-              notification.method == kAcpHandoffAckMethod &&
-              notification.params['callId'] == id,
-        ),
+        wire
+            .paramsFor(kAcpHandoffAckMethod)
+            .where((claim) => claim['callId'] == id),
         hasLength(1),
       );
       return (
@@ -346,6 +353,29 @@ void registerDomainServicesAcpHandoffServiceTests() {
       final noTask = await call(parent, 'task_status', {'task_id': 't9'});
       expect(noTask.isError, isTrue);
       expect(connector.started, hasLength(1));
+    });
+
+    test('a call the bridge gave up on is not carried out', () async {
+      final parent = await startParent();
+      final wire = connector.transports[parent.bridgeId]!;
+      expiredCalls.add('late');
+      wire.notify(kAcpHandoffCallMethod, {
+        'callId': 'late',
+        'scope': (handoffServer(wire)!['args']! as List).single,
+        'tool': 'delegate_task',
+        'arguments': {'agent': 'codex', 'task': 'Too late'},
+      });
+      for (var attempt = 0; attempt < 5; attempt++) {
+        await _pump();
+      }
+      expect(wire.paramsFor(kAcpHandoffAckMethod), hasLength(1));
+      expect(connector.started, hasLength(1));
+      expect(
+        wire.notifications.where(
+          (notification) => notification.method == kAcpHandoffResultMethod,
+        ),
+        isEmpty,
+      );
     });
 
     test('a task belongs to the conversation that started it', () async {
