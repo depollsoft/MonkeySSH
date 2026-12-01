@@ -51,8 +51,8 @@ type acpTranscriptState struct {
 	// prompts holds forwarded prompts until the provider answers them. One it
 	// rejects before any output did not run, and the client takes it back.
 	prompts map[string]*acpTranscriptPrompt
-	// echoing is the prompt whose echo the provider is streaming.
-	echoing *acpTranscriptEcho
+	// echoes holds, per session, the prompts whose echo may still arrive.
+	echoes map[string]*acpSessionEchoes
 	// sessions interns session IDs so entries share one copy of each.
 	sessions map[string]string
 }
@@ -60,21 +60,6 @@ type acpTranscriptState struct {
 type acpTranscriptPrompt struct {
 	sessionID string
 	output    bool
-}
-
-// acpTranscriptEcho follows an echo the provider streams in pieces, possibly
-// between other notifications. While its text so far begins more than one
-// prompt, the oldest of those counts as echoed until a later piece decides.
-type acpTranscriptEcho struct {
-	sessionID string
-	text      string
-	// candidates are the prompts the text so far begins, oldest first.
-	candidates []string
-	marked     string
-	// loose follows an echo that matched no prompt by content: it continues
-	// until a piece begins another prompt.
-	loose   bool
-	entries []*acpTranscriptEntry
 }
 
 type acpTranscriptEntry struct {
@@ -86,17 +71,9 @@ type acpTranscriptEntry struct {
 	kind      string
 	data      json.RawMessage
 	bytes     int
-	// requestID and echoed belong to a prompt the bridge forwarded.
+	// requestID belongs to a prompt the bridge forwarded.
 	requestID string
 	prompt    bool
-	steer     bool
-	echoed    bool
-	// echoOf is the request of the prompt a provider echo repeats; the echo
-	// goes with that prompt if the provider rejects it.
-	echoOf string
-	// messageID and text identify a prompt block in the provider's echo.
-	messageID string
-	text      string
 	// chunk is the parsed form of the newest entry while deltas still merge.
 	chunk *acpTextChunk
 	// sealed stops later deltas merging in, across a load's start or end.
@@ -290,11 +267,14 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 			}
 		}
 	}
+	if !inLoad && kind == "user_message_chunk" && b.consumePromptEchoLocked(sessionID, data) {
+		// The prompt it echoes is already in the transcript.
+		return
+	}
 	if len(data)+acpReplayEventOverheadBytes > acpTranscriptEntryMaxBytes {
 		return
 	}
 	var replaying *acpTranscriptLoad
-	echoOf := ""
 	if inLoad {
 		// Notifications do not say which load they answer. When loads of one
 		// session overlap, the newest owns the replay: if it fails, an older
@@ -313,8 +293,6 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 		if replaying != nil && acpConversationKind(kind) {
 			replaying.sawTranscript = true
 		}
-	} else if kind == "user_message_chunk" {
-		echoOf = b.matchPromptEchoLocked(sessionID, data)
 	}
 	sessionID = b.transcript.internSession(sessionID)
 	if acpSessionStateKind(kind) {
@@ -332,8 +310,7 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 	}
 	if count := len(b.transcript.entries); count > 0 && acpMergeableTextKind(kind) {
 		last := b.transcript.entries[count-1]
-		if !last.prompt && !last.sealed && last.load == replaying && last.echoOf == echoOf &&
-			last.kind == kind && last.sequence+1 == sequence {
+		if !last.prompt && !last.sealed && last.load == replaying && last.kind == kind && last.sequence+1 == sequence {
 			started := last.chunk == nil
 			if started {
 				last.chunk = parseAcpTextChunk(last.data)
@@ -352,35 +329,18 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 				last.sequence = sequence
 				last.bytes += growth
 				b.transcript.bytes += growth
-				b.trackEchoEntryLocked(last)
 				b.trimTranscriptLocked()
 				return
 			}
 		}
 	}
-	entry := &acpTranscriptEntry{
+	b.addTranscriptEntryLocked(&acpTranscriptEntry{
 		sequence:  sequence,
 		sessionID: sessionID,
 		kind:      kind,
 		data:      data,
 		load:      replaying,
-		echoOf:    echoOf,
-	}
-	b.trackEchoEntryLocked(entry)
-	b.addTranscriptEntryLocked(entry)
-}
-
-// trackEchoEntryLocked remembers an entry holding part of the echo in
-// progress, so it follows the prompt the echo turns out to repeat.
-func (b *acpBridge) trackEchoEntryLocked(entry *acpTranscriptEntry) {
-	echoing := b.transcript.echoing
-	if echoing == nil || entry.echoOf == "" || entry.echoOf != echoing.marked {
-		return
-	}
-	if count := len(echoing.entries); count > 0 && echoing.entries[count-1] == entry {
-		return
-	}
-	echoing.entries = append(echoing.entries, entry)
+	})
 }
 
 // acpConversationKind reports a session/update that adds to the
@@ -564,162 +524,6 @@ func (e *acpTranscriptEntry) encoded() json.RawMessage {
 	return e.data
 }
 
-// acpUserChunkIdentity returns the message ID and text of a user message
-// chunk, either of which may be empty.
-func acpUserChunkIdentity(data json.RawMessage) (messageID, text string) {
-	var notification struct {
-		Params struct {
-			Update struct {
-				MessageID string `json:"messageId"`
-				Content   struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"content"`
-			} `json:"update"`
-		} `json:"params"`
-	}
-	if json.Unmarshal(data, &notification) != nil {
-		return "", ""
-	}
-	update := notification.Params.Update
-	if update.Content.Type == "text" {
-		text = update.Content.Text
-	}
-	return update.MessageID, text
-}
-
-// matchPromptEchoLocked finds the prompt forwarded to sessionID that a
-// provider echo repeats, marks it echoed (its echo is in the transcript in
-// its place), and returns its request.
-//
-// The echo is matched as the client matches it: by message ID, else by
-// content among the current turn's prompt and the steers sent since, so a
-// steer forwarded before the prompt's echo is not taken for it. An echo can
-// stream in pieces, between other notifications; while its text so far
-// begins more than one prompt, the oldest counts as echoed until a later
-// piece tells them apart.
-func (b *acpBridge) matchPromptEchoLocked(sessionID string, data json.RawMessage) string {
-	messageID, text := acpUserChunkIdentity(data)
-	type group struct {
-		requestID string
-		messageID string
-		steer     bool
-		echoed    bool
-		text      strings.Builder
-	}
-	// One pass collects each prompt sent to sessionID and its text.
-	var groups []*group
-	byRequest := make(map[string]*group)
-	for _, entry := range b.transcript.entries {
-		if !entry.prompt || entry.sessionID != sessionID {
-			continue
-		}
-		g, seen := byRequest[entry.requestID]
-		if !seen {
-			g = &group{requestID: entry.requestID, messageID: entry.messageID, steer: entry.steer, echoed: entry.echoed}
-			byRequest[entry.requestID] = g
-			groups = append(groups, g)
-		}
-		g.text.WriteString(entry.text)
-	}
-	promptText := func(requestID string) string {
-		if g, ok := byRequest[requestID]; ok {
-			return g.text.String()
-		}
-		return ""
-	}
-	setEchoed := func(requestID string, echoed bool) {
-		for _, entry := range b.transcript.entries {
-			if entry.prompt && entry.requestID == requestID {
-				entry.echoed = echoed
-			}
-		}
-	}
-	if messageID != "" {
-		for _, g := range groups {
-			if g.messageID == messageID {
-				setEchoed(g.requestID, true)
-				b.transcript.echoing = nil
-				return g.requestID
-			}
-		}
-	}
-	// The current turn begins at its prompt; earlier turns' prompts that were
-	// never echoed are no longer expected.
-	turn := groups
-	for index := len(groups) - 1; index >= 0; index-- {
-		if !groups[index].steer {
-			turn = groups[index:]
-			break
-		}
-	}
-	var starts []string
-	for _, g := range turn {
-		if !g.echoed && text != "" && strings.HasPrefix(g.text.String(), text) {
-			starts = append(starts, g.requestID)
-		}
-	}
-	if echoing := b.transcript.echoing; echoing != nil && echoing.sessionID == sessionID {
-		if echoing.loose {
-			if len(starts) == 0 {
-				echoing.text += text
-				return echoing.marked
-			}
-		} else if text == "" {
-			// A piece without text continues the echo in progress.
-			return echoing.marked
-		} else {
-			extended := echoing.text + text
-			var still []string
-			for _, requestID := range echoing.candidates {
-				if strings.HasPrefix(promptText(requestID), extended) {
-					still = append(still, requestID)
-				}
-			}
-			if len(still) > 0 {
-				echoing.text = extended
-				echoing.candidates = still
-				if !slices.Contains(still, echoing.marked) {
-					// A later piece told the prompts apart.
-					setEchoed(echoing.marked, false)
-					echoing.marked = still[0]
-					setEchoed(echoing.marked, true)
-					for _, entry := range echoing.entries {
-						entry.echoOf = echoing.marked
-					}
-				}
-				marked := echoing.marked
-				if len(still) == 1 && promptText(marked) == extended {
-					b.transcript.echoing = nil
-				}
-				return marked
-			}
-		}
-	}
-	b.transcript.echoing = nil
-	echo := &acpTranscriptEcho{sessionID: sessionID, text: text, candidates: starts}
-	if len(starts) == 0 {
-		// Without a content match, echoes arrive in the order the prompts
-		// were sent.
-		for _, g := range turn {
-			if !g.echoed {
-				echo.candidates = []string{g.requestID}
-				echo.loose = true
-				break
-			}
-		}
-		if len(echo.candidates) == 0 {
-			return ""
-		}
-	}
-	echo.marked = echo.candidates[0]
-	setEchoed(echo.marked, true)
-	if echo.loose || len(echo.candidates) > 1 || promptText(echo.marked) != text {
-		b.transcript.echoing = echo
-	}
-	return echo.marked
-}
-
 func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.RawMessage) {
 	var prompt struct {
 		SessionID string            `json:"sessionId"`
@@ -759,11 +563,8 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 			b.transcript.prompts = make(map[string]*acpTranscriptPrompt)
 		}
 		b.transcript.prompts[id] = &acpTranscriptPrompt{sessionID: prompt.SessionID}
-		// A new turn: an echo still in progress belongs to the last one.
-		b.transcript.echoing = nil
 	}
-	var messageIDText string
-	_ = json.Unmarshal(messageID, &messageIDText)
+	b.expectPromptEchoLocked(prompt.SessionID, id, method == "_session/steering", prompt.Prompt)
 	sessionID := b.transcript.internSession(prompt.SessionID)
 	remaining := acpPromptTranscriptMaxBytes
 	for _, block := range prompt.Prompt {
@@ -783,13 +584,6 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 			continue
 		}
 		remaining -= len(data)
-		var content struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		}
-		if json.Unmarshal(block, &content) != nil || content.Type != "text" {
-			content.Text = ""
-		}
 		b.addTranscriptEntryLocked(&acpTranscriptEntry{
 			sequence:  b.nextSequence,
 			sessionID: sessionID,
@@ -797,9 +591,6 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 			data:      data,
 			requestID: id,
 			prompt:    true,
-			steer:     method == "_session/steering",
-			messageID: messageIDText,
-			text:      content.Text,
 		})
 	}
 }
@@ -810,26 +601,24 @@ func (b *acpBridge) forgetTranscriptRequestLocked(id string) {
 	delete(b.transcript.loads, id)
 	delete(b.transcript.steering, id)
 	delete(b.transcript.prompts, id)
-	if b.transcript.echoing != nil && slices.Contains(b.transcript.echoing.candidates, id) {
-		b.transcript.echoing = nil
+	for sessionID := range b.transcript.echoes {
+		b.forgetPromptEchoLocked(sessionID, id)
 	}
-	// The provider's echo of the prompt goes with it.
 	b.removeTranscriptEntriesLocked(func(_ int, entry *acpTranscriptEntry) bool {
-		return (entry.prompt && entry.requestID == id) || entry.echoOf == id
+		return entry.prompt && entry.requestID == id
 	})
 }
 
 // appendTranscriptTailLocked appends the transcript as pending frames: the
 // conversation since each session's last history replay, its current session
-// state, and the prompts the provider did not echo, in the order they
-// happened.
+// state, and the prompts the bridge forwarded, in the order they happened.
 //
 // What a load still in flight has replayed is left out: until the load
 // succeeds the earlier history is the conversation, and a view sent both
 // could not take back the partial copy if the load failed.
 func (b *acpBridge) appendTranscriptTailLocked(frames []acpWireMessage) []acpWireMessage {
 	for _, entry := range b.transcript.entries {
-		if entry.echoed || b.stagedLoadLocked(entry) != nil {
+		if b.stagedLoadLocked(entry) != nil {
 			continue
 		}
 		frames = append(frames, acpWireMessage{

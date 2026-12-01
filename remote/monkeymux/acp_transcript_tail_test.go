@@ -346,8 +346,8 @@ func TestAcpTranscriptSteerEchoKeepsOtherPrompts(t *testing.T) {
 	assertTranscriptTail(t, readTranscriptTail(t, bridge),
 		transcriptTestUpdate{"user_message_chunk", "original"},
 		transcriptTestUpdate{"agent_message_chunk", "working"},
-		transcriptTestUpdate{"agent_message_chunk", " more"},
 		transcriptTestUpdate{"user_message_chunk", "steer"},
+		transcriptTestUpdate{"agent_message_chunk", " more"},
 		transcriptTestUpdate{"user_message_chunk", "follow-up"},
 	)
 }
@@ -593,9 +593,9 @@ func TestAcpTranscriptMatchesADelayedEchoToItsPrompt(t *testing.T) {
 	// The provider echoes the original prompt only after the steer went out.
 	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "original"))
 	assertTranscriptTail(t, readTranscriptTail(t, bridge),
+		transcriptTestUpdate{"user_message_chunk", "original"},
 		transcriptTestUpdate{"agent_message_chunk", "working"},
 		transcriptTestUpdate{"user_message_chunk", "steer"},
-		transcriptTestUpdate{"user_message_chunk", "original"},
 	)
 }
 
@@ -607,8 +607,8 @@ func TestAcpTranscriptFollowsAnEchoStreamedInPieces(t *testing.T) {
 	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "hello"))
 	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", " world"))
 	assertTranscriptTail(t, readTranscriptTail(t, bridge),
-		transcriptTestUpdate{"user_message_chunk", "hello there"},
 		transcriptTestUpdate{"user_message_chunk", "hello world"},
+		transcriptTestUpdate{"user_message_chunk", "hello there"},
 	)
 }
 
@@ -812,8 +812,63 @@ func TestAcpTranscriptFollowsAnEchoAcrossOtherOutput(t *testing.T) {
 	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", " world"))
 	assertTranscriptTail(t, readTranscriptTail(t, bridge),
 		transcriptTestUpdate{"user_message_chunk", "original"},
-		transcriptTestUpdate{"user_message_chunk", "hello"},
+		transcriptTestUpdate{"user_message_chunk", "hello world"},
 		transcriptTestUpdate{"agent_message_chunk", "working"},
-		transcriptTestUpdate{"user_message_chunk", " world"},
 	)
+}
+
+func TestAcpTranscriptMatchesNonTextEchoes(t *testing.T) {
+	bridge := newTestAcpBridge()
+	image := func(data string) string {
+		return fmt.Sprintf(`{"type":"image","mimeType":"image/png","data":%q}`, data)
+	}
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"root","prompt":[`+image("AAAA")+`]}}`)
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":2,"method":"_session/steering","params":{"sessionId":"root","prompt":[`+image("BBBB")+`]}}`)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":2,"result":{"outcome":"injected"}}`)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"user_message_chunk","content":`+image("BBBB")+`}}}`)
+	got := readTranscriptTailData(t, bridge)
+	if len(got) != 2 || !strings.Contains(got[0], "AAAA") || !strings.Contains(got[1], "BBBB") {
+		t.Fatalf("transcript = %v", got)
+	}
+}
+
+func TestAcpTranscriptFollowsALongEchoInSmallPieces(t *testing.T) {
+	bridge := newTestAcpBridge()
+	text := strings.Repeat("abcdefgh", 100*1024)
+	transcriptTestPrompt(t, bridge, "session/prompt", 1, text)
+	for offset := 0; offset < len(text); offset += 100 {
+		publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", text[offset:min(offset+100, len(text))]))
+	}
+	assertTranscriptTail(t, readTranscriptTail(t, bridge),
+		transcriptTestUpdate{"user_message_chunk", text},
+	)
+}
+
+func TestAcpTranscriptKeepsAPromptAndAShorterSteerItBegins(t *testing.T) {
+	bridge := newTestAcpBridge()
+	transcriptTestPrompt(t, bridge, "session/prompt", 1, "hello world")
+	transcriptTestPrompt(t, bridge, "_session/steering", 2, "hello")
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":2,"result":{"outcome":"injected"}}`)
+	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "hello"))
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}`)
+	assertTranscriptTail(t, readTranscriptTail(t, bridge),
+		transcriptTestUpdate{"user_message_chunk", "hello world"},
+		transcriptTestUpdate{"user_message_chunk", "hello"},
+	)
+}
+
+func TestAcpTranscriptEchoProgressIsPerSession(t *testing.T) {
+	bridge := newTestAcpBridge()
+	transcriptTestPrompt(t, bridge, "session/prompt", 1, "original")
+	transcriptTestPrompt(t, bridge, "_session/steering", 2, "hello world")
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":2,"result":{"outcome":"injected"}}`)
+	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "hello"))
+	// A prompt in a forked session does not end the root's echo.
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"fork","prompt":[{"type":"text","text":"other"}]}}`)
+	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", " world"))
+	got := readTranscriptTailData(t, bridge)
+	if len(got) != 3 || !strings.Contains(got[0], `"text":"original"`) ||
+		!strings.Contains(got[1], `"text":"hello world"`) || !strings.Contains(got[2], `"text":"other"`) {
+		t.Fatalf("transcript = %v", got)
+	}
 }
