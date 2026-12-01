@@ -1661,6 +1661,12 @@ func (b *acpBridge) publish(
 		// A replayed state or capability describes a past run.
 		child.Update.Capabilities = nil
 		child.Update.State = nil
+		// A known child keeps its current title and description: a load that
+		// fails must not leave its history's labels behind.
+		if _, known := b.childIndex[child.Update.Child]; known {
+			child.Update.Title = nil
+			child.Update.Description = nil
+		}
 	}
 	retainedChild := b.retainChildLocked(child)
 	if pendingID != "" &&
