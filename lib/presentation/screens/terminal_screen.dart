@@ -13127,9 +13127,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               .getSession(connectionId);
       if (session != null) {
         hasSession = true;
-        _syncAppThemeOverrideFromSession(session);
       }
     }
+    _endAppThemeOverridePreview();
     setState(() => _sessionThemeOverride = theme);
     DiagnosticsLogService.instance.info(
       'terminal.theme',
@@ -13201,6 +13201,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     setState(() => _sessionThemeOverride = theme);
     _lastBuildAppliedTheme = theme;
     _applyTerminalThemeToSession(theme, reason: 'theme_picker_preview');
+    _previewAppThemeOverride(theme);
   }
 
   void _restoreThemePickerPreview({
@@ -13210,6 +13211,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     setState(() => _sessionThemeOverride = previousSessionThemeOverride);
     _lastBuildAppliedTheme = previousTheme;
     _applyTerminalThemeToSession(previousTheme, reason: 'theme_picker_cancel');
+    _endAppThemeOverridePreview();
   }
 
   Future<void> _saveThemeToHost(
