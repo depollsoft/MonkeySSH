@@ -614,9 +614,11 @@ func TestAcpAdaptiveReplayPolicy(t *testing.T) {
 		replayBytes           int
 		replayIncomplete      bool
 		containsClientRequest bool
+		transcriptTail        bool
 		want                  string
 	}{
 		{name: "short complete replay stays direct", mode: "adaptive", replayBytes: acpAdaptiveReplayMaxBytes, want: "direct"},
+		{name: "transcript tail client takes the tail", mode: "adaptive", transcriptTail: true, want: "pending"},
 		{name: "large replay becomes pending-only", mode: "adaptive", replayBytes: acpAdaptiveReplayMaxBytes + 1, want: "pending"},
 		{name: "incomplete replay becomes pending-only", mode: "adaptive", replayIncomplete: true, want: "pending"},
 		{name: "historical client request becomes pending-only", mode: "adaptive", containsClientRequest: true, want: "pending"},
@@ -627,6 +629,9 @@ func TestAcpAdaptiveReplayPolicy(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			hello := acpWireMessage{ReplayMode: test.mode, LastAck: test.lastAck}
+			if test.transcriptTail {
+				hello.Capabilities = []string{"transcript_tail"}
+			}
 			got := replayModeForAttach(
 				hello,
 				test.replayBytes,
@@ -814,7 +819,7 @@ func TestAcpAdaptiveAttachEchoesDirectForSafeShortReplay(t *testing.T) {
 	}
 }
 
-func TestAcpChildAssociationRetainsOnlyRoutingFields(t *testing.T) {
+func TestAcpChildAssociationRetainsRoutingFieldsAndLiveState(t *testing.T) {
 	b := newTestAcpBridge()
 	raw := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent","update":{"sessionUpdate":"subagent_update","sessionId":"child","title":"private","state":{"state":"running"}}}}`)
 	b.publish("output", raw, "", nil)
@@ -823,7 +828,7 @@ func TestAcpChildAssociationRetainsOnlyRoutingFields(t *testing.T) {
 		t.Fatalf("got %d child associations", len(b.childAssociations))
 	}
 	encoded, err := json.Marshal(b.childAssociations[0])
-	if err != nil || string(encoded) != `{"sessionId":"parent","update":{"sessionUpdate":"subagent_update","sessionId":"child"}}` {
+	if err != nil || string(encoded) != `{"sessionId":"parent","update":{"sessionUpdate":"subagent_update","sessionId":"child","state":{"state":"running"}}}` {
 		t.Fatalf("unexpected routing snapshot %s, %v", encoded, err)
 	}
 }
@@ -993,7 +998,9 @@ func TestAcpCompactReplayRetainsOnlyTranscriptAndOutstandingRequests(t *testing.
 	chunk := func(kind, text string) string {
 		return fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":%q,"content":{"type":"text","text":%q}}}}`, kind, text)
 	}
-	publish(chunk("agent_message_chunk", strings.Repeat("x", acpAdaptiveReplayMaxBytes)))
+	// A transcript client gets the transcript, which includes it.
+	early := chunk("agent_message_chunk", strings.Repeat("x", acpAdaptiveReplayMaxBytes/2))
+	publish(early)
 	first, second := chunk("user_message_chunk", "question"), chunk("agent_message_chunk", "answer")
 	publish(first)
 	publish(chunk("notice", "old notice"))
@@ -1006,7 +1013,7 @@ func TestAcpCompactReplayRetainsOnlyTranscriptAndOutstandingRequests(t *testing.
 	if hello.ReplayMode != "pending" {
 		t.Fatalf("replay mode = %q", hello.ReplayMode)
 	}
-	for _, want := range []string{first, second, permission} {
+	for _, want := range []string{early, first, second, permission} {
 		got := readTestAcpFrame(t, reader, peer)
 		if got.Type != "pending" || got.Sequence != 0 || string(got.Data) != want {
 			t.Fatalf("unexpected compact replay frame: %s", got.Type)
@@ -2004,18 +2011,22 @@ func TestAcpProviderExitPublishesExitedState(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer bridge.stop()
-	deadline := time.Now().Add(time.Second)
+	// The bridge records the exited state before it publishes the state
+	// frame, so wait for the frame itself rather than the snapshot.
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		info := bridge.snapshot()
-		if info.State == "exited" {
-			if code := lastPublishedExitCode(bridge); code == nil || *code != 7 {
-				t.Fatalf("exit code = %#v, want 7", code)
+		if code := lastPublishedExitCode(bridge); code != nil {
+			if *code != 7 {
+				t.Fatalf("exit code = %d, want 7", *code)
+			}
+			if state := bridge.snapshot().State; state != "exited" {
+				t.Fatalf("state = %q, want exited", state)
 			}
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("provider did not enter exited state")
+	t.Fatal("provider exit was not published")
 }
 
 func TestAcpProviderCommandUsesPipesNotTerminal(t *testing.T) {

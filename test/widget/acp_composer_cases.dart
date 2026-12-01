@@ -15,7 +15,9 @@ import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
+import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
+import 'package:monkeyssh/presentation/widgets/terminal_menu_style.dart';
 import 'package:xterm/xterm.dart';
 
 import '../helpers/tooltip_finder.dart';
@@ -453,6 +455,89 @@ void registerWidgetAcpComposerTests() {
       await tester.pump();
 
       expect(controller.text, '/debug ');
+    });
+
+    testWidgets('keyboard arrows + tab complete the highlighted command', (
+      tester,
+    ) async {
+      final controller = _makeController(
+        _RecordingManager(),
+        session: _session(
+          commands: const [
+            AcpAvailableCommand(name: 'build', description: 'Build'),
+            AcpAvailableCommand(name: 'debug', description: 'Debug'),
+            AcpAvailableCommand(name: 'deploy', description: 'Deploy'),
+          ],
+        ),
+      );
+      addTearDown(controller.dispose);
+      await _pump(tester, controller);
+
+      await tester.tap(find.byType(TextField));
+      await tester.enterText(find.byType(TextField), '/');
+      await tester.pump();
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+
+      expect(controller.text, '/debug ');
+      expect(controller.isSlashActive, isFalse);
+    });
+
+    testWidgets('toolbar arrows, tab and enter drive the slash picker', (
+      tester,
+    ) async {
+      final manager = _RecordingManager();
+      final controller = _makeController(
+        manager,
+        session: _session(
+          commands: const [
+            AcpAvailableCommand(name: 'build', description: 'Build'),
+            AcpAvailableCommand(name: 'debug', description: 'Debug'),
+            AcpAvailableCommand(name: 'deploy', description: 'Deploy'),
+          ],
+        ),
+      );
+      addTearDown(controller.dispose);
+      final focus = AcpComposerFocusController()
+        ..isSendModifierArmed = (() => false);
+      await _pump(tester, controller, focusController: focus);
+
+      await tester.tap(find.byType(TextField));
+      await tester.enterText(find.byType(TextField), '/');
+      await tester.pump();
+
+      // Up wraps from the first command to the last, Down moves back.
+      focus.sendSpecialKey(TerminalKey.arrowUp);
+      await tester.pump();
+      focus.sendSpecialKey(TerminalKey.arrowUp);
+      await tester.pump();
+      focus.sendSpecialKey(TerminalKey.arrowDown);
+      await tester.pump();
+      expect(controller.text, '/');
+      focus.sendSpecialKey(TerminalKey.tab);
+      await tester.pump();
+      expect(controller.text, '/deploy ');
+      expect(controller.isSlashActive, isFalse);
+
+      // Enter accepts too.
+      await tester.enterText(find.byType(TextField), '/');
+      await tester.pump();
+      focus.sendSpecialKey(TerminalKey.arrowDown);
+      await tester.pump();
+      focus.sendSpecialKey(TerminalKey.enter);
+      await tester.pump();
+      expect(controller.text, '/debug ');
+      expect(manager.promptCount, 0);
+
+      // With the picker closed, Tab is text again.
+      focus.sendSpecialKey(TerminalKey.tab);
+      await tester.pump();
+      expect(controller.text, '/debug \t');
     });
 
     testWidgets('large system paste becomes a removable text chip', (
@@ -1324,6 +1409,212 @@ void registerWidgetAcpComposerTests() {
         await tester.pump();
         expect(focusChanges, 2);
       });
+
+      testWidgets(
+        'collapses an empty composer when the system keyboard is dismissed',
+        (tester) async {
+          final keyboard = SystemKeyboardVisibilityController.instance
+            ..debugSetVisible(visible: false);
+          addTearDown(() => keyboard.debugSetVisible(visible: null));
+          final controller = _makeController(_RecordingManager());
+          final focusController = AcpComposerFocusController();
+          addTearDown(controller.dispose);
+          await _pump(tester, controller, focusController: focusController);
+
+          await tester.tap(find.byType(TextField));
+          await tester.pumpAndSettle();
+          expect(focusController.hasFocus, isTrue);
+          expect(tester.getSize(surface).height, greaterThan(55));
+
+          keyboard.debugSetVisible(visible: true);
+          await tester.pump();
+          expect(focusController.hasFocus, isTrue);
+
+          // Dismissing the soft keyboard with no content folds the composer.
+          keyboard.debugSetVisible(visible: false);
+          await tester.pumpAndSettle();
+          expect(focusController.hasFocus, isFalse);
+          expect(tester.getSize(surface).height, 55);
+        },
+      );
+
+      testWidgets(
+        'collapses an empty composer when view insets drop without platform '
+        'visibility',
+        (tester) async {
+          final keyboard = SystemKeyboardVisibilityController.instance
+            ..debugSetVisible(visible: null);
+          addTearDown(() {
+            keyboard.debugSetVisible(visible: null);
+            tester.view.resetViewInsets();
+          });
+          final controller = _makeController(_RecordingManager());
+          final focusController = AcpComposerFocusController();
+          addTearDown(controller.dispose);
+          await _pump(tester, controller, focusController: focusController);
+
+          await tester.tap(find.byType(TextField));
+          tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+          await tester.pumpAndSettle();
+          expect(focusController.hasFocus, isTrue);
+          expect(tester.getSize(surface).height, greaterThan(55));
+
+          tester.view.viewInsets = FakeViewPadding.zero;
+          await tester.pumpAndSettle();
+          expect(focusController.hasFocus, isFalse);
+          expect(tester.getSize(surface).height, 55);
+        },
+      );
+
+      testWidgets(
+        'keeps the composer expanded on keyboard dismiss when it has content',
+        (tester) async {
+          final keyboard = SystemKeyboardVisibilityController.instance
+            ..debugSetVisible(visible: false);
+          addTearDown(() => keyboard.debugSetVisible(visible: null));
+          final controller = _makeController(_RecordingManager());
+          final focusController = AcpComposerFocusController();
+          addTearDown(controller.dispose);
+          await _pump(tester, controller, focusController: focusController);
+
+          await tester.tap(find.byType(TextField));
+          await tester.pumpAndSettle();
+          final openHeight = tester.getSize(surface).height;
+          keyboard.debugSetVisible(visible: true);
+          await tester.pump();
+
+          await tester.enterText(find.byType(TextField), 'keep me');
+          await tester.pump();
+          keyboard.debugSetVisible(visible: false);
+          await tester.pumpAndSettle();
+          expect(focusController.hasFocus, isTrue);
+          expect(tester.getSize(surface).height, openHeight);
+
+          // Attachments count as content even with empty text.
+          keyboard.debugSetVisible(visible: true);
+          await tester.pump();
+          controller
+            ..setText('')
+            ..addAttachment(
+              AcpAttachmentCandidate.memory(
+                name: 'notes.txt',
+                bytes: Uint8List.fromList(const [1, 2, 3]),
+                mimeType: 'text/plain',
+              ),
+            );
+          await tester.pumpAndSettle();
+          keyboard.debugSetVisible(visible: false);
+          await tester.pumpAndSettle();
+          expect(focusController.hasFocus, isTrue);
+          expect(tester.getSize(surface).height, greaterThan(55));
+        },
+      );
+
+      testWidgets(
+        'keeps an empty composer expanded on keyboard dismiss while a selector '
+        'or add menu is open',
+        (tester) async {
+          final keyboard = SystemKeyboardVisibilityController.instance
+            ..debugSetVisible(visible: false);
+          addTearDown(() => keyboard.debugSetVisible(visible: null));
+          final controller = _makeController(_RecordingManager());
+          final focusController = AcpComposerFocusController();
+          addTearDown(controller.dispose);
+          await _pump(
+            tester,
+            controller,
+            focusController: focusController,
+            actions: AcpComposerAttachmentActions(
+              pickFiles: (_) async => const [],
+            ),
+            controls: Builder(
+              builder: (context) {
+                final scope = AcpComposerSelectorScope.maybeOf(context);
+                return Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: MenuAnchor(
+                    childFocusNode: TerminalMenuStyles.anchorFocusNode,
+                    onOpen: scope?.onSelectorOpened,
+                    onClose: scope?.onSelectorClosed,
+                    menuChildren: [
+                      MenuItemButton(
+                        requestFocusOnHover: false,
+                        onPressed: () {},
+                        child: const Text('Opus'),
+                      ),
+                    ],
+                    builder: (context, menu, _) => InkWell(
+                      onTap: () => menu.isOpen ? menu.close() : menu.open(),
+                      child: const Padding(
+                        padding: EdgeInsets.all(8),
+                        child: Text('Model'),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          );
+
+          await tester.tap(find.byType(TextField));
+          await tester.pumpAndSettle();
+          final openHeight = tester.getSize(surface).height;
+          keyboard.debugSetVisible(visible: true);
+          await tester.pump();
+
+          // Open a selector menu, then dismiss the keyboard: stays expanded.
+          await tester.tap(find.text('Model'));
+          await tester.pumpAndSettle();
+          expect(focusController.hasFocus, isTrue);
+          keyboard.debugSetVisible(visible: false);
+          await tester.pumpAndSettle();
+          expect(focusController.hasFocus, isTrue);
+          expect(tester.getSize(surface).height, openHeight);
+          expect(find.text('Opus'), findsOneWidget);
+
+          // Close the selector, reopen the keyboard, then test the add menu.
+          await tester.tap(find.text('Opus'));
+          await tester.pumpAndSettle();
+          keyboard.debugSetVisible(visible: true);
+          await tester.pump();
+
+          await tester.tap(findTooltip('Add to prompt'));
+          await tester.pumpAndSettle();
+          keyboard.debugSetVisible(visible: false);
+          await tester.pumpAndSettle();
+          expect(focusController.hasFocus, isTrue);
+          expect(tester.getSize(surface).height, openHeight);
+          expect(find.text('Choose file'), findsOneWidget);
+
+          // Close the add menu, reopen and dismiss keyboard: now it collapses.
+          await tester.tap(findTooltip('Add to prompt'));
+          await tester.pumpAndSettle();
+          keyboard.debugSetVisible(visible: true);
+          await tester.pump();
+          keyboard.debugSetVisible(visible: false);
+          await tester.pumpAndSettle();
+          expect(focusController.hasFocus, isFalse);
+          expect(tester.getSize(surface).height, 55);
+        },
+      );
+
+      testWidgets(
+        'keeps an empty composer expanded when no soft keyboard ever opened',
+        (tester) async {
+          final keyboard = SystemKeyboardVisibilityController.instance
+            ..debugSetVisible(visible: false);
+          addTearDown(() => keyboard.debugSetVisible(visible: null));
+          final controller = _makeController(_RecordingManager());
+          final focusController = AcpComposerFocusController();
+          addTearDown(controller.dispose);
+          await _pump(tester, controller, focusController: focusController);
+
+          await tester.tap(find.byType(TextField));
+          await tester.pumpAndSettle();
+          expect(focusController.hasFocus, isTrue);
+          expect(tester.getSize(surface).height, greaterThan(55));
+        },
+      );
     });
   });
 }

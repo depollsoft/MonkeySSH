@@ -27,10 +27,14 @@ final class AcpSessionWorkspaceOptions {
     this.instructions,
     List<String>? mcpServerIds,
     List<String> additionalDirectories = const <String>[],
+    Map<String, Object> initialConfigOptions = const <String, Object>{},
   }) : mcpServerIds = mcpServerIds == null
            ? null
            : List<String>.unmodifiable(mcpServerIds),
-       additionalDirectories = List<String>.unmodifiable(additionalDirectories);
+       additionalDirectories = List<String>.unmodifiable(additionalDirectories),
+       initialConfigOptions = Map<String, Object>.unmodifiable(
+         initialConfigOptions,
+       );
 
   /// User-authored instructions to append on session setup.
   final String? instructions;
@@ -42,6 +46,12 @@ final class AcpSessionWorkspaceOptions {
   /// Remote directories (absolute, or `~`-relative for a new session) to add
   /// to the session's root set.
   final List<String> additionalDirectories;
+
+  /// Config option values (`String` for select, `bool` for boolean) a new
+  /// session starts with, keyed by config id in the order the agent listed
+  /// the options (unstable `session/options`). Only `session/new` sends
+  /// them, and only to an agent that advertises `sessionCapabilities.options`.
+  final Map<String, Object> initialConfigOptions;
 
   @override
   bool operator ==(Object other) =>
@@ -55,6 +65,10 @@ final class AcpSessionWorkspaceOptions {
           const ListEquality<String>().equals(
             additionalDirectories,
             other.additionalDirectories,
+          ) &&
+          const ListEquality<Object>().equals(
+            _flatConfigEntries(initialConfigOptions),
+            _flatConfigEntries(other.initialConfigOptions),
           );
 
   @override
@@ -64,13 +78,20 @@ final class AcpSessionWorkspaceOptions {
         ? null
         : const ListEquality<String>().hash(mcpServerIds),
     const ListEquality<String>().hash(additionalDirectories),
+    Object.hashAll(_flatConfigEntries(initialConfigOptions)),
   );
+
+  /// Keys and values in order: the agent applies the entries in list order.
+  static List<Object> _flatConfigEntries(Map<String, Object> options) => [
+    for (final MapEntry(:key, :value) in options.entries) ...[key, value],
+  ];
 
   // Paths are user data: never include them.
   @override
   String toString() =>
       'AcpSessionWorkspaceOptions(mcpServers: ${mcpServerIds?.length}, '
-      'additionalDirectories: ${additionalDirectories.length})';
+      'additionalDirectories: ${additionalDirectories.length}, '
+      'initialConfigOptions: ${initialConfigOptions.length})';
 }
 
 /// The session-setup parameters actually sent to one agent, after filtering

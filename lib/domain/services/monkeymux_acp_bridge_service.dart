@@ -2896,6 +2896,7 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     clientCount: clientCount,
     pendingRequestCount: pendingCount,
     inFlightTurnCount: inFlightCount,
+    activeSubagentCount: _readNonNegativeInt(map['activeSubagentCount']) ?? 0,
     lastActivity: DateTime.fromMillisecondsSinceEpoch(
       lastActivity * 1000,
       isUtc: true,

@@ -18,7 +18,6 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -29,9 +28,11 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../app/theme.dart';
 import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_authentication.dart';
+import '../../domain/models/acp_composer_draft.dart';
 import '../../domain/models/acp_content.dart' show AcpTextContent;
 import '../../domain/models/acp_native_preview.dart';
-import '../../domain/models/acp_protocol.dart' show AcpStopReason;
+import '../../domain/models/acp_protocol.dart'
+    show AcpAuthState, AcpSteeringOutcome, AcpStopReason;
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
@@ -39,6 +40,7 @@ import '../../domain/models/acp_terminal_display.dart';
 import '../../domain/models/acp_timeline.dart' as domain;
 import '../../domain/models/acp_updates.dart';
 import '../../domain/models/agent_launch_preset.dart';
+import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_attachment_service.dart';
 import '../../domain/services/acp_composer_draft_store.dart';
@@ -53,13 +55,16 @@ import '../../domain/services/ssh_service.dart';
 import '../controllers/acp_chat_actions_controller.dart';
 import '../controllers/acp_composer_controller.dart';
 import '../controllers/acp_composer_draft_persistence.dart';
+import '../controllers/acp_open_chats.dart';
 import '../controllers/acp_sftp_client_cache.dart';
 import '../controllers/acp_transcript_search_controller.dart';
 import '../controllers/acp_unread_tracker.dart';
 import '../controllers/system_keyboard_visibility_controller.dart';
 import '../models/acp_attachment_picker_adapters.dart';
+import '../models/acp_fork_points.dart';
 import '../models/acp_ongoing_activity.dart';
 import '../models/acp_resumable_sessions.dart';
+import '../models/acp_subagent_presentation.dart';
 import '../models/acp_timeline.dart' as ui;
 import '../models/acp_timeline_mapper.dart';
 import '../models/acp_transcript_markdown.dart';
@@ -67,23 +72,31 @@ import '../models/acp_unread.dart';
 import '../providers/push_page_focus.dart';
 import '../shortcuts/app_shortcut_scope.dart';
 import '../shortcuts/app_shortcuts.dart';
+import '../widgets/acp_auth_accounts.dart';
 import '../widgets/acp_auth_method_sheet.dart';
 import '../widgets/acp_chat_typography.dart';
 import '../widgets/acp_composer.dart';
 import '../widgets/acp_config_option_controls.dart';
 import '../widgets/acp_connection_support.dart';
 import '../widgets/acp_elicitation_surface.dart';
+import '../widgets/acp_entry_actions.dart';
 import '../widgets/acp_inline_image.dart';
 import '../widgets/acp_markdown_paths.dart';
 import '../widgets/acp_mcp_app_actions.dart';
 import '../widgets/acp_mcp_app_card.dart';
 import '../widgets/acp_message_thread.dart';
+import '../widgets/acp_model_providers_sheet.dart';
+import '../widgets/acp_new_session_sheet.dart';
 import '../widgets/acp_ongoing_activity_bar.dart';
 import '../widgets/acp_permission_surface.dart';
+import '../widgets/acp_prompt_suggestions_bar.dart';
+import '../widgets/acp_rename_session_dialog.dart';
 import '../widgets/acp_resource_text_sheet.dart';
 import '../widgets/acp_session_presentation.dart';
 import '../widgets/acp_session_switcher.dart';
 import '../widgets/acp_status_entry.dart';
+import '../widgets/acp_subagent_controls.dart';
+import '../widgets/acp_subagent_window.dart';
 import '../widgets/acp_terminal_output.dart';
 import '../widgets/acp_transcript_export_sheet.dart';
 import '../widgets/acp_transcript_search_bar.dart';
@@ -93,8 +106,10 @@ import '../widgets/ai_session_picker.dart';
 import '../widgets/brand_error_state.dart';
 import '../widgets/cursor_block.dart';
 import '../widgets/delete_confirmation_dialog.dart';
+import '../widgets/image_viewer_screen.dart';
 import '../widgets/scroll_edge_fade.dart';
 import '../widgets/system_vertical_bar.dart';
+import '../widgets/terminal_menu_style.dart';
 import '../widgets/terminal_overlay_focus.dart';
 import '../widgets/terminal_pinch_zoom_gesture_handler.dart';
 import '../widgets/terminal_text_style.dart';
@@ -184,6 +199,7 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.onFontSizeCommitted,
     this.onExitEmbedded,
     this.onSessionChanged,
+    this.onSessionRekeyed,
     this.onPreviewChanged,
     this.onNativePreviewChanged,
     this.initialScrollState,
@@ -234,6 +250,11 @@ class AgentChatScreen extends ConsumerStatefulWidget {
   /// Replaces the active embedded conversation after a fork.
   final ValueChanged<AcpSessionKey>? onSessionChanged;
 
+  /// Reports that this view now shows its session under another key: the
+  /// one a new session's setup gave it, or a fresh start after its setup
+  /// failed. The view stays the same, with its draft and keyboard.
+  final void Function(AcpSessionKey from, AcpSessionKey to)? onSessionRekeyed;
+
   /// Publishes a bounded conversation preview for connection cards.
   final AcpChatPreviewChanged? onPreviewChanged;
 
@@ -256,6 +277,9 @@ class AgentChatScreen extends ConsumerStatefulWidget {
 
 class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   late AcpSessionKey _key;
+  late final AcpOpenChats _openChats;
+  late final ValueListenable<int> _returnedPrompts;
+  var _retryingSetup = false;
   late final AcpComposerController _composer;
   late final AcpComposerDraftPersistence _draftPersistence;
   late final ScrollController _scroll;
@@ -266,7 +290,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   var _initialScrollSettled = false;
   var _initialScrollScheduled = false;
   Timer? _initialScrollSettleTimer;
-  var _userDraggingTranscript = false;
+  final _subagentRoutes = <MaterialPageRoute<void>>[];
+  final _transcriptScroll = AcpTranscriptScrollTracker();
   var _connecting = true;
   var _takingOver = false;
 
@@ -308,9 +333,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   late final AcpUnreadVisit _unread;
   AcpSessionState? _lastSession;
   List<ui.AcpTimelineEntry>? _lastEntries;
+  domain.AcpTimeline? _forkPointsTimeline;
+  Map<String, List<AcpForkPoint>> _forkPoints = const {};
   int? _lastVisibleEntryIndex;
   String? _lastVisibleRowId;
-  Set<String> _collapsedTranscripts = const {};
 
   @override
   void initState() {
@@ -322,6 +348,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       bridgeId: widget.bridgeId,
       acpSessionId: widget.acpSessionId,
     );
+    _openChats = ref.read(acpOpenChatsProvider)..add(_key, _isOnScreen);
+    _returnedPrompts =
+        ref.read(acpSessionManagerProvider).returnedPromptsRevision
+          ..addListener(_takeReturnedPromptsLater);
     final retainedScroll = widget.initialScrollState;
     _autoScroll = retainedScroll?.autoScroll ?? true;
     _showJumpToLatest = !_autoScroll;
@@ -340,6 +370,30 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       controller: _composer,
       store: ref.read(acpComposerDraftStoreProvider),
     )..start();
+    // A draft typed during setup reaches the named session even if this chat
+    // closes first.
+    ref.read(acpSetupDraftFollowerProvider);
+    // Messages handed back by a failed setup go into the composer as soon
+    // as it can take them: now, after a send it is preparing, or later.
+    _composer.addListener(_takeReturnedPrompts);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _takeReturnedPrompts());
+    if (_key.acpSessionId.isEmpty) {
+      final named = _sessionIn(manager.state);
+      if (named == null) {
+        // Its setup ended without a session; there is nothing to wait for.
+        _connecting = false;
+      } else if (_isSetupSuccessor(named.key)) {
+        // Reopened under a new session's setup key after setup named it.
+        final setupKey = _key;
+        _moveTo(named.key, named);
+        _rememberSetupSelection(named.key);
+        if (widget.embedded) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) widget.onSessionRekeyed?.call(setupKey, _key);
+          });
+        }
+      }
+    }
     _scroll.addListener(_onScroll);
     _search.addListener(_onSearchChanged);
     _attachChatActions(widget.chatActions);
@@ -358,7 +412,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     followingTail: _autoScroll,
     lastVisibleEntryIndex: _lastVisibleEntryIndex,
     lastVisibleRowId: _lastVisibleRowId,
-    collapsedTranscripts: _collapsedTranscripts,
   );
 
   /// What the user has seen counts as seen; the next visit compares with it.
@@ -371,6 +424,252 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       oldWidget.chatActions?.detach(this);
       _attachChatActions(widget.chatActions);
     }
+    // The shell moved this view to the key a new session's setup gave it.
+    final widgetKey = AcpSessionKey.of(
+      hostId: widget.hostId,
+      providerId: widget.providerId,
+      bridgeId: widget.bridgeId,
+      acpSessionId: widget.acpSessionId,
+    );
+    if (widgetKey != _key && _isSetupSuccessor(widgetKey)) {
+      _moveTo(
+        widgetKey,
+        ref.read(acpSessionManagerProvider).state.byKeyValue(widgetKey.value),
+      );
+    }
+  }
+
+  /// Whether [key] names the session this view was opened for while that
+  /// new session was still being set up without an id. Its bridge was
+  /// started for it alone.
+  bool _isSetupSuccessor(AcpSessionKey key) =>
+      _key.acpSessionId.isEmpty &&
+      key.acpSessionId.isNotEmpty &&
+      key.hostId == _key.hostId &&
+      key.providerId == _key.providerId &&
+      key.bridgeId == _key.bridgeId;
+
+  /// The session this view shows, found under the key its setup gave it
+  /// once a new session is named.
+  AcpSessionState? _sessionIn(AcpSessionManagerState state) =>
+      state.byKeyValue(_key.value) ??
+      (_key.acpSessionId.isEmpty
+          ? state.sessions.where((s) => _isSetupSuccessor(s.key)).firstOrNull
+          : null);
+
+  /// Moves this view, its draft and queued prompts to the key setup gave
+  /// [session], keeping the composer mounted so typing carries on.
+  void _followSetupKey(AcpSessionState session) {
+    if (!_isSetupSuccessor(session.key)) return;
+    final setupKey = _key;
+    setState(() => _moveTo(session.key, session));
+    unawaited(_ensureSftpClient());
+    _rememberSetupSelection(session.key);
+    if (widget.embedded) widget.onSessionRekeyed?.call(setupKey, session.key);
+  }
+
+  // The route this chat is in; a route pushed over it hides it.
+  ModalRoute<Object?>? _route;
+
+  bool _isOnScreen() => mounted && (_route?.isCurrent ?? true);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route = ModalRoute.of(context);
+  }
+
+  /// Lets the composers that sent the returned prompts claim them first,
+  /// with their attachments; this chat takes the rest.
+  void _takeReturnedPromptsLater() =>
+      unawaited(Future<void>(_takeReturnedPrompts));
+
+  /// Puts prompts the session could not run back in the composer, as text,
+  /// so nothing typed is lost.
+  void _takeReturnedPrompts() {
+    if (!mounted || !_composer.isEditable) return;
+    final manager = ref.read(acpSessionManagerProvider);
+    final key = _key;
+    final returned = manager.takeReturnedPrompts(key);
+    if (returned.isEmpty) return;
+    final text = [
+      for (final content in returned)
+        content.whereType<AcpTextContent>().map((block) => block.text).join(),
+    ].where((prompt) => prompt.trim().isNotEmpty).join('\n\n');
+    if (text.isEmpty) return;
+    final restored = _composer.restoreDraft(
+      AcpComposerDraftSnapshot(text: text, caret: text.length),
+      notice: const AcpRestoredDraftNotice(fromEarlierRun: false),
+    );
+    // A send being prepared locks the draft; try again once it is done.
+    if (!restored) manager.restoreReturnedPrompts(key, returned);
+  }
+
+  /// Shows [next] in this view from now on, carrying the draft over.
+  void _moveTo(AcpSessionKey next, AcpSessionState? session) {
+    // Messages handed back under the old key, and not yet in the composer,
+    // come along.
+    ref.read(acpSessionManagerProvider).moveReturnedPrompts(_key, next);
+    _openChats
+      ..remove(_key, _isOnScreen)
+      ..add(next, _isOnScreen);
+    _key = next;
+    _composer.rebindSession(next, session: session);
+  }
+
+  /// Starts the session whose setup failed again, and follows it to the
+  /// key its fresh start gets.
+  Future<void> _retrySetup() async {
+    if (_retryingSetup) return;
+    final manager = ref.read(acpSessionManagerProvider);
+    // Captured now: the new start may fail after the user left this chat.
+    final router = GoRouter.maybeOf(context);
+    final openEmbedded = widget.embedded ? widget.onSessionChanged : null;
+    final failedKey = _key;
+    AcpSessionKey? restarted;
+    setState(() {
+      _retryingSetup = true;
+      _connectError = null;
+    });
+    void follow(AcpSessionKey next) {
+      restarted = next;
+      if (!mounted || _key != failedKey) return;
+      setState(() => _moveTo(next, manager.state.byKeyValue(next.value)));
+      if (widget.embedded) widget.onSessionRekeyed?.call(failedKey, next);
+    }
+
+    try {
+      final result = await runAcpLaunchWithConcurrencyResolution(
+        context,
+        ref,
+        launch: (replace) => manager.retrySetup(
+          failedKey,
+          replace: replace,
+          chooseAuthentication: acpAuthenticationChooser(context),
+          onSessionPublished: follow,
+        ),
+      );
+      // A new start that fails after its chat opened is shown by that chat;
+      // when it is not on screen, a notice says so, as for any launch.
+      if ((result, restarted) case (
+        AcpSessionLaunchFailed(),
+        final AcpSessionKey key,
+      )) {
+        notifyNativeAcpSetupFailed(
+          openChats: _openChats,
+          manager: manager,
+          key: key,
+          show: () {
+            if (openEmbedded != null && mounted) {
+              openEmbedded(key);
+              return;
+            }
+            unawaited(
+              router?.push<void>(
+                buildAgentChatLocation(
+                  hostId: key.hostId,
+                  providerId: key.providerId,
+                  bridgeId: key.bridgeId,
+                  acpSessionId: key.acpSessionId,
+                ),
+              ),
+            );
+          },
+        );
+      }
+      if (!mounted) return;
+      // A failure before the new session existed leaves this view on the
+      // old failure; say what stopped the new start.
+      if (result case AcpSessionLaunchFailed(:final error)
+          when _key == failedKey) {
+        _showSnack(error.message);
+      }
+    } on Object catch (error) {
+      if (error is! Exception) rethrow;
+      if (mounted) _showSnack('Could not start the agent. Try again.');
+    } finally {
+      if (mounted) setState(() => _retryingSetup = false);
+    }
+  }
+
+  /// Runs the sign-in the failed setup asked for, then starts it again.
+  Future<void> _signInAndRetry(AcpTerminalAuthLaunch launch) async {
+    final signedIn = await runAcpTerminalSignIn(context, ref, launch);
+    if (!signedIn || !mounted) return;
+    // The login ran outside the agent connection, and an agent left running
+    // by a failed reopen may keep its old credentials: stop its bridge, if
+    // no other session uses it, so the retry starts a fresh one.
+    await ref.read(acpSessionManagerProvider).stopUnusedBridge(_key);
+    if (mounted) await _retrySetup();
+  }
+
+  Widget _buildSetupFailure(AcpSetupFailure failure) {
+    final signIn = failure.terminalAuthentication;
+    final canOpenTerminal =
+        signIn == null &&
+        failure.error.kind == AcpSessionErrorKind.authenticationRequired;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(FluttyTheme.spacingLg),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            BrandErrorState(
+              title: 'couldn’t start ${failure.providerLabel}',
+              message: switch (failure.returnedPromptCount) {
+                0 => failure.error.message,
+                // This view has no composer; starting again shows them in
+                // it.
+                1 =>
+                  '${failure.error.message} Your message wasn’t sent. It '
+                      'will be in the composer when you start again.',
+                _ =>
+                  '${failure.error.message} Your messages weren’t sent. '
+                      'They will be in the composer when you start again.',
+              },
+              onRetry: _retryingSetup || signIn != null ? null : _retrySetup,
+            ),
+            if (_retryingSetup) ...[
+              const SizedBox(height: FluttyTheme.spacingLg),
+              const CircularProgressIndicator(),
+            ],
+            if (signIn != null) ...[
+              const SizedBox(height: FluttyTheme.spacingLg),
+              FilledButton.icon(
+                onPressed: _retryingSetup
+                    ? null
+                    : () => unawaited(_signInAndRetry(signIn)),
+                icon: const Icon(Icons.login),
+                label: const Text('Sign in and start again'),
+              ),
+            ],
+            if (canOpenTerminal) ...[
+              const SizedBox(height: FluttyTheme.spacingLg),
+              OutlinedButton.icon(
+                onPressed: _openTerminalForAuth,
+                icon: const Icon(Icons.terminal),
+                label: const Text('Open Terminal'),
+              ),
+            ],
+            const SizedBox(height: FluttyTheme.spacingSm),
+            TextButton.icon(
+              onPressed: _leaveChat,
+              icon: const Icon(Icons.window_outlined),
+              label: const Text('Back to windows'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Records [key] as the chat to come back to, as a reconnect does, when
+  /// the manager kept the selection on it: a session selected elsewhere
+  /// while this one was set up stays selected.
+  void _rememberSetupSelection(AcpSessionKey key) {
+    final manager = ref.read(acpSessionManagerProvider);
+    if (manager.state.selectedKey != key.value) return;
+    unawaited(manager.selectSession(key));
   }
 
   void _attachChatActions(AcpChatActionsController? actions) => actions?.attach(
@@ -423,6 +722,18 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   @override
   void dispose() {
+    _openChats.remove(_key, _isOnScreen);
+    _returnedPrompts.removeListener(_takeReturnedPromptsLater);
+    _composer.removeListener(_takeReturnedPrompts);
+    // A server-driven window switch can remove this chat underneath its routes.
+    // The navigator can be torn down in the same frame.
+    if (_subagentRoutes.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        for (final route in _subagentRoutes.reversed) {
+          if (route.isActive) route.navigator?.removeRoute(route);
+        }
+      });
+    }
     _markChatSeen();
     widget.chatActions?.detach(this);
     _search
@@ -513,6 +824,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       unawaited(_ensureSftpClient());
       return;
     }
+    // A new session still being set up belongs to its launch, and has no
+    // id to reconnect to.
+    if (_key.acpSessionId.isEmpty) {
+      setState(() => _connecting = false);
+      return;
+    }
     setState(() {
       _connecting = true;
       _connectError = null;
@@ -533,17 +850,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         case AcpSessionLaunchStarted(:final key):
           final keyChanged = key != _key;
           setState(() {
-            _key = key;
+            if (keyChanged) _moveTo(key, manager.state.byKeyValue(key.value));
             _connecting = false;
           });
-          if (keyChanged) {
-            _composer.rebindSession(
-              key,
-              session: manager.state.byKeyValue(key.value),
-            );
-            if (widget.embedded) {
-              widget.onSessionChanged?.call(key);
-            }
+          if (keyChanged && widget.embedded) {
+            widget.onSessionChanged?.call(key);
           }
           unawaited(manager.selectSession(key));
           unawaited(_ensureSftpClient());
@@ -735,32 +1046,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   }
 
   bool _handleTranscriptScroll(ScrollNotification notification) {
-    if (notification.depth != 0 || notification.metrics.axis != Axis.vertical) {
-      return false;
-    }
-    final isUserStart =
-        notification is ScrollStartNotification &&
-        notification.dragDetails != null;
-    final isUserMove =
-        notification is UserScrollNotification &&
-        notification.direction != ScrollDirection.idle;
-    if ((isUserStart || isUserMove) && !_userDraggingTranscript) {
+    final followTail = _transcriptScroll.followTailAfter(notification);
+    if (followTail != null) {
       setState(() {
-        _userDraggingTranscript = true;
-        _autoScroll = false;
-        _showJumpToLatest = true;
+        _autoScroll = followTail;
+        _showJumpToLatest = !followTail;
       });
-    } else if (notification is ScrollEndNotification &&
-        _userDraggingTranscript) {
-      final nearBottom =
-          notification.metrics.pixels >=
-          notification.metrics.maxScrollExtent - 2;
-      setState(() {
-        _userDraggingTranscript = false;
-        _autoScroll = nearBottom;
-        _showJumpToLatest = !nearBottom;
-      });
-      _publishScrollState();
+      if (!_transcriptScroll.isUserScrolling) _publishScrollState();
     }
     return false;
   }
@@ -773,7 +1065,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       if (!mounted || _initialScrollSettled || !_scroll.hasClients) return;
       final retained = widget.initialScrollState;
       if (!_autoScroll ||
-          _userDraggingTranscript ||
+          _transcriptScroll.isUserScrolling ||
           (retained != null && !retained.autoScroll)) {
         _initialScrollSettled = true;
         _publishScrollState();
@@ -783,7 +1075,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       _initialScrollSettleTimer ??= Timer(const Duration(milliseconds: 60), () {
         _initialScrollSettleTimer = null;
         if (!mounted || !_scroll.hasClients) return;
-        if (!_autoScroll || _userDraggingTranscript) {
+        if (!_autoScroll || _transcriptScroll.isUserScrolling) {
           _initialScrollSettled = true;
           _publishScrollState();
           return;
@@ -986,15 +1278,23 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         .whereType<domain.AcpActivityRecord>()
         .where((record) => record.kind == 'child' && record.id == id)
         .firstOrNull;
-    final title = child?.fields['title'];
-    return acpPermissionTitleText(title is String ? title : null) ?? 'Subagent';
+    final live = session.childStates[id];
+    final label = acpSubagentLabel(
+      live?.title ?? child?.fields['title'],
+      live?.description ?? child?.fields['description'],
+    );
+    return acpPermissionTitleText(label.name) ?? 'Subagent';
   }
 
   List<AcpPermissionPrompt> _prompts(
     AcpSessionState session,
     Map<String, String> toolTitles,
+    List<ui.AcpTimelineEntry> entries,
   ) {
     final manager = ref.read(acpSessionManagerProvider);
+    final toolCalls = session.pendingPermissions.isEmpty
+        ? const <String, ui.AcpToolCall>{}
+        : ui.acpToolCallsById(entries);
     return [
       for (final pending in session.pendingPermissions)
         acpToolPromptFromSession(
@@ -1011,6 +1311,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           toolTitle: pending.sessionId == _resumingSessionId
               ? null
               : toolTitles[pending.toolCallId],
+          reason: pending.sessionId == _resumingSessionId
+              ? null
+              : toolCalls[pending.toolCallId]?.reason,
         ),
       for (final write in session.pendingWrites)
         AcpWritePermissionPrompt(
@@ -1116,56 +1419,18 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   }
 
   void _openImageViewer(ui.AcpImageContent image) {
-    final size = MediaQuery.sizeOf(context);
-    showDialog<void>(
-      context: context,
-      useSafeArea: false,
-      barrierColor: Colors.black,
-      builder: (context) => Dialog.fullscreen(
-        backgroundColor: Colors.black,
-        child: SizedBox(
-          key: const ValueKey('acp-image-viewer'),
-          width: size.width,
-          height: size.height,
-          child: Stack(
-            children: [
-              Positioned.fill(
-                child: InteractiveViewer(
-                  minScale: 0.5,
-                  maxScale: 8,
-                  boundaryMargin: const EdgeInsets.all(96),
-                  clipBehavior: Clip.none,
-                  child: Center(
-                    child: AcpInlineImage(
-                      image: image,
-                      resolver: _resolveChatImage,
-                      maxWidth: size.width,
-                      maxHeight: size.height,
-                      defaultDecodeDimension: kAcpMaxImageDecodeDimension,
-                      showFrame: false,
-                    ),
-                  ),
-                ),
-              ),
-              Positioned(
-                top: 0,
-                right: 0,
-                child: SafeArea(
-                  child: Padding(
-                    padding: const EdgeInsets.all(FluttyTheme.spacingSm),
-                    child: IconButton.filled(
-                      style: IconButton.styleFrom(
-                        backgroundColor: Colors.black54,
-                        foregroundColor: Colors.white,
-                      ),
-                      tooltip: 'Close image',
-                      icon: const Icon(Icons.close),
-                      onPressed: () => Navigator.of(context).pop(),
-                    ),
-                  ),
-                ),
-              ),
-            ],
+    unawaited(
+      ImageViewerScreen.open(
+        context,
+        title: acpImageViewerTitle(image),
+        child: LayoutBuilder(
+          builder: (context, constraints) => AcpInlineImage(
+            image: image,
+            resolver: _resolveChatImage,
+            maxWidth: constraints.maxWidth,
+            maxHeight: constraints.maxHeight,
+            defaultDecodeDimension: kAcpMaxImageDecodeDimension,
+            showFrame: false,
           ),
         ),
       ),
@@ -1328,38 +1593,46 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     }
 
     final sessionProvider = acpSessionManagerStateProvider.select(
-      (state) => state.asData?.value.byKeyValue(_key.value),
+      (state) => switch (state.asData?.value) {
+        final state? => _sessionIn(state),
+        null => null,
+      },
     );
     ref.listen<AcpSessionState?>(sessionProvider, (previousSession, session) {
+      if (session != null && session.key != _key) {
+        _followSetupKey(session);
+      }
+      if (session == null && previousSession != null) {
+        final failed =
+            ref.read(acpSessionManagerProvider).setupFailure(_key) != null;
+        if (failed) {
+          // Its setup failed: this view says why and can start it again,
+          // keeping what was typed.
+          setState(() => _connecting = false);
+        } else if (_key.acpSessionId.isEmpty) {
+          // Closed while it was being set up: nothing is left to show.
+          setState(() => _connecting = false);
+          if (widget.embedded) widget.onExitEmbedded?.call();
+        }
+      }
       _composer.updateSession(session);
       _syncClientCommands();
       if (!identical(previousSession?.timeline, session?.timeline)) {
         _scheduleAutoScroll();
       }
-      if (session != null && session.status == AcpConnectionStatus.ready) {
+      // A new session being set up takes attachments once the agent says
+      // what it accepts, so open SFTP for their uploads already.
+      if (session != null &&
+          (session.status == AcpConnectionStatus.ready ||
+              session.queuesPromptsDuringSetup)) {
         unawaited(_ensureSftpClient());
       }
     });
 
     final session = ref.watch(sessionProvider);
     _scheduleInitialScrollRestore();
-    final fontSize = clampAgentChatFontSize(
-      widget.preferredFontSize ?? ref.watch(fontSizeNotifierProvider),
-    );
-    final fontFamily =
-        widget.preferredFontFamily ??
-        ref.watch(fontFamilyNotifierProvider) ??
-        'monospace';
-    final onFontSizeCommitted =
-        widget.onFontSizeCommitted ??
-        (double size) => unawaited(
-          ref.read(fontSizeNotifierProvider.notifier).setFontSize(size),
-        );
-    Widget wrapContent(Widget child) => _AgentChatZoomSurface(
-      fontSize: fontSize,
-      fontFamily: fontFamily,
-      onFontSizeCommitted: onFontSizeCommitted,
-      child: CallbackShortcuts(
+    Widget wrapContent(Widget child) => _withChatZoom(
+      CallbackShortcuts(
         // Cmd+F on Apple platforms, where Ctrl+F moves the text cursor.
         bindings: <ShortcutActivator, VoidCallback>{
           switch (defaultTargetPlatform) {
@@ -1395,7 +1668,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                 (id) => ref
                     .read(acpSessionManagerProvider)
                     .terminalDisplay(_key, id, childSessionId: child),
-            child: child,
+            child: AcpSubagentActions(
+              onStop: _stopSubagent,
+              onOpen: _openLinkedSession,
+              child: child,
+            ),
           ),
         ),
       ),
@@ -1542,7 +1819,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           if (mounted) _search.close();
         });
       }
-      final content = _connectError != null
+      final setupFailure = ref
+          .read(acpSessionManagerProvider)
+          .setupFailure(_key);
+      final content = setupFailure != null
+          ? _buildSetupFailure(setupFailure)
+          : _connectError != null
           ? _buildConnectError(_connectError!)
           : _connecting
           ? const Center(child: CircularProgressIndicator())
@@ -1579,7 +1861,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     final activity = acpSessionActivityDisplay(session);
     _queuePreviewPublish(session, entries, activity);
     final toolTitles = _toolTitles(session);
-    final prompts = _prompts(session, toolTitles);
+    final prompts = _prompts(session, toolTitles, entries);
 
     return Scaffold(
       resizeToAvoidBottomInset: !widget.embedded,
@@ -1775,14 +2057,28 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                               composerVisible &&
                               constraints.maxHeight >= 220)
                             Padding(
+                              // The transcript cards' edges, which the
+                              // composer below shares.
                               padding: EdgeInsets.symmetric(
-                                horizontal: gutter + FluttyTheme.spacingSm,
+                                horizontal:
+                                    gutter + kAcpMessageThreadPadding.left,
                               ),
                               child: _buildOngoingActivity(
                                 session,
                                 entries,
                                 constraints.maxHeight * .24,
                               ),
+                            ),
+                          if (composerVisible && session.remoteWriter == null)
+                            AcpPromptSuggestionsBar(
+                              key: const ValueKey('acp-chat-suggestions-slot'),
+                              suggestions: session.promptSuggestions,
+                              composer: _composer,
+                              gutter: gutter + FluttyTheme.spacingSm,
+                              onSelected: (_) =>
+                                  (widget.composerFocusController ??
+                                          _ownComposerFocusController)
+                                      .requestFocus(),
                             ),
                           Visibility(
                             key: const ValueKey('acp-chat-composer-slot'),
@@ -1907,6 +2203,19 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     if (session.status != AcpConnectionStatus.ready) {
       return _buildSessionStatusBanner(session, gutter: gutter);
     }
+    // The agent reports it is signed out: offer sign-in before a prompt
+    // fails on it.
+    if (session.authStatus?.state == AcpAuthState.unauthenticated &&
+        session.promptStatus == AcpPromptStatus.idle) {
+      return _SessionStatusBanner(
+        gutter: gutter,
+        message: 'agent sign-in required',
+        icon: Icons.lock_outline,
+        transitioning: false,
+        actionLabel: 'Sign in',
+        onAction: () => unawaited(_signIn(session)),
+      );
+    }
     if (!activity.isReady && activity.label != 'working') {
       return _SessionStatusBanner(
         gutter: gutter,
@@ -1955,14 +2264,38 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             onNotification: _handleTranscriptScroll,
             child: AcpMessageThread(
               entries: entries,
+              // Kept while a steer is in flight, so queued headers keep their
+              // layout; Steer is disabled instead.
+              onSteerQueuedPrompt:
+                  session.initialization?.supportsSteering ?? false
+                  ? (id) async {
+                      final outcome = await ref
+                          .read(acpSessionManagerProvider)
+                          .steerQueuedPrompt(session.key, id);
+                      if (outcome == AcpSteeringOutcome.declined &&
+                          mounted &&
+                          _key == session.key) {
+                        _showSnack(
+                          'This turn couldn’t take the message. It will send in queue order.',
+                        );
+                      }
+                    }
+                  : null,
+              canSteerQueuedPrompt: session.canSteerQueuedPrompt,
+              steeringMessageId: session.steeringMessageId,
               controller: _scroll,
               maxContentWidth: measure,
               followTail: _autoScroll,
-              searchFocus: _search.isOpen
-                  ? _search.focus
-                  : (_activitySession == _key ? _activityFocus : null),
+              searchFocus: _summaryFocus(
+                entries,
+                _search.isOpen
+                    ? _search.focus
+                    : (_activitySession == _key ? _activityFocus : null),
+              ),
               onStickyPromptTap: _handleStickyPromptTap,
-              footer: session.promptStatus == AcpPromptStatus.idle
+              footer:
+                  session.promptStatus == AcpPromptStatus.idle &&
+                      !session.backgroundWork.agentTurn
                   ? null
                   : IgnorePointer(
                       key: const ValueKey('acp-running-cursor'),
@@ -1981,21 +2314,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               onCopyCode: (code) => _copyToClipboard(code, 'Code'),
               onOpenLocation: (location) =>
                   unawaited(_openRemotePath(location.path)),
-              childNavigation: (child) {
-                String? directory() => ref
-                    .read(acpSessionManagerProvider)
-                    .childWorkingDirectory(_key, child);
-                return (
-                  onTapLink: (_, href, _) => _openLink(href, cwd: directory()),
-                  onOpenResource: (resource) =>
-                      _openResource(resource, cwd: directory()),
-                  onOpenLocation: (location) => unawaited(
-                    _openRemotePath(location.path, cwd: directory()),
-                  ),
-                );
-              },
-              onCollapsedTranscriptsChanged: (ids) =>
-                  _collapsedTranscripts = ids,
+              onOpenSubagent: (agent) =>
+                  _openSubagent(agent, focus: _search.focus),
               initialTargetAtTop: _targetAtTop,
               onTargetAtTopChanged: (value) {
                 _targetAtTop = value;
@@ -2013,6 +2333,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                           unread.earlierHistoryUnavailable,
                     ),
               unreadJumpSerial: _unread.jumpSerial,
+              entryActions: AcpEntryActions(
+                forkPoints: _forkPointsOf(session),
+                onCopy: _copyToClipboard,
+                onFork: (point) => unawaited(_forkAt(point)),
+              ),
             ),
           ),
         ),
@@ -2035,6 +2360,126 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     ],
   );
 
+  Widget _withChatZoom(Widget child) {
+    final size = widget.preferredFontSize;
+    final family = widget.preferredFontFamily;
+    final commit = widget.onFontSizeCommitted;
+    return Consumer(
+      builder: (context, ref, _) => _AgentChatZoomSurface(
+        fontSize: clampAgentChatFontSize(
+          size ?? ref.watch(fontSizeNotifierProvider),
+        ),
+        fontFamily:
+            family ?? ref.watch(fontFamilyNotifierProvider) ?? 'monospace',
+        onFontSizeCommitted:
+            commit ??
+            (size) => unawaited(
+              ref.read(fontSizeNotifierProvider.notifier).setFontSize(size),
+            ),
+        child: child,
+      ),
+    );
+  }
+
+  // Search still indexes the whole conversation. In the parent, highlight the
+  // doorway. Opening it takes the reader directly to the matching child row.
+  AcpThreadSearchFocus? _summaryFocus(
+    List<ui.AcpTimelineEntry> entries,
+    AcpThreadSearchFocus? focus,
+  ) {
+    if (focus == null) return null;
+    final entry = entries.elementAtOrNull(focus.entryIndex);
+    if (entry is! ui.AcpSubagentTranscriptEntry) return focus;
+    return AcpThreadSearchFocus(
+      entryIndex: focus.entryIndex,
+      childKey: entry.id,
+      entryId: entry.id,
+      serial: focus.serial,
+    );
+  }
+
+  void _openSubagent(
+    ui.AcpSubagentTranscriptEntry agent, {
+    AcpThreadSearchFocus? focus,
+  }) {
+    final key = _key;
+    final manager = ref.read(acpSessionManagerProvider);
+    var selected = agent;
+    AcpThreadSearchFocus? windowFocus;
+    if (focus != null) {
+      for (final candidate in [agent, ...ui.acpSubagents(agent.entries)]) {
+        final index = candidate.windowEntries.indexWhere(
+          (entry) => entry.id == focus.entryId,
+        );
+        if (index < 0) continue;
+        selected = candidate;
+        windowFocus = AcpThreadSearchFocus(
+          entryIndex: index,
+          childKey: focus.childKey,
+          entryId: focus.entryId,
+          serial: focus.serial,
+        );
+        break;
+      }
+    }
+    final selectedId = selected.launchToolCallId;
+    final ownerScope = selected.sessionId;
+    String? directory() => ownerScope == null
+        ? null
+        : manager.childWorkingDirectory(key, ownerScope);
+    final mcpActions = _mcpAppActions(context).readOnly;
+    final route = MaterialPageRoute<void>(
+      builder: (context) => AcpSubagentWindow(
+        sessionKey: key,
+        launchId: selectedId,
+        title: selected.title,
+        initiallyFollowTail: windowFocus == null,
+        buildThread: (conversation, followTail, pauseFollowing) =>
+            _withChatZoom(
+              AcpTerminalOutputScope(
+                resolver: (id) => manager.terminalDisplay(
+                  key,
+                  id,
+                  childSessionId: ownerScope,
+                ),
+                forSession: (scope) =>
+                    (id) =>
+                        manager.terminalDisplay(key, id, childSessionId: scope),
+                child: Builder(
+                  builder: (context) => AcpMessageThread(
+                    entries: conversation,
+                    maxContentWidth: acpReadingMeasure(context),
+                    followTail: followTail,
+                    onStickyPromptTap: pauseFollowing,
+                    searchFocus: windowFocus,
+                    onOpenSubagent: _openSubagent,
+                    imageResolver: _resolveChatImage,
+                    onTapImage: _openImageViewer,
+                    onTapLink: (_, href, _) =>
+                        _openLink(href, cwd: directory()),
+                    onOpenResource: (resource) =>
+                        _openResource(resource, cwd: directory()),
+                    onOpenLocation: (location) => unawaited(
+                      _openRemotePath(location.path, cwd: directory()),
+                    ),
+                    onCopyCode: (code) => _copyToClipboard(code, 'Code'),
+                    onCopyResource: (resource) =>
+                        _copyToClipboard(resource.uri, 'Resource'),
+                    mcpAppActions: mcpActions,
+                  ),
+                ),
+              ),
+            ),
+      ),
+    );
+    _subagentRoutes.add(route);
+    unawaited(
+      Navigator.of(context)
+          .push(route)
+          .whenComplete(() => _subagentRoutes.remove(route)),
+    );
+  }
+
   Widget _buildOngoingActivity(
     AcpSessionState session,
     List<ui.AcpTimelineEntry> entries,
@@ -2043,6 +2488,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     final manager = ref.read(acpSessionManagerProvider);
     Widget buildBar() => AcpOngoingActivityBar(
       key: ValueKey(session.key),
+      agents: acpSessionSubagents(session, entries),
+      onOpenAgent: _openSubagent,
       items: acpOngoingActivity(
         session,
         entries,
@@ -2050,6 +2497,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       ),
       maxDetailHeight: height,
       onSelect: _selectActivity,
+      onStop: _stopSubagent,
     );
     final changes = manager.terminalActivity(session.key);
     return changes == null
@@ -2057,9 +2505,52 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         : ListenableBuilder(listenable: changes, builder: (_, _) => buildBar());
   }
 
+  void _stopSubagent(String child) {
+    final key = _key;
+    unawaited(() async {
+      try {
+        await ref.read(acpSessionManagerProvider).cancelSubagent(key, child);
+      } on Object {
+        if (mounted && _key == key) _showSnack('Couldn’t stop the subagent.');
+      }
+    }());
+  }
+
+  /// Opens a linked subagent (its window when its entry is loaded), or
+  /// describes it when its entry is no longer loaded.
+  void _openLinkedSession(String child) {
+    final target = acpSubagentEntryTarget(_lastEntries ?? const [], child);
+    if (target != null) return _selectActivity(target);
+    final session = ref
+        .read(acpSessionManagerProvider)
+        .state
+        .byKeyValue(_key.value);
+    final live = session?.childStates[child];
+    final label = acpSubagentLabel(live?.title, live?.description);
+    _selectActivity(
+      AcpActivityDetailsTarget(
+        label.name,
+        acpSubagentDetail(label, acpSubagentStateLabel(live?.status)),
+      ),
+    );
+  }
+
   void _selectActivity(AcpActivityTarget target) {
     switch (target) {
       case AcpActivityEntryTarget(:final index, :final id):
+        final entry = _lastEntries?.elementAtOrNull(index);
+        if (entry is ui.AcpSubagentTranscriptEntry) {
+          _openSubagent(
+            entry,
+            focus: AcpThreadSearchFocus(
+              entryIndex: index,
+              childKey: id,
+              entryId: id,
+              serial: --_activitySerial,
+            ),
+          );
+          return;
+        }
         setState(() {
           _activitySession = _key;
           _activityFocus = AcpThreadSearchFocus(
@@ -2327,10 +2818,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         switch (restarted) {
           case AcpSessionLaunchStarted(key: final next):
             if (next != _key) {
-              setState(() => _key = next);
-              _composer.rebindSession(
-                next,
-                session: manager.state.byKeyValue(next.value),
+              setState(
+                () => _moveTo(next, manager.state.byKeyValue(next.value)),
               );
               if (widget.embedded) widget.onSessionChanged?.call(next);
             }
@@ -2396,6 +2885,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   Widget _buildOverflowMenu(AcpSessionState session) {
     final sessionCaps = session.capabilities.session;
+    final account = acpSignedInSummary(session.authStatus);
+    final canSignOut = session.isLive && session.capabilities.auth.logout;
     return PopupMenuButton<_ChatAction>(
       icon: const Icon(Icons.more_vert),
       // Names it apart from the menu key the vertical bar folds actions into.
@@ -2408,6 +2899,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             child: ListTile(
               leading: Icon(Icons.tune),
               title: Text('Session settings'),
+            ),
+          ),
+        if (session.status == AcpConnectionStatus.ready &&
+            session.capabilities.providers)
+          const PopupMenuItem(
+            value: _ChatAction.modelProviders,
+            child: ListTile(
+              leading: Icon(Icons.hub_outlined),
+              title: Text('Model providers'),
             ),
           ),
         if (!session.isLive ||
@@ -2455,6 +2955,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               title: Text('Resume another session'),
             ),
           ),
+        if (session.isLive && sessionCaps.title)
+          const PopupMenuItem(
+            value: _ChatAction.rename,
+            child: ListTile(
+              leading: Icon(Icons.drive_file_rename_outline),
+              title: Text('Rename session'),
+            ),
+          ),
         if (sessionCaps.fork)
           const PopupMenuItem(
             value: _ChatAction.fork,
@@ -2471,8 +2979,27 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               title: Text('Delete session'),
             ),
           ),
-        if (session.isLive && session.capabilities.auth.logout) ...[
-          const PopupMenuDivider(),
+        if (account != null || canSignOut) const PopupMenuDivider(),
+        if (account != null)
+          PopupMenuItem(
+            value: _ChatAction.account,
+            child: ListTile(
+              leading: const Icon(Icons.account_circle_outlined),
+              title: Text(
+                account.title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+              subtitle: account.detail == null
+                  ? null
+                  : Text(
+                      account.detail!,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+            ),
+          ),
+        if (canSignOut)
           PopupMenuItem(
             value: _ChatAction.signOut,
             child: ListTile(
@@ -2483,7 +3010,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               ),
             ),
           ),
-        ],
       ],
     );
   }
@@ -2541,6 +3067,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           if (mounted) _leaveChat();
         case _ChatAction.fork:
           await _fork();
+        case _ChatAction.rename:
+          await _renameSession(session);
         case _ChatAction.resume:
           await _resumeStoredSession();
         case _ChatAction.export:
@@ -2552,6 +3080,22 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           if (mounted) _leaveChat();
         case _ChatAction.signOut:
           await _signOut(session);
+        case _ChatAction.account:
+          await showAcpAuthAccountsSheet(
+            context,
+            sessionKey: _key,
+            providerLabel: session.providerLabel,
+            onSignOut: session.isLive && session.capabilities.auth.logout
+                ? () => unawaited(_signOut(session))
+                : null,
+          );
+        case _ChatAction.modelProviders:
+          await showAcpModelProvidersSheet(
+            context,
+            sessionKey: _key,
+            providerLabel: session.providerLabel,
+            onStartNewChat: () => unawaited(_startNewChatLikeThis(session)),
+          );
         case _ChatAction.workingTreeChanges:
           await _openWorkingTreeChanges(session);
       }
@@ -2572,15 +3116,99 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     }
   }
 
+  /// Asks for a new name and stores it with the agent, which may tidy it.
+  Future<void> _renameSession(AcpSessionState session) async {
+    final name = await showAcpRenameSessionDialog(
+      context,
+      currentTitle: session.title,
+    );
+    if (name == null || !mounted) return;
+    final error = await ref
+        .read(acpSessionManagerProvider)
+        .renameSession(_key, name);
+    if (error != null) _showSnack(error.message);
+  }
+
+  /// Opens the new-chat sheet for this host, agent, and folder, then opens
+  /// the chat it starts, the way a fork does.
+  Future<void> _startNewChatLikeThis(AcpSessionState session) async {
+    final router = GoRouter.of(context);
+    final launch = await showAcpNewSessionSheet(
+      context,
+      initialHostId: _key.hostId,
+      initialProviderId: _key.providerId,
+      initialWorkingDirectory: session.cwd,
+      lockHost: true,
+      lockProvider: true,
+    );
+    if (!mounted || launch == null) return;
+    // The new chat opens as soon as its session is tracked, as from
+    // anywhere else, and replaces this one; capture what the outcome needs
+    // first.
+    final key = launch.key;
+    final location = buildAgentChatLocation(
+      hostId: key.hostId,
+      providerId: key.providerId,
+      bridgeId: key.bridgeId,
+      acpSessionId: key.acpSessionId,
+    );
+    final openChats = ref.read(acpOpenChatsProvider);
+    final manager = ref.read(acpSessionManagerProvider);
+    final openEmbedded = widget.embedded ? widget.onSessionChanged : null;
+    unawaited(
+      launch.outcome.then((result) {
+        if (result is! AcpSessionLaunchFailed) return;
+        // Its chat says why; one no longer on screen gets a notice.
+        notifyNativeAcpSetupFailed(
+          openChats: openChats,
+          manager: manager,
+          key: key,
+          show: () => openEmbedded != null && mounted
+              ? openEmbedded(key)
+              : unawaited(router.push<void>(location)),
+        );
+      }),
+    );
+    if (widget.embedded) {
+      openEmbedded?.call(key);
+    } else {
+      context.replace(location);
+    }
+  }
+
+  /// Where the transcript offers to fork: cursors that grant `fork`, while
+  /// the agent can fork and the session is ready.
+  Map<String, List<AcpForkPoint>> _forkPointsOf(AcpSessionState session) {
+    if (!session.capabilities.session.fork ||
+        session.status != AcpConnectionStatus.ready) {
+      return const {};
+    }
+    if (!identical(_forkPointsTimeline, session.timeline)) {
+      _forkPointsTimeline = session.timeline;
+      _forkPoints = acpForkPoints(session.timeline);
+    }
+    return _forkPoints;
+  }
+
+  Future<void> _forkAt(AcpForkPoint point) async {
+    try {
+      await _fork(cursorId: point.cursorId);
+    } on Object {
+      if (mounted) _showSnack('Couldn’t fork this session. Try again.');
+    }
+  }
+
   /// Forks the current session, resolving a free-tier concurrency block with
   /// the same stop-and-continue vs. Pro-upgrade choice used elsewhere, then
-  /// opening the new session or surfacing a safe error.
-  Future<void> _fork() async {
+  /// opening the new session or surfacing a safe error. With [cursorId] the
+  /// fork keeps only the history before that session cursor.
+  Future<void> _fork({String? cursorId}) async {
     final manager = ref.read(acpSessionManagerProvider);
     final result = await runAcpLaunchWithConcurrencyResolution(
       context,
       ref,
-      launch: (replace) => manager.forkSession(_key, replace: replace),
+      launch: (replace) =>
+          manager.forkSession(_key, replace: replace, cursorId: cursorId),
       allowStopAndContinue: (decision) =>
           !decision.blockingSessionKeys.contains(_key.value),
     );
@@ -2617,13 +3245,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   /// Offers `/resume` once the agent is known to load stored sessions.
   void _syncClientCommands() {
-    final capabilities = ref
+    final session = ref
         .read(acpSessionManagerProvider)
         .state
-        .byKeyValue(_key.value)
-        ?.capabilities;
+        .byKeyValue(_key.value);
+    // Loading a stored session needs this one set up first.
     final canResume =
-        capabilities != null && acpAgentResumesStoredSessions(capabilities);
+        session != null &&
+        !session.queuesPromptsDuringSetup &&
+        acpAgentResumesStoredSessions(session.capabilities);
     _composer.setClientCommands(canResume ? const [_resumeCommand] : const [], (
       command,
     ) {
@@ -2656,6 +3286,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       toolName: toolName,
       title: 'Resume $toolName session',
       currentSessionId: _key.acpSessionId,
+      querySessionStatus: session.capabilities.session.status
+          ? (id) => manager.sessionStatus(
+              hostId: _key.hostId,
+              bridgeId: _key.bridgeId,
+              acpSessionId: id,
+            )
+          : null,
       loadSessions: (maxSessions) => loadResumableAcpSessions(
         manager: manager,
         key: _key,
@@ -2751,8 +3388,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   }
 }
 
-enum _AcpQuickMenuAction { showAll, showScoped }
-
 class _AcpQuickSelector extends StatefulWidget {
   const _AcpQuickSelector({
     required this.selector,
@@ -2771,19 +3406,34 @@ class _AcpQuickSelector extends StatefulWidget {
   /// Widest a label is set while the row is full.
   static const double _labelBaseMaxWidth = 110;
 
-  static const EdgeInsets _padding = EdgeInsets.only(left: 10, right: 6);
-  static const double _chevronSize = 18;
+  static const EdgeInsets _padding = EdgeInsets.only(left: 10, right: 4);
+  static const double _chevronGap = 2;
+  static const double _chevronSize = 16;
 
-  /// The pill's padding and chevron beside its label.
-  static double get _chromeWidth =>
-      _padding.horizontal + FluttyTheme.spacingXs + _chevronSize;
+  /// The pill's edge. The light theme's raised layer is as white as the
+  /// composer, so there the pill takes its edge from a hairline.
+  static Border? _borderOf(ThemeData theme) =>
+      theme.brightness == Brightness.light
+      ? Border.all(color: theme.colorScheme.outlineVariant)
+      : null;
+
+  /// The pill's border, padding and chevron beside its label.
+  static double _chromeWidth(ThemeData theme) =>
+      (_borderOf(theme)?.dimensions.horizontal ?? 0) +
+      _padding.horizontal +
+      _chevronGap +
+      _chevronSize;
 
   static String _labelOf(AcpQuickSelectorData selector) =>
       [...selector.choices, ...selector.hiddenChoices]
           .where((choice) => choice.value == selector.currentValue)
           .firstOrNull
           ?.label ??
-      (selector.currentValue.isEmpty ? selector.label : selector.currentValue);
+      (selector.currentValue.isEmpty ? 'Choose' : selector.currentValue);
+
+  /// What the pill selects, set small above its value: `model`, `effort`.
+  static String _captionOf(AcpQuickSelectorData selector) =>
+      selector.label.toLowerCase();
 
   // Keeps the theme's line height: an ellipsized label clips to its line box,
   // and one shorter than the font cuts off descenders.
@@ -2792,6 +3442,22 @@ class _AcpQuickSelector extends StatefulWidget {
         color: theme.colorScheme.onSurface,
         fontSize: 12,
         fontWeight: FontWeight.w600,
+      );
+
+  // The app's section voice, lowercase mono, so the caption reads as a
+  // field name rather than a second value.
+  static TextStyle _captionStyle(ThemeData theme) =>
+      FluttyTheme.monoStyle.copyWith(
+        // Faded below the muted ink so the value stays the pill's voice, but
+        // never below 3:1 on the pill, which terminal themes can push it to.
+        color: legibleColor(
+          theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
+          background: theme.colorScheme.surfaceContainerHighest,
+          minimumContrast: 3,
+        ),
+        fontSize: 8.5,
+        fontWeight: FontWeight.w400,
+        height: 1.2,
       );
 
   /// How wide the labels of [selectors] may grow in a row [rowWidth] wide.
@@ -2804,23 +3470,37 @@ class _AcpQuickSelector extends StatefulWidget {
     List<AcpQuickSelectorData> selectors, {
     required double rowWidth,
   }) {
-    final style = _labelStyle(Theme.of(context));
+    final theme = Theme.of(context);
+    final style = _labelStyle(theme);
+    final captionStyle = _captionStyle(theme);
     final textScaler = MediaQuery.textScalerOf(context);
-    var used = gap * (selectors.length - 1);
-    // How much wider than the base each cut label is.
-    final overflows = <double>[];
-    for (final selector in selectors) {
+    // A Text merges its style into the inherited one, so measure the same way.
+    final inherited = DefaultTextStyle.of(context).style;
+    double widthOf(String text, TextStyle? style) {
       final painter = TextPainter(
-        text: TextSpan(text: _labelOf(selector), style: style),
+        text: TextSpan(text: text, style: inherited.merge(style)),
         textDirection: Directionality.of(context),
         textScaler: textScaler,
         maxLines: 1,
       )..layout();
-      used += _chromeWidth + math.min(painter.width, _labelBaseMaxWidth);
-      if (painter.width > _labelBaseMaxWidth) {
-        overflows.add(painter.width - _labelBaseMaxWidth);
-      }
+      final width = painter.width;
       painter.dispose();
+      return width;
+    }
+
+    var used = gap * (selectors.length - 1);
+    // How much wider than the base each cut label is.
+    final overflows = <double>[];
+    for (final selector in selectors) {
+      // The pill is as wide as the wider of its caption and its value.
+      final width = math.max(
+        widthOf(_labelOf(selector), style),
+        widthOf(_captionOf(selector), captionStyle),
+      );
+      used += _chromeWidth(theme) + math.min(width, _labelBaseMaxWidth);
+      if (width > _labelBaseMaxWidth) {
+        overflows.add(width - _labelBaseMaxWidth);
+      }
     }
     var room = rowWidth - used;
     if (overflows.isEmpty || !room.isFinite || room <= 0) {
@@ -2842,10 +3522,18 @@ class _AcpQuickSelector extends StatefulWidget {
 }
 
 class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
-  final _menuKey = GlobalKey<PopupMenuButtonState<Object>>();
+  final _menuController = MenuController();
   var _showAll = false;
+  var _menuOpen = false;
+  AcpComposerSelectorScope? _selectorScope;
 
   AcpQuickSelectorData get selector => widget.selector;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _selectorScope = AcpComposerSelectorScope.maybeOf(context);
+  }
 
   @override
   void didUpdateWidget(covariant _AcpQuickSelector oldWidget) {
@@ -2854,20 +3542,35 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
         selector.label != oldWidget.selector.label) {
       _showAll = false;
     }
+    if (!selector.enabled && _menuController.isOpen) {
+      _menuController.close();
+    }
   }
 
-  Future<void> _onSelected(Object value) async {
-    if (value case final _AcpQuickMenuAction action) {
-      setState(() => _showAll = action == _AcpQuickMenuAction.showAll);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          _menuKey.currentState?.showButtonMenu();
-        }
-      });
-      return;
+  @override
+  void dispose() {
+    if (_menuOpen) {
+      _menuOpen = false;
+      _selectorScope?.onSelectorClosed();
     }
+    super.dispose();
+  }
+
+  void _handleMenuOpen() {
+    if (_menuOpen) return;
+    _menuOpen = true;
+    _selectorScope?.onSelectorOpened();
+  }
+
+  void _handleMenuClose() {
+    if (!_menuOpen) return;
+    _menuOpen = false;
+    _selectorScope?.onSelectorClosed();
+  }
+
+  Future<void> _selectValue(String value) async {
     try {
-      await selector.onSelected(value as String);
+      await selector.onSelected(value);
     } on Object {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -2879,147 +3582,256 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
     }
   }
 
-  PopupMenuItem<Object> _choiceItem(
+  Widget _choiceItem(
     AcpQuickChoice choice,
-    ColorScheme scheme,
-  ) => PopupMenuItem<Object>(
-    value: choice.value,
-    child: Row(
-      children: [
-        SizedBox(
+    ThemeData theme,
+    ButtonStyle itemStyle,
+  ) {
+    final scheme = theme.colorScheme;
+    final hasDescription = (choice.description ?? '').trim().isNotEmpty;
+    return TextFieldTapRegion(
+      child: MenuItemButton(
+        requestFocusOnHover: false,
+        style: itemStyle.copyWith(
+          padding: WidgetStatePropertyAll<EdgeInsetsGeometry>(
+            EdgeInsets.symmetric(
+              horizontal: TerminalMenuStyles.itemHorizontalPadding,
+              vertical: hasDescription ? 8 : 0,
+            ),
+          ),
+        ),
+        leadingIcon: SizedBox(
           width: 24,
           child: choice.value == selector.currentValue
               ? const Icon(Icons.check, size: 18)
               : null,
         ),
-        const SizedBox(width: FluttyTheme.spacingXs),
-        Flexible(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(choice.label),
-              if ((choice.description ?? '').trim().isNotEmpty)
-                Text(
-                  choice.description!,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: scheme.onSurfaceVariant),
+        onPressed: () => unawaited(_selectValue(choice.value)),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              choice.label,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: scheme.onSurface,
+              ),
+            ),
+            if (hasDescription)
+              Text(
+                choice.description!,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
                 ),
-            ],
-          ),
+              ),
+          ],
         ),
-      ],
-    ),
-  );
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final itemStyle = TerminalMenuStyles.itemButtonStyle(context);
     final allChoices = <AcpQuickChoice>[
       ...selector.choices,
       ...selector.hiddenChoices,
     ];
     final hasScope = selector.hiddenChoices.isNotEmpty;
     final visibleChoices = _showAll ? allChoices : selector.choices;
+    final overlayContext = Overlay.maybeOf(context)?.context;
+    final mediaQuery =
+        (overlayContext != null ? MediaQuery.maybeOf(overlayContext) : null) ??
+        MediaQuery.of(context);
+    final maxMenuWidth = math.max<double>(
+      210,
+      math.min<double>(
+        320,
+        mediaQuery.size.width - TerminalMenuStyles.screenMargin * 2,
+      ),
+    );
+    final reservedPadding = EdgeInsets.fromLTRB(
+      TerminalMenuStyles.screenMargin + mediaQuery.padding.left,
+      TerminalMenuStyles.screenMargin + mediaQuery.padding.top,
+      TerminalMenuStyles.screenMargin + mediaQuery.padding.right,
+      TerminalMenuStyles.screenMargin +
+          math.max(mediaQuery.padding.bottom, mediaQuery.viewInsets.bottom),
+    );
     // Ink paints on its nearest Material, clipped only to that Material. A
     // Material of the pill's own keeps the background and splash inside the
     // selector row's viewport; with the screen's, a pill scrolled out of view
     // left its background painted beside the composer.
     return Material(
       type: MaterialType.transparency,
-      child: PopupMenuButton<Object>(
-        key: _menuKey,
-        tooltip: 'Change ${selector.label.toLowerCase()}',
-        enabled: selector.enabled,
-        borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-        onSelected: _onSelected,
-        itemBuilder: (context) => <PopupMenuEntry<Object>>[
-          PopupMenuItem<Object>(
-            enabled: false,
-            height: 36,
-            child: Text(
-              selector.label,
-              style: theme.textTheme.labelMedium?.copyWith(
-                color: scheme.onSurface,
-                fontWeight: FontWeight.w700,
+      child: MenuAnchor(
+        controller: _menuController,
+        childFocusNode: TerminalMenuStyles.anchorFocusNode,
+        animated: true,
+        onOpen: _handleMenuOpen,
+        onClose: _handleMenuClose,
+        alignmentOffset: const Offset(0, TerminalMenuStyles.cascadeGap),
+        reservedPadding: reservedPadding,
+        style: TerminalMenuStyles.menuStyle(
+          context,
+          minimumSize: const Size(210, 0),
+          maximumSize: Size(maxMenuWidth, double.infinity),
+        ).copyWith(alignment: AlignmentDirectional.bottomStart),
+        menuChildren: <Widget>[
+          TextFieldTapRegion(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                TerminalMenuStyles.itemHorizontalPadding,
+                10,
+                TerminalMenuStyles.itemHorizontalPadding,
+                hasScope ? 2 : 6,
+              ),
+              child: Text(
+                selector.label,
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: scheme.onSurface,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
             ),
           ),
           if (hasScope)
-            PopupMenuItem<Object>(
-              enabled: false,
-              height: 28,
-              child: Text(
-                _showAll ? 'All models' : 'Scoped models',
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                  fontWeight: FontWeight.w500,
+            TextFieldTapRegion(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  TerminalMenuStyles.itemHorizontalPadding,
+                  0,
+                  TerminalMenuStyles.itemHorizontalPadding,
+                  6,
+                ),
+                child: Text(
+                  _showAll ? 'All models' : 'Scoped models',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                    fontWeight: FontWeight.w500,
+                  ),
                 ),
               ),
             ),
-          for (final choice in visibleChoices) _choiceItem(choice, scheme),
+          for (final choice in visibleChoices)
+            _choiceItem(choice, theme, itemStyle),
           if (hasScope) ...[
-            const PopupMenuDivider(),
-            PopupMenuItem<Object>(
-              value: _showAll
-                  ? _AcpQuickMenuAction.showScoped
-                  : _AcpQuickMenuAction.showAll,
-              child: Row(
-                children: [
-                  Icon(
-                    _showAll ? Icons.unfold_less : Icons.unfold_more,
-                    size: 18,
-                  ),
-                  const SizedBox(width: FluttyTheme.spacingSm),
-                  Flexible(
-                    child: Text(
-                      _showAll ? 'Show scoped models' : 'Show all models',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ],
+            Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
+            TextFieldTapRegion(
+              child: MenuItemButton(
+                closeOnActivate: false,
+                requestFocusOnHover: false,
+                style: itemStyle,
+                leadingIcon: Icon(
+                  _showAll ? Icons.unfold_less : Icons.unfold_more,
+                  size: 18,
+                ),
+                onPressed: () => setState(() => _showAll = !_showAll),
+                child: Text(
+                  _showAll ? 'Show scoped models' : 'Show all models',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
             ),
           ],
         ],
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 44),
-          child: Center(
-            child: Ink(
-              key: ValueKey('acp-quick-selector-pill-${selector.label}'),
-              height: 40,
-              decoration: BoxDecoration(
-                color: scheme.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-              ),
-              padding: _AcpQuickSelector._padding,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: widget.labelMaxWidth),
-                    child: Text(
-                      _AcpQuickSelector._labelOf(selector),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: _AcpQuickSelector._labelStyle(theme)?.copyWith(
-                        color: selector.enabled
-                            ? null
-                            : scheme.onSurface.withValues(alpha: 0.38),
+        builder: (context, menuController, _) => _buildPill(
+          context,
+          theme,
+          onTap: selector.enabled
+              ? () => menuController.isOpen
+                    ? menuController.close()
+                    : menuController.open()
+              : null,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPill(
+    BuildContext context,
+    ThemeData theme, {
+    required VoidCallback? onTap,
+  }) {
+    final scheme = theme.colorScheme;
+    final value = _AcpQuickSelector._labelOf(selector);
+    final disabledColor = scheme.onSurface.withValues(alpha: 0.38);
+    return Semantics(
+      button: true,
+      enabled: selector.enabled,
+      label: '${selector.label}: $value',
+      // The caption and value are read as one label, so the tap that the
+      // excluded InkWell would report is given here.
+      onTap: onTap,
+      excludeSemantics: true,
+      child: Tooltip(
+        message: 'Change ${selector.label.toLowerCase()}',
+        child: InkWell(
+          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 44),
+            child: Center(
+              child: Ink(
+                key: ValueKey('acp-quick-selector-pill-${selector.label}'),
+                height: 40,
+                decoration: BoxDecoration(
+                  color: scheme.surfaceContainerHighest,
+                  border: _AcpQuickSelector._borderOf(theme),
+                  borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+                ),
+                padding: _AcpQuickSelector._padding,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: widget.labelMaxWidth,
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _AcpQuickSelector._captionOf(selector),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: _AcpQuickSelector._captionStyle(theme)
+                                .copyWith(
+                                  color: selector.enabled
+                                      ? null
+                                      : disabledColor,
+                                ),
+                          ),
+                          Text(
+                            value,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: _AcpQuickSelector._labelStyle(theme)
+                                ?.copyWith(
+                                  color: selector.enabled
+                                      ? null
+                                      : disabledColor,
+                                ),
+                          ),
+                        ],
                       ),
                     ),
-                  ),
-                  const SizedBox(width: FluttyTheme.spacingXs),
-                  Icon(
-                    Icons.keyboard_arrow_down_rounded,
-                    size: _AcpQuickSelector._chevronSize,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ],
+                    const SizedBox(width: _AcpQuickSelector._chevronGap),
+                    Icon(
+                      Icons.keyboard_arrow_down_rounded,
+                      size: _AcpQuickSelector._chevronSize,
+                      color: selector.enabled
+                          ? scheme.onSurfaceVariant
+                          : disabledColor,
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -3116,7 +3928,7 @@ class _SessionStatusBanner extends StatelessWidget {
                   value: indeterminateProgress ? null : progressFraction,
                   minHeight: 2,
                   color: statusColor,
-                  backgroundColor: scheme.surfaceContainerHighest,
+                  backgroundColor: scheme.outlineVariant,
                 ),
               ],
             ],
@@ -3364,9 +4176,12 @@ enum _ChatAction {
   detach,
   stop,
   fork,
+  rename,
   resume,
   export,
   delete,
   signOut,
   workingTreeChanges,
+  account,
+  modelProviders,
 }

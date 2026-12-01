@@ -262,18 +262,18 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
       expect(reconnectedBridges(), ['a']);
     });
 
-    test('tries a preempted window again and stops when blocked', () async {
+    test('tries a deferred window again and stops when blocked', () async {
       manager
         ..remoteBridges = [_bridge('a'), _bridge('b', ageSeconds: 5)]
         ..reconnectSessionResults.addAll([
-          const AcpSessionLaunchFailed(null, acpBackgroundReconnectPreempted),
+          const AcpSessionLaunchFailed(null, acpBackgroundReconnectDeferred),
           AcpSessionLaunchBlocked(
             AcpConcurrencyRequiresChoice(blockingSessionKeys: const ['x']),
           ),
         ]);
       update([_nativeWindow(1, 'a'), _nativeWindow(2, 'b')]);
       await pumpEventQueue();
-      // The preempted window goes again; the block stops the pass.
+      // The deferred window goes again; the block stops the pass.
       expect(reconnectedBridges(), ['a', 'a']);
 
       // The blocked window is tried again with the next window list.
@@ -286,7 +286,7 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
       manager
         ..remoteBridges = [_bridge('a')]
         ..reconnectSessionResults.add(
-          const AcpSessionLaunchFailed(null, acpBackgroundReconnectSuperseded),
+          const AcpSessionLaunchFailed(null, acpBackgroundReconnectCancelled),
         );
       update([_nativeWindow(1, 'a')]);
       await pumpEventQueue();

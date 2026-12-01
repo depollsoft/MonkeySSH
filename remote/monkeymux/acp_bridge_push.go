@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"net"
+	"slices"
 	"time"
 )
 
@@ -34,8 +36,13 @@ type acpBridgePushSignals struct {
 	// kind and generation. Entries whose request is no longer pending are
 	// pruned when counted.
 	attention map[string]acpAttentionRequest
-	// prompts holds in-flight client session/prompt request ids.
+	// prompts maps in-flight client session/prompt request ids to their
+	// session ids.
 	prompts map[string]string
+	// heldTurns holds the sessions whose prompt turn ended while their
+	// subagents still worked. Each counts as one completed turn once none of
+	// its subagents works and no prompt of the session is in flight.
+	heldTurns map[string]struct{}
 	// delivered is the server-reported push delivery record; see
 	// acpPushDeliveredCommand.
 	delivered map[string]uint64
@@ -44,7 +51,10 @@ type acpBridgePushSignals struct {
 // Use a fixed-size reference because a valid ACP session id can be larger
 // than the entire encrypted push payload.
 func acpPushSessionRef(params json.RawMessage) string {
-	id := acpSessionID(params)
+	return acpPushSessionIDRef(acpSessionID(params))
+}
+
+func acpPushSessionIDRef(id string) string {
 	if id == "" {
 		return ""
 	}
@@ -59,7 +69,7 @@ func (p *acpBridgePushSignals) trackClientRequestLocked(method string, id string
 	if p.prompts == nil {
 		p.prompts = map[string]string{}
 	}
-	p.prompts[id] = acpPushSessionRef(params)
+	p.prompts[id] = acpSessionID(params)
 }
 
 func (p *acpBridgePushSignals) forgetClientRequestLocked(id string) {
@@ -104,23 +114,67 @@ func (p *acpBridgePushSignals) observeProviderRequestLocked(method string, id st
 			RequestID json.RawMessage `json:"requestId"`
 		}
 		if json.Unmarshal(params, &scope) == nil && len(scope.RequestID) > 0 {
-			sessionRef = p.prompts[acpRequestKey(scope.RequestID)]
+			sessionRef = acpPushSessionIDRef(p.prompts[acpRequestKey(scope.RequestID)])
 		}
 	}
 	p.attention[id] = acpAttentionRequest{method: method, generation: generation, sessionRef: sessionRef}
 }
 
-func (p *acpBridgePushSignals) observeProviderResponseLocked(id string) {
-	sessionRef, ok := p.prompts[id]
+// observeProviderResponseLocked ends the prompt turn id. busy, when set,
+// reports whether a session's subagents still work; a turn whose session has
+// one is held rather than counted, since the agent is not yet waiting on the
+// user. A turn held earlier for the same session counts together with this
+// one.
+func (p *acpBridgePushSignals) observeProviderResponseLocked(id string, busy func(sessionID string) bool) {
+	sessionID, ok := p.prompts[id]
 	if !ok {
 		return
 	}
 	delete(p.prompts, id)
+	if busy != nil && busy(sessionID) {
+		if p.heldTurns == nil {
+			p.heldTurns = map[string]struct{}{}
+		}
+		p.heldTurns[sessionID] = struct{}{}
+		return
+	}
+	delete(p.heldTurns, sessionID)
+	p.completeTurnLocked(sessionID)
+}
+
+func (p *acpBridgePushSignals) completeTurnLocked(sessionID string) {
+	sessionRef := acpPushSessionIDRef(sessionID)
 	p.completedTurns++
 	if p.completedTurns == 1 || sessionRef != p.completedSessionRef {
 		p.completedSessionSince = p.completedTurns
 		p.completedSessionRef = sessionRef
 	}
+}
+
+// settleHeldTurnsLocked counts each held turn whose session no longer works:
+// busy reports that its subagents still do, and a prompt of the session in
+// flight keeps the hold for that prompt's own end. A nil busy means nothing
+// works any more, as when the provider exited, and counts every held turn.
+func (p *acpBridgePushSignals) settleHeldTurnsLocked(busy func(sessionID string) bool) {
+	if len(p.heldTurns) == 0 {
+		return
+	}
+	for _, sessionID := range slices.Sorted(maps.Keys(p.heldTurns)) {
+		if busy != nil && (busy(sessionID) || p.promptInFlightLocked(sessionID)) {
+			continue
+		}
+		delete(p.heldTurns, sessionID)
+		p.completeTurnLocked(sessionID)
+	}
+}
+
+func (p *acpBridgePushSignals) promptInFlightLocked(sessionID string) bool {
+	for _, prompt := range p.prompts {
+		if prompt == sessionID {
+			return true
+		}
+	}
+	return false
 }
 
 // pendingAttentionLocked counts permission and input requests that are still

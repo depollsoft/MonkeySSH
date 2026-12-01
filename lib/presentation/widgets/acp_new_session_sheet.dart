@@ -22,6 +22,7 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/notification_navigation.dart';
+import '../../app/router.dart';
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
 import '../../domain/models/acp_authentication.dart';
@@ -39,6 +40,7 @@ import '../../domain/services/acp_custom_provider_host_service.dart';
 import '../../domain/services/acp_launch_profile_service.dart';
 import '../../domain/services/acp_provider_service.dart';
 import '../../domain/services/acp_session_manager.dart';
+import '../../domain/services/acp_session_status_lookup.dart';
 import '../../domain/services/agent_launch_preset_service.dart';
 import '../../domain/services/agent_worktree_launcher.dart';
 import '../../domain/services/agent_worktree_service.dart';
@@ -52,20 +54,22 @@ import '../providers/entity_list_providers.dart';
 import 'acp_auth_method_sheet.dart';
 import 'acp_connection_support.dart';
 import 'acp_custom_agent_launch.dart';
+import 'acp_new_session_options_section.dart';
 import 'acp_session_presentation.dart';
+import 'acp_session_status_badge.dart';
 import 'acp_session_workspace_section.dart';
 import 'premium_access.dart';
 
 /// Opens the staged new-session sheet, returning the launched session key when
 /// a session starts (so the caller can open its chat), or `null` otherwise.
-Future<AcpSessionKey?> showAcpNewSessionSheet(
+Future<AcpNativeLaunch?> showAcpNewSessionSheet(
   BuildContext context, {
   int? initialHostId,
   String? initialProviderId,
   String? initialWorkingDirectory,
   bool lockHost = false,
   bool lockProvider = false,
-}) => showModalBottomSheet<AcpSessionKey>(
+}) => showModalBottomSheet<AcpNativeLaunch>(
   context: context,
   isScrollControlled: true,
   useSafeArea: true,
@@ -78,6 +82,25 @@ Future<AcpSessionKey?> showAcpNewSessionSheet(
     lockProvider: lockProvider,
   ),
 );
+
+/// A native session started from the sheet, whose chat opens at once.
+///
+/// The sheet closes as soon as the session is tracked, while its agent may
+/// still be setting it up: its chat queues what is sent meanwhile, and shows
+/// a failed setup itself.
+@immutable
+final class AcpNativeLaunch {
+  /// Creates a started launch.
+  const AcpNativeLaunch({required this.key, required this.outcome});
+
+  /// Key to open the session's chat under now. A new session still being
+  /// set up has no id yet; its chat follows it to the key it gets.
+  final AcpSessionKey key;
+
+  /// The launch's result once its setup has finished, or `null` when it
+  /// ended without one.
+  final Future<AcpSessionLaunchResult?> outcome;
+}
 
 /// Defaults resolved for the ACP start-or-resume sheet.
 @immutable
@@ -245,6 +268,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   AgentWorktreeLaunch? _pendingWorktree;
   String? _error;
   var _authChooserShown = false;
+  // The chat has the launch from here, so this sheet no longer handles how
+  // it ends.
+  var _handedOff = false;
   var _providerCommandRequested = false;
   ({
     int hostId,
@@ -255,6 +281,26 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   _lastResolvedLaunch;
   late final Future<List<AcpRecentSessionRef>> _recents;
   late final AcpSessionWorkspaceController _workspace;
+
+  /// Settings each agent would start a new session with, read at most once
+  /// per host and provider while the sheet is open.
+  final _sessionOptions = <(int, String), AcpNewSessionOptionsController>{};
+
+  /// Recent sessions shown here, by key value, for [_recentStatus].
+  final _recentRefs = <String, AcpRecentSessionRef>{};
+
+  /// Which recent sessions their agent holds open, asked once per sheet.
+  late final _recentStatus = AcpSessionStatusLookup((keyValue) {
+    final recent = _recentRefs[keyValue];
+    if (recent == null) return Future<AcpSessionStatus?>.value();
+    return ref
+        .read(acpSessionManagerProvider)
+        .sessionStatus(
+          hostId: recent.hostId,
+          bridgeId: recent.bridgeId,
+          acpSessionId: recent.acpSessionId,
+        );
+  });
 
   @override
   void initState() {
@@ -281,7 +327,60 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     // never removed under a session that goes on to start.
     _cwd.dispose();
     _workspace.dispose();
+    _recentStatus.dispose();
+    for (final options in _sessionOptions.values) {
+      options.dispose();
+    }
     super.dispose();
+  }
+
+  /// The selected agent's new-session settings, asked for the first time
+  /// they are needed. `null` while resuming, since they only apply to a new
+  /// session.
+  AcpNewSessionOptionsController? _selectedSessionOptions() {
+    final hostId = _hostId;
+    final providerId = _providerId;
+    if (hostId == null || providerId == null || _loadingDefaults || _resuming) {
+      return null;
+    }
+    return _sessionOptions.putIfAbsent((hostId, providerId), () {
+      final preset = _selectedPreset;
+      final typed = _cwd.text.trim();
+      final cwd = _providerStartsInHome
+          ? '~'
+          : (_startsInWorktree
+                    ? preset?.worktree?.resolveRepositoryPath(
+                        preset.workingDirectory,
+                      )
+                    : null) ??
+                (typed.isEmpty ? '~' : typed);
+      final manager = ref.read(acpSessionManagerProvider);
+      return AcpNewSessionOptionsController(
+        () => manager.newSessionOptions(
+          hostId: hostId,
+          providerId: providerId,
+          cwd: cwd,
+        ),
+      )..start();
+    });
+  }
+
+  /// The workspace for a new session, with the settings picked here.
+  AcpSessionWorkspaceOptions _newSessionWorkspace(
+    int hostId,
+    String providerId,
+  ) {
+    final options = _workspace.options;
+    final picks =
+        _sessionOptions[(hostId, providerId)]?.initialConfigOptions ??
+        const <String, Object>{};
+    if (picks.isEmpty) return options;
+    return AcpSessionWorkspaceOptions(
+      instructions: options.instructions,
+      mcpServerIds: options.mcpServerIds,
+      additionalDirectories: options.additionalDirectories,
+      initialConfigOptions: picks,
+    );
   }
 
   AgentLaunchPreset? get _selectedPreset =>
@@ -574,10 +673,16 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     AcpAuthenticationRequest request,
   ) {
     _authChooserShown = true;
+    // The sheet closes once the session is tracked; an agent that asks to
+    // sign in later is answered over whatever is on screen.
+    final host = mounted ? context : appNavigatorKey.currentContext;
+    if (host == null) return Future<AcpAuthenticationChoice?>.value();
     return acpAuthenticationChooser(
-      context,
+      host,
+      // Once the chat has the launch, nothing here acts on the provider's
+      // own sign-in command; the chat's failure view offers it instead.
       offerProviderCommand:
-          acpTerminalAuthCommandFor(request.providerId) != null,
+          !_handedOff && acpTerminalAuthCommandFor(request.providerId) != null,
       onProviderCommand: () => _providerCommandRequested = true,
     )(request);
   }
@@ -585,6 +690,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   Future<AcpSessionLaunchResult?> _launch({
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     bool reuseResolvedLaunch = false,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     final hostId = _hostId;
     final providerId = _providerId;
@@ -717,6 +823,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         // Re-send the roots the agent reported for this session alongside
         // the ones chosen here.
         workspace: _withListedDirectories(_workspace.options, agentSession),
+        onSessionPublished: onSessionPublished,
       );
     }
 
@@ -749,6 +856,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         autoApprovePermissions: launchPreferences.startInYoloMode,
         replace: replace,
         workspace: _workspace.options,
+        onSessionPublished: onSessionPublished,
       );
     }
     return manager.startNewSession(
@@ -761,7 +869,8 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       providerLabelOverride: providerLabelOverride,
       autoApprovePermissions: launchPreferences.startInYoloMode,
       replace: replace,
-      workspace: _workspace.options,
+      workspace: _newSessionWorkspace(hostId, providerId),
+      onSessionPublished: onSessionPublished,
     );
   }
 
@@ -831,6 +940,21 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     _providerCommandRequested = false;
     final manager = ref.read(acpSessionManagerProvider);
     final prompt = _initialPrompt;
+    final outcome = Completer<AcpSessionLaunchResult?>();
+    _handedOff = false;
+    // The chat opens as soon as the session is tracked, as from anywhere
+    // else: the sheet closes, the first prompt waits in the session's queue,
+    // and the chat shows how its setup ends.
+    void handOff(AcpSessionKey key) {
+      if (_handedOff) return;
+      _handedOff = true;
+      _settleStarted(key, manager: manager, prompt: prompt);
+      if (mounted) {
+        Navigator.of(context)
+            .pop(AcpNativeLaunch(key: key, outcome: outcome.future));
+      }
+    }
+
     Future<AcpSessionLaunchResult?> launchAndSettle({
       List<AcpSessionKey> replace = const <AcpSessionKey>[],
       bool reuseResolvedLaunch = false,
@@ -838,6 +962,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       final result = await _launch(
         replace: replace,
         reuseResolvedLaunch: reuseResolvedLaunch,
+        onSessionPublished: handOff,
       );
       if (result case AcpSessionLaunchStarted(:final key)) {
         _settleStarted(key, manager: manager, prompt: prompt);
@@ -854,12 +979,16 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
           reuseResolvedLaunch: replace.isEmpty && afterSignIn,
         ),
       );
-      if (!mounted) {
+      outcome.complete(result);
+      // Its chat has it from here.
+      if (_handedOff || !mounted) {
         return;
       }
       switch (result) {
         case AcpSessionLaunchStarted(:final key):
-          Navigator.of(context).pop(key);
+          // Already running, so it was never set up here.
+          Navigator.of(context)
+              .pop(AcpNativeLaunch(key: key, outcome: outcome.future));
         case AcpSessionLaunchFailed(
           :final key,
           :final error,
@@ -899,7 +1028,8 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
           setState(() => _busy = false);
       }
     } on Object {
-      if (mounted) {
+      if (!outcome.isCompleted) outcome.complete(null);
+      if (mounted && !_handedOff) {
         setState(() {
           _busy = false;
           _error = 'Could not start the session. Try again.';
@@ -1000,6 +1130,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     final selectedCustom = providers
         ?.whereType<AcpCustomProviderDefinition>()
         .firstWhereOrNull((provider) => provider.id == _providerId);
+    final sessionOptions = _selectedSessionOptions();
 
     return PopScope(
       // Block dismissal (back gesture / predictive pop) while a launch is in
@@ -1121,6 +1252,14 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                       },
                 enabled: !controlsDisabled,
               ),
+              if (sessionOptions != null)
+                AcpNewSessionOptionsSection(
+                  key: ValueKey(
+                    'acp-new-session-options-$_hostId-$_providerId',
+                  ),
+                  controller: sessionOptions,
+                  enabled: !controlsDisabled,
+                ),
               _buildRecentSessions(),
               if (selectedCustom != null && _hostId != null)
                 AcpCustomAgentSessions(
@@ -1388,6 +1527,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         if (recents.isEmpty) {
           return const SizedBox.shrink();
         }
+        for (final recent in recents) {
+          _recentRefs[recent.key.value] = recent;
+        }
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -1425,18 +1567,30 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                     contentPadding: EdgeInsets.zero,
                   ),
                   for (final recent in recents)
-                    RadioListTile<Object?>(
-                      value: recent,
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(
-                        recent.title?.trim().isNotEmpty ?? false
-                            ? recent.title!
-                            : 'Resume ${acpCwdSummary(recent.cwd)}',
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      subtitle: Text(
-                        'last active ${acpRelativeTime(recent.lastActivityAt)}',
-                        style: FluttyTheme.monoStyle,
+                    AcpSessionStatusRequest(
+                      key: ValueKey('recent-session-${recent.key.value}'),
+                      lookup: _recentStatus,
+                      sessionId: recent.key.value,
+                      builder: (context, open) => RadioListTile<Object?>(
+                        value: recent,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                          recent.title?.trim().isNotEmpty ?? false
+                              ? recent.title!
+                              : 'Resume ${acpCwdSummary(recent.cwd)}',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        subtitle: AcpSessionOpenPrefixed(
+                          open: open,
+                          style: FluttyTheme.monoStyle,
+                          child: Text(
+                            'last active '
+                            '${acpRelativeTime(recent.lastActivityAt)}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: FluttyTheme.monoStyle,
+                          ),
+                        ),
                       ),
                     ),
                 ],

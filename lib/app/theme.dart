@@ -23,6 +23,7 @@ abstract final class FluttyTheme {
   static const _surfaceLight = Color(0xFFFFFFFF);
   static const _cardLight = Color(0xFFFFFFFF);
   static const _borderLight = Color(0xFFE8E8EF);
+  static const _recessedLight = Color(0xFFEEF0F6);
 
   /// Standard spacing constants for consistent layout.
   static const double spacingXs = 4;
@@ -117,6 +118,16 @@ abstract final class FluttyTheme {
         ? Colors.white
         : _readableTextColor(error);
 
+    // Chips, badges, bars and the composer sit on this tone. Unset, the
+    // container roles fall back to `surface`, which in light themes is the
+    // same as the cards they sit on, so those fills vanished. Dark keeps
+    // `surface`: a step down from the card it already was.
+    final recessed = isDark
+        ? surface
+        : terminalTheme == null
+        ? _recessedLight
+        : _blend(background, textPrimary, 0.06);
+
     final colorScheme = ColorScheme(
       brightness: brightness,
       primary: primary,
@@ -129,6 +140,10 @@ abstract final class FluttyTheme {
       onError: onError,
       surface: surface,
       onSurface: textPrimary,
+      surfaceContainerLowest: isDark ? surface : card,
+      surfaceContainerLow: recessed,
+      surfaceContainer: recessed,
+      surfaceContainerHigh: recessed,
       surfaceContainerHighest: card,
       outline: border,
       outlineVariant: border.withAlpha(isDark ? 128 : 180),

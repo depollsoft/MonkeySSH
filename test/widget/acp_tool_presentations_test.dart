@@ -363,9 +363,8 @@ void main() {
     });
 
     testWidgets(
-      'highlights structured JSON and YAML output cleanly and respects grouped/subagent modes',
+      'highlights structured JSON and YAML output cleanly in standalone and grouped calls',
       (tester) async {
-        var subagentToggled = false;
         await tester.pumpWidget(
           _wrap(
             Column(
@@ -411,20 +410,6 @@ void main() {
                     ),
                   ),
                 ),
-                const SizedBox(height: 8),
-                AcpToolCallView(
-                  subagentExpanded: false,
-                  onToggleSubagent: () => subagentToggled = true,
-                  toolCall: AcpToolCall(
-                    id: 'sub-1',
-                    title: 'Explore repo',
-                    status: AcpToolStatus.completed,
-                    subject: 'lib/',
-                    presentation: AcpStructuredToolPresentation(
-                      outputText: 'hidden while collapsed',
-                    ),
-                  ),
-                ),
               ],
             ),
           ),
@@ -435,18 +420,11 @@ void main() {
         expect(find.textContaining('status: ok'), findsOneWidget);
         // Grouped failed call stays collapsed until tapped.
         expect(find.textContaining('boom'), findsNothing);
-        // Subagent collapsed hides subject preview and details, appends label.
-        expect(find.text('Explore repo (subagent)'), findsOneWidget);
-        expect(find.textContaining('hidden while collapsed'), findsNothing);
-
-        await tester.tap(find.text('Explore repo (subagent)'));
-        await tester.pump();
-        expect(subagentToggled, isTrue);
       },
     );
 
     testWidgets(
-      'displays host-provided reason collapsed (1-line Inter) and expanded (full wrapped) without duplication',
+      'leads with the host-provided reason and demotes the title and command',
       (tester) async {
         final semantics = tester.ensureSemantics();
         const longReason =
@@ -475,7 +453,8 @@ void main() {
         );
         await tester.pump();
 
-        // Collapsed: reason appears once as a 1-line ellipsized Inter subtitle.
+        // Collapsed: the reason is a 1-line Inter headline, and the title and
+        // command follow on a muted line below it.
         final collapsedFinder = find.text(longReason);
         expect(collapsedFinder, findsOneWidget);
         final collapsedText = tester.widget<Text>(collapsedFinder);
@@ -485,94 +464,188 @@ void main() {
           collapsedText.style?.fontFamily,
           isNot(contains('JetBrains Mono')),
         );
+        const detail = 'Run tests · flutter test test/auth_test.dart';
+        expect(find.text(detail), findsOneWidget);
+        expect(
+          tester.getTopLeft(find.text(detail)).dy,
+          greaterThan(tester.getBottomLeft(collapsedFinder).dy - 1),
+        );
         expect(find.textContaining('All tests passed!'), findsNothing);
         expect(
           tester.getSemantics(find.byType(AcpToolCallView)).label,
-          contains(longReason),
+          startsWith('$longReason, Run tests, flutter test'),
         );
 
-        // Expand: transitions to full wrapped reason band without duplicating
-        // the collapsed subtitle OR AcpCommandToolPresentation.description.
-        await tester.tap(find.text('Run tests'));
+        // Expanded: the whole reason wraps in the header, the body prints the
+        // command, and neither the reason nor the command appears twice.
+        await tester.tap(collapsedFinder);
         await tester.pump();
         final expandedFinder = find.text(longReason);
         expect(expandedFinder, findsOneWidget);
         final expandedText = tester.widget<Text>(expandedFinder);
         expect(expandedText.maxLines, isNull);
+        expect(find.text('Run tests'), findsOneWidget);
+        expect(find.text(detail), findsNothing);
         expect(find.textContaining('All tests passed!'), findsOneWidget);
         semantics.dispose();
       },
     );
 
     testWidgets(
-      'keeps grouped rows compact with inline reason fallback only when subject is empty',
+      'drops the detail line of an expanded Claude shell call, whose title is the command',
       (tester) async {
-        const reasonWithSubject = 'Check for deprecated API usage';
-        const reasonNoSubject = 'Inspect deployment status in staging';
         await tester.pumpWidget(
           _wrap(
-            Column(
-              children: [
-                AcpToolCallView(
-                  key: const ValueKey('grouped-with-subject'),
-                  grouped: true,
-                  toolCall: AcpToolCall(
-                    id: 'g-subj',
-                    title: 'Search',
-                    kind: AcpToolKind.search,
-                    status: AcpToolStatus.completed,
-                    subject: 'deprecated',
-                    reason: reasonWithSubject,
-                    presentation: AcpSearchToolPresentation(
-                      pattern: 'deprecated',
-                    ),
-                  ),
+            AcpToolCallView(
+              toolCall: AcpToolCall(
+                id: 'claude-bash',
+                // What the mapper builds from Claude Code's Bash call.
+                title: 'git status --short',
+                kind: AcpToolKind.execute,
+                status: AcpToolStatus.completed,
+                name: 'Bash',
+                subject: 'git status --short',
+                reason: 'Show working tree status',
+                presentation: const AcpCommandToolPresentation(
+                  command: 'git status --short',
+                  description: 'Show working tree status',
+                  stdout: ' M lib/main.dart',
+                  exitCode: 0,
                 ),
-                AcpToolCallView(
-                  key: const ValueKey('grouped-no-subject'),
-                  grouped: true,
-                  toolCall: AcpToolCall(
-                    id: 'g-nosubj',
-                    title: 'Deploy check',
-                    status: AcpToolStatus.completed,
-                    reason: reasonNoSubject,
-                  ),
-                ),
-              ],
+              ),
             ),
           ),
         );
         await tester.pump();
 
-        // Grouped row with subject stays compact single-line without reason subtitle.
-        expect(find.textContaining(reasonWithSubject), findsNothing);
+        expect(find.text('Show working tree status'), findsOneWidget);
+        expect(find.text('git status --short'), findsOneWidget);
         expect(
-          tester
-              .getSize(find.byKey(const ValueKey('grouped-with-subject')))
-              .height,
-          closeTo(44, 0.1),
+          tester.getTopLeft(find.text('git status --short')).dy,
+          greaterThan(
+            tester.getTopLeft(find.text('Show working tree status')).dy,
+          ),
         );
 
-        // Grouped row without subject shows reason inline in header as fallback.
-        expect(find.text(' · $reasonNoSubject'), findsOneWidget);
-        expect(
-          tester
-              .getSize(find.byKey(const ValueKey('grouped-no-subject')))
-              .height,
-          closeTo(44, 0.1),
-        );
-
-        // Expanding either grouped row reveals full wrapped reason once.
-        await tester.tap(find.byKey(const ValueKey('grouped-with-subject')));
+        await tester.tap(find.text('Show working tree status'));
         await tester.pump();
-        expect(find.text(reasonWithSubject), findsOneWidget);
-
-        await tester.tap(find.byKey(const ValueKey('grouped-no-subject')));
-        await tester.pump();
-        expect(find.text(' · $reasonNoSubject'), findsNothing);
-        expect(find.text(reasonNoSubject), findsOneWidget);
+        expect(find.text('Show working tree status'), findsOneWidget);
+        expect(find.text('git status --short'), findsNothing);
+        expect(find.textContaining('lib/main.dart'), findsOneWidget);
       },
     );
+
+    testWidgets(
+      'keeps the command in the header when a client terminal shows the output',
+      (tester) async {
+        // After a reconnect the terminal is gone, so the body only says so
+        // and the header is the one place that names the command.
+        final gone = ValueNotifier<AcpTerminalDisplay?>(null);
+        addTearDown(gone.dispose);
+        await tester.pumpWidget(
+          _wrap(
+            AcpTerminalOutputScope(
+              resolver: (_) => gone,
+              child: AcpToolCallView(
+                toolCall: AcpToolCall(
+                  id: 'client-term',
+                  title: 'npm run build',
+                  kind: AcpToolKind.execute,
+                  status: AcpToolStatus.completed,
+                  subject: 'npm run build',
+                  reason: 'Build the web bundle',
+                  terminalIds: const ['term-1'],
+                  presentation: const AcpCommandToolPresentation(
+                    command: 'npm run build',
+                    terminalId: 'term-1',
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Build the web bundle'));
+        await tester.pump();
+
+        expect(
+          find.text('Terminal output is no longer available'),
+          findsOneWidget,
+        );
+        expect(find.text('npm run build'), findsOneWidget);
+      },
+    );
+
+    testWidgets('keeps grouped rows to one line that leads with the reason', (
+      tester,
+    ) async {
+      const reasonWithSubject = 'Check for deprecated API usage';
+      const reasonNoSubject = 'Inspect deployment status in staging';
+      await tester.pumpWidget(
+        _wrap(
+          Column(
+            children: [
+              AcpToolCallView(
+                key: const ValueKey('grouped-with-subject'),
+                grouped: true,
+                toolCall: AcpToolCall(
+                  id: 'g-subj',
+                  title: 'Search',
+                  kind: AcpToolKind.search,
+                  status: AcpToolStatus.completed,
+                  subject: 'deprecated',
+                  reason: reasonWithSubject,
+                  presentation: AcpSearchToolPresentation(
+                    pattern: 'deprecated',
+                  ),
+                ),
+              ),
+              AcpToolCallView(
+                key: const ValueKey('grouped-no-subject'),
+                grouped: true,
+                toolCall: AcpToolCall(
+                  id: 'g-nosubj',
+                  title: 'Deploy check',
+                  status: AcpToolStatus.completed,
+                  reason: reasonNoSubject,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Each grouped row is one line: the reason, then the title and target.
+      expect(
+        find.text('$reasonWithSubject · Search · /deprecated/'),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .getSize(find.byKey(const ValueKey('grouped-with-subject')))
+            .height,
+        closeTo(44, 0.1),
+      );
+      expect(find.text('$reasonNoSubject · Deploy check'), findsOneWidget);
+      expect(
+        tester.getSize(find.byKey(const ValueKey('grouped-no-subject'))).height,
+        closeTo(44, 0.1),
+      );
+
+      // Expanding a grouped row wraps the whole reason and moves the title
+      // to its own line.
+      await tester.tap(find.byKey(const ValueKey('grouped-with-subject')));
+      await tester.pump();
+      final expandedReason = tester.widget<Text>(find.text(reasonWithSubject));
+      expect(expandedReason.maxLines, isNull);
+      expect(find.text('Search · /deprecated/'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('grouped-no-subject')));
+      await tester.pump();
+      expect(find.text('$reasonNoSubject · Deploy check'), findsNothing);
+      expect(find.text(reasonNoSubject), findsOneWidget);
+      expect(find.text('Deploy check'), findsOneWidget);
+    });
 
     testWidgets(
       'keeps cards without reason unchanged and renders reason-only cards cleanly in light & dark',
@@ -623,7 +696,10 @@ void main() {
             ),
           );
           expect(expandedReason.maxLines, isNull);
+          expect(find.text('Ping'), findsOneWidget);
           expect(tester.takeException(), isNull);
+          // Start the next theme from collapsed cards.
+          await tester.pumpWidget(const SizedBox.shrink());
         }
       },
     );

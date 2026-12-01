@@ -514,6 +514,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   TmuxOpenAcpWindowAction _openNativeWindowAction(TmuxWindow window) =>
       TmuxOpenAcpWindowAction(
         windowIndex: window.index,
+        windowId: window.id,
         bridgeId: window.nativeAcpBridgeId!,
         providerId: window.nativeAcpProviderId!,
         workingDirectory: window.currentPath,

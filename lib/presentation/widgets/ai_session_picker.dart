@@ -4,9 +4,12 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
+import '../../domain/models/acp_protocol.dart';
 import '../../domain/models/tmux_state.dart';
+import '../../domain/services/acp_session_status_lookup.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
 import 'acp_session_presentation.dart';
+import 'acp_session_status_badge.dart';
 import 'agent_tool_icon.dart';
 import 'brand_empty_state.dart';
 import 'cursor_block.dart';
@@ -448,7 +451,8 @@ class _AiSessionProviderListState extends State<AiSessionProviderList> {
 /// "Resume Claude Code session" style header. The row for [currentSessionId] is marked as
 /// the session already open and cannot be picked. [longPressHint] is a short
 /// line telling the user what holding a row does; it only shows together with
-/// [onSessionLongPress].
+/// [onSessionLongPress]. With [querySessionStatus], rows the agent holds open
+/// are marked; see [AiSessionPickerSheet.querySessionStatus].
 Future<ToolSessionInfo?> showAiSessionPickerDialog({
   required BuildContext context,
   required String toolName,
@@ -459,6 +463,7 @@ Future<ToolSessionInfo?> showAiSessionPickerDialog({
   String? longPressHint,
   String? currentSessionId,
   String? title,
+  Future<AcpSessionStatus?> Function(String sessionId)? querySessionStatus,
 }) => showModalBottomSheet<ToolSessionInfo>(
   context: context,
   isScrollControlled: true,
@@ -474,6 +479,7 @@ Future<ToolSessionInfo?> showAiSessionPickerDialog({
     longPressHint: longPressHint,
     currentSessionId: currentSessionId,
     title: title,
+    querySessionStatus: querySessionStatus,
   ),
 );
 
@@ -607,6 +613,7 @@ class AiSessionPickerSheet extends StatefulWidget {
     this.longPressHint,
     this.currentSessionId,
     this.title,
+    this.querySessionStatus,
     super.key,
   });
 
@@ -633,6 +640,12 @@ class AiSessionPickerSheet extends StatefulWidget {
 
   /// Header text. Defaults to "Resume" plus the tool name and "session".
   final String? title;
+
+  /// Asks the agent whether it holds a session open (unstable
+  /// `session/status`). Asked once per row that appears while the sheet is
+  /// open, a few at a time; rows answered `open` are marked.
+  final Future<AcpSessionStatus?> Function(String sessionId)?
+  querySessionStatus;
 
   @override
   State<AiSessionPickerSheet> createState() => _AiSessionPickerSheetState();
@@ -666,10 +679,14 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
   bool _canLoadMore = false;
   bool _showFilter = false;
   bool _rowsAwaitLayout = false;
+  AcpSessionStatusLookup? _statusLookup;
 
   @override
   void initState() {
     super.initState();
+    if (widget.querySessionStatus case final query?) {
+      _statusLookup = AcpSessionStatusLookup(query);
+    }
     _maxSessions = widget.initialMaxSessions;
     _scrollController.addListener(_maybeLoadMoreForScrollPosition);
     unawaited(_loadSessions());
@@ -680,6 +697,7 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
     _shiftGuardTimer?.cancel();
     _scrollController.dispose();
     _filterController.dispose();
+    _statusLookup?.dispose();
     unawaited(_subscription?.cancel());
     super.dispose();
   }
@@ -1108,14 +1126,25 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
           }
           final session = rows[index];
           final isCurrent = _isCurrent(session);
-          return _AiSessionRow(
-            key: ValueKey<String>(_aiSessionRowKey(session)),
+          final rowKey = ValueKey<String>(_aiSessionRowKey(session));
+          Widget row({required bool open, Key? key}) => _AiSessionRow(
+            key: key,
             session: session,
             isCurrent: isCurrent,
+            isOpen: open,
             titleLines: _titleLines,
             longPressHint: widget.longPressHint,
             onTap: isCurrent ? null : () => _pick(session),
             onLongPress: isCurrent || hold == null ? null : () => hold(session),
+          );
+          final lookup = _statusLookup;
+          // The open session is the current one; nothing to ask.
+          if (lookup == null || isCurrent) return row(open: false, key: rowKey);
+          return AcpSessionStatusRequest(
+            key: rowKey,
+            lookup: lookup,
+            sessionId: session.sessionId,
+            builder: (context, open) => row(open: open),
           );
         },
       ),
@@ -1283,6 +1312,7 @@ class _AiSessionRow extends StatelessWidget {
     required this.titleLines,
     required this.onTap,
     required this.onLongPress,
+    this.isOpen = false,
     this.longPressHint,
     super.key,
   });
@@ -1291,6 +1321,9 @@ class _AiSessionRow extends StatelessWidget {
 
   final ToolSessionInfo session;
   final bool isCurrent;
+
+  /// Whether the agent holds this session open.
+  final bool isOpen;
   final _TitleLineCache titleLines;
   final VoidCallback? onTap;
   final VoidCallback? onLongPress;
@@ -1310,6 +1343,7 @@ class _AiSessionRow extends StatelessWidget {
       if (folder != null) 'in $folder',
       if (when.isNotEmpty) when,
       if (isCurrent) 'current session',
+      if (isOpen && !isCurrent) kAcpSessionOpenSemantics,
     ].join(', ');
   }
 
@@ -1398,13 +1432,19 @@ class _AiSessionRow extends StatelessWidget {
                           },
                         ),
                         const SizedBox(height: 3),
-                        Text(
-                          isCurrent && !trailingMarker
-                              ? 'current · ${aiSessionSubtitle(session)}'
-                              : aiSessionSubtitle(session),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                        // The open marker leads this one line, so it never
+                        // changes the row's height when it arrives.
+                        AcpSessionOpenPrefixed(
+                          open: isOpen && !isCurrent,
                           style: metaStyle,
+                          child: Text(
+                            isCurrent && !trailingMarker
+                                ? 'current · ${aiSessionSubtitle(session)}'
+                                : aiSessionSubtitle(session),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: metaStyle,
+                          ),
                         ),
                       ],
                     ),

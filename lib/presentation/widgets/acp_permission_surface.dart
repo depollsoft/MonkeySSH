@@ -16,6 +16,9 @@ sealed class AcpPermissionPrompt {
 
   /// A short, content-free title.
   String get title;
+
+  /// What a screen reader announces for the prompt.
+  String get semanticsLabel => title;
 }
 
 /// A pending tool-call permission with the agent's exact selectable options.
@@ -27,17 +30,27 @@ final class AcpToolPermissionPrompt extends AcpPermissionPrompt {
     required this.options,
     required this.onSelect,
     required this.onCancel,
+    this.toolLine,
     this.contextLine,
   });
 
   @override
   final String stableKey;
 
+  /// The headline: the reason the agent gave for the tool call, or
+  /// `Allow <tool title>?` when it gave none.
   @override
   final String title;
 
+  /// The tool title (often the command itself) under a reason headline, at
+  /// full contrast so the user sees what runs, not only why.
+  final String? toolLine;
+
   /// A short safe tool/path context line.
   final String? contextLine;
+
+  @override
+  String get semanticsLabel => [title, ?toolLine, ?contextLine].join(', ');
 
   /// The exact options offered by the agent.
   final List<AcpPermissionOption> options;
@@ -109,12 +122,15 @@ String? acpPermissionTitleText(String? value) {
 ///
 /// The title the agent put in the permission request wins over [toolTitle]
 /// (the timeline's title for the same tool call), and the request's subject
-/// (the command or path being acted on) becomes the context line.
+/// (the command or path being acted on) becomes the context line. A [reason]
+/// (the tool call's description) is the headline when there is one, and the
+/// title moves to a line of its own under it.
 AcpToolPermissionPrompt acpToolPromptFromSession(
   session.AcpPendingPermission pending, {
   required Future<void> Function(String optionId) onSelect,
   required Future<void> Function() onCancel,
   String? toolTitle,
+  String? reason,
   String? owner,
 }) {
   String? nonEmpty(String? value) {
@@ -125,13 +141,18 @@ AcpToolPermissionPrompt acpToolPromptFromSession(
   final title =
       acpPermissionTitleText(pending.title) ??
       acpPermissionTitleText(toolTitle);
+  final why = acpPermissionTitleText(reason);
+  final headline = why != null && why != title
+      ? why
+      : title == null
+      ? 'Allow this tool action?'
+      : 'Allow $title?';
+  final toolLine = why != null && why != title ? title : null;
   final subject = nonEmpty(pending.subject);
   return AcpToolPermissionPrompt(
     stableKey: 'session:${pending.sessionId}:${pending.requestKey}',
-    title: [
-      ?owner,
-      if (title == null) 'Allow this tool action?' else 'Allow $title?',
-    ].join(' · '),
+    title: [?owner, headline].join(' · '),
+    toolLine: toolLine,
     contextLine: subject != null && subject != title ? subject : null,
     options: pending.options,
     onSelect: onSelect,
@@ -240,7 +261,7 @@ class _PermissionCard extends StatelessWidget {
     return Semantics(
       container: true,
       liveRegion: true,
-      label: prompt.title,
+      label: prompt.semanticsLabel,
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: scheme.surfaceContainerHigh,
@@ -288,6 +309,16 @@ class _PermissionCard extends StatelessWidget {
             ),
           ],
         ),
+        if (prompt.toolLine case final toolLine?) ...[
+          const SizedBox(height: FluttyTheme.spacingXs),
+          Text(
+            toolLine,
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: AcpChatTypography.monoStyleOf(context)
+                .copyWith(color: theme.colorScheme.onSurface, fontSize: 12.5),
+          ),
+        ],
         if (prompt.contextLine != null) ...[
           const SizedBox(height: FluttyTheme.spacingXs),
           Text(

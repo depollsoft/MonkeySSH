@@ -323,6 +323,110 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
       });
     });
 
+    group('a new session being set up', () {
+      testWidgets('keeps its draft per bridge until setup names the session', (
+        tester,
+      ) async {
+        final settings = MemorySettingsService();
+        final store = _store(settings);
+        AcpSessionKey setupKey(String bridgeId) => AcpSessionKey.of(
+          hostId: 1,
+          providerId: 'copilot',
+          bridgeId: bridgeId,
+          acpSessionId: '',
+        );
+        final first = _Harness(settings, store: store, key: setupKey('b1'))
+          ..start();
+        addTearDown(first.dispose);
+        await tester.pump();
+        first.controller.setText('typed during setup');
+        await tester.pump(kAcpComposerDraftSaveDelay);
+
+        // Another new session of the same agent does not share the draft.
+        final second = _Harness(settings, store: store, key: setupKey('b2'))
+          ..start();
+        addTearDown(second.dispose);
+        await tester.pump();
+        expect(second.controller.text, isEmpty);
+
+        final named = AcpSessionKey.of(
+          hostId: 1,
+          providerId: 'copilot',
+          bridgeId: 'b1',
+          acpSessionId: 'session-1',
+        );
+        first.controller.rebindSession(named, session: null);
+        await tester.pump(kAcpComposerDraftSaveDelay);
+        expect(
+          _savedText(settings, AcpComposerDraftIdentity.of(setupKey('b1'))),
+          isNull,
+        );
+        expect(
+          _savedText(settings, AcpComposerDraftIdentity.of(named)),
+          'typed during setup',
+        );
+      });
+    });
+
+    group('a draft moved to the named session while no chat showed it', () {
+      final setup = AcpSessionKey.of(
+        hostId: 1,
+        providerId: 'copilot',
+        bridgeId: 'b1',
+        acpSessionId: '',
+      );
+      final named = AcpSessionKey.of(
+        hostId: 1,
+        providerId: 'copilot',
+        bridgeId: 'b1',
+        acpSessionId: 'session-1',
+      );
+      final setupId = AcpComposerDraftIdentity.of(setup);
+      final namedId = AcpComposerDraftIdentity.of(named);
+
+      testWidgets('shows in a chat reopened under the setup key', (
+        tester,
+      ) async {
+        final settings = MemorySettingsService();
+        final store = _store(settings);
+        await store.save(
+          setupId,
+          AcpComposerDraftSnapshot(text: 'typed during setup'),
+        );
+        await store.follow(setupId, namedId);
+
+        final reopened = _Harness(settings, store: store, key: setup)..start();
+        addTearDown(reopened.dispose);
+        await tester.pump();
+        reopened.controller.rebindSession(named, session: null);
+        await tester.pump(kAcpComposerDraftSaveDelay);
+
+        expect(reopened.controller.text, 'typed during setup');
+        expect(_savedText(settings, namedId), 'typed during setup');
+      });
+
+      testWidgets('gives way to newer text in the chat that typed it', (
+        tester,
+      ) async {
+        final settings = MemorySettingsService();
+        final store = _store(settings);
+        final chat = _Harness(settings, store: store, key: setup)..start();
+        addTearDown(chat.dispose);
+        await tester.pump();
+        chat.controller.setText('hello');
+        await tester.pump(kAcpComposerDraftSaveDelay);
+
+        await store.follow(setupId, namedId);
+        chat.controller.setText('hello world');
+        chat.controller.rebindSession(named, session: null);
+        await tester.pump(kAcpComposerDraftSaveDelay);
+
+        expect(chat.controller.text, 'hello world');
+        expect(_savedText(settings, namedId), 'hello world');
+        expect(_savedText(settings, setupId), isNull);
+      });
+    });
+
     group('review round 1', () {
       testWidgets('edits survive the composer closing before the saved draft '
           'loads', (tester) async {

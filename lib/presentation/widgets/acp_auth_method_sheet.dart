@@ -12,6 +12,7 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../app/router.dart';
 import '../../app/theme.dart';
 import '../../domain/models/acp_authentication.dart';
 import '../../domain/models/acp_protocol.dart';
@@ -80,9 +81,12 @@ AcpAuthenticationChooser acpAuthenticationChooser(
   bool offerProviderCommand = false,
   VoidCallback? onProviderCommand,
 }) => (request) async {
-  if (!context.mounted) return null;
+  // A launch outlives the sheet or screen that started it, and its agent can
+  // ask while the user is elsewhere. Ask over whatever is on screen then.
+  final host = context.mounted ? context : appNavigatorKey.currentContext;
+  if (host == null || !host.mounted) return null;
   final selection = await showAcpAuthMethodSheet(
-    context,
+    host,
     request: request,
     offerProviderCommand: offerProviderCommand,
   );

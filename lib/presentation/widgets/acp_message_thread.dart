@@ -9,6 +9,7 @@ import '../../app/theme.dart';
 import '../../domain/models/mcp_ui.dart';
 import '../models/acp_timeline.dart';
 import 'acp_audio_player.dart';
+import 'acp_entry_actions.dart';
 import 'acp_inline_image.dart';
 import 'acp_markdown.dart';
 import 'acp_markdown_paths.dart';
@@ -17,25 +18,51 @@ import 'acp_mcp_app_card.dart';
 import 'acp_plan.dart';
 import 'acp_resource_chip.dart';
 import 'acp_status_entry.dart';
+import 'acp_subagent_row.dart';
 import 'acp_terminal_output.dart';
 import 'acp_thought.dart';
 import 'acp_thread_projection.dart';
 import 'acp_tool_call.dart';
 import 'acp_tool_call_group.dart';
+import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
+import 'acp_trailing_corner.dart';
 import 'acp_usage.dart';
 import 'acp_user_prompt.dart';
+import 'scroll_anchoring_sliver_list.dart';
 import 'viewport_end_anchored_scroll_physics.dart';
 
 export 'acp_thread_projection.dart' show acpUserPromptSummary;
 
 const int _earlierTranscriptPageChildren = 8;
 
-/// Navigation callbacks bound to one ACP workspace.
-typedef AcpThreadNavigation = ({
-  MarkdownTapLinkCallback? onTapLink,
-  ValueChanged<AcpResourceRef>? onOpenResource,
-  ValueChanged<AcpToolLocation>? onOpenLocation,
-});
+/// Tracks explicit user scrolling independently of layout and programmatic jumps.
+class AcpTranscriptScrollTracker {
+  /// Whether a user gesture or its ballistic scroll is still in progress.
+  bool get isUserScrolling => _isUserScrolling;
+  bool _isUserScrolling = false;
+
+  /// Returns a new follow-tail decision, or null for unrelated notifications.
+  bool? followTailAfter(ScrollNotification notification) {
+    if (notification.depth != 0 || notification.metrics.axis != Axis.vertical) {
+      return null;
+    }
+    final isUserStart =
+        notification is ScrollStartNotification &&
+        notification.dragDetails != null;
+    final isUserMove =
+        notification is UserScrollNotification &&
+        notification.direction != ScrollDirection.idle;
+    if (!_isUserScrolling && (isUserStart || isUserMove)) {
+      _isUserScrolling = true;
+      return false;
+    }
+    if (_isUserScrolling && notification is ScrollEndNotification) {
+      _isUserScrolling = false;
+      return notification.metrics.extentAfter <= 2;
+    }
+    return null;
+  }
+}
 
 /// Height of the pinned prompt summary that can cover the viewport top.
 const double _stickyPromptHeight = 44;
@@ -180,6 +207,9 @@ class AcpMessageThread extends StatefulWidget {
     this.physics,
     this.footer,
     this.onStickyPromptTap,
+    this.onSteerQueuedPrompt,
+    this.canSteerQueuedPrompt = true,
+    this.steeringMessageId,
     this.imageResolver,
     this.onTapImage,
     this.onOpenResource,
@@ -193,10 +223,10 @@ class AcpMessageThread extends StatefulWidget {
     this.unreadDivider,
     this.unreadJumpSerial = 0,
     this.onLastVisibleEntryChanged,
-    this.onCollapsedTranscriptsChanged,
-    this.childNavigation,
+    this.onOpenSubagent,
     this.initialTargetAtTop = false,
     this.onTargetAtTopChanged,
+    this.entryActions,
   });
 
   /// The ordered timeline entries to render.
@@ -222,7 +252,7 @@ class AcpMessageThread extends StatefulWidget {
   final ScrollPhysics? physics;
 
   /// Optional live indicator shown inline with a final usage entry, or below
-  /// the last entry when the thread ends with other content.
+  /// the last history entry, above any queued prompts.
   final Widget? footer;
 
   /// Called synchronously before a sticky prompt starts navigating upward.
@@ -230,6 +260,17 @@ class AcpMessageThread extends StatefulWidget {
   /// Containers can use this to suspend live-follow behavior before the scroll
   /// animation begins.
   final VoidCallback? onStickyPromptTap;
+
+  /// Offers one local queued prompt to the active turn. Null when the agent
+  /// cannot steer.
+  final ValueChanged<String>? onSteerQueuedPrompt;
+
+  /// Whether [onSteerQueuedPrompt] can be used right now; Steer shows disabled
+  /// while it cannot.
+  final bool canSteerQueuedPrompt;
+
+  /// Prompt currently awaiting acknowledgement from the agent.
+  final String? steeringMessageId;
 
   /// Resolver for non-inline images.
   final AcpImageResolver? imageResolver;
@@ -252,11 +293,8 @@ class AcpMessageThread extends StatefulWidget {
   /// Called when a code block is copied.
   final ValueChanged<String>? onCopyCode;
 
-  /// Reports which subagent descendants are hidden from the reader.
-  final ValueChanged<Set<String>>? onCollapsedTranscriptsChanged;
-
-  /// Supplies file navigation relative to a nested session's working directory.
-  final AcpThreadNavigation Function(String sessionId)? childNavigation;
+  /// Opens the selected subagent's conversation window.
+  final ValueChanged<AcpSubagentTranscriptEntry>? onOpenSubagent;
 
   /// Called when a tool-call file location is opened.
   final ValueChanged<AcpToolLocation>? onOpenLocation;
@@ -277,8 +315,7 @@ class AcpMessageThread extends StatefulWidget {
   final int unreadJumpSerial;
 
   /// Reports the last row at least partly on screen, as the user scrolls:
-  /// the index of its top-level entry, and the id of the entry the row
-  /// shows, which is a nested entry or header inside a subagent block.
+  /// the index and stable ID of the visible entry in this window.
   final void Function(int entryIndex, String rowEntryId)?
   onLastVisibleEntryChanged;
 
@@ -293,6 +330,9 @@ class AcpMessageThread extends StatefulWidget {
   /// [initialTargetAtTop]. It can be called during a build.
   final ValueChanged<bool>? onTargetAtTopChanged;
 
+  /// The actions menu under top-level entries: copy, time and fork points.
+  final AcpEntryActions? entryActions;
+
   @override
   State<AcpMessageThread> createState() => _AcpMessageThreadState();
 }
@@ -303,16 +343,19 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   List<AcpTimelineEntry>? _threadEntries;
   int? _splitBeforeEntryIndex;
   List<AcpThreadChild> _threadChildren = const [];
-  final _collapsedTranscripts = <String>{};
   final _expandedActivities = <String>{};
   int _loadedStartEntryIndex = 0;
   int _initialVisibleChildCount = 1;
   Map<int, int> _firstChildIndexByEntry = const {};
+  int _queueStartChildIndex = 0;
   Map<String, int> _childIndexByKey = const {};
   int _renderStartChildIndex = 0;
   bool _earlierTranscriptLoadScheduled = false;
   int _earlierTranscriptAnchorGeneration = 0;
   int? _stickyPromptIndex;
+
+  /// The entry whose corner shows its actions; at most one at a time.
+  String? _expandedCorner;
   int? _firstVisibleEntryIndex;
   Timer? _promptNavigationHideTimer;
   bool _promptNavigationVisible = false;
@@ -385,16 +428,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   /// the transcript, so it suspends live-follow like a drag does.
   void _revealSearchFocus(AcpThreadSearchFocus focus) {
     final root = widget.entries.elementAtOrNull(focus.entryIndex);
-    if (root != null) {
-      final previousCount = (
-        _collapsedTranscripts.length,
-        _expandedActivities.length,
-      );
-      _openAncestorsOf(root, focus.entryId);
-      if (previousCount !=
-          (_collapsedTranscripts.length, _expandedActivities.length)) {
-        _refreshTranscriptDisclosure();
-      }
+    if (root is AcpStatusEntry &&
+        root.body != null &&
+        _expandedActivities.add(root.id)) {
+      _refreshTranscriptDisclosure();
     }
     final generation = ++_searchRevealGeneration;
     _userOwnsScrollPosition = true;
@@ -500,7 +537,6 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       final tail = projectAcpThreadWindow(
         widget.entries,
         splitBeforeEntryIndex: nextSplit,
-        collapsedTranscripts: _collapsedTranscripts,
         expandedActivities: _expandedActivities,
       );
       _loadedStartEntryIndex = tail.startEntryIndex;
@@ -512,7 +548,6 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         widget.entries,
         startEntryIndex: 0,
         splitBeforeEntryIndex: nextSplit,
-        collapsedTranscripts: _collapsedTranscripts,
         expandedActivities: _expandedActivities,
       );
     } else {
@@ -530,7 +565,6 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         widget.entries,
         startEntryIndex: _loadedStartEntryIndex,
         splitBeforeEntryIndex: nextSplit,
-        collapsedTranscripts: _collapsedTranscripts,
         expandedActivities: _expandedActivities,
       );
     }
@@ -548,9 +582,6 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   }
 
   void _refreshTranscriptDisclosure() {
-    widget.onCollapsedTranscriptsChanged?.call(
-      Set.unmodifiable(_collapsedTranscripts),
-    );
     // Keep the current history window, including pages the reader opened.
     final firstKey = _threadChildren
         .elementAtOrNull(_renderStartChildIndex)
@@ -561,36 +592,20 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       widget.entries,
       startEntryIndex: _loadedStartEntryIndex,
       splitBeforeEntryIndex: _splitBeforeEntryIndex,
-      collapsedTranscripts: _collapsedTranscripts,
       expandedActivities: _expandedActivities,
     );
     _rebuildThreadChildIndexes();
     _renderStartChildIndex = _childIndexByKey[firstKey] ?? 0;
   }
 
-  void _toggleDisclosure(Set<String> toggled, String id) {
+  void _toggleActivity(String id) {
     _userOwnsScrollPosition = true;
     widget.onStickyPromptTap?.call();
     setState(() {
-      if (!toggled.remove(id)) toggled.add(id);
+      if (!_expandedActivities.remove(id)) _expandedActivities.add(id);
       _refreshTranscriptDisclosure();
     });
     _scheduleStickyUpdate();
-  }
-
-  bool _openAncestorsOf(AcpTimelineEntry entry, String target) {
-    if (entry.id == target) {
-      if (entry is AcpStatusEntry && entry.body != null) {
-        _expandedActivities.add(entry.id);
-      }
-      return true;
-    }
-    if (entry is AcpSubagentTranscriptEntry &&
-        entry.allEntries.any((child) => _openAncestorsOf(child, target))) {
-      _collapsedTranscripts.remove(entry.id);
-      return true;
-    }
-    return false;
   }
 
   void _rebuildThreadChildIndexes() {
@@ -614,6 +629,16 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
     _firstChildIndexByEntry = firstChildIndexByEntry;
     _childIndexByKey = childIndexByKey;
+    final firstQueuedEntry =
+        widget.entries.lastIndexWhere(
+          (entry) => entry is! AcpUserPromptEntry || !entry.queued,
+        ) +
+        1;
+    // A tail window can start in the middle of the queue. Its first loaded
+    // prompt gets the cursor only when it is also the first waiting prompt.
+    _queueStartChildIndex = firstQueuedEntry == widget.entries.length
+        ? _threadChildren.length
+        : firstChildIndexByEntry[firstQueuedEntry] ?? -1;
   }
 
   void _scheduleTailAnchor({bool reset = false}) {
@@ -837,7 +862,6 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           startEntryIndex: runStart,
           endEntryIndex: previousEnd,
           splitBeforeEntryIndex: _splitBeforeEntryIndex,
-          collapsedTranscripts: _collapsedTranscripts,
           expandedActivities: _expandedActivities,
         ),
       );
@@ -976,6 +1000,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             notification.dragDetails != null ||
         notification is UserScrollNotification &&
             notification.direction != ScrollDirection.idle;
+    // Scrolling by hand closes an open corner, like a tap elsewhere.
+    if (userInitiated && _expandedCorner != null) {
+      setState(() => _expandedCorner = null);
+    }
     if (userInitiated) {
       // The user's own scroll wins over a search reveal still seeking.
       _searchRevealGeneration++;
@@ -1242,7 +1270,6 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           startEntryIndex: runStart,
           endEntryIndex: _loadedStartEntryIndex,
           splitBeforeEntryIndex: _splitBeforeEntryIndex,
-          collapsedTranscripts: _collapsedTranscripts,
           expandedActivities: _expandedActivities,
         );
         _threadChildren = <AcpThreadChild>[...prefix, ..._threadChildren];
@@ -1383,27 +1410,30 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   Widget _buildEntry(
     BuildContext context,
     AcpTimelineEntry entry, {
-    required AcpThreadNavigation navigation,
-    AcpSubagentTranscriptEntry? subagent,
     Widget? usageTrailing,
+    ({Widget toggle, Widget? icons})? corner,
   }) {
-    final expanded = subagent == null
-        ? null
-        : !_collapsedTranscripts.contains(subagent.id);
     switch (entry) {
       case AcpUserPromptEntry():
         return AcpUserPromptView(
           entry: entry,
+          onSteer: widget.onSteerQueuedPrompt,
+          steerEnabled: widget.canSteerQueuedPrompt,
+          steering:
+              widget.steeringMessageId != null &&
+              widget.steeringMessageId == entry.localMessageId,
           imageResolver: widget.imageResolver,
           onTapImage: widget.onTapImage,
-          onOpenResource: navigation.onOpenResource,
+          onOpenResource: widget.onOpenResource,
           onCopyResource: widget.onCopyResource,
-          onTapPath: acpPathTapHandler(navigation.onTapLink),
+          onTapPath: acpPathTapHandler(widget.onTapLink),
+          trailing: corner?.toggle,
+          trailingActions: corner?.icons,
         );
       case AcpAssistantMessageEntry():
         return _AssistantMessage(
           entry: entry,
-          onTapLink: navigation.onTapLink,
+          onTapLink: widget.onTapLink,
           imageResolver: widget.imageResolver,
           onTapImage: widget.onTapImage,
           onCopyCode: widget.onCopyCode,
@@ -1412,33 +1442,26 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         return AcpThoughtView(
           entry: entry,
           revealToken: _searchRevealToken(entry),
-          onTapLink: navigation.onTapLink,
+          onTapLink: widget.onTapLink,
           imageResolver: widget.imageResolver,
+          trailing: corner?.toggle,
+          trailingActions: corner?.icons,
         );
       case AcpPlanEntry():
         return AcpPlanView(
           plan: entry.plan,
-          onTapLink: navigation.onTapLink,
-          onOpenLocation: navigation.onOpenLocation,
+          onTapLink: widget.onTapLink,
+          onOpenLocation: widget.onOpenLocation,
         );
       case AcpToolCallEntry():
         final tool = AcpResourceActions(
-          onOpen: navigation.onOpenResource,
+          onOpen: widget.onOpenResource,
           onCopy: widget.onCopyResource,
           child: AcpToolCallView(
-            key: subagent == null
-                ? null
-                : ValueKey(
-                    'acp-subagent-transcript-${subagent.launchToolCallId}',
-                  ),
             toolCall: entry.toolCall,
-            subagentExpanded: expanded,
-            onToggleSubagent: subagent == null
-                ? null
-                : () => _toggleDisclosure(_collapsedTranscripts, subagent.id),
             revealToken: _searchRevealToken(entry),
-            onOpenLocation: navigation.onOpenLocation,
-            onTapLink: navigation.onTapLink,
+            onOpenLocation: widget.onOpenLocation,
+            onTapLink: widget.onTapLink,
           ),
         );
         final sessionResolver = AcpTerminalOutputScope.maybeOf(context)
@@ -1451,19 +1474,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         }
         return tool;
       case AcpSubagentTranscriptEntry():
-        return _SubagentHeader(
-          key: ValueKey('acp-subagent-transcript-${entry.launchToolCallId}'),
-          name: 'Subagent',
-          expanded: !_collapsedTranscripts.contains(entry.id),
-          onTap: () => _toggleDisclosure(_collapsedTranscripts, entry.id),
-        );
-      case AcpStatusEntry() when subagent != null:
-        return _SubagentHeader(
-          key: ValueKey('acp-subagent-transcript-${subagent.launchToolCallId}'),
-          name: entry.message,
-          detail: entry.detail,
-          expanded: expanded!,
-          onTap: () => _toggleDisclosure(_collapsedTranscripts, subagent.id),
+        return AcpSubagentRow(
+          agent: entry,
+          onTap: widget.onOpenSubagent == null
+              ? null
+              : () => widget.onOpenSubagent!(entry),
         );
       case AcpUsageEntry():
         return AcpUsageView(usage: entry.usage, trailing: usageTrailing);
@@ -1483,17 +1498,18 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
               style: Theme.of(context).textTheme.labelLarge,
             ),
             trailing: Icon(open ? Icons.expand_less : Icons.expand_more),
-            onTap: () => _toggleDisclosure(_expandedActivities, entry.id),
+            onTap: () => _toggleActivity(entry.id),
           ),
         );
     }
   }
 
-  bool get _endsWithUsage => switch (_threadChildren.lastOrNull) {
-    AcpThreadChild(depth: 0, entry: AcpUsageEntry(:final usage)) =>
-      usage.hasData,
-    _ => false,
-  };
+  bool get _historyEndsWithUsage =>
+      _queueStartChildIndex > 0 &&
+      switch (_threadChildren[_queueStartChildIndex - 1]) {
+        AcpThreadChild(entry: AcpUsageEntry(:final usage)) => usage.hasData,
+        _ => false,
+      };
 
   Widget _buildListChild(BuildContext context, int index) {
     if (_hasEarlierTranscript && index == 0) {
@@ -1523,16 +1539,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     final threadChild = _threadChildren[absoluteIndex];
     final entry = threadChild.entry;
     final focus = widget.searchFocus;
-    final childSession = threadChild.sessionId;
-    final navigation =
-        (childSession == null
-            ? null
-            : widget.childNavigation?.call(childSession)) ??
-        (
-          onTapLink: widget.onTapLink,
-          onOpenResource: widget.onOpenResource,
-          onOpenLocation: widget.onOpenLocation,
-        );
+    final corner = _entryCorner(absoluteIndex, threadChild);
     Widget content;
     if (threadChild.isToolGroup) {
       final groupEntries = threadChild.toolGroupEntries!;
@@ -1547,17 +1554,17 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         }
       }
       content = AcpResourceActions(
-        onOpen: navigation.onOpenResource,
+        onOpen: widget.onOpenResource,
         onCopy: widget.onCopyResource,
         child: AcpToolCallGroupView(
           entries: groupEntries,
           revealEntryId: matchingEntryId,
           revealToken: matchingEntryId != null ? focus!.serial : null,
-          onOpenLocation: navigation.onOpenLocation,
-          onTapLink: navigation.onTapLink,
+          onOpenLocation: widget.onOpenLocation,
+          onTapLink: widget.onTapLink,
         ),
       );
-      final groupSession = childSession ?? groupEntries.first.sessionId;
+      final groupSession = groupEntries.first.sessionId;
       final sessionResolver = AcpTerminalOutputScope.maybeOf(context)
           ?.forSession;
       if (groupSession != null && sessionResolver != null) {
@@ -1569,14 +1576,21 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     } else if (entry is AcpUserPromptEntry && threadChild.userParts != null) {
       content = AcpUserPromptView(
         entry: entry,
+        onSteer: widget.onSteerQueuedPrompt,
+        steerEnabled: widget.canSteerQueuedPrompt,
+        steering:
+            widget.steeringMessageId != null &&
+            widget.steeringMessageId == entry.localMessageId,
         parts: threadChild.userParts,
         segmentIndex: threadChild.userPartIndex,
         segmentCount: threadChild.userPartCount,
         imageResolver: widget.imageResolver,
         onTapImage: widget.onTapImage,
-        onOpenResource: navigation.onOpenResource,
+        onOpenResource: widget.onOpenResource,
         onCopyResource: widget.onCopyResource,
-        onTapPath: acpPathTapHandler(navigation.onTapLink),
+        onTapPath: acpPathTapHandler(widget.onTapLink),
+        trailing: corner?.toggle,
+        trailingActions: corner?.icons,
       );
     } else if (entry is AcpPlanEntry && threadChild.markdown != null) {
       content = AcpPlanView(
@@ -1585,8 +1599,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         first: threadChild.markdownPartIndex == 0,
         last:
             threadChild.markdownPartIndex == threadChild.markdownPartCount! - 1,
-        onTapLink: navigation.onTapLink,
-        onOpenLocation: navigation.onOpenLocation,
+        onTapLink: widget.onTapLink,
+        onOpenLocation: widget.onOpenLocation,
       );
     } else if (threadChild.markdown != null &&
         (entry is AcpAssistantMessageEntry || entry is AcpStatusEntry)) {
@@ -1597,7 +1611,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         markdown: threadChild.markdown,
         partIndex: threadChild.markdownPartIndex,
         partCount: threadChild.markdownPartCount,
-        onTapLink: navigation.onTapLink,
+        onTapLink: widget.onTapLink,
         imageResolver: widget.imageResolver,
         onTapImage: widget.onTapImage,
         onCopyCode: widget.onCopyCode,
@@ -1606,12 +1620,24 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       content = _buildEntry(
         context,
         entry,
-        navigation: navigation,
-        subagent: threadChild.subagent,
         usageTrailing:
-            absoluteIndex == _threadChildren.length - 1 && _endsWithUsage
+            absoluteIndex == _queueStartChildIndex - 1 && _historyEndsWithUsage
             ? widget.footer
             : null,
+        corner: corner,
+      );
+    }
+    // Prompts and thoughts place their corner inside their own box. Every
+    // other top-level row keeps the wrapper, so a corner appearing never
+    // remounts it.
+    if (widget.entryActions != null &&
+        entry is! AcpUserPromptEntry &&
+        entry is! AcpThoughtEntry &&
+        entry is! AcpSubagentTranscriptEntry) {
+      content = AcpTrailingCorner(
+        corner: corner?.toggle,
+        actions: corner?.icons,
+        child: content,
       );
     }
     // Always wrapped so moving the highlight never remounts a child's state.
@@ -1625,31 +1651,58 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                 ) ??
                 false));
     content = _SearchMatchHighlight(active: highlightActive, child: content);
-    var gap = absoluteIndex == 0 || threadChild.isEntryContinuation
+    final gap = absoluteIndex == 0 || threadChild.isEntryContinuation
         ? 0.0
         : FluttyTheme.spacingSm;
-    if (threadChild.depth == 0) {
-      return Padding(
-        key: ValueKey(threadChild.keyValue),
-        padding: EdgeInsets.only(top: gap),
-        child: _withUnreadDivider(absoluteIndex, content),
-      );
-    }
-    final previous = absoluteIndex > 0
-        ? _threadChildren[absoluteIndex - 1]
-        : null;
-    // A descendant directly below its transcript header sits closer to it.
-    if (gap > 0 &&
-        !(previous?.subagent != null &&
-            previous!.depth + 1 == threadChild.depth)) {
-      gap = FluttyTheme.spacingMd;
-    }
-    return KeyedSubtree(
+    return Padding(
       key: ValueKey(threadChild.keyValue),
-      child: _withUnreadDivider(
-        absoluteIndex,
-        _SubagentRails(depth: threadChild.depth, gap: gap, child: content),
+      padding: EdgeInsets.only(top: gap),
+      child: _withUnreadDivider(absoluteIndex, content),
+    );
+  }
+
+  /// The time, or marker, for the corner of a top-level entry's last row,
+  /// and the actions it shows while open; null when there is nothing to show.
+  ({Widget toggle, Widget? icons})? _entryCorner(
+    int absoluteIndex,
+    AcpThreadChild row,
+  ) {
+    final entryActions = widget.entryActions;
+    if (entryActions == null || row.entry is AcpSubagentTranscriptEntry) {
+      return null;
+    }
+    final next = absoluteIndex + 1 < _threadChildren.length
+        ? _threadChildren[absoluteIndex + 1]
+        : null;
+    if (next != null && next.entryIndex <= row.lastEntryIndex) return null;
+    final corner = entryActions.cornerFor(row.toolGroupEntries ?? [row.entry]);
+    if (corner.isEmpty) return null;
+    final id = row.entry.id;
+    final group = ('acp-entry-corner', id);
+    final expanded = corner.hasActions && _expandedCorner == id;
+    void dismiss() {
+      if (mounted && _expandedCorner == id) {
+        setState(() => _expandedCorner = null);
+      }
+    }
+
+    return (
+      toggle: AcpEntryCornerToggle(
+        corner: corner,
+        actions: entryActions,
+        expanded: expanded,
+        group: group,
+        onToggle: () => setState(() => _expandedCorner = expanded ? null : id),
+        onDismiss: dismiss,
       ),
+      icons: expanded
+          ? AcpEntryCornerIcons(
+              corner: corner,
+              actions: entryActions,
+              group: group,
+              onDone: dismiss,
+            )
+          : null,
     );
   }
 
@@ -1665,6 +1718,13 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (widget.footer != null &&
+            absoluteIndex == _queueStartChildIndex &&
+            !_historyEndsWithUsage)
+          Padding(
+            padding: const EdgeInsets.only(bottom: FluttyTheme.spacingSm),
+            child: Align(alignment: Alignment.centerLeft, child: widget.footer),
+          ),
         if (here)
           _UnreadDivider(
             earlierHistoryUnavailable: divider.earlierHistoryUnavailable,
@@ -1692,7 +1752,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         .length;
     final visibleTranscriptChildCount =
         _threadChildren.length - _renderStartChildIndex;
-    final hasFooterRow = widget.footer != null && !_endsWithUsage;
+    final hasFooterRow =
+        widget.footer != null &&
+        _queueStartChildIndex == _threadChildren.length &&
+        !_historyEndsWithUsage;
     final childCount =
         visibleTranscriptChildCount +
         _leadingWindowChildCount +
@@ -1740,7 +1803,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                           horizontal: _gutter(constraints.maxWidth),
                         ),
                       ),
-                      sliver: SliverList(
+                      // An image that loads above the viewport keeps the
+                      // reader's place instead of pushing the lines down.
+                      sliver: ScrollAnchoringSliverList(
                         key: _sliverListKey,
                         delegate: SliverChildBuilderDelegate(
                           _buildListChild,
@@ -1993,15 +2058,24 @@ class _StickyUserPromptSummary extends StatelessWidget {
                 key: const ValueKey('acp-sticky-user-prompt'),
                 height: 44,
                 child: Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 12 + gutter),
+                  // The cards' icon and text columns, so the header reads
+                  // as one more row of the transcript below it.
+                  padding: EdgeInsets.symmetric(
+                    horizontal:
+                        kAcpMessageThreadPadding.left +
+                        gutter +
+                        AcpCardMetrics.inset,
+                  ),
                   child: Row(
                     children: [
-                      Icon(
-                        Icons.person_outline_rounded,
-                        size: 15,
-                        color: scheme.onSurfaceVariant,
+                      AcpCardLeading(
+                        child: Icon(
+                          Icons.person_outline_rounded,
+                          size: 15,
+                          color: scheme.onSurfaceVariant,
+                        ),
                       ),
-                      const SizedBox(width: 7),
+                      const SizedBox(width: AcpCardMetrics.leadingGap),
                       Expanded(
                         child: Text(
                           'you · $summary',
@@ -2133,111 +2207,6 @@ class _UnreadDivider extends StatelessWidget {
                 rule,
               ],
             ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// Indents a descendant row inside one rail per enclosing subagent.
-class _SubagentRails extends StatelessWidget {
-  const _SubagentRails({
-    required this.depth,
-    required this.gap,
-    required this.child,
-  });
-
-  final int depth;
-  final double gap;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    final rail = BoxDecoration(
-      border: Border(
-        left: BorderSide(
-          color: Theme.of(context).colorScheme.primary,
-          width: 2,
-        ),
-      ),
-    );
-    var nested = child;
-    for (var level = depth; level >= 1; level--) {
-      nested = Container(
-        margin: const EdgeInsets.only(left: FluttyTheme.spacingSm),
-        padding: EdgeInsets.only(
-          left: FluttyTheme.spacingMd,
-          top: level == depth ? gap : 0,
-        ),
-        decoration: rail,
-        child: nested,
-      );
-    }
-    return nested;
-  }
-}
-
-class _SubagentHeader extends StatelessWidget {
-  const _SubagentHeader({
-    required this.name,
-    required this.expanded,
-    required this.onTap,
-    this.detail,
-    super.key,
-  });
-  final String name;
-  final String? detail;
-  final bool expanded;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    return Semantics(
-      button: true,
-      expanded: expanded,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(
-            minHeight: kMinInteractiveDimension,
-          ),
-          child: Row(
-            children: [
-              Icon(Icons.smart_toy_outlined, size: 14, color: scheme.primary),
-              const SizedBox(width: FluttyTheme.spacingXs),
-              Expanded(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      name == 'Subagent' ? name : '$name (subagent)',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurface,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    if (expanded && detail != null && detail!.isNotEmpty)
-                      Text(
-                        detail!,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              Icon(
-                expanded ? Icons.expand_less : Icons.expand_more,
-                color: scheme.onSurfaceVariant,
-                size: 20,
-              ),
-              const SizedBox(width: FluttyTheme.spacingSm),
-            ],
           ),
         ),
       ),

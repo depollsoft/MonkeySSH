@@ -44,6 +44,7 @@ func TestRejectedWindowCleanupDrainsConPtyAndClosesHandles(t *testing.T) {
 		}},
 	}
 	proc := &winProcess{handle: handle, pty: windowPty}
+	observer := duplicateTestHandle(t, handle)
 	done := make(chan struct{})
 	go func() {
 		cleanupRejectedWindow(windowPty, proc)
@@ -59,7 +60,7 @@ func TestRejectedWindowCleanupDrainsConPtyAndClosesHandles(t *testing.T) {
 	if n := <-flushed; n != 256*1024 {
 		t.Errorf("drained %d bytes, want complete final output", n)
 	}
-	assertRejectedWindowsHandlesClosed(t, proc)
+	assertRejectedWindowsHandlesClosed(t, proc, observer)
 }
 
 func TestRejectedWindowCleanupStopsConPtyProcess(t *testing.T) {
@@ -95,15 +96,34 @@ func TestRejectedWindowCleanupStopsConPtyProcess(t *testing.T) {
 			if event, err := windows.WaitForSingleObject(observer, 0); err != nil || event != windows.WAIT_OBJECT_0 {
 				t.Errorf("process survived cleanup: event=%v, err=%v", event, err)
 			}
-			assertRejectedWindowsHandlesClosed(t, proc)
+			assertRejectedWindowsHandlesClosed(t, proc, observer)
 		})
 	}
 }
 
-func assertRejectedWindowsHandlesClosed(t *testing.T, proc *winProcess) {
+// duplicateTestHandle returns a second handle to handle's object, closed when
+// the test ends, by which a test can recognize the object.
+func duplicateTestHandle(t *testing.T, handle windows.Handle) windows.Handle {
 	t.Helper()
-	if _, err := windows.WaitForSingleObject(proc.handle, 0); !errors.Is(err, windows.ERROR_INVALID_HANDLE) {
-		t.Errorf("process handle was not closed: %v", err)
+	var duplicate windows.Handle
+	current := windows.CurrentProcess()
+	if err := windows.DuplicateHandle(current, handle, current, &duplicate, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = windows.CloseHandle(duplicate) })
+	return duplicate
+}
+
+var compareObjectHandles = windows.NewLazySystemDLL("kernelbase.dll").NewProc("CompareObjectHandles")
+
+// assertRejectedWindowsHandlesClosed checks that cleanup closed proc's
+// handles. Windows reuses handle values at once, and parallel tests open
+// handles, so a closed process handle's value may already name another
+// object: it is closed when it no longer names observer's object.
+func assertRejectedWindowsHandlesClosed(t *testing.T, proc *winProcess, observer windows.Handle) {
+	t.Helper()
+	if same, _, _ := compareObjectHandles.Call(uintptr(proc.handle), uintptr(observer)); same != 0 {
+		t.Error("process handle was not closed")
 	}
 	for _, file := range []*os.File{proc.pty.readFile, proc.pty.writeFile} {
 		if _, err := file.Stat(); !errors.Is(err, os.ErrClosed) && !errors.Is(err, windows.ERROR_INVALID_HANDLE) {

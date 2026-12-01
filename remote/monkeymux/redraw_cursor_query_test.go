@@ -1,6 +1,7 @@
 package main
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -528,6 +529,216 @@ func TestCursorPositionQueryOutsideRedrawPauseReachesTerminal(t *testing.T) {
 	}
 }
 
+// ConPTY asks where the cursor is whenever a program such as Codex reads its
+// console cursor, which Codex does after every resize, and stops waiting after
+// half a second. A later answer reaches the program as input, and showed up as
+// "[28;35R" in Codex's composer. MonkeyMux answers from the screen model at
+// once, also outside a redraw pause, behind a reply the terminal still owes,
+// and while the window is not shown. ConPTY consumes the answer to its own
+// query, so it cannot overtake a reply the program is waiting for. A query
+// behind another in the same output may be the program's own, waiting for the
+// replies in order, so the terminal answers that one.
+func TestConPtyCursorQueryIsAnsweredFromScreenModel(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		earlier   func(*muxWindow)
+		chunks    []string
+		report    string
+		forwarded string
+		history   string
+		// starting leaves win32-input-mode for ConPTY's output to turn on.
+		starting bool
+		// windows marks behavior of Windows, where every window is ConPTY's.
+		windows bool
+	}{
+		{
+			name:   "outside a redraw pause",
+			chunks: []string{"\x1b[5;10H\x1b[?25h" + cursorPositionQuery},
+			report: "\x1b[5;10R",
+		},
+		{
+			name:   "extended",
+			chunks: []string{"\x1b[5;10H" + extendedCursorPositionQuery},
+			report: "\x1b[?5;10R",
+		},
+		{
+			name: "behind a query sent to the terminal",
+			earlier: func(window *muxWindow) {
+				window.pendingTerminalQueriesInFlight = []byte("\x1b[c")
+			},
+			chunks: []string{"\x1b[5;10H" + cursorPositionQuery},
+			report: "\x1b[5;10R",
+		},
+		{
+			name: "queued until the window is shown",
+			earlier: func(window *muxWindow) {
+				window.pendingTerminalQueries = []byte("\x1b[c")
+			},
+			chunks: []string{"\x1b[5;10H" + cursorPositionQuery},
+			report: "\x1b[5;10R",
+		},
+		{
+			// The model cannot answer as the terminal would, so the terminal
+			// still does.
+			name:      "after printing",
+			chunks:    []string{"\x1b[5;10Hhi" + cursorPositionQuery},
+			forwarded: cursorPositionQuery,
+		},
+		{
+			// ConPTY never asks with DECXCPR, so it is the program's own
+			// query, answered by the terminal behind the earlier reply.
+			name: "extended behind a query sent to the terminal",
+			earlier: func(window *muxWindow) {
+				window.pendingTerminalQueriesInFlight = []byte("[c")
+			},
+			chunks:    []string{"[5;10H" + extendedCursorPositionQuery},
+			forwarded: extendedCursorPositionQuery,
+		},
+		{
+			name:   "split across reads",
+			chunks: []string{"[5;10H[", "6n"},
+			report: "[5;10R",
+		},
+		{
+			name:   "extended split across reads",
+			chunks: []string{"[5;10H[?6", "n"},
+			report: "[?5;10R",
+		},
+		{
+			// A held start that nothing completes is still delivered.
+			name:    "a query start nothing completes",
+			chunks:  []string{"[5;10Hx["},
+			history: "x[",
+		},
+		{
+			name:      "behind another query in the same output",
+			chunks:    []string{"\x1b[5;10H\x1b[c" + cursorPositionQuery},
+			forwarded: "\x1b[c" + cursorPositionQuery,
+		},
+		{
+			// The read boundary must not drop the ordering of one output.
+			name:      "split behind another query in the same output",
+			chunks:    []string{"\x1b[5;10H\x1b[c\x1b[", "6n"},
+			forwarded: "\x1b[c" + cursorPositionQuery,
+		},
+		{
+			// A read between them without a query keeps the ordering.
+			name:      "split twice behind another query in the same output",
+			chunks:    []string{"\x1b[5;10H\x1b[c\x1b[5;1", "0H\x1b[", "6n"},
+			forwarded: "\x1b[c\x1b[5;10H" + cursorPositionQuery,
+		},
+		{
+			name:   "split inside the cursor move before it",
+			chunks: []string{"\x1b[5;1", "0H" + cursorPositionQuery},
+			report: "\x1b[5;10R",
+		},
+		{
+			name:     "in the read that turns win32-input-mode on",
+			chunks:   []string{win32InputModeEnable + "\x1b[5;10H" + cursorPositionQuery},
+			report:   "\x1b[5;10R",
+			starting: true,
+		},
+		{
+			name:      "before win32-input-mode is turned on",
+			chunks:    []string{"\x1b[5;10H" + cursorPositionQuery + win32InputModeEnable},
+			forwarded: cursorPositionQuery,
+			starting:  true,
+		},
+		{
+			name:     "in a read after one that cut off turning win32-input-mode on",
+			chunks:   []string{"\x1b[?9001", "h\x1b[5;10H" + cursorPositionQuery},
+			report:   "\x1b[5;10R",
+			starting: true,
+			windows:  true,
+		},
+		{
+			// An answered query leaves nothing for a later one to wait for.
+			name:   "split after a query answered locally",
+			chunks: []string{"\x1b[5;10H" + cursorPositionQuery + "\x1b[5;2", "0H" + cursorPositionQuery},
+			report: "\x1b[5;10R\x1b[5;20R",
+		},
+		{
+			name: "after a read that ends inside a control string",
+			chunks: []string{
+				"\x1b[5;10H\x1b]7501;state=idle:app=codex\x1b",
+				"\\" + cursorPositionQuery,
+			},
+			report: "\x1b[5;10R",
+		},
+		{
+			// The control string the read starts inside is a query whose
+			// reply the terminal still owes.
+			name:      "after a read that ends inside a query",
+			chunks:    []string{"\x1b[5;10H\x1b]4;1;?", "\a" + cursorPositionQuery},
+			forwarded: cursorPositionQuery,
+		},
+		{
+			// The bytes before the held sequence continue a character.
+			name:   "split after a read that ends inside a character",
+			chunks: []string{"\xc3", "\x9bc\x1b[5;10H\x1b[", "6n"},
+			report: "\x1b[5;10R",
+		},
+		{
+			// MonkeyMux answers the program status query itself, so no reply
+			// from the terminal is still to come.
+			name:   "split after a query answered locally by another filter",
+			chunks: []string{"\x1b[5;10H\x1b]7501;?\a\x1b[", "6n"},
+			report: string(encodeTerminalResponsesForWin32InputMode(
+				[]byte("\x1b]7501;?\x1b\\"),
+			)) + "\x1b[5;10R",
+		},
+		{
+			name:   "after a read that ends inside a character",
+			chunks: []string{"\xc3", "\x9bc\x1b[5;10H" + cursorPositionQuery},
+			report: "\x1b[5;10R",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if tc.windows && runtime.GOOS != "windows" {
+				t.Skip("only Windows windows are ConPTY's before win32-input-mode is on")
+			}
+			server, window, pty, attach := newRedrawCursorQueryTestServer(t)
+			window.redrawForwardingPaused = false
+			window.win32InputMode = !tc.starting
+			if tc.earlier != nil {
+				tc.earlier(window)
+			}
+
+			for _, chunk := range tc.chunks {
+				server.deliverWindowOutput(window, []byte(chunk))
+			}
+			waitUntil(t, time.Second, time.Millisecond, func() bool {
+				window.outputMu.Lock()
+				defer window.outputMu.Unlock()
+				return len(window.splitSequence) == 0
+			}, func() {
+				t.Fatal("the held query start was never delivered")
+			})
+			waitForWindowReplies(t, window)
+			waitForTestAttachWrites(t, server)
+
+			if got := pty.String(); got != tc.report {
+				t.Fatalf("window got %q, want %q", got, tc.report)
+			}
+			got := attach.String()
+			if tc.report != "" && strings.Contains(got, "6n") {
+				t.Fatalf("attach output = %q, want the answered query dropped", got)
+			}
+			if !strings.Contains(got, tc.forwarded) {
+				t.Fatalf("attach output = %q, want %q forwarded", got, tc.forwarded)
+			}
+			server.mu.Lock()
+			history := string(window.history)
+			server.mu.Unlock()
+			if !strings.HasSuffix(history, tc.history) {
+				t.Fatalf("window history = %q, want it to end with %q", history, tc.history)
+			}
+		})
+	}
+}
+
 // A cursor query sent to the terminal before the pause may still be waiting
 // for its reply when the next one is held. Answering the held one first would
 // pair each position with the wrong query, so the local answer waits until the
@@ -741,7 +952,7 @@ func TestRestartedRedrawPauseResumesAtTheReportedCursor(t *testing.T) {
 	}
 	server.mu.Lock()
 	server.pauseAttachForwardingForRedrawLocked(window, 80, 24)
-	generation := window.redrawForwardingGeneration
+	generation := holdRedrawPauseLocked(window)
 	server.mu.Unlock()
 	server.handleWindowOutput("@1", []byte("x"))
 	server.resumePausedAttachForwarding("@1", generation)

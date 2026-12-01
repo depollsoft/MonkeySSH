@@ -27,6 +27,7 @@ enum AcpPromptFailure {
 /// Classifies why a prompt's future failed.
 AcpPromptFailure classifyAcpPromptFailure(Object error) => switch (error) {
   AcpPromptNotSentException() ||
+  AcpPromptReturnedException() ||
   AcpPromptQueueFullException() => AcpPromptFailure.refused,
   AcpPromptFailedMidTurnException() => AcpPromptFailure.failedMidTurn,
   AcpRequestCancelledException() => AcpPromptFailure.lost,

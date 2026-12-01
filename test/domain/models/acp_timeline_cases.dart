@@ -26,13 +26,15 @@ AcpTimeline _run(AcpTimelineBuilder builder, List<AcpSessionUpdate> updates) {
 void registerDomainModelsAcpTimelineTests() {
   group('acp_timeline', () {
     test('snapshots carry their builder as a source outside equality', () {
-      final builder = AcpTimelineBuilder()
+      // Prompts are timed when sent, so both builders share one clock.
+      DateTime clock() => DateTime(2026);
+      final builder = AcpTimelineBuilder(clock: clock)
         ..appendLocalUserPrompt(const [AcpTextContent('hi')]);
       final first = builder.snapshot();
       final second = builder.snapshot();
       expect(first.source, isNotNull);
       expect(identical(first.source, second.source), isTrue);
-      final other = AcpTimelineBuilder()
+      final other = AcpTimelineBuilder(clock: clock)
         ..appendLocalUserPrompt(const [AcpTextContent('hi')]);
       expect(identical(other.snapshot().source, first.source), isFalse);
       expect(other.snapshot(), first);
@@ -249,6 +251,40 @@ void registerDomainModelsAcpTimelineTests() {
         );
       });
 
+      test('keeps a Claude subagent continuation nested across a steer', () {
+        final builder = AcpTimelineBuilder()
+          ..apply(
+            const AcpContentChunkUpdate(
+              kind: 'agent_message_chunk',
+              messageId: 'child-reply',
+              content: AcpTextContent('Before'),
+              meta: {
+                'claudeCode': {'parentToolUseId': 'launch'},
+              },
+            ),
+          );
+        final steer = builder.appendLocalUserPrompt(const [
+          AcpTextContent('Adjust'),
+        ], queued: true);
+        builder.markLocalUserPromptSent(steer);
+        final timeline = builder.apply(
+          _chunk('agent_message_chunk', ' after', messageId: 'child-reply'),
+        )!;
+        final messages = timeline.entries.cast<AcpMessageEntry>();
+        expect(messages.map((entry) => entry.messageId), [
+          'child-reply',
+          steer,
+        ]);
+        expect(messages.first.parentToolCallId, 'launch');
+        expect(
+          messages.first.content
+              .cast<AcpTextContent>()
+              .map((block) => block.text)
+              .join(),
+          'Before after',
+        );
+      });
+
       test('resumes an earlier message id after an interruption', () {
         final timeline = _run(AcpTimelineBuilder(), [
           _chunk('agent_message_chunk', 'a', messageId: 'm1'),
@@ -270,6 +306,28 @@ void registerDomainModelsAcpTimelineTests() {
     });
 
     group('AcpTimelineBuilder local user prompts', () {
+      test('trimming old replies preserves waiting prompts', () {
+        final builder = AcpTimelineBuilder(
+          limits: const AcpTimelineLimits(maxEntries: 2),
+        );
+        const followUp = [AcpTextContent('Follow up')];
+        final id = builder.appendLocalUserPrompt(followUp, queued: true);
+        for (var i = 0; i < 4; i++) {
+          builder.apply(
+            _chunk('agent_message_chunk', 'Reply $i', messageId: 'reply-$i'),
+          );
+        }
+        final waiting = builder.snapshot();
+        expect(waiting.overflowed, isTrue);
+        expect(waiting.queuedPrompts.single.messageId, id);
+        final sent = builder.markLocalUserPromptDispatched(id, followUp);
+        expect(sent.queuedPrompts, isEmpty);
+        expect(
+          sent.entries.cast<AcpMessageEntry>().map((entry) => entry.messageId),
+          ['reply-3', id],
+        );
+      });
+
       test('history replacement retains queued prompt IDs and dispatch', () {
         final previous = AcpTimelineBuilder()
           ..appendLocalUserPrompt(const [AcpTextContent('sent')]);
@@ -283,12 +341,13 @@ void registerDomainModelsAcpTimelineTests() {
         final entries = replacement.snapshot().entries.cast<AcpMessageEntry>();
         expect(
           entries.map((entry) => (entry.content.single as AcpTextContent).text),
-          ['sent', 'reply', 'queued'],
+          ['sent', 'reply'],
         );
-        expect(entries.last.messageId, queuedId);
-        expect(entries.last.queued, isTrue);
+        expect(replacement.snapshot().queuedPrompts.single.messageId, queuedId);
         replacement
-          ..markLocalUserPromptDispatched(queuedId)
+          ..markLocalUserPromptDispatched(queuedId, const [
+            AcpTextContent('queued'),
+          ])
           ..apply(_chunk('user_message_chunk', 'queued'))
           ..apply(_chunk('agent_message_chunk', 'next reply'));
         expect(replacement.snapshot().entries, hasLength(4));
@@ -300,24 +359,26 @@ void registerDomainModelsAcpTimelineTests() {
         expect(replacement.snapshot().entries, hasLength(4));
       });
 
-      test('history retention follows pending IDs instead of queued flags', () {
+      test('history retention keeps only prompts still awaiting delivery', () {
         final previous = AcpTimelineBuilder();
         final pendingId = previous.appendLocalUserPrompt(const [
           AcpTextContent('pending while detached'),
-        ]);
+        ], queued: true);
         previous.appendLocalUserPrompt(const [
           AcpTextContent('no longer pending'),
         ], queued: true);
         final replacement = AcpTimelineBuilder()
           ..retainPendingPromptsFrom(previous, pendingMessageIds: {pendingId});
-        final retained =
-            replacement.snapshot().entries.single as AcpMessageEntry;
+        final retained = replacement.snapshot().queuedPrompts.single;
         expect(retained.messageId, pendingId);
         expect(
           (retained.content.single as AcpTextContent).text,
           'pending while detached',
         );
-        expect(replacement.removeLocalUserPrompt(pendingId).entries, isEmpty);
+        expect(
+          replacement.removeLocalUserPrompt(pendingId).queuedPrompts,
+          isEmpty,
+        );
       });
 
       test('shows a local prompt and suppresses the provider echo', () {
@@ -363,6 +424,101 @@ void registerDomainModelsAcpTimelineTests() {
         },
       );
 
+      test(
+        'matches original and steered prompt echoes with a shared prefix',
+        () {
+          const first = 'Implement X';
+          const second = 'Implement X but use Y';
+          final builder = AcpTimelineBuilder()
+            ..appendLocalUserPrompt(const [AcpTextContent(first)]);
+          const content = [AcpTextContent(second)];
+          final id = builder.appendLocalUserPrompt(content, queued: true);
+          builder
+            ..expectSteerEcho(id, content)
+            ..markLocalUserPromptSent(id)
+            ..apply(_chunk('user_message_chunk', first))
+            ..apply(_chunk('agent_message_chunk', 'working'))
+            ..apply(_chunk('user_message_chunk', second));
+          expect(
+            builder.snapshot().entries.whereType<AcpMessageEntry>().where(
+              (e) => e.role == AcpMessageRole.user,
+            ),
+            hasLength(2),
+          );
+        },
+      );
+
+      test('keeps a split steer echo ambiguous across agent output', () {
+        const prefix = 'Implement X';
+        const suffix = ' but use Y';
+        const original = [AcpTextContent(prefix)];
+        const steer = [AcpTextContent(prefix + suffix)];
+        final builder = AcpTimelineBuilder()..appendLocalUserPrompt(original);
+        final id = builder.appendLocalUserPrompt(steer, queued: true);
+        builder
+          ..expectSteerEcho(id, steer)
+          ..markLocalUserPromptSent(id)
+          ..apply(_chunk('user_message_chunk', prefix))
+          ..apply(_chunk('agent_message_chunk', 'working'))
+          ..apply(_chunk('user_message_chunk', suffix))
+          ..apply(_chunk('user_message_chunk', prefix))
+          ..apply(_chunk('user_message_chunk', 'from another client'));
+        final users = builder
+            .snapshot()
+            .entries
+            .whereType<AcpMessageEntry>()
+            .where((entry) => entry.role == AcpMessageRole.user)
+            .map((entry) => (entry.content.single as AcpTextContent).text);
+        expect(users, [prefix, prefix + suffix, 'from another client']);
+      });
+
+      test('matches an oversized steer and interleaved attachment echoes', () {
+        final large = 'x' * (600 * 1024);
+        const image = AcpImageContent(data: 'AQ==', mimeType: 'image/png');
+        final blocks = [
+          AcpTextContent(large),
+          image,
+          const AcpTextContent('after image'),
+        ];
+        final builder = AcpTimelineBuilder();
+        final id = builder.appendLocalUserPrompt(blocks, queued: true);
+        expect(
+          builder.snapshot().queuedPrompts.single.droppedSize,
+          greaterThan(0),
+        );
+        builder
+          ..expectSteerEcho(id, blocks)
+          ..markLocalUserPromptSent(id)
+          ..apply(_chunk('agent_message_chunk', 'working'))
+          ..apply(_chunk('user_message_chunk', large))
+          ..apply(_chunk('agent_message_chunk', 'still working'))
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message_chunk',
+              'content': image.toJson(),
+            }),
+          )
+          ..apply(_chunk('user_message_chunk', 'after '))
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'tool_call',
+              'toolCallId': 't1',
+              'title': 'Check',
+            }),
+          )
+          ..apply(_chunk('user_message_chunk', 'image'))
+          ..apply(_chunk('user_message_chunk', 'something else'));
+        expect(
+          builder
+              .snapshot()
+              .entries
+              .whereType<AcpMessageEntry>()
+              .where((e) => e.role == AcpMessageRole.user)
+              .map((e) => e.messageId),
+          [id, null],
+        );
+      });
+
       test('suppresses queued prompt echoes only after dispatch', () {
         final builder = AcpTimelineBuilder();
         final first = builder.appendLocalUserPrompt(const [
@@ -375,7 +531,7 @@ void registerDomainModelsAcpTimelineTests() {
           ..apply(_chunk('user_message_chunk', 'one', messageId: 'remote-one'))
           ..apply(_chunk('agent_message_chunk', 'reply'))
           ..apply(_chunk('user_message_chunk', 'unrelated', messageId: 'other'))
-          ..markLocalUserPromptDispatched(second)
+          ..markLocalUserPromptDispatched(second, const [AcpTextContent('two')])
           ..apply(_chunk('user_message_chunk', 'two', messageId: 'remote-two'));
 
         expect(
@@ -385,7 +541,7 @@ void registerDomainModelsAcpTimelineTests() {
               .whereType<AcpMessageEntry>()
               .where((entry) => entry.role == AcpMessageRole.user)
               .map((entry) => entry.messageId),
-          [first, second, 'other'],
+          [first, 'other', second],
         );
       });
 
@@ -398,7 +554,7 @@ void registerDomainModelsAcpTimelineTests() {
         builder
           // The first turn's late unlabelled tail reopens a reply.
           ..apply(_chunk('agent_message_chunk', 'first reply'))
-          ..markLocalUserPromptDispatched(second)
+          ..markLocalUserPromptDispatched(second, const [AcpTextContent('two')])
           ..apply(_chunk('agent_message_chunk', 'second reply'));
 
         expect(

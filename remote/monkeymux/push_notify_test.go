@@ -1007,13 +1007,13 @@ func TestPushSharedBridgeKeepsTheOriginatingSession(t *testing.T) {
 		return h.notifier.observeBridge(bridgeID, acpBridgeInfo{StartedAt: 1, CompletedTurns: signals.completedTurns, CompletedSessionSince: signals.completedSessionSince, CompletedSessionRef: signals.completedSessionRef})
 	}
 	poll()
-	signals.observeProviderResponseLocked("2")
+	signals.observeProviderResponseLocked("2", nil)
 	if finished, ref := poll(); !finished || ref != chatB.SessionRef {
 		t.Fatal("out-of-order completion lost its session")
 	}
-	signals.observeProviderResponseLocked("1")
+	signals.observeProviderResponseLocked("1", nil)
 	signals.trackClientRequestLocked(acpPromptMethod, "6", paramsB)
-	signals.observeProviderResponseLocked("6")
+	signals.observeProviderResponseLocked("6", nil)
 	if finished, ref := poll(); !finished || ref != "" {
 		t.Fatal("combined sibling completions attributed to a single chat")
 	}

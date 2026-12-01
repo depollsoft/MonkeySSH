@@ -161,7 +161,9 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
       code: mono().copyWith(
         inherit: true,
         color: scheme.onSurface,
-        backgroundColor: scheme.surfaceContainerHighest,
+        // Unbordered on the page as well as on cards: the card color would
+        // vanish against a light page, so use the tone that reads on both.
+        backgroundColor: scheme.outlineVariant,
       ),
       h1: mono(fontSize: 20, fontWeight: FontWeight.w700),
       h2: mono(fontSize: 18, fontWeight: FontWeight.w700),
@@ -184,7 +186,7 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
       img: body,
       checkbox: body.copyWith(color: scheme.primary),
       blockquoteDecoration: BoxDecoration(
-        color: scheme.surfaceContainerHighest,
+        color: scheme.outlineVariant,
         borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
       ),
       blockquotePadding: const EdgeInsets.all(FluttyTheme.spacingSm),
@@ -208,6 +210,12 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
       selectable: true,
       styleSheet: styleSheet,
       softLineBreak: true,
+      // CommonMark makes a paragraph followed by `---` a setext heading, so
+      // agent prose that closes a section with a divider rendered as a large
+      // bold heading. Agents mean a divider there; custom syntaxes run before
+      // the stock ones, so the rule ends the paragraph before the setext rule
+      // sees the line. `===` headings are unchanged.
+      blockSyntaxes: const [md.HorizontalRuleSyntax()],
       inlineSyntaxes: [if (widget.onTapLink != null) AcpMarkdownPathSyntax()],
       onTapLink: _onTapLink,
       imageBuilder: _buildImage,

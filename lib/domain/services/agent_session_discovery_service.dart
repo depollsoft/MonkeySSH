@@ -348,14 +348,26 @@ const _claudeTranscriptSnapshotLines = 120;
 const _claudeTranscriptScanBytes = 64 * 1024;
 
 /// The text that marks a Claude transcript record carrying a title: a
-/// rename, an agent name, the last prompt, or a typed user message (a tool
-/// result is a user message whose content is a list).
+/// rename, an agent name, the last prompt, or a typed user message.
 const _claudeTranscriptTitleMarkers = <String>[
   '"customTitle"',
   '"agentName"',
   '"lastPrompt"',
   '"role":"user","content":"',
 ];
+
+/// Compound filter for SDK/ACP Claude user records whose `content` is a list
+/// containing a `text` block at any position (including after an `image` or
+/// `document` block), while still excluding `tool_result` records.
+const _claudeTranscriptListUserFilters =
+    <({List<String> require, List<String> exclude})>[
+      (
+        require: ['"role":"user","content":[', '"type":"text"'],
+        exclude: ['"type":"tool_result"'],
+      ),
+    ];
+
+const _antigravitySummariesOkMarker = '__flutty_antigravity_summaries_ok__';
 
 /// Where a transcript record is cut on the remote. The fields discovery
 /// reads sit at the start of a record; the rest is a prompt or tool payload
@@ -377,6 +389,7 @@ typedef _CodexRolloutMetadata = ({
   String? summary,
   String? workingDirectory,
   DateTime? updatedAt,
+  bool isSubagent,
   bool parsedAny,
 });
 
@@ -1000,6 +1013,7 @@ parseCopilotWorkspaceYamlMetadata(String raw) {
   String? summary,
   String? workingDirectory,
   DateTime? updatedAt,
+  bool isSubagent,
   bool parsedAny,
 })
 parseCodexRolloutMetadata(String raw) {
@@ -1007,6 +1021,7 @@ parseCodexRolloutMetadata(String raw) {
   String? summary;
   String? workingDirectory;
   DateTime? updatedAt;
+  var isSubagent = false;
   var parsedAny = false;
 
   for (final line in const LineSplitter().convert(raw)) {
@@ -1023,6 +1038,10 @@ parseCodexRolloutMetadata(String raw) {
         _readStringField(payload, 'cwd') ?? _readStringField(decoded, 'cwd');
     updatedAt ??= _parseDateTimeValue(decoded['timestamp']);
 
+    if (!isSubagent && _isCodexSubagentPayload(payload)) {
+      isSubagent = true;
+    }
+
     if (summary != null) continue;
     final prompt = _codexRolloutPrompt(decoded, payload);
     if (prompt != null) summary = _summarizeSessionText(prompt);
@@ -1033,8 +1052,21 @@ parseCodexRolloutMetadata(String raw) {
     summary: summary,
     workingDirectory: workingDirectory,
     updatedAt: updatedAt,
+    isSubagent: isSubagent,
     parsedAny: parsedAny,
   );
+}
+
+bool _isCodexSubagentPayload(Map<String, dynamic>? payload) {
+  if (payload == null) return false;
+  final parentThreadId = _readStringField(payload, 'parent_thread_id')?.trim();
+  if (parentThreadId != null && parentThreadId.isNotEmpty) return true;
+  final source = payload['source'];
+  if (source is Map && source.containsKey('subagent')) return true;
+  if (source is String && source.trimLeft().startsWith('subagent')) {
+    return true;
+  }
+  return false;
 }
 
 /// Returns the prompt a Codex rollout record carries, if any.
@@ -1092,6 +1124,19 @@ const _codexInjectedContextPrefixes = [
   '</image>',
 ];
 
+/// Encodes a working directory the way Claude Code names the directory under
+/// `~/.claude/projects/` that stores transcripts for that directory.
+@visibleForTesting
+String? claudeEncodedProjectDirectoryName(String? workingDirectory) {
+  final trimmed = _trimWorkingDirectory(workingDirectory);
+  if (trimmed == null) return null;
+  final withoutTrailingSeparator = trimmed.length > 1
+      ? trimmed.replaceFirst(RegExp(r'[/\\]+$'), '')
+      : trimmed;
+  if (withoutTrailingSeparator.isEmpty) return null;
+  return withoutTrailingSeparator.replaceAll(RegExp('[^A-Za-z0-9-]'), '-');
+}
+
 /// Parses Claude session metadata from a saved JSONL transcript.
 @visibleForTesting
 ({
@@ -1099,6 +1144,8 @@ const _codexInjectedContextPrefixes = [
   String? agentName,
   String? lastPrompt,
   String? userSummary,
+  String? workingDirectory,
+  bool isSidechain,
   bool parsedAny,
 })
 parseClaudeSessionMetadata(String raw) {
@@ -1106,6 +1153,8 @@ parseClaudeSessionMetadata(String raw) {
   String? agentName;
   String? lastPrompt;
   String? userSummary;
+  String? workingDirectory;
+  var isSidechain = false;
   var parsedAny = false;
 
   for (final line in const LineSplitter().convert(raw)) {
@@ -1119,6 +1168,8 @@ parseClaudeSessionMetadata(String raw) {
     customTitle = _readStringField(decoded, 'customTitle') ?? customTitle;
     agentName = _readStringField(decoded, 'agentName') ?? agentName;
     lastPrompt = _readStringField(decoded, 'lastPrompt') ?? lastPrompt;
+    workingDirectory ??= _readStringField(decoded, 'cwd');
+    if (decoded['isSidechain'] == true) isSidechain = true;
 
     // `isMeta` can follow the message, so a cut record may be one of
     // Claude's own injected messages.
@@ -1131,7 +1182,7 @@ parseClaudeSessionMetadata(String raw) {
 
     final message = _readMapField(decoded, 'message');
     userSummary = _extractClaudeUserSummary(
-      _readStringField(message, 'content'),
+      _readClaudeMessageText(message?['content']),
     );
   }
 
@@ -1140,8 +1191,24 @@ parseClaudeSessionMetadata(String raw) {
     agentName: agentName,
     lastPrompt: lastPrompt,
     userSummary: userSummary,
+    workingDirectory: workingDirectory,
+    isSidechain: isSidechain,
     parsedAny: parsedAny,
   );
+}
+
+/// Extracts text from a Claude user message `content` field, which is a plain
+/// string in CLI transcripts and a list of content blocks in SDK/ACP ones.
+String? _readClaudeMessageText(Object? content) {
+  if (content is String) return content;
+  if (content is! List) return null;
+  final parts = <String>[];
+  for (final part in content) {
+    if (part is! Map || part['type'] != 'text') continue;
+    final text = part['text'];
+    if (text is String && text.trim().isNotEmpty) parts.add(text);
+  }
+  return parts.isEmpty ? null : parts.join('\n');
 }
 
 /// Parses Grok Build session metadata from a saved `summary.json`.
@@ -1580,6 +1647,114 @@ String? _antigravityGitFolderDirectory(
     }
   }
   return null;
+}
+
+/// Parses `sqlite3`-separated rows from Antigravity's
+/// `conversation_summaries.db` into session metadata.
+///
+/// Columns are `conversation_id`, `title`, `preview`, `workspace_uris` (a JSON
+/// array of `file://` URIs), and `last_modified_time` (ISO/UTC datetime),
+/// delimited by ASCII Unit Separator.
+@visibleForTesting
+List<ToolSessionInfo> parseAntigravitySummaryRows(
+  String output, {
+  String? activeWorkingDirectory,
+  Iterable<String> relatedWorkingDirectories = const <String>[],
+}) {
+  final sessions = <ToolSessionInfo>[];
+  for (final line in output.trim().split('\n')) {
+    if (line.trim().isEmpty) continue;
+    final parts = line.split('\x1f');
+    if (parts.length != 5) continue;
+
+    final id = parts[0].trim();
+    if (id.isEmpty || id.contains(RegExp(r'\s'))) continue;
+
+    final rawTitle = parts[1].trim();
+    final rawPreview = parts[2].trim();
+    final workingDirectory = _resolveAntigravityWorkspaceUris(
+      parts[3].trim(),
+      activeWorkingDirectory: activeWorkingDirectory,
+      relatedWorkingDirectories: relatedWorkingDirectories,
+    );
+    final lastActive = _parseDateTimeValue(parts[4].trim());
+
+    final usablePreview =
+        rawPreview.isEmpty ||
+            rawPreview.startsWith('/') ||
+            rawPreview == '<USER_REQUEST>'
+        ? null
+        : rawPreview;
+    final summaryText = rawTitle.isNotEmpty ? rawTitle : usablePreview;
+
+    sessions.add(
+      ToolSessionInfo(
+        toolName: 'Antigravity',
+        sessionId: id,
+        workingDirectory: workingDirectory,
+        lastActive: lastActive,
+        summary: summaryText == null
+            ? null
+            : _summarizeSessionText(summaryText),
+      ),
+    );
+  }
+  return sessions;
+}
+
+String? _resolveAntigravityWorkspaceUris(
+  String rawWorkspaceUris, {
+  String? activeWorkingDirectory,
+  Iterable<String> relatedWorkingDirectories = const <String>[],
+}) {
+  if (rawWorkspaceUris.isEmpty) return null;
+  final candidates = <String>[];
+  void addUriOrPath(String value) {
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) return;
+    final uri = Uri.tryParse(trimmed);
+    if (uri != null && uri.isScheme('file')) {
+      try {
+        final path = _uriToFilePath(uri).trim();
+        if (path.isNotEmpty) candidates.add(path);
+      } on Object {
+        // Ignore malformed file URIs.
+      }
+      return;
+    }
+    if (trimmed.startsWith('/') || _looksLikeWindowsPath(trimmed)) {
+      candidates.add(trimmed);
+    }
+  }
+
+  if (rawWorkspaceUris.startsWith('[')) {
+    try {
+      final decoded = jsonDecode(rawWorkspaceUris);
+      if (decoded is List) {
+        for (final entry in decoded.whereType<String>()) {
+          addUriOrPath(entry);
+        }
+      }
+    } on FormatException {
+      // Fall through.
+    }
+  } else {
+    addUriOrPath(rawWorkspaceUris);
+  }
+
+  if (candidates.isEmpty) return null;
+  if (activeWorkingDirectory != null && activeWorkingDirectory.isNotEmpty) {
+    for (final candidate in candidates) {
+      if (matchesDiscoveredSessionWorkingDirectory(
+        activeWorkingDirectory,
+        candidate,
+        relatedWorkingDirectories: relatedWorkingDirectories,
+      )) {
+        return candidate;
+      }
+    }
+  }
+  return candidates.first;
 }
 
 /// Reads top-level JSON fields from [decoded], or straight from the [raw] text
@@ -2643,23 +2818,22 @@ class AgentSessionDiscoveryService {
               'tail -n $tailCount ~/.claude/history.jsonl 2>/dev/null',
               sourceProfile: false,
             );
-      if (output.trim().isEmpty) {
-        return _ToolDiscoveryResult.success(AgentLaunchTool.claudeCode, []);
-      }
 
       final historyEntries = <Map<String, dynamic>>[];
       final seenIds = <String>{};
-      for (final line in output.trim().split('\n').reversed) {
-        if (line.trim().isEmpty) continue;
-        try {
-          final decoded = jsonDecode(line);
-          if (decoded is! Map<String, dynamic>) continue;
-          final sessionId = decoded['sessionId'] as String? ?? '';
-          if (sessionId.isEmpty || seenIds.contains(sessionId)) continue;
-          seenIds.add(sessionId);
-          historyEntries.add(decoded);
-        } on Object {
-          // Ignore malformed lines.
+      if (output.trim().isNotEmpty) {
+        for (final line in output.trim().split('\n').reversed) {
+          if (line.trim().isEmpty) continue;
+          try {
+            final decoded = jsonDecode(line);
+            if (decoded is! Map<String, dynamic>) continue;
+            final sessionId = decoded['sessionId'] as String? ?? '';
+            if (sessionId.isEmpty || seenIds.contains(sessionId)) continue;
+            seenIds.add(sessionId);
+            historyEntries.add(decoded);
+          } on Object {
+            // Ignore malformed lines.
+          }
         }
       }
 
@@ -2679,9 +2853,10 @@ class AgentSessionDiscoveryService {
           ? scopedHistoryEntries
           : historyEntries;
 
-      // The history index names every session, with its latest prompt as a
-      // label. Those rows are published first; the transcripts of the ones
-      // shown then supply the titles Claude itself displays.
+      // The history index names every CLI session, with its latest prompt as a
+      // label. Those rows are published first; transcript enrichment then loads
+      // Claude's displayed titles and merges recent project transcripts (such
+      // as SDK/ACP sessions) that are not written to history.jsonl.
       var hadError = false;
       final rows = <_ClaudeHistoryRow>[];
       for (final decoded in relevantHistoryEntries) {
@@ -2714,76 +2889,252 @@ class AgentSessionDiscoveryService {
         }
       }
 
+      final rowById = <String, _ClaudeHistoryRow>{
+        for (final row in rows) row.sessionId: row,
+      };
+      final scopedDirectories = <String>[
+        if (workingDirectory != null && workingDirectory.isNotEmpty)
+          workingDirectory,
+        ...relatedWorkingDirectories,
+      ];
+      final bucketToDirectory = <String, String>{
+        for (final dir in scopedDirectories)
+          ?claudeEncodedProjectDirectoryName(dir): dir,
+      };
+      String? fallbackDirectoryForPath(String path) {
+        final segments = path.replaceAll(r'\', '/').split('/');
+        if (segments.length < 2) return null;
+        return bucketToDirectory[segments[segments.length - 2]];
+      }
+
+      DateTime? newerTimestamp(DateTime? a, DateTime? b) {
+        if (a == null) return b;
+        if (b == null) return a;
+        return b.isAfter(a) ? b : a;
+      }
+
       _ToolDiscoveryResult listed(
-        Map<String, ({String? title, DateTime? modifiedAt})> transcripts, {
+        Map<
+          String,
+          ({
+            String? title,
+            String? workingDirectory,
+            DateTime? modifiedAt,
+            bool isSidechain,
+            String path,
+          })
+        >
+        transcripts, {
         required bool hadError,
         Future<_ToolDiscoveryResult>? enrichment,
-      }) => _ToolDiscoveryResult.success(
-        AgentLaunchTool.claudeCode,
-        sortAndLimitDiscoveredSessions([
-          for (final row in rows)
+      }) {
+        final combined = <ToolSessionInfo>[];
+        final emitted = <String>{};
+        for (final row in rows) {
+          final transcript = transcripts[row.sessionId];
+          if (transcript?.isSidechain ?? false) continue;
+          emitted.add(row.sessionId);
+          combined.add(
             ToolSessionInfo(
               toolName: 'Claude Code',
               sessionId: row.sessionId,
-              workingDirectory: row.workingDirectory,
-              lastActive:
-                  row.lastActive ?? transcripts[row.sessionId]?.modifiedAt,
-              summary: transcripts[row.sessionId]?.title ?? row.summary,
+              workingDirectory:
+                  row.workingDirectory ??
+                  transcript?.workingDirectory ??
+                  (transcript == null
+                      ? null
+                      : fallbackDirectoryForPath(transcript.path)),
+              lastActive: newerTimestamp(
+                row.lastActive,
+                transcript?.modifiedAt,
+              ),
+              summary: transcript?.title ?? row.summary,
             ),
-        ], max),
-        hadError: hadError,
-        enrichment: enrichment,
-      );
+          );
+        }
+        for (final MapEntry(key: sessionId, value: transcript)
+            in transcripts.entries) {
+          if (transcript.isSidechain || !emitted.add(sessionId)) continue;
+          combined.add(
+            ToolSessionInfo(
+              toolName: 'Claude Code',
+              sessionId: sessionId,
+              workingDirectory:
+                  transcript.workingDirectory ??
+                  fallbackDirectoryForPath(transcript.path),
+              lastActive: transcript.modifiedAt,
+              summary: transcript.title,
+            ),
+          );
+        }
+        final ordered = enrichment == null
+            ? _scopeSessions(
+                combined,
+                workingDirectory,
+                relatedWorkingDirectories,
+                max,
+              )
+            : _scopeSessions(
+                combined,
+                workingDirectory,
+                relatedWorkingDirectories,
+                max,
+                normalize: false,
+              );
+        return _ToolDiscoveryResult.success(
+          AgentLaunchTool.claudeCode,
+          ordered,
+          hadError: hadError,
+          enrichment: enrichment,
+        );
+      }
 
       final indexHadError = hadError;
+      if (rows.isEmpty) {
+        final transcripts = await _readClaudeTranscriptTitles(
+          session,
+          const <String>[],
+          workingDirectory: workingDirectory,
+          relatedWorkingDirectories: relatedWorkingDirectories,
+          projectScanLimit: _sessionMetadataReadLimit(
+            max,
+            previewOnly: previewOnly,
+          ),
+        );
+        return listed(
+          transcripts.titles,
+          hadError: indexHadError || transcripts.hadError,
+        );
+      }
+
       final indexed = listed(const {}, hadError: indexHadError);
-      if (indexed.sessions.isEmpty) return indexed;
-      // The rows on screen, plus the ones without a timestamp, whose
-      // transcript mtime may still rank them among those.
-      final titledSessionIds = {
-        ...indexed.sessions.map((info) => info.sessionId),
-        ...rows
+      // Include enough history rows to fill [max] usable sessions even when
+      // leading history rows are slash commands without a summary, plus rows
+      // without a timestamp whose transcript mtime may rank them higher.
+      final sortedRows = [...rows]
+        ..sort((a, b) {
+          final aTime = a.lastActive;
+          final bTime = b.lastActive;
+          if (aTime != null && bTime != null) return bTime.compareTo(aTime);
+          if (aTime != null) return -1;
+          if (bTime != null) return 1;
+          return 0;
+        });
+      final titledSessionIds = <String>{};
+      var usableCount = 0;
+      for (final row in sortedRows) {
+        titledSessionIds.add(row.sessionId);
+        if (row.summary != null && row.summary!.trim().isNotEmpty) {
+          usableCount++;
+          if (usableCount >= max) break;
+        }
+        if (titledSessionIds.length >= max + 6) break;
+      }
+      titledSessionIds.addAll(
+        rows
             .where((row) => row.lastActive == null)
             .take(max)
             .map((row) => row.sessionId),
-      };
+      );
+      if (titledSessionIds.isEmpty) {
+        titledSessionIds.addAll(indexed.sessions.map((info) => info.sessionId));
+      }
+      final projectScanLimit = _sessionMetadataReadLimit(
+        max,
+        previewOnly: previewOnly,
+      );
       return listed(
         const {},
         hadError: indexHadError,
-        enrichment: _readClaudeTranscriptTitles(session, titledSessionIds).then(
-          (transcripts) => listed(
-            transcripts.titles,
-            hadError: indexHadError || transcripts.hadError,
-          ),
-        ),
+        enrichment:
+            _readClaudeTranscriptTitles(
+              session,
+              titledSessionIds,
+              workingDirectory: workingDirectory,
+              relatedWorkingDirectories: relatedWorkingDirectories,
+              projectScanLimit: projectScanLimit,
+              knownHistoryIds: rowById.keys.toSet(),
+            ).then(
+              (transcripts) => listed(
+                transcripts.titles,
+                hadError: indexHadError || transcripts.hadError,
+              ),
+            ),
       );
     } on Object {
       return _ToolDiscoveryResult.failure(AgentLaunchTool.claudeCode);
     }
   }
 
-  /// Reads the title and mtime of each listed Claude transcript.
+  /// Reads the title, cwd, sidechain flag, and mtime of each listed Claude
+  /// transcript, and merges recent project transcripts missing from
+  /// `history.jsonl` (such as native ACP / SDK sessions).
   ///
   /// Only the records that carry a title leave the remote: the renames and
   /// the last prompt Claude appends at the end, and the typed prompts at the
   /// start. Tool output and attachments stay behind, and a long prompt is cut.
   Future<
     ({
-      Map<String, ({String? title, DateTime? modifiedAt})> titles,
+      Map<
+        String,
+        ({
+          String? title,
+          String? workingDirectory,
+          DateTime? modifiedAt,
+          bool isSidechain,
+          String path,
+        })
+      >
+      titles,
       bool hadError,
     })
   >
   _readClaudeTranscriptTitles(
     SshSession session,
-    Iterable<String> sessionIds,
-  ) async {
-    final titles = <String, ({String? title, DateTime? modifiedAt})>{};
+    Iterable<String> sessionIds, {
+    String? workingDirectory,
+    List<String> relatedWorkingDirectories = const <String>[],
+    int projectScanLimit = 0,
+    Set<String> knownHistoryIds = const <String>{},
+  }) async {
+    final titles =
+        <
+          String,
+          ({
+            String? title,
+            String? workingDirectory,
+            DateTime? modifiedAt,
+            bool isSidechain,
+            String path,
+          })
+        >{};
     var hadError = false;
     try {
-      final sessionFilesById = await _findClaudeSessionFiles(
-        session,
-        sessionIds,
-      );
+      final results = await Future.wait<Map<String, _ListedFile>>([
+        _findClaudeSessionFiles(session, sessionIds),
+        if (projectScanLimit > 0)
+          _listRecentClaudeProjectFiles(
+            session,
+            workingDirectory,
+            relatedWorkingDirectories,
+            scanLimit: projectScanLimit,
+          ),
+      ]);
+      final sessionFilesById = <String, _ListedFile>{...results.first};
+      if (results.length > 1) {
+        var addedExtra = 0;
+        for (final MapEntry(key: sessionId, value: file)
+            in results[1].entries) {
+          if (sessionFilesById.containsKey(sessionId)) continue;
+          if (knownHistoryIds.contains(sessionId)) {
+            sessionFilesById[sessionId] = file;
+            continue;
+          }
+          if (addedExtra >= projectScanLimit) continue;
+          sessionFilesById[sessionId] = file;
+          addedExtra++;
+        }
+      }
       final identity = _AgentSessionDiscoveryScopeKey.fromSession(
         session,
         workingDirectory: null,
@@ -2791,13 +3142,19 @@ class AgentSessionDiscoveryService {
       final unread = <String, _ListedFile>{};
       for (final MapEntry(key: sessionId, value: file)
           in sessionFilesById.entries) {
-        final cached = _cachedTranscriptMetadata<String?>(identity, file);
+        final cached =
+            _cachedTranscriptMetadata<
+              ({String? title, String? workingDirectory, bool isSidechain})
+            >(identity, file);
         if (cached == null) {
           unread[sessionId] = file;
         } else {
           titles[sessionId] = (
-            title: cached.metadata,
+            title: cached.metadata.title,
+            workingDirectory: cached.metadata.workingDirectory,
             modifiedAt: file.modifiedAt,
+            isSidechain: cached.metadata.isSidechain,
+            path: file.path,
           );
         }
       }
@@ -2808,7 +3165,9 @@ class AgentSessionDiscoveryService {
         tailLines: _claudeTranscriptSnapshotLines,
         scanBytes: _claudeTranscriptScanBytes,
         lineFilter: _claudeTranscriptTitleMarkers,
+        lineCompoundFilters: _claudeTranscriptListUserFilters,
         maxLineBytes: _transcriptSnapshotMaxLineBytes,
+        stripInlineDataFields: true,
       );
       for (final MapEntry(key: sessionId, value: file) in unread.entries) {
         final snapshot = snapshots[file.path];
@@ -2827,9 +3186,21 @@ class AgentSessionDiscoveryService {
           metadata.lastPrompt,
           metadata.userSummary,
         ]);
-        titles[sessionId] = (title: title, modifiedAt: file.modifiedAt);
+        titles[sessionId] = (
+          title: title,
+          workingDirectory: metadata.workingDirectory,
+          modifiedAt: file.modifiedAt,
+          isSidechain: metadata.isSidechain,
+          path: file.path,
+        );
         // A transcript that could not be read is read again next time.
-        if (snapshot != null) _cacheTranscriptMetadata(identity, file, title);
+        if (snapshot != null) {
+          _cacheTranscriptMetadata(identity, file, (
+            title: title,
+            workingDirectory: metadata.workingDirectory,
+            isSidechain: metadata.isSidechain,
+          ));
+        }
       }
     } on Object {
       // The rows keep the labels from the history index.
@@ -2922,11 +3293,13 @@ class AgentSessionDiscoveryService {
               workingDirectory:
                   header?.workingDirectory ?? read.workingDirectory,
               updatedAt: header?.updatedAt ?? read.updatedAt,
+              isSubagent: (header?.isSubagent ?? false) || read.isSubagent,
               parsedAny: true,
             );
             final value = (
               metadata: metadata,
-              searched: searched || metadata.summary != null,
+              searched:
+                  searched || metadata.summary != null || metadata.isSubagent,
             );
             rolloutMetadata[file.path] = value;
             _cacheTranscriptMetadata(identity, file, value);
@@ -2980,23 +3353,32 @@ class AgentSessionDiscoveryService {
       await search(
         rollouts.where((file) {
           final read = rolloutMetadata[file.path];
-          return read != null && read.metadata.workingDirectory == null;
+          return read != null &&
+              !read.metadata.isSubagent &&
+              read.metadata.workingDirectory == null;
         }),
       );
 
       final filesBySessionId = <String, _ListedFile>{};
       final unnamed = <String>{};
-      _ToolDiscoveryResult listed({Future<_ToolDiscoveryResult>? enrichment}) {
+      _ToolDiscoveryResult listed({
+        required bool normalize,
+        Future<_ToolDiscoveryResult>? enrichment,
+        int? limit,
+      }) {
         final sessions = <ToolSessionInfo>[];
         filesBySessionId.clear();
         unnamed.clear();
         for (final file in rollouts) {
+          final metadata = rolloutMetadata[file.path]?.metadata;
+          // Internal subagent rollouts (Guardian review, code review, spawned
+          // worker threads) belong to their parent session.
+          if (metadata?.isSubagent ?? false) continue;
           final fileName = file.path.split('/').last.replaceAll('.jsonl', '');
           final threadId = _extractCodexThreadId(fileName);
           final threadInfo = threadId != null
               ? sessionIndex.entries[threadId]
               : null;
-          final metadata = rolloutMetadata[file.path]?.metadata;
           final sessionId = threadId ?? metadata?.sessionId ?? fileName;
           final summary = threadInfo?.threadName ?? metadata?.summary;
           filesBySessionId[sessionId] = file;
@@ -3023,32 +3405,48 @@ class AgentSessionDiscoveryService {
             sessions,
             workingDirectory,
             relatedWorkingDirectories,
-            max,
+            limit ?? max,
+            normalize: normalize,
           ),
           hadError: hadError,
           enrichment: enrichment,
         );
       }
 
-      // The rows are complete once each has a name. Only the listed ones
-      // that lack one have their prompts searched, after the list is out.
-      final identified = listed();
-      final unnamedListed = [
-        for (final info in identified.sessions)
-          if (unnamed.contains(info.sessionId) &&
-              !(rolloutMetadata[filesBySessionId[info.sessionId]?.path]
-                      ?.searched ??
-                  true))
-            filesBySessionId[info.sessionId]!,
-      ];
-      if (unnamedListed.isEmpty) return identified;
+      // The rows are complete once each has a name. Search unnamed candidates
+      // from the full bounded rollout set until [max] usable named rows are
+      // already guaranteed, so an empty newest rollout never prevents the next
+      // rollout's prompt from being read before the display cap is applied.
+      final allCandidates = listed(normalize: false, limit: rollouts.length);
+      final unnamedToSearch = <_ListedFile>[];
+      var usableNamedCount = 0;
+      for (final info in allCandidates.sessions) {
+        final isUnnamed = unnamed.contains(info.sessionId);
+        if (isUnnamed) {
+          final file = filesBySessionId[info.sessionId];
+          if (file != null && !(rolloutMetadata[file.path]?.searched ?? true)) {
+            unnamedToSearch.add(file);
+          }
+          continue;
+        }
+        if (normalizeDiscoveredSessionInfo(
+              info,
+              activeWorkingDirectory: workingDirectory,
+            ) !=
+            null) {
+          usableNamedCount++;
+          if (usableNamedCount >= max) break;
+        }
+      }
+      if (unnamedToSearch.isEmpty) return listed(normalize: true);
       return listed(
-        enrichment: search(unnamedListed).then(
-          (_) => listed(),
+        normalize: false,
+        enrichment: search(unnamedToSearch).then(
+          (_) => listed(normalize: true),
           // The rows keep the names they have.
           onError: (Object _) {
             hadError = true;
-            return listed();
+            return listed(normalize: true);
           },
         ),
       );
@@ -3331,128 +3729,174 @@ class AgentSessionDiscoveryService {
         }
       }
 
-      final conversationPathOutput = session.remoteIsWindows
-          ? await _execWindowsPowerShell(
-              session,
-              windowsListNewestFilesScript(
-                relativeRoot: '.gemini/antigravity-cli',
-                includeGlobs: const ['*.pb'],
-                limit: scanLimit,
-                pathLikeFilters: const ['*/conversations/*', '*/implicit/*'],
-              ),
-            )
-          : await _exec(
-              session,
-              posixListNewestFilesCommand(
-                'find ~/.gemini/antigravity-cli/conversations '
-                "~/.gemini/antigravity-cli/implicit -maxdepth 1 -name '*.pb' -type f",
-                scanLimit,
-              ),
-              sourceProfile: false,
-            );
-      final conversationFiles = _parseListedFiles(conversationPathOutput)
-          .take(metadataReadLimit)
-          .toList(growable: false);
-      if (conversationFiles.isNotEmpty) {
-        final historyOutput = session.remoteIsWindows
+      final scopedDirectories = <String>[
+        if (workingDirectory != null && workingDirectory.isNotEmpty)
+          workingDirectory,
+        ...relatedWorkingDirectories,
+      ];
+      var queriedSummariesDb = false;
+      if (!session.remoteIsWindows) {
+        Future<({bool queried, List<ToolSessionInfo> sessions})> querySummaries(
+          Iterable<String> directories,
+        ) async {
+          final output = await _queryAntigravitySummariesDb(
+            session,
+            scanLimit,
+            scopedDirectories: directories,
+          );
+          final parsed = parseAntigravitySummaryRows(
+            output,
+            activeWorkingDirectory: workingDirectory,
+            relatedWorkingDirectories: relatedWorkingDirectories,
+          );
+          final hasOkMarker = const LineSplitter()
+              .convert(output)
+              .any((line) => line.trim() == _antigravitySummariesOkMarker);
+          return (queried: hasOkMarker || parsed.isNotEmpty, sessions: parsed);
+        }
+
+        var summaryResult = scopedDirectories.isEmpty
+            ? await querySummaries(const [])
+            : await querySummaries(scopedDirectories);
+        if (scopedDirectories.isNotEmpty && summaryResult.sessions.isEmpty) {
+          final unscoped = await querySummaries(const []);
+          summaryResult = (
+            queried: summaryResult.queried || unscoped.queried,
+            sessions: unscoped.sessions,
+          );
+        }
+        queriedSummariesDb = summaryResult.queried;
+        for (final info in summaryResult.sessions) {
+          if (!seenSessionIds.add(info.sessionId)) continue;
+          sessions.add(info);
+        }
+      }
+
+      if (!queriedSummariesDb) {
+        final conversationPathOutput = session.remoteIsWindows
             ? await _execWindowsPowerShell(
                 session,
-                windowsTailFileScript(
-                  relativePath: '.gemini/antigravity-cli/history.jsonl',
-                  lines: scanLimit * 5,
+                windowsListNewestFilesScript(
+                  relativeRoot: '.gemini/antigravity-cli',
+                  includeGlobs: const ['*.db', '*.pb'],
+                  limit: scanLimit,
+                  pathLikeFilters: const ['*/conversations/*', '*/implicit/*'],
                 ),
               )
             : await _exec(
                 session,
-                'tail -n ${scanLimit * 5} '
-                '~/.gemini/antigravity-cli/history.jsonl 2>/dev/null',
+                posixListNewestFilesCommand(
+                  'find ~/.gemini/antigravity-cli/conversations '
+                  '~/.gemini/antigravity-cli/implicit -maxdepth 1 '
+                  r"\( -name '*.db' -o -name '*.pb' \) -type f",
+                  scanLimit,
+                ),
                 sourceProfile: false,
               );
-        final historyById = _parseAntigravityHistoryJsonl(historyOutput);
-        final annotationPaths = conversationFiles
-            .map(
-              (file) =>
-                  _antigravityAnnotationPathForConversationFile(file.path),
-            )
-            .whereType<String>()
+        final conversationFiles = _parseListedFiles(conversationPathOutput)
+            .take(metadataReadLimit)
             .toList(growable: false);
-        final annotationSnapshots = await _readRemoteFileSnapshots(
-          session,
-          annotationPaths,
-          maxLines: 20,
-        );
-        final annotationTitlesById = <String, String>{};
-        final promptCacheScope = _AgentSessionDiscoveryScopeKey.fromSession(
-          session,
-          workingDirectory: null,
-          toolName: 'Antigravity',
-        );
-        final firstPromptTitlesById = <String, String>{};
-        final missingPromptIds = <String>[];
-        for (final file in conversationFiles) {
-          final sessionId = _fileNameWithoutExtension(file.path);
-          if (sessionId.isEmpty) continue;
-          final annotationPath = _antigravityAnnotationPathForConversationFile(
-            file.path,
-          );
-          final annotationTitle = annotationPath == null
-              ? null
-              : _extractAntigravityAnnotationTitle(
-                  annotationSnapshots[annotationPath]?.content ?? '',
+        if (conversationFiles.isNotEmpty) {
+          final historyOutput = session.remoteIsWindows
+              ? await _execWindowsPowerShell(
+                  session,
+                  windowsTailFileScript(
+                    relativePath: '.gemini/antigravity-cli/history.jsonl',
+                    lines: scanLimit * 5,
+                  ),
+                )
+              : await _exec(
+                  session,
+                  'tail -n ${scanLimit * 5} '
+                  '~/.gemini/antigravity-cli/history.jsonl 2>/dev/null',
+                  sourceProfile: false,
                 );
-          if (annotationTitle != null) {
-            annotationTitlesById[sessionId] = annotationTitle;
-            continue;
-          }
-          final cachedTitle =
-              _antigravityFirstPromptCache[(promptCacheScope, sessionId)];
-          if (cachedTitle != null) {
-            firstPromptTitlesById[sessionId] = cachedTitle;
-          } else {
-            missingPromptIds.add(sessionId);
-          }
-        }
-        if (missingPromptIds.isNotEmpty) {
-          final firstPromptsCommand = _antigravityFirstPromptsCommand(
-            missingPromptIds,
-            windows: session.remoteIsWindows,
+          final historyById = _parseAntigravityHistoryJsonl(historyOutput);
+          final annotationPaths = conversationFiles
+              .map(
+                (file) =>
+                    _antigravityAnnotationPathForConversationFile(file.path),
+              )
+              .whereType<String>()
+              .toList(growable: false);
+          final annotationSnapshots = await _readRemoteFileSnapshots(
+            session,
+            annotationPaths,
+            maxLines: 20,
           );
-          final firstPromptOutput = session.remoteIsWindows
-              ? await _execWindowsPowerShell(session, firstPromptsCommand)
-              : await _exec(session, firstPromptsCommand);
-          final firstPromptsById = _parseAntigravityHistoryJsonl(
-            firstPromptOutput,
+          final annotationTitlesById = <String, String>{};
+          final promptCacheScope = _AgentSessionDiscoveryScopeKey.fromSession(
+            session,
+            workingDirectory: null,
+            toolName: 'Antigravity',
           );
-          for (final entry in firstPromptsById.entries) {
-            final title = entry.value.summary;
-            if (title == null) continue;
-            firstPromptTitlesById[entry.key] = title;
-            if (_antigravityFirstPromptCache.length >=
-                _antigravityFirstPromptCacheLimit) {
-              _antigravityFirstPromptCache.remove(
-                _antigravityFirstPromptCache.keys.first,
-              );
+          final firstPromptTitlesById = <String, String>{};
+          final missingPromptIds = <String>[];
+          for (final file in conversationFiles) {
+            final sessionId = _fileNameWithoutExtension(file.path);
+            if (sessionId.isEmpty) continue;
+            final annotationPath =
+                _antigravityAnnotationPathForConversationFile(file.path);
+            final annotationTitle = annotationPath == null
+                ? null
+                : _extractAntigravityAnnotationTitle(
+                    annotationSnapshots[annotationPath]?.content ?? '',
+                  );
+            if (annotationTitle != null) {
+              annotationTitlesById[sessionId] = annotationTitle;
+              continue;
             }
-            _antigravityFirstPromptCache[(promptCacheScope, entry.key)] = title;
+            final cachedTitle =
+                _antigravityFirstPromptCache[(promptCacheScope, sessionId)];
+            if (cachedTitle != null) {
+              firstPromptTitlesById[sessionId] = cachedTitle;
+            } else {
+              missingPromptIds.add(sessionId);
+            }
           }
-        }
+          if (missingPromptIds.isNotEmpty) {
+            final firstPromptsCommand = _antigravityFirstPromptsCommand(
+              missingPromptIds,
+              windows: session.remoteIsWindows,
+            );
+            final firstPromptOutput = session.remoteIsWindows
+                ? await _execWindowsPowerShell(session, firstPromptsCommand)
+                : await _exec(session, firstPromptsCommand);
+            final firstPromptsById = _parseAntigravityHistoryJsonl(
+              firstPromptOutput,
+            );
+            for (final entry in firstPromptsById.entries) {
+              final title = entry.value.summary;
+              if (title == null) continue;
+              firstPromptTitlesById[entry.key] = title;
+              if (_antigravityFirstPromptCache.length >=
+                  _antigravityFirstPromptCacheLimit) {
+                _antigravityFirstPromptCache.remove(
+                  _antigravityFirstPromptCache.keys.first,
+                );
+              }
+              _antigravityFirstPromptCache[(promptCacheScope, entry.key)] =
+                  title;
+            }
+          }
 
-        for (final file in conversationFiles) {
-          final sessionId = _fileNameWithoutExtension(file.path);
-          if (sessionId.isEmpty || !seenSessionIds.add(sessionId)) continue;
-          final history = historyById[sessionId];
-          sessions.add(
-            ToolSessionInfo(
-              toolName: 'Antigravity',
-              sessionId: sessionId,
-              workingDirectory: history?.workingDirectory,
-              lastActive: history?.updatedAt ?? file.modifiedAt,
-              summary:
-                  annotationTitlesById[sessionId] ??
-                  firstPromptTitlesById[sessionId] ??
-                  history?.summary,
-            ),
-          );
+          for (final file in conversationFiles) {
+            final sessionId = _fileNameWithoutExtension(file.path);
+            if (sessionId.isEmpty || !seenSessionIds.add(sessionId)) continue;
+            final history = historyById[sessionId];
+            sessions.add(
+              ToolSessionInfo(
+                toolName: 'Antigravity',
+                sessionId: sessionId,
+                workingDirectory: history?.workingDirectory,
+                lastActive: history?.updatedAt ?? file.modifiedAt,
+                summary:
+                    annotationTitlesById[sessionId] ??
+                    firstPromptTitlesById[sessionId] ??
+                    history?.summary,
+              ),
+            );
+          }
         }
       }
 
@@ -3469,6 +3913,77 @@ class AgentSessionDiscoveryService {
     } on Object {
       return _ToolDiscoveryResult.failure(AgentLaunchTool.antigravity);
     }
+  }
+
+  Future<String> _queryAntigravitySummariesDb(
+    SshSession session,
+    int scanLimit, {
+    Iterable<String> scopedDirectories = const <String>[],
+  }) {
+    final uriPatterns = <String>{};
+    for (final directory in scopedDirectories) {
+      final trimmed = _trimWorkingDirectory(directory);
+      if (trimmed == null) continue;
+      final normalized = trimmed.length > 1
+          ? trimmed.replaceFirst(RegExp(r'[/\\]+$'), '')
+          : trimmed;
+      if (normalized.isEmpty) continue;
+      try {
+        final fileUri = Uri.file(
+          normalized,
+          windows: _looksLikeWindowsPath(normalized),
+        ).toString();
+        final trimmedUri = fileUri.endsWith('/')
+            ? fileUri.substring(0, fileUri.length - 1)
+            : fileUri;
+        if (trimmedUri.isNotEmpty) uriPatterns.add(trimmedUri);
+      } on Object {
+        // Ignore non-URI directory strings.
+      }
+      if (normalized.startsWith('/')) {
+        uriPatterns.add('file://$normalized');
+      }
+    }
+    final scopeClause = uriPatterns.isEmpty
+        ? null
+        : uriPatterns
+              .map(
+                (uri) =>
+                    '(instr(workspace_uris, ${_sqliteQuote('"$uri"')}) > 0 OR '
+                    'instr(workspace_uris, ${_sqliteQuote('"$uri/')}) > 0)',
+              )
+              .join(' OR ');
+    final sql = StringBuffer()
+      ..write(
+        'SELECT conversation_id, '
+        "${_sqlSingleLineText("COALESCE(title, '')")}, "
+        "${_sqlSingleLineText("COALESCE(preview, '')")}, "
+        "${_sqlSingleLineText("COALESCE(workspace_uris, '')")}, "
+        "${_sqlSingleLineText("COALESCE(NULLIF(last_modified_time, ''), last_user_input_time, '')")} ",
+      )
+      ..write('FROM conversation_summaries ')
+      ..write('WHERE nesting_depth = 0 ')
+      ..write(
+        "AND (parent_conversation_id IS NULL OR parent_conversation_id = '') ",
+      );
+    if (scopeClause != null) {
+      sql.write('AND ($scopeClause) ');
+    }
+    sql
+      ..write(
+        "ORDER BY COALESCE(NULLIF(last_modified_time, ''), last_user_input_time, '') DESC ",
+      )
+      ..write('LIMIT $scanLimit;');
+
+    return _exec(
+      session,
+      r'__fl_agy_db="$HOME/.gemini/antigravity-cli/conversation_summaries.db"; '
+      r'if [ -f "$__fl_agy_db" ]; then SEP=$(printf "\037"); '
+      r'sqlite3 -readonly -separator "$SEP" "$__fl_agy_db" '
+      '${shellEscapePosix(sql.toString())} 2>/dev/null && '
+      "printf '$_antigravitySummariesOkMarker\\n'; fi",
+      sourceProfile: false,
+    );
   }
 
   // ── Cursor Agent ─────────────────────────────────────────────────────────
@@ -4236,8 +4751,9 @@ class AgentSessionDiscoveryService {
 
       return _ToolDiscoveryResult.success(
         AgentLaunchTool.hermes,
-        sortAndLimitDiscoveredSessions(
+        _normalizeAndLimitSessions(
           parseSeparatedSessionRows(output, toolName: 'Hermes'),
+          workingDirectory,
           max,
         ),
       );
@@ -4344,8 +4860,9 @@ class AgentSessionDiscoveryService {
       if (dbOutput.trim().isNotEmpty) {
         return _ToolDiscoveryResult.success(
           AgentLaunchTool.openCode,
-          sortAndLimitDiscoveredSessions(
+          _normalizeAndLimitSessions(
             parseSeparatedSessionRows(dbOutput, toolName: 'OpenCode'),
+            workingDirectory,
             max,
           ),
         );
@@ -4519,14 +5036,42 @@ class AgentSessionDiscoveryService {
     return query(scoped: false);
   }
 
+  List<ToolSessionInfo> _normalizeAndLimitSessions(
+    Iterable<ToolSessionInfo> sessions,
+    String? activeWorkingDirectory,
+    int max,
+  ) => sortAndLimitDiscoveredSessions(
+    sessions
+        .map(
+          (info) => normalizeDiscoveredSessionInfo(
+            info,
+            activeWorkingDirectory: activeWorkingDirectory,
+          ),
+        )
+        .whereType<ToolSessionInfo>(),
+    max,
+  );
+
   List<ToolSessionInfo> _scopeSessions(
     List<ToolSessionInfo> sessions,
     String? workingDirectory,
     List<String> relatedWorkingDirectories,
-    int max,
-  ) {
-    final scoped = workingDirectory != null && workingDirectory.isNotEmpty
+    int max, {
+    bool normalize = true,
+  }) {
+    final candidates = normalize
         ? sessions
+              .map(
+                (info) => normalizeDiscoveredSessionInfo(
+                  info,
+                  activeWorkingDirectory: workingDirectory,
+                ),
+              )
+              .whereType<ToolSessionInfo>()
+              .toList(growable: false)
+        : sessions;
+    final scoped = workingDirectory != null && workingDirectory.isNotEmpty
+        ? candidates
               .where(
                 (info) => matchesDiscoveredSessionWorkingDirectory(
                   workingDirectory,
@@ -4535,9 +5080,9 @@ class AgentSessionDiscoveryService {
                 ),
               )
               .toList(growable: false)
-        : sessions;
+        : candidates;
     return sortAndLimitDiscoveredSessions(
-      scoped.isNotEmpty ? scoped : sessions,
+      scoped.isNotEmpty ? scoped : candidates,
       max,
     );
   }
@@ -5062,7 +5607,10 @@ class AgentSessionDiscoveryService {
     int? tailLines,
     int? scanBytes,
     List<String> lineFilter = const <String>[],
+    List<({List<String> require, List<String> exclude})> lineCompoundFilters =
+        const <({List<String> require, List<String> exclude})>[],
     int? maxLineBytes,
+    bool stripInlineDataFields = false,
     int segmentMaxBytes = _posixSnapshotSegmentMaxBytes,
   }) async {
     final uniquePaths = paths
@@ -5080,7 +5628,11 @@ class AgentSessionDiscoveryService {
     final lineRead = maxBytes == null && maxLines != null;
     assert(
       lineRead ||
-          (lineFilter.isEmpty && maxLineBytes == null && scanBytes == null),
+          (lineFilter.isEmpty &&
+              lineCompoundFilters.isEmpty &&
+              maxLineBytes == null &&
+              !stripInlineDataFields &&
+              scanBytes == null),
       'Only line reads window, filter or cut lines',
     );
     if (session.remoteIsWindows) {
@@ -5138,7 +5690,9 @@ class AgentSessionDiscoveryService {
             tailLines: tailLines,
             scanBytes: scanBytes,
             lineFilter: lineFilter,
+            lineCompoundFilters: lineCompoundFilters,
             maxLineBytes: maxLineBytes,
+            stripInlineDataFields: stripInlineDataFields,
             segmentMaxBytes: segmentMaxBytes,
           ),
           sourceProfile: false,
@@ -5231,6 +5785,78 @@ class AgentSessionDiscoveryService {
             sourceProfile: false,
           );
 
+    return _parseClaudeSessionFilesOutput(output);
+  }
+
+  /// Lists the newest `projects/<encoded-cwd>/<sessionId>.jsonl` transcripts,
+  /// scoping to the encoded directories for [workingDirectory] and its
+  /// [relatedWorkingDirectories] before falling back to all projects.
+  ///
+  /// Sessions created through Claude's SDK / ACP adapters write full
+  /// transcripts here without appending to `~/.claude/history.jsonl`.
+  Future<Map<String, _ListedFile>> _listRecentClaudeProjectFiles(
+    SshSession session,
+    String? workingDirectory,
+    List<String> relatedWorkingDirectories, {
+    required int scanLimit,
+  }) async {
+    final buckets = <String>{
+      ?claudeEncodedProjectDirectoryName(workingDirectory),
+      ...relatedWorkingDirectories
+          .map(claudeEncodedProjectDirectoryName)
+          .whereType<String>(),
+    }.toList(growable: false);
+
+    Future<String> list({required bool scoped}) {
+      final targetBuckets = scoped ? buckets : const <String>[];
+      if (session.remoteIsWindows) {
+        final pathLikeFilters = [
+          for (final bucket in targetBuckets) ...[
+            '*/$bucket/*.jsonl',
+            '*/$bucket-*/*.jsonl',
+          ],
+        ];
+        return _execWindowsPowerShell(
+          session,
+          windowsListNewestFilesScript(
+            relativeRoot: '.claude/projects',
+            includeGlobs: const ['*.jsonl'],
+            pathLikeFilters: pathLikeFilters,
+            maxDepth: 1,
+            limit: scanLimit,
+          ),
+        );
+      }
+      final String findCommand;
+      if (targetBuckets.isEmpty) {
+        findCommand = r'''find "$HOME"/.claude/projects -mindepth 2 -maxdepth 2 -name '*.jsonl' -type f''';
+      } else {
+        final pathClauses = [
+          for (final bucket in targetBuckets) ...[
+            '-path ${shellEscapePosix('*/$bucket/*.jsonl')}',
+            '-path ${shellEscapePosix('*/$bucket-*/*.jsonl')}',
+          ],
+        ].join(' -o ');
+        findCommand =
+            r'''find "$HOME"/.claude/projects -mindepth 2 -maxdepth 2 -type f \( '''
+            '$pathClauses'
+            r' \)';
+      }
+      return _exec(
+        session,
+        posixListNewestFilesCommand(findCommand, scanLimit, withSize: true),
+        sourceProfile: false,
+      );
+    }
+
+    final output = await _queryScopedThenUnscoped(
+      list,
+      hasScope: buckets.isNotEmpty,
+    );
+    return _parseClaudeSessionFilesOutput(output);
+  }
+
+  Map<String, _ListedFile> _parseClaudeSessionFilesOutput(String output) {
     final filesById = <String, _ListedFile>{};
     for (final file in _parseListedFiles(output)) {
       final fileName = file.path.split('/').last;
@@ -5832,7 +6458,7 @@ String _fileNameWithoutExtension(String path) {
 
 String? _antigravityAnnotationPathForConversationFile(String path) {
   final normalizedPath = path.replaceAll(_backslashPattern, '/');
-  final match = RegExp(r'^(.*)/(?:conversations|implicit)/([^/]+)\.pb$')
+  final match = RegExp(r'^(.*)/(?:conversations|implicit)/([^/]+)\.(?:pb|db)$')
       .firstMatch(normalizedPath);
   if (match == null) return null;
   return '${match.group(1)!}/annotations/${match.group(2)!}.pbtxt';
@@ -6118,26 +6744,42 @@ String posixFileSnapshotCommand(
   int? tailLines,
   int? scanBytes,
   List<String> lineFilter = const <String>[],
+  List<({List<String> require, List<String> exclude})> lineCompoundFilters =
+      const <({List<String> require, List<String> exclude})>[],
   int? maxLineBytes,
+  bool stripInlineDataFields = false,
   int segmentMaxBytes = _posixSnapshotSegmentMaxBytes,
 }) {
   const encode = r' | $BASE64_BIN | $TR_BIN -d "\n"; ';
   const source = r'"$path" 2>/dev/null';
-  final selectsLines = lineFilter.isNotEmpty || maxLineBytes != null;
+  final hasLineFilter = lineFilter.isNotEmpty || lineCompoundFilters.isNotEmpty;
+  final selectsLines = hasLineFilter || maxLineBytes != null;
+
+  String awkIndex(String text) =>
+      'index(\$0,"${text.replaceAll(r'\', r'\\').replaceAll('"', r'\"')}")';
 
   // One awk pass keeps the wanted lines and cuts them. It works on bytes: a
   // transcript is not always valid in the locale. [lineLimit] stops the pass
   // itself; [keepFirstLine] keeps a file's header whatever it holds.
   String select({int? lineLimit, bool keepFirstLine = false}) {
-    final matches = [
+    final matches = <String>[
       if (keepFirstLine) 'NR==1',
-      for (final text in lineFilter)
-        'index(\$0,"${text.replaceAll(r'\', r'\\').replaceAll('"', r'\"')}")',
+      for (final text in lineFilter) awkIndex(text),
+      for (final compound in lineCompoundFilters)
+        if (compound.require.isNotEmpty || compound.exclude.isNotEmpty)
+          '(${[for (final text in compound.require) awkIndex(text), for (final text in compound.exclude) '!${awkIndex(text)}'].join('&&')})',
     ].join('||');
+    // Strip large inline base64 `"data":"..."` attachment payloads before
+    // cutting to [maxLineBytes], so a `[image, text]` user record keeps the
+    // trailing text block without transferring megabytes of image data.
+    final stripData = stripInlineDataFields && maxLineBytes != null
+        ? 'if(length(\$0)>$maxLineBytes)'
+              r'gsub(/"data":[[:space:]]*"[^"]*"/,"\"data\":\"\"");'
+        : '';
     final program =
         '${lineLimit == null ? '' : 'NR>$lineLimit{exit}'}'
-        '${lineFilter.isEmpty ? '' : matches}'
-        '{print ${maxLineBytes == null ? r'$0' : 'substr(\$0,1,$maxLineBytes)'}}';
+        '${hasLineFilter ? matches : ''}'
+        '{${stripData}print ${maxLineBytes == null ? r'$0' : 'substr(\$0,1,$maxLineBytes)'}}';
     return '${r'LC_ALL=C $AWK_BIN '}${shellEscapePosix(program)}';
   }
 

@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'acp_attachment.dart';
 import 'acp_content.dart';
 import 'acp_json.dart';
+import 'acp_session_cursors.dart';
 import 'acp_updates.dart';
 import 'mcp_ui.dart';
 
@@ -126,7 +127,7 @@ enum AcpMessageRole {
 sealed class AcpTimelineEntry {
   const AcpTimelineEntry();
 
-  /// Monotonic index describing arrival order within the timeline.
+  /// Monotonic index in conversation history, or -1 for a waiting prompt.
   int get order;
 }
 
@@ -145,6 +146,7 @@ final class AcpMessageEntry extends AcpTimelineEntry {
     this.parentToolCallId,
     this.queued = false,
     this.droppedSize = 0,
+    this.startedAt,
     List<AcpContentBlock> content = const <AcpContentBlock>[],
   }) : content = List<AcpContentBlock>.unmodifiable(content);
 
@@ -162,6 +164,10 @@ final class AcpMessageEntry extends AcpTimelineEntry {
 
   /// Whether this local user prompt is waiting behind an active turn.
   final bool queued;
+
+  /// When this client sent the prompt, or saw the message's first chunk
+  /// arrive live. Null for replayed or loaded history, which carries no time.
+  final DateTime? startedAt;
 
   /// Ordered content blocks accumulated for this message.
   final List<AcpContentBlock> content;
@@ -231,6 +237,7 @@ final class AcpMessageEntry extends AcpTimelineEntry {
       parentToolCallId: parentToolCallId,
       queued: queued,
       droppedSize: droppedSize,
+      startedAt: startedAt,
       content: merged == null
           ? [...content, block]
           : [...content.sublist(0, content.length - 1), merged],
@@ -261,6 +268,7 @@ final class AcpMessageEntry extends AcpTimelineEntry {
           parentToolCallId == other.parentToolCallId &&
           queued == other.queued &&
           droppedSize == other.droppedSize &&
+          startedAt == other.startedAt &&
           const ListEquality<AcpContentBlock>().equals(content, other.content);
 
   @override
@@ -271,6 +279,7 @@ final class AcpMessageEntry extends AcpTimelineEntry {
     parentToolCallId,
     queued,
     droppedSize,
+    startedAt,
     const ListEquality<AcpContentBlock>().hash(content),
   );
 }
@@ -684,18 +693,26 @@ final class AcpTimeline {
   /// unmodifiable list.
   AcpTimeline({
     List<AcpTimelineEntry> entries = const <AcpTimelineEntry>[],
+    Iterable<AcpMessageEntry> queuedPrompts = const [],
     this.overflowed = false,
     this.source,
-  }) : entries = List<AcpTimelineEntry>.unmodifiable(entries);
+    this.cursors = const AcpSessionCursors.empty(),
+  }) : entries = List<AcpTimelineEntry>.unmodifiable(entries),
+       queuedPrompts = List.unmodifiable(queuedPrompts);
 
   /// Creates the shared empty timeline.
   const AcpTimeline.empty()
     : entries = const <AcpTimelineEntry>[],
+      queuedPrompts = const [],
       overflowed = false,
-      source = null;
+      source = null,
+      cursors = const AcpSessionCursors.empty();
 
-  /// Ordered timeline entries.
+  /// Conversation history in delivery order.
   final List<AcpTimelineEntry> entries;
+
+  /// Local prompts waiting for dispatch or steering acknowledgement, in FIFO order.
+  final List<AcpMessageEntry> queuedPrompts;
 
   /// Whether bounded-memory limits ever dropped or truncated content for this
   /// session. Once set, this stays `true` for the life of the session: the
@@ -709,23 +726,37 @@ final class AcpTimeline {
   /// its entries afresh. Not part of equality.
   final Object? source;
 
+  /// The root session's cursors, anchored to [entries]. A replay that
+  /// rebuilds the timeline rebuilds them too.
+  final AcpSessionCursors cursors;
+
   /// Whether the timeline currently holds no entries.
-  bool get isEmpty => entries.isEmpty;
+  bool get isEmpty => entries.isEmpty && queuedPrompts.isEmpty;
 
   /// Number of entries.
-  int get length => entries.length;
+  int get length => entries.length + queuedPrompts.length;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is AcpTimeline &&
           overflowed == other.overflowed &&
-          const ListEquality<AcpTimelineEntry>().equals(entries, other.entries);
+          cursors == other.cursors &&
+          const ListEquality<AcpTimelineEntry>().equals(
+            entries,
+            other.entries,
+          ) &&
+          const ListEquality<AcpMessageEntry>().equals(
+            queuedPrompts,
+            other.queuedPrompts,
+          );
 
   @override
   int get hashCode => Object.hash(
     overflowed,
+    cursors,
     const ListEquality<AcpTimelineEntry>().hash(entries),
+    const ListEquality<AcpMessageEntry>().hash(queuedPrompts),
   );
 }
 
@@ -866,6 +897,7 @@ int _approximateToolContentBytes(AcpToolContent content) =>
             _utf8ByteLength(oldText ?? '') +
             _utf8ByteLength(newText),
       AcpToolTerminal(:final terminalId) => terminalId.length + 16,
+      AcpToolSessionReference(:final sessionId) => sessionId.length + 16,
       AcpUnknownToolContent(:final raw) => _approximateJsonBytes(raw),
     };
 
@@ -964,6 +996,61 @@ AcpContentBlock _truncatedContentBlock(AcpContentBlock block, int maxBytes) {
   return const AcpTextContent('[content omitted to stay within memory limits]');
 }
 
+/// Matches an echoed prompt against the original blocks, even if the transcript
+/// clipped the display copy or agent output separates two chunks.
+final class _PromptEcho {
+  _PromptEcho(this.blocks)
+    : bytes = blocks.fold<int>(
+        0,
+        (total, block) => total + approximateContentBlockBytes(block),
+      );
+
+  _PromptEcho._copy(_PromptEcho other)
+    : blocks = other.blocks,
+      bytes = other.bytes,
+      index = other.index,
+      textOffset = other.textOffset,
+      remoteId = other.remoteId;
+
+  final List<AcpContentBlock> blocks;
+  final int bytes;
+  int index = 0;
+  int textOffset = 0;
+  String? remoteId;
+
+  bool get complete => index == blocks.length;
+
+  _PromptEcho? advance(AcpContentBlock chunk, String? id) {
+    if (complete || (remoteId != null && id != null && remoteId != id)) {
+      return null;
+    }
+    final block = blocks[index];
+    if (block is AcpTextContent && chunk is AcpTextContent) {
+      if ((chunk.text.isEmpty && block.text.isNotEmpty) ||
+          !block.text.startsWith(chunk.text, textOffset)) {
+        return null;
+      }
+    } else if (!const DeepCollectionEquality().equals(
+      block.toJson(),
+      chunk.toJson(),
+    )) {
+      return null;
+    }
+    return _PromptEcho._copy(this)..consume(chunk, id);
+  }
+
+  void consume(AcpContentBlock chunk, String? id) {
+    remoteId ??= id;
+    final block = blocks[index];
+    if (block is AcpTextContent && chunk is AcpTextContent) {
+      textOffset += chunk.text.length;
+      if (textOffset < block.text.length) return;
+    }
+    textOffset = 0;
+    index++;
+  }
+}
+
 /// Incrementally builds an [AcpTimeline] from streamed ACP session updates.
 ///
 /// The builder groups user/agent/thought content chunks by message identifier
@@ -991,6 +1078,7 @@ class AcpTimelineBuilder {
   final Map<String, AcpToolCallEntry> _toolCallDefaults;
   final DateTime Function() _clock;
   final bool _recordTimestamps;
+  final _queuedPrompts = <String, AcpMessageEntry>{};
   int _nextOrder = 0;
   final _openMessages = <String?, ({int index, int order, bool plain})>{};
   int? _lastChunkOrder;
@@ -1000,8 +1088,14 @@ class AcpTimelineBuilder {
   bool _overflowed = false;
   int _nextLocalUserMessageId = 0;
   String? _pendingLocalUserMessageId;
+  // A steer may be echoed after more output from the original turn.
+  final _promptEchoes = <String, _PromptEcho>{};
+  // Several local prompts may share the chunks received so far. Their
+  // speculative positions share the original content until one wins.
+  final _ambiguousEchoes = <String, _PromptEcho>{};
   bool _suppressingUserEcho = false;
   String? _suppressedUserEchoMessageId;
+  final _cursors = AcpSessionCursorTracker();
 
   /// Whether any transcript entries have been collected.
   bool get isEmpty => _entries.isEmpty;
@@ -1019,18 +1113,25 @@ class AcpTimelineBuilder {
     final entry = _boundedMessageEntry(
       AcpMessageEntry(
         role: AcpMessageRole.user,
-        order: _nextOrder++,
+        order: queued ? -1 : _nextOrder++,
         messageId: messageId,
         queued: queued,
+        // A prompt this client sends is always live.
+        startedAt: _clock(),
         content: content,
       ),
     );
-    _totalBytes += approximateTimelineEntryBytes(entry);
-    _entries.add(entry);
-    _openMessages.remove(null);
-    if (!queued) {
+    if (queued) {
+      _queuedPrompts[messageId] = entry;
+    } else {
+      _totalBytes += approximateTimelineEntryBytes(entry);
+      _entries.add(entry);
+      _openMessages.remove(null);
       _clearPendingUserEcho();
       _pendingLocalUserMessageId = messageId;
+      _promptEchoes.clear();
+      _ambiguousEchoes.clear();
+      _rememberPromptEcho(messageId, content);
     }
     _enforceLimits();
     return messageId;
@@ -1040,29 +1141,70 @@ class AcpTimelineBuilder {
   ///
   /// This is a turn boundary: a late unlabelled chunk from the previous turn
   /// may have reopened a message, and the new turn must not append to it.
-  AcpTimeline markLocalUserPromptDispatched(String messageId) {
+  AcpTimeline markLocalUserPromptDispatched(
+    String messageId,
+    List<AcpContentBlock> content,
+  ) {
     _clearPendingUserEcho();
+    _promptEchoes.clear();
+    _ambiguousEchoes.clear();
+    _rememberPromptEcho(messageId, content);
     _pendingLocalUserMessageId = messageId;
+    return markLocalUserPromptSent(messageId);
+  }
+
+  /// Ends the root conversation's open message at a prompt's response.
+  ///
+  /// An agent can start a turn on its own later, for example to answer an
+  /// event from background work. Its chunks may carry no message id, and must
+  /// start a new message rather than extend the finished reply.
+  AcpTimeline closeOpenMessage() {
     _openMessages.remove(null);
-    final index = _entries.indexWhere(
-      (entry) =>
-          entry is AcpMessageEntry &&
-          entry.messageId == messageId &&
-          entry.role == AcpMessageRole.user,
+    return snapshot();
+  }
+
+  /// Allows the provider to echo a steer between chunks of the active reply.
+  void expectSteerEcho(String messageId, List<AcpContentBlock> content) =>
+      _rememberPromptEcho(messageId, content);
+
+  void _rememberPromptEcho(String messageId, List<AcpContentBlock> content) {
+    final echo = _PromptEcho(content);
+    var bytes = _promptEchoes.values.fold(
+      echo.bytes,
+      (n, item) => n + item.bytes,
     );
-    if (index >= 0) {
-      final entry = _entries[index] as AcpMessageEntry;
-      _replaceEntry(
-        index,
-        AcpMessageEntry(
-          role: entry.role,
-          order: entry.order,
-          messageId: entry.messageId,
-          parentToolCallId: entry.parentToolCallId,
-          droppedSize: entry.droppedSize,
-          content: entry.content,
-        ),
+    // An adapter may never echo. Bound matches to the same byte budget as
+    // the transcript, allowing one oversized prompt to match its own echo.
+    while (_promptEchoes.isNotEmpty && bytes > _limits.maxTotalBytes) {
+      final oldest = _promptEchoes.keys.first;
+      bytes -= _promptEchoes[oldest]!.bytes;
+      forgetSteerEcho(oldest);
+    }
+    _promptEchoes[messageId] = echo;
+  }
+
+  /// Stops matching echoes once the provider declines a steer.
+  void forgetSteerEcho(String messageId) {
+    _promptEchoes.remove(messageId);
+    _ambiguousEchoes.remove(messageId);
+  }
+
+  /// Places a waiting prompt after the output received before its delivery.
+  AcpTimeline markLocalUserPromptSent(String messageId) {
+    final queued = _queuedPrompts.remove(messageId);
+    if (queued != null) {
+      final sent = AcpMessageEntry(
+        role: queued.role,
+        order: _nextOrder++,
+        messageId: messageId,
+        droppedSize: queued.droppedSize,
+        startedAt: queued.startedAt,
+        content: queued.content,
       );
+      _entries.add(sent);
+      _totalBytes += approximateTimelineEntryBytes(sent);
+      _openMessages.remove(null);
+      _enforceLimits();
     }
     return snapshot();
   }
@@ -1070,6 +1212,7 @@ class AcpTimelineBuilder {
   /// Removes the optimistic prompt identified by [messageId] after submission
   /// fails, preserving any unrelated streamed entries.
   AcpTimeline removeLocalUserPrompt(String messageId) {
+    _queuedPrompts.remove(messageId);
     final index = _entries.indexWhere(
       (entry) =>
           entry is AcpMessageEntry &&
@@ -1080,6 +1223,7 @@ class AcpTimelineBuilder {
       _totalBytes -= approximateTimelineEntryBytes(_entries.removeAt(index));
       _rebuildIndexes();
     }
+    forgetSteerEcho(messageId);
     if (_pendingLocalUserMessageId == messageId) {
       _clearPendingUserEcho();
     }
@@ -1102,7 +1246,11 @@ class AcpTimelineBuilder {
   }) {
     switch (update) {
       case AcpContentChunkUpdate():
-        _applyContentChunk(update, childSessionId);
+        _applyContentChunk(
+          update,
+          childSessionId,
+          live: recordTimestamps ?? _recordTimestamps,
+        );
         _enforceLimits();
         return createSnapshot ? snapshot() : null;
       case AcpToolCallUpdate():
@@ -1137,6 +1285,11 @@ class AcpTimelineBuilder {
         );
         _enforceLimits();
         return createSnapshot ? snapshot() : null;
+      // Cursors belong to the session that announced them; a child's ids
+      // mean nothing on the root timeline.
+      case final AcpCursorUpdate cursor when childSessionId == null:
+        if (!_cursors.apply(cursor)) return null;
+        return createSnapshot ? snapshot() : null;
       case AcpNoticeUpdate():
       // Session-scoped updates are normalized on the session state, not here.
       case AcpPlanUpdate():
@@ -1146,6 +1299,8 @@ class AcpTimelineBuilder {
       case AcpConfigOptionsUpdate():
       case AcpSessionInfoUpdate():
       case AcpUsageUpdate():
+      case AcpPromptSuggestionsUpdate():
+      case AcpCursorUpdate():
       case AcpUnknownSessionUpdate():
         return null;
     }
@@ -1253,8 +1408,13 @@ class AcpTimelineBuilder {
   }
 
   /// Returns an immutable snapshot of the current timeline.
-  AcpTimeline snapshot() =>
-      AcpTimeline(entries: _entries, overflowed: _overflowed, source: _source);
+  AcpTimeline snapshot() => AcpTimeline(
+    entries: _entries,
+    queuedPrompts: _queuedPrompts.values,
+    overflowed: _overflowed,
+    source: _source,
+    cursors: _cursors.snapshot(),
+  );
 
   /// Carries unsent local prompts into a replacement history after a reload.
   /// Their identifiers remain valid for dispatch and failed-send rollback.
@@ -1266,24 +1426,10 @@ class AcpTimelineBuilder {
       _nextLocalUserMessageId,
       previous._nextLocalUserMessageId,
     );
-    for (final entry in previous._entries.whereType<AcpMessageEntry>()) {
-      if (!entry.isLocalPrompt ||
-          !pendingMessageIds.contains(entry.messageId)) {
-        continue;
-      }
-      final queued = AcpMessageEntry(
-        role: entry.role,
-        order: _nextOrder++,
-        messageId: entry.messageId,
-        queued: true,
-        droppedSize: entry.droppedSize,
-        content: entry.content,
-      );
-      _entries.add(queued);
-      _totalBytes += approximateTimelineEntryBytes(queued);
+    for (final id in pendingMessageIds) {
+      final queued = previous._queuedPrompts[id];
+      if (queued != null) _queuedPrompts[id] = queued;
     }
-    _openMessages.remove(null);
-    _enforceLimits();
   }
 
   /// Restores outstanding permission tools absent from loaded history.
@@ -1332,7 +1478,11 @@ class AcpTimelineBuilder {
     );
   }
 
-  void _applyContentChunk(AcpContentChunkUpdate update, String? child) {
+  void _applyContentChunk(
+    AcpContentChunkUpdate update,
+    String? child, {
+    required bool live,
+  }) {
     final role = _roleFor(update.kind);
     if (role == null) return;
     final messageId = update.messageId;
@@ -1340,6 +1490,11 @@ class AcpTimelineBuilder {
         ? _claudeParentToolUseId(update.meta)
         : acpChildGroup(child);
     final block = update.content;
+    if (parentToolCallId == null &&
+        role == AcpMessageRole.user &&
+        _consumePromptEcho(block, messageId)) {
+      return;
+    }
     if (child == null &&
         role == AcpMessageRole.user &&
         _shouldSuppressUserEcho(messageId)) {
@@ -1388,16 +1543,22 @@ class AcpTimelineBuilder {
     }
 
     // Otherwise reuse the most recent same-role entry that shares a non-null
-    // message ID, even if other entries have been appended since.
+    // message ID. Root replies can reuse an ID across a delivered steer,
+    // but a Claude subagent continuation may omit its original parent.
     if (messageId != null) {
+      var crossedLocalPrompt = false;
       for (var i = _entries.length - 1; i >= 0; i--) {
         final entry = _entries[i];
+        if (entry is AcpMessageEntry && entry.isLocalPrompt) {
+          crossedLocalPrompt = true;
+        }
         if (entry is AcpMessageEntry &&
             entry.role == role &&
             entry.messageId == messageId &&
             (entry.parentToolCallId == parentToolCallId ||
                 (parentToolCallId == null &&
                     acpChildSessionId(entry.parentToolCallId) == null))) {
+          if (crossedLocalPrompt && entry.parentToolCallId == null) break;
           _replaceEntry(i, entry.appendContent(block));
           _rememberOpenTail(child, i, update);
           return;
@@ -1411,6 +1572,7 @@ class AcpTimelineBuilder {
         order: _nextOrder++,
         messageId: messageId,
         parentToolCallId: parentToolCallId,
+        startedAt: live ? _clock() : null,
         content: [block],
       ),
     );
@@ -1774,6 +1936,7 @@ class AcpTimelineBuilder {
       droppedSize:
           entry.droppedSize +
           math.max(0, acpContentSize(entry.content) - acpContentSize(content)),
+      startedAt: entry.startedAt,
       content: content,
     );
   }
@@ -2030,7 +2193,7 @@ class AcpTimelineBuilder {
   }
 
   static int _toolContentRank(AcpToolContent content) => switch (content) {
-    AcpToolTerminal() => 0,
+    AcpToolTerminal() || AcpToolSessionReference() => 0,
     AcpToolDiff() => 1,
     AcpToolContentBlock() => 2,
     AcpUnknownToolContent() => 3,
@@ -2043,6 +2206,9 @@ class AcpTimelineBuilder {
     while (_entries.length > _limits.maxEntries ||
         (_totalBytes > _limits.maxTotalBytes && _entries.length > 1)) {
       final dropped = _entries.removeAt(0);
+      if (dropped is AcpMessageEntry) {
+        if (dropped.messageId case final id?) forgetSteerEcho(id);
+      }
       _totalBytes -= approximateTimelineEntryBytes(dropped);
       _overflowed = true;
       droppedThisCall = true;
@@ -2081,6 +2247,64 @@ class AcpTimelineBuilder {
     }
   }
 
+  bool _consumePromptEcho(AcpContentBlock chunk, String? remoteId) {
+    if (_promptEchoes.isEmpty) return false;
+    if (_ambiguousEchoes.isNotEmpty) {
+      final continued = _matchingEchoes(_ambiguousEchoes, chunk, remoteId);
+      if (continued.isNotEmpty) {
+        _recordEchoMatches(continued);
+        return true;
+      }
+      // This chunk starts another message. Prefer the previous candidate
+      // that had reached the end of its prompt or content block.
+      final previous = _ambiguousEchoes.entries;
+      _commitEcho(
+        previous.firstWhere(
+          (entry) => entry.value.complete,
+          orElse: () => previous.firstWhere(
+            (entry) => entry.value.textOffset == 0,
+            orElse: () => previous.first,
+          ),
+        ),
+      );
+    }
+    final fresh = _matchingEchoes(_promptEchoes, chunk, remoteId);
+    if (fresh.isEmpty) return false;
+    _recordEchoMatches(fresh);
+    return true;
+  }
+
+  Map<String, _PromptEcho> _matchingEchoes(
+    Map<String, _PromptEcho> candidates,
+    AcpContentBlock chunk,
+    String? remoteId,
+  ) => {
+    for (final MapEntry(:key, :value) in candidates.entries)
+      key: ?value.advance(chunk, remoteId),
+  };
+
+  void _recordEchoMatches(Map<String, _PromptEcho> matches) {
+    if (matches.length == 1 || matches.values.every((echo) => echo.complete)) {
+      _commitEcho(matches.entries.first);
+    } else {
+      _ambiguousEchoes
+        ..clear()
+        ..addAll(matches);
+    }
+  }
+
+  void _commitEcho(MapEntry<String, _PromptEcho> match) {
+    _ambiguousEchoes.clear();
+    if (match.value.complete) {
+      _promptEchoes.remove(match.key);
+    } else {
+      _promptEchoes[match.key] = match.value;
+    }
+    if (match.key == _pendingLocalUserMessageId) {
+      _shouldSuppressUserEcho(match.value.remoteId);
+    }
+  }
+
   bool _shouldSuppressUserEcho(String? remoteMessageId) {
     if (_pendingLocalUserMessageId == null) {
       return false;
@@ -2098,6 +2322,9 @@ class AcpTimelineBuilder {
   }
 
   void _clearPendingUserEcho() {
+    if (!_ambiguousEchoes.containsKey(_pendingLocalUserMessageId)) {
+      _promptEchoes.remove(_pendingLocalUserMessageId);
+    }
     _pendingLocalUserMessageId = null;
     _suppressingUserEcho = false;
     _suppressedUserEchoMessageId = null;

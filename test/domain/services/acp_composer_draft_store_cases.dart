@@ -813,6 +813,137 @@ void registerDomainServicesAcpComposerDraftStoreTests() {
         );
       });
 
+      group('a draft typed while its session was set up', () {
+        const setup = AcpComposerDraftIdentity(
+          hostId: 1,
+          providerId: 'builtin:copilot-cli',
+          acpSessionId: 'pending-bridge:bridge-1',
+        );
+
+        test('follows the session to its id after its chat closed', () async {
+          final draftStore = store();
+          await draftStore.save(
+            setup,
+            AcpComposerDraftSnapshot(text: 'typed during setup'),
+          );
+
+          await draftStore.follow(setup, _identity);
+          await draftStore.pruneExpired();
+
+          expect(
+            (await store().open(_identity)).draft.text,
+            'typed during setup',
+          );
+          expect((await store().open(setup)).draft.isEmpty, isTrue);
+        });
+
+        test('waits for a read in flight, and brings text typed '
+            'meanwhile', () async {
+          await store().save(setup, AcpComposerDraftSnapshot(text: 'saved'));
+          final gate = settings.readGate = Completer<void>();
+          final draftStore = store();
+          unawaited(draftStore.open(setup));
+          draftStore.appendWhenOpened(
+            setup,
+            AcpComposerDraftSnapshot(text: 'typed'),
+          );
+
+          final following = draftStore.follow(setup, _identity);
+          gate.complete();
+          await following;
+
+          expect(draftStore.peek(_identity)!.draft.text, 'saved\n\ntyped');
+          expect(draftStore.peek(setup)!.draft.isEmpty, isTrue);
+        });
+
+        test('keeps a draft already typed under the id first', () async {
+          final draftStore = store();
+          await draftStore.save(setup, AcpComposerDraftSnapshot(text: 'old'));
+          draftStore.remember(_identity, AcpComposerDraftSnapshot(text: 'new'));
+
+          await draftStore.follow(setup, _identity);
+
+          expect(draftStore.peek(_identity)!.draft.text, 'new\n\nold');
+        });
+
+        test('is read back after other chats pushed it out of memory, and '
+            'keeps a saved draft under the id first', () async {
+          final draftStore = store(maxRememberedDrafts: 1);
+          await draftStore.save(
+            _identity,
+            AcpComposerDraftSnapshot(text: 'saved under the id'),
+          );
+          await draftStore.save(
+            setup,
+            AcpComposerDraftSnapshot(text: 'typed during setup'),
+          );
+          await draftStore.save(
+            _otherIdentity,
+            AcpComposerDraftSnapshot(text: 'another chat'),
+          );
+          expect(draftStore.peek(setup), isNull);
+          expect(draftStore.peek(_identity), isNull);
+
+          await draftStore.follow(setup, _identity);
+          await draftStore.pruneExpired();
+
+          expect(
+            (await store().open(_identity)).draft.text,
+            'saved under the id\n\ntyped during setup',
+          );
+          expect((await store().open(setup)).draft.isEmpty, isTrue);
+        });
+
+        test('moves twice in order when a retried setup then gets its '
+            'id', () async {
+          const failed = AcpComposerDraftIdentity(
+            hostId: 1,
+            providerId: 'builtin:copilot-cli',
+            acpSessionId: 'pending-bridge:bridge-0',
+          );
+          await store().save(
+            failed,
+            AcpComposerDraftSnapshot(text: 'typed before the retry'),
+          );
+          final gate = settings.readGate = Completer<void>();
+          final draftStore = store();
+
+          final first = draftStore.follow(failed, setup);
+          final second = draftStore.follow(setup, _identity);
+          gate.complete();
+          await Future.wait([first, second]);
+          await draftStore.pruneExpired();
+
+          expect(
+            (await store().open(_identity)).draft.text,
+            'typed before the retry',
+          );
+          expect((await store().open(setup)).draft.isEmpty, isTrue);
+          expect((await store().open(failed)).draft.isEmpty, isTrue);
+        });
+
+        test('stays put when the draft under the id could not be '
+            'read', () async {
+          await store().save(
+            _identity,
+            AcpComposerDraftSnapshot(text: 'unread'),
+          );
+          final draftStore = store();
+          await draftStore.save(
+            setup,
+            AcpComposerDraftSnapshot(text: 'typed during setup'),
+          );
+          settings.readError = StateError('disk busy');
+
+          await draftStore.follow(setup, _identity);
+          settings.readError = null;
+          await draftStore.pruneExpired();
+
+          expect((await store().open(_identity)).draft.text, 'unread');
+          expect((await store().open(setup)).draft.text, 'typed during setup');
+        });
+      });
+
       test('moving an unreadable draft to a new session id leaves its rows '
           'alone and keeps typed text in memory', () async {
         await store().save(

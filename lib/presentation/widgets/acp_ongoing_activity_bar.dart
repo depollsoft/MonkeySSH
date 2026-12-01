@@ -3,16 +3,29 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_ongoing_activity.dart';
+import '../models/acp_timeline.dart';
+import 'acp_subagent_controls.dart';
+import 'acp_subagent_row.dart';
+import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 
 /// Thumb-reachable overview of the work still visible to this ACP client.
 class AcpOngoingActivityBar extends StatefulWidget {
   /// Creates a disclosure above the composer.
   const AcpOngoingActivityBar({
     required this.items,
+    required this.agents,
+    required this.onOpenAgent,
     required this.onSelect,
     required this.maxDetailHeight,
+    this.onStop,
     super.key,
   });
+
+  /// Retained child conversations, including finished work.
+  final List<AcpSubagentTranscriptEntry> agents;
+
+  /// Opens the same child window as its parent transcript row.
+  final ValueChanged<AcpSubagentTranscriptEntry> onOpenAgent;
 
   /// Current activities, with decisions first and checklists last.
   final List<AcpOngoingItem> items;
@@ -22,6 +35,9 @@ class AcpOngoingActivityBar extends StatefulWidget {
 
   /// Available vertical space for the scrollable list.
   final double maxDetailHeight;
+
+  /// Stops the subagent with this child session ID; null hides Stop.
+  final ValueChanged<String>? onStop;
 
   @override
   State<AcpOngoingActivityBar> createState() => _AcpOngoingActivityBarState();
@@ -33,25 +49,45 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
   @override
   void didUpdateWidget(AcpOngoingActivityBar oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.items.isEmpty) _expanded = false;
+    if (widget.items.isEmpty && widget.agents.isEmpty) _expanded = false;
   }
 
   @override
   Widget build(BuildContext context) {
     final items = widget.items;
-    if (items.isEmpty) return const SizedBox.shrink();
+    final agents = widget.agents;
+    if (items.isEmpty && agents.isEmpty) return const SizedBox.shrink();
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final secondary = legibleColor(
       Color.lerp(colors.onSurface, colors.surfaceContainerLow, .32)!,
       background: colors.surfaceContainerLow,
     );
-    final first = items.first;
-    final needsInput = first.phase == AcpActivityPhase.needsInput;
-    final summary = acpActivitySummary(items);
+    final first = items.firstOrNull;
+    final needsInput = first?.phase == AcpActivityPhase.needsInput;
+    final summary = [
+      if (agents.isNotEmpty)
+        '${agents.length} ${agents.length == 1 ? 'subagent' : 'subagents'}',
+      if (items.isNotEmpty)
+        acpActivitySummary(items, nameSingleAgent: agents.isEmpty),
+    ].join(' · ');
+    // Each listed agent already opens its window. Keep other work, including
+    // tools running inside a child and activities whose history was trimmed.
+    final activities = items
+        .where((item) => item.kind != AcpActivityKind.subagent)
+        .toList();
+    final firstAgent = activities
+        .takeWhile((item) => item.phase == AcpActivityPhase.needsInput)
+        .length;
     return Material(
       color: colors.surfaceContainerLow,
-      shape: Border(top: BorderSide(color: colors.outlineVariant)),
+      // A rounded card the width of the composer surface below it, instead of
+      // a full-bleed slab against the composer's rounded outline.
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+        side: BorderSide(color: colors.outlineVariant),
+      ),
+      clipBehavior: Clip.antiAlias,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -63,21 +99,27 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
               child: ConstrainedBox(
                 constraints: const BoxConstraints(minHeight: 48),
                 child: Padding(
+                  // The transcript cards' columns: icon, text and chevron
+                  // line up with every card above the bar.
                   padding: const EdgeInsets.symmetric(
-                    horizontal: FluttyTheme.spacingMd,
+                    horizontal: AcpCardMetrics.inset,
                   ),
                   child: Row(
                     children: [
-                      Icon(
-                        needsInput
-                            ? Icons.pending_actions_outlined
-                            : first.phase == AcpActivityPhase.plan
-                            ? Icons.checklist_rounded
-                            : Icons.graphic_eq_rounded,
-                        size: 18,
-                        color: needsInput ? colors.error : colors.primary,
+                      AcpCardLeading(
+                        child: Icon(
+                          needsInput
+                              ? Icons.pending_actions_outlined
+                              : agents.isNotEmpty
+                              ? Icons.account_tree_outlined
+                              : first?.phase == AcpActivityPhase.plan
+                              ? Icons.checklist_rounded
+                              : Icons.graphic_eq_rounded,
+                          size: AcpCardMetrics.leadingExtent,
+                          color: needsInput ? colors.error : colors.primary,
+                        ),
                       ),
-                      const SizedBox(width: 10),
+                      const SizedBox(width: AcpCardMetrics.leadingGap),
                       Expanded(
                         child: Text(
                           summary,
@@ -88,12 +130,10 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                           ),
                         ),
                       ),
-                      const SizedBox(width: 8),
+                      const SizedBox(width: FluttyTheme.spacingSm),
                       Icon(
-                        _expanded
-                            ? Icons.keyboard_arrow_down
-                            : Icons.keyboard_arrow_up,
-                        size: 20,
+                        _expanded ? Icons.expand_more : Icons.expand_less,
+                        size: AcpCardMetrics.disclosureSize,
                         color: colors.onSurfaceVariant,
                       ),
                     ],
@@ -109,15 +149,37 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                 primary: false,
                 shrinkWrap: true,
                 padding: EdgeInsets.zero,
-                itemCount: items.length,
+                itemCount: activities.length + agents.length,
                 itemBuilder: (context, index) {
-                  final item = items[index];
+                  if (index >= firstAgent &&
+                      index < firstAgent + agents.length) {
+                    final agent = agents[index - firstAgent];
+                    // The bar's Stop reaches a listed agent's row the same
+                    // way the transcript's does.
+                    return AcpSubagentActions(
+                      onStop: widget.onStop,
+                      onOpen: AcpSubagentActions.maybeOf(context)?.onOpen,
+                      child: AcpSubagentRow(
+                        agent: agent,
+                        onTap: () {
+                          setState(() => _expanded = false);
+                          widget.onOpenAgent(agent);
+                        },
+                      ),
+                    );
+                  }
+                  final item =
+                      activities[index < firstAgent
+                          ? index
+                          : index - agents.length];
                   final icon = switch (item.kind) {
                     AcpActivityKind.subagent => Icons.account_tree_outlined,
                     AcpActivityKind.terminal => Icons.terminal,
                     AcpActivityKind.tool => Icons.build_outlined,
                     AcpActivityKind.decision => Icons.front_hand_outlined,
                     AcpActivityKind.checklist => Icons.checklist_rounded,
+                    AcpActivityKind.background => Icons.terminal,
+                    AcpActivityKind.watch => Icons.visibility_outlined,
                   };
                   return InkWell(
                     onTap: () {
@@ -125,16 +187,20 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                       widget.onSelect(item.target);
                     },
                     child: Padding(
-                      padding: const EdgeInsetsDirectional.fromSTEB(
-                        24,
-                        8,
-                        16,
-                        8,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: AcpCardMetrics.inset,
+                        vertical: 8,
                       ),
                       child: Row(
                         children: [
-                          Icon(icon, size: 17, color: colors.onSurfaceVariant),
-                          const SizedBox(width: 12),
+                          AcpCardLeading(
+                            child: Icon(
+                              icon,
+                              size: AcpCardMetrics.leadingExtent,
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(width: AcpCardMetrics.leadingGap),
                           Expanded(
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
@@ -143,7 +209,7 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                                   item.title,
                                   maxLines: 2,
                                   overflow: TextOverflow.ellipsis,
-                                  style: item.kind == AcpActivityKind.terminal
+                                  style: item.titleIsCommand
                                       ? FluttyTheme.monoStyle.copyWith(
                                           fontSize: 13,
                                           color: colors.onSurface,
@@ -156,7 +222,9 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                                 Text(
                                   item.kind == AcpActivityKind.checklist
                                       ? 'Plan · ${item.detail}'
-                                      : item.detail,
+                                      : _detailWithEnd(context, item),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
                                   style: theme.textTheme.bodySmall?.copyWith(
                                     color: secondary,
                                   ),
@@ -164,9 +232,19 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                               ],
                             ),
                           ),
+                          const SizedBox(width: FluttyTheme.spacingSm),
+                          if ((item.sessionId, widget.onStop) case (
+                            final child?,
+                            final onStop?,
+                          ))
+                            AcpSubagentStopButton(
+                              name: item.title,
+                              stop: item.stop,
+                              onStop: () => onStop(child),
+                            ),
                           Icon(
                             Icons.chevron_right,
-                            size: 16,
+                            size: AcpCardMetrics.disclosureSize,
                             color: colors.onSurfaceVariant,
                           ),
                         ],
@@ -180,4 +258,13 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
       ),
     );
   }
+}
+
+/// Appends the latest time an activity with no reported end can still run.
+String _detailWithEnd(BuildContext context, AcpOngoingItem item) {
+  final until = item.until;
+  if (until == null) return item.detail;
+  final time = MaterialLocalizations.of(context)
+      .formatTimeOfDay(TimeOfDay.fromDateTime(until.toLocal()));
+  return '${item.detail} · Ends by $time';
 }

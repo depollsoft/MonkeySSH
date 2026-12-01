@@ -308,6 +308,7 @@ class MonkeyMuxService implements RemoteMultiplexerService {
       seconds: 10,
     ),
     @visibleForTesting Duration? controlResponseTimeout,
+    @visibleForTesting Duration? lowPriorityControlResponseTimeout,
     @visibleForTesting
     Duration clientVisibilityRetryDelay = const Duration(seconds: 2),
     bool Function() isAppBackgrounded = _appIsBackgrounded,
@@ -315,6 +316,7 @@ class MonkeyMuxService implements RemoteMultiplexerService {
        _agentSessionMetadataPeriodicRefreshInterval =
            agentSessionMetadataPeriodicRefreshInterval,
        _controlResponseTimeout = controlResponseTimeout,
+       _lowPriorityControlResponseTimeout = lowPriorityControlResponseTimeout,
        _clientVisibilityRetryDelay = clientVisibilityRetryDelay,
        _isAppBackgrounded = isAppBackgrounded;
 
@@ -327,6 +329,11 @@ class MonkeyMuxService implements RemoteMultiplexerService {
   /// Overrides the per-command control-response timeout in tests. When null,
   /// production timeouts based on the command type are used.
   final Duration? _controlResponseTimeout;
+
+  /// Overrides [_controlResponseTimeout] for low-priority commands in tests,
+  /// so a test can time out a probe without racing the deadline of the
+  /// normal-priority requests it answers.
+  final Duration? _lowPriorityControlResponseTimeout;
 
   /// How long a failed client_visibility send waits before it is retried.
   final Duration _clientVisibilityRetryDelay;
@@ -596,6 +603,8 @@ class MonkeyMuxService implements RemoteMultiplexerService {
           ..cancelAgentMetadataPeriodicRefresh();
       },
       controlResponseTimeoutOverride: _controlResponseTimeout,
+      lowPriorityControlResponseTimeoutOverride:
+          _lowPriorityControlResponseTimeout,
     );
     state.observer = observer;
     return observer;
@@ -745,6 +754,38 @@ class MonkeyMuxService implements RemoteMultiplexerService {
             entry.key.toString(): entry.value,
         },
     });
+  }
+
+  /// Asks the server to replay whichever window is active, as selecting it
+  /// would, without naming it.
+  ///
+  /// For a terminal that missed output (it was hidden behind a native chat).
+  /// The server resolves the window when it builds the replay, so a switch it
+  /// processed first is the window replayed, which a window id taken from the
+  /// app's possibly stale window list could undo. Returns false when the
+  /// server is older than the `replay_active_window` command.
+  Future<bool> replayActiveWindow(
+    SshSession session,
+    String sessionName, {
+    Map<int, int>? clientImageSignatures,
+  }) async {
+    if (isAppReviewDemoSession(session)) {
+      return false;
+    }
+    try {
+      await _runControlCommand(session, sessionName, {
+        'type': 'replay_active_window',
+        'clientId': session.monkeyMuxClientId,
+        if (clientImageSignatures != null && clientImageSignatures.isNotEmpty)
+          'haveImageSignatures': {
+            for (final entry in clientImageSignatures.entries)
+              entry.key.toString(): entry.value,
+          },
+      });
+    } on _MonkeyMuxControlCommandException {
+      return false;
+    }
+    return true;
   }
 
   /// Asks the server to replay specific retained Kitty image transmissions the
@@ -2121,6 +2162,7 @@ class _MonkeyMuxWindowChangeObserver {
     required this.onWindowSnapshot,
     required this.onDispose,
     this.controlResponseTimeoutOverride,
+    this.lowPriorityControlResponseTimeoutOverride,
   }) : _controller = StreamController<TmuxWindowChangeEvent>.broadcast() {
     _controller
       ..onListen = () {
@@ -2149,6 +2191,10 @@ class _MonkeyMuxWindowChangeObserver {
   /// Overrides the per-command control-response timeout in tests. When null,
   /// production timeouts based on the command type are used.
   final Duration? controlResponseTimeoutOverride;
+
+  /// Overrides [controlResponseTimeoutOverride] for low-priority commands in
+  /// tests.
+  final Duration? lowPriorityControlResponseTimeoutOverride;
   final StreamController<TmuxWindowChangeEvent> _controller;
   final _normalCommandQueue = Queue<_MonkeyMuxControlRequest>();
   final _lowCommandQueue = Queue<_MonkeyMuxControlRequest>();
@@ -2244,7 +2290,10 @@ class _MonkeyMuxWindowChangeObserver {
     // still queued never reaches the write path, so a timeout armed only when
     // the command is written would leave the caller awaiting forever.
     request.scheduleTimeout(
-      controlResponseTimeoutOverride ??
+      (priority == SshExecPriority.low
+              ? lowPriorityControlResponseTimeoutOverride
+              : null) ??
+          controlResponseTimeoutOverride ??
           _oneShotResponseTimeout(request.payload),
       () => _handleRequestTimeout(request),
     );

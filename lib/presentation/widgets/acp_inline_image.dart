@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../domain/models/acp_attachment.dart';
 import '../models/acp_timeline.dart';
+import 'scroll_anchoring_sliver_list.dart';
 
 /// Maximum number of decoded bytes [AcpInlineImage] will accept for inline
 /// display before rejecting the input.
@@ -34,16 +35,49 @@ const int kAcpMaxImageDecodePixels = 4096 * 4096; // ~16.7 MP
 /// any decode is attempted.
 const int kAcpMaxDecodableSourcePixels = 100 * 1000 * 1000; // 100 MP
 
+/// The title the full-screen viewer shows for [image]: its label, else the
+/// file name from its URI, else "Image".
+///
+/// A literal remote path is split on `/` as written, the same way the image
+/// is read, because parsing it as a URI would percent-decode the name and
+/// throw on an escape that is not UTF-8.
+String acpImageViewerTitle(AcpImageContent image) {
+  final label = image.label?.trim();
+  if (label != null && label.isNotEmpty) {
+    return label;
+  }
+  final uri = image.uri?.trim();
+  if (uri == null || uri.isEmpty || uri.startsWith('data:')) {
+    return 'Image';
+  }
+  String? name;
+  if (uri.startsWith('/') || uri.startsWith('~')) {
+    name = uri.split('/').lastWhere((s) => s.isNotEmpty, orElse: () => '');
+  } else {
+    try {
+      final segments = Uri.parse(uri).pathSegments;
+      name = segments.lastWhere((s) => s.isNotEmpty, orElse: () => '');
+    } on FormatException {
+      name = null;
+    }
+  }
+  return name == null || name.isEmpty ? 'Image' : name;
+}
+
 const int _acpInlineImageCacheBudgetBytes = 32 * 1024 * 1024;
 const int _acpInlineDataImageWorkerThresholdChars = 64 * 1024;
+const int _acpInlineImageSizeMemoryEntries = 512;
 
 final _acpInlineImageCache = _AcpInlineImageCache();
+final _acpInlineImageSizes = _AcpInlineImageSizes();
 var _acpInlineDataImageDecodeCount = 0;
 
-/// Clears the bounded inline-image cache and data decode counter in tests.
+/// Clears the bounded inline-image cache, the remembered image sizes and the
+/// data decode counter in tests.
 @visibleForTesting
 void clearAcpInlineImageCache() {
   _acpInlineImageCache.clear();
+  _acpInlineImageSizes.clear();
   _acpInlineDataImageDecodeCount = 0;
 }
 
@@ -122,6 +156,58 @@ final class _AcpInlineImageCache {
   void clear() {
     _entries.clear();
     _retainedBytes = 0;
+  }
+}
+
+/// The intrinsic sizes of images that have loaded, so an image that mounts
+/// again (scrolled back into a transcript) takes its size before it loads.
+///
+/// Without it, the image would show a loading placeholder of another height
+/// and then resize when its bytes arrive, moving everything after it. File
+/// and network images are remembered by URI, in-memory ones by the content
+/// object. Data images keep their size in [_AcpInlineImageCache].
+final class _AcpInlineImageSizes {
+  final _byUri = <String, (int, int)>{};
+  var _byContent = Expando<(int, int)>('ACP inline image size');
+
+  (int, int)? read(AcpImageContent image) {
+    switch (image.sourceKind) {
+      case AcpImageSourceKind.bytes:
+        return _byContent[image];
+      case AcpImageSourceKind.fileUri:
+      case AcpImageSourceKind.networkUri:
+        final uri = image.uri;
+        if (uri == null) return null;
+        final size = _byUri.remove(uri);
+        if (size != null) _byUri[uri] = size;
+        return size;
+      case AcpImageSourceKind.dataUri:
+        return null;
+    }
+  }
+
+  void write(AcpImageContent image, int width, int height) {
+    switch (image.sourceKind) {
+      case AcpImageSourceKind.bytes:
+        _byContent[image] = (width, height);
+      case AcpImageSourceKind.fileUri:
+      case AcpImageSourceKind.networkUri:
+        final uri = image.uri;
+        if (uri == null) return;
+        _byUri
+          ..remove(uri)
+          ..[uri] = (width, height);
+        if (_byUri.length > _acpInlineImageSizeMemoryEntries) {
+          _byUri.remove(_byUri.keys.first);
+        }
+      case AcpImageSourceKind.dataUri:
+        break;
+    }
+  }
+
+  void clear() {
+    _byUri.clear();
+    _byContent = Expando<(int, int)>('ACP inline image size');
   }
 }
 
@@ -223,6 +309,10 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
   int? _decodeWidth;
   int? _decodeHeight;
 
+  /// The decode size of the image being loaded, when it loaded before, so the
+  /// loading placeholder takes the size the image will have.
+  (int, int)? _expectedSize;
+
   // Monotonic guard so stale async completions from a previous image or
   // resolver cannot overwrite the current one.
   int _generation = 0;
@@ -272,6 +362,24 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
       return;
     }
 
+    final remembered = _acpInlineImageSizes.read(image);
+    _expectedSize = remembered == null
+        ? null
+        : _targetDimensions(remembered.$1, remembered.$2, image);
+    final bytes = image.sourceKind == AcpImageSourceKind.bytes
+        ? image.bytes
+        : null;
+    if (remembered != null && bytes != null) {
+      // The same in-memory image passed the header checks when it loaded.
+      if (!_withinLimit(bytes.lengthInBytes)) {
+        _set(_ImageState.tooLarge);
+        return;
+      }
+      final (width, height) = _expectedSize!;
+      _set(_ImageState.ready, bytes: bytes, width: width, height: height);
+      return;
+    }
+
     var cacheKey = _imageCacheKey(image);
     if (cacheKey != null) {
       final cached = _acpInlineImageCache.read(cacheKey);
@@ -295,17 +403,17 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
       }
     }
 
-    Uint8List? bytes;
+    Uint8List? resolvedBytes;
     switch (image.sourceKind) {
       case AcpImageSourceKind.bytes:
-        bytes = image.bytes;
+        resolvedBytes = bytes;
       case AcpImageSourceKind.dataUri:
-        bytes = await _decodeDataUriBytes(
+        resolvedBytes = await _decodeDataUriBytes(
           image.dataUri ?? image.uri!,
           generation,
         );
         if (_isCurrent(generation) &&
-            bytes == null &&
+            resolvedBytes == null &&
             image.dataUri != null &&
             image.uri != null &&
             image.uri!.isNotEmpty) {
@@ -318,22 +426,22 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
             decodeWidth: image.decodeWidth,
             decodeHeight: image.decodeHeight,
           );
-          bytes = fallback.sourceKind == AcpImageSourceKind.dataUri
+          resolvedBytes = fallback.sourceKind == AcpImageSourceKind.dataUri
               ? await _decodeDataUriBytes(fallback.uri!, generation)
               : await _resolveBytes(fallback, generation);
         }
       case AcpImageSourceKind.fileUri:
       case AcpImageSourceKind.networkUri:
-        bytes = await _resolveBytes(image, generation);
+        resolvedBytes = await _resolveBytes(image, generation);
     }
-    if (!_isCurrent(generation) || bytes == null) {
+    if (!_isCurrent(generation) || resolvedBytes == null) {
       return;
     }
-    if (!_withinLimit(bytes.length)) {
+    if (!_withinLimit(resolvedBytes.length)) {
       _set(_ImageState.tooLarge);
       return;
     }
-    await _decodeAndReady(bytes, image, generation, cacheKey);
+    await _decodeAndReady(resolvedBytes, image, generation, cacheKey);
   }
 
   Future<Uint8List?> _decodeDataUriBytes(String uri, int generation) async {
@@ -417,6 +525,11 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
       case _DecodeOutcome.invalid:
         _set(_ImageState.error);
       case _DecodeOutcome.ok:
+        _acpInlineImageSizes.write(
+          image,
+          target.intrinsicWidth,
+          target.intrinsicHeight,
+        );
         if (cacheKey != null) {
           _acpInlineImageCache.write(
             cacheKey,
@@ -561,56 +674,90 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
       ),
     };
 
-    final constrained = ConstrainedBox(
-      constraints: BoxConstraints(
-        maxWidth: widget.maxWidth,
-        maxHeight: widget.maxHeight,
-      ),
-      child: widget.showFrame
-          ? ClipRRect(
-              borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-              child: _state == _ImageState.ready
-                  ? child
-                  : DecoratedBox(
-                      decoration: BoxDecoration(
-                        border: Border.all(color: scheme.outline),
-                        borderRadius: BorderRadius.circular(
-                          FluttyTheme.radiusMd,
-                        ),
-                      ),
-                      child: child,
+    final framed = widget.showFrame
+        ? ClipRRect(
+            borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+            child: _state == _ImageState.ready
+                ? child
+                : DecoratedBox(
+                    decoration: BoxDecoration(
+                      border: Border.all(color: scheme.outline),
+                      borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
                     ),
-            )
-          : child,
-    );
+                    child: child,
+                  ),
+          )
+        : child;
+    // The box takes the image's size as soon as it is known, from the
+    // header, or from an earlier load while the bytes are fetched again. An
+    // image widget is empty until its bitmap decodes, so sizing to it would
+    // collapse the box for a frame and then grow it.
+    final reserved = switch (_state) {
+      _ImageState.ready => (_decodeWidth!, _decodeHeight!),
+      _ImageState.loading => _expectedSize,
+      _ => null,
+    };
+    final constrained = reserved == null
+        ? ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: widget.maxWidth,
+              maxHeight: widget.maxHeight,
+            ),
+            child: framed,
+          )
+        : ConstrainedBox(
+            // Like the image itself: scaled down to fit, never up.
+            constraints: BoxConstraints(
+              maxWidth: math.min(widget.maxWidth, reserved.$1.toDouble()),
+              maxHeight: math.min(widget.maxHeight, reserved.$2.toDouble()),
+            ),
+            child: AspectRatio(
+              aspectRatio: reserved.$1 / reserved.$2,
+              child: framed,
+            ),
+          );
 
     final onTap = widget.onTap;
-    return Semantics(
-      label: _label,
-      image: true,
-      button: onTap != null,
-      child: onTap == null
-          ? constrained
-          : InkWell(
-              onTap: () => onTap(widget.image),
-              borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-              child: constrained,
-            ),
+    return ScrollAnchoredBox(
+      child: Semantics(
+        label: _label,
+        image: true,
+        button: onTap != null,
+        child: onTap == null
+            ? constrained
+            : InkWell(
+                onTap: () => onTap(widget.image),
+                borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+                child: constrained,
+              ),
+      ),
     );
   }
 
-  Widget _buildImage(ColorScheme scheme) => Image.memory(
-    _bytes!,
-    fit: BoxFit.contain,
-    cacheWidth: _decodeWidth,
-    cacheHeight: _decodeHeight,
-    errorBuilder: (context, error, stack) => _buildPlaceholder(
-      scheme,
-      icon: Icons.broken_image_outlined,
-      label: 'Image failed to load',
-      isError: true,
-    ),
-  );
+  Widget _buildImage(ColorScheme scheme) {
+    final generation = _generation;
+    return Image.memory(
+      _bytes!,
+      fit: BoxFit.contain,
+      cacheWidth: _decodeWidth,
+      cacheHeight: _decodeHeight,
+      errorBuilder: (context, error, stack) {
+        // The header was readable but the bitmap is not. The box is sized for
+        // the image, which can be too small for the error row, so leave the
+        // ready state and let the error placeholder take its own size.
+        _failDecodeAfterFrame(generation);
+        return const SizedBox.shrink();
+      },
+    );
+  }
+
+  void _failDecodeAfterFrame(int generation) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_isCurrent(generation) && _state == _ImageState.ready) {
+        _set(_ImageState.error);
+      }
+    });
+  }
 
   Widget _buildPlaceholder(
     ColorScheme scheme, {
@@ -622,7 +769,7 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
     final foreground = isError ? scheme.error : scheme.onSurfaceVariant;
     if (showProgress) {
       return ColoredBox(
-        color: scheme.surfaceContainerHighest,
+        color: scheme.outlineVariant,
         child: SizedBox(
           width: widget.maxWidth,
           height: 120,
@@ -639,7 +786,7 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
       );
     }
     return ColoredBox(
-      color: scheme.surfaceContainerHighest,
+      color: scheme.outlineVariant,
       child: Padding(
         padding: const EdgeInsets.symmetric(
           horizontal: FluttyTheme.spacingMd,

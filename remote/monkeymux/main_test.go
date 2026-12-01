@@ -3219,13 +3219,15 @@ func TestStreamingResponseFragmentsRenewInactivityDeadline(t *testing.T) {
 	t.Parallel()
 	client := &attachClient{}
 	client.expectTerminalResponses("@1", 1)
-	client.activityMu.Lock()
-	client.terminalResponseUntil = time.Now().Add(20 * time.Millisecond)
-	client.activityMu.Unlock()
 	largePrefix := append(
 		[]byte("\x1b]52;c;"),
 		bytes.Repeat([]byte{'A'}, terminalResponseCarryLimitBytes+1)...,
 	)
+	// Short of the renewed deadline checked below, yet long enough for a
+	// loaded -race run to route the prefix before it passes.
+	client.activityMu.Lock()
+	client.terminalResponseUntil = time.Now().Add(500 * time.Millisecond)
+	client.activityMu.Unlock()
 
 	first := client.routeInput(largePrefix)
 
@@ -4482,6 +4484,51 @@ func TestNativeWindowSelectionSuppressesTerminalReplay(t *testing.T) {
 	}
 	if got := conn.String(); got != "" {
 		t.Fatalf("suppressed native selection wrote terminal replay %q", got)
+	}
+}
+
+func TestReplayActiveWindowReplaysWithoutSwitching(t *testing.T) {
+	t.Parallel()
+	server := newMuxServer("test")
+	activeWindow := &muxWindow{
+		id:           "@2",
+		index:        1,
+		history:      []byte("active shell"),
+		lastActivity: time.Now(),
+	}
+	server.windows = []*muxWindow{
+		{id: "@1", index: 0, history: []byte("previous window"), lastActivity: time.Now()},
+		activeWindow,
+	}
+	server.activeID = "@2"
+	server.lastActiveID = "@1"
+	attach := &recordingConn{}
+	registerTestAttachClient(t, server, attach, "app", server.width, server.height)
+	waitForTestAttachWrites(t, server)
+	attach.Reset()
+
+	control := &recordingConn{}
+	server.handleControlRequest(
+		newControlClient(control),
+		controlMessage{ID: "1", Type: "replay_active_window", ClientID: "app"},
+	)
+
+	waitForRecordedOutput(
+		t,
+		attach,
+		replayPrefixForTest(activeWindow)+"active shell"+
+			replayPostHistorySuffixForTest(true),
+	)
+	waitForRecordedContains(t, control, `"type":"window_replayed"`)
+	server.mu.Lock()
+	activeID, lastActiveID := server.activeID, server.lastActiveID
+	server.mu.Unlock()
+	if activeID != "@2" || lastActiveID != "@1" {
+		t.Fatalf(
+			"after replay active = %q, last = %q; want @2, @1",
+			activeID,
+			lastActiveID,
+		)
 	}
 }
 
@@ -6427,7 +6474,7 @@ func newPausedRedrawTest(t *testing.T, command string, extra ...*muxWindow) (*mu
 	registerTestAttachClient(t, server, conn, "primary", server.width, server.height)
 	server.mu.Lock()
 	server.pauseAttachForwardingForRedrawLocked(window, 120, 40)
-	generation := window.redrawForwardingGeneration
+	generation := holdRedrawPauseLocked(window)
 	server.mu.Unlock()
 	return server, window, conn, generation
 }
@@ -6467,7 +6514,7 @@ func TestRedrawResizeBoundsLongPiTranscriptRepaint(t *testing.T) {
 	server.mu.Lock()
 	server.pauseAttachForwardingForRedrawLocked(window, 120, 40)
 	window.redrawForwardingReplay = []byte("terminal reset")
-	generation := window.redrawForwardingGeneration
+	generation := holdRedrawPauseLocked(window)
 	server.mu.Unlock()
 
 	oldLine := append(
@@ -6576,7 +6623,7 @@ func TestRedrawResizeDropsSupersededBufferedAttachOutput(t *testing.T) {
 
 	server.mu.Lock()
 	server.pauseAttachForwardingForRedrawLocked(window, 120, 41)
-	generation := window.redrawForwardingGeneration
+	generation := holdRedrawPauseLocked(window)
 	server.mu.Unlock()
 	server.handleWindowOutput("@1", []byte("\x1b[H\x1b[2Jnew settled layout"))
 
@@ -6608,7 +6655,7 @@ func TestRedrawResizePreservesBufferedTerminalQueries(t *testing.T) {
 
 	server.mu.Lock()
 	server.pauseAttachForwardingForRedrawLocked(window, 120, 41)
-	generation := window.redrawForwardingGeneration
+	generation := holdRedrawPauseLocked(window)
 	buffered := string(window.redrawForwardingQueryBuffer)
 	server.mu.Unlock()
 	if buffered != "\x1b[>q" {
@@ -6654,7 +6701,7 @@ func TestRedrawResizePreservesPendingReplay(t *testing.T) {
 
 	server.mu.Lock()
 	server.pauseAttachForwardingForRedrawLocked(window, 120, 41)
-	generation := window.redrawForwardingGeneration
+	generation := holdRedrawPauseLocked(window)
 	server.mu.Unlock()
 	server.handleWindowOutput("@2", []byte("\x1b[H\x1b[2Jsettled redraw"))
 
@@ -12861,6 +12908,7 @@ func TestCapabilitiesAdvertiseExpectedFeatures(t *testing.T) {
 	for _, want := range []string{
 		"inject-input-bracketed-paste",
 		"client-visibility",
+		"active-window-replay",
 	} {
 		if !slices.Contains(capabilities, want) {
 			t.Errorf("capabilities missing %q", want)

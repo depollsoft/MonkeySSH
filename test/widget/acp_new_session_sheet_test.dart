@@ -125,6 +125,7 @@ class _PromptRecordingManager extends FakeAcpSessionManager {
     bool autoApprovePermissions = false,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     await startGate?.future;
     return super.startNewSession(
@@ -138,6 +139,7 @@ class _PromptRecordingManager extends FakeAcpSessionManager {
       autoApprovePermissions: autoApprovePermissions,
       replace: replace,
       workspace: workspace,
+      onSessionPublished: onSessionPublished,
     );
   }
 }
@@ -227,14 +229,14 @@ Future<AcpSessionKey? Function()> _pumpAndLaunch(
           body: Builder(
             builder: (context) => ElevatedButton(
               onPressed: () async {
-                returned = await showAcpNewSessionSheet(
+                returned = (await showAcpNewSessionSheet(
                   context,
                   initialHostId: initialHostId,
                   initialProviderId: initialProviderId,
                   initialWorkingDirectory: initialWorkingDirectory,
                   lockHost: lockHost,
                   lockProvider: lockProvider,
-                );
+                ))?.key;
                 completed = true;
               },
               child: const Text('open'),
@@ -626,6 +628,28 @@ void main() {
     expect(defaults.hostId, 2);
     expect(defaults.providerId, AcpBuiltinProviderIds.openCode);
     expect(defaults.cwd, '/saved-agent-worktree');
+  });
+
+  testWidgets('closes with the chat key as soon as the session is tracked, '
+      'before the agent finishes starting', (tester) async {
+    final setupKey = fakeAcpKey(acpSessionId: '');
+    final gate = Completer<void>();
+    final manager = FakeAcpSessionManager()
+      ..startSetupState = fakeAcpSession(
+        key: setupKey,
+        status: AcpConnectionStatus.initializing,
+      )
+      ..startSetupGate = gate
+      ..startNewSessionResult = AcpSessionLaunchStarted(key);
+    addTearDown(() => gate.isCompleted ? null : gate.complete());
+
+    final result = await _pumpAndLaunch(tester, manager);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+
+    expect(result(), setupKey);
+    gate.complete();
+    await tester.pumpAndSettle();
   });
 
   testWidgets('successful launch returns its key without a config page', (

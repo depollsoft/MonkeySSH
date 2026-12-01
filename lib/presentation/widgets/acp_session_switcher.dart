@@ -10,6 +10,8 @@
 /// session manager, not just the UI.
 library;
 
+import 'dart:async';
+
 import 'package:collection/collection.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -23,6 +25,7 @@ import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/connection_attention.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/local_notification_service.dart';
+import '../controllers/acp_open_chats.dart';
 import '../providers/connection_attention_provider.dart';
 import 'acp_new_session_sheet.dart';
 import 'acp_session_presentation.dart';
@@ -222,8 +225,37 @@ class _SessionEntriesListState extends ConsumerState<_SessionEntriesList> {
       ref.read(acpSessionManagerProvider).loadRecentSessions();
 
   Future<void> _newSession() async {
-    final key = await showAcpNewSessionSheet(context);
-    if (key != null && mounted) widget.onOpen(key);
+    final router = GoRouter.of(context);
+    final launch = await showAcpNewSessionSheet(context);
+    if (launch == null || !mounted) return;
+    final open = widget.onOpen;
+    open(launch.key);
+    final openChats = ref.read(acpOpenChatsProvider);
+    final manager = ref.read(acpSessionManagerProvider);
+    final key = launch.key;
+    unawaited(
+      launch.outcome.then((result) {
+        if (result is! AcpSessionLaunchFailed) return;
+        notifyNativeAcpSetupFailed(
+          openChats: openChats,
+          manager: manager,
+          key: key,
+          // The switcher may be gone by then; its chat route is not.
+          show: () => mounted
+              ? open(key)
+              : unawaited(
+                  router.push<void>(
+                    buildAgentChatLocation(
+                      hostId: key.hostId,
+                      providerId: key.providerId,
+                      bridgeId: key.bridgeId,
+                      acpSessionId: key.acpSessionId,
+                    ),
+                  ),
+                ),
+        );
+      }),
+    );
   }
 
   @override

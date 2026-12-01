@@ -155,13 +155,14 @@ void registerDomainServicesSshAgentChannelFloodTests() {
       ];
     });
 
-    _CountingHandler handler() => _CountingHandler(
+    _CountingHandler handler({DateTime Function()? clock}) => _CountingHandler(
       SshAgentForwarding(
         hostId: 1,
         hostLabel: 'host',
         loadPolicy: () async =>
             SshAgentForwardingPolicy(enabled: true, keys: keys),
         diagnostics: RecordingDiagnosticsLogger(),
+        clock: clock ?? DateTime.now,
       ),
     );
 
@@ -299,40 +300,49 @@ void registerDomainServicesSshAgentChannelFloodTests() {
     });
 
     test('a host signing on many channels at once is rate limited', () async {
-      final counting = handler();
+      // The clock moves only when the test moves it, so how many requests
+      // fit in a stretch of real time, which depends on the machine's load,
+      // cannot decide the outcome.
+      var now = DateTime.utc(2026);
+      final counting = handler(clock: () => now);
       final frame = _signFrame(keys.first.publicKeyBlob);
       final harnesses = [
         for (var index = 0; index < 16; index++)
           _AgentChannelHarness(counting, remoteWindow: 1 << 30),
       ];
-      var signatures = 0;
-      final stopwatch = Stopwatch()..start();
 
-      // Each channel behaves like a well-mannered client: one request, wait for
-      // the reply, repeat.
-      await Future.wait([
-        for (final harness in harnesses)
-          () async {
-            while (stopwatch.elapsed < const Duration(milliseconds: 1500)) {
-              final before = harness.replies.length;
-              harness.send(frame);
-              await _until(
-                () => harness.replies.length > before || harness.closed,
-                const Duration(seconds: 5),
-              );
-              if (harness.closed) return;
-              if (harness.replies.last[4] == SSHAgentProtocol.signResponse) {
-                signatures++;
+      // Each channel behaves like a well-mannered client: one request, wait
+      // for the reply, repeat. Returns how many were signed.
+      Future<int> requestFromEveryChannel(int requestsPerChannel) async {
+        var signatures = 0;
+        await Future.wait([
+          for (final harness in harnesses)
+            () async {
+              for (var request = 0; request < requestsPerChannel; request++) {
+                final before = harness.replies.length;
+                harness.send(frame);
+                await _until(
+                  () => harness.replies.length > before || harness.closed,
+                  const Duration(seconds: 5),
+                );
+                expect(harness.closed, isFalse);
+                if (harness.replies.last[4] == SSHAgentProtocol.signResponse) {
+                  signatures++;
+                }
               }
-            }
-          }(),
-      ]);
-      final seconds = stopwatch.elapsed.inMilliseconds / 1000;
+            }(),
+        ]);
+        return signatures;
+      }
 
-      // A burst of 20, then 10 a second.
-      expect(signatures, lessThanOrEqualTo(20 + (10 * seconds).ceil() + 1));
-      expect(signatures, greaterThanOrEqualTo(20));
-      expect(counting.calls, greaterThan(signatures));
+      // The connection's burst of 20 is shared by every channel on it.
+      expect(await requestFromEveryChannel(3), 20);
+      expect(counting.calls, 48);
+
+      // Then 10 a second.
+      now = now.add(const Duration(seconds: 1));
+      expect(await requestFromEveryChannel(2), 10);
+      expect(counting.calls, 80);
     });
 
     test('serves a bounded number of agent channels at once', () async {

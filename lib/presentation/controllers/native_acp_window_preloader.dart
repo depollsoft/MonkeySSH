@@ -32,9 +32,9 @@ const Duration nativeAcpPreloadPause = Duration(milliseconds: 250);
 ///
 /// Windows attach in order: the current window first, then windows waiting
 /// for the user, then the most recently active. Each attach waits for a
-/// foreground open to finish and for a quiet moment, and a user request
-/// preempts the one in flight (see [AcpSessionManager.reconnectSession]),
-/// which is tried again afterwards.
+/// foreground open to finish and for a quiet moment, and loads its history
+/// at a pace that leaves the UI room until the user opens that window (see
+/// [AcpSessionManager.reconnectSession]).
 ///
 /// A window whose input another device holds is left to the user. An attach
 /// takes a lease that has gone quiet without asking, and this device's
@@ -319,8 +319,8 @@ class NativeAcpWindowPreloader {
         autoApprovePermissions: _autoApprovePermissions(),
         selectOnSuccess: false,
         knownRemoteBridge: bridge,
-        // Asked again once the lane is free: the app can go to the
-        // background while a user's request holds it.
+        // Asked again just before attaching: the app can lock or go to the
+        // background while the manager looks the bridge up.
         stillWanted: () => _isCurrent(generation) && _canPreload(connectionId),
       );
     } on Object catch (error) {
@@ -338,14 +338,13 @@ class NativeAcpWindowPreloader {
           'preload_ready',
           fields: {'hostId': hostId},
         );
-      case AcpSessionLaunchFailed(error: acpBackgroundReconnectPreempted):
-        // A request for another window went first. Try again once it is
-        // done. One for this window supersedes the attach instead, so a
-        // detach or an app lock is not undone.
+      case AcpSessionLaunchFailed(error: acpBackgroundReconnectDeferred):
+        // Not wanted when its turn came. Try again when it is; a detach or
+        // an app lock cancels the attach instead, and is not undone.
         if (_isCurrent(generation)) _handled.remove(identity);
         _diagnostics.debug(
           'acp.window',
-          'preload_preempted',
+          'preload_deferred',
           fields: {'hostId': hostId},
         );
       case AcpSessionLaunchFailed(:final error):

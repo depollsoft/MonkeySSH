@@ -1031,11 +1031,13 @@ void registerHostRepositoryTests() {
         final doomed = [
           row(SettingKeys.acpComposerDraftPrefix, id),
           row(SettingKeys.acpComposerDraftChipsPrefix, id),
+          '${SettingKeys.acpModelProvidersPrefix}[$id,"p"]',
         ];
         final kept = [
           // Another host whose id starts with the same digit.
           row(SettingKeys.acpComposerDraftPrefix, id * 10),
           row(SettingKeys.acpComposerDraftChipsPrefix, id * 10),
+          '${SettingKeys.acpModelProvidersPrefix}[${id * 10},"p"]',
           // `_` in the prefix must not act as a wildcard.
           row('acpXcomposer_draft:', id),
         ];

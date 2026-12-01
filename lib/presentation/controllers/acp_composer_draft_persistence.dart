@@ -149,13 +149,28 @@ class AcpComposerDraftPersistence {
     final identity = AcpComposerDraftIdentity.of(_controller.sessionKey);
     final rekeyed = identity != _identity;
     if (rekeyed) {
-      // A resumed session may come back under a new ACP session id. The
-      // draft moves with it, written under the new id at once and before
-      // the old rows are deleted.
       _saveTimer?.cancel();
       _saveTimer = null;
       _dirty = false;
-      unawaited(_store.move(_identity, identity, _controller.draftSnapshot));
+      final draft = _controller.draftSnapshot;
+      final waiting = _store.peek(identity);
+      if (draft.isEmpty &&
+          waiting != null &&
+          waiting.writable &&
+          !waiting.draft.isEmpty) {
+        // A draft already moved there while no composer showed it, such as
+        // one typed during a new session's setup in a chat that closed
+        // before setup named the session. Show it; an empty composer must
+        // not overwrite it.
+        _identity = identity;
+        _pendingRestore = waiting;
+        _applyPendingRestore();
+        return;
+      }
+      // A resumed session may come back under a new ACP session id. The
+      // draft moves with it, written under the new id at once and before
+      // the old rows are deleted.
+      unawaited(_store.move(_identity, identity, draft));
       _identity = identity;
     }
     final notice = _controller.restoredDraftNotice;

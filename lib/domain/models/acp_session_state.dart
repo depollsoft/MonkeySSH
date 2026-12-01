@@ -1,6 +1,7 @@
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 
+import 'acp_background_work.dart';
 import 'acp_elicitation.dart';
 import 'acp_protocol.dart';
 import 'acp_session_keys.dart';
@@ -48,7 +49,7 @@ enum AcpConnectionStatus {
 
 /// Why a session is [AcpConnectionStatus.detached].
 enum AcpDetachReason {
-  /// The user detached it, or acted on it while it was attaching.
+  /// The user detached it.
   user,
 
   /// The app locked.
@@ -287,7 +288,17 @@ final class AcpPendingWrite {
 }
 
 /// Last announcement for a child admitted on this connection.
-typedef AcpChildActivity = ({String status, String? title});
+///
+/// `title` and `description` are the parent's labels. `canCancel` mirrors
+/// the child's current `capabilities.cancel`; `stopping` is set once the user
+/// asked it to stop, until it reports that it stopped.
+typedef AcpChildActivity = ({
+  String status,
+  String? title,
+  String? description,
+  bool canCancel,
+  bool stopping,
+});
 
 /// Live tool metadata retained independently of its transcript row.
 @immutable
@@ -353,6 +364,7 @@ final class AcpSessionState {
     this.initialization,
     List<AcpAuthMethod> authMethods = const <AcpAuthMethod>[],
     this.pendingAuthentication = false,
+    this.authStatus,
     this.modeState,
     this.modelState,
     List<AcpSessionConfigOption> configOptions =
@@ -360,11 +372,14 @@ final class AcpSessionState {
     this.autoApprovePermissions = false,
     List<AcpAvailableCommand> availableCommands = const <AcpAvailableCommand>[],
     List<AcpPlanEntry> plan = const <AcpPlanEntry>[],
+    List<AcpPromptSuggestion> promptSuggestions = const <AcpPromptSuggestion>[],
     this.usage,
     this.notice,
     Map<String, AcpChildActivity> childStates = const {},
     Map<String, AcpLiveTool> liveTools = const {},
+    this.backgroundWork = AcpBackgroundWork.none,
     this.lastStopReason,
+    this.steeringMessageId,
     this.promptStatus = AcpPromptStatus.idle,
     List<AcpPendingPermission> pendingPermissions =
         const <AcpPendingPermission>[],
@@ -386,6 +401,9 @@ final class AcpSessionState {
          availableCommands,
        ),
        plan = List<AcpPlanEntry>.unmodifiable(plan),
+       promptSuggestions = List<AcpPromptSuggestion>.unmodifiable(
+         promptSuggestions,
+       ),
        pendingPermissions = List<AcpPendingPermission>.unmodifiable(
          pendingPermissions,
        ),
@@ -437,6 +455,10 @@ final class AcpSessionState {
   /// Whether the agent still requires authentication before use.
   final bool pendingAuthentication;
 
+  /// The agent's latest sign-in state (unstable `auth/status`), when it
+  /// reports one. Accounts are user data: display them, never log them.
+  final AcpAuthStatus? authStatus;
+
   /// Latest legacy mode state, if reported.
   final AcpSessionModeState? modeState;
 
@@ -455,6 +477,12 @@ final class AcpSessionState {
   /// Latest execution plan entries.
   final List<AcpPlanEntry> plan;
 
+  /// Prompts the agent predicts the user sends next, most likely first.
+  ///
+  /// Each `prompt_suggestions_update` on the root session replaces the list,
+  /// and an empty one withdraws it. Never part of the history.
+  final List<AcpPromptSuggestion> promptSuggestions;
+
   /// Most recent undismissed live advisory.
   final AcpNoticeUpdate? notice;
 
@@ -464,6 +492,9 @@ final class AcpSessionState {
   /// Nonfinal tool statuses confirmed live, keyed by the scoped tool ID.
   final Map<String, AcpLiveTool> liveTools;
 
+  /// Background commands, watches and unprompted output confirmed live.
+  final AcpBackgroundWork backgroundWork;
+
   /// Latest usage/context update.
   final AcpUsageUpdate? usage;
 
@@ -472,6 +503,17 @@ final class AcpSessionState {
 
   /// Current prompt turn status.
   final AcpPromptStatus promptStatus;
+
+  /// Local prompt awaiting a steering acknowledgement, if any.
+  final String? steeringMessageId;
+
+  /// Whether a queued message can be offered to this turn.
+  bool get canSteerQueuedPrompt =>
+      attached &&
+      status == AcpConnectionStatus.ready &&
+      promptStatus == AcpPromptStatus.streaming &&
+      steeringMessageId == null &&
+      (initialization?.supportsSteering ?? false);
 
   /// Permission requests awaiting a user decision.
   final List<AcpPendingPermission> pendingPermissions;
@@ -532,6 +574,20 @@ final class AcpSessionState {
         AcpConnectionStatus.closed => false,
       };
 
+  /// Whether this is a new session the agent is still setting up, so a prompt
+  /// sent now waits in the session's queue and runs once it is ready.
+  ///
+  /// Such a session has no ACP session id until `session/new` answers.
+  bool get queuesPromptsDuringSetup =>
+      attached &&
+      key.acpSessionId.isEmpty &&
+      switch (status) {
+        AcpConnectionStatus.idle ||
+        AcpConnectionStatus.connecting ||
+        AcpConnectionStatus.initializing => true,
+        _ => false,
+      };
+
   /// The device holding this session's input while this view is read-only,
   /// or null when this device can send.
   MonkeyMuxAcpRemoteWriter? get remoteWriter =>
@@ -581,20 +637,25 @@ final class AcpSessionState {
     AcpInitializeResult? initialization,
     List<AcpAuthMethod>? authMethods,
     bool? pendingAuthentication,
+    AcpAuthStatus? authStatus,
     AcpSessionModeState? modeState,
     AcpModelState? modelState,
     List<AcpSessionConfigOption>? configOptions,
     bool? autoApprovePermissions,
     List<AcpAvailableCommand>? availableCommands,
     List<AcpPlanEntry>? plan,
+    List<AcpPromptSuggestion>? promptSuggestions,
     AcpUsageUpdate? usage,
     AcpNoticeUpdate? notice,
     bool clearNotice = false,
     Map<String, AcpChildActivity>? childStates,
     Map<String, AcpLiveTool>? liveTools,
+    AcpBackgroundWork? backgroundWork,
     AcpStopReason? lastStopReason,
     bool clearLastStopReason = false,
     AcpPromptStatus? promptStatus,
+    String? steeringMessageId,
+    bool clearSteeringMessageId = false,
     List<AcpPendingPermission>? pendingPermissions,
     List<AcpPendingWrite>? pendingWrites,
     List<AcpSessionElicitation>? pendingElicitations,
@@ -621,6 +682,7 @@ final class AcpSessionState {
     initialization: initialization ?? this.initialization,
     authMethods: authMethods ?? this.authMethods,
     pendingAuthentication: pendingAuthentication ?? this.pendingAuthentication,
+    authStatus: authStatus ?? this.authStatus,
     modeState: modeState ?? this.modeState,
     modelState: modelState ?? this.modelState,
     configOptions: configOptions ?? this.configOptions,
@@ -628,14 +690,19 @@ final class AcpSessionState {
         autoApprovePermissions ?? this.autoApprovePermissions,
     availableCommands: availableCommands ?? this.availableCommands,
     plan: plan ?? this.plan,
+    promptSuggestions: promptSuggestions ?? this.promptSuggestions,
     usage: usage ?? this.usage,
     childStates: childStates ?? this.childStates,
     liveTools: liveTools ?? this.liveTools,
+    backgroundWork: backgroundWork ?? this.backgroundWork,
     notice: clearNotice ? null : notice ?? this.notice,
     lastStopReason: clearLastStopReason
         ? null
         : (lastStopReason ?? this.lastStopReason),
     promptStatus: promptStatus ?? this.promptStatus,
+    steeringMessageId: clearSteeringMessageId
+        ? null
+        : steeringMessageId ?? this.steeringMessageId,
     pendingPermissions: pendingPermissions ?? this.pendingPermissions,
     pendingWrites: pendingWrites ?? this.pendingWrites,
     pendingElicitations: pendingElicitations ?? this.pendingElicitations,
@@ -662,6 +729,7 @@ final class AcpSessionState {
           lastActivityAt == other.lastActivityAt &&
           initialization == other.initialization &&
           pendingAuthentication == other.pendingAuthentication &&
+          authStatus == other.authStatus &&
           modeState == other.modeState &&
           modelState == other.modelState &&
           autoApprovePermissions == other.autoApprovePermissions &&
@@ -674,9 +742,11 @@ final class AcpSessionState {
             liveTools,
             other.liveTools,
           ) &&
+          backgroundWork == other.backgroundWork &&
           usage == other.usage &&
           lastStopReason == other.lastStopReason &&
           promptStatus == other.promptStatus &&
+          steeringMessageId == other.steeringMessageId &&
           transportState == other.transportState &&
           error == other.error &&
           warning == other.warning &&
@@ -694,6 +764,10 @@ final class AcpSessionState {
             other.availableCommands,
           ) &&
           const ListEquality<AcpPlanEntry>().equals(plan, other.plan) &&
+          const ListEquality<AcpPromptSuggestion>().equals(
+            promptSuggestions,
+            other.promptSuggestions,
+          ) &&
           const ListEquality<AcpPendingPermission>().equals(
             pendingPermissions,
             other.pendingPermissions,
@@ -728,7 +802,7 @@ final class AcpSessionState {
     initialization,
     pendingAuthentication,
     autoApprovePermissions,
-    promptStatus,
+    Object.hash(promptStatus, steeringMessageId),
     usage,
     lastStopReason,
     transportState,
@@ -738,12 +812,15 @@ final class AcpSessionState {
     Object.hash(
       notice,
       detachReason,
+      authStatus,
       const MapEquality<String, AcpChildActivity>().hash(childStates),
       const MapEquality<String, AcpLiveTool>().hash(liveTools),
+      backgroundWork,
       const ListEquality<AcpAuthMethod>().hash(authMethods),
       const ListEquality<AcpSessionConfigOption>().hash(configOptions),
       const ListEquality<AcpAvailableCommand>().hash(availableCommands),
       const ListEquality<AcpPlanEntry>().hash(plan),
+      const ListEquality<AcpPromptSuggestion>().hash(promptSuggestions),
       const ListEquality<AcpPendingPermission>().hash(pendingPermissions),
       const ListEquality<AcpPendingWrite>().hash(pendingWrites),
       const ListEquality<AcpSessionElicitation>().hash(pendingElicitations),

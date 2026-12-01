@@ -2121,9 +2121,10 @@ void registerDomainServicesTmuxServiceControlModeTests() {
       test('selectWindow ignores the target window redraw activity', () async {
         final client = _MockSshClient();
         final session = _buildSession(client, connectionId: 1070);
-        const service = TmuxService(
-          windowSwitchActivityGracePeriod: Duration(milliseconds: 20),
-        );
+        // The grace period runs on the service's clock, so a loaded machine
+        // that stalls between these calls cannot end it early.
+        var now = DateTime(2026, 11, 30);
+        final service = TmuxService(now: () => now);
         const sep = tmuxWindowFieldSeparator;
         var listCalls = 0;
         final redrawActivity = DateTime.now().millisecondsSinceEpoch ~/ 1000;
@@ -2175,7 +2176,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         final afterRedraw = await service.listWindows(session, 'main');
         expect(afterRedraw.single.lastActivityEpochSeconds, 100);
 
-        await Future<void>.delayed(const Duration(milliseconds: 30));
+        now = now.add(const Duration(seconds: 2));
         final afterGracePeriod = await service.listWindows(session, 'main');
         expect(afterGracePeriod.single.lastActivityEpochSeconds, 100);
 

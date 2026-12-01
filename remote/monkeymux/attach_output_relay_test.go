@@ -75,19 +75,27 @@ func isTimeout(err error) bool {
 // once it drains again.
 func TestRelayAttachOutputKeepsSocketDrainingWhileTerminalStalls(t *testing.T) {
 	t.Parallel()
-	const writeTimeout = 400 * time.Millisecond
+	// The terminal stays stalled until the server's write has returned, so the
+	// write can only complete if the relay keeps draining the socket. The
+	// timeout only bounds a regression; a fixed stall shorter than it made a
+	// slow (-race, loaded) run fail while the relay was still draining.
+	const writeTimeout = 10 * time.Second
 	server, client := net.Pipe()
 	defer server.Close()
 	defer client.Close()
 	terminal := &stalledWriter{release: make(chan struct{})}
+	var release sync.Once
+	releaseTerminal := func() { release.Do(func() { close(terminal.release) }) }
+	defer releaseTerminal()
 	result := startAttachRelay(t, terminal, client, attachOutputBufferLimitBytes, nil)
 
 	output := attachRelayTestOutput(1024 * 1024)
-	stall := time.AfterFunc(writeTimeout+150*time.Millisecond, func() {
-		close(terminal.release)
-	})
-	defer stall.Stop()
-	if err := writeAttachConnectionWithTimeout(server, output, writeTimeout); err != nil {
+	err := writeAttachConnectionWithTimeout(server, output, writeTimeout)
+	if got := len(terminal.bytes()); got != 0 {
+		t.Fatalf("the stalled terminal took %d bytes", got)
+	}
+	releaseTerminal()
+	if err != nil {
 		t.Fatalf("server write while the terminal stalled: %v", err)
 	}
 	if err := server.Close(); err != nil {

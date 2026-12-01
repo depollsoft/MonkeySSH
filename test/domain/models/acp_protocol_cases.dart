@@ -22,6 +22,33 @@ class _UnreadableMap extends MapBase<String, Object?> {
 
 void registerAcpProtocolTests() {
   group('acp_protocol', () {
+    test(
+      'steering requires an adapter that honors host-owned idle fallback',
+      () {
+        bool supports(String name, String? version, {bool advertised = true}) =>
+            AcpInitializeResult.fromJson({
+              'protocolVersion': 1,
+              'agentInfo': {
+                'name': '@agentclientprotocol/$name',
+                'version': version,
+              },
+              '_meta': {
+                'steering': {'supported': advertised},
+              },
+            }).supportsSteering;
+        expect(supports('codex-acp', '2.3.9'), isFalse);
+        expect(supports('codex-acp', '2.4.0-rc.1'), isFalse);
+        expect(supports('codex-acp', '2.4.0'), isTrue);
+        expect(supports('codex-acp', '2.12.1'), isTrue);
+        expect(supports('claude-agent-acp', '0.63.9'), isFalse);
+        expect(supports('claude-agent-acp', '0.64.0'), isTrue);
+        expect(supports('codex-acp', null), isFalse);
+        expect(supports('codex-acp', 'unknown'), isFalse);
+        expect(supports('custom', '9.0.0'), isFalse);
+        expect(supports('codex-acp', '2.4.0', advertised: false), isFalse);
+      },
+    );
+
     test('parses capabilities and preserves unknown extensions', () {
       final result = AcpInitializeResult.fromJson({
         'protocolVersion': 1,
@@ -487,6 +514,100 @@ void registerAcpProtocolTests() {
       expect(permission.toolCall.toolCallId, 'tool-1');
       expect(permission.options.single.kind.value, 'allow_once');
       expect(prompt.stopReason.value, 'future_stop_reason');
+    });
+
+    test('advertises prompt suggestions and cursors only when enabled', () {
+      final none = const AcpClientCapabilities(booleanConfigOptions: false)
+          .toJson();
+      expect(none.containsKey('session'), isFalse);
+      final both = const AcpClientCapabilities(
+        booleanConfigOptions: false,
+        promptSuggestions: true,
+        cursors: true,
+      ).toJson();
+      expect(both['session'], {
+        'promptSuggestions': <String, Object?>{},
+        'cursors': <String, Object?>{},
+      });
+    });
+
+    test('parses prompt suggestions, keeping only text and links', () {
+      final update = AcpSessionUpdate.fromJson({
+        'sessionUpdate': 'prompt_suggestions_update',
+        'suggestions': [
+          {
+            'prompt': [
+              {'type': 'text', 'text': 'Run the '},
+              {'type': 'text', 'text': 'tests'},
+            ],
+          },
+          {
+            'prompt': [
+              {'type': 'image', 'data': 'AA==', 'mimeType': 'image/png'},
+            ],
+          },
+          'not an object',
+        ],
+      });
+      expect(update, isA<AcpPromptSuggestionsUpdate>());
+      final suggestions = (update as AcpPromptSuggestionsUpdate).suggestions;
+      expect(suggestions, hasLength(1));
+      expect(suggestions.single.text, 'Run the tests');
+      expect(suggestions.single.prompt, hasLength(2));
+    });
+
+    test('parses cursor updates with patch semantics', () {
+      final first = AcpSessionUpdate.fromJson({
+        'sessionUpdate': 'cursor_update',
+        'cursorId': 'c1',
+        'anchor': {
+          'type': 'user_message',
+          'messageId': 'm1',
+          'position': 'before',
+        },
+        'capabilities': {'fork': <String, Object?>{}},
+      }) as AcpCursorUpdate;
+      expect(first.cursorId, 'c1');
+      expect(first.anchor?.type, 'user_message');
+      expect(first.anchor?.entityId, 'm1');
+      expect(first.anchor?.isAfter, isFalse);
+      expect(first.hasCapabilities, isTrue);
+      expect(first.canFork, isTrue);
+
+      final untouched = AcpSessionUpdate.fromJson({
+        'sessionUpdate': 'cursor_update',
+        'cursorId': 'c1',
+      }) as AcpCursorUpdate;
+      expect(untouched.anchor, isNull);
+      expect(untouched.hasCapabilities, isFalse);
+
+      final cleared = AcpSessionUpdate.fromJson({
+        'sessionUpdate': 'cursor_update',
+        'cursorId': 'c1',
+        'capabilities': null,
+      }) as AcpCursorUpdate;
+      expect(cleared.hasCapabilities, isTrue);
+      expect(cleared.canFork, isFalse);
+
+      final tool = AcpSessionUpdate.fromJson({
+        'sessionUpdate': 'cursor_update',
+        'cursorId': 'c2',
+        'anchor': {
+          'type': 'tool_call',
+          'toolCallId': 't1',
+          'position': 'after',
+        },
+      }) as AcpCursorUpdate;
+      expect(tool.anchor?.entityId, 't1');
+      expect(tool.anchor?.isAfter, isTrue);
+    });
+
+    test('normalizes unknown session and auth status values', () {
+      expect(AcpSessionStatus.fromWire('open'), AcpSessionStatus.open);
+      expect(AcpSessionStatus.fromWire('evicted'), AcpSessionStatus.saved);
+      expect(AcpSessionStatus.fromWire(null), AcpSessionStatus.saved);
+      expect(AcpAuthState.fromWire('not_required'), AcpAuthState.notRequired);
+      expect(AcpAuthState.fromWire('later'), AcpAuthState.unknown);
     });
   });
 }

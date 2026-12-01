@@ -1,0 +1,482 @@
+// ignore_for_file: public_member_api_docs
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/models/acp_json.dart';
+import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
+import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
+import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
+import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/acp_transport.dart';
+import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
+
+import '../../helpers/acp_test_fakes.dart';
+
+/// Delivers decoded frames so a test can mark bridge replay, and records the
+/// notifications the client sends, which [FakeAcpTransport] does not keep.
+class _FramedTransport extends FakeAcpTransport implements AcpDecodedTransport {
+  _FramedTransport({super.onRequest})
+    : super(agentCapabilities: const {'loadSession': true}) {
+    // The byte view is unused, but closing it waits for a listener.
+    incoming.listen((_) {});
+  }
+
+  final _frames = StreamController<AcpDecodedFrame>(sync: true);
+  final cancels = <String>[];
+
+  /// Whether [push] marks frames as replayed by the bridge.
+  bool replaying = false;
+
+  @override
+  Stream<AcpDecodedFrame> get incomingFrames => _frames.stream;
+
+  @override
+  void push(Map<String, Object?> message) {
+    if (closed) return;
+    final encoded = jsonEncode(message);
+    _frames.add(
+      AcpDecodedFrame(
+        message: AcpJson.immutableObject(
+          (jsonDecode(encoded) as Map).cast<String, Object?>(),
+        ),
+        byteLength: encoded.length,
+        isReplay: replaying,
+      ),
+    );
+  }
+
+  @override
+  Future<void> write(List<int> bytes) {
+    final message = jsonDecode(utf8.decode(bytes).trim()) as Map;
+    if (message['method'] == 'session/cancel') {
+      cancels.add((message['params'] as Map)['sessionId'] as String);
+    }
+    return super.write(bytes);
+  }
+
+  @override
+  Future<void> close() async {
+    await super.close();
+    // Completes only once a listener sees done, which may never subscribe.
+    unawaited(_frames.close());
+  }
+}
+
+class _NoFiles implements AcpRemoteFileSystem {
+  @override
+  Future<String> canonicalizeExistingPath(String path) async => path;
+
+  @override
+  Future<String> canonicalizeWritePath(String path) async => path;
+
+  @override
+  Future<Uint8List> read(String path, {required int maxBytes}) =>
+      throw const AcpClientCapabilityException('Missing file');
+
+  @override
+  Future<void> write(String path, Uint8List bytes) async {}
+}
+
+class _NoTerminals implements AcpTerminalExecutor {
+  @override
+  Future<AcpTerminalProcess> start(String command) =>
+      throw UnimplementedError();
+}
+
+Future<void> _pump() => pumpAcpEventLoop();
+
+/// Registers manager tests for stopping subagents and their live state.
+void registerDomainServicesAcpSessionManagerSubagentTests() {
+  group('acp_session_manager subagents', () {
+    late AppDatabase database;
+    late AcpRecentSessionsService recents;
+
+    setUp(() {
+      database = AppDatabase.forTesting(NativeDatabase.memory());
+      recents = AcpRecentSessionsService(SettingsService(database));
+    });
+
+    tearDown(() async => database.close());
+
+    ({
+      AcpSessionManager manager,
+      FakeAcpBridgeConnector connector,
+      _FramedTransport Function(String bridgeId) wire,
+    })
+    build({
+      FutureOr<bool> Function(
+        FakeAcpTransport,
+        Object,
+        String,
+        Map<String, Object?>,
+      )?
+      onRequest,
+    }) {
+      final connector = FakeAcpBridgeConnector(
+        transportFactory: (_, _, _, {required takeOver}) =>
+            _FramedTransport(onRequest: onRequest),
+        capabilityBinding: AcpHostCapabilityBinding(
+          fileSystem: _NoFiles(),
+          terminalExecutor: _NoTerminals(),
+        ),
+      );
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: recents,
+        isProUnlocked: () => true,
+        diagnostics: const NoopDiagnosticsLogger(),
+      );
+      addTearDown(manager.dispose);
+      return (
+        manager: manager,
+        connector: connector,
+        wire: (bridgeId) => connector.transports[bridgeId]! as _FramedTransport,
+      );
+    }
+
+    Future<AcpSessionKey> start(AcpSessionManager manager) async {
+      final result = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/repo',
+      );
+      expect(result, isA<AcpSessionLaunchStarted>());
+      return (result as AcpSessionLaunchStarted).key;
+    }
+
+    void announce(
+      FakeAcpTransport wire,
+      String parent,
+      String child,
+      Map<String, Object?> patch,
+    ) => wire.notify('session/update', {
+      'sessionId': parent,
+      'update': {
+        'sessionUpdate': 'subagent_update',
+        'sessionId': child,
+        ...patch,
+      },
+    });
+
+    test(
+      'keeps the description and replaces capabilities as a whole',
+      () async {
+        final (:manager, :connector, :wire) = build();
+        final key = await start(manager);
+        final transport = wire(key.bridgeId);
+        AcpChildActivity? child() =>
+            manager.state.byKeyValue(key.value)!.childStates['child'];
+
+        announce(transport, key.acpSessionId, 'child', {
+          'title': 'probe subagent',
+          'description': 'general-purpose',
+          'capabilities': {'cancel': <String, Object?>{}},
+          'state': {'state': 'running'},
+        });
+        await _pump();
+        expect(child(), (
+          status: 'running',
+          title: 'probe subagent',
+          description: 'general-purpose',
+          canCancel: true,
+          stopping: false,
+        ));
+
+        // Omitted fields keep their values.
+        announce(transport, key.acpSessionId, 'child', {'title': 'Renamed'});
+        await _pump();
+        expect(child()?.canCancel, isTrue);
+        expect(child()?.description, 'general-purpose');
+
+        for (final (capabilities, expected) in <(Object?, bool)>[
+          (<String, Object?>{}, false),
+          ({'cancel': <String, Object?>{}}, true),
+          ({'cancel': null}, false),
+          ({'cancel': true}, false),
+          (null, false),
+        ]) {
+          announce(transport, key.acpSessionId, 'child', {
+            'capabilities': capabilities,
+          });
+          await _pump();
+          expect(child()?.canCancel, expected, reason: '$capabilities');
+        }
+        announce(transport, key.acpSessionId, 'child', {'description': null});
+        await _pump();
+        expect(child()?.description, isNull);
+        expect(child()?.title, 'Renamed');
+      },
+    );
+
+    test(
+      'stop cancels only the child and stays stopping until it is idle',
+      () async {
+        final (:manager, :connector, :wire) = build();
+        final key = await start(manager);
+        final transport = wire(key.bridgeId);
+        AcpSessionState state() => manager.state.byKeyValue(key.value)!;
+        announce(transport, key.acpSessionId, 'child', {
+          'title': 'probe subagent',
+          'capabilities': {'cancel': <String, Object?>{}},
+          'state': {'state': 'running'},
+        });
+        await _pump();
+        transport.requestPermission('child', id: 'child-ask');
+        await _pump();
+        expect(state().pendingPermissions.single.sessionId, 'child');
+
+        await manager.cancelSubagent(key, 'child');
+        await _pump();
+        expect(transport.cancels, ['child']);
+        expect(state().childStates['child']?.stopping, isTrue);
+        expect(state().promptStatus, AcpPromptStatus.idle);
+        expect(
+          (transport.responses['child-ask']?['result'] as Map?)?['outcome'],
+          {'outcome': 'cancelled'},
+        );
+
+        // Already stopping: no second notification.
+        await manager.cancelSubagent(key, 'child');
+        // A report that it still needs the user keeps the stop pending.
+        announce(transport, key.acpSessionId, 'child', {
+          'state': {'state': 'requires_action'},
+        });
+        await _pump();
+        expect(transport.cancels, ['child']);
+        expect(state().childStates['child']?.stopping, isTrue);
+
+        announce(transport, key.acpSessionId, 'child', {
+          'state': {'state': 'idle', 'stopReason': 'cancelled'},
+        });
+        await _pump();
+        expect(state().childStates['child']?.status, 'idle');
+        expect(state().childStates['child']?.stopping, isFalse);
+
+        // Working again after more delegation, it can be stopped again, and the
+        // root's own cancel still targets only the root.
+        announce(transport, key.acpSessionId, 'child', {
+          'state': {'state': 'running'},
+        });
+        await _pump();
+        await manager.cancelPrompt(key);
+        expect(transport.cancels, ['child', key.acpSessionId]);
+        expect(state().childStates['child']?.status, 'running');
+        expect(state().childStates['child']?.stopping, isFalse);
+      },
+    );
+
+    test(
+      'stop is never sent without an advertised cancel on working child',
+      () async {
+        final (:manager, :connector, :wire) = build();
+        final key = await start(manager);
+        final transport = wire(key.bridgeId);
+        announce(transport, key.acpSessionId, 'plain', {
+          'state': {'state': 'running'},
+        });
+        announce(transport, key.acpSessionId, 'idle', {
+          'capabilities': {'cancel': <String, Object?>{}},
+          'state': {'state': 'idle'},
+        });
+        await _pump();
+        await manager.cancelSubagent(key, 'plain');
+        await manager.cancelSubagent(key, 'idle');
+        await manager.cancelSubagent(key, 'unknown');
+        await _pump();
+        expect(transport.cancels, isEmpty);
+      },
+    );
+
+    test('replayed or loaded capabilities never permit a stop', () async {
+      final (:manager, :connector, :wire) = build(
+        onRequest: (transport, id, method, _) {
+          if (method != 'session/load') return false;
+          announce(transport, 'root', 'old', {
+            'title': 'Earlier worker',
+            'capabilities': {'cancel': <String, Object?>{}},
+            'state': {'state': 'running'},
+          });
+          transport.reply(id, {});
+          announce(transport, 'root', 'current', {
+            'capabilities': {'cancel': <String, Object?>{}},
+            'state': {'state': 'running'},
+          });
+          return true;
+        },
+      );
+      final result = await manager.resumeProviderSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        acpSessionId: 'root',
+        cwd: '/repo',
+      );
+      final key = (result as AcpSessionLaunchStarted).key;
+      await _pump();
+      final transport = wire(key.bridgeId);
+      AcpSessionState state() => manager.state.byKeyValue(key.value)!;
+      expect(state().childStates.keys, ['current']);
+      expect(state().childStates['current']?.canCancel, isTrue);
+
+      transport.replaying = true;
+      announce(transport, 'root', 'replayed', {
+        'capabilities': {'cancel': <String, Object?>{}},
+        'state': {'state': 'running'},
+      });
+      await _pump();
+      expect(state().childStates.containsKey('replayed'), isFalse);
+
+      await manager.cancelSubagent(key, 'old');
+      await manager.cancelSubagent(key, 'replayed');
+      expect(transport.cancels, isEmpty);
+      await manager.cancelSubagent(key, 'current');
+      expect(transport.cancels, ['current']);
+    });
+
+    test('a reconnect hides child activity until the bridge reports it '
+        'current again', () async {
+      final (:manager, :connector, :wire) = build();
+      final key = await start(manager);
+      final transport = wire(key.bridgeId);
+      // The connector owns and closes this controller.
+      // ignore: close_sinks
+      final states = connector.stateControllers.single;
+      AcpSessionState state() => manager.state.byKeyValue(key.value)!;
+      void transportState(MonkeyMuxAcpTransportStatus status) => states.add(
+        MonkeyMuxAcpTransportState(
+          status: status,
+          bridgeId: key.bridgeId,
+          lastDeliveredSequence: 4,
+        ),
+      );
+      announce(transport, key.acpSessionId, 'child', {
+        'title': 'probe subagent',
+        'capabilities': {'cancel': <String, Object?>{}},
+        'state': {'state': 'running'},
+      });
+      await _pump();
+      expect(state().childStates['child']?.canCancel, isTrue);
+
+      transportState(MonkeyMuxAcpTransportStatus.reconnecting);
+      await _pump();
+      expect(state().status, AcpConnectionStatus.reconnecting);
+      expect(state().childStates, isEmpty);
+      await manager.cancelSubagent(key, 'child');
+      expect(transport.cancels, isEmpty);
+
+      transportState(MonkeyMuxAcpTransportStatus.connected);
+      await _pump();
+      // Output replayed from before the drop is history: its running state
+      // and cancel do not come back.
+      transport.replaying = true;
+      announce(transport, key.acpSessionId, 'child', {
+        'capabilities': {'cancel': <String, Object?>{}},
+        'state': {'state': 'running'},
+      });
+      await _pump();
+      expect(state().status, AcpConnectionStatus.ready);
+      expect(state().childStates, isEmpty);
+
+      // The bridge's unsequenced association snapshot is current.
+      transport.replaying = false;
+      announce(transport, key.acpSessionId, 'child', {
+        'capabilities': {'cancel': <String, Object?>{}},
+        'state': {'state': 'running'},
+      });
+      await _pump();
+      expect(state().childStates['child']?.status, 'running');
+      expect(state().childStates['child']?.canCancel, isTrue);
+      await manager.cancelSubagent(key, 'child');
+      expect(transport.cancels, ['child']);
+    });
+
+    test('a reopened chat keeps the bridge snapshot of a running subagent '
+        'through session setup', () async {
+      final (:manager, :connector, :wire) = build();
+      final key = await start(manager);
+      await _pump();
+      await manager.detachSession(key);
+      await _pump();
+      // The bridge primes its association snapshot of children that are
+      // still running as the client reattaches, before session setup.
+      var primed = false;
+      final watch = manager.states.listen((aggregate) {
+        final session = aggregate.byKeyValue(key.value);
+        if (primed ||
+            session == null ||
+            !session.attached ||
+            session.status != AcpConnectionStatus.connecting) {
+          return;
+        }
+        primed = true;
+        wire(key.bridgeId).notify('session/update', {
+          'sessionId': key.acpSessionId,
+          'update': {
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'child',
+            'title': 'probe subagent',
+            'capabilities': {'cancel': <String, Object?>{}},
+            'state': {'state': 'running'},
+          },
+        });
+      });
+      addTearDown(watch.cancel);
+      final result = await manager.reconnectSession(
+        hostId: key.hostId,
+        providerId: key.providerId,
+        bridgeId: key.bridgeId,
+        acpSessionId: key.acpSessionId,
+        cwd: '/repo',
+      );
+      expect(result, isA<AcpSessionLaunchStarted>());
+      await _pump();
+      expect(primed, isTrue);
+      final state = manager.state.byKeyValue(key.value)!;
+      expect(state.status, AcpConnectionStatus.ready);
+      expect(state.childStates['child']?.status, 'running');
+      expect(state.childStates['child']?.canCancel, isTrue);
+    });
+
+    test('a subagent announced with the session/new response keeps its live '
+        'state', () async {
+      final (:manager, connector: _, wire: _) = build(
+        onRequest: (transport, id, method, params) {
+          if (method != 'session/new') return false;
+          // The response and the child's announcement share one read.
+          transport
+            ..push({
+              'jsonrpc': '2.0',
+              'id': id,
+              'result': {'sessionId': 'early-session'},
+            })
+            ..notify('session/update', {
+              'sessionId': 'early-session',
+              'update': {
+                'sessionUpdate': 'subagent_update',
+                'sessionId': 'child',
+                'title': 'probe subagent',
+                'capabilities': {'cancel': <String, Object?>{}},
+                'state': {'state': 'running'},
+              },
+            });
+          return true;
+        },
+      );
+      final key = await start(manager);
+      await _pump();
+      expect(key.acpSessionId, 'early-session');
+      final state = manager.state.byKeyValue(key.value)!;
+      expect(state.childStates['child']?.status, 'running');
+      expect(state.childStates['child']?.canCancel, isTrue);
+    });
+  });
+}

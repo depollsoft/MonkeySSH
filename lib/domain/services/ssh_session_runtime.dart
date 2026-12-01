@@ -38,6 +38,8 @@ class _SshSessionRuntime {
   SynchronizedOutputScanState? _synchronizedOutputResume;
   Timer? _synchronizedOutputWatchdog;
   bool _terminalParsingPaused = false;
+  // Whether output was dropped since parsing was paused; reported on resume.
+  bool _terminalOutputDroppedWhilePaused = false;
   Duration _terminalOutputFlushInterval = _defaultTerminalOutputFlushInterval;
   SSHSession? _pendingShellOutputShell;
   Terminal? _pendingShellOutputTerminal;
@@ -1315,40 +1317,52 @@ if(!$__flResolved){$__flResolved='cmd'}
   void debugFlushPendingTerminalOutput() =>
       _flushPendingShellOutput(drainAll: true);
 
-  /// Queues [data] for parsing and pumps as much as fits in a frame-time
-  /// budget. A single large remote replay (e.g. switching to a Copilot window
-  /// full of images) must not run the whole adapt/parse/control-query pipeline
-  /// synchronously, which would block the UI thread. The remainder resumes on
-  /// the next event-loop turn so the app stays responsive while draining as
-  /// fast as the device can manage.
-  void setTerminalParsingPaused({required bool paused}) {
+  /// Pauses terminal parsing while a native ACP viewport hides the terminal,
+  /// or resumes it. Resuming returns whether output was dropped meanwhile, in
+  /// which case the terminal still shows the screen from before the pause.
+  bool setTerminalParsingPaused({required bool paused}) {
     if (_terminalParsingPaused == paused) {
-      return;
+      return false;
     }
     _terminalParsingPaused = paused;
     if (paused) {
       _terminalParsePumpTimer?.cancel();
       _terminalParsePumpTimer = null;
-      // The native viewport has no use for hidden terminal replay. A coherent
-      // MonkeyMux redraw is requested when terminal mode returns, so retaining
-      // megabytes here only competes with native scrolling and risks a large
-      // catch-up drain.
+      // The native viewport has no use for hidden terminal replay. Retaining
+      // megabytes here would only risk a large catch-up drain; the caller asks
+      // MonkeyMux to replay the active window when terminal mode returns.
+      _terminalOutputDroppedWhilePaused =
+          _terminalParseBacklog.isNotEmpty ||
+          _synchronizedOutputHold.isNotEmpty;
       _terminalParseBacklog.clear();
       _terminalParsePendingChars = 0;
       _terminalParseOffset = 0;
       _discardSynchronizedOutputHold();
-      return;
+      return false;
     }
+    final droppedOutput = _terminalOutputDroppedWhilePaused;
+    _terminalOutputDroppedWhilePaused = false;
     _lastTerminalParseNotifyAtMs = null;
     final terminal = _terminal;
     if (terminal != null && _terminalParseBacklog.isNotEmpty) {
       _pumpTerminalParse(terminal);
     }
     terminal?.notifyListeners();
+    return droppedOutput;
   }
 
+  /// Queues [data] for parsing and pumps as much as fits in a frame-time
+  /// budget. A single large remote replay (e.g. switching to a Copilot window
+  /// full of images) must not run the whole adapt/parse/control-query pipeline
+  /// synchronously, which would block the UI thread. The remainder resumes on
+  /// the next event-loop turn so the app stays responsive while draining as
+  /// fast as the device can manage.
   void _enqueueTerminalParse(Terminal terminal, String data) {
-    if (_terminalParsingPaused || data.isEmpty) {
+    if (data.isEmpty) {
+      return;
+    }
+    if (_terminalParsingPaused) {
+      _terminalOutputDroppedWhilePaused = true;
       return;
     }
     _terminalParseBacklog.add(data);
