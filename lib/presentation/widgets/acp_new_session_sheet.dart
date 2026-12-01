@@ -22,6 +22,7 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/notification_navigation.dart';
+import '../../app/router.dart';
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
 import '../../domain/models/acp_authentication.dart';
@@ -61,14 +62,14 @@ import 'premium_access.dart';
 
 /// Opens the staged new-session sheet, returning the launched session key when
 /// a session starts (so the caller can open its chat), or `null` otherwise.
-Future<AcpSessionKey?> showAcpNewSessionSheet(
+Future<AcpNativeLaunch?> showAcpNewSessionSheet(
   BuildContext context, {
   int? initialHostId,
   String? initialProviderId,
   String? initialWorkingDirectory,
   bool lockHost = false,
   bool lockProvider = false,
-}) => showModalBottomSheet<AcpSessionKey>(
+}) => showModalBottomSheet<AcpNativeLaunch>(
   context: context,
   isScrollControlled: true,
   useSafeArea: true,
@@ -81,6 +82,25 @@ Future<AcpSessionKey?> showAcpNewSessionSheet(
     lockProvider: lockProvider,
   ),
 );
+
+/// A native session started from the sheet, whose chat opens at once.
+///
+/// The sheet closes as soon as the session is tracked, while its agent may
+/// still be setting it up: its chat queues what is sent meanwhile, and shows
+/// a failed setup itself.
+@immutable
+final class AcpNativeLaunch {
+  /// Creates a started launch.
+  const AcpNativeLaunch({required this.key, required this.outcome});
+
+  /// Key to open the session's chat under now. A new session still being
+  /// set up has no id yet; its chat follows it to the key it gets.
+  final AcpSessionKey key;
+
+  /// The launch's result once its setup has finished, or `null` when it
+  /// ended without one.
+  final Future<AcpSessionLaunchResult?> outcome;
+}
 
 /// Defaults resolved for the ACP start-or-resume sheet.
 @immutable
@@ -248,6 +268,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   AgentWorktreeLaunch? _pendingWorktree;
   String? _error;
   var _authChooserShown = false;
+  // The chat has the launch from here, so this sheet no longer handles how
+  // it ends.
+  var _handedOff = false;
   var _providerCommandRequested = false;
   ({
     int hostId,
@@ -650,10 +673,16 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     AcpAuthenticationRequest request,
   ) {
     _authChooserShown = true;
+    // The sheet closes once the session is tracked; an agent that asks to
+    // sign in later is answered over whatever is on screen.
+    final host = mounted ? context : appNavigatorKey.currentContext;
+    if (host == null) return Future<AcpAuthenticationChoice?>.value();
     return acpAuthenticationChooser(
-      context,
+      host,
+      // Once the chat has the launch, nothing here acts on the provider's
+      // own sign-in command; the chat's failure view offers it instead.
       offerProviderCommand:
-          acpTerminalAuthCommandFor(request.providerId) != null,
+          !_handedOff && acpTerminalAuthCommandFor(request.providerId) != null,
       onProviderCommand: () => _providerCommandRequested = true,
     )(request);
   }
@@ -661,6 +690,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   Future<AcpSessionLaunchResult?> _launch({
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     bool reuseResolvedLaunch = false,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     final hostId = _hostId;
     final providerId = _providerId;
@@ -793,6 +823,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         // Re-send the roots the agent reported for this session alongside
         // the ones chosen here.
         workspace: _withListedDirectories(_workspace.options, agentSession),
+        onSessionPublished: onSessionPublished,
       );
     }
 
@@ -825,6 +856,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         autoApprovePermissions: launchPreferences.startInYoloMode,
         replace: replace,
         workspace: _workspace.options,
+        onSessionPublished: onSessionPublished,
       );
     }
     return manager.startNewSession(
@@ -838,6 +870,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       autoApprovePermissions: launchPreferences.startInYoloMode,
       replace: replace,
       workspace: _newSessionWorkspace(hostId, providerId),
+      onSessionPublished: onSessionPublished,
     );
   }
 
@@ -907,6 +940,21 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     _providerCommandRequested = false;
     final manager = ref.read(acpSessionManagerProvider);
     final prompt = _initialPrompt;
+    final outcome = Completer<AcpSessionLaunchResult?>();
+    _handedOff = false;
+    // The chat opens as soon as the session is tracked, as from anywhere
+    // else: the sheet closes, the first prompt waits in the session's queue,
+    // and the chat shows how its setup ends.
+    void handOff(AcpSessionKey key) {
+      if (_handedOff) return;
+      _handedOff = true;
+      _settleStarted(key, manager: manager, prompt: prompt);
+      if (mounted) {
+        Navigator.of(context)
+            .pop(AcpNativeLaunch(key: key, outcome: outcome.future));
+      }
+    }
+
     Future<AcpSessionLaunchResult?> launchAndSettle({
       List<AcpSessionKey> replace = const <AcpSessionKey>[],
       bool reuseResolvedLaunch = false,
@@ -914,6 +962,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       final result = await _launch(
         replace: replace,
         reuseResolvedLaunch: reuseResolvedLaunch,
+        onSessionPublished: handOff,
       );
       if (result case AcpSessionLaunchStarted(:final key)) {
         _settleStarted(key, manager: manager, prompt: prompt);
@@ -930,12 +979,16 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
           reuseResolvedLaunch: replace.isEmpty && afterSignIn,
         ),
       );
-      if (!mounted) {
+      outcome.complete(result);
+      // Its chat has it from here.
+      if (_handedOff || !mounted) {
         return;
       }
       switch (result) {
         case AcpSessionLaunchStarted(:final key):
-          Navigator.of(context).pop(key);
+          // Already running, so it was never set up here.
+          Navigator.of(context)
+              .pop(AcpNativeLaunch(key: key, outcome: outcome.future));
         case AcpSessionLaunchFailed(
           :final key,
           :final error,
@@ -975,7 +1028,8 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
           setState(() => _busy = false);
       }
     } on Object {
-      if (mounted) {
+      if (!outcome.isCompleted) outcome.complete(null);
+      if (mounted && !_handedOff) {
         setState(() {
           _busy = false;
           _error = 'Could not start the session. Try again.';

@@ -13,6 +13,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
 import '../../domain/models/monetization.dart';
+import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/host_setup_checklist_service.dart';
 import '../../domain/services/local_notification_service.dart'
@@ -22,6 +23,7 @@ import '../../domain/services/monkeymux_installer_service.dart';
 import '../../domain/services/ssh_exec_queue.dart';
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/tmux_service.dart';
+import '../controllers/acp_open_chats.dart';
 import '../providers/entity_list_providers.dart';
 import '../providers/host_setup_checklist_providers.dart';
 import '../screens/agent_management_screen.dart';
@@ -510,23 +512,41 @@ Future<void> _startAgentChat(
 ) async {
   final store = ref.read(hostSetupPersistedStateProvider.notifier);
   final router = GoRouter.of(context);
-  final key = await showAcpNewSessionSheet(
+  final container = ProviderScope.containerOf(context, listen: false);
+  final openChats = ref.read(acpOpenChatsProvider);
+  final manager = ref.read(acpSessionManagerProvider);
+  final launch = await showAcpNewSessionSheet(
     context,
     initialHostId: host.id,
     lockHost: true,
   );
-  if (key == null) return;
-  await store.markDone(host.id, {HostSetupStep.agentSignIn});
-  ref.invalidate(hostIdsWithAgentSessionsProvider);
-  if (context.mounted) await Navigator.of(context).maybePop();
-  unawaited(
-    router.push<void>(
-      buildAgentChatLocation(
-        hostId: key.host.hostId,
-        providerId: key.provider.providerId,
-        bridgeId: key.bridgeId,
-        acpSessionId: key.acpSessionId,
-      ),
-    ),
+  if (launch == null) return;
+  final key = launch.key;
+  final location = buildAgentChatLocation(
+    hostId: key.host.hostId,
+    providerId: key.provider.providerId,
+    bridgeId: key.bridgeId,
+    acpSessionId: key.acpSessionId,
   );
+  // The chat opens while the agent may still be starting; the step is done
+  // once it has started, signed in.
+  unawaited(
+    launch.outcome.then((result) async {
+      switch (result) {
+        case AcpSessionLaunchStarted():
+          await store.markDone(host.id, {HostSetupStep.agentSignIn});
+          container.invalidate(hostIdsWithAgentSessionsProvider);
+        case AcpSessionLaunchFailed():
+          notifyNativeAcpSetupFailed(
+            openChats: openChats,
+            manager: manager,
+            key: key,
+            show: () => unawaited(router.push<void>(location)),
+          );
+        case AcpSessionLaunchBlocked() || null:
+      }
+    }),
+  );
+  if (context.mounted) await Navigator.of(context).maybePop();
+  unawaited(router.push<void>(location));
 }

@@ -154,6 +154,37 @@ AcpSessionState _session({
   );
 }
 
+/// A new session whose agent is still setting it up: it has no id yet, and
+/// no capabilities until `initialize` answers.
+AcpSessionState _setupSession({
+  AcpConnectionStatus status = AcpConnectionStatus.initializing,
+  bool initialized = false,
+  bool image = false,
+}) {
+  final now = DateTime(2026);
+  return AcpSessionState(
+    key: AcpSessionKey.of(
+      hostId: 1,
+      providerId: 'copilot',
+      bridgeId: 'bridge',
+      acpSessionId: '',
+    ),
+    providerLabel: 'Copilot',
+    cwd: '/home',
+    status: status,
+    createdAt: now,
+    lastActivityAt: now,
+    initialization: initialized
+        ? AcpInitializeResult(
+            protocolVersion: 1,
+            agentCapabilities: AcpAgentCapabilities(
+              prompt: AcpPromptCapabilities(image: image),
+            ),
+          )
+        : null,
+  );
+}
+
 AcpComposerController _controller(
   RecordingAcpSessionManager manager, {
   AcpAttachmentPreparationService? preparation,
@@ -193,6 +224,102 @@ void registerPresentationControllersAcpComposerControllerTests() {
 
       controller.updateSession(
         _session(status: AcpConnectionStatus.reconnecting),
+      );
+      expect(controller.canSend, isFalse);
+    });
+
+    test('queues a draft while a new session is being set up', () async {
+      final manager = RecordingAcpSessionManager();
+      final controller = _controller(manager, session: _setupSession())
+        ..setText('start on this');
+      addTearDown(controller.dispose);
+
+      expect(controller.isSessionReady, isFalse);
+      expect(controller.queuesUntilReady, isTrue);
+      expect(controller.canSend, isTrue);
+      expect(await controller.send(), isTrue);
+      expect(controller.text, isEmpty);
+      expect(
+        (manager.prompts.single.single as AcpTextContent).text,
+        'start on this',
+      );
+    });
+
+    test('holds attachments during setup until the agent says what it '
+        'accepts', () {
+      final manager = RecordingAcpSessionManager();
+      final controller = _controller(manager, session: _setupSession());
+      addTearDown(controller.dispose);
+      var notified = 0;
+      controller
+        ..addAttachment(
+          AcpAttachmentCandidate.memory(
+            name: 'shot.png',
+            bytes: _png(),
+            mimeType: 'image/png',
+          ),
+        )
+        ..addListener(() => notified++);
+      expect(controller.canSend, isFalse);
+
+      controller.updateSession(_setupSession(initialized: true));
+      expect(notified, 1);
+      expect(controller.canSend, isTrue);
+    });
+
+    test('takes a prompt back with its attachments when a failed setup '
+        'returns it', () async {
+      var claims = 0;
+      final manager = RecordingAcpSessionManager()
+        ..throwOnPrompt = AcpPromptReturnedException(() {
+          claims++;
+          return true;
+        });
+      final controller = _controller(
+        manager,
+        session: _setupSession(initialized: true, image: true),
+      )..setText('look at this');
+      addTearDown(controller.dispose);
+      controller.addAttachment(
+        AcpAttachmentCandidate.memory(
+          name: 'shot.png',
+          bytes: _png(),
+          mimeType: 'image/png',
+        ),
+      );
+
+      expect(await controller.send(), isTrue);
+      await Future<void>.delayed(Duration.zero);
+      expect(claims, 1);
+      expect(controller.text, 'look at this');
+      expect(controller.attachments.single.candidate.name, 'shot.png');
+    });
+
+    test('leaves a returned prompt the chat already took', () async {
+      final manager = RecordingAcpSessionManager()
+        ..throwOnPrompt = AcpPromptReturnedException(() => false);
+      final controller = _controller(manager, session: _setupSession())
+        ..setText('already back');
+      addTearDown(controller.dispose);
+
+      expect(await controller.send(), isTrue);
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.text, isEmpty);
+    });
+
+    test('does not queue for a session that is reconnecting or needs '
+        'sign-in', () {
+      final manager = RecordingAcpSessionManager();
+      final controller = _controller(
+        manager,
+        session: _session(status: AcpConnectionStatus.connecting),
+      )..setText('hello');
+      addTearDown(controller.dispose);
+      expect(controller.queuesUntilReady, isFalse);
+      expect(controller.canSend, isFalse);
+
+      controller.updateSession(
+        _setupSession(status: AcpConnectionStatus.authenticationRequired),
       );
       expect(controller.canSend, isFalse);
     });

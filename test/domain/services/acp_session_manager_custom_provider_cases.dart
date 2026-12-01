@@ -18,6 +18,10 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 
 import '../../helpers/acp_test_fakes.dart';
 
+// Set to fail the next session/new, as a setup that fails after its chat
+// opened.
+var _failNextNewSession = false;
+
 class _Connector extends FakeAcpBridgeConnector {
   _Connector()
     : super(
@@ -25,6 +29,11 @@ class _Connector extends FakeAcpBridgeConnector {
         transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
           onRequest: (transport, id, method, _) {
             if (method == 'session/new') {
+              if (_failNextNewSession) {
+                _failNextNewSession = false;
+                transport.replyError(id, -32603, 'setup failed');
+                return true;
+              }
               transport.reply(id, const {'sessionId': 'custom-session'});
               return true;
             }
@@ -111,6 +120,7 @@ void registerDomainServicesAcpSessionManagerCustomProviderTests() {
     late AcpSessionManager manager;
 
     setUp(() {
+      _failNextNewSession = false;
       database = AppDatabase.forTesting(NativeDatabase.memory());
       connector = _Connector();
       lookup = _Lookup();
@@ -435,6 +445,61 @@ void registerDomainServicesAcpSessionManagerCustomProviderTests() {
           expect(connector.stopped, isEmpty);
         },
       );
+    });
+
+    group('starting again after a failed setup', () {
+      late AcpSessionKey failed;
+
+      setUp(() async {
+        final goose = _goose().approve();
+        lookup.definitions[goose.id] = goose;
+        _failNextNewSession = true;
+        final published = <AcpSessionKey>[];
+        final result = await manager.startNewSession(
+          hostId: 1,
+          providerId: goose.id,
+          cwd: '/repo',
+          onSessionPublished: published.add,
+        );
+        expect(result, isA<AcpSessionLaunchFailed>());
+        failed = published.single;
+        expect(manager.setupFailure(failed), isNotNull);
+      });
+
+      test('starts the command and name approved now', () async {
+        lookup.definitions['goose'] = lookup.definitions['goose']!
+            .edit(label: 'Goose (work)')
+            .approve();
+
+        final result = await manager.retrySetup(failed);
+
+        expect(result, isA<AcpSessionLaunchStarted>());
+        expect(connector.started, hasLength(2));
+        expect(connector.started.last.providerLabel, 'Goose (work)');
+      });
+
+      test(
+        'starts nothing once the definition is no longer approved',
+        () async {
+          lookup.definitions['goose'] = lookup.definitions['goose']!.edit(
+            launchCommand: AcpLaunchCommand(executable: '/bin/sh'),
+          );
+
+          final result = await manager.retrySetup(failed);
+
+          expect(result, isA<AcpSessionLaunchFailed>());
+          expect(connector.started, hasLength(1));
+        },
+      );
+
+      test('starts nothing once the definition is deleted', () async {
+        lookup.definitions.remove('goose');
+
+        final result = await manager.retrySetup(failed);
+
+        expect(result, isA<AcpSessionLaunchFailed>());
+        expect(connector.started, hasLength(1));
+      });
     });
 
     test('an unknown provider id still fails as unknown', () async {

@@ -2,6 +2,7 @@
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
@@ -96,6 +97,84 @@ class FakeAcpSessionManager extends AcpSessionManager {
   final List<String> deleted = <String>[];
   final List<String> selected = <String>[];
   final List<({int hostId, String providerId, String cwd})> starts = [];
+
+  /// Handed out by [takeReturnedPrompts], by session key value.
+  final Map<String, List<List<AcpContentBlock>>> returnedPrompts =
+      <String, List<List<AcpContentBlock>>>{};
+
+  /// Bump after changing [returnedPrompts].
+  final ValueNotifier<int> returnedRevision = ValueNotifier<int>(0);
+
+  @override
+  ValueListenable<int> get returnedPromptsRevision => returnedRevision;
+
+  @override
+  List<List<AcpContentBlock>> takeReturnedPrompts(AcpSessionKey key) =>
+      returnedPrompts.remove(key.value) ?? const <List<AcpContentBlock>>[];
+
+  @override
+  void restoreReturnedPrompts(
+    AcpSessionKey key,
+    List<List<AcpContentBlock>> prompts,
+  ) => returnedPrompts.putIfAbsent(key.value, () => []).insertAll(0, prompts);
+
+  @override
+  void moveReturnedPrompts(AcpSessionKey from, AcpSessionKey to) {
+    final moved = returnedPrompts.remove(from.value);
+    if (moved != null) {
+      returnedPrompts.putIfAbsent(to.value, () => []).insertAll(0, moved);
+    }
+  }
+
+  /// Answered by [setupFailure], by session key value.
+  final Map<String, AcpSetupFailure> setupFailures =
+      <String, AcpSetupFailure>{};
+
+  /// Keys [retrySetup] was asked to start again.
+  final List<AcpSessionKey> retriedSetups = <AcpSessionKey>[];
+
+  /// Published by [retrySetup] as the fresh start's session.
+  AcpSessionState? retrySetupState;
+
+  /// When set, [retrySetup] ends with this once it has published
+  /// [retrySetupState], instead of starting it.
+  Completer<AcpSessionLaunchResult>? retrySetupOutcome;
+
+  @override
+  AcpSetupFailure? setupFailure(AcpSessionKey key) => setupFailures[key.value];
+
+  @override
+  Future<AcpSessionLaunchResult> retrySetup(
+    AcpSessionKey key, {
+    AcpAuthenticationChooser? chooseAuthentication,
+    List<AcpSessionKey> replace = const <AcpSessionKey>[],
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) async {
+    retriedSetups.add(key);
+    final retried = retrySetupState;
+    if (retried == null) {
+      return AcpSessionLaunchFailed(
+        key,
+        const AcpSessionError(
+          kind: AcpSessionErrorKind.unknown,
+          message: 'Retry failed.',
+        ),
+      );
+    }
+    setupFailures.remove(key.value);
+    emit(AcpSessionManagerState(sessions: [..._current.sessions, retried]));
+    onSessionPublished?.call(retried.key);
+    final outcome = retrySetupOutcome;
+    if (outcome != null) return outcome.future;
+    return AcpSessionLaunchStarted(retried.key);
+  }
+
+  /// Published by [startNewSession] as soon as it starts, as the manager does
+  /// once the bridge exists, before the launch completes.
+  AcpSessionState? startSetupState;
+
+  /// Holds [startNewSession] after it published [startSetupState].
+  Completer<void>? startSetupGate;
   final List<AcpLaunchCommand?> startLaunchOverrides = <AcpLaunchCommand?>[];
   final List<bool> startAutoApprovePermissions = <bool>[];
   final List<AcpSessionWorkspaceOptions?> startWorkspaces =
@@ -115,6 +194,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
       <MonkeyMuxAcpBridgeMetadata?>[];
   final List<(String, String)> permissionResponses = <(String, String)>[];
   final List<({int hostId, String bridgeId})> releasedMuxBridges = [];
+
+  /// Bridges [closingMuxWindow] was told the user is closing the window of.
+  final List<({int hostId, String bridgeId})> closingMuxBridges = [];
   final Map<String, String> pendingWriteContents = <String, String>{};
   final List<String> declinedElicitations = <String>[];
 
@@ -167,6 +249,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
 
   /// Prompts sent with [prompt], in call order.
   final List<List<AcpContentBlock>> sentPrompts = <List<AcpContentBlock>>[];
+
+  /// The key each of [sentPrompts] was sent to.
+  final List<AcpSessionKey> sentPromptKeys = <AcpSessionKey>[];
 
   /// When set, [prompt] fails with this error.
   Object? promptError;
@@ -244,6 +329,15 @@ class FakeAcpSessionManager extends AcpSessionManager {
     required String bridgeId,
   }) async {
     releasedMuxBridges.add((hostId: hostId, bridgeId: bridgeId));
+  }
+
+  @override
+  VoidCallback closingMuxWindow({
+    required int hostId,
+    required String bridgeId,
+  }) {
+    closingMuxBridges.add((hostId: hostId, bridgeId: bridgeId));
+    return super.closingMuxWindow(hostId: hostId, bridgeId: bridgeId);
   }
 
   @override
@@ -401,6 +495,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     bool autoApprovePermissions = false,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     starts.add((hostId: hostId, providerId: providerId, cwd: cwd));
     startLaunchOverrides.add(launchCommandOverride);
@@ -408,6 +503,13 @@ class FakeAcpSessionManager extends AcpSessionManager {
     startWorkspaces.add(workspace);
     startChoosers.add(chooseAuthentication);
     await _askChooser(chooseAuthentication);
+    final setup = startSetupState;
+    if (setup != null) {
+      // The bridge exists: the session is tracked while the agent sets it up.
+      emit(AcpSessionManagerState(sessions: [..._current.sessions, setup]));
+      onSessionPublished?.call(setup.key);
+      await startSetupGate?.future;
+    }
     return startNewSessionResults.isNotEmpty
         ? startNewSessionResults.removeAt(0)
         : startNewSessionResult;
@@ -436,6 +538,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
     bool takeOver = false,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     reconnectTakeOvers.add(takeOver);
     reconnectWorkspaces.add(workspace);
@@ -476,6 +579,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     List<AcpContentBlock> content,
   ) async {
     sentPrompts.add(List<AcpContentBlock>.of(content));
+    sentPromptKeys.add(key);
     final error = promptError;
     if (error != null) {
       // ignore: only_throw_errors

@@ -11772,6 +11772,95 @@ void registerTerminalScreenTests({required int partIndex}) {
         },
       );
 
+      testWidgets(
+        'a new native chat keeps its view when setup names its session',
+        (tester) async {
+          final tmuxService = _MockTmuxService();
+          final monkeyMuxService = _MockMonkeyMuxService();
+          const bridgeId = '0123456789abcdef0123456789abcdef';
+          final setupKey = fakeAcpKey(
+            hostId: host.id,
+            providerId: AcpBuiltinProviderIds.pi,
+            bridgeId: bridgeId,
+            acpSessionId: '',
+          );
+          final namedKey = fakeAcpKey(
+            hostId: host.id,
+            providerId: AcpBuiltinProviderIds.pi,
+            bridgeId: bridgeId,
+            acpSessionId: 'native-session',
+          );
+          final acpManager = FakeAcpSessionManager(
+            sessions: [
+              fakeAcpSession(
+                key: setupKey,
+                providerLabel: 'Pi',
+                status: AcpConnectionStatus.initializing,
+              ),
+            ],
+          );
+          addTearDown(acpManager.dispose);
+          session.activeNativeAcpSessionKey = setupKey;
+          addTearDown(() => session.activeNativeAcpSessionKey = null);
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          when(
+            () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
+          ).thenAnswer((_) async => true);
+          when(() => monkeyMuxService.listWindows(session, 'work')).thenAnswer(
+            (_) async => const [
+              TmuxWindow(
+                index: 0,
+                id: '@1',
+                name: 'Pi',
+                isActive: true,
+                nativeAcpBridgeId: bridgeId,
+                nativeAcpProviderId: AcpBuiltinProviderIds.pi,
+              ),
+            ],
+          );
+          when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+          when(() => tmuxService.prefetchInstalledAgentTools(session))
+              .thenAnswer((_) async {});
+          await pumpScreen(
+            tester,
+            tmuxService: tmuxService,
+            monkeyMuxService: monkeyMuxService,
+            acpSessionManager: acpManager,
+          );
+          // The setup banner animates until the agent is ready.
+          Future<void> pumpFrames() async {
+            for (var frame = 0; frame < 10; frame++) {
+              await tester.pump(const Duration(milliseconds: 50));
+            }
+          }
+
+          await pumpFrames();
+          final chat = find.byType(AgentChatScreen);
+          expect(tester.widget<AgentChatScreen>(chat).acpSessionId, isEmpty);
+          final view = tester.state(chat);
+
+          acpManager.emit(
+            AcpSessionManagerState(
+              sessions: [fakeAcpSession(key: namedKey, providerLabel: 'Pi')],
+            ),
+          );
+          await pumpFrames();
+
+          // The same view, so the composer and keyboard stay as they were.
+          expect(tester.state(chat), same(view));
+          expect(
+            tester.widget<AgentChatScreen>(chat).acpSessionId,
+            namedKey.acpSessionId,
+          );
+          expect(session.activeNativeAcpSessionKey, namedKey);
+        },
+      );
+
       // A native chat over a shell window hides the terminal, which drops
       // output instead of parsing it, including the replay of a window created
       // from the chat. Returning must not leave the screen from before it.
@@ -12360,6 +12449,10 @@ void registerTerminalScreenTests({required int partIndex}) {
             isEmpty,
             reason: 'local ownership stays until remote close succeeds',
           );
+          // Told before the close is sent: a setup it ends is no failure.
+          expect(acpManager.closingMuxBridges, [
+            (hostId: host.id, bridgeId: bridgeId),
+          ]);
 
           closeWindowCompleter.complete();
           await tester.pump();

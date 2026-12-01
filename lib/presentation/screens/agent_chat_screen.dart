@@ -28,6 +28,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../app/theme.dart';
 import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_authentication.dart';
+import '../../domain/models/acp_composer_draft.dart';
 import '../../domain/models/acp_content.dart' show AcpTextContent;
 import '../../domain/models/acp_native_preview.dart';
 import '../../domain/models/acp_protocol.dart'
@@ -54,6 +55,7 @@ import '../../domain/services/ssh_service.dart';
 import '../controllers/acp_chat_actions_controller.dart';
 import '../controllers/acp_composer_controller.dart';
 import '../controllers/acp_composer_draft_persistence.dart';
+import '../controllers/acp_open_chats.dart';
 import '../controllers/acp_sftp_client_cache.dart';
 import '../controllers/acp_transcript_search_controller.dart';
 import '../controllers/acp_unread_tracker.dart';
@@ -197,6 +199,7 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.onFontSizeCommitted,
     this.onExitEmbedded,
     this.onSessionChanged,
+    this.onSessionRekeyed,
     this.onPreviewChanged,
     this.onNativePreviewChanged,
     this.initialScrollState,
@@ -247,6 +250,11 @@ class AgentChatScreen extends ConsumerStatefulWidget {
   /// Replaces the active embedded conversation after a fork.
   final ValueChanged<AcpSessionKey>? onSessionChanged;
 
+  /// Reports that this view now shows its session under another key: the
+  /// one a new session's setup gave it, or a fresh start after its setup
+  /// failed. The view stays the same, with its draft and keyboard.
+  final void Function(AcpSessionKey from, AcpSessionKey to)? onSessionRekeyed;
+
   /// Publishes a bounded conversation preview for connection cards.
   final AcpChatPreviewChanged? onPreviewChanged;
 
@@ -269,6 +277,9 @@ class AgentChatScreen extends ConsumerStatefulWidget {
 
 class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   late AcpSessionKey _key;
+  late final AcpOpenChats _openChats;
+  late final ValueListenable<int> _returnedPrompts;
+  var _retryingSetup = false;
   late final AcpComposerController _composer;
   late final AcpComposerDraftPersistence _draftPersistence;
   late final ScrollController _scroll;
@@ -337,6 +348,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       bridgeId: widget.bridgeId,
       acpSessionId: widget.acpSessionId,
     );
+    _openChats = ref.read(acpOpenChatsProvider)..add(_key, _isOnScreen);
+    _returnedPrompts =
+        ref.read(acpSessionManagerProvider).returnedPromptsRevision
+          ..addListener(_takeReturnedPromptsLater);
     final retainedScroll = widget.initialScrollState;
     _autoScroll = retainedScroll?.autoScroll ?? true;
     _showJumpToLatest = !_autoScroll;
@@ -355,6 +370,30 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       controller: _composer,
       store: ref.read(acpComposerDraftStoreProvider),
     )..start();
+    // A draft typed during setup reaches the named session even if this chat
+    // closes first.
+    ref.read(acpSetupDraftFollowerProvider);
+    // Messages handed back by a failed setup go into the composer as soon
+    // as it can take them: now, after a send it is preparing, or later.
+    _composer.addListener(_takeReturnedPrompts);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _takeReturnedPrompts());
+    if (_key.acpSessionId.isEmpty) {
+      final named = _sessionIn(manager.state);
+      if (named == null) {
+        // Its setup ended without a session; there is nothing to wait for.
+        _connecting = false;
+      } else if (_isSetupSuccessor(named.key)) {
+        // Reopened under a new session's setup key after setup named it.
+        final setupKey = _key;
+        _moveTo(named.key, named);
+        _rememberSetupSelection(named.key);
+        if (widget.embedded) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) widget.onSessionRekeyed?.call(setupKey, _key);
+          });
+        }
+      }
+    }
     _scroll.addListener(_onScroll);
     _search.addListener(_onSearchChanged);
     _attachChatActions(widget.chatActions);
@@ -385,6 +424,252 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       oldWidget.chatActions?.detach(this);
       _attachChatActions(widget.chatActions);
     }
+    // The shell moved this view to the key a new session's setup gave it.
+    final widgetKey = AcpSessionKey.of(
+      hostId: widget.hostId,
+      providerId: widget.providerId,
+      bridgeId: widget.bridgeId,
+      acpSessionId: widget.acpSessionId,
+    );
+    if (widgetKey != _key && _isSetupSuccessor(widgetKey)) {
+      _moveTo(
+        widgetKey,
+        ref.read(acpSessionManagerProvider).state.byKeyValue(widgetKey.value),
+      );
+    }
+  }
+
+  /// Whether [key] names the session this view was opened for while that
+  /// new session was still being set up without an id. Its bridge was
+  /// started for it alone.
+  bool _isSetupSuccessor(AcpSessionKey key) =>
+      _key.acpSessionId.isEmpty &&
+      key.acpSessionId.isNotEmpty &&
+      key.hostId == _key.hostId &&
+      key.providerId == _key.providerId &&
+      key.bridgeId == _key.bridgeId;
+
+  /// The session this view shows, found under the key its setup gave it
+  /// once a new session is named.
+  AcpSessionState? _sessionIn(AcpSessionManagerState state) =>
+      state.byKeyValue(_key.value) ??
+      (_key.acpSessionId.isEmpty
+          ? state.sessions.where((s) => _isSetupSuccessor(s.key)).firstOrNull
+          : null);
+
+  /// Moves this view, its draft and queued prompts to the key setup gave
+  /// [session], keeping the composer mounted so typing carries on.
+  void _followSetupKey(AcpSessionState session) {
+    if (!_isSetupSuccessor(session.key)) return;
+    final setupKey = _key;
+    setState(() => _moveTo(session.key, session));
+    unawaited(_ensureSftpClient());
+    _rememberSetupSelection(session.key);
+    if (widget.embedded) widget.onSessionRekeyed?.call(setupKey, session.key);
+  }
+
+  // The route this chat is in; a route pushed over it hides it.
+  ModalRoute<Object?>? _route;
+
+  bool _isOnScreen() => mounted && (_route?.isCurrent ?? true);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route = ModalRoute.of(context);
+  }
+
+  /// Lets the composers that sent the returned prompts claim them first,
+  /// with their attachments; this chat takes the rest.
+  void _takeReturnedPromptsLater() =>
+      unawaited(Future<void>(_takeReturnedPrompts));
+
+  /// Puts prompts the session could not run back in the composer, as text,
+  /// so nothing typed is lost.
+  void _takeReturnedPrompts() {
+    if (!mounted || !_composer.isEditable) return;
+    final manager = ref.read(acpSessionManagerProvider);
+    final key = _key;
+    final returned = manager.takeReturnedPrompts(key);
+    if (returned.isEmpty) return;
+    final text = [
+      for (final content in returned)
+        content.whereType<AcpTextContent>().map((block) => block.text).join(),
+    ].where((prompt) => prompt.trim().isNotEmpty).join('\n\n');
+    if (text.isEmpty) return;
+    final restored = _composer.restoreDraft(
+      AcpComposerDraftSnapshot(text: text, caret: text.length),
+      notice: const AcpRestoredDraftNotice(fromEarlierRun: false),
+    );
+    // A send being prepared locks the draft; try again once it is done.
+    if (!restored) manager.restoreReturnedPrompts(key, returned);
+  }
+
+  /// Shows [next] in this view from now on, carrying the draft over.
+  void _moveTo(AcpSessionKey next, AcpSessionState? session) {
+    // Messages handed back under the old key, and not yet in the composer,
+    // come along.
+    ref.read(acpSessionManagerProvider).moveReturnedPrompts(_key, next);
+    _openChats
+      ..remove(_key, _isOnScreen)
+      ..add(next, _isOnScreen);
+    _key = next;
+    _composer.rebindSession(next, session: session);
+  }
+
+  /// Starts the session whose setup failed again, and follows it to the
+  /// key its fresh start gets.
+  Future<void> _retrySetup() async {
+    if (_retryingSetup) return;
+    final manager = ref.read(acpSessionManagerProvider);
+    // Captured now: the new start may fail after the user left this chat.
+    final router = GoRouter.maybeOf(context);
+    final openEmbedded = widget.embedded ? widget.onSessionChanged : null;
+    final failedKey = _key;
+    AcpSessionKey? restarted;
+    setState(() {
+      _retryingSetup = true;
+      _connectError = null;
+    });
+    void follow(AcpSessionKey next) {
+      restarted = next;
+      if (!mounted || _key != failedKey) return;
+      setState(() => _moveTo(next, manager.state.byKeyValue(next.value)));
+      if (widget.embedded) widget.onSessionRekeyed?.call(failedKey, next);
+    }
+
+    try {
+      final result = await runAcpLaunchWithConcurrencyResolution(
+        context,
+        ref,
+        launch: (replace) => manager.retrySetup(
+          failedKey,
+          replace: replace,
+          chooseAuthentication: acpAuthenticationChooser(context),
+          onSessionPublished: follow,
+        ),
+      );
+      // A new start that fails after its chat opened is shown by that chat;
+      // when it is not on screen, a notice says so, as for any launch.
+      if ((result, restarted) case (
+        AcpSessionLaunchFailed(),
+        final AcpSessionKey key,
+      )) {
+        notifyNativeAcpSetupFailed(
+          openChats: _openChats,
+          manager: manager,
+          key: key,
+          show: () {
+            if (openEmbedded != null && mounted) {
+              openEmbedded(key);
+              return;
+            }
+            unawaited(
+              router?.push<void>(
+                buildAgentChatLocation(
+                  hostId: key.hostId,
+                  providerId: key.providerId,
+                  bridgeId: key.bridgeId,
+                  acpSessionId: key.acpSessionId,
+                ),
+              ),
+            );
+          },
+        );
+      }
+      if (!mounted) return;
+      // A failure before the new session existed leaves this view on the
+      // old failure; say what stopped the new start.
+      if (result case AcpSessionLaunchFailed(:final error)
+          when _key == failedKey) {
+        _showSnack(error.message);
+      }
+    } on Object catch (error) {
+      if (error is! Exception) rethrow;
+      if (mounted) _showSnack('Could not start the agent. Try again.');
+    } finally {
+      if (mounted) setState(() => _retryingSetup = false);
+    }
+  }
+
+  /// Runs the sign-in the failed setup asked for, then starts it again.
+  Future<void> _signInAndRetry(AcpTerminalAuthLaunch launch) async {
+    final signedIn = await runAcpTerminalSignIn(context, ref, launch);
+    if (!signedIn || !mounted) return;
+    // The login ran outside the agent connection, and an agent left running
+    // by a failed reopen may keep its old credentials: stop its bridge, if
+    // no other session uses it, so the retry starts a fresh one.
+    await ref.read(acpSessionManagerProvider).stopUnusedBridge(_key);
+    if (mounted) await _retrySetup();
+  }
+
+  Widget _buildSetupFailure(AcpSetupFailure failure) {
+    final signIn = failure.terminalAuthentication;
+    final canOpenTerminal =
+        signIn == null &&
+        failure.error.kind == AcpSessionErrorKind.authenticationRequired;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(FluttyTheme.spacingLg),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            BrandErrorState(
+              title: 'couldn’t start ${failure.providerLabel}',
+              message: switch (failure.returnedPromptCount) {
+                0 => failure.error.message,
+                // This view has no composer; starting again shows them in
+                // it.
+                1 =>
+                  '${failure.error.message} Your message wasn’t sent. It '
+                      'will be in the composer when you start again.',
+                _ =>
+                  '${failure.error.message} Your messages weren’t sent. '
+                      'They will be in the composer when you start again.',
+              },
+              onRetry: _retryingSetup || signIn != null ? null : _retrySetup,
+            ),
+            if (_retryingSetup) ...[
+              const SizedBox(height: FluttyTheme.spacingLg),
+              const CircularProgressIndicator(),
+            ],
+            if (signIn != null) ...[
+              const SizedBox(height: FluttyTheme.spacingLg),
+              FilledButton.icon(
+                onPressed: _retryingSetup
+                    ? null
+                    : () => unawaited(_signInAndRetry(signIn)),
+                icon: const Icon(Icons.login),
+                label: const Text('Sign in and start again'),
+              ),
+            ],
+            if (canOpenTerminal) ...[
+              const SizedBox(height: FluttyTheme.spacingLg),
+              OutlinedButton.icon(
+                onPressed: _openTerminalForAuth,
+                icon: const Icon(Icons.terminal),
+                label: const Text('Open Terminal'),
+              ),
+            ],
+            const SizedBox(height: FluttyTheme.spacingSm),
+            TextButton.icon(
+              onPressed: _leaveChat,
+              icon: const Icon(Icons.window_outlined),
+              label: const Text('Back to windows'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Records [key] as the chat to come back to, as a reconnect does, when
+  /// the manager kept the selection on it: a session selected elsewhere
+  /// while this one was set up stays selected.
+  void _rememberSetupSelection(AcpSessionKey key) {
+    final manager = ref.read(acpSessionManagerProvider);
+    if (manager.state.selectedKey != key.value) return;
+    unawaited(manager.selectSession(key));
   }
 
   void _attachChatActions(AcpChatActionsController? actions) => actions?.attach(
@@ -437,6 +722,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   @override
   void dispose() {
+    _openChats.remove(_key, _isOnScreen);
+    _returnedPrompts.removeListener(_takeReturnedPromptsLater);
+    _composer.removeListener(_takeReturnedPrompts);
     // A server-driven window switch can remove this chat underneath its routes.
     // The navigator can be torn down in the same frame.
     if (_subagentRoutes.isNotEmpty) {
@@ -536,6 +824,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       unawaited(_ensureSftpClient());
       return;
     }
+    // A new session still being set up belongs to its launch, and has no
+    // id to reconnect to.
+    if (_key.acpSessionId.isEmpty) {
+      setState(() => _connecting = false);
+      return;
+    }
     setState(() {
       _connecting = true;
       _connectError = null;
@@ -556,17 +850,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         case AcpSessionLaunchStarted(:final key):
           final keyChanged = key != _key;
           setState(() {
-            _key = key;
+            if (keyChanged) _moveTo(key, manager.state.byKeyValue(key.value));
             _connecting = false;
           });
-          if (keyChanged) {
-            _composer.rebindSession(
-              key,
-              session: manager.state.byKeyValue(key.value),
-            );
-            if (widget.embedded) {
-              widget.onSessionChanged?.call(key);
-            }
+          if (keyChanged && widget.embedded) {
+            widget.onSessionChanged?.call(key);
           }
           unawaited(manager.selectSession(key));
           unawaited(_ensureSftpClient());
@@ -1305,15 +1593,38 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     }
 
     final sessionProvider = acpSessionManagerStateProvider.select(
-      (state) => state.asData?.value.byKeyValue(_key.value),
+      (state) => switch (state.asData?.value) {
+        final state? => _sessionIn(state),
+        null => null,
+      },
     );
     ref.listen<AcpSessionState?>(sessionProvider, (previousSession, session) {
+      if (session != null && session.key != _key) {
+        _followSetupKey(session);
+      }
+      if (session == null && previousSession != null) {
+        final failed =
+            ref.read(acpSessionManagerProvider).setupFailure(_key) != null;
+        if (failed) {
+          // Its setup failed: this view says why and can start it again,
+          // keeping what was typed.
+          setState(() => _connecting = false);
+        } else if (_key.acpSessionId.isEmpty) {
+          // Closed while it was being set up: nothing is left to show.
+          setState(() => _connecting = false);
+          if (widget.embedded) widget.onExitEmbedded?.call();
+        }
+      }
       _composer.updateSession(session);
       _syncClientCommands();
       if (!identical(previousSession?.timeline, session?.timeline)) {
         _scheduleAutoScroll();
       }
-      if (session != null && session.status == AcpConnectionStatus.ready) {
+      // A new session being set up takes attachments once the agent says
+      // what it accepts, so open SFTP for their uploads already.
+      if (session != null &&
+          (session.status == AcpConnectionStatus.ready ||
+              session.queuesPromptsDuringSetup)) {
         unawaited(_ensureSftpClient());
       }
     });
@@ -1508,7 +1819,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           if (mounted) _search.close();
         });
       }
-      final content = _connectError != null
+      final setupFailure = ref
+          .read(acpSessionManagerProvider)
+          .setupFailure(_key);
+      final content = setupFailure != null
+          ? _buildSetupFailure(setupFailure)
+          : _connectError != null
           ? _buildConnectError(_connectError!)
           : _connecting
           ? const Center(child: CircularProgressIndicator())
@@ -2502,10 +2818,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         switch (restarted) {
           case AcpSessionLaunchStarted(key: final next):
             if (next != _key) {
-              setState(() => _key = next);
-              _composer.rebindSession(
-                next,
-                session: manager.state.byKeyValue(next.value),
+              setState(
+                () => _moveTo(next, manager.state.byKeyValue(next.value)),
               );
               if (widget.embedded) widget.onSessionChanged?.call(next);
             }
@@ -2818,7 +3132,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   /// Opens the new-chat sheet for this host, agent, and folder, then opens
   /// the chat it starts, the way a fork does.
   Future<void> _startNewChatLikeThis(AcpSessionState session) async {
-    final key = await showAcpNewSessionSheet(
+    final router = GoRouter.of(context);
+    final launch = await showAcpNewSessionSheet(
       context,
       initialHostId: _key.hostId,
       initialProviderId: _key.providerId,
@@ -2826,18 +3141,38 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       lockHost: true,
       lockProvider: true,
     );
-    if (!mounted || key == null) return;
+    if (!mounted || launch == null) return;
+    // The new chat opens as soon as its session is tracked, as from
+    // anywhere else, and replaces this one; capture what the outcome needs
+    // first.
+    final key = launch.key;
+    final location = buildAgentChatLocation(
+      hostId: key.hostId,
+      providerId: key.providerId,
+      bridgeId: key.bridgeId,
+      acpSessionId: key.acpSessionId,
+    );
+    final openChats = ref.read(acpOpenChatsProvider);
+    final manager = ref.read(acpSessionManagerProvider);
+    final openEmbedded = widget.embedded ? widget.onSessionChanged : null;
+    unawaited(
+      launch.outcome.then((result) {
+        if (result is! AcpSessionLaunchFailed) return;
+        // Its chat says why; one no longer on screen gets a notice.
+        notifyNativeAcpSetupFailed(
+          openChats: openChats,
+          manager: manager,
+          key: key,
+          show: () => openEmbedded != null && mounted
+              ? openEmbedded(key)
+              : unawaited(router.push<void>(location)),
+        );
+      }),
+    );
     if (widget.embedded) {
-      widget.onSessionChanged?.call(key);
+      openEmbedded?.call(key);
     } else {
-      context.replace(
-        buildAgentChatLocation(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-        ),
-      );
+      context.replace(location);
     }
   }
 
@@ -2910,13 +3245,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   /// Offers `/resume` once the agent is known to load stored sessions.
   void _syncClientCommands() {
-    final capabilities = ref
+    final session = ref
         .read(acpSessionManagerProvider)
         .state
-        .byKeyValue(_key.value)
-        ?.capabilities;
+        .byKeyValue(_key.value);
+    // Loading a stored session needs this one set up first.
     final canResume =
-        capabilities != null && acpAgentResumesStoredSessions(capabilities);
+        session != null &&
+        !session.queuesPromptsDuringSetup &&
+        acpAgentResumesStoredSessions(session.capabilities);
     _composer.setClientCommands(canResume ? const [_resumeCommand] : const [], (
       command,
     ) {
