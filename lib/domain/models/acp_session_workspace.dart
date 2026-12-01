@@ -28,6 +28,7 @@ final class AcpSessionWorkspaceOptions {
     List<String>? mcpServerIds,
     List<String> additionalDirectories = const <String>[],
     Map<String, Object> initialConfigOptions = const <String, Object>{},
+    this.openedByAgent = false,
   }) : mcpServerIds = mcpServerIds == null
            ? null
            : List<String>.unmodifiable(mcpServerIds),
@@ -53,11 +54,17 @@ final class AcpSessionWorkspaceOptions {
   /// them, and only to an agent that advertises `sessionCapabilities.options`.
   final Map<String, Object> initialConfigOptions;
 
+  /// Whether another agent's handoff opened the session, not the user. Its
+  /// MonkeyMux window opens in the background, and its agent gets no handoff
+  /// tools of its own, so a handed-off task cannot hand off again.
+  final bool openedByAgent;
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is AcpSessionWorkspaceOptions &&
           instructions == other.instructions &&
+          openedByAgent == other.openedByAgent &&
           const ListEquality<String>().equals(
             mcpServerIds,
             other.mcpServerIds,
@@ -79,6 +86,7 @@ final class AcpSessionWorkspaceOptions {
         : const ListEquality<String>().hash(mcpServerIds),
     const ListEquality<String>().hash(additionalDirectories),
     Object.hashAll(_flatConfigEntries(initialConfigOptions)),
+    openedByAgent,
   );
 
   /// Keys and values in order: the agent applies the entries in list order.
@@ -121,6 +129,18 @@ final class AcpSessionWorkspaceSetup {
 
   /// Additional directories to send (empty when unsupported).
   final List<String> additionalDirectories;
+
+  /// This setup with [server] sent after the user's own MCP servers.
+  AcpSessionWorkspaceSetup withMcpServer(AcpJsonMap server) =>
+      AcpSessionWorkspaceSetup(
+        mcpServers: [...mcpServers, server],
+        additionalDirectories: additionalDirectories,
+        unsupportedMcpServerCount: unsupportedMcpServerCount,
+        unreadableMcpServerCount: unreadableMcpServerCount,
+        additionalDirectoriesUnsupported: additionalDirectoriesUnsupported,
+        instructions: instructions,
+        instructionsUnsupported: instructionsUnsupported,
+      );
 
   /// Selected servers skipped because the agent lacks their transport.
   final int unsupportedMcpServerCount;

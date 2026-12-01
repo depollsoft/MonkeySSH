@@ -9,6 +9,7 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
+import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
@@ -1735,6 +1736,91 @@ touch "$HOME/installed"
           .any((message) => message['type'] == 'ack'),
     );
     expect(channel.writes.map(_decodeFrame), contains(containsPair('ack', 1)));
+  });
+
+  test('relays handoff calls from a bridge that advertises them', () async {
+    late _TestChannel channel;
+    channel = _TestChannel(
+      onWrite: (value) {
+        final message = jsonDecode(value) as Map<String, dynamic>;
+        if (message['type'] != 'hello') return;
+        channel
+          ..addText(
+            _frame({
+              'version': 1,
+              'type': 'hello',
+              'bridgeId': _bridgeId,
+              'clientId': _otherBridgeId,
+              'canSend': true,
+              'capabilities': ['writer_lease', kAcpAgentHandoffCapability],
+              'bridge': _metadata(),
+            }),
+          )
+          // The bridge sends a call outside the replay sequence.
+          ..addText(
+            _frame({
+              'version': 1,
+              'type': 'output',
+              'bridgeId': _bridgeId,
+              'data': {
+                'jsonrpc': '2.0',
+                'method': kAcpHandoffCallMethod,
+                'params': {
+                  'callId': 'call-1',
+                  'scope': 'scope-1',
+                  'tool': 'delegate_task',
+                  'arguments': {'agent': 'codex', 'task': 'Review'},
+                },
+              },
+            }),
+          );
+      },
+    );
+    final sshClient = MockSshClient();
+    when(() => sshClient.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((_) async => channel.session);
+    final transport = _bridgeService().connect(
+      sessionProvider: () async => _sshSession(sshClient),
+      bridgeId: _bridgeId,
+      providerId: 'copilot',
+    );
+    expect(transport.supportsAgentHandoff, isFalse);
+    final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+    addTearDown(client.close);
+
+    final call = await client.handoffCalls.first;
+    expect(transport.supportsAgentHandoff, isTrue);
+    expect(call.callId, 'call-1');
+    expect(call.scope, 'scope-1');
+    expect(call.tool, 'delegate_task');
+    expect(call.arguments, {'agent': 'codex', 'task': 'Review'});
+
+    await client.acknowledgeHandoffCall('call-1');
+    await client.answerHandoffCall(
+      'call-1',
+      const AcpHandoffAnswer.error('Codex is not installed.'),
+    );
+    final inputs = channel.writes
+        .map(_decodeFrame)
+        .where((message) => message['type'] == 'input')
+        .map((message) => message['data'])
+        .toList();
+    expect(inputs, [
+      {
+        'jsonrpc': '2.0',
+        'method': kAcpHandoffAckMethod,
+        'params': {'callId': 'call-1'},
+      },
+      {
+        'jsonrpc': '2.0',
+        'method': kAcpHandoffResultMethod,
+        'params': {
+          'callId': 'call-1',
+          'text': 'Codex is not installed.',
+          'isError': true,
+        },
+      },
+    ]);
   });
 
   test('replacement transport resumes from the supplied bridge ACK', () async {

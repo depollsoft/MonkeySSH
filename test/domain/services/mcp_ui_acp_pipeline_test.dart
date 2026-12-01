@@ -148,6 +148,7 @@ final class _FakeBridgeConnector implements AcpBridgeConnector {
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
+    bool background = false,
   }) async => const MonkeyMuxAcpBridgeStartResult(
     bridgeId: '0123456789abcdef0123456789abcdef',
   );

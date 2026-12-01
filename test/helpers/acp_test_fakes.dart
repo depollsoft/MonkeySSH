@@ -96,6 +96,10 @@ class FakeAcpTransport implements AcpTransport {
   final Map<String, List<Map<String, Object?>>> params =
       <String, List<Map<String, Object?>>>{};
 
+  /// Notifications received from the client, in order.
+  final List<({String method, Map<String, Object?> params})> notifications =
+      <({String method, Map<String, Object?> params})>[];
+
   /// Client responses to server-initiated requests, keyed by JSON-RPC `id`.
   final Map<Object, Map<String, Object?>> responses =
       <Object, Map<String, Object?>>{};
@@ -134,6 +138,14 @@ class FakeAcpTransport implements AcpTransport {
     }
     if (method is String) {
       methods.add(method);
+    }
+    if (method is String && id == null) {
+      notifications.add((
+        method: method,
+        params:
+            (message['params'] as Map?)?.cast<String, Object?>() ??
+            <String, Object?>{},
+      ));
     }
     if (method is! String || id == null) {
       return;
@@ -270,7 +282,14 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
     this.listAvailableBridges = true,
     this.syncTransportStates = false,
     this.defaultProviderLabel = 'Copilot CLI',
+    this.supportsAgentHandoff = false,
   });
+
+  /// Whether attached bridges advertise the agent handoff tools.
+  final bool supportsAgentHandoff;
+
+  /// Bridge IDs started with `background: true`.
+  final Set<String> backgroundBridges = <String>{};
 
   /// Creates the [FakeAcpTransport] for each [connect] call.
   final FakeAcpTransport Function(
@@ -355,6 +374,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
+    bool background = false,
   }) async {
     started.add((
       providerId: providerId,
@@ -364,6 +384,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
     ));
     final bridgeId = 'bridge-${++_bridgeCounter}';
     availableBridges.add(bridgeId);
+    if (background) backgroundBridges.add(bridgeId);
     runningLabels[bridgeId] = providerLabel;
     return MonkeyMuxAcpBridgeStartResult(bridgeId: bridgeId);
   }
@@ -433,6 +454,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
       transportStates: states.stream,
       transportErrors: errors.stream,
       promptDelivery: promptDelivery,
+      supportsAgentHandoff: () => supportsAgentHandoff,
       onClose: () async {
         final gate = closeGates[bridgeId];
         if (gate != null) await gate.future;

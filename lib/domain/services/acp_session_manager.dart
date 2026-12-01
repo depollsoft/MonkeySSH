@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
@@ -11,6 +12,7 @@ import '../models/acp_background_work.dart';
 import '../models/acp_client_capabilities.dart' as cap;
 import '../models/acp_content.dart';
 import '../models/acp_elicitation.dart';
+import '../models/acp_handoff.dart';
 import '../models/acp_initial_config_options.dart';
 import '../models/acp_json.dart';
 import '../models/acp_mcp_server.dart';
@@ -319,6 +321,37 @@ class AcpSessionManager {
   /// Whether a launch has checked the concurrency limit but not yet tracked
   /// its session, so a bridge it started may not belong to a session yet.
   bool get hasPendingLaunches => _reservedSlots.isNotEmpty;
+
+  /// Carries out the agent handoff tool calls of this manager's sessions.
+  /// While it is `null`, or does not offer handoff, no session is given the
+  /// tools.
+  AcpHandoffHost? handoffHost;
+
+  /// The current state of the session [key] names, or was first shown under
+  /// while its agent was starting.
+  AcpSessionState? sessionState(AcpSessionKey key) =>
+      _controllerFor(key)?.publishedState;
+
+  /// Whether [controller] answers [call]: its own session's agent made it,
+  /// or the handoff server that made it was started by an earlier app
+  /// process, whose scope nobody here knows, and [controller] is the oldest
+  /// session on that bridge.
+  bool _shouldHandleHandoffCall(
+    _SessionController controller,
+    AcpHandoffCall call,
+  ) {
+    if (controller._handoffScope == call.scope) return true;
+    final siblings = _controllers.values
+        .where((other) => identical(other.attachment, controller.attachment))
+        .toList();
+    if (siblings.any((other) => other._handoffScope == call.scope)) {
+      return false;
+    }
+    final oldest = siblings.reduce(
+      (a, b) => b.state.createdAt.isBefore(a.state.createdAt) ? b : a,
+    );
+    return identical(oldest, controller);
+  }
 
   /// Canonical values of every currently live session.
   Set<String> get liveSessionKeyValues => _state.liveSessionKeyValues;
@@ -2335,6 +2368,7 @@ class AcpSessionManager {
         launchArgv: launch.argv,
         cwd: cwd,
         confirmInstall: confirmInstall,
+        background: workspace.openedByAgent,
       );
     } on Object catch (error) {
       _diagnostics.error(
@@ -2823,6 +2857,7 @@ class AcpSessionManager {
           mcpServerIds: workspace?.mcpServerIds,
           additionalDirectories:
               workspace?.additionalDirectories ?? const <String>[],
+          openedByAgent: workspace?.openedByAgent ?? false,
           createdAt: state.createdAt,
           lastActivityAt: state.lastActivityAt,
         ),
@@ -3131,6 +3166,7 @@ class AcpSessionManager {
         additionalDirectories: directories,
         initialConfigOptions:
             options?.initialConfigOptions ?? const <String, Object>{},
+        openedByAgent: options?.openedByAgent ?? false,
       ),
     );
   }
@@ -3595,6 +3631,7 @@ class _BridgeAttachment {
       _session.transportErrors;
   AcpInitializeResult? get initialization => _initialization;
   bool get skippedHistoricalReplay => _session.skippedHistoricalReplay;
+  bool get supportsAgentHandoff => _session.supportsAgentHandoff;
   int get lastDeliveredSequence => _session.lastDeliveredSequence;
   Future<void> waitForReplay() => _session.waitForReplay();
   Future<MonkeyMuxAcpBridgeMetadata> readStatus() => _session.readStatus();
@@ -3863,6 +3900,7 @@ class _SessionController {
 
   StreamSubscription<AcpSessionNotification>? _updatesSub;
   StreamSubscription<McpUiToolEvent>? _mcpUiToolEventsSub;
+  StreamSubscription<AcpHandoffCall>? _handoffCallsSub;
   StreamSubscription<List<cap.AcpPendingClientRequest>>? _capabilityRequestsSub;
   StreamSubscription<MonkeyMuxAcpTransportState>? _transportSub;
   StreamSubscription<MonkeyMuxAcpBridgeException>? _transportErrorSub;
@@ -4016,7 +4054,72 @@ class _SessionController {
       );
     }
     _applyWorkspaceNotice(setup.notice);
-    return setup;
+    return _offersHandoff
+        ? setup.withMcpServer(acpHandoffMcpServerEntry(_handoffScope))
+        : setup;
+  }
+
+  /// Names this session to the bridge's handoff server, so a call can be
+  /// matched to the session whose agent made it.
+  late final String _handoffScope = _newHandoffScope();
+  final LinkedHashSet<String> _seenHandoffCalls = LinkedHashSet<String>();
+  static const _maxSeenHandoffCalls = 64;
+  static final _handoffScopeRandom = Random.secure();
+
+  static String _newHandoffScope() => [
+    for (var index = 0; index < 16; index++)
+      _handoffScopeRandom.nextInt(256).toRadixString(16).padLeft(2, '0'),
+  ].join();
+
+  /// Whether this session's agent is given the handoff tools at setup. A
+  /// session another agent opened is not, so a task is handed off once.
+  bool get _offersHandoff =>
+      !_workspace.openedByAgent &&
+      attachment.supportsAgentHandoff &&
+      (_manager.handoffHost?.offersHandoff ?? false);
+
+  void _onHandoffCall(AcpHandoffCall call) {
+    if (_disposed || !_manager._shouldHandleHandoffCall(this, call)) return;
+    // The bridge repeats a call until it is acknowledged.
+    if (!_seenHandoffCalls.add(call.callId)) return;
+    while (_seenHandoffCalls.length > _maxSeenHandoffCalls) {
+      _seenHandoffCalls.remove(_seenHandoffCalls.first);
+    }
+    unawaited(_answerHandoffCall(call));
+  }
+
+  Future<void> _answerHandoffCall(AcpHandoffCall call) async {
+    AcpHandoffAnswer answer;
+    try {
+      await attachment.client.acknowledgeHandoffCall(call.callId);
+      final host = _manager.handoffHost;
+      answer = host == null
+          ? const AcpHandoffAnswer.error(
+              'Agent handoff is turned off in MonkeySSH.',
+            )
+          : await host.handleCall(_key, call);
+    } on Object catch (error) {
+      _diagnostics.warning(
+        'acp.handoff',
+        'call_failed',
+        fields: {'errorType': error.runtimeType},
+      );
+      answer = const AcpHandoffAnswer.error(
+        'MonkeySSH could not carry out this call.',
+      );
+    }
+    if (_disposed) return;
+    try {
+      // The connection may have been replaced while the call ran; the bridge
+      // takes the answer from whichever one holds the input now.
+      await attachment.client.answerHandoffCall(call.callId, answer);
+    } on Object catch (error) {
+      _diagnostics.warning(
+        'acp.handoff',
+        'answer_failed',
+        fields: {'errorType': error.runtimeType},
+      );
+    }
   }
 
   void _applyWorkspaceNotice(String? notice) {
@@ -4940,6 +5043,8 @@ class _SessionController {
         .where((notification) => _ownsSession(notification.sessionId))
         .listen(_onSessionUpdate);
     _mcpUiToolEventsSub = attachment.mcpUiToolEvents.listen(_onMcpUiToolEvent);
+    _handoffCallsSub?.cancel();
+    _handoffCallsSub = attachment.client.handoffCalls.listen(_onHandoffCall);
   }
 
   void _onMcpUiToolEvent(McpUiToolEvent event) {
@@ -6824,6 +6929,8 @@ class _SessionController {
   Future<void> _cancelSubscriptions() async {
     await _updatesSub?.cancel();
     await _mcpUiToolEventsSub?.cancel();
+    await _handoffCallsSub?.cancel();
+    _handoffCallsSub = null;
     final updatePump = _sessionUpdatePumpFuture;
     if (updatePump != null) await updatePump;
     _pendingSessionUpdates.clear();
@@ -7063,6 +7170,7 @@ final class _ResolvedWorkspace {
     this.mcpServers = const <AcpMcpServerConfig>[],
     this.additionalDirectories = const <String>[],
     this.initialConfigOptions = const <String, Object>{},
+    this.openedByAgent = false,
   });
 
   /// Selected server ids to persist, or `null` when defaults are unresolved.
@@ -7074,9 +7182,13 @@ final class _ResolvedWorkspace {
   /// Picks sent only on `session/new`, never persisted or re-sent.
   final Map<String, Object> initialConfigOptions;
 
+  /// See [AcpSessionWorkspaceOptions.openedByAgent].
+  final bool openedByAgent;
+
   AcpSessionWorkspaceOptions get options => AcpSessionWorkspaceOptions(
     mcpServerIds: mcpServerIds,
     additionalDirectories: additionalDirectories,
+    openedByAgent: openedByAgent,
   );
 }
 

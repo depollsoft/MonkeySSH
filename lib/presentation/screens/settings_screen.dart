@@ -648,12 +648,25 @@ class _AgentsSection extends StatelessWidget {
   const _AgentsSection();
 
   @override
-  Widget build(BuildContext context) => const Column(
+  Widget build(BuildContext context) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
-      _SectionHeader(title: 'agents', subtitle: 'Native agent chat sessions'),
-      AcpCustomProvidersSettingsTile(),
-      AcpMcpServersSettingsTile(),
+      const _SectionHeader(
+        title: 'agents',
+        subtitle: 'Native agent chat sessions',
+      ),
+      const AcpCustomProvidersSettingsTile(),
+      const AcpMcpServersSettingsTile(),
+      _SettingSwitch(
+        provider: acpAgentHandoffNotifierProvider,
+        icon: Icons.swap_horiz,
+        title: 'Agent handoff',
+        subtitle:
+            'Let an agent in a native chat give tasks to the other agents '
+            'on the host. Each task opens as its own chat. Experimental.',
+        setEnabled: (notifier, {required enabled}) =>
+            notifier.setEnabled(enabled: enabled),
+      ),
     ],
   );
 }

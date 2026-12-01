@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 
 import '../models/acp_content.dart';
+import '../models/acp_handoff.dart';
 import '../models/acp_json.dart';
 import '../models/acp_protocol.dart';
 import '../models/acp_updates.dart';
@@ -54,6 +55,7 @@ final class AcpClient {
   final _authStatusUpdates = StreamController<AcpAuthStatus>.broadcast(
     sync: true,
   );
+  final _handoffCalls = StreamController<AcpHandoffCall>.broadcast(sync: true);
   // Exactly one capability router answers provider-to-client requests. Keep a
   // small, bridge-bounded pre-listener queue because pending replay can arrive
   // as soon as the transport attaches, before that router has rebound. The
@@ -136,6 +138,30 @@ final class AcpClient {
 
   /// Proxied MCP UI tool lifecycle notifications (`monkeyssh/mcp_ui/tool_event`).
   Stream<McpUiToolEvent> get mcpUiToolEvents => _mcpUiToolEvents.stream;
+
+  /// Agent handoff tool calls the bridge relays (`monkeyssh/handoff/call`).
+  ///
+  /// The bridge repeats a call until it is acknowledged, so the same call id
+  /// can arrive more than once.
+  Stream<AcpHandoffCall> get handoffCalls => _handoffCalls.stream;
+
+  /// Tells the bridge the handoff call [callId] was received, so it stops
+  /// repeating it and waits for [answerHandoffCall].
+  Future<void> acknowledgeHandoffCall(String callId) => connection.notify(
+    kAcpHandoffAckMethod,
+    params: <String, Object?>{'callId': callId},
+  );
+
+  /// Answers the handoff call [callId].
+  Future<void> answerHandoffCall(String callId, AcpHandoffAnswer answer) =>
+      connection.notify(
+        kAcpHandoffResultMethod,
+        params: <String, Object?>{
+          'callId': callId,
+          'text': answer.text,
+          if (answer.isError) 'isError': true,
+        },
+      );
 
   /// Initializes the ACP connection.
   Future<AcpInitializeResult> initialize({
@@ -757,6 +783,7 @@ final class AcpClient {
     await _serverRequestCancellations.close();
     await _elicitationCompletions.close();
     await _mcpUiToolEvents.close();
+    await _handoffCalls.close();
     await _authStatusUpdates.close();
   }
 
@@ -809,6 +836,11 @@ final class AcpClient {
             _mcpUiToolEvents.add(event);
           }
         }
+        return;
+      case kAcpHandoffCallMethod:
+        final params = AcpJson.object(notification.params);
+        final call = params == null ? null : AcpHandoffCall.tryFromJson(params);
+        if (call != null) _handoffCalls.add(call);
         return;
       case 'session/update':
         break;

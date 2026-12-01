@@ -11,6 +11,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/acp_authentication.dart';
+import '../models/acp_handoff.dart';
 import '../models/acp_json.dart';
 import '../models/acp_provider.dart';
 import '../models/acp_writer_lease.dart';
@@ -639,6 +640,9 @@ final class MonkeyMuxAcpBridgeService {
   String get _resolvedDeviceLabel => _deviceLabel ??= currentAcpDeviceLabel();
 
   /// Starts a persistent bridge using the exact approved [launchArgv].
+  ///
+  /// With [background] the bridge's MonkeyMux window is created without
+  /// becoming the active window.
   Future<MonkeyMuxAcpBridgeStartResult> start({
     required SshSession session,
     required String providerId,
@@ -646,6 +650,7 @@ final class MonkeyMuxAcpBridgeService {
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
+    bool background = false,
   }) async {
     _validateLaunch(providerId, providerLabel, cwd);
     final installation = await _installer.ensureInstalled(
@@ -682,6 +687,7 @@ final class MonkeyMuxAcpBridgeService {
         providerLabel: providerLabel,
         providerCommand: providerCommand,
         cwd: cwd,
+        background: background,
       );
       _requireType(message, 'started');
       final bridgeId = _readBridgeId(message['bridgeId']);
@@ -723,6 +729,7 @@ final class MonkeyMuxAcpBridgeService {
     required String providerLabel,
     required String providerCommand,
     required String cwd,
+    required bool background,
   }) async {
     final arguments = [
       'acp',
@@ -753,6 +760,7 @@ final class MonkeyMuxAcpBridgeService {
         provider: providerLabel,
         command: providerCommand,
         cwd: cwd,
+        background: background,
       );
       if ((result.exitCode ?? 0) != 0 || result.output.trim().isEmpty) {
         throw const MonkeyMuxAcpBridgeException(
@@ -1203,6 +1211,10 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
 
   /// Whether the first handshake deliberately skipped superseded replay.
   bool didSkipHistoricalReplay() => _skippedHistoricalReplay;
+
+  /// Whether the bridge's last hello advertised the agent handoff tools.
+  bool get supportsAgentHandoff => _supportsAgentHandoff;
+  var _supportsAgentHandoff = false;
 
   /// Waits for a status response queued after the attachment's buffered replay.
   /// This also works when overflow omitted the advertised final sequence.
@@ -1743,6 +1755,10 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
       return;
     }
     final leaseAware = _advertisesWriterLease(message['capabilities']);
+    final capabilities = message['capabilities'];
+    _supportsAgentHandoff =
+        capabilities is List &&
+        capabilities.contains(kAcpAgentHandoffCapability);
     _settleDroppedChannel(
       _readNonNegativeInt(message['previousAcceptedInputs']),
     );

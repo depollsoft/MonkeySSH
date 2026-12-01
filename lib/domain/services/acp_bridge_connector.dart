@@ -56,7 +56,9 @@ final class AcpBridgeSession {
     int Function()? lastDeliveredSequence,
     AcpInputDelivery Function(String sessionId)? promptDelivery,
     Future<void> Function()? waitForReplay,
+    bool Function()? supportsAgentHandoff,
   }) : _onClose = onClose,
+       _supportsAgentHandoff = supportsAgentHandoff,
        _skippedHistoricalReplay = skippedHistoricalReplay,
        _lastDeliveredSequence = lastDeliveredSequence,
        _promptDelivery = promptDelivery,
@@ -78,6 +80,11 @@ final class AcpBridgeSession {
   final int Function()? _lastDeliveredSequence;
   final AcpInputDelivery Function(String sessionId)? _promptDelivery;
   final Future<void> Function()? _waitForReplay;
+  final bool Function()? _supportsAgentHandoff;
+
+  /// Whether the bridge can serve the agent handoff tools to a session set
+  /// up over this attachment. Known once the bridge has said hello.
+  bool get supportsAgentHandoff => _supportsAgentHandoff?.call() ?? false;
 
   /// Waits until buffered output from the current bridge attachment arrives.
   Future<void> waitForReplay() async => _waitForReplay?.call();
@@ -108,6 +115,9 @@ final class AcpBridgeSession {
 abstract interface class AcpBridgeConnector {
   /// Starts a new persistent provider bridge on [hostId] and returns its
   /// opaque identifier.
+  ///
+  /// With [background] its MonkeyMux window opens without becoming the
+  /// active window, for a chat the user did not ask to look at.
   Future<MonkeyMuxAcpBridgeStartResult> startBridge({
     required int hostId,
     required String providerId,
@@ -115,6 +125,7 @@ abstract interface class AcpBridgeConnector {
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
+    bool background = false,
   });
 
   /// Lists running bridges on [hostId], installing or updating MonkeyMux after
@@ -193,6 +204,7 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
+    bool background = false,
   }) async {
     final session = await _sessionResolver(hostId);
     // Restoring an expired bridge can supply the default command without
@@ -216,6 +228,7 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
       launchArgv: command,
       cwd: cwd,
       confirmInstall: confirmInstall,
+      background: background,
     );
   }
 
@@ -310,6 +323,7 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
       promptDelivery: transport.promptDelivery,
       waitForReplay: () =>
           transport.waitForReplay(timeout: defaultRequestTimeout),
+      supportsAgentHandoff: () => transport.supportsAgentHandoff,
       onClose: client.close,
     );
   }
