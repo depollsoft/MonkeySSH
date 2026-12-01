@@ -12449,6 +12449,10 @@ void registerTerminalScreenTests({required int partIndex}) {
             isEmpty,
             reason: 'local ownership stays until remote close succeeds',
           );
+          // Told before the close is sent: a setup it ends is no failure.
+          expect(acpManager.closingMuxBridges, [
+            (hostId: host.id, bridgeId: bridgeId),
+          ]);
 
           closeWindowCompleter.complete();
           await tester.pump();

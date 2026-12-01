@@ -262,6 +262,10 @@ class AcpSessionManager {
       LinkedHashMap<String, _FailedSetup>();
   static const _maxSetupFailures = 16;
 
+  // Bridges whose MonkeyMux window the user closed, or is closing. A setup
+  // on one that fails ended on purpose. Bounded: bridge ids are not reused.
+  final LinkedHashSet<String> _closedWindowBridges = LinkedHashSet<String>();
+
   // Prompts that were held for a failed setup and could not run after all,
   // by session key, until that session's chat takes them back.
   final Map<String, List<_ReturnedPrompt>> _returnedPrompts =
@@ -290,8 +294,9 @@ class AcpSessionManager {
   final StreamController<AcpSessionRekey> _rekeys =
       StreamController<AcpSessionRekey>.broadcast();
 
-  /// Sessions shown before their setup named them, as each continues under
-  /// the key its setup gave it.
+  /// Sessions shown under a key that changed: a setup that named its
+  /// session, or a failed setup started again. Reported whether or not a
+  /// chat shows the session.
   Stream<AcpSessionRekey> get sessionRekeys => _rekeys.stream;
 
   // Serializes lifecycle mutations so concurrency decisions always observe a
@@ -999,6 +1004,7 @@ class AcpSessionManager {
         replace: replace,
         onSessionPublished: (next) {
           _resolveSetupFailure(key.value);
+          _rekey(key, next);
           _notifyPublished(onSessionPublished, next);
         },
       );
@@ -1009,6 +1015,18 @@ class AcpSessionManager {
     } finally {
       failed.retrying = false;
     }
+  }
+
+  /// The session shown under [from] continues under [to]. Prompts handed
+  /// back under [from] move with it, and [sessionRekeys] reports it, so its
+  /// draft follows even when no chat shows it.
+  void _rekey(AcpSessionKey from, AcpSessionKey to) {
+    if (_disposed || from == to) return;
+    if (_returnedPrompts.containsKey(from.value)) {
+      moveReturnedPrompts(from, to);
+      _returnedPromptsRevision.value++;
+    }
+    _rekeys.add((from: from, to: to));
   }
 
   /// The session whose setup failed under [failedKeyValue] has a session
@@ -1627,28 +1645,53 @@ class AcpSessionManager {
   /// Explicitly stops the remote bridge for [key] and releases resources.
   Future<void> stopSession(AcpSessionKey key) => _stopSessions([key]);
 
+  /// Notes that the user is closing [bridgeId]'s MonkeyMux window, before
+  /// the close is sent. A setup on it that fails from now on ended on
+  /// purpose: no chat shows it as failed and nothing reports it, wherever
+  /// it was started. Call the returned function if the window stays open.
+  VoidCallback closingMuxWindow({
+    required int hostId,
+    required String bridgeId,
+  }) {
+    final value = AcpBridgeKey(
+      host: AcpHostKey(hostId),
+      bridgeId: bridgeId,
+    ).value;
+    _closedWindowBridges
+      ..remove(value)
+      ..add(value);
+    while (_closedWindowBridges.length > _maxSetupFailures) {
+      _closedWindowBridges.remove(_closedWindowBridges.first);
+    }
+    return () => _closedWindowBridges.remove(value);
+  }
+
   /// Releases every local session owned by a MonkeyMux window that is about to
   /// be closed. The mux close command owns remote bridge termination; tearing
   /// down locally first prevents its expected socket closure from entering the
-  /// transport reconnect backoff.
+  /// transport reconnect backoff. A setup this ends is not a failure; see
+  /// [closingMuxWindow].
   Future<void> releaseSessionsForClosingMuxWindow({
     required int hostId,
     required String bridgeId,
-  }) => _runOnBridges<void>(
-    [AcpBridgeKey(host: AcpHostKey(hostId), bridgeId: bridgeId)],
-    () async {
-      final keys = _controllers.values
-          .where(
-            (controller) =>
-                controller.state.key.hostId == hostId &&
-                controller.state.key.bridgeId == bridgeId,
-          )
-          .map((controller) => controller.state.key)
-          .toList(growable: false);
-      await _stopAll(keys, stopRemoteBridges: false);
-      return const _Done(null);
-    },
-  );
+  }) {
+    closingMuxWindow(hostId: hostId, bridgeId: bridgeId);
+    return _runOnBridges<void>(
+      [AcpBridgeKey(host: AcpHostKey(hostId), bridgeId: bridgeId)],
+      () async {
+        final keys = _controllers.values
+            .where(
+              (controller) =>
+                  controller.state.key.hostId == hostId &&
+                  controller.state.key.bridgeId == bridgeId,
+            )
+            .map((controller) => controller.state.key)
+            .toList(growable: false);
+        await _stopAll(keys, stopRemoteBridges: false);
+        return const _Done(null);
+      },
+    );
+  }
 
   /// Closes the ACP session on the agent (when supported) and stops the bridge.
   Future<void> closeSession(AcpSessionKey key) {
@@ -2497,6 +2540,10 @@ class AcpSessionManager {
       final reattachedId = existingSessionId;
       if (value == null ||
           _disposed ||
+          // The user closed its window: nothing failed.
+          _closedWindowBridges.contains(
+            AcpBridgeKey(host: AcpHostKey(hostId), bridgeId: bridgeId).value,
+          ) ||
           !(startedBridge ||
               (onSessionPublished != null && reattachedId != null))) {
         return;
@@ -2602,9 +2649,7 @@ class AcpSessionManager {
         final previousPublishedKey = provisionalKeyValue;
         if (previousPublishedKey != null && previousPublishedKey != key.value) {
           _recordSuccessor(previousPublishedKey, key.value);
-          if (publishedKey != null) {
-            _rekeys.add((from: publishedKey, to: key));
-          }
+          if (publishedKey != null) _rekey(publishedKey, key);
           if (identical(_controllers[previousPublishedKey], controller)) {
             _controllers.remove(previousPublishedKey);
           }
@@ -2615,6 +2660,15 @@ class AcpSessionManager {
             _controllers.remove(replacedKeyValue);
           }
           await replacing.disposeLocal(permanent: false);
+          // Teardown may have run meanwhile without seeing this controller:
+          // release it here rather than publish it.
+          if (_disposed) {
+            await controller.disposeLocal(permanent: false);
+            return AcpSessionLaunchFailed(
+              null,
+              _mapBridgeError(const AcpConnectionClosedException()),
+            );
+          }
         }
         _controllers[key.value] = controller;
         provisionalKeyValue = key.value;
@@ -6178,6 +6232,15 @@ class _SessionController {
         acpSessionId: newId,
         setupResult: result,
       );
+      // Teardown may have run meanwhile without seeing the fork: release it
+      // here rather than publish it.
+      if (_manager._disposed) {
+        await forkController.disposeLocal(permanent: false);
+        return AcpSessionLaunchFailed(
+          _key,
+          _mapClientError(const AcpConnectionClosedException()),
+        );
+      }
       _manager._controllers[key.value] = forkController;
       final selected = _manager._selectedKeyValue;
       if (selected == null ||

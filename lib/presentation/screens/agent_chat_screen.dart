@@ -522,12 +522,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   Future<void> _retrySetup() async {
     if (_retryingSetup) return;
     final manager = ref.read(acpSessionManagerProvider);
+    // Captured now: the new start may fail after the user left this chat.
+    final router = GoRouter.maybeOf(context);
+    final openEmbedded = widget.embedded ? widget.onSessionChanged : null;
     final failedKey = _key;
+    AcpSessionKey? restarted;
     setState(() {
       _retryingSetup = true;
       _connectError = null;
     });
     void follow(AcpSessionKey next) {
+      restarted = next;
       if (!mounted || _key != failedKey) return;
       setState(() => _moveTo(next, manager.state.byKeyValue(next.value)));
       if (widget.embedded) widget.onSessionRekeyed?.call(failedKey, next);
@@ -544,6 +549,34 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           onSessionPublished: follow,
         ),
       );
+      // A new start that fails after its chat opened is shown by that chat;
+      // when it is not on screen, a notice says so, as for any launch.
+      if ((result, restarted) case (
+        AcpSessionLaunchFailed(),
+        final AcpSessionKey key,
+      )) {
+        notifyNativeAcpSetupFailed(
+          openChats: _openChats,
+          manager: manager,
+          key: key,
+          show: () {
+            if (openEmbedded != null && mounted) {
+              openEmbedded(key);
+              return;
+            }
+            unawaited(
+              router?.push<void>(
+                buildAgentChatLocation(
+                  hostId: key.hostId,
+                  providerId: key.providerId,
+                  bridgeId: key.bridgeId,
+                  acpSessionId: key.acpSessionId,
+                ),
+              ),
+            );
+          },
+        );
+      }
       if (!mounted) return;
       // A failure before the new session existed leaves this view on the
       // old failure; say what stopped the new start.

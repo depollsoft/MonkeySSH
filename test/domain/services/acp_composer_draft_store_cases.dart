@@ -865,6 +865,55 @@ void registerDomainServicesAcpComposerDraftStoreTests() {
 
           expect(draftStore.peek(_identity)!.draft.text, 'new\n\nold');
         });
+
+        test('is read back after other chats pushed it out of memory, and '
+            'keeps a saved draft under the id first', () async {
+          final draftStore = store(maxRememberedDrafts: 1);
+          await draftStore.save(
+            _identity,
+            AcpComposerDraftSnapshot(text: 'saved under the id'),
+          );
+          await draftStore.save(
+            setup,
+            AcpComposerDraftSnapshot(text: 'typed during setup'),
+          );
+          await draftStore.save(
+            _otherIdentity,
+            AcpComposerDraftSnapshot(text: 'another chat'),
+          );
+          expect(draftStore.peek(setup), isNull);
+          expect(draftStore.peek(_identity), isNull);
+
+          await draftStore.follow(setup, _identity);
+          await draftStore.pruneExpired();
+
+          expect(
+            (await store().open(_identity)).draft.text,
+            'saved under the id\n\ntyped during setup',
+          );
+          expect((await store().open(setup)).draft.isEmpty, isTrue);
+        });
+
+        test('stays put when the draft under the id could not be '
+            'read', () async {
+          await store().save(
+            _identity,
+            AcpComposerDraftSnapshot(text: 'unread'),
+          );
+          final draftStore = store();
+          await draftStore.save(
+            setup,
+            AcpComposerDraftSnapshot(text: 'typed during setup'),
+          );
+          settings.readError = StateError('disk busy');
+
+          await draftStore.follow(setup, _identity);
+          settings.readError = null;
+          await draftStore.pruneExpired();
+
+          expect((await store().open(_identity)).draft.text, 'unread');
+          expect((await store().open(setup)).draft.text, 'typed during setup');
+        });
       });
 
       test('moving an unreadable draft to a new session id leaves its rows '

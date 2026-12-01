@@ -246,23 +246,24 @@ class AcpComposerDraftStore {
   /// Moves the draft of [from], a new session that was being set up, to
   /// [to], the id its setup gave it, whether or not a composer still shows
   /// it. A read of [from] still in flight is waited for, so edits merged
-  /// into it come along; a draft already typed under [to] stays first.
+  /// into it come along, and a draft no longer kept in memory is read back.
+  /// A draft already under [to] stays first.
   Future<void> follow(
     AcpComposerDraftIdentity from,
     AcpComposerDraftIdentity to,
   ) async {
     if (from == to) return;
-    final loading = _loads[from.value];
-    if (loading != null) await loading;
-    final moved = peek(from);
-    if (moved == null || !moved.writable || moved.draft.isEmpty) return;
-    final current = peek(to)?.draft;
+    final moved = await open(from);
+    if (!moved.writable || moved.draft.isEmpty) return;
+    final target = await open(to);
+    // A draft under [to] that could not be read must not be overwritten:
+    // [from] keeps its draft instead.
+    if (!target.writable) return;
+    final current = target.draft;
     await move(
       from,
       to,
-      current == null || current.isEmpty
-          ? moved.draft
-          : current.followedBy(moved.draft),
+      current.isEmpty ? moved.draft : current.followedBy(moved.draft),
     );
   }
 

@@ -83,6 +83,9 @@ class _FakeAcpServer implements AcpTransport {
   /// When true, `session/close` is recorded but never answered.
   bool holdClose = false;
 
+  /// Called right after `session/fork` is answered.
+  void Function()? onForkAnswered;
+
   final bool supportsResume;
   final bool supportsSteering;
   Completer<void>? promptWriteGate;
@@ -262,6 +265,7 @@ class _FakeAcpServer implements AcpTransport {
       case 'session/fork':
         final sessionId = 'fork-${++_sessionCounter}';
         _reply(id, {'sessionId': sessionId});
+        onForkAnswered?.call();
       case 'session/resume':
         if (authMethods.isNotEmpty && !authenticated) {
           _replyError(id, -32000, 'Authentication required');
@@ -1185,6 +1189,88 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(rekeys, [(from: published.single, to: key)]);
       });
 
+      test('a setup ended by closing its window is not a failure, unless the '
+          'window stays open', () async {
+        build(failNewSession: true);
+        final launching = await launchUntilPublished();
+        final closed = published.single;
+        final notSent = expectLater(
+          gatedManager.prompt(closed, const [AcpTextContent('never mind')]),
+          throwsA(isA<AcpPromptNotSentException>()),
+        );
+        gatedManager.closingMuxWindow(
+          hostId: closed.hostId,
+          bridgeId: closed.bridgeId,
+        );
+        answerNewSession(closed);
+        expect(await launching, isA<AcpSessionLaunchFailed>());
+        await notSent;
+        expect(gatedManager.setupFailure(closed), isNull);
+        expect(gatedManager.takeReturnedPrompts(closed), isEmpty);
+
+        final relaunching = await launchUntilPublished();
+        final kept = published.last;
+        final keepOpen = gatedManager.closingMuxWindow(
+          hostId: kept.hostId,
+          bridgeId: kept.bridgeId,
+        );
+        keepOpen();
+        answerNewSession(kept);
+        expect(await relaunching, isA<AcpSessionLaunchFailed>());
+        expect(gatedManager.setupFailure(kept), isNotNull);
+      });
+
+      test('a retry with no chat open carries what was handed back to the '
+          'new start', () async {
+        var servers = 0;
+        newSessionGates = <String, Completer<void>>{};
+        gatedConnector = _FakeConnector(
+          serverFactory: (_, bridgeId) => _FakeAcpServer(
+            newResponseGate:
+                (newSessionGates[bridgeId] = Completer<void>()).future,
+            failNewSession: servers++ == 0,
+          ),
+        );
+        gatedManager = buildManagerWith(gatedConnector);
+        published = <AcpSessionKey>[];
+        final rekeys = <AcpSessionRekey>[];
+        final subscription = gatedManager.sessionRekeys.listen(rekeys.add);
+        addTearDown(subscription.cancel);
+        final launching = await launchUntilPublished();
+        final failed = published.single;
+        final returned = expectLater(
+          gatedManager.prompt(failed, const [AcpTextContent('send me again')]),
+          throwsA(isA<AcpPromptReturnedException>()),
+        );
+        answerNewSession(failed);
+        expect(await launching, isA<AcpSessionLaunchFailed>());
+        await returned;
+
+        // The chat closed before Retry, so nothing follows the new start
+        // but the manager.
+        final retrying = gatedManager.retrySetup(failed);
+        await waitFor(() => rekeys.isNotEmpty);
+        final restarted = rekeys.single.to;
+        expect(rekeys.single.from, failed);
+        expect(restarted.bridgeId, isNot(failed.bridgeId));
+        answerNewSession(restarted);
+        final key = ((await retrying) as AcpSessionLaunchStarted).key;
+        await _pump();
+
+        expect(rekeys, [
+          (from: failed, to: restarted),
+          (from: restarted, to: key),
+        ]);
+        expect(gatedManager.takeReturnedPrompts(failed), isEmpty);
+        expect(gatedManager.takeReturnedPrompts(restarted), isEmpty);
+        expect(
+          (gatedManager.takeReturnedPrompts(key).single.single
+                  as AcpTextContent)
+              .text,
+          'send me again',
+        );
+      });
+
       test('a transport recovery during setup keeps a queued prompt waiting '
           'for session/new', () async {
         build();
@@ -1490,6 +1576,41 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(target.setupFailure(key), isNull);
           await _pump();
           expect(shared.servers[key.bridgeId]!.promptSessionIds, isEmpty);
+        });
+
+        test('a reopen ended by closing its window is not a failure', () async {
+          var rejectNext = false;
+          final shared = _FakeConnector(
+            serverFactory: (_, _) {
+              final reject = rejectNext;
+              rejectNext = false;
+              return _FakeAcpServer(rejectInitialize: reject);
+            },
+          );
+          final key = await started(buildManagerWith(shared));
+          final target = buildManagerWith(shared);
+          rejectNext = true;
+          late Future<void> notSent;
+          final failed = await target.reconnectSession(
+            hostId: 1,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            cwd: '/repo',
+            onSessionPublished: (published) {
+              notSent = expectLater(
+                target.prompt(published, const [AcpTextContent('never mind')]),
+                throwsA(isA<AcpPromptNotSentException>()),
+              );
+              // The user closes the window while its history loads.
+              target.closingMuxWindow(hostId: 1, bridgeId: key.bridgeId);
+            },
+          );
+
+          expect(failed, isA<AcpSessionLaunchFailed>());
+          await notSent;
+          expect(target.setupFailure(key), isNull);
+          expect(target.takeReturnedPrompts(key), isEmpty);
         });
 
         test('a reconnect queued behind a stop of its bridge looks the '
@@ -4311,6 +4432,20 @@ void registerDomainServicesAcpSessionManagerTests() {
           (await recentSessions.list()).map((recent) => recent.key),
           contains(forkKey),
         );
+      });
+
+      test('a fork answered as the manager is disposed is released, not '
+          'published', () async {
+        isPro = true;
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!;
+        Future<void>? disposing;
+        server.onForkAnswered = () => disposing = manager.dispose();
+
+        final result = await manager.forkSession(key);
+        await disposing;
+
+        expect(result, isA<AcpSessionLaunchFailed>());
       });
     });
 

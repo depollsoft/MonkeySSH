@@ -881,9 +881,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   // keyboard's input connection and a chat's in-flight work.
   final _terminalInputKey = GlobalKey();
   final _nativeAgentViewKeys = <String, GlobalKey>{};
-  // Bridges of new native sessions whose window the user closed while the
-  // agent was still being set up, so the launch ending is not an error.
-  final _nativeAcpBridgesClosedDuringSetup = <String>{};
   final _tmuxBarKey = GlobalKey<_TmuxExpandableBarState>();
 
   late Terminal _terminal;
@@ -8877,9 +8874,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               )
               .map((nativeSession) => nativeSession.key)
               .toList(growable: false);
-          final closedDuringSetup =
-              closingKeys.any((key) => key.acpSessionId.isEmpty) &&
-              _nativeAcpBridgesClosedDuringSetup.add(bridgeId);
+          // A setup or history load the close ends, however it was
+          // started, ended on purpose.
+          final keepOpen = manager.closingMuxWindow(
+            hostId: session.hostId,
+            bridgeId: bridgeId,
+          );
 
           // The mux close owns remote bridge termination. Keep every local
           // controller and concurrency lease until that close is confirmed so
@@ -8895,9 +8895,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           } on Object {
             // The window is still open: if its setup fails now, the user
             // didn't end it and should hear why.
-            if (closedDuringSetup) {
-              _nativeAcpBridgesClosedDuringSetup.remove(bridgeId);
-            }
+            keepOpen();
             rethrow;
           }
           if (_activeNativeAcpSessionKey?.bridgeId == bridgeId) {
@@ -9353,15 +9351,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final manager = ref.read(acpSessionManagerProvider);
     final router = GoRouter.of(context);
     return (published, result) {
-      final closedByUser =
-          mounted &&
-          _nativeAcpBridgesClosedDuringSetup.remove(published.bridgeId);
       switch (result) {
         case AcpSessionLaunchStarted(:final key):
           _adoptNativeAcpSessionKey(published, key);
         case AcpSessionLaunchFailed():
-          // Closing the window during setup ended the launch on purpose.
-          if (closedByUser) return;
+          // A setup ended by closing its window records no failure, so
+          // this says nothing for it.
           notifyNativeAcpSetupFailed(
             openChats: openChats,
             manager: manager,

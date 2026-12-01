@@ -12,6 +12,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
 import 'package:monkeyssh/domain/models/acp_background_work.dart';
@@ -106,6 +107,7 @@ Widget _wrap(
   ValueListenable<double>? keyboardInset,
   List<Override> overrides = const [],
   ThemeData? theme,
+  GlobalKey<NavigatorState>? navigatorKey,
 }) {
   final ssh = MockSshService();
   final launchPreferences = MockHostCliLaunchPreferencesService();
@@ -174,6 +176,7 @@ Widget _wrap(
       ...overrides,
     ],
     child: MaterialApp(
+      navigatorKey: navigatorKey,
       theme: theme,
       home: keyboardInset == null
           ? media(mediaViewInsets)
@@ -665,6 +668,70 @@ void main() {
       expect(rekeyed, [(setupKey, retryKey)]);
       expect(find.text('couldn’t start Copilot CLI'), findsNothing);
       expect(find.text('sent during setup\n\nkeep this'), findsOneWidget);
+    });
+
+    testWidgets('says so when the new start fails while its chat is not on '
+        'screen', (tester) async {
+      final manager = FakeAcpSessionManager(
+        sessions: [
+          fakeAcpSession(
+            key: setupKey,
+            status: AcpConnectionStatus.initializing,
+          ),
+        ],
+      );
+      addTearDown(manager.dispose);
+      final retryKey = fakeAcpKey(bridgeId: 'bridge-2', acpSessionId: '');
+      manager.retrySetupState = fakeAcpSession(
+        key: retryKey,
+        status: AcpConnectionStatus.initializing,
+      );
+      final outcome = manager.retrySetupOutcome =
+          Completer<AcpSessionLaunchResult>();
+      final opened = <AcpSessionKey>[];
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          routeKey: setupKey,
+          embedded: true,
+          connectOnMount: false,
+          onSessionChanged: opened.add,
+          navigatorKey: appNavigatorKey,
+        ),
+      );
+      await pumpSetup(tester);
+      const failure = AcpSetupFailure(
+        error: AcpSessionError(
+          kind: AcpSessionErrorKind.providerExited,
+          message: 'The native agent process exited.',
+        ),
+        providerLabel: 'Copilot CLI',
+      );
+      manager.setupFailures[setupKey.value] = failure;
+      manager.emit(AcpSessionManagerState());
+      await pumpSetup(tester);
+      await tester.tap(find.text('Retry'));
+      await pumpSetup(tester);
+      expect(manager.retriedSetups, [setupKey]);
+
+      // Another screen covers the new chat before its setup fails.
+      unawaited(
+        appNavigatorKey.currentState!.push(
+          MaterialPageRoute<void>(
+            builder: (_) => const Scaffold(body: Text('elsewhere')),
+          ),
+        ),
+      );
+      await pumpSetup(tester);
+      manager.setupFailures[retryKey.value] = failure;
+      manager.emit(AcpSessionManagerState());
+      outcome.complete(AcpSessionLaunchFailed(retryKey, failure.error));
+      await pumpSetup(tester);
+
+      expect(find.text('Copilot CLI couldn’t start.'), findsOneWidget);
+      await tester.tap(find.text('Show'));
+      await pumpSetup(tester);
+      expect(opened, [retryKey]);
     });
 
     testWidgets('returns to the terminal when setup ends without a session', (

@@ -136,6 +136,10 @@ class FakeAcpSessionManager extends AcpSessionManager {
   /// Published by [retrySetup] as the fresh start's session.
   AcpSessionState? retrySetupState;
 
+  /// When set, [retrySetup] ends with this once it has published
+  /// [retrySetupState], instead of starting it.
+  Completer<AcpSessionLaunchResult>? retrySetupOutcome;
+
   @override
   AcpSetupFailure? setupFailure(AcpSessionKey key) => setupFailures[key.value];
 
@@ -160,6 +164,8 @@ class FakeAcpSessionManager extends AcpSessionManager {
     setupFailures.remove(key.value);
     emit(AcpSessionManagerState(sessions: [..._current.sessions, retried]));
     onSessionPublished?.call(retried.key);
+    final outcome = retrySetupOutcome;
+    if (outcome != null) return outcome.future;
     return AcpSessionLaunchStarted(retried.key);
   }
 
@@ -188,6 +194,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
       <MonkeyMuxAcpBridgeMetadata?>[];
   final List<(String, String)> permissionResponses = <(String, String)>[];
   final List<({int hostId, String bridgeId})> releasedMuxBridges = [];
+
+  /// Bridges [closingMuxWindow] was told the user is closing the window of.
+  final List<({int hostId, String bridgeId})> closingMuxBridges = [];
   final Map<String, String> pendingWriteContents = <String, String>{};
   final List<String> declinedElicitations = <String>[];
 
@@ -320,6 +329,15 @@ class FakeAcpSessionManager extends AcpSessionManager {
     required String bridgeId,
   }) async {
     releasedMuxBridges.add((hostId: hostId, bridgeId: bridgeId));
+  }
+
+  @override
+  VoidCallback closingMuxWindow({
+    required int hostId,
+    required String bridgeId,
+  }) {
+    closingMuxBridges.add((hostId: hostId, bridgeId: bridgeId));
+    return super.closingMuxWindow(hostId: hostId, bridgeId: bridgeId);
   }
 
   @override
