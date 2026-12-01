@@ -218,6 +218,37 @@ void main() {
     });
 
     testWidgets(
+      'centres the copy glyph on the card chevron column with or without a header',
+      (tester) async {
+        for (final command in ['flutter test', null]) {
+          await tester.pumpWidget(
+            _wrap(
+              SizedBox(
+                width: 320,
+                child: AcpLiveTerminalPane(
+                  key: ValueKey(command),
+                  command: command,
+                  stdout: 'All tests passed',
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+
+          final pane = tester.getRect(find.byType(AcpLiveTerminalPane));
+          final glyph = tester.getRect(find.byIcon(Icons.copy_rounded));
+          expect(
+            pane.right - glyph.center.dx,
+            moreOrLessEquals(
+              AcpCardMetrics.inset + AcpCardMetrics.disclosureSize / 2,
+            ),
+            reason: command == null ? 'headerless' : 'with a header',
+          );
+        }
+      },
+    );
+
+    testWidgets(
       'scrolls to tail on initial mount for both running and completed overflow panes',
       (tester) async {
         final longOutput = List.generate(

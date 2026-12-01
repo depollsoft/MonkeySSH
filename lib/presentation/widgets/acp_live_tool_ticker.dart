@@ -49,11 +49,16 @@ class AcpLiveToolTicker extends StatelessWidget {
     return ColoredBox(
       color: surfaces.subHeader,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        padding: const EdgeInsets.symmetric(
+          horizontal: AcpCardMetrics.inset,
+          vertical: 6,
+        ),
         child: Row(
           children: [
-            Icon(active.kind.icon, size: 13, color: tickerTint),
-            const SizedBox(width: 6),
+            AcpCardLeading(
+              child: Icon(active.kind.icon, size: 13, color: tickerTint),
+            ),
+            const SizedBox(width: AcpCardMetrics.leadingGap),
             Expanded(
               // A reason keeps all the room it needs; the detail after it
               // only fills what is left.

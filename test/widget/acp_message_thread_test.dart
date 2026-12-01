@@ -19,6 +19,7 @@ import 'package:monkeyssh/presentation/widgets/acp_resource_chip.dart';
 import 'package:monkeyssh/presentation/widgets/acp_status_entry.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call_group.dart';
+import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
 import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
 import 'package:monkeyssh/presentation/widgets/viewport_end_anchored_scroll_physics.dart';
@@ -267,9 +268,10 @@ void main() {
         tester.getSize(find.byKey(const ValueKey('acp-sticky-user-prompt'))),
         const Size(1000, 44),
       );
+      // Its icon sits on the tool cards' icon column.
       expect(
-        tester.getTopLeft(find.byIcon(Icons.person_outline_rounded)).dx,
-        row.left,
+        tester.getCenter(find.byIcon(Icons.person_outline_rounded)).dx,
+        row.left + AcpCardMetrics.inset + AcpCardMetrics.leadingExtent / 2,
       );
       expect(
         tester
@@ -325,8 +327,8 @@ void main() {
       expect(row.left, 12);
       expect(row.right, 368);
       expect(
-        tester.getTopLeft(find.byIcon(Icons.person_outline_rounded)).dx,
-        12,
+        tester.getCenter(find.byIcon(Icons.person_outline_rounded)).dx,
+        12 + AcpCardMetrics.inset + AcpCardMetrics.leadingExtent / 2,
       );
       expect(
         tester

@@ -15,6 +15,7 @@ import '../../domain/services/diagnostics_log_service.dart';
 import '../controllers/acp_composer_controller.dart';
 import '../controllers/system_keyboard_visibility_controller.dart';
 import 'acp_attachment_strip.dart';
+import 'acp_message_thread.dart' show kAcpMessageThreadPadding;
 import 'acp_restored_draft_banner.dart';
 import 'acp_slash_command_picker.dart';
 import 'acp_turn_recovery_banner.dart';
@@ -928,10 +929,12 @@ class _AcpComposerState extends State<AcpComposer>
             top: false,
             bottom: widget.useBottomSafeArea,
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(
-                FluttyTheme.spacingSm,
+              // The transcript's side padding, so the composer's edges, its
+              // add button and its send button line up with the cards above.
+              padding: EdgeInsets.fromLTRB(
+                kAcpMessageThreadPadding.left,
                 6,
-                FluttyTheme.spacingSm,
+                kAcpMessageThreadPadding.right,
                 FluttyTheme.spacingSm,
               ),
               child: Column(
@@ -1175,9 +1178,9 @@ class _AcpComposerState extends State<AcpComposer>
                                 child: Padding(
                                   key: const ValueKey('acp-composer-toolbar'),
                                   padding: const EdgeInsets.fromLTRB(
-                                    6,
+                                    _composerToolbarInset,
                                     0,
-                                    6,
+                                    _composerToolbarInset,
                                     4,
                                   ),
                                   child: Row(
@@ -1265,6 +1268,7 @@ class _AcpComposerState extends State<AcpComposer>
 
 const _composerControlTapDimension = 44.0;
 const _composerControlVisualDimension = 38.0;
+const _composerToolbarInset = 6.0;
 
 enum _AcpAddAction { photos, files, audio, remoteFiles }
 

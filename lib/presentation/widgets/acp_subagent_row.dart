@@ -5,6 +5,7 @@ import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
 import 'acp_live_tool_ticker.dart';
 import 'acp_subagent_controls.dart';
+import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 
 /// Opens a child conversation and previews its current tool activity.
 class AcpSubagentRow extends StatelessWidget {
@@ -75,18 +76,22 @@ class AcpSubagentRow extends StatelessWidget {
           ConstrainedBox(
             constraints: const BoxConstraints(minHeight: 48),
             child: Padding(
+              // The transcript cards' columns, in the thread and in the
+              // activity bar alike.
               padding: const EdgeInsets.symmetric(
-                horizontal: FluttyTheme.spacingSm,
+                horizontal: AcpCardMetrics.inset,
               ),
               child: LayoutBuilder(
                 builder: (context, constraints) => Row(
                   children: [
-                    Icon(
-                      Icons.account_tree_outlined,
-                      size: 18,
-                      color: colors.onSurfaceVariant,
+                    AcpCardLeading(
+                      child: Icon(
+                        Icons.account_tree_outlined,
+                        size: AcpCardMetrics.leadingExtent,
+                        color: colors.onSurfaceVariant,
+                      ),
                     ),
-                    const SizedBox(width: FluttyTheme.spacingSm),
+                    const SizedBox(width: AcpCardMetrics.leadingGap),
                     Expanded(
                       child: Text(
                         agent.title,
@@ -110,9 +115,10 @@ class AcpSubagentRow extends StatelessWidget {
                         ),
                       ),
                     ),
+                    const SizedBox(width: FluttyTheme.spacingXs),
                     Icon(
                       Icons.chevron_right,
-                      size: 18,
+                      size: AcpCardMetrics.disclosureSize,
                       color: colors.onSurfaceVariant,
                     ),
                   ],
@@ -122,8 +128,11 @@ class AcpSubagentRow extends StatelessWidget {
           ),
           if (activity != null)
             Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: FluttyTheme.spacingSm,
+              // Indented under the title: the ticker's icon starts at the
+              // title's text column.
+              padding: const EdgeInsets.only(
+                left: AcpCardMetrics.textIndent,
+                right: AcpCardMetrics.inset,
               ),
               child: AcpLiveToolTicker(
                 active: activity.call,

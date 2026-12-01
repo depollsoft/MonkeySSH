@@ -24,6 +24,7 @@ import 'acp_thought.dart';
 import 'acp_thread_projection.dart';
 import 'acp_tool_call.dart';
 import 'acp_tool_call_group.dart';
+import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 import 'acp_trailing_corner.dart';
 import 'acp_usage.dart';
 import 'acp_user_prompt.dart';
@@ -2057,15 +2058,24 @@ class _StickyUserPromptSummary extends StatelessWidget {
                 key: const ValueKey('acp-sticky-user-prompt'),
                 height: 44,
                 child: Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 12 + gutter),
+                  // The cards' icon and text columns, so the header reads
+                  // as one more row of the transcript below it.
+                  padding: EdgeInsets.symmetric(
+                    horizontal:
+                        kAcpMessageThreadPadding.left +
+                        gutter +
+                        AcpCardMetrics.inset,
+                  ),
                   child: Row(
                     children: [
-                      Icon(
-                        Icons.person_outline_rounded,
-                        size: 15,
-                        color: scheme.onSurfaceVariant,
+                      AcpCardLeading(
+                        child: Icon(
+                          Icons.person_outline_rounded,
+                          size: 15,
+                          color: scheme.onSurfaceVariant,
+                        ),
                       ),
-                      const SizedBox(width: 7),
+                      const SizedBox(width: AcpCardMetrics.leadingGap),
                       Expanded(
                         child: Text(
                           'you · $summary',
