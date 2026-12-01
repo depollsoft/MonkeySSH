@@ -1686,26 +1686,42 @@ class AcpSessionManager {
   /// down locally first prevents its expected socket closure from entering the
   /// transport reconnect backoff. A setup this ends is not a failure; see
   /// [closingMuxWindow].
+  ///
+  /// A setup or history load still running on the bridge is ended here, not
+  /// waited for. Its agent may never answer, and the window's bridge is going
+  /// away: waiting would hold the release until the request timed out, with
+  /// the transport trying to reconnect to a bridge that no longer exists.
   Future<void> releaseSessionsForClosingMuxWindow({
     required int hostId,
     required String bridgeId,
-  }) {
+  }) async {
     closingMuxWindow(hostId: hostId, bridgeId: bridgeId);
-    return _runOnBridges<void>(
-      [AcpBridgeKey(host: AcpHostKey(hostId), bridgeId: bridgeId)],
-      () async {
-        final keys = _controllers.values
-            .where(
-              (controller) =>
-                  controller.state.key.hostId == hostId &&
-                  controller.state.key.bridgeId == bridgeId,
-            )
-            .map((controller) => controller.state.key)
-            .toList(growable: false);
-        await _stopAll(keys, stopRemoteBridges: false);
-        return const _Done(null);
-      },
-    );
+    final bridge = AcpBridgeKey(host: AcpHostKey(hostId), bridgeId: bridgeId);
+    if (_hasBridgeWork({bridge.value})) {
+      // Closing the connection fails the request the work is waiting on.
+      final attachment = _attachments.remove(bridge.value);
+      try {
+        await attachment?.forceClose();
+      } on Object catch (error) {
+        _diagnostics.warning(
+          'acp.manager',
+          'closing_window_attachment_close_failed',
+          fields: {'hostId': hostId, 'errorType': error.runtimeType},
+        );
+      }
+    }
+    return _runOnBridges<void>([bridge], () async {
+      final keys = _controllers.values
+          .where(
+            (controller) =>
+                controller.state.key.hostId == hostId &&
+                controller.state.key.bridgeId == bridgeId,
+          )
+          .map((controller) => controller.state.key)
+          .toList(growable: false);
+      await _stopAll(keys, stopRemoteBridges: false);
+      return const _Done(null);
+    });
   }
 
   /// Closes the ACP session on the agent (when supported) and stops the bridge.
