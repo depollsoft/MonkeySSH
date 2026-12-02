@@ -280,25 +280,29 @@ class TelemetryService {
       return;
     }
 
-    await _runSdkUpdate(
-      'analytics_collection_update_failed',
-      fields: {'enabled': enabled},
-      operation: () => analyticsClient.setCollectionEnabled(enabled: enabled),
-    );
-    await _runSdkUpdate(
-      'crash_collection_update_failed',
-      fields: {'enabled': enabled},
-      operation: () => crashReporter.setCollectionEnabled(enabled: enabled),
-    );
+    await Future.wait([
+      _runSdkUpdate(
+        'analytics_collection_update_failed',
+        fields: {'enabled': enabled},
+        operation: () => analyticsClient.setCollectionEnabled(enabled: enabled),
+      ),
+      _runSdkUpdate(
+        'crash_collection_update_failed',
+        fields: {'enabled': enabled},
+        operation: () => crashReporter.setCollectionEnabled(enabled: enabled),
+      ),
+    ]);
     if (!enabled && wasEnabled) {
-      await _runSdkUpdate(
-        'analytics_reset_failed',
-        operation: analyticsClient.resetAnalyticsData,
-      );
-      await _runSdkUpdate(
-        'crash_unsent_report_delete_failed',
-        operation: crashReporter.deleteUnsentReports,
-      );
+      await Future.wait([
+        _runSdkUpdate(
+          'analytics_reset_failed',
+          operation: analyticsClient.resetAnalyticsData,
+        ),
+        _runSdkUpdate(
+          'crash_unsent_report_delete_failed',
+          operation: crashReporter.deleteUnsentReports,
+        ),
+      ]);
     } else if (enabled) {
       await _runSdkUpdate(
         'crash_metadata_update_failed',
@@ -1010,18 +1014,24 @@ class SanitizedTelemetryError implements Exception {
 }
 
 /// Initializes Firebase telemetry when this build and platform support it.
+///
+/// When [waitForSdkCollectionSync] is `false`, native SDK collection sync runs
+/// in the background after returning so startup is not blocked on multiple
+/// platform-channel round trips while Dart-side opt-out gating is active
+/// immediately.
 Future<TelemetryService> createTelemetryService({
   required SettingsService settingsService,
   DiagnosticsLogger? diagnosticsLogger,
   bool firebaseTelemetryEnabled = isFirebaseTelemetryBuildEnabled,
   bool isWeb = kIsWeb,
   TargetPlatform? targetPlatform,
+  bool waitForSdkCollectionSync = true,
 }) async {
   final logger = diagnosticsLogger ?? DiagnosticsLogService.instance;
-  final collectionEnabled = await settingsService.getBool(
-    SettingKeys.telemetryCollection,
-  );
   if (!firebaseTelemetryEnabled) {
+    final collectionEnabled = await settingsService.getBool(
+      SettingKeys.telemetryCollection,
+    );
     return TelemetryService(
       status: TelemetryServiceStatus.disabledByBuild,
       collectionEnabled: collectionEnabled,
@@ -1032,6 +1042,9 @@ Future<TelemetryService> createTelemetryService({
     isWeb: isWeb,
     targetPlatform: targetPlatform,
   )) {
+    final collectionEnabled = await settingsService.getBool(
+      SettingKeys.telemetryCollection,
+    );
     return TelemetryService(
       status: TelemetryServiceStatus.unsupportedPlatform,
       collectionEnabled: collectionEnabled,
@@ -1039,10 +1052,29 @@ Future<TelemetryService> createTelemetryService({
     );
   }
 
+  // Overlap Firebase native initialization with the persisted preference read.
+  // Attach an error handler immediately so a preference read failure never
+  // surfaces as an unhandled async error while awaiting Firebase init.
+  final collectionEnabledResult = settingsService
+      .getBool(SettingKeys.telemetryCollection)
+      .then<({bool value, Object? error, StackTrace? stackTrace})>(
+        (value) => (value: value, error: null, stackTrace: null),
+        onError: (Object error, StackTrace stackTrace) =>
+            (value: false, error: error, stackTrace: stackTrace),
+      );
+  Future<bool> readCollectionEnabled() async {
+    final result = await collectionEnabledResult;
+    if (result.error != null) {
+      Error.throwWithStackTrace(result.error!, result.stackTrace!);
+    }
+    return result.value;
+  }
+
   try {
     if (Firebase.apps.isEmpty) {
       await Firebase.initializeApp();
     }
+    final collectionEnabled = await readCollectionEnabled();
     final service = TelemetryService(
       status: TelemetryServiceStatus.ready,
       collectionEnabled: collectionEnabled,
@@ -1054,7 +1086,12 @@ Future<TelemetryService> createTelemetryService({
         FirebaseCrashlytics.instance,
       ),
     );
-    await service.setCollectionEnabled(enabled: collectionEnabled);
+    final syncFuture = service.setCollectionEnabled(enabled: collectionEnabled);
+    if (waitForSdkCollectionSync) {
+      await syncFuture;
+    } else {
+      unawaited(syncFuture.catchError((Object _) {}));
+    }
     return service;
   } on FirebaseException catch (error) {
     logger.warning(
@@ -1062,6 +1099,7 @@ Future<TelemetryService> createTelemetryService({
       'firebase_initialization_failed',
       fields: {'errorType': error.runtimeType, 'code': error.code},
     );
+    final collectionEnabled = await readCollectionEnabled();
     return TelemetryService(
       status: TelemetryServiceStatus.initializationFailed,
       collectionEnabled: collectionEnabled,
@@ -1073,6 +1111,7 @@ Future<TelemetryService> createTelemetryService({
       'firebase_initialization_failed',
       fields: {'errorType': error.runtimeType, 'code': error.code},
     );
+    final collectionEnabled = await readCollectionEnabled();
     return TelemetryService(
       status: TelemetryServiceStatus.initializationFailed,
       collectionEnabled: collectionEnabled,
@@ -1452,12 +1491,14 @@ Future<void> _setCrashMetadata(TelemetryService service) async {
   if (crashReporter == null) {
     return;
   }
-  await crashReporter.setCustomKey('platform', defaultTargetPlatform.name);
-  await crashReporter.setCustomKey('flutter_mode', service._flutterMode());
-  await crashReporter.setCustomKey(
-    'diagnostics_enabled',
-    isDiagnosticsLoggingEnabled,
-  );
+  await Future.wait([
+    crashReporter.setCustomKey('platform', defaultTargetPlatform.name),
+    crashReporter.setCustomKey('flutter_mode', service._flutterMode()),
+    crashReporter.setCustomKey(
+      'diagnostics_enabled',
+      isDiagnosticsLoggingEnabled,
+    ),
+  ]);
 }
 
 String _sanitizeErrorType(Object error) {

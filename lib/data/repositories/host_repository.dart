@@ -2,6 +2,7 @@ import 'package:drift/drift.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../domain/models/host_notifications.dart';
 import '../../domain/models/port_proxy_name.dart';
 import '../../domain/services/auth_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
@@ -45,6 +46,92 @@ class HostRepository {
   /// Watch all hosts.
   Stream<List<Host>> watchAll() =>
       _orderedHostsQuery().watch().asyncMap(_decryptHosts);
+
+  /// Watches all hosts with passwords cleared, without decrypting secrets.
+  Stream<List<Host>> watchHostMetadata() => _orderedHostsQuery().watch().map(
+    (hosts) => [
+      for (final host in hosts)
+        if (host.password == null)
+          host
+        else
+          host.copyWith(password: const Value(null)),
+    ],
+  );
+
+  /// Fires whenever the hosts table changes without reading or decrypting secrets.
+  Stream<void> watchHostChanges() => (_db.selectOnly(
+    _db.hosts,
+  )..addColumns([_db.hosts.id])).watch().map((_) {});
+
+  /// Returns all saved host IDs without reading or decrypting secrets.
+  Future<List<int>> getHostIds() async {
+    final rows =
+        await (_db.selectOnly(_db.hosts)
+              ..addColumns([_db.hosts.id])
+              ..orderBy([
+                OrderingTerm.asc(_db.hosts.sortOrder),
+                OrderingTerm.asc(_db.hosts.id),
+              ]))
+            .get();
+    return [for (final row in rows) row.read(_db.hosts.id)!];
+  }
+
+  /// Returns saved host labels keyed by host ID without decrypting secrets.
+  Future<Map<int, String>> getHostLabels() async {
+    final rows = await (_db.selectOnly(
+      _db.hosts,
+    )..addColumns([_db.hosts.id, _db.hosts.label])).get();
+    return {
+      for (final row in rows)
+        row.read(_db.hosts.id)!: row.read(_db.hosts.label)!,
+    };
+  }
+
+  /// Returns each host's mux session name and notification preferences without
+  /// reading or decrypting secrets.
+  Future<Map<int, ({String? sessionName, HostNotificationPrefs prefs})>>
+  getHostNotificationSettings() async {
+    final rows =
+        await (_db.selectOnly(_db.hosts)..addColumns([
+              _db.hosts.id,
+              _db.hosts.tmuxSessionName,
+              _db.hosts.notifyAgentAttention,
+              _db.hosts.notifyAgentFinished,
+              _db.hosts.notifyWindowAlerts,
+              _db.hosts.notifyShellNotifications,
+              _db.hosts.pushWhenClosed,
+            ]))
+            .get();
+    return {
+      for (final row in rows)
+        row.read(_db.hosts.id)!: (
+          sessionName: switch (row.read(_db.hosts.tmuxSessionName)?.trim()) {
+            final String name when name.isNotEmpty => name,
+            _ => null,
+          },
+          prefs: _notificationPrefsFromRow(row),
+        ),
+    };
+  }
+
+  /// Reads a single host's notification preferences without decrypting secrets,
+  /// or `null` when no saved host has [hostId].
+  Future<HostNotificationPrefs?> getNotificationPrefs(int hostId) async {
+    final row = await _notificationPrefsQuery(hostId).getSingleOrNull();
+    return row == null ? null : _notificationPrefsFromRow(row);
+  }
+
+  /// Watches a single host's notification preferences without decrypting
+  /// secrets. Emits default preferences when [hostId] does not exist.
+  Stream<HostNotificationPrefs> watchNotificationPrefs(int hostId) =>
+      _notificationPrefsQuery(hostId)
+          .watchSingleOrNull()
+          .map(
+            (row) => row == null
+                ? const HostNotificationPrefs()
+                : _notificationPrefsFromRow(row),
+          )
+          .distinct();
 
   /// Get a host by ID.
   Future<Host?> getById(int id) async {
@@ -392,6 +479,28 @@ class HostRepository {
         (h) => OrderingTerm.asc(h.sortOrder),
         (h) => OrderingTerm.asc(h.id),
       ]);
+
+  JoinedSelectStatement<$HostsTable, Host> _notificationPrefsQuery(
+    int hostId,
+  ) => _db.selectOnly(_db.hosts)
+    ..addColumns([
+      _db.hosts.notifyAgentAttention,
+      _db.hosts.notifyAgentFinished,
+      _db.hosts.notifyWindowAlerts,
+      _db.hosts.notifyShellNotifications,
+      _db.hosts.pushWhenClosed,
+    ])
+    ..where(_db.hosts.id.equals(hostId));
+
+  HostNotificationPrefs _notificationPrefsFromRow(TypedResult row) =>
+      HostNotificationPrefs(
+        agentAttention: row.read(_db.hosts.notifyAgentAttention) ?? true,
+        agentFinished: row.read(_db.hosts.notifyAgentFinished) ?? true,
+        windowAlerts: row.read(_db.hosts.notifyWindowAlerts) ?? true,
+        shellNotifications:
+            row.read(_db.hosts.notifyShellNotifications) ?? true,
+        pushWhenClosed: row.read(_db.hosts.pushWhenClosed) ?? true,
+      );
 
   Future<int> _nextSortOrder() async {
     final expression = _db.hosts.sortOrder.max();

@@ -54,6 +54,11 @@ class _Sessions extends ActiveSessionsNotifier {
 
   @override
   Future<void> syncBackgroundStatus() async => calls.add('foreground');
+
+  @override
+  Future<void> probeActiveSessionsOnResume({
+    Duration timeout = const Duration(seconds: 5),
+  }) async => calls.add('probe:resume');
 }
 
 void registerAppTests() {
@@ -94,7 +99,7 @@ void registerAppTests() {
               .thenAnswer((_) async => null);
           when(notifications.consumeLaunchAcpNotification)
               .thenAnswer((_) async => null);
-          when(hosts.watchAll).thenAnswer((_) {
+          when(hosts.watchHostMetadata).thenAnswer((_) {
             calls.add('listen:shortcuts');
             return const Stream.empty();
           });
@@ -187,6 +192,24 @@ void registerAppTests() {
               else
                 'background',
             ]);
+          }
+          // Returning to resumed from paused/hidden/inactive triggers liveness probe.
+          for (final prior in [
+            AppLifecycleState.paused,
+            AppLifecycleState.hidden,
+            AppLifecycleState.inactive,
+          ]) {
+            when(() => auth.handleLifecycleStateChanged(prior))
+                .thenAnswer((_) async {});
+            when(
+              () => auth.handleLifecycleStateChanged(AppLifecycleState.resumed),
+            ).thenAnswer((_) async {});
+            bridge.didChangeAppLifecycleState(prior);
+            await tester.pump();
+            calls.clear();
+            bridge.didChangeAppLifecycleState(AppLifecycleState.resumed);
+            await tester.pump();
+            expect(calls, ['foreground', 'probe:resume']);
           }
           await tester.pumpWidget(const SizedBox.shrink());
         } finally {

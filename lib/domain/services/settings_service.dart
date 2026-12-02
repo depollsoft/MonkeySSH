@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:drift/drift.dart'
     show
         BooleanExpressionOperators,
         ComparableExpr,
+        Constant,
         Expression,
         GeneratedColumn,
         StringExpressionOperators,
@@ -217,13 +219,124 @@ class SettingsService {
   SettingsService(this._db);
 
   final AppDatabase _db;
+  Map<String, String>? _cache;
+  Future<void>? _preloadFuture;
+  int _cacheGeneration = 0;
 
-  /// Get a string setting.
-  Future<String?> getString(String key) async {
+  static final _inTransactionZoneKey = Object();
+
+  bool get _inOwnTransaction =>
+      identical(Zone.current[_inTransactionZoneKey], this);
+
+  static const _uncachedPrefixes = <String>[
+    SettingKeys.acpComposerDraftPrefix,
+    SettingKeys.acpComposerDraftChipsPrefix,
+    SettingKeys.acpWorkspaceInstructionsPrefix,
+    SettingKeys.acpModelProvidersPrefix,
+  ];
+
+  static bool _isCacheableKey(String key) {
+    for (final prefix in _uncachedPrefixes) {
+      if (key.startsWith(prefix)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Whether [preload] has populated the in-memory settings cache.
+  bool get isPreloaded => _cache != null;
+
+  /// Loads all non-draft, non-large-prefix settings into an in-memory cache
+  /// in a single SQLite query so startup notifiers avoid per-key round trips.
+  ///
+  /// Concurrent calls share one in-flight query.
+  Future<void> preload() {
+    if (_cache != null) {
+      return Future<void>.value();
+    }
+    final inFlight = _preloadFuture;
+    if (inFlight != null) {
+      return inFlight;
+    }
+    final generation = _cacheGeneration;
+    final settings = _db.settings;
+    Expression<bool> filter = const Constant(true);
+    for (final prefix in _uncachedPrefixes) {
+      filter = filter & settingKeyStartsWith(settings.key, prefix).not();
+    }
+    late final Future<void> load;
+    load = (_db.select(settings)..where((_) => filter))
+        .get()
+        .then((rows) {
+          if (generation != _cacheGeneration) {
+            return;
+          }
+          _cache = <String, String>{for (final row in rows) row.key: row.value};
+        })
+        .whenComplete(() {
+          if (identical(_preloadFuture, load)) {
+            _preloadFuture = null;
+          }
+        });
+    _preloadFuture = load;
+    return load;
+  }
+
+  /// Drops the in-memory settings cache so subsequent reads query SQLite.
+  void clearCache() {
+    _cacheGeneration++;
+    _cache = null;
+    _preloadFuture = null;
+  }
+
+  /// Synchronously reads a cached string setting when [isPreloaded] is true.
+  String? peekString(String key) {
+    final cache = _cache;
+    if (cache == null || !_isCacheableKey(key)) {
+      return null;
+    }
+    return cache[key];
+  }
+
+  /// Synchronously reads a cached int setting when [isPreloaded] is true.
+  int? peekInt(String key) {
+    final value = peekString(key);
+    return value != null ? int.tryParse(value) : null;
+  }
+
+  /// Synchronously reads a cached bool setting when [isPreloaded] is true.
+  bool peekBool(String key, {bool defaultValue = false}) {
+    final value = peekString(key);
+    if (value == 'true') return true;
+    if (value == 'false') return false;
+    return defaultValue;
+  }
+
+  Future<String?> _readStringFromDb(String key) async {
     final result = await (_db.select(
       _db.settings,
     )..where((s) => s.key.equals(key))).getSingleOrNull();
     return result?.value;
+  }
+
+  /// Get a string setting.
+  Future<String?> getString(String key) async {
+    if (_isCacheableKey(key)) {
+      final inFlight = _preloadFuture;
+      if (inFlight != null) {
+        try {
+          await inFlight;
+        } on Object {
+          // Fall through to a direct read if preload failed.
+        }
+      }
+      final cache = _cache;
+      if (cache != null) {
+        return cache[key];
+      }
+    }
+    return _readStringFromDb(key);
   }
 
   /// Get an int setting.
@@ -243,6 +356,10 @@ class SettingsService {
   /// Get a JSON setting.
   Future<Map<String, dynamic>?> getJson(String key) async {
     final value = await getString(key);
+    return _decodeJsonMap(value);
+  }
+
+  Map<String, dynamic>? _decodeJsonMap(String? value) {
     if (value == null) return null;
     try {
       final decoded = jsonDecode(value);
@@ -257,11 +374,16 @@ class SettingsService {
 
   /// Set a string setting.
   Future<void> setString(String key, String value) async {
+    _invalidateInFlightPreloadIfNeeded(key);
+    final generation = _cacheGeneration;
     await _db
         .into(_db.settings)
         .insertOnConflictUpdate(
           SettingsCompanion.insert(key: key, value: value),
         );
+    if (!_inOwnTransaction) {
+      _updateCacheEntry(key, value, generation);
+    }
   }
 
   /// Replaces a string setting only while it still holds [expected], so a
@@ -270,10 +392,17 @@ class SettingsService {
     String key, {
     required String expected,
     required String value,
-  }) =>
-      (_db.update(_db.settings)
-            ..where((s) => s.key.equals(key) & s.value.equals(expected)))
-          .write(SettingsCompanion(value: Value(value)));
+  }) async {
+    _invalidateInFlightPreloadIfNeeded(key);
+    final generation = _cacheGeneration;
+    final updated =
+        await (_db.update(_db.settings)
+              ..where((s) => s.key.equals(key) & s.value.equals(expected)))
+            .write(SettingsCompanion(value: Value(value)));
+    if (updated > 0) {
+      _updateCacheEntry(key, value, generation);
+    }
+  }
 
   /// Set an int setting.
   Future<void> setInt(String key, int value) =>
@@ -294,14 +423,24 @@ class SettingsService {
   Future<void> updateJson(
     String key,
     Map<String, dynamic>? Function(Map<String, dynamic>? current) update,
-  ) => _db.transaction(() async {
-    final value = update(await getJson(key));
-    if (value == null) {
-      await delete(key);
-    } else {
-      await setJson(key, value);
-    }
-  });
+  ) async {
+    _invalidateInFlightPreloadIfNeeded(key);
+    final generation = _cacheGeneration;
+    String? encoded;
+    await _db.transaction(
+      () => runZoned(() async {
+        final current = _decodeJsonMap(await _readStringFromDb(key));
+        final value = update(current);
+        if (value == null) {
+          await delete(key);
+        } else {
+          encoded = jsonEncode(value);
+          await setString(key, encoded!);
+        }
+      }, zoneValues: {_inTransactionZoneKey: this}),
+    );
+    _updateCacheEntry(key, encoded, generation);
+  }
 
   /// Returns every setting whose key starts with [prefix], keyed by full key.
   ///
@@ -342,8 +481,13 @@ class SettingsService {
   }
 
   /// Writes several settings in one transaction; a `null` value deletes.
-  Future<void> setStrings(Map<String, String?> values) =>
-      _db.transaction(() async {
+  Future<void> setStrings(Map<String, String?> values) async {
+    for (final key in values.keys) {
+      _invalidateInFlightPreloadIfNeeded(key);
+    }
+    final generation = _cacheGeneration;
+    await _db.transaction(
+      () => runZoned(() async {
         for (final MapEntry(:key, :value) in values.entries) {
           if (value == null) {
             await delete(key);
@@ -351,11 +495,49 @@ class SettingsService {
             await setString(key, value);
           }
         }
-      });
+      }, zoneValues: {_inTransactionZoneKey: this}),
+    );
+    for (final MapEntry(:key, :value) in values.entries) {
+      _updateCacheEntry(key, value, generation);
+    }
+  }
 
   /// Delete a setting.
   Future<void> delete(String key) async {
+    _invalidateInFlightPreloadIfNeeded(key);
+    final generation = _cacheGeneration;
     await (_db.delete(_db.settings)..where((s) => s.key.equals(key))).go();
+    if (!_inOwnTransaction) {
+      _updateCacheEntry(key, null, generation);
+    }
+  }
+
+  void _invalidateInFlightPreloadIfNeeded(String key) {
+    if (_preloadFuture != null && _isCacheableKey(key)) {
+      _cacheGeneration++;
+      _preloadFuture = null;
+    }
+  }
+
+  void _updateCacheEntry(String key, String? value, int generation) {
+    if (!_isCacheableKey(key)) {
+      return;
+    }
+    final cache = _cache;
+    if (cache == null) {
+      // A preload may have started while this write was in flight; discard its
+      // pre-write snapshot so it cannot shadow this mutation.
+      _invalidateInFlightPreloadIfNeeded(key);
+      return;
+    }
+    if (generation != _cacheGeneration) {
+      return;
+    }
+    if (value == null) {
+      cache.remove(key);
+    } else {
+      cache[key] = value;
+    }
   }
 
   /// Watch a setting.
@@ -394,7 +576,11 @@ final settingsServiceProvider = Provider<SettingsService>(
 /// invalidating it reloads them. Invalidating [settingsServiceProvider] is not
 /// enough: production overrides it with a fixed instance, and Riverpod only
 /// notifies dependents when the provider's value changes.
-final settingsGenerationProvider = Provider<Object>((ref) => Object());
+final settingsGenerationProvider = Provider<Object>((ref) {
+  final settings = ref.read(settingsServiceProvider);
+  ref.onDispose(settings.clearCache);
+  return Object();
+});
 
 abstract class _AsyncSettingsNotifier<T> extends Notifier<T> {
   late SettingsService _settings;
@@ -408,6 +594,10 @@ abstract class _AsyncSettingsNotifier<T> extends Notifier<T> {
 
   T get _defaultValue;
 
+  /// Returns the persisted value synchronously when [settings] has already
+  /// been preloaded, or `null` to fall back to asynchronous loading.
+  T? _tryLoadSync(SettingsService settings) => null;
+
   Future<T> _loadValue(SettingsService settings);
 
   @override
@@ -418,6 +608,11 @@ abstract class _AsyncSettingsNotifier<T> extends Notifier<T> {
     ref.onDispose(() => _disposed = true);
     final initializationRevision = ++_stateRevision;
     final settings = _settings;
+    final syncValue = _tryLoadSync(settings);
+    if (syncValue != null) {
+      _initialization = Future<void>.value();
+      return syncValue;
+    }
     _initialization = Future<void>.microtask(
       () => _init(initializationRevision, settings),
     );
@@ -462,6 +657,11 @@ class BooleanSettingsNotifier extends _AsyncSettingsNotifier<bool> {
   final bool _defaultValue;
 
   @override
+  bool? _tryLoadSync(SettingsService settings) => settings.isPreloaded
+      ? settings.peekBool(_key, defaultValue: _defaultValue)
+      : null;
+
+  @override
   Future<bool> _loadValue(SettingsService settings) =>
       settings.getBool(_key, defaultValue: _defaultValue);
 
@@ -497,6 +697,14 @@ class AgentWindowModePreferenceNotifier
       AgentWindowModePreference.askEveryTime;
 
   @override
+  AgentWindowModePreference? _tryLoadSync(SettingsService settings) =>
+      settings.isPreloaded
+      ? AgentWindowModePreferencePresentation.fromStorageValue(
+          settings.peekString(SettingKeys.agentWindowModePreference),
+        )
+      : null;
+
+  @override
   Future<AgentWindowModePreference> _loadValue(
     SettingsService settings,
   ) async => AgentWindowModePreferencePresentation.fromStorageValue(
@@ -524,6 +732,11 @@ final agentWindowModePreferenceNotifierProvider =
 class ThemeModeNotifier extends _AsyncSettingsNotifier<ThemeMode> {
   @override
   ThemeMode get _defaultValue => ThemeMode.system;
+
+  @override
+  ThemeMode? _tryLoadSync(SettingsService settings) => settings.isPreloaded
+      ? _parseThemeMode(settings.peekString(SettingKeys.themeMode) ?? 'system')
+      : null;
 
   @override
   Future<ThemeMode> _loadValue(SettingsService settings) async {
@@ -587,6 +800,13 @@ class FontSizeNotifier extends _AsyncSettingsNotifier<double> {
   double get _defaultValue => 14;
 
   @override
+  double? _tryLoadSync(SettingsService settings) {
+    if (!settings.isPreloaded) return null;
+    final value = settings.peekInt(SettingKeys.terminalFontSize);
+    return value == null ? 14.0 : clampFontSize(value);
+  }
+
+  @override
   Future<double> _loadValue(SettingsService settings) async {
     final value = await settings.getInt(SettingKeys.terminalFontSize);
     return value == null ? 14.0 : clampFontSize(value);
@@ -619,6 +839,11 @@ class FontFamilyNotifier extends _AsyncSettingsNotifier<String> {
   String get _defaultValue => 'monospace';
 
   @override
+  String? _tryLoadSync(SettingsService settings) => settings.isPreloaded
+      ? settings.peekString(SettingKeys.terminalFont) ?? 'monospace'
+      : null;
+
+  @override
   Future<String> _loadValue(SettingsService settings) async =>
       await settings.getString(SettingKeys.terminalFont) ?? 'monospace';
 
@@ -638,6 +863,11 @@ final fontFamilyNotifierProvider = NotifierProvider<FontFamilyNotifier, String>(
 class AutoLockTimeoutNotifier extends _AsyncSettingsNotifier<int> {
   @override
   int get _defaultValue => 5;
+
+  @override
+  int? _tryLoadSync(SettingsService settings) => settings.isPreloaded
+      ? settings.peekInt(SettingKeys.autoLockTimeout) ?? 5
+      : null;
 
   @override
   Future<int> _loadValue(SettingsService settings) async =>
@@ -671,6 +901,11 @@ final confirmMuxWindowCloseNotifierProvider =
 class CursorStyleNotifier extends _AsyncSettingsNotifier<String> {
   @override
   String get _defaultValue => 'block';
+
+  @override
+  String? _tryLoadSync(SettingsService settings) => settings.isPreloaded
+      ? settings.peekString(SettingKeys.cursorStyle) ?? 'block'
+      : null;
 
   @override
   Future<String> _loadValue(SettingsService settings) async =>
@@ -780,6 +1015,35 @@ class TerminalThemeSettingsNotifier
   );
 
   @override
+  TerminalThemeSettings? _tryLoadSync(SettingsService settings) {
+    if (!settings.isPreloaded) return null;
+    final light = settings.peekString(SettingKeys.defaultTerminalThemeLight);
+    final dark = settings.peekString(SettingKeys.defaultTerminalThemeDark);
+    final customThemeIds = _parseCustomTerminalThemeIds(
+      settings.peekString(SettingKeys.customTerminalThemes),
+    );
+    final lightThemeId = _normalizeThemeId(
+      light,
+      brightness: Brightness.light,
+      customThemeIds: customThemeIds,
+    );
+    final darkThemeId = _normalizeThemeId(
+      dark,
+      brightness: Brightness.dark,
+      customThemeIds: customThemeIds,
+    );
+    // Defer to async load only when a legacy stored ID needs migration write.
+    if ((light != null && light != lightThemeId) ||
+        (dark != null && dark != darkThemeId)) {
+      return null;
+    }
+    return TerminalThemeSettings(
+      lightThemeId: lightThemeId,
+      darkThemeId: darkThemeId,
+    );
+  }
+
+  @override
   Future<TerminalThemeSettings> _loadValue(SettingsService settings) async {
     final revision = _stateRevision;
     final light = await settings.getString(
@@ -819,13 +1083,14 @@ class TerminalThemeSettingsNotifier
 
   Future<Set<String>> _getCustomTerminalThemeIds(
     SettingsService settings,
-  ) async {
-    final raw = await settings.getString(SettingKeys.customTerminalThemes);
-    return {
-      for (final item in decodeJsonList(raw))
-        if (TerminalThemeData.tryFromJson(item) case final theme?) theme.id,
-    };
-  }
+  ) async => _parseCustomTerminalThemeIds(
+    await settings.getString(SettingKeys.customTerminalThemes),
+  );
+
+  Set<String> _parseCustomTerminalThemeIds(String? raw) => {
+    for (final item in decodeJsonList(raw))
+      if (TerminalThemeData.tryFromJson(item) case final theme?) theme.id,
+  };
 
   String _normalizeThemeId(
     String? themeId, {
