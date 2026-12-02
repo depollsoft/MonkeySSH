@@ -13,10 +13,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/acp_authentication.dart';
 import '../models/acp_json.dart';
 import '../models/acp_provider.dart';
+import '../models/acp_timeline.dart';
 import '../models/acp_writer_lease.dart';
 import '../models/command_names.dart';
 import '../models/monkeymux_acp_bridge.dart';
 import 'acp_device_label.dart';
+import 'acp_history_load_worker.dart';
 import 'acp_transport.dart';
 import 'diagnostics_log_service.dart';
 import 'monkeymux_installer_service.dart';
@@ -46,6 +48,10 @@ const _backgroundWireInputPause = Duration(milliseconds: 8);
 /// each turn would hold background ingest near 3 MiB/s, below what an agent
 /// can replay, and the bridge detaches a client its output backs up behind.
 const _backgroundWireInputByteBudget = 128 * 1024;
+
+/// Flow credit a background history load on a worker returns per pause. It
+/// bounds how fast the server sends, and so how much this isolate decrypts.
+const _backgroundHistoryCreditBytes = 32 * 1024;
 final _commandHashPattern = RegExp(r'^[a-f0-9]{64}$');
 final _environmentNamePattern = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$');
 
@@ -1136,7 +1142,17 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     sync: true,
   );
   final _wireFrame = BytesBuilder(copy: false);
-  final _wireInputChunks = Queue<({int generation, Uint8List bytes})>();
+  // `counted` bytes hold flow credit that is returned as they are scanned.
+  final _wireInputChunks =
+      Queue<({int generation, Uint8List bytes, bool counted})>();
+  var _activeWireInputCounted = true;
+  _HistoryLoad? _historyLoad;
+  // The last history load a worker built, while the bridge may still resend
+  // output from before its end: a channel that dropped with updates the
+  // worker had applied and this transport had not committed.
+  ({String sessionId, Set<String> childSessionIds, int through})?
+  _absorbedHistory;
+  var _decodingLargeFrame = false;
   final _outgoingFrame = <int>[];
   static const _maxPendingInputFrames = 32;
   static const _maxPendingInputBytes = monkeyMuxAcpBridgeMaxFrameBytes;
@@ -1381,6 +1397,9 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
         onDone: () => _handleChannelLoss(generation, null),
         cancelOnError: false,
       );
+      if (_historyLoad case final load? when !load.finishing) {
+        _routeRawOutput(load);
+      }
       _handshakeTimer?.cancel();
       _handshakeTimer = Timer(
         _handshakeTimeout,
@@ -1465,7 +1484,22 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
 
   void _handleWireBytes(Uint8List bytes, int generation) {
     if (generation != _generation || _closed || _terminalFailure) return;
-    _wireInputChunks.add((generation: generation, bytes: bytes));
+    final load = _historyLoad;
+    if (load != null) {
+      // Decoded before the stream began handing its output over undecoded.
+      final channel = _channel;
+      load.give(
+        bytes,
+        credit: (
+          bytes: bytes.length,
+          give: () {
+            if (identical(channel, _channel)) channel?.consumed(bytes.length);
+          },
+        ),
+      );
+      return;
+    }
+    _wireInputChunks.add((generation: generation, bytes: bytes, counted: true));
     _wireInputQueuedBytes += bytes.length;
     final subscription = _stdoutSubscription;
     if (_wireInputQueuedBytes > _wireInputPauseBytes &&
@@ -1505,11 +1539,14 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
             }
             final pending = _wireInputChunks.removeFirst();
             if (pending.generation != _generation) {
-              _wireInputQueuedBytes -= pending.bytes.length;
+              if (pending.counted) {
+                _wireInputQueuedBytes -= pending.bytes.length;
+              }
               continue;
             }
             chunk = pending.bytes;
             _activeWireInputChunk = chunk;
+            _activeWireInputCounted = pending.counted;
           }
 
           // Retain typed slices rather than expanding every byte into a Dart
@@ -1590,7 +1627,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
   /// Counts [bytes] of the active chunk as scanned and returns their flow
   /// credit to the channel they came from.
   void _consumeWireInput(int bytes) {
-    if (bytes <= 0) return;
+    if (bytes <= 0 || !_activeWireInputCounted) return;
     _wireInputQueuedBytes -= bytes;
     _channel?.consumed(bytes);
   }
@@ -1617,6 +1654,300 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     _wireInputPumpYieldCount = 0;
     _wireInputPumpByteCount = 0;
     _pendingAckSequence = null;
+    _historyLoad?.channelLost();
+  }
+
+  /// Hands this bridge's output to a worker isolate until the history load
+  /// that [loadRequestId] began for [sessionId] is answered. The worker
+  /// decodes the output and applies the session's transcript updates to a
+  /// timeline of its own; this transport still commits and acknowledges
+  /// every frame, and handles all other frames as usual. [onTimeline] gets
+  /// the timeline when the worker ends, before any later output is handled.
+  ///
+  /// Returns `null` when no worker can take over right now. The load then
+  /// runs here as before.
+  AcpHistoryLoad? beginHistoryLoad({
+    required String sessionId,
+    required Object loadRequestId,
+    required int maxFrameBytes,
+    required Set<String> childSessionIds,
+    required Map<String, AcpToolCallEntry> toolCallDefaults,
+    required AcpHistoryTimelineHandler onTimeline,
+  }) {
+    if (kIsWeb ||
+        _historyLoad != null ||
+        _closed ||
+        _terminalFailure ||
+        !_connected ||
+        _decodingLargeFrame) {
+      return null;
+    }
+    final load = _HistoryLoad(this, onTimeline, sessionId, childSessionIds);
+    load.worker = AcpHistoryLoadWorker.start(
+      bridgeId: _bridgeId,
+      sessionId: sessionId,
+      loadRequestId: loadRequestId,
+      childSessionIds: childSessionIds,
+      toolCallDefaults: toolCallDefaults,
+      maxFrameBytes: math.min(maxFrameBytes, monkeyMuxAcpBridgeMaxFrameBytes),
+      connected: true,
+      onBatch: (batch) => _handleHistoryBatch(load, batch),
+      onLost: () => _finishHistoryLoad(load),
+    );
+    _historyLoad = load;
+    // Output this transport already holds goes first, in order. It was
+    // delivered, so its flow credit is returned now.
+    final generation = _generation;
+    final partial = _wireFrame.takeBytes();
+    if (partial.isNotEmpty) load.give(partial);
+    final active = _activeWireInputChunk;
+    if (active != null && _activeWireInputOffset < active.length) {
+      final rest = Uint8List.sublistView(active, _activeWireInputOffset);
+      _consumeWireInput(rest.length);
+      load.give(rest);
+    }
+    _activeWireInputChunk = null;
+    _activeWireInputOffset = 0;
+    for (final chunk in _wireInputChunks) {
+      _activeWireInputCounted = chunk.counted;
+      _consumeWireInput(chunk.bytes.length);
+      if (chunk.generation == generation) load.give(chunk.bytes);
+    }
+    _wireInputChunks.clear();
+    _resumeWireInput();
+    _routeRawOutput(load);
+    _diagnostics.debug(
+      'acp.transport',
+      'history_worker_started',
+      fields: {'providerHash': _providerHash, 'bridgeId': _bridgeId},
+    );
+    return load;
+  }
+
+  /// Sends the current channel's output to [load] undecoded, or back through
+  /// the channel's own decoding when [load] is `null`.
+  void _routeRawOutput(_HistoryLoad? load) {
+    final channel = _channel;
+    if (channel is! _MonkeyMuxAcpBridgeChannel) return;
+    final Object raw = channel._stream;
+    if (raw is! MonkeyMuxAcpRawOutput) return;
+    final generation = _generation;
+    raw.rawLineSink = load == null
+        ? null
+        : (line, credit) {
+            if (!identical(_historyLoad, load)) {
+              raw.deliverRawLine(line);
+            } else if (generation == _generation) {
+              load.give(
+                line,
+                raw: raw,
+                credit: (bytes: credit, give: () => raw.rawConsumed(credit)),
+              );
+            }
+          };
+  }
+
+  void _handleHistoryBatch(_HistoryLoad load, AcpHistoryLoadBatch batch) {
+    if (!identical(_historyLoad, load)) return;
+    if (batch.consumed) {
+      final credit = load.sent.removeFirst().credit;
+      if (credit != null) _returnHistoryCredit(load, credit);
+    }
+    if (batch.generation == load.channel) {
+      for (final item in batch.items) {
+        load.items.add((generation: batch.generation, item: item));
+      }
+    }
+    if (batch.stopReason != null) _finishHistoryLoad(load);
+    unawaited(_pumpHistoryItems(load));
+  }
+
+  /// Returns the flow credit of an input the worker read. The server sends
+  /// more as credit comes back, and decrypting what it sends is the part of a
+  /// load still done here: a background load returns a bounded amount per
+  /// pause, so that work is spread out instead of arriving in bursts.
+  void _returnHistoryCredit(_HistoryLoad load, _HistoryCredit credit) {
+    if (!backgroundIngest && load.owedCredit.isEmpty) {
+      credit.give();
+      return;
+    }
+    load.owedCredit.add(credit);
+    load.creditTimer ??= Timer.periodic(_backgroundWireInputPause, (_) {
+      if (!backgroundIngest) {
+        load.returnOwedCredit();
+        return;
+      }
+      var returned = 0;
+      while (load.owedCredit.isNotEmpty &&
+          returned < _backgroundHistoryCreditBytes) {
+        final owed = load.owedCredit.removeFirst();
+        returned += owed.bytes;
+        owed.give();
+      }
+      if (load.owedCredit.isEmpty) {
+        load.creditTimer?.cancel();
+        load.creditTimer = null;
+      }
+    });
+  }
+
+  void _finishHistoryLoad(_HistoryLoad load) {
+    if (load.finishing) return;
+    load.finishing = true;
+    unawaited(
+      load.worker.finish().then((result) {
+        load
+          ..result = result
+          ..hasResult = true;
+        _completeHistoryLoadIfDrained(load);
+      }),
+    );
+  }
+
+  /// Handles what the worker passed back, in order: frames it left to this
+  /// transport, and the sequences of the updates it applied itself.
+  Future<void> _pumpHistoryItems(_HistoryLoad load) async {
+    if (load.pumping) return;
+    load.pumping = true;
+    try {
+      while (load.items.isNotEmpty && !_closed && !_terminalFailure) {
+        final turn = Stopwatch()..start();
+        final timeBudget = backgroundIngest
+            ? _backgroundWireInputTimeBudget
+            : _wireInputTimeBudget;
+        while (load.items.isNotEmpty) {
+          final entry = load.items.removeFirst();
+          if (entry.generation != load.channel) continue;
+          switch (entry.item) {
+            case final Uint8List frame:
+              await _handleWireFrame(frame);
+            case (:final int first, :final int last):
+              for (var sequence = first; sequence <= last; sequence++) {
+                if (!_commitAbsorbedOutput(sequence)) break;
+              }
+          }
+          if (_closed || _terminalFailure || turn.elapsed >= timeBudget) break;
+        }
+        _flushPendingAck();
+        if (load.items.isNotEmpty) {
+          await Future<void>.delayed(
+            backgroundIngest ? _backgroundWireInputPause : Duration.zero,
+          );
+        }
+      }
+    } finally {
+      load.pumping = false;
+      _completeHistoryLoadIfDrained(load);
+    }
+  }
+
+  /// Commits an output frame whose update the worker applied, as
+  /// [_handleOutput] does for one handled here.
+  bool _commitAbsorbedOutput(int sequence) {
+    if (!_connected) {
+      _failTerminal(
+        const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.invalidFrame,
+          'ACP output arrived before the bridge handshake.',
+        ),
+      );
+      return false;
+    }
+    if (!_sequenceIsAcceptable(sequence)) return !_terminalFailure;
+    _commitSequence(sequence);
+    _pendingAckSequence = sequence;
+    _finishDirectReplayIfComplete();
+    return true;
+  }
+
+  void _completeHistoryLoadIfDrained(_HistoryLoad load) {
+    final stopped = _closed || _terminalFailure;
+    if (!identical(_historyLoad, load) ||
+        !load.hasResult ||
+        load.pumping ||
+        (load.items.isNotEmpty && !stopped)) {
+      return;
+    }
+    _historyLoad = null;
+    _routeRawOutput(null);
+    load.returnOwedCredit();
+    final result = load.result;
+    _diagnostics.debug(
+      'acp.transport',
+      'history_worker_done',
+      fields: {
+        'providerHash': _providerHash,
+        'bridgeId': _bridgeId,
+        'absorbedCount': result?.absorbedCount ?? 0,
+        'reason': result == null ? 'lost' : result.stopReason ?? 'finished',
+        'durationMs': load.clock.elapsedMilliseconds,
+      },
+    );
+    if (result == null) {
+      // The worker died with output only it had read.
+      load.onTimeline(null, 0);
+      _failTerminal(
+        const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.sshChannel,
+          'The history load worker stopped.',
+        ),
+      );
+      load.done.complete();
+      return;
+    }
+    if (result.absorbedThrough > _lastDeliveredSequence) {
+      _absorbedHistory = (
+        sessionId: load.sessionId,
+        childSessionIds: load.childSessionIds,
+        through: result.absorbedThrough,
+      );
+    }
+    load.onTimeline(result.timeline, result.absorbedCount);
+    if (!stopped) {
+      // Everything the worker did not read comes back to this transport, in
+      // the order it arrived.
+      final generation = _generation;
+      if (result.carryGeneration == load.channel && result.carry.isNotEmpty) {
+        _wireInputChunks.add((
+          generation: generation,
+          bytes: result.carry,
+          counted: false,
+        ));
+      }
+      // The worker reported every input it read, so what is left of `sent`
+      // lines up with what it returns unread.
+      final unread = <_HistoryLoadInput>[
+        for (final (index, input) in result.unread.indexed)
+          if (index < load.sent.length)
+            (
+              raw: load.sent.elementAt(index).raw,
+              credit: load.sent.elementAt(index).credit,
+              generation: input.generation,
+              bytes: input.bytes,
+            ),
+        ...load.held,
+      ];
+      for (final input in unread) {
+        if (input.generation != load.channel) continue;
+        final raw = input.raw;
+        if (raw != null) {
+          // Decoding the line accounts for its credit again.
+          raw.deliverRawLine(input.bytes);
+        } else {
+          input.credit?.give();
+          _wireInputChunks.add((
+            generation: generation,
+            bytes: input.bytes,
+            counted: false,
+          ));
+        }
+      }
+      if (_wireInputChunks.isNotEmpty && !_wireInputPumpActive) {
+        _wireInputPumpActive = true;
+        unawaited(_pumpWireInput());
+      }
+    }
+    load.done.complete();
   }
 
   Future<void> _handleWireFrame(Uint8List bytes) async {
@@ -1638,7 +1969,12 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
             'large_frame_decode_started',
             fields: {'byteCount': bytes.length, 'offloaded': !kIsWeb},
           );
-          prepared = await compute(_prepareWireFrame, bytes);
+          _decodingLargeFrame = true;
+          try {
+            prepared = await compute(_prepareWireFrame, bytes);
+          } finally {
+            _decodingLargeFrame = false;
+          }
           _diagnostics.debug(
             'acp.transport',
             'large_frame_decoded',
@@ -1997,6 +2333,21 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     if (!_sequenceIsAcceptable(sequence)) return;
     _commitSequence(sequence);
     _forgetAnsweredPrompt(data);
+    if (_absorbedHistory case final absorbed?) {
+      if (sequence > absorbed.through) {
+        _absorbedHistory = null;
+      } else if (AcpHistoryAbsorber.appliedUpdate(
+            data,
+            sessionId: absorbed.sessionId,
+            childSessionIds: absorbed.childSessionIds,
+          ) !=
+          null) {
+        // Resent after the worker ended: its timeline already has this.
+        _pendingAckSequence = sequence;
+        _finishDirectReplayIfComplete();
+        return;
+      }
+    }
     final replayedNotice =
         sequence <= (_handshakeHighWaterSequence ?? 0) &&
         (switch (data) {
@@ -2256,6 +2607,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     if (_closed || _terminalFailure) return;
     _terminalFailure = true;
     _connected = false;
+    if (_historyLoad case final load?) _finishHistoryLoad(load);
     _stopHeartbeat();
     _failStatusWait(
       const AcpTransportClosedException('The input lease was lost.'),
@@ -2619,6 +2971,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     if (_closed || _terminalFailure) return;
     _terminalFailure = true;
     _connected = false;
+    if (_historyLoad case final load?) _finishHistoryLoad(load);
     _failStatusWait(error);
     _errors.add(error);
     if (emitFailedState) {
@@ -2653,6 +3006,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
 
   Future<void> _doReleaseResources() async {
     _generation += 1;
+    if (_historyLoad case final load?) _finishHistoryLoad(load);
     _stopHeartbeat();
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
@@ -2720,6 +3074,112 @@ String _buildHelperCommand(
     r'if($null -ne $LASTEXITCODE){exit $LASTEXITCODE}',
   ].join();
   return buildWindowsPowerShellCommand(script);
+}
+
+/// Flow credit for [bytes] of bridge output, returned by calling [give].
+typedef _HistoryCredit = ({int bytes, void Function() give});
+
+/// Output of the bridge held back for, or given to, a history load's worker.
+typedef _HistoryLoadInput = ({
+  MonkeyMuxAcpRawOutput? raw,
+  _HistoryCredit? credit,
+  int generation,
+  Uint8List bytes,
+});
+
+/// One history load running on a worker isolate, and what this transport
+/// still owes it. See [MonkeyMuxAcpTransport.beginHistoryLoad].
+final class _HistoryLoad implements AcpHistoryLoad {
+  _HistoryLoad(
+    this._transport,
+    this.onTimeline,
+    this.sessionId,
+    this.childSessionIds,
+  );
+
+  final String sessionId;
+  final Set<String> childSessionIds;
+
+  final MonkeyMuxAcpTransport _transport;
+  final AcpHistoryTimelineHandler onTimeline;
+  late final AcpHistoryLoadWorker worker;
+  final clock = Stopwatch()..start();
+
+  /// Inputs given to the worker that it has not reported reading, oldest
+  /// first: the stream a raw line came from and the flow credit to return.
+  final sent = Queue<({MonkeyMuxAcpRawOutput? raw, _HistoryCredit? credit})>();
+
+  /// What the worker passed back and this transport has not handled yet.
+  final items = Queue<({int generation, Object item})>();
+
+  /// Counts the bridge channels this load has outlived. Everything given to
+  /// the worker carries the count of its channel, and what comes back for an
+  /// earlier one is dropped: the bridge sends that output again. The
+  /// transport's own generation only moves when the next channel opens, too
+  /// late to tell a lost channel's leftovers apart.
+  int channel = 0;
+
+  /// Output that arrived after the worker was told to finish.
+  final held = <_HistoryLoadInput>[];
+
+  /// Flow credit of inputs the worker read, held back to pace a background
+  /// load. See [MonkeyMuxAcpTransport._returnHistoryCredit].
+  final owedCredit = Queue<_HistoryCredit>();
+  Timer? creditTimer;
+
+  /// Returns all held credit and stops pacing it.
+  void returnOwedCredit() {
+    creditTimer?.cancel();
+    creditTimer = null;
+    while (owedCredit.isNotEmpty) {
+      owedCredit.removeFirst().give();
+    }
+  }
+
+  bool finishing = false;
+  bool pumping = false;
+  bool hasResult = false;
+  AcpHistoryLoadResult? result;
+  final done = Completer<void>();
+
+  /// Gives the worker [bytes]: one undecoded control line of [raw], or wire
+  /// bytes. [credit] returns their flow credit once they are read.
+  void give(
+    Uint8List bytes, {
+    MonkeyMuxAcpRawOutput? raw,
+    _HistoryCredit? credit,
+  }) {
+    if (finishing) {
+      held.add((
+        raw: raw,
+        credit: credit,
+        generation: channel,
+        // A raw line is a view of the receive buffer.
+        bytes: raw == null ? bytes : Uint8List.fromList(bytes),
+      ));
+      return;
+    }
+    if (raw == null) {
+      worker.addWireBytes(bytes, channel);
+    } else {
+      worker.addControlLine(bytes, channel);
+    }
+    sent.add((raw: raw, credit: credit));
+  }
+
+  /// Drops what the lost channel had not delivered. The bridge sends it
+  /// again on the next one.
+  void channelLost() {
+    channel += 1;
+    items.clear();
+    if (!finishing) worker.reset();
+  }
+
+  @override
+  Future<void> finish() {
+    _transport._finishHistoryLoad(this);
+    return done.future;
+  }
 }
 
 /// One input frame for the bridge, with the session and JSON-RPC request id

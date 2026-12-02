@@ -12,6 +12,7 @@ import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
+import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
@@ -30,6 +31,7 @@ import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/powershell_test_helpers.dart';
+import '../../support/acp_timeline_description.dart';
 
 const _bridgeId = '0123456789abcdef0123456789abcdef';
 const _otherBridgeId = 'fedcba9876543210fedcba9876543210';
@@ -3605,6 +3607,8 @@ touch "$HOME/installed"
       String installedVersion = 'test',
       // Per control connection, in the order they open; the last repeats.
       List<({String version, bool relay})>? servers,
+      // The bridge's next output sequence, as its handshake reports it.
+      int Function()? nextSequence,
     }) {
       final client = MockSshClient();
       final session = _sshSession(client, connectionId: connectionId)
@@ -3629,7 +3633,10 @@ touch "$HOME/installed"
         'bridgeId': _bridgeId,
         'clientId': _otherBridgeId,
         'canSend': true,
-        'bridge': _metadata(pendingRequestCount: 0),
+        'bridge': _metadata(
+          pendingRequestCount: 0,
+          nextSequence: nextSequence?.call() ?? 0,
+        ),
       });
       when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
         invocation,
@@ -3857,6 +3864,320 @@ touch "$HOME/installed"
         expect(h.sshAttaches, isEmpty);
       },
     );
+
+    group('history load on a worker', () {
+      const sessionId = 'session-1';
+      Map<String, Object?> update(Map<String, Object?> update) => {
+        'jsonrpc': '2.0',
+        'method': 'session/update',
+        'params': {'sessionId': sessionId, 'update': update},
+      };
+      Map<String, Object?> chunk(String text) => {
+        'sessionUpdate': 'agent_message_chunk',
+        'content': {'type': 'text', 'text': text},
+      };
+      Map<String, Object?> tool(int id, String status) => {
+        'sessionUpdate': id.isEven ? 'tool_call' : 'tool_call_update',
+        'toolCallId': 'tool-${id ~/ 2}',
+        'title': 'Run "it" <$id> & more',
+        'status': status,
+      };
+      const usage = <String, Object?>{
+        'sessionUpdate': 'usage_update',
+        'used': 5,
+        'size': 100,
+      };
+      // The server writes a stream's data in this field order, which is what
+      // lets the client route the line without decoding it.
+      String serverLine(Object? stream, String data) =>
+          '{"type":"acp_stream_data","data":${jsonEncode(data)},'
+          '"stream":${jsonEncode(stream)},'
+          '"bytes":${utf8.encode(data).length}}\n';
+      List<Object?> reference(Iterable<Map<String, Object?>> updates) {
+        final builder = AcpTimelineBuilder(recordTimestamps: false);
+        for (final update in updates) {
+          builder.apply(
+            AcpSessionUpdate.fromJson(update),
+            createSnapshot: false,
+            recordTimestamps: false,
+          );
+        }
+        return describeAcpTimeline(builder.snapshot());
+      }
+
+      test(
+        'builds the transcript there and commits every frame here',
+        () async {
+          final h = harness(connectionId: 1810);
+          final transport = h.bridge.connect(
+            sessionProvider: () async => h.session,
+            bridgeId: _bridgeId,
+            providerId: 'copilot',
+          );
+          addTearDown(transport.close);
+          final received = <Map<String, Object?>>[];
+          final frames = transport.incomingFrames.listen(
+            (frame) => received.add(frame.message),
+          );
+          addTearDown(frames.cancel);
+          await _waitUntil(() => transport.isConnected);
+          final stream = framesOfType(
+            h.streamFrames,
+            'acp_stream_open',
+          ).single['stream'];
+          int acknowledged() => framesOfType(
+            h.streamFrames,
+            'acp_stream_ack',
+          ).fold<int>(0, (sum, frame) => sum + (frame['bytes']! as int));
+          await _waitUntil(() => acknowledged() > 0);
+          var sent = acknowledged();
+          void send(String wire, {int pieces = 1}) {
+            // Cut anywhere, as the server does: frames straddle control lines.
+            final size = (wire.length / pieces).ceil();
+            for (var at = 0; at < wire.length; at += size) {
+              final data = wire.substring(
+                at,
+                (at + size).clamp(0, wire.length),
+              );
+              sent += utf8.encode(data).length;
+              h.controls.single.addText(serverLine(stream, data));
+            }
+          }
+
+          // Before the load, and half a frame the load starts in the middle of.
+          final first = _historyOutput(2, update(chunk('first of the load')));
+          send(_historyOutput(1, update(usage)) + first.substring(0, 40));
+          await _waitUntil(() => received.length == 1);
+
+          AcpTimelineBuilder? timeline;
+          var absorbedCount = -1;
+          var receivedAtHandover = -1;
+          final load = transport.beginHistoryLoad(
+            sessionId: sessionId,
+            loadRequestId: 7,
+            maxFrameBytes: acpJsonRpcDefaultMaxFrameBytes,
+            childSessionIds: const {},
+            toolCallDefaults: const {},
+            onTimeline: (built, count) {
+              timeline = built;
+              absorbedCount = count;
+              receivedAtHandover = received.length;
+            },
+          );
+          expect(load, isNotNull);
+
+          final history = <Map<String, Object?>>[
+            chunk('first of the load'),
+            for (var i = 0; i < 400; i++)
+              if (i % 5 == 0)
+                tool(i ~/ 5, i % 10 == 0 ? 'pending' : 'completed')
+              else
+                chunk('Chunk $i with "quotes", \\ and émoji 🐒\r\n'),
+          ];
+          final wire = StringBuffer(first.substring(40));
+          var sequence = 2;
+          for (final entry in history.skip(1)) {
+            wire.write(_historyOutput(++sequence, update(entry)));
+            if (sequence == 200) {
+              wire.write(_historyOutput(++sequence, update(usage)));
+            }
+          }
+          wire
+            ..write(
+              _historyOutput(++sequence, {
+                'jsonrpc': '2.0',
+                'id': 7,
+                'result': <String, Object?>{},
+              }),
+            )
+            ..write(_historyOutput(++sequence, update(chunk('live'))));
+          send(wire.toString(), pieces: 37);
+
+          // The session controller ends the load once its response arrives.
+          await _waitUntil(() => received.any((frame) => frame['id'] == 7));
+          await load!.finish();
+          expect(absorbedCount, history.length);
+          expect(describeAcpTimeline(timeline!.snapshot()), reference(history));
+          // Only the state update and the response had reached the listener
+          // when the timeline was handed over; the live update came after.
+          expect(receivedAtHandover, 3);
+          await _waitUntil(() => received.length == 4);
+          expect(received[1]['params'], containsPair('update', usage));
+          expect(received[2]['id'], 7);
+          expect((received[3]['params']! as Map)['update'], chunk('live'));
+          expect(transport.lastDeliveredSequence, sequence);
+          // Every byte was credited back, and the bridge heard the last ack.
+          await _waitUntil(() => acknowledged() == sent);
+          await _waitUntil(
+            () => framesOfType(h.streamFrames, 'acp_stream_write').any((frame) {
+              final written = _decodeFrame(
+                utf8.encode(frame['data']! as String),
+              );
+              return written['type'] == 'ack' && written['ack'] == sequence;
+            }),
+          );
+
+          // The transport is back to decoding here.
+          send(_historyOutput(++sequence, update(chunk('later'))));
+          await _waitUntil(() => received.length == 5);
+          await _waitUntil(() => acknowledged() == sent);
+        },
+      );
+
+      test('applies a resent update once when the channel drops', () async {
+        var bridgeNextSequence = 0;
+        final h = harness(
+          connectionId: 1811,
+          nextSequence: () => bridgeNextSequence,
+        );
+        final transport = h.bridge.connect(
+          sessionProvider: () async => h.session,
+          bridgeId: _bridgeId,
+          providerId: 'copilot',
+          reconnectBackoff: const [Duration(milliseconds: 20)],
+        );
+        addTearDown(transport.close);
+        final received = <Map<String, Object?>>[];
+        final frames = transport.incomingFrames.listen(
+          (frame) => received.add(frame.message),
+        );
+        addTearDown(frames.cancel);
+        await _waitUntil(() => transport.isConnected);
+        AcpTimelineBuilder? timeline;
+        final load = transport.beginHistoryLoad(
+          sessionId: sessionId,
+          loadRequestId: 7,
+          maxFrameBytes: acpJsonRpcDefaultMaxFrameBytes,
+          childSessionIds: const {},
+          toolCallDefaults: const {},
+          onTimeline: (built, _) => timeline = built,
+        )!;
+        final history = [for (var i = 1; i <= 60; i++) chunk('Chunk $i. ')];
+        String output(int sequence) => sequence <= history.length
+            ? _historyOutput(sequence, update(history[sequence - 1]))
+            : _historyOutput(sequence, {
+                'jsonrpc': '2.0',
+                'id': 7,
+                'result': <String, Object?>{},
+              });
+        var stream = framesOfType(
+          h.streamFrames,
+          'acp_stream_open',
+        ).single['stream'];
+        h.controls.single.addText(
+          serverLine(stream, [for (var i = 1; i <= 40; i++) output(i)].join()),
+        );
+        // The channel drops with frames the worker read still uncommitted
+        // here, or not; either way the bridge resends from the last ack.
+        bridgeNextSequence = 62;
+        await h.controls.single.remoteClose();
+        await _waitUntil(
+          () =>
+              h.controls.length == 2 &&
+              framesOfType(h.streamFrames, 'acp_stream_open').length == 2,
+        );
+        await _waitUntil(() => transport.isConnected);
+        stream = framesOfType(h.streamFrames, 'acp_stream_open').last['stream'];
+        final resumeAt = transport.lastDeliveredSequence + 1;
+        h.controls.last.addText(
+          serverLine(
+            stream,
+            [for (var i = resumeAt; i <= history.length + 1; i++) output(i)]
+                .join(),
+          ),
+        );
+        await _waitUntil(() => received.any((frame) => frame['id'] == 7));
+        await load.finish();
+        expect(describeAcpTimeline(timeline!.snapshot()), reference(history));
+        expect(received.single['id'], 7);
+        expect(transport.lastDeliveredSequence, history.length + 1);
+      });
+
+      test(
+        'hands back a partial transcript when the load is abandoned',
+        () async {
+          final h = harness(connectionId: 1812);
+          final transport = h.bridge.connect(
+            sessionProvider: () async => h.session,
+            bridgeId: _bridgeId,
+            providerId: 'copilot',
+          );
+          addTearDown(transport.close);
+          final received = <Map<String, Object?>>[];
+          final frames = transport.incomingFrames.listen(
+            (frame) => received.add(frame.message),
+          );
+          addTearDown(frames.cancel);
+          await _waitUntil(() => transport.isConnected);
+          final stream = framesOfType(
+            h.streamFrames,
+            'acp_stream_open',
+          ).single['stream'];
+          AcpTimelineBuilder? timeline;
+          final load = transport.beginHistoryLoad(
+            sessionId: sessionId,
+            loadRequestId: 7,
+            maxFrameBytes: acpJsonRpcDefaultMaxFrameBytes,
+            childSessionIds: const {},
+            toolCallDefaults: const {},
+            onTimeline: (built, _) => timeline = built,
+          )!;
+          // Only one history load runs on a worker at a time.
+          expect(
+            transport.beginHistoryLoad(
+              sessionId: 'other',
+              loadRequestId: 8,
+              maxFrameBytes: acpJsonRpcDefaultMaxFrameBytes,
+              childSessionIds: const {},
+              toolCallDefaults: const {},
+              onTimeline: (_, _) {},
+            ),
+            isNull,
+          );
+          final whole = _historyOutput(1, update(chunk('whole')));
+          final cut = _historyOutput(2, update(chunk('cut in two')));
+          h.controls.single.addText(
+            serverLine(stream, whole + cut.substring(0, 30)),
+          );
+          await _waitUntil(() => transport.lastDeliveredSequence == 1);
+          await load.finish();
+          expect(
+            describeAcpTimeline(timeline!.snapshot()),
+            reference([chunk('whole')]),
+          );
+          // The half frame the worker held continues here.
+          h.controls.single.addText(serverLine(stream, cut.substring(30)));
+          await _waitUntil(() => received.length == 1);
+          expect(
+            (received.single['params']! as Map)['update'],
+            chunk('cut in two'),
+          );
+          expect(transport.lastDeliveredSequence, 2);
+        },
+      );
+
+      test('ends with the transport', () async {
+        final h = harness(connectionId: 1813);
+        final transport = h.bridge.connect(
+          sessionProvider: () async => h.session,
+          bridgeId: _bridgeId,
+          providerId: 'copilot',
+        );
+        await _waitUntil(() => transport.isConnected);
+        var handedOver = false;
+        final load = transport.beginHistoryLoad(
+          sessionId: sessionId,
+          loadRequestId: 7,
+          maxFrameBytes: acpJsonRpcDefaultMaxFrameBytes,
+          childSessionIds: const {},
+          toolCallDefaults: const {},
+          onTimeline: (_, _) => handedOver = true,
+        )!;
+        await transport.close();
+        await load.finish();
+        expect(handedOver, isTrue);
+      });
+    });
 
     test(
       'keeps the channel for a chat, then releases it when the chat closes',

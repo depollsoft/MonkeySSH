@@ -1,0 +1,623 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:isolate';
+import 'dart:typed_data';
+
+import '../models/acp_json.dart';
+import '../models/acp_timeline.dart';
+import '../models/acp_updates.dart';
+import '../models/monkeymux_acp_bridge.dart';
+
+/// A run of bridge output sequences whose updates the worker applied, both
+/// ends included. The transport still commits and acknowledges each one.
+typedef AcpAbsorbedSequences = ({int first, int last});
+
+/// Bridge input a worker was given: one undecoded MonkeyMux control line, or
+/// wire bytes the transport had already decoded.
+typedef AcpHistoryLoadInput = ({
+  bool controlLine,
+  int generation,
+  Uint8List bytes,
+});
+
+/// Builds a loading session's transcript from bridge wire frames.
+///
+/// A `session/load` replays the whole conversation as `session/update`
+/// notifications. Decoding them and applying them to a timeline is most of
+/// what a load costs, and none of it needs the UI isolate: nothing reads the
+/// timeline until the load ends. This takes the wire text, applies the
+/// loading session's transcript updates to [timeline] itself, and hands
+/// everything else back as frames for the transport to process as usual.
+/// Like the transport, it reads output frames only on a channel that has
+/// completed its handshake: pass `connected` when it starts on one that has.
+///
+/// It applies only what the session controller would apply to its loading
+/// timeline and to nothing else: content chunks, tool calls, activity and
+/// cursors of the loading session, and of children it already owns. Updates
+/// that change session state (plan, usage, modes, commands, title) pass
+/// through untouched; the timeline ignores those. It stops, leaving the rest
+/// of its input unread, at the load's response and at anything whose handling
+/// depends on the controller: a new child session or a replayed pending frame.
+final class AcpHistoryAbsorber {
+  /// Creates an absorber for the load of [sessionId] that [loadRequestId]
+  /// started on [bridgeId].
+  AcpHistoryAbsorber({
+    required this.bridgeId,
+    required this.sessionId,
+    required this.loadRequestId,
+    Set<String> childSessionIds = const {},
+    Map<String, AcpToolCallEntry> toolCallDefaults = const {},
+    this.maxFrameBytes = monkeyMuxAcpBridgeMaxFrameBytes,
+    bool connected = false,
+  }) : _children = Set.of(childSessionIds),
+       _helloSeen = connected,
+       timeline = AcpTimelineBuilder(
+         toolCallDefaults: toolCallDefaults,
+         recordTimestamps: false,
+       );
+
+  /// Bridge whose output frames are read.
+  final String bridgeId;
+
+  /// Session being loaded.
+  final String sessionId;
+
+  /// JSON-RPC id of the `session/load` request. Its response ends the load.
+  final Object loadRequestId;
+
+  /// Largest frame the transport and the JSON-RPC connection accept.
+  final int maxFrameBytes;
+
+  /// The transcript built so far.
+  final AcpTimelineBuilder timeline;
+
+  final Set<String> _children;
+  final _partial = <String>[];
+  var _partialLength = 0;
+  bool _helloSeen;
+  var _highWater = 0;
+  int? _runFirst;
+  var _runLast = 0;
+
+  /// Why the absorber stopped reading, or `null` while it reads.
+  String? stopReason;
+
+  /// Updates applied to [timeline].
+  int absorbedCount = 0;
+
+  /// Forgets the partial frame and handshake of a channel that was replaced.
+  void reset() {
+    if (stopReason != null) return;
+    _partial.clear();
+    _partialLength = 0;
+    _helloSeen = false;
+  }
+
+  /// Wire text not read: a partial frame, or after a stop everything from
+  /// the frame that caused it.
+  String takeCarry() {
+    final carry = _partial.join();
+    _partial.clear();
+    _partialLength = 0;
+    return carry;
+  }
+
+  /// Reads [text], the next wire output of the bridge channel. Appends to
+  /// [out], in order, an [AcpAbsorbedSequences] for each run of applied
+  /// updates and a [Uint8List] for each frame left to the transport.
+  void addWireText(String text, List<Object> out) {
+    var start = 0;
+    while (stopReason == null) {
+      final newline = text.indexOf('\n', start);
+      if (newline < 0) break;
+      var frame = text.substring(start, newline);
+      if (_partial.isNotEmpty) {
+        _partial.add(frame);
+        frame = _partial.join();
+        _partial.clear();
+        _partialLength = 0;
+      }
+      if (_readFrame(frame, out)) {
+        start = newline + 1;
+      } else {
+        // Leave the frame that stopped the load for the transport.
+        _keep(frame);
+        _keep('\n');
+        start = newline + 1;
+        break;
+      }
+    }
+    if (start < text.length) {
+      _keep(start == 0 ? text : text.substring(start));
+    }
+    if (stopReason == null && _partialLength > maxFrameBytes) {
+      // Longer in UTF-16 units than the frame limit in bytes: the transport
+      // reports the oversized frame.
+      stopReason = 'frame_too_large';
+    }
+    _endRun(out);
+  }
+
+  void _keep(String text) {
+    _partial.add(text);
+    _partialLength += text.length;
+  }
+
+  void _pass(String frame, List<Object> out) {
+    _endRun(out);
+    out.add(utf8.encode(frame));
+  }
+
+  void _endRun(List<Object> out) {
+    final first = _runFirst;
+    if (first == null) return;
+    out.add((first: first, last: _runLast));
+    _runFirst = null;
+  }
+
+  /// Reads one frame. Returns false when the load stops before it.
+  bool _readFrame(String line, List<Object> out) {
+    final frame = line.endsWith('\r')
+        ? line.substring(0, line.length - 1)
+        : line;
+    if (frame.isEmpty) return true;
+    final message = _decodeObject(frame);
+    if (message == null ||
+        message['version'] != monkeyMuxAcpBridgeProtocolVersion) {
+      _pass(frame, out);
+      return true;
+    }
+    final type = message['type'];
+    final data = message['data'];
+    if (type == 'hello') _helloSeen = true;
+    if (type == 'pending' &&
+        data is Map &&
+        data['method'] == 'session/update') {
+      // Replayed transcript frames go to whichever timeline is loading.
+      stopReason = 'pending_replay';
+      return false;
+    }
+    if (type != 'output' ||
+        !_helloSeen ||
+        message['bridgeId'] != bridgeId ||
+        data is! Map ||
+        data['jsonrpc'] != '2.0') {
+      _pass(frame, out);
+      return true;
+    }
+    final rawSequence = message['sequence'];
+    final sequence = rawSequence == null
+        ? 0
+        : (rawSequence is int && rawSequence >= 0 ? rawSequence : null);
+    if (sequence == null) {
+      _pass(frame, out);
+      return true;
+    }
+    if (!data.containsKey('method')) {
+      _pass(frame, out);
+      if (data['id'] == loadRequestId) stopReason = 'loaded';
+      return true;
+    }
+    if (data['method'] != 'session/update' || data.containsKey('id')) {
+      _pass(frame, out);
+      return true;
+    }
+    if (_announcesChild(data)) {
+      // Whether this controller takes the child is its decision.
+      stopReason = 'child_session';
+      return false;
+    }
+    final applied = _fitsFrameLimit(frame)
+        ? appliedUpdate(data, sessionId: sessionId, childSessionIds: _children)
+        : null;
+    if (applied == null) {
+      _pass(frame, out);
+      return true;
+    }
+    final (:update, :child) = applied;
+    // A reconnect resends what the transport had not committed. Updates
+    // already applied here are committed again without being applied twice.
+    if (sequence == 0 || sequence > _highWater) {
+      try {
+        timeline.apply(
+          update,
+          createSnapshot: false,
+          childSessionId: child,
+          recordTimestamps: false,
+        );
+      } on Object {
+        // The controller reports what it cannot apply.
+        stopReason = 'apply_failed';
+        return false;
+      }
+      absorbedCount += 1;
+    }
+    if (sequence == 0) return true;
+    if (sequence > _highWater) _highWater = sequence;
+    if (_runFirst != null && sequence == _runLast + 1) {
+      _runLast = sequence;
+    } else {
+      _endRun(out);
+      _runFirst = sequence;
+      _runLast = sequence;
+    }
+    return true;
+  }
+
+  bool _announcesChild(Map<Object?, Object?> data) {
+    final params = AcpJson.object(data['params']);
+    if (params == null) return false;
+    final session = AcpJson.identifier(params, 'sessionId');
+    if (session != sessionId && !_children.contains(session)) return false;
+    return AcpJson.objectField(params, 'update')?['sessionUpdate'] ==
+        'subagent_update';
+  }
+
+  /// The update in [data], the JSON-RPC message of a bridge output frame, if
+  /// an absorber loading [sessionId] applies it to its timeline, with the
+  /// child session it belongs to. `null` for everything it leaves to the
+  /// transport.
+  static ({AcpSessionUpdate update, String? child})? appliedUpdate(
+    Map<Object?, Object?> data, {
+    required String sessionId,
+    required Set<String> childSessionIds,
+  }) {
+    if (data['jsonrpc'] != '2.0' ||
+        data['method'] != 'session/update' ||
+        data.containsKey('id')) {
+      return null;
+    }
+    final params = AcpJson.object(data['params']);
+    if (params == null) return null;
+    final session = AcpJson.identifier(params, 'sessionId');
+    if (session != sessionId && !childSessionIds.contains(session)) return null;
+    final AcpSessionUpdate update;
+    try {
+      update = AcpSessionNotification.fromJson(AcpJson.immutableObject(params))
+          .update;
+    } on Object {
+      return null;
+    }
+    final child = session == sessionId ? null : session;
+    final applies = switch (update) {
+      AcpActivityUpdate(kind: 'subagent_update') => false,
+      AcpContentChunkUpdate() ||
+      AcpToolCallUpdate() ||
+      AcpActivityUpdate() => true,
+      AcpCursorUpdate() => child == null,
+      AcpPlanUpdate() => child != null,
+      _ => false,
+    };
+    return applies ? (update: update, child: child) : null;
+  }
+
+  /// The highest output sequence whose update was applied to [timeline].
+  int get absorbedThrough => _highWater;
+
+  bool _fitsFrameLimit(String frame) =>
+      frame.length * 3 <= maxFrameBytes ||
+      utf8.encode(frame).length <= maxFrameBytes;
+
+  static Map<String, Object?>? _decodeObject(String frame) {
+    // The transport splits a frame's text on every line break and requires
+    // exactly one non-blank line. JSON allows a bare CR between tokens.
+    if (frame.contains('\r')) return null;
+    try {
+      final decoded = jsonDecode(frame);
+      return decoded is Map<String, Object?> ? decoded : null;
+    } on FormatException {
+      return null;
+    }
+  }
+}
+
+/// A `session/load` whose transcript a worker isolate builds.
+// ignore: one_member_abstracts
+abstract interface class AcpHistoryLoad {
+  /// Ends the worker if it is still reading. Completes once its timeline has
+  /// been handed over, or reported lost.
+  Future<void> finish();
+}
+
+/// Receives the timeline a worker built, just before the transport takes up
+/// the bridge's output again. `null` means the worker died and the transport
+/// has failed: what it had read cannot be recovered.
+typedef AcpHistoryTimelineHandler = void Function(
+  AcpTimelineBuilder? timeline,
+  int absorbedCount,
+);
+
+/// Starts a worker for the load of [sessionId] that [loadRequestId] began, or
+/// returns `null` when the transport cannot run one now.
+typedef AcpHistoryLoadStarter = AcpHistoryLoad? Function({
+  required String sessionId,
+  required Object loadRequestId,
+  required int maxFrameBytes,
+  required Set<String> childSessionIds,
+  required Map<String, AcpToolCallEntry> toolCallDefaults,
+  required AcpHistoryTimelineHandler onTimeline,
+});
+
+/// What the worker reports after reading one input.
+final class AcpHistoryLoadBatch {
+  /// Creates a batch.
+  const AcpHistoryLoadBatch({
+    required this.generation,
+    required this.consumed,
+    required this.items,
+    required this.stopReason,
+  });
+
+  /// Channel generation of the input.
+  final int generation;
+
+  /// Whether the input was taken. An input the worker could not decode is
+  /// left unread and returned by [AcpHistoryLoadWorker.finish].
+  final bool consumed;
+
+  /// [AcpAbsorbedSequences] and passthrough frames ([Uint8List]), in order.
+  final List<Object> items;
+
+  /// Set once the worker stops reading. Later inputs are returned unread.
+  final String? stopReason;
+}
+
+/// What a worker hands back when it ends.
+final class AcpHistoryLoadResult {
+  /// Creates a result.
+  const AcpHistoryLoadResult({
+    required this.timeline,
+    required this.carry,
+    required this.carryGeneration,
+    required this.unread,
+    required this.absorbedCount,
+    required this.absorbedThrough,
+    required this.stopReason,
+  });
+
+  /// The highest output sequence whose update is in [timeline]. A bridge
+  /// that resends up to here after the worker ended is resending updates the
+  /// timeline already has.
+  final int absorbedThrough;
+
+  /// The transcript the worker built.
+  final AcpTimelineBuilder timeline;
+
+  /// Wire bytes read from inputs of [carryGeneration] but not handled.
+  final Uint8List carry;
+
+  /// Channel generation [carry] belongs to.
+  final int carryGeneration;
+
+  /// Inputs the worker never read, in order.
+  final List<AcpHistoryLoadInput> unread;
+
+  /// Updates applied to [timeline].
+  final int absorbedCount;
+
+  /// Why the worker stopped reading before it was told to finish.
+  final String? stopReason;
+}
+
+/// Runs an [AcpHistoryAbsorber] on its own isolate for one history load.
+///
+/// The isolate ends by handing its whole result over at once, so the built
+/// timeline reaches the caller without being copied.
+final class AcpHistoryLoadWorker {
+  AcpHistoryLoadWorker._(this._onBatch, this._onLost);
+
+  /// Starts a worker. [onBatch] is called once per input the worker has
+  /// handled, in order. [onLost] is called if the isolate dies; everything
+  /// given to it is then gone.
+  factory AcpHistoryLoadWorker.start({
+    required String bridgeId,
+    required String sessionId,
+    required Object loadRequestId,
+    required void Function(AcpHistoryLoadBatch batch) onBatch,
+    required void Function() onLost,
+    Set<String> childSessionIds = const {},
+    Map<String, AcpToolCallEntry> toolCallDefaults = const {},
+    int maxFrameBytes = monkeyMuxAcpBridgeMaxFrameBytes,
+    bool connected = false,
+  }) {
+    final worker = AcpHistoryLoadWorker._(onBatch, onLost);
+    worker._port.listen(worker._onMessage);
+    worker._exitPort.listen((_) => worker._onExit());
+    unawaited(
+      Isolate.spawn<_WorkerSetup>(
+        _workerMain,
+        (
+          reply: worker._port.sendPort,
+          bridgeId: bridgeId,
+          sessionId: sessionId,
+          loadRequestId: loadRequestId,
+          childSessionIds: childSessionIds,
+          toolCallDefaults: toolCallDefaults,
+          maxFrameBytes: maxFrameBytes,
+          connected: connected,
+        ),
+        onExit: worker._exitPort.sendPort,
+        debugName: 'acp-history-load',
+      ).then<void>((_) {}, onError: (Object _) => worker._lose()),
+    );
+    return worker;
+  }
+
+  final void Function(AcpHistoryLoadBatch batch) _onBatch;
+  final void Function() _onLost;
+  final _port = ReceivePort('acp-history-load');
+  final _exitPort = ReceivePort('acp-history-load-exit');
+  final _result = Completer<AcpHistoryLoadResult?>();
+  final _outbox = <Object>[];
+  SendPort? _input;
+  var _finishing = false;
+  Timer? _exitGrace;
+
+  /// Gives the worker one undecoded control line of the bridge stream.
+  void addControlLine(Uint8List line, int generation) => _send([
+    0,
+    generation,
+    TransferableTypedData.fromList([line]),
+  ]);
+
+  /// Gives the worker wire bytes the transport already decoded.
+  void addWireBytes(Uint8List bytes, int generation) => _send([
+    1,
+    generation,
+    TransferableTypedData.fromList([bytes]),
+  ]);
+
+  /// Tells the worker the bridge channel was replaced.
+  void reset() => _send(const [2]);
+
+  /// Ends the worker. Completes with what it built and everything it left
+  /// unread, or with `null` if the isolate died. Nothing may be added after.
+  Future<AcpHistoryLoadResult?> finish() {
+    if (!_finishing) {
+      _send(const [3]);
+      _finishing = true;
+    }
+    return _result.future;
+  }
+
+  void _send(Object message) {
+    if (_finishing || _result.isCompleted) return;
+    final input = _input;
+    if (input == null) {
+      _outbox.add(message);
+    } else {
+      input.send(message);
+    }
+  }
+
+  void _onMessage(Object? message) {
+    switch (message) {
+      case final SendPort input:
+        _input = input;
+        _outbox
+          ..forEach(input.send)
+          ..clear();
+      case final AcpHistoryLoadBatch batch:
+        if (!_result.isCompleted) _onBatch(batch);
+      case final AcpHistoryLoadResult result:
+        _complete(result);
+    }
+  }
+
+  void _onExit() {
+    // The result is sent as the isolate exits. Give it a moment to arrive
+    // before treating the exit as a crash.
+    _exitGrace ??= Timer(const Duration(milliseconds: 200), _lose);
+  }
+
+  void _lose() {
+    if (_result.isCompleted) return;
+    _complete(null);
+    _onLost();
+  }
+
+  void _complete(AcpHistoryLoadResult? result) {
+    if (_result.isCompleted) return;
+    _exitGrace?.cancel();
+    _port.close();
+    _exitPort.close();
+    _result.complete(result);
+  }
+}
+
+typedef _WorkerSetup = ({
+  SendPort reply,
+  String bridgeId,
+  String sessionId,
+  Object loadRequestId,
+  Set<String> childSessionIds,
+  Map<String, AcpToolCallEntry> toolCallDefaults,
+  int maxFrameBytes,
+  bool connected,
+});
+
+void _workerMain(_WorkerSetup setup) {
+  final absorber = AcpHistoryAbsorber(
+    bridgeId: setup.bridgeId,
+    sessionId: setup.sessionId,
+    loadRequestId: setup.loadRequestId,
+    childSessionIds: setup.childSessionIds,
+    toolCallDefaults: setup.toolCallDefaults,
+    maxFrameBytes: setup.maxFrameBytes,
+    connected: setup.connected,
+  );
+  final unread = <AcpHistoryLoadInput>[];
+  var carryGeneration = 0;
+  final port = ReceivePort('acp-history-load-input');
+  setup.reply.send(port.sendPort);
+  port.listen((message) {
+    final fields = message! as List<Object?>;
+    switch (fields[0]) {
+      case 2:
+        absorber.reset();
+        return;
+      case 3:
+        port.close();
+        Isolate.exit(
+          setup.reply,
+          AcpHistoryLoadResult(
+            timeline: absorber.timeline,
+            carry: utf8.encode(absorber.takeCarry()),
+            carryGeneration: carryGeneration,
+            unread: unread,
+            absorbedCount: absorber.absorbedCount,
+            absorbedThrough: absorber.absorbedThrough,
+            stopReason: absorber.stopReason,
+          ),
+        );
+    }
+    final controlLine = fields[0] == 0;
+    final generation = fields[1]! as int;
+    final bytes = (fields[2]! as TransferableTypedData)
+        .materialize()
+        .asUint8List();
+    if (absorber.stopReason != null) {
+      unread.add((
+        controlLine: controlLine,
+        generation: generation,
+        bytes: bytes,
+      ));
+      return;
+    }
+    final items = <Object>[];
+    String? text;
+    try {
+      final decoded = utf8.decode(bytes);
+      if (!controlLine) {
+        text = decoded;
+      } else if (jsonDecode(decoded) case {
+        'type': 'acp_stream_data',
+        'data': final String data,
+      }) {
+        text = data;
+      }
+    } on FormatException {
+      text = null;
+    }
+    if (text == null) {
+      // Not what the transport said it was. It decodes this one itself.
+      absorber.stopReason = 'undecodable_input';
+      unread.add((
+        controlLine: controlLine,
+        generation: generation,
+        bytes: bytes,
+      ));
+    } else {
+      carryGeneration = generation;
+      absorber.addWireText(text, items);
+    }
+    setup.reply.send(
+      AcpHistoryLoadBatch(
+        generation: generation,
+        consumed: text != null,
+        items: items,
+        stopReason: absorber.stopReason,
+      ),
+    );
+  });
+}

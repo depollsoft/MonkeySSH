@@ -29,6 +29,111 @@ abstract interface class MonkeyMuxAcpStream {
   void close();
 }
 
+/// A bridge stream that can hand its output over undecoded, for a reader
+/// that decodes it away from the UI isolate.
+abstract interface class MonkeyMuxAcpRawOutput {
+  /// While set, each control line carrying this stream's output goes to the
+  /// sink as it arrived, with the server credit it holds, instead of being
+  /// decoded into [MonkeyMuxAcpStream.output]. Lines keep their order across
+  /// a change of sink. A line is a view of the receive buffer: a sink that
+  /// keeps one copies it.
+  // ignore: avoid_setters_without_getters
+  set rawLineSink(void Function(Uint8List line, int credit)? sink);
+
+  /// Returns the server [credit] of raw lines that were read.
+  void rawConsumed(int credit);
+
+  /// Decodes a raw line into [MonkeyMuxAcpStream.output] after all.
+  void deliverRawLine(Uint8List line);
+}
+
+const _acpStreamDataPrefix = '{"type":"acp_stream_data","data":"';
+const _acpStreamDataStreamKey = '","stream":"';
+const _acpStreamDataBytesKey = '","bytes":';
+
+/// Reads the stream id and credit off the end of an `acp_stream_data` control
+/// line without decoding it, or returns `null` for any other line.
+///
+/// The server writes the fields in this order. Quotes inside the data are
+/// escaped, so the keys cannot occur at the end of a line by accident. A line
+/// in any other shape is decoded in full instead.
+({String stream, int credit})? _acpStreamDataTail(Uint8List line) {
+  var end = line.length - 1;
+  if (end < _acpStreamDataPrefix.length + 24 || line[end] != 0x7d) return null;
+  for (var i = 0; i < _acpStreamDataPrefix.length; i++) {
+    if (line[i] != _acpStreamDataPrefix.codeUnitAt(i)) return null;
+  }
+  var credit = 0;
+  var scale = 1;
+  var digits = 0;
+  for (end -= 1; digits < 9; end--, digits++) {
+    final digit = line[end] - 0x30;
+    if (digit < 0 || digit > 9) break;
+    credit += digit * scale;
+    scale *= 10;
+  }
+  if (digits == 0 || !_endsWith(line, end, _acpStreamDataBytesKey)) return null;
+  end -= _acpStreamDataBytesKey.length;
+  final idEnd = end + 1;
+  while (end > 0 && idEnd - end <= 64) {
+    final unit = line[end];
+    if (unit == 0x22) break;
+    // Stream ids are this client's own: a letter and a counter.
+    final alphanumeric =
+        (unit >= 0x30 && unit <= 0x39) || (unit >= 0x61 && unit <= 0x7a);
+    if (!alphanumeric) return null;
+    end -= 1;
+  }
+  // The quote found is the last unit of the stream key.
+  if (idEnd - end <= 1 || !_endsWith(line, end, _acpStreamDataStreamKey)) {
+    return null;
+  }
+  return (stream: String.fromCharCodes(line, end + 1, idEnd), credit: credit);
+}
+
+bool _endsWith(Uint8List line, int end, String text) {
+  final start = end - text.length + 1;
+  if (start < 0) return false;
+  for (var i = 0; i < text.length; i++) {
+    if (line[start + i] != text.codeUnitAt(i)) return false;
+  }
+  return true;
+}
+
+/// Splits the control channel's bytes into lines without decoding them.
+final class _ControlLineSplitter {
+  _ControlLineSplitter(this._onLine);
+
+  final void Function(Uint8List line) _onLine;
+  // Copied: a chunk is a view of the SSH receive buffer.
+  final _partial = BytesBuilder();
+
+  void add(Uint8List chunk) {
+    var start = 0;
+    while (true) {
+      final newline = chunk.indexOf(0x0a, start);
+      if (newline < 0) break;
+      var end = newline;
+      Uint8List line;
+      if (_partial.isEmpty) {
+        if (end > start && chunk[end - 1] == 0x0d) end -= 1;
+        line = Uint8List.sublistView(chunk, start, end);
+      } else {
+        _partial.add(Uint8List.sublistView(chunk, start, end));
+        line = _partial.takeBytes();
+        if (line.isNotEmpty && line.last == 0x0d) {
+          line = Uint8List.sublistView(line, 0, line.length - 1);
+        }
+      }
+      start = newline + 1;
+      _onLine(line);
+    }
+    if (start < chunk.length) {
+      _partial.add(Uint8List.sublistView(chunk, start));
+    }
+  }
+}
+
 /// Output delivered to a stream's listener that it has not consumed yet, and
 /// the server credit it returns once consumed.
 final class _UnconsumedAcpOutput {
@@ -38,7 +143,8 @@ final class _UnconsumedAcpOutput {
   final int credit;
 }
 
-final class _MonkeyMuxAcpControlStream implements MonkeyMuxAcpStream {
+final class _MonkeyMuxAcpControlStream
+    implements MonkeyMuxAcpStream, MonkeyMuxAcpRawOutput {
   _MonkeyMuxAcpControlStream(this._observer, this.id) {
     _output = StreamController<Uint8List>(onCancel: close);
   }
@@ -51,8 +157,14 @@ final class _MonkeyMuxAcpControlStream implements MonkeyMuxAcpStream {
   final _unconsumed = Queue<_UnconsumedAcpOutput>();
   var _creditDue = 0;
 
+  // Decoded output added to [_output] that its listener has not received.
+  var _undeliveredOutput = 0;
+
   @override
-  Stream<Uint8List> get output => _output.stream;
+  Stream<Uint8List> get output => _output.stream.map((bytes) {
+    _undeliveredOutput -= 1;
+    return bytes;
+  });
 
   bool get _isLive =>
       !_ended &&
@@ -62,6 +174,40 @@ final class _MonkeyMuxAcpControlStream implements MonkeyMuxAcpStream {
   void _bind(SSHSession controlSession) {
     _controlSession = controlSession;
     _returnCredit();
+  }
+
+  void Function(Uint8List line, int credit)? _rawLineSink;
+
+  @override
+  set rawLineSink(void Function(Uint8List line, int credit)? sink) =>
+      _rawLineSink = sink;
+
+  bool _takeRawLine(Uint8List line, int credit) {
+    final sink = _rawLineSink;
+    // Decoded output still on its way to the listener goes first: this line
+    // is decoded behind it rather than handed over ahead of it.
+    if (sink == null || _ended || _undeliveredOutput > 0) return false;
+    sink(line, credit);
+    return true;
+  }
+
+  @override
+  void rawConsumed(int credit) {
+    _creditDue += credit;
+    _returnCredit();
+  }
+
+  @override
+  void deliverRawLine(Uint8List line) {
+    final String text;
+    try {
+      text = utf8.decode(line);
+    } on FormatException {
+      return;
+    }
+    final response = _MonkeyMuxControlResponse.tryParse(text);
+    if (response == null || response.type != 'acp_stream_data') return;
+    _deliver(response.data ?? '', response.bytes ?? 0);
   }
 
   void _deliver(String data, int bytes) {
@@ -74,6 +220,7 @@ final class _MonkeyMuxAcpControlStream implements MonkeyMuxAcpStream {
       return;
     }
     _unconsumed.add(_UnconsumedAcpOutput(output.length, bytes));
+    _undeliveredOutput += 1;
     _output.add(output);
   }
 

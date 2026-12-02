@@ -318,6 +318,14 @@ final class AcpJsonRpcConnection {
   bool isLoadingSession(String id) =>
       _pending.values.any((request) => request.loadingSessionId == id);
 
+  /// The id of the pending `session/load` request for session [id], if any.
+  AcpRequestId? loadRequestId(String id) {
+    for (final request in _pending.values) {
+      if (request.loadingSessionId == id) return request.id;
+    }
+    return null;
+  }
+
   final _pending = <AcpRequestId, _PendingResponse>{};
   // Unanswered peer requests by their exact JSON-RPC id. Dart map keys keep
   // numeric `1` and string `"1"` distinct, matching JSON-RPC identity.
