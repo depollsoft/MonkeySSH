@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.276"
+	monkeyMuxVersion                  = "0.1.277"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -697,9 +697,6 @@ type controlMessage struct {
 	Stream   string `json:"stream,omitempty"`
 	BridgeID string `json:"bridgeId,omitempty"`
 	Bytes    int    `json:"bytes,omitempty"`
-	// Background starts start_acp_bridge's window without making it the
-	// active one, for a chat an agent opened rather than the user.
-	Background bool `json:"background,omitempty"`
 }
 
 type controlResponse struct {
@@ -10916,31 +10913,37 @@ func (c *controlClient) close() {
 	c.closeAcpControlStreams()
 }
 
+// startAcpBridgeInProcess starts a provider behind a bridge served from this
+// process. configure sets the bridge up before any client can reach it.
 func startAcpBridgeInProcess(
 	ctx context.Context,
 	providerID string,
 	provider string,
 	command string,
 	cwd string,
-) (string, error) {
+	configure func(*acpBridge),
+) (*acpBridge, error) {
 	if err := validateAcpLaunch(provider, command, cwd); err != nil {
-		return "", err
+		return nil, err
 	}
 	if err := validateAcpProviderID(providerID); err != nil {
-		return "", err
+		return nil, err
 	}
 	id, err := newAcpBridgeID()
 	if err != nil {
-		return "", errors.New("unable to allocate ACP bridge")
+		return nil, errors.New("unable to allocate ACP bridge")
 	}
 	bridge, err := newAcpBridge(id, providerID, provider, command, cwd)
 	if errors.Is(err, errCursorAgentKeychainLocked) {
-		return "", errCursorAgentKeychainLocked
+		return nil, errCursorAgentKeychainLocked
 	}
 	if err != nil {
-		return "", errors.New("unable to start ACP provider")
+		return nil, errors.New("unable to start ACP provider")
 	}
 	bridge.providerID = providerID
+	if configure != nil {
+		configure(bridge)
+	}
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- serveAcpBridge(bridge) }()
 
@@ -10952,17 +10955,73 @@ func startAcpBridgeInProcess(
 			if err == nil {
 				err = errors.New("ACP bridge stopped before startup")
 			}
-			return "", err
+			return nil, err
 		case <-ctx.Done():
 			bridge.stop()
-			return "", errors.New("ACP bridge did not start")
+			return nil, errors.New("ACP bridge did not start")
 		case <-ticker.C:
 			conn, err := dialAcpBridge(id)
 			if err == nil {
 				_ = conn.Close()
-				return id, nil
+				return bridge, nil
 			}
 		}
+	}
+}
+
+var errNativeAcpWindow = errors.New("unable to create native agent window")
+
+// startNativeAcpWindow starts a provider behind a bridge and gives it a
+// native agent window. With background the window does not become active.
+func (s *muxServer) startNativeAcpWindow(
+	ctx context.Context,
+	providerID string,
+	provider string,
+	command string,
+	cwd string,
+	background bool,
+	configure func(*acpBridge),
+) (*acpBridge, *muxWindow, error) {
+	bridge, err := startAcpBridgeInProcess(ctx, providerID, provider, command, cwd, configure)
+	if err != nil {
+		return nil, nil, err
+	}
+	windowArgs, err := nativeAcpWindowArguments(bridge.id)
+	if err != nil {
+		_ = stopNativeAcpBridgeForWindow(bridge.id)
+		return nil, nil, errNativeAcpWindow
+	}
+	window, err := s.createWindow(createWindowOptions{
+		name:                provider,
+		cwd:                 cwd,
+		args:                windowArgs,
+		nativeAcpBridgeID:   bridge.id,
+		nativeAcpProviderID: providerID,
+		background:          background,
+	})
+	if err != nil {
+		_ = stopNativeAcpBridgeForWindow(bridge.id)
+		return nil, nil, errNativeAcpWindow
+	}
+	return bridge, window, nil
+}
+
+// offerAgentHandoff lets a bridge's agent hand tasks to other agents, each
+// started as a native chat in a window of this session.
+func (s *muxServer) offerAgentHandoff(bridge *acpBridge) {
+	bridge.handoffLauncher = func(
+		ctx context.Context,
+		parent *acpBridge,
+		agent handoffAgent,
+		cwd string,
+		autoApprove bool,
+	) (*acpBridge, error) {
+		child, _, err := s.startNativeAcpWindow(ctx, agent.ProviderID, agent.Label, agent.Command, cwd, true,
+			func(child *acpBridge) {
+				child.handoffParent = parent.id
+				child.hostAutoApprove = autoApprove
+			})
+		return child, err
 	}
 }
 
@@ -10977,40 +11036,23 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 	go func() {
 		defer c.untrackCommand(commandKey)
 		defer cancel()
-		bridgeID, err := startAcpBridgeInProcess(
+		bridge, window, err := s.startNativeAcpWindow(
 			ctx,
 			request.ProviderID,
 			request.Provider,
 			request.Command,
 			request.Cwd,
+			false,
+			s.offerAgentHandoff,
 		)
 		if err != nil {
 			c.sendError(request, err)
 			return
 		}
-		windowArgs, err := nativeAcpWindowArguments(bridgeID)
-		if err != nil {
-			_ = stopNativeAcpBridgeForWindow(bridgeID)
-			c.sendError(request, errors.New("unable to create native agent window"))
-			return
-		}
-		window, err := s.createWindow(createWindowOptions{
-			name:                request.Provider,
-			cwd:                 request.Cwd,
-			args:                windowArgs,
-			nativeAcpBridgeID:   bridgeID,
-			nativeAcpProviderID: request.ProviderID,
-			background:          request.Background,
-		})
-		if err != nil {
-			_ = stopNativeAcpBridgeForWindow(bridgeID)
-			c.sendError(request, errors.New("unable to create native agent window"))
-			return
-		}
 		frame, err := json.Marshal(acpWireMessage{
 			Version:  acpBridgeProtocolVersion,
 			Type:     "started",
-			BridgeID: bridgeID,
+			BridgeID: bridge.id,
 			WindowID: window.id,
 		})
 		if err != nil {

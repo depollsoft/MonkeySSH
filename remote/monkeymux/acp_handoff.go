@@ -20,14 +20,14 @@ import (
 // Agent handoff lets the agent of one native chat give a task to another
 // agent on the same machine. The agent sees an MCP server, `monkeymux
 // mcp-handoff`, which the bridge puts in place of a marker entry the client
-// sends in a session's mcpServers. That server holds no state and starts
-// nothing: each tool call goes to the bridge, which passes it to the attached
-// writer client, and the client (the MonkeySSH app, which knows how to start
-// every agent and shows their chats) carries it out and answers.
+// sends in a session's mcpServers. That server holds no state: each tool call
+// goes to the bridge, which carries it out (acp_handoff_tasks.go).
 //
-// The bridge never starts an agent or answers a call on its own, so a call
-// made while no client is attached fails after handoffAttachTimeout instead
-// of starting work nobody asked to see.
+// The bridge starts the other agent itself, as a native chat with its own
+// MonkeyMux window, sends it the task and hands its final message back, so a
+// handoff runs to the end while no client is attached. The client's part is
+// to say beforehand how each agent is started (the configure message), since
+// only it knows which agents are set up and with which flags.
 const (
 	acpAgentHandoffCapability = "agent_handoff"
 
@@ -36,34 +36,25 @@ const (
 	handoffMarkerCommand = "monkeymux:agent-handoff"
 	handoffSubcommand    = "mcp-handoff"
 
-	handoffMethodCall   = "monkeyssh/handoff/call"
-	handoffMethodAck    = "monkeyssh/handoff/ack"
-	handoffMethodResult = "monkeyssh/handoff/result"
+	handoffMethodConfigure = "monkeyssh/handoff/configure"
+	handoffMethodEvent     = "monkeyssh/handoff/event"
 
 	handoffHelloFrameType  = "handoff_hello"
 	handoffCallFrameType   = "handoff_call"
 	handoffResultFrameType = "handoff_result"
 
 	handoffMaxScopesPerBridge = 64
-	handoffMaxPendingCalls    = 32
 	handoffMaxArgumentsBytes  = 512 * 1024
-	handoffMaxResultBytes     = 1024 * 1024
 	handoffMaxToolNameBytes   = 64
 	handoffMaxLineBytes       = 4 * 1024 * 1024
+	handoffMaxAgents          = 32
 )
 
 var (
-	// handoffAttachTimeout is how long a call waits for a writer client to
-	// take it. A client that is attached takes it at once.
-	handoffAttachTimeout = 10 * time.Second
-	// handoffResultTimeout is how long a taken call waits for its answer. It
-	// stays under the 60 s tool timeout some agents apply to MCP calls, and
-	// the client bounds its own waits below it.
-	handoffResultTimeout = 55 * time.Second
-	handoffRedeliverTick = time.Second
-	handoffDialTimeout   = 5 * time.Second
+	handoffDialTimeout = 5 * time.Second
 
-	handoffScopePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{8,64}$`)
+	handoffScopePattern   = regexp.MustCompile(`^[A-Za-z0-9_-]{8,64}$`)
+	handoffAgentIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 	// handoffCommandSpec returns the executable and argv of the handoff MCP
 	// server. Tests may override it to invoke the test binary helper.
@@ -76,12 +67,8 @@ var (
 	}
 )
 
-const (
-	handoffNotConnectedText = "The MonkeySSH app is not connected to this conversation right now, " +
-		"so nothing was started. Carry on without the other agent, or try again later."
-	handoffTimedOutText = "MonkeySSH did not answer in time. Nothing is known about this call; " +
-		"use task_status to check a task before starting it again."
-)
+const handoffUnreachableText = "MonkeyMux could not be reached, so nothing was started. " +
+	"Carry on without the other agent, or try again later."
 
 type handoffCallRequest struct {
 	CallID    string          `json:"callId"`
@@ -93,50 +80,202 @@ type handoffCallOutcome struct {
 	CallID  string `json:"callId"`
 	Text    string `json:"text"`
 	IsError bool   `json:"isError,omitempty"`
+	// delivers is the task whose result this answer carries, at turn.
+	delivers *handoffTask
+	turn     int
 }
 
-type handoffPendingCall struct {
-	notification json.RawMessage
-	// acked closes once a client has taken the call. taken and gone are
-	// guarded by the bridge state's mu: a call is either taken by a client
-	// or given up on, never both.
-	acked   chan struct{}
-	taken   bool
-	gone    bool
-	outcome chan handoffCallOutcome
+// handoffScope is one session that was given the handoff server.
+type handoffScope struct {
+	token     string
+	sessionID string
+	cwd       string
 }
+
+// handoffAgent is how the client says one agent is started.
+type handoffAgent struct {
+	ID         string   `json:"id"`
+	Label      string   `json:"label"`
+	Aliases    []string `json:"aliases,omitempty"`
+	ProviderID string   `json:"providerId"`
+	Command    string   `json:"command,omitempty"`
+	// Problem says why the agent cannot be started, for the calling agent.
+	Problem string `json:"problem,omitempty"`
+}
+
+// handoffConfig is the client's configure message.
+type handoffConfig struct {
+	Enabled bool `json:"enabled"`
+	// AutoApprove is whether the calling chat approves permission requests
+	// on its own. A handed-off chat gets the same and never more.
+	AutoApprove bool `json:"autoApprove"`
+	// Initialize holds the params of the ACP initialize request the bridge
+	// sends a new agent, which describe the client that will attach.
+	Initialize json.RawMessage `json:"initialize"`
+	Agents     []handoffAgent  `json:"agents"`
+}
+
+func (c *handoffConfig) valid() bool {
+	if len(c.Agents) > handoffMaxAgents {
+		return false
+	}
+	var initialize map[string]json.RawMessage
+	if c.Enabled && json.Unmarshal(c.Initialize, &initialize) != nil {
+		return false
+	}
+	for _, agent := range c.Agents {
+		if !handoffAgentIDPattern.MatchString(agent.ID) ||
+			strings.TrimSpace(agent.Label) == "" || len(agent.Label) > 128 ||
+			len(agent.Aliases) > 8 || len(agent.Problem) > 1024 {
+			return false
+		}
+		if agent.Problem == "" &&
+			(validateAcpProviderID(agent.ProviderID) != nil ||
+				strings.TrimSpace(agent.Command) == "" || len(agent.Command) > 8192 ||
+				strings.ContainsRune(agent.Command, 0)) {
+			return false
+		}
+	}
+	return true
+}
+
+// handoffLauncher starts an agent as a native chat with its own window and
+// returns its bridge.
+type handoffLauncher func(
+	ctx context.Context,
+	parent *acpBridge,
+	agent handoffAgent,
+	cwd string,
+	autoApprove bool,
+) (*acpBridge, error)
 
 type handoffBridgeState struct {
+	// mu is taken after the bridge's mu, never before it.
 	mu     sync.Mutex
-	scopes []string
-	calls  map[string]*handoffPendingCall
+	scopes []*handoffScope
+	// setups maps a session setup request in flight to the scope it carries.
+	setups map[string]string
+	config *handoffConfig
+	// configured closes once the client has sent its first configure.
+	configured chan struct{}
+	tasks      []*handoffTask
+	nextTask   int
+	// launching counts, per session, the agents being started for a task.
+	launching map[string]int
+	// wakers holds the sessions with a goroutine sending them results.
+	wakers map[string]bool
+	// ctx ends when the bridge stops, which calls stop.
+	ctx  context.Context
+	stop context.CancelFunc
+	// wake hands a session the results it is owed.
+	wake func(session string)
 }
 
 func (b *acpBridge) ensureHandoffState() *handoffBridgeState {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.handoff == nil {
-		b.handoff = &handoffBridgeState{calls: map[string]*handoffPendingCall{}}
+		ctx, cancel := context.WithCancel(context.Background())
+		state := &handoffBridgeState{
+			setups:     map[string]string{},
+			configured: make(chan struct{}),
+			wakers:     map[string]bool{},
+			launching:  map[string]int{},
+			ctx:        ctx,
+			stop:       cancel,
+		}
+		state.wake = func(session string) { state.wakeSession(b, session) }
+		b.handoff = state
+		if done := b.done; done != nil {
+			go func() {
+				<-done
+				state.stop()
+			}()
+		}
 	}
 	return b.handoff
 }
 
-func (s *handoffBridgeState) registerScope(scope string) {
+// offersHandoff reports whether this bridge can carry out handoffs: it runs
+// in a MonkeyMux server, which can open windows, and its own agent was not
+// started by a handoff. One level keeps a task from fanning out unseen.
+func (b *acpBridge) offersHandoff() bool {
+	return b.handoffLauncher != nil && b.handoffParent == ""
+}
+
+func (s *handoffBridgeState) registerScope(scope handoffScope, setupRequestID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if slices.Contains(s.scopes, scope) {
-		return
+	if setupRequestID != "" {
+		s.setups[setupRequestID] = scope.token
 	}
-	s.scopes = append(s.scopes, scope)
+	for _, known := range s.scopes {
+		if known.token == scope.token {
+			if scope.sessionID != "" {
+				known.sessionID = scope.sessionID
+			}
+			if scope.cwd != "" {
+				known.cwd = scope.cwd
+			}
+			return
+		}
+	}
+	s.scopes = append(s.scopes, &scope)
 	if len(s.scopes) > handoffMaxScopesPerBridge {
 		s.scopes = slices.Delete(s.scopes, 0, len(s.scopes)-handoffMaxScopesPerBridge)
 	}
 }
 
-func (s *handoffBridgeState) knowsScope(scope string) bool {
+// scope returns a copy of the scope named token.
+func (s *handoffBridgeState) scope(token string) (handoffScope, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return slices.Contains(s.scopes, scope)
+	for _, known := range s.scopes {
+		if known.token == token {
+			return *known, true
+		}
+	}
+	return handoffScope{}, false
+}
+
+// completeHandoffSetupLocked records which session a scope belongs to once
+// the provider answered the setup request that carried it.
+func (b *acpBridge) completeHandoffSetupLocked(requestID, resultSessionID, requestedSessionID string, succeeded bool) {
+	state := b.handoff
+	if state == nil {
+		return
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	token, ok := state.setups[requestID]
+	if !ok {
+		return
+	}
+	delete(state.setups, requestID)
+	sessionID := resultSessionID
+	if sessionID == "" {
+		sessionID = requestedSessionID
+	}
+	if !succeeded || !validAcpSessionID(sessionID) {
+		return
+	}
+	for _, known := range state.scopes {
+		if known.token == token {
+			known.sessionID = sessionID
+		}
+	}
+}
+
+func (b *acpBridge) forgetHandoffSetup(requestID string) {
+	b.mu.Lock()
+	state := b.handoff
+	b.mu.Unlock()
+	if state == nil || requestID == "" {
+		return
+	}
+	state.mu.Lock()
+	delete(state.setups, requestID)
+	state.mu.Unlock()
 }
 
 // isHandoffMcpServer reports whether an mcpServers entry is the handoff
@@ -151,9 +290,10 @@ func isHandoffMcpServer(fields map[string]json.RawMessage) bool {
 
 // rewriteHandoffMcpServers replaces each handoff marker in a session setup
 // request's mcpServers with the command that starts the handoff server for
-// this bridge. A marker that cannot be honored (no socket, a bad scope) is
-// removed, so the marker itself never reaches the provider.
-func (b *acpBridge) rewriteHandoffMcpServers(raw json.RawMessage) json.RawMessage {
+// this bridge. A marker that cannot be honored (a bridge that offers no
+// handoff, no socket, a bad scope) is removed, so the marker itself never
+// reaches the provider.
+func (b *acpBridge) rewriteHandoffMcpServers(raw json.RawMessage, requestID string) json.RawMessage {
 	if !bytes.Contains(raw, []byte(handoffMarkerCommand)) {
 		return raw
 	}
@@ -169,6 +309,8 @@ func (b *acpBridge) rewriteHandoffMcpServers(raw json.RawMessage) json.RawMessag
 	if json.Unmarshal(params["mcpServers"], &servers) != nil {
 		return raw
 	}
+	scope := handoffScope{sessionID: acpSessionID(msg["params"])}
+	_ = json.Unmarshal(params["cwd"], &scope.cwd)
 	out := make([]json.RawMessage, 0, len(servers))
 	changed := false
 	for _, server := range servers {
@@ -181,7 +323,7 @@ func (b *acpBridge) rewriteHandoffMcpServers(raw json.RawMessage) json.RawMessag
 			continue
 		}
 		changed = true
-		if rewritten, ok := b.handoffMcpServer(fields); ok {
+		if rewritten, ok := b.handoffMcpServer(fields, scope, requestID); ok {
 			out = append(out, rewritten)
 		}
 	}
@@ -202,9 +344,13 @@ func (b *acpBridge) rewriteHandoffMcpServers(raw json.RawMessage) json.RawMessag
 	return encoded
 }
 
-func (b *acpBridge) handoffMcpServer(fields map[string]json.RawMessage) (json.RawMessage, bool) {
+func (b *acpBridge) handoffMcpServer(
+	fields map[string]json.RawMessage,
+	scope handoffScope,
+	requestID string,
+) (json.RawMessage, bool) {
 	var args []string
-	if json.Unmarshal(fields["args"], &args) != nil || len(args) != 1 ||
+	if !b.offersHandoff() || json.Unmarshal(fields["args"], &args) != nil || len(args) != 1 ||
 		!handoffScopePattern.MatchString(args[0]) {
 		return nil, false
 	}
@@ -223,7 +369,8 @@ func (b *acpBridge) handoffMcpServer(fields map[string]json.RawMessage) (json.Ra
 	if err != nil {
 		return nil, false
 	}
-	b.ensureHandoffState().registerScope(args[0])
+	scope.token = args[0]
+	b.ensureHandoffState().registerScope(scope, requestID)
 	return rewritten, true
 }
 
@@ -243,8 +390,8 @@ func (b *acpBridge) handleHandoffConnection(
 		})
 	}
 	state := b.ensureHandoffState()
-	scope := hello.ClientToken
-	if hello.Version != acpBridgeProtocolVersion || !state.knowsScope(scope) {
+	scope, known := state.scope(hello.ClientToken)
+	if hello.Version != acpBridgeProtocolVersion || !known {
 		refuse("unauthorized agent handoff")
 		return
 	}
@@ -260,7 +407,7 @@ func (b *acpBridge) handleHandoffConnection(
 		return
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(state.ctx)
 	defer cancel()
 	go func() {
 		// The process sends nothing more; a read that returns means it left.
@@ -268,184 +415,83 @@ func (b *acpBridge) handleHandoffConnection(
 		cancel()
 	}()
 	b.noteActivity()
-	outcome := b.runHandoffCall(ctx, scope, request)
+	outcome := b.runHandoffTool(ctx, scope, request)
 	outcome.CallID = request.CallID
 	data, err := json.Marshal(outcome)
-	if err != nil {
-		return
+	if err == nil {
+		err = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    handoffResultFrameType,
+			Data:    data,
+		})
 	}
-	_ = writeAcpWireFrame(conn, acpWireMessage{
-		Version: acpBridgeProtocolVersion,
-		Type:    handoffResultFrameType,
-		Data:    data,
-	})
-}
-
-func (b *acpBridge) runHandoffCall(
-	ctx context.Context,
-	scope string,
-	request handoffCallRequest,
-) handoffCallOutcome {
-	failed := func(text string) handoffCallOutcome {
-		return handoffCallOutcome{Text: text, IsError: true}
-	}
-	callID, err := newAcpBridgeID()
-	if err != nil {
-		return failed(handoffNotConnectedText)
-	}
-	arguments := request.Arguments
-	if len(bytes.TrimSpace(arguments)) == 0 {
-		arguments = json.RawMessage(`{}`)
-	}
-	notification, err := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"method":  handoffMethodCall,
-		"params": map[string]any{
-			"callId":    callID,
-			"scope":     scope,
-			"tool":      request.Tool,
-			"arguments": arguments,
-		},
-	})
-	if err != nil {
-		return failed("The call could not be encoded.")
-	}
-	call := &handoffPendingCall{
-		notification: notification,
-		acked:        make(chan struct{}),
-		outcome:      make(chan handoffCallOutcome, 1),
-	}
-	state := b.ensureHandoffState()
-	state.mu.Lock()
-	if len(state.calls) >= handoffMaxPendingCalls {
-		state.mu.Unlock()
-		return failed("Too many handoff calls are waiting. Try again in a moment.")
-	}
-	state.calls[callID] = call
-	state.mu.Unlock()
-	defer func() {
-		state.mu.Lock()
-		call.gone = true
-		delete(state.calls, callID)
-		state.mu.Unlock()
-	}()
-	// giveUp ends a call no client took. A client that takes it at the same
-	// moment wins, and the call goes on to wait for its answer.
-	giveUp := func() bool {
-		state.mu.Lock()
-		defer state.mu.Unlock()
-		if call.taken {
-			return false
-		}
-		call.gone = true
-		delete(state.calls, callID)
-		return true
-	}
-
-	// A client that attaches while the call waits gets it on the next tick;
-	// the client drops a call it has already taken.
-	ticker := time.NewTicker(handoffRedeliverTick)
-	defer ticker.Stop()
-	attach := time.NewTimer(handoffAttachTimeout)
-	defer attach.Stop()
-	b.deliverHandoffCall(call)
-	for acked := false; !acked; {
-		select {
-		case <-call.acked:
-			acked = true
-		case outcome := <-call.outcome:
-			return outcome
-		case <-ticker.C:
-			b.deliverHandoffCall(call)
-		case <-attach.C:
-			if giveUp() {
-				return failed(handoffNotConnectedText)
-			}
-			acked = true
-		case <-ctx.Done():
-			return failed("cancelled")
-		case <-b.done:
-			return failed(handoffNotConnectedText)
-		}
-	}
-	result := time.NewTimer(handoffResultTimeout)
-	defer result.Stop()
-	select {
-	case outcome := <-call.outcome:
-		return outcome
-	case <-result.C:
-		return failed(handoffTimedOutText)
-	case <-ctx.Done():
-		return failed("cancelled")
-	case <-b.done:
-		return failed(handoffNotConnectedText)
-	}
-}
-
-// deliverHandoffCall sends the call to the client holding the writer lease,
-// outside the replay sequence: it is only meaningful while it is pending.
-func (b *acpBridge) deliverHandoffCall(call *handoffPendingCall) {
-	b.mu.Lock()
-	client := b.clients[b.writerClientID]
-	b.mu.Unlock()
-	if client != nil {
-		b.enqueueDirectOutput(client, call.notification)
+	if outcome.delivers != nil {
+		// A caller that left before the answer never read the result, so
+		// the result still has to reach its agent some other way.
+		state.finishDelivery(outcome.delivers, outcome.turn, err == nil && ctx.Err() == nil)
 	}
 }
 
 // handleHandoffClientMessage takes the client's handoff messages, which are
-// for the bridge and never reach the provider. An ack sent as a request is
-// answered with whether the call is still waiting, so a client that read the
-// call late (an app that was suspended, say) does not act on one the agent
-// was already told had failed.
+// for the bridge and never reach the provider.
 func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json.RawMessage) bool {
 	var message struct {
-		ID     json.RawMessage    `json:"id"`
-		Method string             `json:"method"`
-		Params handoffCallOutcome `json:"params"`
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+		Params handoffConfig   `json:"params"`
 	}
 	if !bytes.Contains(raw, []byte(`"monkeyssh/handoff/`)) ||
-		json.Unmarshal(raw, &message) != nil {
+		json.Unmarshal(raw, &message) != nil || message.Method != handoffMethodConfigure {
 		return false
 	}
-	if message.Method != handoffMethodAck && message.Method != handoffMethodResult {
-		return false
+	accepted := b.offersHandoff() && message.Params.valid()
+	if accepted {
+		config := message.Params
+		state := b.ensureHandoffState()
+		b.mu.Lock()
+		// The client approves this chat's permission requests on its own
+		// when it is attached; the bridge does the same while it is away,
+		// so a result that arrives then does not strand the agent.
+		b.hostAutoApprove = config.Enabled && config.AutoApprove
+		state.mu.Lock()
+		first := state.config == nil
+		state.config = &config
+		if first {
+			close(state.configured)
+		}
+		state.mu.Unlock()
+		b.mu.Unlock()
+	}
+	if len(message.ID) > 0 && string(message.ID) != "null" {
+		result, _ := json.Marshal(map[string]bool{"accepted": accepted})
+		b.enqueueDirectOutput(client, buildMcpUiJSONRPCResult(message.ID, result))
+	}
+	return true
+}
+
+// observeHandoffClientInput watches what a client sent the provider. A client
+// that cancels a session's turn is the user pressing Stop, which also stops
+// the tasks that session handed off: their results would otherwise restart
+// the agent the user just stopped.
+func (b *acpBridge) observeHandoffClientInput(raw json.RawMessage) {
+	if !bytes.Contains(raw, []byte(`"session/cancel"`)) {
+		return
 	}
 	b.mu.Lock()
 	state := b.handoff
 	b.mu.Unlock()
-	var call *handoffPendingCall
-	if state != nil {
-		state.mu.Lock()
-		call = state.calls[message.Params.CallID]
-		if call != nil && call.gone {
-			call = nil
-		}
-		if call != nil && !call.taken {
-			call.taken = true
-			close(call.acked)
-		}
-		state.mu.Unlock()
+	var message struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
 	}
-	if message.Method == handoffMethodAck {
-		if len(message.ID) > 0 && string(message.ID) != "null" {
-			result, _ := json.Marshal(map[string]bool{"pending": call != nil})
-			b.enqueueDirectOutput(client, buildMcpUiJSONRPCResult(message.ID, result))
-		}
-		return true
+	if state == nil || json.Unmarshal(raw, &message) != nil ||
+		message.Method != "session/cancel" || len(message.ID) != 0 {
+		return
 	}
-	if call == nil {
-		return true
+	if session := acpSessionID(message.Params); session != "" {
+		state.parentStopped(session)
 	}
-	outcome := message.Params
-	if len(outcome.Text) > handoffMaxResultBytes {
-		outcome.Text = strings.ToValidUTF8(outcome.Text[:handoffMaxResultBytes], "")
-	}
-	select {
-	case call.outcome <- outcome:
-	default:
-	}
-	return true
 }
 
 // handoffMcpCommand is `monkeymux mcp-handoff`, the stdio MCP server an agent
@@ -473,7 +519,7 @@ func callHandoffBridge(
 	scope string,
 	request handoffCallRequest,
 ) handoffCallOutcome {
-	unreachable := handoffCallOutcome{Text: handoffNotConnectedText, IsError: true}
+	unreachable := handoffCallOutcome{Text: handoffUnreachableText, IsError: true}
 	conn, err := net.DialTimeout("unix", socketPath, handoffDialTimeout)
 	if err != nil {
 		return unreachable
@@ -515,8 +561,10 @@ const handoffMcpInstructions = "MonkeySSH can hand work to the other coding agen
 	"machine (for example Claude Code, Codex, Copilot, Antigravity or OpenCode). Use these tools when " +
 	"the user asks for another agent or model by name, or wants a second opinion or an independent " +
 	"review from a different agent. For ordinary subtasks use your own subagent tools. Call " +
-	"list_agents before the first delegate_task. Each handed-off task opens as its own chat on the " +
-	"user's phone, where they can watch it and reply to it."
+	"list_agents before the first delegate_task. Each handed-off task opens as its own chat in the " +
+	"user's MonkeySSH app, where they can watch it, answer its permission requests and reply to it. " +
+	"The other agent has the same permissions as this conversation, and only the user can approve " +
+	"what it asks for."
 
 func handoffObjectSchema(required []string, properties map[string]any) map[string]any {
 	return map[string]any{
@@ -577,7 +625,9 @@ var handoffMcpTools = []handoffMcpTool{
 		Name:  "task_status",
 		Title: "Check a handed-off task",
 		Description: "Read a handed-off task: whether its agent is still working, is waiting for " +
-			"the user, was stopped or has finished, with the agent's final message once it has.",
+			"the user to approve or answer something in its chat, was stopped or has finished, with " +
+			"the agent's final message once it has. Do not call it on a running task just to wait: " +
+			"its result arrives by itself.",
 		InputSchema: handoffObjectSchema([]string{"task_id"}, map[string]any{
 			"task_id":      handoffTaskIDSchema,
 			"wait_seconds": handoffWaitSchema,
@@ -602,7 +652,7 @@ var handoffMcpTools = []handoffMcpTool{
 		Name:  "task_cancel",
 		Title: "Stop a handed-off task",
 		Description: "Stop the agent's current work on a handed-off task. Its chat stays open " +
-			"for the user.",
+			"for the user, and a task that already finished keeps its result.",
 		InputSchema: handoffObjectSchema([]string{"task_id"}, map[string]any{
 			"task_id": handoffTaskIDSchema,
 		}),

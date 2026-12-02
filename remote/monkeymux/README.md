@@ -182,9 +182,14 @@ input requests are pending right now. Push notifications use them; see below.
 ### Agent handoff
 
 An agent in one native chat can give a task to another agent on the same
-machine. The bridge hello advertises `agent_handoff`. A client that wants its
-session's agent to have the tools adds this entry to the `mcpServers` of
-`session/new`, `session/load`, `session/resume` or `session/fork`:
+machine, and MonkeyMux carries the handoff out without a client attached. A
+bridge started by `start_acp_bridge` advertises `agent_handoff` in its hello;
+a bridge started by `monkeymux acp start`, which has no server to open windows
+in, and the bridge of a chat that was itself handed a task do not.
+
+A client that wants its session's agent to have the tools adds this entry to
+the `mcpServers` of `session/new`, `session/load`, `session/resume` or
+`session/fork`:
 
 ```json
 {"name":"monkeyssh","command":"monkeymux:agent-handoff","args":["SCOPE"],"env":[]}
@@ -195,36 +200,71 @@ tell its sessions apart. The bridge replaces the entry with
 `monkeymux mcp-handoff --socket BRIDGE_SOCKET --scope SCOPE`, a stdio MCP
 server, before the request reaches the provider; an entry it cannot honor is
 removed, so the marker itself is never run. The server offers `list_agents`,
-`delegate_task`, `task_status`, `task_send` and `task_cancel`.
+`delegate_task`, `task_status`, `task_send` and `task_cancel`, and passes each
+call to the bridge, which remembers the session and working directory the
+scope was set up with.
 
-The server keeps no state and starts nothing. Each tool call opens a connection
-to the bridge, and the bridge sends it to the client holding the writer lease
-as an unsequenced `output` frame, so a call is never replayed later:
+The client says how agents are started, since it knows which are set up and
+with which flags. It sends this `input` notification whenever that changes,
+and again after every attach (a request is answered `{"accepted":bool}`):
 
 ```json
-{"jsonrpc":"2.0","method":"monkeyssh/handoff/call","params":{"callId":"...","scope":"SCOPE","tool":"delegate_task","arguments":{}}}
+{"jsonrpc":"2.0","method":"monkeyssh/handoff/configure","params":{
+  "enabled":true,"autoApprove":false,
+  "initialize":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{}},
+  "agents":[{"id":"codex","label":"Codex","aliases":["codex-cli"],
+             "providerId":"builtin:codex-acp","command":"exec codex-acp"},
+            {"id":"antigravity","label":"Antigravity","providerId":"builtin:antigravity-acp",
+             "problem":"Antigravity is not set up for native chat."}]}}
 ```
 
-The client first claims the call with an `input` request,
-`monkeyssh/handoff/ack` with the `callId`, which the bridge keeps for itself
-and answers `{"pending":true}` while the call is still waiting. A client must
-not carry out a call whose claim comes back `false`: it read the call late (an
-app that was suspended), after the agent was already told the call had failed.
-The answer is the notification `monkeyssh/handoff/result` with `callId`, `text`
-and an optional `isError`.
+`initialize` holds the params of the ACP `initialize` request the bridge sends
+an agent it starts, which should leave out what only an attached client can
+serve (`fs`, `terminal`). A call made before the first configure waits 10
+seconds for it.
 
-Until a call is claimed, the bridge sends it again every second, to whichever
-client is the writer then, so a client must ignore a `callId` it already has.
-A call nobody claims within 10 seconds fails with a message telling the agent
-the app is not connected, and a claimed call is given 55 seconds for its
-result, which keeps it under the 60 second limit some agents put on MCP calls.
-A call ends when the agent cancels it or its MCP server exits. MonkeyMux never
-starts an agent or answers a call by itself: the client decides what a task is,
-opens the other agent as an ordinary native window and passes results back.
+For `delegate_task` the bridge starts the agent's `command` as a native chat
+in a new window of the session, without making that window active, in the
+calling session's working directory. It then sends `initialize`, `session/new`
+and the task as a `session/prompt` itself. These go down the same path as a
+client's input: the turn counts in `inFlightTurnCount`, the prompt is in the
+transcript a later client is sent, and the push notifications for a finished
+turn or a pending request fire as for any chat. A client opens the chat like
+one it started, from the window's bridge id and the bridge's session id.
 
-`start_acp_bridge` takes `"background":true` to create that window without
-making it the active one, so a chat an agent opened does not replace what the
-user is looking at. A session's first window is always active.
+Rules the bridge applies:
+
+- **Permissions.** With `autoApprove` the bridge answers
+  `session/request_permission` with the request's `allow_once` option, for the
+  handed-off chat and for the calling chat, as the client does for such a
+  session while it is attached. Without it every request waits for the user in
+  that chat. A handed-off chat never gets more than the chat that started it,
+  and the calling agent cannot approve anything: `task_status` only reports
+  that the task waits for the user, and a waiting call returns early.
+- **Results.** A task's result is its agent's last message. A call that waits
+  (`wait_seconds`, at most 40) returns it. Otherwise the bridge sends it to the
+  calling agent as a new prompt once that session has no turn or setup in
+  flight (and, with a client attached, has had none for 750 ms, so the
+  client's own queued prompt goes first). Results that end meanwhile share one
+  prompt, and one already read through `task_status` is not sent again.
+- **Stop.** A client's `session/cancel` for the calling session also cancels
+  its running tasks and drops the results it was owed; they stay readable
+  through `task_status`.
+- **Limits.** One level: a handed-off chat gets no handoff tools. Four running
+  tasks per session. Tasks live in the calling chat's bridge and end with it.
+
+The bridge tells attached clients about a prompt it sent, outside the replay
+sequence, so they can show it and treat the turn as running until the bridge
+status reports none in flight:
+
+```json
+{"jsonrpc":"2.0","method":"monkeyssh/host/prompt","params":{"sessionId":"...","prompt":[{"type":"text","text":"..."}]}}
+```
+
+A task starting or ending is announced the same way, as
+`monkeyssh/handoff/event` with `kind` (`started`, `finished` or `failed`),
+`taskId`, `sessionId` (the calling session), `title`, `agentId`, `agentLabel`,
+`providerId`, `bridgeId` (the task's chat) and `fromLabel`.
 
 ### Push notifications
 

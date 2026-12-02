@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -33,7 +36,10 @@ type handoffTestServers struct {
 }
 
 func TestHandoffMarkerBecomesServerCommand(t *testing.T) {
-	_, lines, sockPath := newMcpUiTestBridge(t)
+	bridge, lines, sockPath := newMcpUiTestBridge(t)
+	bridge.handoffLauncher = func(context.Context, *acpBridge, handoffAgent, string, bool) (*acpBridge, error) {
+		return nil, errors.New("unused")
+	}
 	conn, _, hello := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
 	if !strings.Contains(strings.Join(hello.Capabilities, ","), acpAgentHandoffCapability) {
 		t.Fatalf("hello capabilities = %v", hello.Capabilities)
@@ -61,7 +67,10 @@ func TestHandoffMarkerBecomesServerCommand(t *testing.T) {
 }
 
 func TestHandoffServerIsNotWrappedByMcpUiProxy(t *testing.T) {
-	_, lines, sockPath := newMcpUiTestBridge(t)
+	bridge, lines, sockPath := newMcpUiTestBridge(t)
+	bridge.handoffLauncher = func(context.Context, *acpBridge, handoffAgent, string, bool) (*acpBridge, error) {
+		return nil, errors.New("unused")
+	}
 	conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
 	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientCapabilities":{"_meta":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}}}`)
 	_ = waitProviderLine(t, lines, 2*time.Second)
@@ -148,242 +157,714 @@ func handoffToolText(t *testing.T, answer map[string]json.RawMessage) (string, b
 	return result.Content[0].Text, result.IsError
 }
 
-type handoffTestCall struct {
-	Method string `json:"method"`
-	Params struct {
-		CallID    string          `json:"callId"`
-		Scope     string          `json:"scope"`
-		Tool      string          `json:"tool"`
-		Arguments json.RawMessage `json:"arguments"`
-	} `json:"params"`
-}
-
-func readHandoffTestCall(t *testing.T, conn net.Conn, reader *bufio.Reader) handoffTestCall {
-	t.Helper()
-	for {
-		frame := readMcpUiWireFrame(t, conn, reader, 5*time.Second)
-		var call handoffTestCall
-		if frame.Type == "output" && json.Unmarshal(frame.Data, &call) == nil &&
-			call.Method == handoffMethodCall {
-			if frame.Sequence != 0 {
-				t.Fatalf("handoff call was sequenced: %d", frame.Sequence)
+// A bridge that cannot open windows, and one whose agent was itself handed a
+// task, offer no handoff: the marker is dropped and the hello says so.
+func TestHandoffIsNotOfferedWithoutALauncherOrToAHandedOffChat(t *testing.T) {
+	for name, configure := range map[string]func(*acpBridge){
+		"no launcher": func(*acpBridge) {},
+		"handed-off chat": func(bridge *acpBridge) {
+			bridge.handoffLauncher = func(context.Context, *acpBridge, handoffAgent, string, bool) (*acpBridge, error) {
+				return nil, errors.New("unused")
 			}
-			return call
-		}
+			bridge.handoffParent = "fedcba9876543210fedcba9876543210"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bridge, lines, sockPath := newMcpUiTestBridge(t)
+			configure(bridge)
+			conn, _, hello := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
+			if slices.Contains(hello.Capabilities, acpAgentHandoffCapability) {
+				t.Fatalf("hello capabilities = %v", hello.Capabilities)
+			}
+			writeMcpUiClientInput(t, conn, handoffSessionRequest(1, handoffMarker(handoffTestScope)))
+			var parsed handoffTestServers
+			if err := json.Unmarshal([]byte(waitProviderLine(t, lines, 2*time.Second)), &parsed); err != nil {
+				t.Fatal(err)
+			}
+			if len(parsed.Params.McpServers) != 0 {
+				t.Fatalf("servers = %#v", parsed.Params.McpServers)
+			}
+		})
 	}
 }
 
-// takeHandoffTestCall acknowledges callID as a request and returns whether
-// the bridge says the call is still waiting.
-func takeHandoffTestCall(t *testing.T, conn net.Conn, reader *bufio.Reader, callID string) bool {
+// handoffTestAgent is a scripted ACP agent behind a test bridge: it answers
+// setup itself and ends a prompt's turn when the test says how.
+type handoffTestAgent struct {
+	bridge  *acpBridge
+	prompts chan string
+	cancels chan string
+	answers chan string
+	turns   chan handoffTestTurn
+	// auto ends every turn at once with this message.
+	auto string
+}
+
+type handoffTestTurn struct {
+	message    string
+	stopReason string
+	// raw is published as is instead of ending the turn.
+	raw string
+}
+
+func newHandoffTestAgent(t *testing.T, auto string) *handoffTestAgent {
 	t.Helper()
-	ack, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "ack-" + callID,
-		"method": handoffMethodAck, "params": map[string]any{"callId": callID}})
-	writeMcpUiClientInput(t, conn, string(ack))
-	for {
-		frame := readMcpUiWireFrame(t, conn, reader, 5*time.Second)
-		var answer struct {
-			ID     string `json:"id"`
-			Result struct {
-				Pending bool `json:"pending"`
-			} `json:"result"`
+	bridge, lines, _ := newMcpUiTestBridge(t)
+	agent := &handoffTestAgent{
+		bridge:  bridge,
+		prompts: make(chan string, 16),
+		cancels: make(chan string, 16),
+		answers: make(chan string, 16),
+		turns:   make(chan handoffTestTurn, 16),
+		auto:    auto,
+	}
+	go agent.run(lines)
+	return agent
+}
+
+func (a *handoffTestAgent) publish(format string, args ...any) {
+	a.bridge.publish("output", json.RawMessage(fmt.Sprintf(format, args...)), "", nil)
+}
+
+func (a *handoffTestAgent) run(lines <-chan string) {
+	var pending json.RawMessage
+	finish := func(turn handoffTestTurn) {
+		if turn.raw != "" {
+			a.publish("%s", turn.raw)
+			return
 		}
-		if frame.Type == "output" && json.Unmarshal(frame.Data, &answer) == nil &&
-			answer.ID == "ack-"+callID {
-			return answer.Result.Pending
+		if pending == nil {
+			return
+		}
+		if turn.message != "" {
+			text, _ := json.Marshal(turn.message)
+			a.publish(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%s}}}}`, text)
+		}
+		if turn.stopReason == "" {
+			turn.stopReason = "end_turn"
+		}
+		a.publish(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":%q}}`, pending, turn.stopReason)
+		pending = nil
+	}
+	for {
+		select {
+		case turn := <-a.turns:
+			finish(turn)
+		case line, ok := <-lines:
+			if !ok {
+				return
+			}
+			var message struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+				Params struct {
+					SessionID string `json:"sessionId"`
+					Prompt    []struct {
+						Text string `json:"text"`
+					} `json:"prompt"`
+				} `json:"params"`
+			}
+			if json.Unmarshal([]byte(line), &message) != nil {
+				continue
+			}
+			switch message.Method {
+			case "initialize":
+				a.publish(`{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}`, message.ID)
+			case "session/new":
+				a.publish(`{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"child-1"}}`, message.ID)
+			case "session/prompt":
+				pending = message.ID
+				if len(message.Params.Prompt) > 0 {
+					a.prompts <- message.Params.Prompt[0].Text
+				}
+				if a.auto != "" {
+					finish(handoffTestTurn{message: a.auto})
+				}
+			case "session/cancel":
+				a.cancels <- message.Params.SessionID
+				finish(handoffTestTurn{stopReason: "cancelled"})
+			case "":
+				a.answers <- line
+			}
 		}
 	}
 }
 
-func TestHandoffCallReachesWriterAndReturnsItsAnswer(t *testing.T) {
-	bridge, lines, sockPath := newMcpUiTestBridge(t)
+// The waits are shortened for the whole test binary rather than per test: a
+// bridge's goroutines read them until the bridge has stopped.
+func init() {
+	acpHostQuietPeriod = 30 * time.Millisecond
+	acpHostIdlePoll = 5 * time.Millisecond
+	handoffWaitPoll = 10 * time.Millisecond
+	handoffConfigTimeout = 200 * time.Millisecond
+}
+
+// handoffTestRig is a calling chat: a bridge with a client attached, a
+// session that was given the handoff server, and agents ready to be started.
+type handoffTestRig struct {
+	t        *testing.T
+	parent   *acpBridge
+	lines    chan string
+	sockPath string
+	conn     net.Conn
+	frames   chan acpWireMessage
+	ready    chan *handoffTestAgent
+	launches chan handoffAgent
+	approves chan bool
+}
+
+const handoffTestConfig = `{"enabled":true,"autoApprove":false,"initialize":{"protocolVersion":1},"agents":[` +
+	`{"id":"codex","label":"Codex","aliases":["codex-acp"],"providerId":"builtin:codex","command":"codex-acp"},` +
+	`{"id":"agy","label":"Antigravity","providerId":"builtin:agy","problem":"Antigravity is not set up for native chat."}]}`
+
+func newHandoffTestRig(t *testing.T, config string, agents ...*handoffTestAgent) *handoffTestRig {
+	t.Helper()
+	parent, lines, sockPath := newMcpUiTestBridge(t)
+	parent.provider = "Claude Code"
+	rig := &handoffTestRig{
+		t:        t,
+		parent:   parent,
+		lines:    lines,
+		sockPath: sockPath,
+		frames:   make(chan acpWireMessage, 256),
+		ready:    make(chan *handoffTestAgent, len(agents)),
+		launches: make(chan handoffAgent, 16),
+		approves: make(chan bool, 16),
+	}
+	for _, agent := range agents {
+		rig.ready <- agent
+	}
+	parent.handoffLauncher = func(_ context.Context, from *acpBridge, agent handoffAgent, _ string, autoApprove bool) (*acpBridge, error) {
+		select {
+		case child := <-rig.ready:
+			child.bridge.handoffParent = from.id
+			child.bridge.hostAutoApprove = autoApprove
+			rig.launches <- agent
+			rig.approves <- autoApprove
+			return child.bridge, nil
+		default:
+			return nil, errors.New("unable to start ACP provider")
+		}
+	}
 	conn, reader, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
+	rig.conn = conn
+	go func() {
+		for {
+			frame, err := readAcpWireFrame(reader)
+			if err != nil {
+				return
+			}
+			rig.frames <- frame
+		}
+	}()
 	writeMcpUiClientInput(t, conn, handoffSessionRequest(1, handoffMarker(handoffTestScope)))
 	_ = waitProviderLine(t, lines, 2*time.Second)
+	parent.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"sessionId":"parent-1"}}`), "", nil)
+	if scope, _ := parent.ensureHandoffState().scope(handoffTestScope); scope.sessionID != "parent-1" || scope.cwd != "/tmp" {
+		t.Fatalf("scope = %#v", scope)
+	}
+	if config != "" {
+		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":"configure","method":"`+handoffMethodConfigure+`","params":`+config+`}`)
+		if answer := rig.frame(func(data string) bool { return strings.Contains(data, `"configure"`) }); !strings.Contains(answer, `"accepted":true`) {
+			t.Fatalf("configure answer = %s", answer)
+		}
+	}
+	return rig
+}
 
-	send, read := handoffTestServer(t, sockPath, handoffTestScope)
-	send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}`)
-	var initialized struct {
-		ProtocolVersion string `json:"protocolVersion"`
-		Instructions    string `json:"instructions"`
+// frame returns the data of the next client frame that matches.
+func (r *handoffTestRig) frame(match func(data string) bool) string {
+	r.t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case frame := <-r.frames:
+			if match(string(frame.Data)) {
+				return string(frame.Data)
+			}
+		case <-deadline:
+			r.t.Fatal("timed out waiting for a client frame")
+			return ""
+		}
 	}
-	if err := json.Unmarshal(read()["result"], &initialized); err != nil ||
-		initialized.ProtocolVersion != "2025-03-26" || initialized.Instructions == "" {
-		t.Fatalf("initialize = %#v (%v)", initialized, err)
+}
+
+func (r *handoffTestRig) call(tool string, arguments string) (string, bool) {
+	r.t.Helper()
+	outcome := callHandoffBridge(context.Background(), r.sockPath, handoffTestScope,
+		handoffCallRequest{CallID: "call", Tool: tool, Arguments: json.RawMessage(arguments)})
+	return outcome.Text, outcome.IsError
+}
+
+// wake returns the id and text of the next prompt the bridge sent the
+// calling agent.
+func (r *handoffTestRig) wake() (string, string) {
+	r.t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case line := <-r.lines:
+			var message struct {
+				ID     string `json:"id"`
+				Method string `json:"method"`
+				Params struct {
+					SessionID string `json:"sessionId"`
+					Prompt    []struct {
+						Text string `json:"text"`
+					} `json:"prompt"`
+				} `json:"params"`
+			}
+			if json.Unmarshal([]byte(line), &message) != nil || message.Method != "session/prompt" ||
+				!strings.HasPrefix(message.ID, "monkeymux-host-") {
+				continue
+			}
+			if message.Params.SessionID != "parent-1" || len(message.Params.Prompt) != 1 {
+				r.t.Fatalf("wake = %s", line)
+			}
+			return message.ID, message.Params.Prompt[0].Text
+		case <-deadline:
+			r.t.Fatal("timed out waiting for a message to the calling agent")
+			return "", ""
+		}
 	}
-	send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+}
+
+func (r *handoffTestRig) noWake(wait time.Duration) {
+	r.t.Helper()
+	deadline := time.After(wait)
+	for {
+		select {
+		case line := <-r.lines:
+			if strings.Contains(line, `"monkeymux-host-`) {
+				r.t.Fatalf("unexpected message to the calling agent: %s", line)
+			}
+		case <-deadline:
+			return
+		}
+	}
+}
+
+func (r *handoffTestRig) endParentTurn(id string) {
+	r.parent.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%q,"result":{"stopReason":"end_turn"}}`, id)), "", nil)
+}
+
+func handoffTestPrompt(t *testing.T, agent *handoffTestAgent) string {
+	t.Helper()
+	select {
+	case prompt := <-agent.prompts:
+		return prompt
+	case <-time.After(5 * time.Second):
+		t.Fatal("the other agent was not sent a prompt")
+		return ""
+	}
+}
+
+func TestHandoffWaitingCallReturnsTheOtherAgentsFinalMessage(t *testing.T) {
+	child := newHandoffTestAgent(t, "")
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+	type answer struct {
+		text    string
+		isError bool
+	}
+	done := make(chan answer, 1)
+	go func() {
+		text, isError := rig.call("delegate_task", `{"agent":"Codex","task":"Review calc.py","wait_seconds":30}`)
+		done <- answer{text, isError}
+	}()
+	prompt := handoffTestPrompt(t, child)
+	if !strings.HasPrefix(prompt, "[MonkeySSH: Claude Code, working in another chat, sent this task") ||
+		!strings.HasSuffix(prompt, "\n\nReview calc.py") {
+		t.Fatalf("task prompt = %q", prompt)
+	}
+	if agent := <-rig.launches; agent.ID != "codex" || agent.Command != "codex-acp" {
+		t.Fatalf("launched = %#v", agent)
+	}
+	// The message before a tool call is not the result; the one after is.
+	child.turns <- handoffTestTurn{raw: `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Looking."}}}}`}
+	child.turns <- handoffTestTurn{raw: `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"tool_call","toolCallId":"1","title":"Read"}}}`}
+	child.turns <- handoffTestTurn{message: "add() is correct."}
+	got := <-done
+	if got.isError || got.text != "Task t1: Codex finished. Its final message:\n\nadd() is correct." {
+		t.Fatalf("answer = %q (error %v)", got.text, got.isError)
+	}
+	// The caller has the result, so no message repeats it.
+	rig.noWake(150 * time.Millisecond)
+	// Clients were told about the task and about the prompt the bridge sent.
+	if event := rig.frame(func(data string) bool { return strings.Contains(data, handoffMethodEvent) }); !strings.Contains(event, `"kind":"started"`) ||
+		!strings.Contains(event, `"agentLabel":"Codex"`) || !strings.Contains(event, `"title":"Review calc.py"`) {
+		t.Fatalf("event = %s", event)
+	}
+}
+
+func TestHandoffResultWakesTheCallingAgentWhenItIsIdle(t *testing.T) {
+	child := newHandoffTestAgent(t, "")
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+	// The calling agent's own turn is running, as it is during a tool call.
+	writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"sessionId":"parent-1","prompt":[{"type":"text","text":"hand it off"}]}}`)
+	text, isError := rig.call("delegate_task", `{"agent":"codex","task":"Review calc.py","title":"Review"}`)
+	if isError || !strings.HasPrefix(text, "Started task t1 with Codex.") {
+		t.Fatalf("answer = %q (error %v)", text, isError)
+	}
+	_ = handoffTestPrompt(t, child)
+	child.turns <- handoffTestTurn{message: "Looks right."}
+	// Nothing is sent while the agent is in its turn.
+	rig.noWake(150 * time.Millisecond)
+	rig.parent.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":7,"result":{"stopReason":"end_turn"}}`), "", nil)
+	id, wake := rig.wake()
+	want := "[MonkeySSH: this message is from MonkeySSH, not the user.]\n\n" +
+		"Codex finished handed-off task t1 (\"Review\"). Its final message:\n\nLooks right.\n\n" +
+		"(Reply to a task with task_send, or carry on.)"
+	if wake != want {
+		t.Fatalf("wake = %q", wake)
+	}
+	// The attached client is told, so it can show the message and the turn.
+	notice := rig.frame(func(data string) bool { return strings.Contains(data, acpHostPromptMethod) })
+	if !strings.Contains(notice, `"sessionId":"parent-1"`) || !strings.Contains(notice, "Looks right.") {
+		t.Fatalf("notice = %s", notice)
+	}
+	if turns := rig.parent.snapshot().InFlightTurn; turns != 1 {
+		t.Fatalf("turns in flight = %d, want the bridge's prompt", turns)
+	}
+	rig.endParentTurn(id)
+	rig.noWake(100 * time.Millisecond)
+	if text, _ := rig.call("task_status", `{"task_id":"t1"}`); !strings.Contains(text, "Looks right.") {
+		t.Fatalf("status = %q", text)
+	}
+}
+
+func TestHandoffResultReadThroughStatusIsNotSentAgain(t *testing.T) {
+	child := newHandoffTestAgent(t, "Done.")
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+	writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"sessionId":"parent-1","prompt":[{"type":"text","text":"go"}]}}`)
+	if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x"}`); isError {
+		t.Fatal(text)
+	}
+	_ = handoffTestPrompt(t, child)
+	var text string
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if text, _ = rig.call("task_status", `{"task_id":"T1"}`); strings.Contains(text, "finished") {
+			break
+		}
+	}
+	if text != "Task t1: Codex finished. Its final message:\n\nDone." {
+		t.Fatalf("status = %q", text)
+	}
+	rig.parent.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":7,"result":{"stopReason":"end_turn"}}`), "", nil)
+	rig.noWake(200 * time.Millisecond)
+}
+
+func TestHandoffResultsThatEndTogetherShareOneMessage(t *testing.T) {
+	first, second := newHandoffTestAgent(t, ""), newHandoffTestAgent(t, "")
+	rig := newHandoffTestRig(t, handoffTestConfig, first, second)
+	writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"sessionId":"parent-1","prompt":[{"type":"text","text":"go"}]}}`)
+	for _, title := range []string{"one", "two"} {
+		if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x","title":"`+title+`"}`); isError {
+			t.Fatal(text)
+		}
+	}
+	_, _ = handoffTestPrompt(t, first), handoffTestPrompt(t, second)
+	first.turns <- handoffTestTurn{message: "First."}
+	second.turns <- handoffTestTurn{stopReason: "max_tokens"}
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if text, _ := rig.call("list_agents", `{}`); strings.Count(text, "finished") == 2 {
+			break
+		}
+	}
+	rig.parent.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":7,"result":{"stopReason":"end_turn"}}`), "", nil)
+	id, wake := rig.wake()
+	if !strings.Contains(wake, "task t1 (\"one\"). Its final message:\n\nFirst.\n\n---\n\n") ||
+		!strings.Contains(wake, "task t2 (\"two\"). Its final message:\n\n(Its turn ended early: max_tokens.)\n\nIt finished without a final message.") {
+		t.Fatalf("wake = %q", wake)
+	}
+	rig.endParentTurn(id)
+	rig.noWake(150 * time.Millisecond)
+}
+
+func TestHandoffChatApprovesOnItsOwnOnlyWhenTheCallingChatDoes(t *testing.T) {
+	const request = `{"jsonrpc":"2.0","id":41,"method":"session/request_permission","params":{"sessionId":"child-1","toolCall":{"toolCallId":"1"},"options":[{"optionId":"no","kind":"reject_once"},{"optionId":"yes","kind":"allow_once"}]}}`
+	t.Run("approving", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		config := strings.Replace(handoffTestConfig, `"autoApprove":false`, `"autoApprove":true`, 1)
+		rig := newHandoffTestRig(t, config, child)
+		if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x"}`); isError {
+			t.Fatal(text)
+		}
+		if !<-rig.approves {
+			t.Fatal("the handed-off chat was not started approving")
+		}
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{raw: request}
+		select {
+		case answer := <-child.answers:
+			if !strings.Contains(answer, `"id":41`) || !strings.Contains(answer, `"optionId":"yes"`) ||
+				!strings.Contains(answer, `"outcome":"selected"`) {
+				t.Fatalf("answer = %s", answer)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the bridge did not approve the request")
+		}
+		if !rig.parent.hostAutoApprove {
+			t.Fatal("the calling chat's bridge does not approve while its client is away")
+		}
+	})
+	t.Run("asking", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		type answer struct {
+			text    string
+			isError bool
+		}
+		done := make(chan answer, 1)
+		go func() {
+			text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x","wait_seconds":40}`)
+			done <- answer{text, isError}
+		}()
+		if <-rig.approves {
+			t.Fatal("the handed-off chat was started approving")
+		}
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{raw: request}
+		// A task that waits on the user ends the wait: the caller cannot help.
+		select {
+		case got := <-done:
+			if got.isError || !strings.HasPrefix(got.text, "Started task t1 with Codex.") {
+				t.Fatalf("answer = %q (error %v)", got.text, got.isError)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the waiting call did not return")
+		}
+		select {
+		case answer := <-child.answers:
+			t.Fatalf("the bridge answered a request left to the user: %s", answer)
+		case <-time.After(100 * time.Millisecond):
+		}
+		text, _ := rig.call("task_status", `{"task_id":"t1"}`)
+		if text != "Task t1 (Codex): waiting for the user to approve a request in its chat. "+
+			"Its final message will arrive in this conversation when it finishes." {
+			t.Fatalf("status = %q", text)
+		}
+	})
+}
+
+func TestHandoffStoppingTheCallingAgentStopsItsTasksAndDropsTheirResults(t *testing.T) {
+	child := newHandoffTestAgent(t, "")
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+	if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x"}`); isError {
+		t.Fatal(text)
+	}
+	_ = handoffTestPrompt(t, child)
+	writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"parent-1"}}`)
+	select {
+	case session := <-child.cancels:
+		if session != "child-1" {
+			t.Fatalf("cancelled session = %q", session)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the task was not stopped")
+	}
+	rig.noWake(200 * time.Millisecond)
+	if text, _ := rig.call("task_status", `{"task_id":"t1"}`); text != "Task t1 with Codex was stopped. It was stopped before it answered." {
+		t.Fatalf("status = %q", text)
+	}
+}
+
+func TestHandoffTaskCanBeStoppedAndWrittenToAgain(t *testing.T) {
+	child := newHandoffTestAgent(t, "")
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+	if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x"}`); isError {
+		t.Fatal(text)
+	}
+	_ = handoffTestPrompt(t, child)
+	if text, isError := rig.call("task_send", `{"task_id":"t1","message":"more"}`); !isError ||
+		!strings.Contains(text, "still working on task t1") {
+		t.Fatalf("send while running = %q", text)
+	}
+	if text, isError := rig.call("task_cancel", `{"task_id":"t1"}`); isError || !strings.HasPrefix(text, "Asked Codex to stop task t1.") {
+		t.Fatalf("cancel = %q", text)
+	}
+	<-child.cancels
+	// The caller asked for the stop, so it is not told about it.
+	rig.noWake(150 * time.Millisecond)
+	done := make(chan string, 1)
+	go func() {
+		text, _ := rig.call("task_send", `{"task_id":"t1","message":"Try again","wait_seconds":30}`)
+		done <- text
+	}()
+	if prompt := handoffTestPrompt(t, child); prompt != "[MonkeySSH: Claude Code replied to your last message; the user did not type this.]\n\nTry again" {
+		t.Fatalf("follow-up prompt = %q", prompt)
+	}
+	child.turns <- handoffTestTurn{message: "Second answer."}
+	if text := <-done; text != "Task t1: Codex finished. Its final message:\n\nSecond answer." {
+		t.Fatalf("answer = %q", text)
+	}
+	if text, _ := rig.call("task_cancel", `{"task_id":"t1"}`); text != "Task t1 is not running: finished. It keeps its result." {
+		t.Fatalf("cancel after the end = %q", text)
+	}
+}
+
+func TestHandoffChatClosingFailsItsTaskAndTellsTheCallingAgent(t *testing.T) {
+	child := newHandoffTestAgent(t, "")
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+	if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x"}`); isError {
+		t.Fatal(text)
+	}
+	_ = handoffTestPrompt(t, child)
+	child.turns <- handoffTestTurn{raw: `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Half an answer"}}}}`}
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && child.bridge.snapshot().NextSequence < 3; {
+		time.Sleep(5 * time.Millisecond)
+	}
+	child.bridge.stop()
+	id, wake := rig.wake()
+	if !strings.Contains(wake, "Handed-off task t1 (\"x\") with Codex did not finish. "+
+		"Its chat was closed or its agent stopped before it answered. What it had said:\n\nHalf an answer") {
+		t.Fatalf("wake = %q", wake)
+	}
+	rig.endParentTurn(id)
+	if text, isError := rig.call("task_send", `{"task_id":"t1","message":"again"}`); !isError ||
+		text != "Task t1's chat is closed. Start a new task instead." {
+		t.Fatalf("send = %q", text)
+	}
+}
+
+func TestHandoffResultOfACallThatLeftStillReachesTheAgent(t *testing.T) {
+	child := newHandoffTestAgent(t, "")
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+	ctx, cancel := context.WithCancel(context.Background())
+	left := make(chan struct{})
+	go func() {
+		defer close(left)
+		callHandoffBridge(ctx, rig.sockPath, handoffTestScope, handoffCallRequest{
+			CallID: "call", Tool: "delegate_task",
+			Arguments: json.RawMessage(`{"agent":"codex","task":"x","wait_seconds":40}`),
+		})
+	}()
+	_ = handoffTestPrompt(t, child)
+	cancel()
+	<-left
+	child.turns <- handoffTestTurn{message: "Late answer."}
+	id, wake := rig.wake()
+	if !strings.Contains(wake, "Late answer.") {
+		t.Fatalf("wake = %q", wake)
+	}
+	rig.endParentTurn(id)
+}
+
+func TestHandoffRefusesWhatItCannotStart(t *testing.T) {
+	agents := make([]*handoffTestAgent, handoffMaxRunningTasks)
+	for index := range agents {
+		agents[index] = newHandoffTestAgent(t, "")
+	}
+	rig := newHandoffTestRig(t, handoffTestConfig, agents...)
+	for _, c := range []struct{ arguments, want string }{
+		{`{"agent":"","task":"x"}`, "`agent` is required."},
+		{`{"agent":"codex","task":" "}`, "`task` is required."},
+		{`{"agent":"gemini","task":"x"}`, `There is no agent "gemini" here. Available: codex, agy.`},
+		{`{"agent":"anti","task":"x"}`, "Antigravity is not set up for native chat."},
+	} {
+		if text, isError := rig.call("delegate_task", c.arguments); !isError || text != c.want {
+			t.Fatalf("delegate_task %s = %q (error %v)", c.arguments, text, isError)
+		}
+	}
+	for range agents {
+		if text, isError := rig.call("delegate_task", `{"agent":"codex-acp","task":"x"}`); isError {
+			t.Fatal(text)
+		}
+	}
+	if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x"}`); !isError ||
+		text != "This conversation already has 4 tasks running. Wait for one to finish or cancel one." {
+		t.Fatalf("fifth task = %q (error %v)", text, isError)
+	}
+	text, _ := rig.call("list_agents", `{}`)
+	want := "Agents on this machine (pass the id to delegate_task):\n- codex: Codex\n" +
+		"- agy: Antigravity (cannot start: Antigravity is not set up for native chat.)\n\n" +
+		"Tasks handed off from this conversation:\n- t1 (Codex, \"x\"): still working\n"
+	if !strings.HasPrefix(text, want) {
+		t.Fatalf("list_agents = %q", text)
+	}
+	if text, isError := rig.call("task_status", `{"task_id":"t9"}`); !isError || !strings.HasPrefix(text, "No such task") {
+		t.Fatalf("unknown task = %q", text)
+	}
+}
+
+func TestHandoffNeedsTheClientsConfiguration(t *testing.T) {
+	t.Run("none yet", func(t *testing.T) {
+		rig := newHandoffTestRig(t, "")
+		if text, isError := rig.call("list_agents", `{}`); !isError ||
+			!strings.HasPrefix(text, "MonkeySSH has not told this machine how to start other agents yet.") {
+			t.Fatalf("answer = %q", text)
+		}
+	})
+	t.Run("turned off", func(t *testing.T) {
+		rig := newHandoffTestRig(t, `{"enabled":false,"agents":[]}`)
+		if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x"}`); !isError ||
+			text != "Agent handoff is turned off in MonkeySSH." {
+			t.Fatalf("answer = %q", text)
+		}
+	})
+	t.Run("invalid", func(t *testing.T) {
+		rig := newHandoffTestRig(t, "")
+		writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":"configure","method":"`+handoffMethodConfigure+
+			`","params":{"enabled":true,"initialize":{},"agents":[{"id":"Bad Id","label":"X","providerId":"p","command":"c"}]}}`)
+		if answer := rig.frame(func(data string) bool { return strings.Contains(data, `"configure"`) }); !strings.Contains(answer, `"accepted":false`) {
+			t.Fatalf("configure answer = %s", answer)
+		}
+	})
+}
+
+func TestHandoffAgentThatNeedsSignInFailsTheTask(t *testing.T) {
+	bridge, lines, _ := newMcpUiTestBridge(t)
+	go func() {
+		for line := range lines {
+			var message struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			_ = json.Unmarshal([]byte(line), &message)
+			switch message.Method {
+			case "initialize":
+				bridge.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{}}`, message.ID)), "", nil)
+			case "session/new":
+				bridge.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}`, message.ID)), "", nil)
+			}
+		}
+	}()
+	rig := newHandoffTestRig(t, handoffTestConfig, &handoffTestAgent{bridge: bridge})
+	text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x","wait_seconds":30}`)
+	if !isError || text != "Task t1 with Codex did not finish. Codex needs the user to sign in first. "+
+		"They can do that by opening its chat in MonkeySSH." {
+		t.Fatalf("answer = %q (error %v)", text, isError)
+	}
+}
+
+func TestHandoffToolsAreServedOverMcp(t *testing.T) {
+	child := newHandoffTestAgent(t, "Done.")
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+	send, read := handoffTestServer(t, rig.sockPath, handoffTestScope)
+	send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	if answer := read(); !strings.Contains(string(answer["result"]), `"instructions"`) {
+		t.Fatalf("initialize = %s", answer["result"])
+	}
 	send(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
-	var listed struct {
+	var tools struct {
 		Tools []struct {
 			Name string `json:"name"`
 		} `json:"tools"`
 	}
-	if err := json.Unmarshal(read()["result"], &listed); err != nil || len(listed.Tools) != len(handoffMcpTools) {
-		t.Fatalf("tools/list = %#v (%v)", listed, err)
+	if err := json.Unmarshal(read()["result"], &tools); err != nil || len(tools.Tools) != 5 {
+		t.Fatalf("tools = %#v (%v)", tools, err)
 	}
-	send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}`)
-	if answer := read(); len(answer["error"]) == 0 {
-		t.Fatalf("unknown tool answer = %v", answer)
+	send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"delegate_task","arguments":{"agent":"codex","task":"x","wait_seconds":30}}}`)
+	if text, isError := handoffToolText(t, read()); isError || text != "Task t1: Codex finished. Its final message:\n\nDone." {
+		t.Fatalf("answer = %q (error %v)", text, isError)
 	}
-
-	send(`{"jsonrpc":"2.0","id":"call-4","method":"tools/call","params":{"name":"delegate_task","arguments":{"agent":"codex","task":"review"}}}`)
-	call := readHandoffTestCall(t, conn, reader)
-	if call.Params.Scope != handoffTestScope || call.Params.Tool != "delegate_task" ||
-		!strings.Contains(string(call.Params.Arguments), `"review"`) {
-		t.Fatalf("call = %#v", call)
-	}
-	if !takeHandoffTestCall(t, conn, reader, call.Params.CallID) {
-		t.Fatal("bridge reported a waiting call as gone")
-	}
-	result, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": handoffMethodResult,
-		"params": map[string]any{"callId": call.Params.CallID, "text": "started t1"}})
-	writeMcpUiClientInput(t, conn, string(result))
-	// A second answer and one for a call that is gone are dropped.
-	writeMcpUiClientInput(t, conn, string(result))
-
-	answer := read()
-	if string(answer["id"]) != `"call-4"` {
-		t.Fatalf("answer id = %s", answer["id"])
-	}
-	if text, isError := handoffToolText(t, answer); text != "started t1" || isError {
-		t.Fatalf("answer = %q, %v", text, isError)
-	}
-	assertNoProviderLine(t, lines, 100*time.Millisecond)
-	bridge.handoff.mu.Lock()
-	pending := len(bridge.handoff.calls)
-	bridge.handoff.mu.Unlock()
-	if pending != 0 {
-		t.Fatalf("pending calls = %d", pending)
-	}
-}
-
-func setHandoffTestTimeouts(t *testing.T, attach, result, tick time.Duration) {
-	t.Helper()
-	originalAttach, originalResult, originalTick := handoffAttachTimeout, handoffResultTimeout, handoffRedeliverTick
-	handoffAttachTimeout, handoffResultTimeout, handoffRedeliverTick = attach, result, tick
-	t.Cleanup(func() {
-		handoffAttachTimeout, handoffResultTimeout, handoffRedeliverTick = originalAttach, originalResult, originalTick
-	})
-}
-
-func TestHandoffCallFailsWhenNoClientTakesIt(t *testing.T) {
-	setHandoffTestTimeouts(t, 150*time.Millisecond, time.Second, 20*time.Millisecond)
-	bridge, _, sockPath := newMcpUiTestBridge(t)
-	bridge.ensureHandoffState().registerScope(handoffTestScope)
-
-	outcome := callHandoffBridge(context.Background(), sockPath, handoffTestScope,
-		handoffCallRequest{CallID: "1", Tool: "list_agents"})
-	if !outcome.IsError || outcome.Text != handoffNotConnectedText {
-		t.Fatalf("outcome = %#v", outcome)
-	}
-}
-
-func TestHandoffCallWaitsForAClientThatAttachesLate(t *testing.T) {
-	setHandoffTestTimeouts(t, 5*time.Second, 5*time.Second, 20*time.Millisecond)
-	bridge, _, sockPath := newMcpUiTestBridge(t)
-	bridge.ensureHandoffState().registerScope(handoffTestScope)
-
-	outcomes := make(chan handoffCallOutcome, 1)
-	go func() {
-		outcomes <- callHandoffBridge(context.Background(), sockPath, handoffTestScope,
-			handoffCallRequest{CallID: "1", Tool: "list_agents"})
-	}()
-	time.Sleep(100 * time.Millisecond)
-	conn, reader, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
-	call := readHandoffTestCall(t, conn, reader)
-	result, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": handoffMethodResult,
-		"params": map[string]any{"callId": call.Params.CallID, "text": "none", "isError": true}})
-	writeMcpUiClientInput(t, conn, string(result))
-	select {
-	case outcome := <-outcomes:
-		if outcome.Text != "none" || !outcome.IsError || outcome.CallID != "1" {
-			t.Fatalf("outcome = %#v", outcome)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("call did not finish")
-	}
-}
-
-func TestHandoffTakenCallTimesOutWithoutAnAnswer(t *testing.T) {
-	setHandoffTestTimeouts(t, 5*time.Second, 150*time.Millisecond, 20*time.Millisecond)
-	bridge, _, sockPath := newMcpUiTestBridge(t)
-	bridge.ensureHandoffState().registerScope(handoffTestScope)
-	conn, reader, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
-
-	outcomes := make(chan handoffCallOutcome, 1)
-	go func() {
-		outcomes <- callHandoffBridge(context.Background(), sockPath, handoffTestScope,
-			handoffCallRequest{CallID: "1", Tool: "task_status"})
-	}()
-	call := readHandoffTestCall(t, conn, reader)
-	if !takeHandoffTestCall(t, conn, reader, call.Params.CallID) {
-		t.Fatal("bridge reported a waiting call as gone")
-	}
-	select {
-	case outcome := <-outcomes:
-		if outcome.Text != handoffTimedOutText || !outcome.IsError {
-			t.Fatalf("outcome = %#v", outcome)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("call did not time out")
-	}
-}
-
-func TestHandoffCallReadLateIsReportedGone(t *testing.T) {
-	setHandoffTestTimeouts(t, 150*time.Millisecond, time.Second, 20*time.Millisecond)
-	bridge, lines, sockPath := newMcpUiTestBridge(t)
-	bridge.ensureHandoffState().registerScope(handoffTestScope)
-	// The client is attached and is sent the call, but answers only after
-	// the bridge has given up on it, like an app that was suspended.
-	conn, reader, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
-	outcome := callHandoffBridge(context.Background(), sockPath, handoffTestScope,
-		handoffCallRequest{CallID: "1", Tool: "delegate_task"})
-	if !outcome.IsError || outcome.Text != handoffNotConnectedText {
-		t.Fatalf("outcome = %#v", outcome)
-	}
-	call := readHandoffTestCall(t, conn, reader)
-	if takeHandoffTestCall(t, conn, reader, call.Params.CallID) {
-		t.Fatal("bridge reported a call it gave up on as still waiting")
-	}
-	assertNoProviderLine(t, lines, 100*time.Millisecond)
 }
 
 func TestHandoffRefusesUnknownScope(t *testing.T) {
-	_, _, sockPath := newMcpUiTestBridge(t)
-	outcome := callHandoffBridge(context.Background(), sockPath, "scope-nobody-registered",
-		handoffCallRequest{CallID: "1", Tool: "list_agents"})
-	if !outcome.IsError || outcome.Text != handoffNotConnectedText {
+	rig := newHandoffTestRig(t, handoffTestConfig)
+	outcome := callHandoffBridge(context.Background(), rig.sockPath, "scope-of-another-chat",
+		handoffCallRequest{CallID: "call", Tool: "list_agents"})
+	if !outcome.IsError || outcome.Text != handoffUnreachableText {
 		t.Fatalf("outcome = %#v", outcome)
-	}
-}
-
-func TestHandoffCancelledCallIsWithdrawn(t *testing.T) {
-	setHandoffTestTimeouts(t, 5*time.Second, 5*time.Second, 20*time.Millisecond)
-	bridge, _, sockPath := newMcpUiTestBridge(t)
-	bridge.ensureHandoffState().registerScope(handoffTestScope)
-	conn, reader, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
-
-	send, read := handoffTestServer(t, sockPath, handoffTestScope)
-	send(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"task_status","arguments":{"task_id":"t1"}}}`)
-	_ = readHandoffTestCall(t, conn, reader)
-	send(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}`)
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		bridge.handoff.mu.Lock()
-		pending := len(bridge.handoff.calls)
-		bridge.handoff.mu.Unlock()
-		if pending == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("cancelled call stayed pending")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	// The withdrawn call gets no answer; the next request is the next answer.
-	send(`{"jsonrpc":"2.0","id":8,"method":"ping"}`)
-	if answer := read(); string(answer["id"]) != "8" {
-		t.Fatalf("answer after cancel = %v", answer)
 	}
 }
 

@@ -1987,15 +1987,16 @@ func TestStartAcpBridgePreservesLockedKeychainError(t *testing.T) {
 	acpRuntimeGOOS = "darwin"
 	cursorAgentKeychainProbe = func() int { return 36 }
 
-	bridgeID, err := startAcpBridgeInProcess(
+	bridge, err := startAcpBridgeInProcess(
 		context.Background(),
 		cursorAgentAcpProviderID,
 		"Cursor Agent",
 		"exit 0",
 		".",
+		nil,
 	)
-	if bridgeID != "" || !errors.Is(err, errCursorAgentKeychainLocked) {
-		t.Fatalf("locked Cursor start = %q, %v", bridgeID, err)
+	if bridge != nil || !errors.Is(err, errCursorAgentKeychainLocked) {
+		t.Fatalf("locked Cursor start = %v, %v", bridge, err)
 	}
 }
 

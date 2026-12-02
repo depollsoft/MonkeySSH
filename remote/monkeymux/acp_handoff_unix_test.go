@@ -4,12 +4,60 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"fmt"
 	"net"
+	"os"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
-func TestBackgroundAcpBridgeWindowKeepsTheActiveWindow(t *testing.T) {
+// TestHandoffAgentHelper is a minimal ACP agent, run as a bridge's provider.
+// It answers every prompt with the prompt's last line.
+func TestHandoffAgentHelper(t *testing.T) {
+	if os.Getenv("MONKEYMUX_TEST_HANDOFF_AGENT") != "1" {
+		t.Skip("helper process")
+	}
+	reader := bufio.NewReader(os.Stdin)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			os.Exit(0)
+		}
+		var message struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				Prompt []struct {
+					Text string `json:"text"`
+				} `json:"prompt"`
+			} `json:"params"`
+		}
+		if json.Unmarshal(line, &message) != nil {
+			continue
+		}
+		switch message.Method {
+		case "initialize":
+			fmt.Printf(`{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}`+"\n", message.ID)
+		case "session/new":
+			fmt.Printf(`{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"helper-session"}}`+"\n", message.ID)
+		case "session/prompt":
+			lines := strings.Split(message.Params.Prompt[0].Text, "\n")
+			text, _ := json.Marshal("helper saw: " + lines[len(lines)-1])
+			fmt.Printf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"helper-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%s}}}}`+"\n", text)
+			fmt.Printf(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`+"\n", message.ID)
+		}
+	}
+}
+
+// A handoff through a real server: the calling chat's bridge starts the other
+// agent as a native chat in a background window, with no client attached to
+// it, and returns that agent's answer.
+func TestHandoffStartsTheOtherAgentInABackgroundWindow(t *testing.T) {
 	dir := shortUnixSocketDir(t)
 	t.Setenv("XDG_RUNTIME_DIR", dir)
 	t.Setenv("SHELL", "/bin/sh")
@@ -27,60 +75,105 @@ func TestBackgroundAcpBridgeWindowKeepsTheActiveWindow(t *testing.T) {
 			t.Fatalf("response type = %q, want %s", response.Type, want)
 		}
 	}
-	start := func(id string, background bool) (windowID string, events []string) {
-		t.Helper()
-		h.write(controlMessage{
-			ID:         id,
-			Type:       "start_acp_bridge",
-			ProviderID: "test:cat-acp",
-			Provider:   "Test Agent",
-			Command:    "cat",
-			Cwd:        ".",
-			Background: background,
-		})
+	agentCommand := "MONKEYMUX_TEST_HANDOFF_AGENT=1 exec " + shellQuote(os.Args[0]) + " -test.run='^TestHandoffAgentHelper$'"
+	h.write(controlMessage{
+		ID:         "start",
+		Type:       "start_acp_bridge",
+		ProviderID: "test:first",
+		Provider:   "First Agent",
+		Command:    agentCommand,
+		Cwd:        dir,
+	})
+	var started acpWireMessage
+	var eventsMu sync.Mutex
+	var events []string
+	for {
+		response := h.read()
+		if response.ID != "start" {
+			continue
+		}
+		if err := json.Unmarshal([]byte(response.Data), &started); err != nil || started.WindowID == "" {
+			t.Fatalf("start response = %#v (%v)", response, err)
+		}
+		break
+	}
+	go func() {
+		// Keep the control connection drained, and note what it announces.
 		for {
-			response := h.read()
-			if response.ID != id {
-				events = append(events, response.Type)
-				continue
+			var response controlResponse
+			if h.decoder.Decode(&response) != nil {
+				return
 			}
-			var frame acpWireMessage
-			if err := json.Unmarshal([]byte(response.Data), &frame); err != nil || frame.WindowID == "" {
-				t.Fatalf("start response = %#v (%v)", response, err)
+			eventsMu.Lock()
+			events = append(events, response.Type)
+			eventsMu.Unlock()
+		}
+	}()
+
+	socket, err := acpSocketPath(started.BridgeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, reader, hello := dialMcpUiTestClient(t, socket, acpWireMessage{})
+	if !slices.Contains(hello.Capabilities, acpAgentHandoffCapability) {
+		t.Fatalf("hello capabilities = %v", hello.Capabilities)
+	}
+	go func() {
+		for {
+			if _, err := readAcpWireFrame(reader); err != nil {
+				return
 			}
-			return frame.WindowID, events
+		}
+	}()
+	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`)
+	cwd, _ := json.Marshal(dir)
+	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":`+string(cwd)+
+		`,"mcpServers":[`+handoffMarker(handoffTestScope)+`]}}`)
+	config, _ := json.Marshal(map[string]any{
+		"enabled":    true,
+		"initialize": map[string]any{"protocolVersion": 1},
+		"agents": []map[string]any{{
+			"id": "second", "label": "Second Agent", "providerId": "test:second", "command": agentCommand,
+		}},
+	})
+	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","method":"`+handoffMethodConfigure+`","params":`+string(config)+`}`)
+
+	var outcome handoffCallOutcome
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		// The scope exists once the session setup has passed through.
+		outcome = callHandoffBridge(context.Background(), socket, handoffTestScope, handoffCallRequest{
+			CallID: "call", Tool: "delegate_task",
+			Arguments: json.RawMessage(`{"agent":"second","task":"Say the word\nbanana","wait_seconds":30}`),
+		})
+		if outcome.Text != handoffUnreachableText {
+			break
 		}
 	}
-	activeID := func() string {
-		server.mu.Lock()
-		defer server.mu.Unlock()
-		return server.activeID
+	if outcome.IsError || outcome.Text != "Task t1: Second Agent finished. Its final message:\n\nhelper saw: banana" {
+		t.Fatalf("outcome = %#v", outcome)
 	}
 
-	// A session's first window is active even when asked for in the background.
-	first, _ := start("first", true)
-	if got := activeID(); got != first {
-		t.Fatalf("active window = %q, want the first window %q", got, first)
-	}
-	second, events := start("second", true)
-	if got := activeID(); got != first {
-		t.Fatalf("active window = %q after a background window, want %q", got, first)
-	}
-	sawAdded := false
-	for _, event := range events {
-		if event == "active_window_changed" {
-			t.Fatalf("background window announced an active window change: %v", events)
-		}
-		sawAdded = sawAdded || event == "window_added"
-	}
-	if !sawAdded {
-		t.Fatalf("background window was not announced: %v", events)
-	}
-	if windows := server.snapshots(); len(windows) != 2 || windows[1].ID != second || windows[1].Active {
+	windows := server.snapshots()
+	if len(windows) != 2 || !windows[0].Active || windows[1].Active || windows[1].Name != "Second Agent" {
 		t.Fatalf("windows = %#v", windows)
 	}
-	third, _ := start("third", false)
-	if got := activeID(); got != third {
-		t.Fatalf("active window = %q after a foreground window, want %q", got, third)
+	server.mu.Lock()
+	childID := server.windows[1].nativeAcpBridgeID
+	server.mu.Unlock()
+	childSocket, err := acpSocketPath(childID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The app can open the chat like one it started: the bridge knows its
+	// session, and offers that chat's agent no handoff of its own.
+	_, _, childHello := dialMcpUiTestClient(t, childSocket, acpWireMessage{})
+	if childHello.Bridge == nil || childHello.Bridge.SessionID != "helper-session" ||
+		childHello.Bridge.Cwd != dir || slices.Contains(childHello.Capabilities, acpAgentHandoffCapability) {
+		t.Fatalf("child hello = %#v (bridge %#v)", childHello, childHello.Bridge)
+	}
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+	if slices.Contains(events, "active_window_changed") || !slices.Contains(events, "window_added") {
+		t.Fatalf("control events = %v", events)
 	}
 }
