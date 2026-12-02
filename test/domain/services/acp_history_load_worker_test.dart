@@ -581,6 +581,28 @@ void main() {
       );
     });
 
+    test('applies an update whose id is null, a notification all the same', () {
+      final absorber = _absorber();
+      final items = <Object>[];
+      absorber.addWireText(
+        _hello() +
+            _frame({
+              ..._update(_chunk('user_message_chunk', 'Prompt')),
+              'id': null,
+            }) +
+            _frame(_update(_chunk('agent_message_chunk', 'Answer'))),
+        items,
+      );
+      expect(_absorbed(items), [1, 2]);
+      expect(
+        describeAcpTimeline(absorber.timeline.snapshot()),
+        _reference([
+          _chunk('user_message_chunk', 'Prompt'),
+          _chunk('agent_message_chunk', 'Answer'),
+        ]),
+      );
+    });
+
     test('commits a resent update again without applying it twice', () {
       final absorber = _absorber();
       final items = <Object>[];
@@ -842,6 +864,41 @@ void main() {
       expect(result.carryGeneration, 4);
       expect(result.unread.single.bytes, kid);
       expect(result.timeline.isEmpty, isTrue);
+    });
+
+    test('reads wire bytes cut inside a character', () async {
+      final history = _history(3);
+      final bytes = utf8.encode(
+        _hello() + history.map(_update).map(_frame).join(),
+      );
+      final batches = <AcpHistoryLoadBatch>[];
+      final worker = AcpHistoryLoadWorker.start(
+        bridgeId: _bridge,
+        sessionId: _session,
+        loadRequestId: 7,
+        onBatch: batches.add,
+        onLost: () => fail('worker lost'),
+      );
+      // Every cut inside the four bytes of 🐒 and the two of é happens.
+      for (var at = 0; at < bytes.length; at += 5) {
+        worker.addWireBytes(
+          Uint8List.sublistView(bytes, at, (at + 5).clamp(0, bytes.length)),
+          1,
+        );
+      }
+      // The handover keeps the start of a character still waiting for
+      // its end.
+      final cut = utf8.encode('🐒').sublist(0, 2);
+      worker.addWireBytes(Uint8List.fromList(cut), 1);
+      final result = (await worker.finish())!;
+      expect(result.stopReason, isNull);
+      expect(batches.every((batch) => batch.consumed), isTrue);
+      expect(
+        describeAcpTimeline(result.timeline.snapshot()),
+        _reference(history),
+      );
+      expect(result.carry, cut);
+      expect(result.unread, isEmpty);
     });
 
     test('returns an input it cannot decode instead of dropping it', () async {

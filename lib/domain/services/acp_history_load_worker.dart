@@ -279,7 +279,8 @@ final class AcpHistoryAbsorber {
       stopReason = 'timeline_event';
       return false;
     }
-    if (method != 'session/update' || data.containsKey('id')) {
+    // An `id` of null makes a notification, as the connection reads it.
+    if (method != 'session/update' || data['id'] != null) {
       _pass(frame, out);
       return true;
     }
@@ -406,7 +407,7 @@ final class AcpHistoryAbsorber {
   }) {
     if (data['jsonrpc'] != '2.0' ||
         data['method'] != 'session/update' ||
-        data.containsKey('id')) {
+        data['id'] != null) {
       return null;
     }
     final params = AcpJson.object(data['params']);
@@ -691,6 +692,25 @@ final class AcpHistoryLoadWorker {
   }
 }
 
+/// How many bytes at the end of [bytes] start a UTF-8 character without
+/// finishing it.
+int _incompleteUtf8Tail(Uint8List bytes) {
+  final end = bytes.length;
+  for (var back = 1; back <= 3 && back <= end; back++) {
+    final byte = bytes[end - back];
+    if (byte & 0xC0 == 0x80) continue;
+    final length = byte >= 0xF0
+        ? 4
+        : byte >= 0xE0
+        ? 3
+        : byte >= 0xC0
+        ? 2
+        : 1;
+    return length > back ? back : 0;
+  }
+  return 0;
+}
+
 typedef _WorkerSetup = ({
   SendPort reply,
   String bridgeId,
@@ -718,6 +738,8 @@ void _workerMain(_WorkerSetup setup) {
   // Inputs that arrived while a child query was open, oldest first.
   final waiting = Queue<AcpHistoryLoadInput>();
   var carryGeneration = 0;
+  // The start of a character whose other bytes are in the next wire input.
+  var split = Uint8List(0);
   final port = ReceivePort('acp-history-load-input');
   setup.reply.send(port.sendPort);
 
@@ -729,10 +751,21 @@ void _workerMain(_WorkerSetup setup) {
     final items = <Object>[];
     String? text;
     try {
-      final decoded = utf8.decode(input.bytes);
       if (!input.controlLine) {
-        text = decoded;
-      } else if (jsonDecode(decoded) case {
+        // Wire bytes are cut anywhere, also inside a character.
+        final bytes = split.isEmpty
+            ? input.bytes
+            : (BytesBuilder(copy: false)
+                    ..add(split)
+                    ..add(input.bytes))
+                  .takeBytes();
+        final whole = bytes.length - _incompleteUtf8Tail(bytes);
+        text = utf8.decode(Uint8List.sublistView(bytes, 0, whole));
+        split = Uint8List.fromList(Uint8List.sublistView(bytes, whole));
+      } else if (split.isNotEmpty) {
+        // A control line carries whole text: the cut character is invalid.
+        text = null;
+      } else if (jsonDecode(utf8.decode(input.bytes)) case {
         'type': 'acp_stream_data',
         'data': final String data,
       }) {
@@ -764,6 +797,7 @@ void _workerMain(_WorkerSetup setup) {
     switch (fields[0]) {
       case 2:
         absorber.reset();
+        split = Uint8List(0);
         // What waited on a query came from the channel that was lost.
         while (waiting.isNotEmpty) {
           setup.reply.send(
@@ -782,7 +816,11 @@ void _workerMain(_WorkerSetup setup) {
           setup.reply,
           AcpHistoryLoadResult(
             timeline: absorber.timeline,
-            carry: utf8.encode(absorber.takeCarry()),
+            carry:
+                (BytesBuilder(copy: false)
+                      ..add(utf8.encode(absorber.takeCarry()))
+                      ..add(split))
+                    .takeBytes(),
             carryGeneration: carryGeneration,
             unread: [...unread, ...waiting],
             absorbedCount: absorber.absorbedCount,
