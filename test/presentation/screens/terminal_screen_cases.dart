@@ -23,7 +23,6 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/port_forward_repository.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
-import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
@@ -80,7 +79,6 @@ import 'package:monkeyssh/presentation/screens/port_forward_browser_screen.dart'
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 import 'package:monkeyssh/presentation/shortcuts/app_shortcut_scope.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
-import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
 import 'package:monkeyssh/presentation/widgets/acp_native_badge.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
@@ -11875,138 +11873,6 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(find.byType(AgentChatScreen), findsNothing);
           expect(session.terminal!.visible, isTrue);
           expect(hiddenStates.last, isFalse);
-        },
-      );
-
-      testWidgets(
-        'a handed-off task is announced and its chat opens from the banner',
-        (tester) async {
-          final tmuxService = _MockTmuxService();
-          final monkeyMuxService = _MockMonkeyMuxService();
-          const parentBridge = '0123456789abcdef0123456789abcdef';
-          const childBridge = 'fedcba9876543210fedcba9876543210';
-          final parent = fakeAcpKey(
-            hostId: host.id,
-            providerId: AcpBuiltinProviderIds.claudeAgent,
-            bridgeId: parentBridge,
-            acpSessionId: 'parent-session',
-          );
-          final child = fakeAcpKey(
-            hostId: host.id,
-            providerId: AcpBuiltinProviderIds.codex,
-            bridgeId: childBridge,
-            acpSessionId: 'child-session',
-          );
-          final acpManager = FakeAcpSessionManager(
-            sessions: [
-              fakeAcpSession(key: parent, providerLabel: 'Claude Agent'),
-              fakeAcpSession(key: child, providerLabel: 'Codex'),
-            ],
-          );
-          addTearDown(acpManager.dispose);
-          session.activeNativeAcpSessionKey = parent;
-          addTearDown(() => session.activeNativeAcpSessionKey = null);
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          when(
-            () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
-          ).thenAnswer((_) async => true);
-          when(() => monkeyMuxService.listWindows(session, 'work')).thenAnswer(
-            (_) async => const [
-              TmuxWindow(
-                index: 0,
-                id: '@1',
-                name: 'Claude Agent',
-                isActive: true,
-                nativeAcpBridgeId: parentBridge,
-                nativeAcpProviderId: AcpBuiltinProviderIds.claudeAgent,
-              ),
-              // Opened in the background by the handoff.
-              TmuxWindow(
-                index: 1,
-                id: '@2',
-                name: 'Codex',
-                isActive: false,
-                nativeAcpBridgeId: childBridge,
-                nativeAcpProviderId: AcpBuiltinProviderIds.codex,
-              ),
-            ],
-          );
-          when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
-              .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-          when(() => tmuxService.prefetchInstalledAgentTools(session))
-              .thenAnswer((_) async {});
-          when(
-            () => monkeyMuxService.setClientHidden(
-              session,
-              'work',
-              hidden: any(named: 'hidden'),
-            ),
-          ).thenAnswer((_) {});
-          final selected = <int>[];
-          when(
-            () => monkeyMuxService.selectWindow(
-              session,
-              'work',
-              any(),
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((invocation) async {
-            selected.add(invocation.positionalArguments[2] as int);
-          });
-          final handoffs = StreamController<AcpHandoffEvent>.broadcast();
-          addTearDown(handoffs.close);
-          await pumpScreen(
-            tester,
-            tmuxService: tmuxService,
-            monkeyMuxService: monkeyMuxService,
-            acpSessionManager: acpManager,
-            overrides: [
-              acpHandoffEventsProvider.overrideWithValue(handoffs.stream),
-            ],
-          );
-          await _settle(tester);
-          expect(find.byType(AgentChatScreen), findsOneWidget);
-
-          AcpHandoffEvent event(AcpHandoffEventKind kind, {int? hostId}) =>
-              AcpHandoffEvent(
-                kind: kind,
-                hostId: hostId ?? host.id,
-                bridgeId: childBridge,
-                providerId: AcpBuiltinProviderIds.codex,
-                fromLabel: 'Claude Agent',
-                toLabel: 'Codex',
-                title: 'Review the diff',
-              );
-          // Another host's handoff and a finished task say nothing here.
-          handoffs
-            ..add(event(AcpHandoffEventKind.started, hostId: host.id + 1))
-            ..add(event(AcpHandoffEventKind.finished));
-          await tester.pump();
-          expect(find.byType(SnackBar), findsNothing);
-
-          handoffs.add(event(AcpHandoffEventKind.started));
-          await tester.pump();
-          // The banner's entrance starts counting at its first frame.
-          await tester.pump(const Duration(milliseconds: 50));
-          await tester.pump(const Duration(milliseconds: 800));
-          expect(
-            find.text('Claude Agent handed “Review the diff” to Codex.'),
-            findsOneWidget,
-          );
-          expect(selected, isEmpty);
-
-          await tester.tap(find.widgetWithText(SnackBarAction, 'Open'));
-          await _settle(tester);
-          expect(selected, [1]);
-          // It opens as a chat, not as the placeholder terminal behind it.
-          expect(find.byType(AgentChatScreen), findsOneWidget);
         },
       );
 

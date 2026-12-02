@@ -353,13 +353,6 @@ class AcpSessionManager {
   /// is given the handoff tools.
   AcpHandoffHost? handoffHost;
 
-  final StreamController<AcpHandoffEvent> _handoffEvents =
-      StreamController<AcpHandoffEvent>.broadcast();
-
-  /// Handed-off tasks starting and ending, as the bridges of this manager's
-  /// attached sessions report them.
-  Stream<AcpHandoffEvent> get handoffEvents => _handoffEvents.stream;
-
   /// Sends every attached session's bridge the current handoff
   /// configuration, after [handoffHost] started or stopped offering handoff.
   void refreshHandoffConfig() {
@@ -2463,7 +2456,6 @@ class AcpSessionManager {
     // choice that nothing here can answer.
     await _stateController.close();
     await _rekeys.close();
-    await _handoffEvents.close();
   }
 
   // ---- internal lifecycle ------------------------------------------------
@@ -4170,7 +4162,6 @@ class _SessionController {
 
   StreamSubscription<AcpSessionNotification>? _updatesSub;
   StreamSubscription<McpUiToolEvent>? _mcpUiToolEventsSub;
-  StreamSubscription<AcpJsonMap>? _handoffEventsSub;
   StreamSubscription<AcpHostPrompt>? _hostPromptsSub;
   var _handoffConfigGeneration = 0;
   StreamSubscription<List<cap.AcpPendingClientRequest>>? _capabilityRequestsSub;
@@ -4404,12 +4395,6 @@ class _SessionController {
         fields: {'errorType': error.runtimeType},
       );
     }
-  }
-
-  void _onHandoffEvent(AcpJsonMap params) {
-    if (_disposed || params['sessionId'] != _key.acpSessionId) return;
-    final event = AcpHandoffEvent.tryFromJson(_key.hostId, params);
-    if (event != null) _manager._handoffEvents.add(event);
   }
 
   /// The bridge sent this session a prompt itself. Show it, and treat the
@@ -5362,8 +5347,6 @@ class _SessionController {
         .where((notification) => _ownsSession(notification.sessionId))
         .listen(_onSessionUpdate);
     _mcpUiToolEventsSub = attachment.mcpUiToolEvents.listen(_onMcpUiToolEvent);
-    _handoffEventsSub?.cancel();
-    _handoffEventsSub = attachment.client.handoffEvents.listen(_onHandoffEvent);
     _hostPromptsSub?.cancel();
     _hostPromptsSub = attachment.client.hostPrompts.listen(_onHostPrompt);
   }
@@ -7314,8 +7297,6 @@ class _SessionController {
   Future<void> _cancelSubscriptions() async {
     await _updatesSub?.cancel();
     await _mcpUiToolEventsSub?.cancel();
-    await _handoffEventsSub?.cancel();
-    _handoffEventsSub = null;
     await _hostPromptsSub?.cancel();
     _hostPromptsSub = null;
     final updatePump = _sessionUpdatePumpFuture;

@@ -27,7 +27,6 @@ import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
 import '../../data/repositories/port_forward_repository.dart';
 import '../../data/repositories/snippet_repository.dart';
-import '../../domain/models/acp_handoff.dart';
 import '../../domain/models/acp_native_preview.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_recent_session.dart';
@@ -1248,7 +1247,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   AgentLaunchPreset? _autoConnectAgentPreset;
   bool _hasUnsupportedAutoConnectAgentPreset = false;
   bool _startClisInYoloMode = false;
-  StreamSubscription<AcpHandoffEvent>? _agentHandoffSubscription;
   TerminalThemeData? _currentTheme;
   TerminalThemeData? _sessionThemeOverride;
   final Object _terminalAppThemeOverrideOwner = Object();
@@ -1954,9 +1952,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _monkeyMuxInstallerService = ref.read(monkeyMuxInstallerServiceProvider);
     // Reading the service registers it, so chats started from here get the
     // handoff tools when the setting is on.
-    _agentHandoffSubscription = ref
-        .read(acpHandoffEventsProvider)
-        .listen(_onAgentHandoffEvent);
+    ref.read(acpHandoffServiceProvider);
     _uploadProgressListenable = Listenable.merge([
       _pasteUploadProgress,
       _monkeyMuxInstallerService.uploadProgress,
@@ -9866,46 +9862,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
-  /// Tells the user an agent opened a chat for another agent, which starts
-  /// in the background, and offers to show it.
-  void _onAgentHandoffEvent(AcpHandoffEvent event) {
-    if (!mounted ||
-        event.kind != AcpHandoffEventKind.started ||
-        event.hostId != widget.hostId) {
-      return;
-    }
-    final bridgeId = event.bridgeId;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          '${event.fromLabel} handed “${event.title}” to ${event.toLabel}.',
-        ),
-        action: SnackBarAction(
-          label: 'Open',
-          onPressed: () {
-            if (!mounted) return;
-            final window = _currentTmuxWindowsSnapshot
-                ?.where((window) => window.nativeAcpBridgeId == bridgeId)
-                .firstOrNull;
-            final providerId = window?.nativeAcpProviderId;
-            if (window == null || providerId == null) return;
-            unawaited(
-              _handleTmuxAction(
-                TmuxOpenAcpWindowAction(
-                  windowIndex: window.index,
-                  windowId: window.id,
-                  bridgeId: bridgeId,
-                  providerId: providerId,
-                  workingDirectory: window.currentPath,
-                ),
-              ),
-            );
-          },
-        ),
-      ),
-    );
-  }
-
   void _openNativeAcpSession(AcpSessionKey key) {
     if (!mounted) {
       return;
@@ -11350,7 +11306,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // Provider notifications must wait until the widget tree finishes unmounting.
     // The owner check preserves any replacement terminal's override.
     scheduleMicrotask(_clearAppThemeOverride);
-    unawaited(_agentHandoffSubscription?.cancel());
     _sharedClipboardSubscription.close();
     _sharedClipboardLocalReadSubscription.close();
     _terminalWakeLockSubscription.close();

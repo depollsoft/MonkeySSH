@@ -1762,7 +1762,7 @@ touch "$HOME/installed"
               'bridge': _metadata(),
             }),
           )
-          // The bridge sends both outside the replay sequence.
+          // The bridge sends it outside the replay sequence.
           ..addText(
             _frame(
               output(kAcpHostPromptMethod, {
@@ -1770,17 +1770,6 @@ touch "$HOME/installed"
                 'prompt': [
                   {'type': 'text', 'text': 'Codex finished task t1.'},
                 ],
-              }),
-            ),
-          )
-          ..addText(
-            _frame(
-              output(kAcpHandoffEventMethod, {
-                'kind': 'started',
-                'sessionId': 'session-1',
-                'bridgeId': _otherBridgeId,
-                'agentLabel': 'Codex',
-                'title': 'Review',
               }),
             ),
           );
@@ -1797,20 +1786,10 @@ touch "$HOME/installed"
     expect(transport.supportsAgentHandoff, isFalse);
     final client = AcpClient(AcpJsonRpcConnection(transport: transport));
     addTearDown(client.close);
-    final event = client.handoffEvents.first;
-
     final prompt = await client.hostPrompts.first;
     expect(transport.supportsAgentHandoff, isTrue);
     expect(prompt.sessionId, 'session-1');
     expect(prompt.text, 'Codex finished task t1.');
-    expect(
-      AcpHandoffEvent.tryFromJson(7, await event),
-      isA<AcpHandoffEvent>()
-          .having((event) => event.hostId, 'hostId', 7)
-          .having((event) => event.bridgeId, 'bridgeId', _otherBridgeId)
-          .having((event) => event.toLabel, 'toLabel', 'Codex'),
-    );
-
     await client.configureHandoff(
       const AcpHandoffConfig(enabled: true)
           .toJson(initialize: AcpClient.initializeParams()),

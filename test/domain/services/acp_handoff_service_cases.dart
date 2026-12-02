@@ -250,37 +250,6 @@ void registerDomainServicesAcpHandoffServiceTests() {
       },
     );
 
-    test('a task the bridge reports for this chat is published', () async {
-      final key = await start();
-      final events = <AcpHandoffEvent>[];
-      final subscription = service.events.listen(events.add);
-      addTearDown(subscription.cancel);
-      Map<String, Object?> event(String sessionId) => {
-        'kind': 'started',
-        'taskId': 't1',
-        'sessionId': sessionId,
-        'title': 'Review the parser',
-        'agentId': 'codex',
-        'agentLabel': 'Codex',
-        'providerId': AcpBuiltinProviderIds.codex,
-        'bridgeId': 'child-bridge',
-        'fromLabel': 'Copilot CLI',
-      };
-      wireOf(key)
-        ..notify(kAcpHandoffEventMethod, event('another-session'))
-        ..notify(kAcpHandoffEventMethod, event(key.acpSessionId));
-      await _pump();
-
-      final published = events.single;
-      expect(published.kind, AcpHandoffEventKind.started);
-      expect(published.hostId, 1);
-      expect(published.bridgeId, 'child-bridge');
-      expect(published.providerId, AcpBuiltinProviderIds.codex);
-      expect(published.fromLabel, 'Copilot CLI');
-      expect(published.toLabel, 'Codex');
-      expect(published.title, 'Review the parser');
-    });
-
     test('a prompt the bridge sent shows in the chat, and the chat waits for '
         'that turn before sending its own', () async {
       final key = await start();

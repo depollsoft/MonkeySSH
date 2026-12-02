@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
@@ -398,6 +399,64 @@ void registerPresentationModelsAcpTimelineMapperContentTests() {
       final resource = (prompt.parts.single as p.AcpResourcePart).resource;
       expect(resource.text, '# Notes');
       expect(resource.mimeType, 'text/markdown');
+    });
+
+    group('a message MonkeyMux wrote about handed-off tasks', () {
+      p.AcpTimelineEntry mapped(String text) => _map([
+        _message(AcpMessageRole.user, [
+          {'type': 'text', 'text': text},
+        ]),
+      ]).single;
+      const footer = '\n\n(Reply to a task with task_send, or carry on.)';
+
+      test('reads as the other agent reporting back, not as the user', () {
+        final entry = mapped(
+          '$kAcpHandoffMessageHeader\n\n'
+          r'Codex finished handed-off task t1 ("Review \"add\""). '
+          'Its final message:\n\n`add()` is correct.\n\nNo changes.'
+          '$footer',
+        ) as p.AcpStatusEntry;
+        expect(entry.message, 'Codex finished · Review "add"');
+        expect(entry.body?.markdown, '`add()` is correct.\n\nNo changes.');
+      });
+
+      test('names a task that was stopped or did not finish', () {
+        final stopped = mapped(
+          '$kAcpHandoffMessageHeader\n\n'
+          'Handed-off task t2 ("Review") with Codex was stopped. '
+          'It was stopped before it answered.$footer',
+        ) as p.AcpStatusEntry;
+        expect(stopped.message, 'Codex was stopped · Review');
+        expect(stopped.body?.markdown, 'It was stopped before it answered.');
+
+        final failed = mapped(
+          '$kAcpHandoffMessageHeader\n\n'
+          'Handed-off task t3 ("Fix") with Claude Code did not finish. '
+          'Its agent stopped before it answered.$footer',
+        ) as p.AcpStatusEntry;
+        expect(failed.message, 'Claude Code did not finish · Fix');
+      });
+
+      test('keeps several results together under one heading', () {
+        final entry = mapped(
+          '$kAcpHandoffMessageHeader\n\n'
+          'Codex finished handed-off task t1 ("One"). Its final '
+          'message:\n\nFirst.\n\n---\n\n'
+          'Copilot finished handed-off task t2 ("Two"). Its final '
+          'message:\n\nSecond.$footer',
+        ) as p.AcpStatusEntry;
+        expect(entry.message, 'Handed-off tasks reported back');
+        expect(entry.body?.markdown, contains('First.'));
+        expect(entry.body?.markdown, contains('Second.'));
+        expect(entry.body?.markdown, isNot(contains('task_send')));
+      });
+
+      test('leaves what the user wrote alone', () {
+        expect(
+          mapped('Codex finished handed-off task t1 ("x").'),
+          isA<p.AcpUserPromptEntry>(),
+        );
+      });
     });
   });
 }

@@ -1183,8 +1183,8 @@ final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
 
 /// The app's agent handoff service, registered with the session manager.
 ///
-/// Read it (or [acpHandoffEventsProvider]) once before native chats start so
-/// their agents get the handoff tools; the terminal screen does.
+/// Read it once before native chats start so their agents get the handoff
+/// tools; the terminal screen does.
 final acpHandoffServiceProvider = Provider<AcpHandoffService>((ref) {
   final sshService = ref.watch(sshServiceProvider);
   final service = AcpHandoffService(
@@ -1204,8 +1204,3 @@ final acpHandoffServiceProvider = Provider<AcpHandoffService>((ref) {
     ..onDispose(service.dispose);
   return service;
 });
-
-/// Handed-off tasks starting and ending, from [acpHandoffServiceProvider].
-final acpHandoffEventsProvider = Provider<Stream<AcpHandoffEvent>>(
-  (ref) => ref.watch(acpHandoffServiceProvider).events,
-);

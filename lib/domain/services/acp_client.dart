@@ -55,7 +55,6 @@ final class AcpClient {
   final _authStatusUpdates = StreamController<AcpAuthStatus>.broadcast(
     sync: true,
   );
-  final _handoffEvents = StreamController<AcpJsonMap>.broadcast(sync: true);
   final _hostPrompts = StreamController<AcpHostPrompt>.broadcast(sync: true);
   // Exactly one capability router answers provider-to-client requests. Keep a
   // small, bridge-bounded pre-listener queue because pending replay can arrive
@@ -139,10 +138,6 @@ final class AcpClient {
 
   /// Proxied MCP UI tool lifecycle notifications (`monkeyssh/mcp_ui/tool_event`).
   Stream<McpUiToolEvent> get mcpUiToolEvents => _mcpUiToolEvents.stream;
-
-  /// Handed-off tasks starting and ending (`monkeyssh/handoff/event`), as
-  /// the bridge's raw params.
-  Stream<AcpJsonMap> get handoffEvents => _handoffEvents.stream;
 
   /// Prompts the bridge sent a session itself (`monkeyssh/host/prompt`).
   Stream<AcpHostPrompt> get hostPrompts => _hostPrompts.stream;
@@ -791,7 +786,6 @@ final class AcpClient {
     await _serverRequestCancellations.close();
     await _elicitationCompletions.close();
     await _mcpUiToolEvents.close();
-    await _handoffEvents.close();
     await _hostPrompts.close();
     await _authStatusUpdates.close();
   }
@@ -845,10 +839,6 @@ final class AcpClient {
             _mcpUiToolEvents.add(event);
           }
         }
-        return;
-      case kAcpHandoffEventMethod:
-        final params = AcpJson.object(notification.params);
-        if (params != null) _handoffEvents.add(params);
         return;
       case kAcpHostPromptMethod:
         final params = AcpJson.object(notification.params);

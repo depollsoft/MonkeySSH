@@ -9,9 +9,6 @@ const kAcpAgentHandoffCapability = 'agent_handoff';
 /// Client message telling the bridge how each agent is started.
 const kAcpHandoffConfigureMethod = 'monkeyssh/handoff/configure';
 
-/// Bridge notification that a handed-off task started or ended.
-const kAcpHandoffEventMethod = 'monkeyssh/handoff/event';
-
 /// Bridge notification that the bridge itself sent a session a prompt.
 const kAcpHostPromptMethod = 'monkeyssh/host/prompt';
 
@@ -126,83 +123,6 @@ abstract interface class AcpHandoffHost {
   Future<AcpHandoffConfig> configFor(int hostId, {required bool autoApprove});
 }
 
-/// What happened to a handed-off task.
-enum AcpHandoffEventKind {
-  /// The other agent's chat opened and was sent the task.
-  started,
-
-  /// The other agent finished.
-  finished,
-
-  /// The other agent stopped without finishing.
-  failed,
-}
-
-/// A handed-off task starting or ending, as the bridge reports it.
-@immutable
-final class AcpHandoffEvent {
-  /// Creates an event.
-  const AcpHandoffEvent({
-    required this.kind,
-    required this.hostId,
-    required this.bridgeId,
-    required this.providerId,
-    required this.fromLabel,
-    required this.toLabel,
-    required this.title,
-  });
-
-  /// What happened.
-  final AcpHandoffEventKind kind;
-
-  /// Host both chats run on.
-  final int hostId;
-
-  /// Bridge of the chat doing the task, which its MonkeyMux window names.
-  final String bridgeId;
-
-  /// ACP provider doing the task.
-  final String providerId;
-
-  /// Agent that handed the task off.
-  final String fromLabel;
-
-  /// Agent doing the task.
-  final String toLabel;
-
-  /// Short name of the task.
-  final String title;
-
-  /// Parses notification params from a bridge on [hostId], or returns `null`
-  /// when they are malformed.
-  static AcpHandoffEvent? tryFromJson(int hostId, AcpJsonMap json) {
-    final kind = AcpHandoffEventKind.values
-        .where((value) => value.name == json['kind'])
-        .firstOrNull;
-    final bridgeId = json['bridgeId'];
-    final toLabel = json['agentLabel'];
-    if (kind == null ||
-        bridgeId is! String ||
-        bridgeId.isEmpty ||
-        toLabel is! String) {
-      return null;
-    }
-    String text(String key) => switch (json[key]) {
-      final String value => value,
-      _ => '',
-    };
-    return AcpHandoffEvent(
-      kind: kind,
-      hostId: hostId,
-      bridgeId: bridgeId,
-      providerId: text('providerId'),
-      fromLabel: text('fromLabel'),
-      toLabel: toLabel,
-      title: text('title'),
-    );
-  }
-}
-
 /// A prompt the bridge sent a session itself: a handed-off task, a reply to
 /// one, or a task's result going back to the agent that handed it off.
 @immutable
@@ -231,4 +151,50 @@ final class AcpHostPrompt {
     if (text.isEmpty) return null;
     return AcpHostPrompt(sessionId: sessionId, text: text);
   }
+}
+
+/// First line of every message MonkeyMux writes to an agent about the tasks
+/// it handed off. The agent's history keeps the message as a user message,
+/// so the chat recognises it by this line wherever it comes from.
+const kAcpHandoffMessageHeader =
+    '[MonkeySSH: this message is from MonkeySSH, not the user.]';
+
+/// A message MonkeyMux wrote to an agent about tasks it handed off: who is
+/// reporting ([label]), the task's name ([detail]) and what they said.
+typedef AcpHandoffMessage = ({String label, String? detail, String body});
+
+final _handoffFinished = RegExp(
+  r'^(.+?) finished handed-off task t\d+ \("(.*?)"\)\. Its final message:\n\n',
+);
+final _handoffEnded = RegExp(
+  r'^Handed-off task t\d+ \("(.*?)"\) with (.+?) (was stopped|did not finish)\. ',
+);
+
+/// Reads [text] as a message from MonkeyMux about handed-off tasks, or
+/// returns `null` when the user wrote it.
+AcpHandoffMessage? acpHandoffMessage(String text) {
+  if (!text.startsWith(kAcpHandoffMessageHeader)) return null;
+  var body = text.substring(kAcpHandoffMessageHeader.length).trim();
+  // The closing line tells the agent how to answer; it says nothing to the
+  // reader.
+  final hint = body.lastIndexOf('\n\n(Reply to a task with task_send');
+  if (hint >= 0 && body.endsWith(')')) body = body.substring(0, hint).trim();
+  String title(String quoted) => quoted.replaceAll(r'\"', '"');
+  if (!body.contains('\n\n---\n\n')) {
+    if (_handoffFinished.firstMatch(body) case final match?) {
+      return (
+        label: '${match[1]} finished',
+        detail: title(match[2]!),
+        body: body.substring(match.end).trim(),
+      );
+    }
+    if (_handoffEnded.firstMatch(body) case final match?) {
+      return (
+        label: '${match[2]} ${match[3]}',
+        detail: title(match[1]!),
+        body: body.substring(match.end).trim(),
+      );
+    }
+  }
+  return (label: 'Handed-off tasks reported back', detail: null, body: body);
 }

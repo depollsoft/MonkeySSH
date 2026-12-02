@@ -21,12 +21,13 @@ abstract interface class AcpHandoffAgents {
 /// Lets the agent of one native chat hand a task to another agent.
 ///
 /// MonkeyMux carries a handoff out on the host: the bridge of the calling
-/// chat gives its agent a few MCP tools, starts the other agent as a native
-/// chat with its own window, sends it the task and hands its final message
-/// back. None of that needs the app, so a handoff finishes while the phone
-/// sleeps. What only the app knows is which agents are set up and how each
-/// is started; this service works that out and the session manager sends it
-/// to every bridge whose chat offers handoff.
+/// chat gives its agent a few MCP tools, starts the other agent, sends it the
+/// task and hands its final message back. None of that needs the app, so a
+/// handoff finishes while the phone sleeps, and the bridge reports the other
+/// agent as a subagent of the calling chat, which the chat already shows.
+/// What only the app knows is which agents are set up and how each is
+/// started; this service works that out and the session manager sends it to
+/// every bridge whose chat offers handoff.
 class AcpHandoffService implements AcpHandoffHost {
   /// Creates the service and registers it as [manager]'s handoff host.
   AcpHandoffService({
@@ -55,9 +56,6 @@ class AcpHandoffService implements AcpHandoffHost {
   final DiagnosticsLogger _diagnostics;
   final _cache = <(int, bool), _CachedAgents>{};
   var _disposed = false;
-
-  /// Handed-off tasks starting and ending.
-  Stream<AcpHandoffEvent> get events => _manager.handoffEvents;
 
   @override
   bool get offersHandoff => !_disposed && _isEnabled();

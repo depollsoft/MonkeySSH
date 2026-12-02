@@ -169,30 +169,35 @@ MonkeyMux runs the handoff on the host, so it carries on while the app is away.
 
 1. Open a Claude native chat and ask it to hand a small task to Codex, such as
    "have Codex review calc.py and tell me what it found".
-2. A banner names the handoff. A Codex window appears in the window bar but
-   the view stays on Claude's chat. **Open** on the banner shows the Codex
-   chat, where the task is its first message, marked as sent by Claude.
+2. Codex appears in Claude's chat as a subagent, named **Codex** with the task
+   as its role, as soon as Claude hands the task off. No window is added to
+   the window bar. Open the subagent: the task is its first message, followed
+   by what Codex says and does. Claude's window shows as working for as long
+   as Codex is.
 3. When Codex finishes, Claude gets its final message: in the tool's result if
-   Claude chose to wait, otherwise as a new `[MonkeySSH: …]` message in
-   Claude's chat. Send Claude something while Codex is still working and
-   confirm the result message waits its turn behind it.
+   Claude chose to wait, otherwise as a folded **Codex finished** entry in
+   Claude's chat, after which Claude answers. Send Claude something while
+   Codex is still working and confirm the result waits its turn behind it.
 4. Hand off a longer task, then close the app (or turn on airplane mode) before
    Codex finishes. Reopen it a few minutes later: Codex has finished, Claude
-   has received the result and answered it, and both chats show the whole
-   exchange. Notifications for the finished turns arrive meanwhile if they are
-   on.
+   has received the result and answered it, and the chat shows the whole
+   exchange, with the Codex subagent and its transcript where Claude handed
+   the task off. One notification says Claude finished, after it answered the
+   result, if notifications are on.
 5. With YOLO mode off for the host, hand off a task that needs a command.
-   Codex asks for permission in its own chat, and Claude, asked how the task
-   is going, says it is waiting for you. With YOLO mode on, both chats run
-   without asking, also while the app is closed.
+   Codex's permission request appears in Claude's chat, the subagent shows
+   **Needs input**, and Claude, asked how the task is going, says it is
+   waiting for you. Approve it and Codex carries on. With YOLO mode on, both
+   agents run without asking, also while the app is closed.
 6. Ask Claude to follow up with Codex ("ask it to also check the tests"). The
-   same Codex chat gets the message and keeps its context.
-7. While Codex works on a task, press Stop in Claude's chat. Codex stops too,
-   and no result message arrives afterwards.
+   same subagent takes the message and keeps its context.
+7. While Codex works on a task, press Stop on the Codex subagent. Codex stops
+   and Claude is told the task was stopped. Hand off again and press Stop in
+   Claude's chat instead: Codex stops too, and no result arrives afterwards.
 8. Ask Claude to hand a task to an agent that is not installed. It is told
-   which agents are available and no window opens.
-9. Ask the Codex chat that was opened by a handoff to hand a task to another
-   agent. It has no handoff tools.
+   which agents are available and no subagent appears.
+9. Close Claude's chat while Codex works. Codex's process ends with it
+   (`monkeymux acp list` on the host no longer lists it).
 10. Turn the setting off and ask Claude, in the same chat, to hand off again.
     It is told handoff is turned off.
 
