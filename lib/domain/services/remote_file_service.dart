@@ -685,16 +685,24 @@ class RemoteFileService {
     cancelToken?.throwIfCancelled();
   }
 
-  /// Largest single SFTP write issued by [uploadStream].
+  /// Largest single SFTP write slice issued by [uploadStream].
   ///
   /// Source chunks larger than this are split so the progress callback keeps
   /// ticking during a one-chunk upload such as a pasted clipboard image.
   static const uploadChunkBytes = 1024 * 1024;
 
+  /// Maximum bytes kept simultaneously in flight across pipelined SFTP writes.
+  /// Matches the 2 MiB SSH channel window (~64 × 32 KiB SFTP write packets).
+  static const _maxInFlightUploadBytes = 2 * 1024 * 1024;
+
+  /// Maximum concurrent chunk write requests kept in flight.
+  static const _maxInFlightUploadChunks = 32;
+
   /// Uploads a stream into a remote file path.
   ///
-  /// [onProgress] receives the cumulative bytes written after each SFTP write
-  /// and is awaited before the next write, mirroring [downloadFile].
+  /// Keeps up to 2 MiB of SFTP writes continuously pipelined across stream
+  /// chunks while reporting cumulative acknowledged bytes to [onProgress] in
+  /// offset order.
   Future<void> uploadStream({
     required SftpClient sftp,
     required String remotePath,
@@ -721,22 +729,7 @@ class RemoteFileService {
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   ) async {
     try {
-      // dartssh2's stream writer does not forward source-stream or async
-      // chunk-write failures to .done. Own both futures here instead.
-      var offset = 0;
-      await for (final chunk in _normalizeByteStream(stream)) {
-        var chunkOffset = 0;
-        do {
-          final end = min(chunkOffset + uploadChunkBytes, chunk.length);
-          final slice = chunkOffset == 0 && end == chunk.length
-              ? chunk
-              : Uint8List.sublistView(chunk, chunkOffset, end);
-          await remoteFile.writeBytes(slice, offset: offset);
-          offset += slice.length;
-          chunkOffset = end;
-          await onProgress?.call(offset);
-        } while (chunkOffset < chunk.length);
-      }
+      await _writePipelined(remoteFile, stream, onProgress);
     } on Object catch (error, stackTrace) {
       try {
         await remoteFile.close();
@@ -751,6 +744,163 @@ class RemoteFileService {
       Error.throwWithStackTrace(error, stackTrace);
     }
     await remoteFile.close();
+  }
+
+  Future<void> _writePipelined(
+    SftpFile remoteFile,
+    Stream<List<int>> stream,
+    FutureOr<void> Function(int uploadedBytes)? onProgress,
+  ) async {
+    final normalized = _normalizeByteStream(stream);
+    final pendingSlices = <({int offset, Uint8List bytes})>[];
+    final completedBytesBySeq = <int, int>{};
+    final done = Completer<void>();
+
+    var nextOffset = 0;
+    var nextSeq = 0;
+    var nextProgressSeq = 0;
+    var inFlightCount = 0;
+    var inFlightBytes = 0;
+    var streamDone = false;
+    var stopped = false;
+    var subscriptionPaused = false;
+    var finalizing = false;
+    Object? firstError;
+    StackTrace? firstStackTrace;
+    var progressChain = Future<void>.value();
+    Future<void>? cancelFuture;
+    late final StreamSubscription<Uint8List> subscription;
+
+    void syncSubscription() {
+      final shouldPause =
+          stopped ||
+          pendingSlices.isNotEmpty ||
+          inFlightCount >= _maxInFlightUploadChunks ||
+          inFlightBytes >= _maxInFlightUploadBytes;
+      if (shouldPause == subscriptionPaused) return;
+      subscriptionPaused = shouldPause;
+      if (shouldPause) {
+        subscription.pause();
+      } else {
+        subscription.resume();
+      }
+    }
+
+    void maybeFinish() {
+      if (finalizing || done.isCompleted) return;
+      if (!stopped && (!streamDone || pendingSlices.isNotEmpty)) return;
+      if (inFlightCount > 0) return;
+      finalizing = true;
+      unawaited(
+        Future<void>(() async {
+          await progressChain;
+          if (cancelFuture != null) {
+            await cancelFuture;
+          }
+          if (done.isCompleted) return;
+          if (firstError != null) {
+            done.completeError(firstError!, firstStackTrace);
+          } else {
+            done.complete();
+          }
+        }),
+      );
+    }
+
+    void recordError(Object error, StackTrace stackTrace) {
+      firstError ??= error;
+      firstStackTrace ??= stackTrace;
+      if (!stopped) {
+        stopped = true;
+        pendingSlices.clear();
+        syncSubscription();
+        cancelFuture ??= subscription.cancel().then<void>(
+          (_) {},
+          onError: (Object cancelError, StackTrace cancelStackTrace) {
+            firstError ??= cancelError;
+            firstStackTrace ??= cancelStackTrace;
+          },
+        );
+      }
+      maybeFinish();
+    }
+
+    void drainProgress() {
+      while (!stopped && completedBytesBySeq.containsKey(nextProgressSeq)) {
+        final acked = completedBytesBySeq.remove(nextProgressSeq++)!;
+        if (onProgress != null) {
+          progressChain = progressChain
+              .then((_) async {
+                if (stopped) return;
+                await onProgress(acked);
+              })
+              .catchError(recordError);
+        }
+      }
+    }
+
+    void dispatchPending() {
+      while (!stopped &&
+          pendingSlices.isNotEmpty &&
+          inFlightCount < _maxInFlightUploadChunks &&
+          (inFlightCount == 0 || inFlightBytes < _maxInFlightUploadBytes)) {
+        final slice = pendingSlices.removeAt(0);
+        final seq = nextSeq++;
+        final byteCount = slice.bytes.length;
+        final endOffset = slice.offset + byteCount;
+        inFlightCount += 1;
+        inFlightBytes += byteCount;
+        syncSubscription();
+
+        Future<void>.sync(
+          () => remoteFile.writeBytes(slice.bytes, offset: slice.offset),
+        ).then<void>(
+          (_) {
+            inFlightCount -= 1;
+            inFlightBytes -= byteCount;
+            if (!stopped) {
+              completedBytesBySeq[seq] = endOffset;
+              drainProgress();
+              dispatchPending();
+            }
+            syncSubscription();
+            maybeFinish();
+          },
+          onError: (Object error, StackTrace stackTrace) {
+            inFlightCount -= 1;
+            inFlightBytes -= byteCount;
+            recordError(error, stackTrace);
+          },
+        );
+      }
+      syncSubscription();
+      maybeFinish();
+    }
+
+    subscription = normalized.listen(
+      (chunk) {
+        if (stopped) return;
+        var chunkOffset = 0;
+        do {
+          final end = min(chunkOffset + uploadChunkBytes, chunk.length);
+          final slice = chunkOffset == 0 && end == chunk.length
+              ? chunk
+              : Uint8List.sublistView(chunk, chunkOffset, end);
+          pendingSlices.add((offset: nextOffset, bytes: slice));
+          nextOffset += slice.length;
+          chunkOffset = end;
+        } while (chunkOffset < chunk.length);
+        dispatchPending();
+      },
+      onError: recordError,
+      onDone: () {
+        streamDone = true;
+        maybeFinish();
+      },
+      cancelOnError: true,
+    );
+
+    await done.future;
   }
 
   /// Replaces the contents of [remotePath] without truncating it first.

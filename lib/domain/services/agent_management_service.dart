@@ -2007,11 +2007,11 @@ class AgentManagementService {
 
       final stdout = exec.stdout
           .cast<List<int>>()
-          .transform(utf8.decoder)
+          .transform(const Utf8Decoder(allowMalformed: true))
           .forEach(add);
       final stderr = exec.stderr
           .cast<List<int>>()
-          .transform(utf8.decoder)
+          .transform(const Utf8Decoder(allowMalformed: true))
           .forEach(add);
       if (input != null) exec.stdin.add(input);
       final completion = Future.wait<void>([

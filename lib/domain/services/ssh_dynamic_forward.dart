@@ -152,6 +152,7 @@ extension _SshSessionDynamicForward on SshSession {
     _ActiveTunnel tunnel,
     Future<void> stopped,
   ) async {
+    _enableTcpNoDelayBestEffort(socket);
     final Socks5ConnectRequest request;
     try {
       request = await readSocks5ConnectRequest(

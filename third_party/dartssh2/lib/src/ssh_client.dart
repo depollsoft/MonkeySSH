@@ -156,6 +156,35 @@ typedef _SessionRequestOutcome = ({
 });
 
 class SSHClient {
+  static final _liveClients = Expando<SSHClient>('SSHClient.live');
+  static final _unpipelinedDepth = Expando<int>('SSHClient.unpipelinedDepth');
+
+  /// Runs [action] with channel-request pipelining temporarily disabled on
+  /// [client], so a refused optional request (such as `env` when probing
+  /// `AcceptEnv`) still throws [SSHChannelRequestError] instead of continuing.
+  /// Safe to call with mock/fake [SSHClient] implementations.
+  static Future<T> withoutChannelRequestPipelining<T>(
+    SSHClient client,
+    Future<T> Function() action,
+  ) async {
+    final depth = _unpipelinedDepth[client] ?? 0;
+    _unpipelinedDepth[client] = depth + 1;
+    try {
+      return await action();
+    } finally {
+      final next = (_unpipelinedDepth[client] ?? 1) - 1;
+      _unpipelinedDepth[client] = next > 0 ? next : null;
+    }
+  }
+
+  /// Destroys the underlying socket of a real [SSHClient] immediately without
+  /// waiting for TCP close/flush. Safe no-op for mock/fake clients.
+  static void destroySocket(SSHClient client) {
+    final live = _liveClients[client];
+    if (live == null) return;
+    live.socket.destroy();
+  }
+
   final SSHSocket socket;
 
   /// The username to authenticate as.
@@ -232,6 +261,15 @@ class SSHClient {
   /// method. Set this to null to disable automatic keep-alive messages.
   final Duration? keepAliveInterval;
 
+  /// Maximum time to wait for a keep-alive reply (or any inbound SSH packet)
+  /// before counting the probe as missed. Set to null to disable reply
+  /// timeouts.
+  final Duration? keepAliveTimeout;
+
+  /// Number of consecutive missed keep-alive probes before the transport is
+  /// closed with [SSHSocketError].
+  final int keepAliveCountMax;
+
   /// Maximum time to wait for the SSH transport handshake to complete.
   final Duration? handshakeTimeout;
 
@@ -301,12 +339,15 @@ class SSHClient {
     this.onX11Forward,
     this.agentHandler,
     this.keepAliveInterval = const Duration(seconds: 10),
+    this.keepAliveTimeout = const Duration(seconds: 10),
+    this.keepAliveCountMax = 3,
     this.handshakeTimeout,
     this.authTimeout,
     this.disableHostkeyVerification = false,
     this.pipelineChannelRequests = false,
     String ident = 'DartSSH_2.0',
   }) : ident = _validateIdent(ident) {
+    _liveClients[this] = this;
     _transport = SSHTransport(
       socket,
       isServer: false,
@@ -410,7 +451,14 @@ class SSHClient {
   final _remoteForwards = <SSHRemoteForward>{};
 
   late final _keepAlive = keepAliveInterval != null
-      ? SSHKeepAlive(ping: ping, interval: keepAliveInterval!)
+      ? SSHKeepAlive(
+          ping: ping,
+          interval: keepAliveInterval!,
+          timeout: keepAliveTimeout,
+          maxMissed: keepAliveCountMax,
+          readInboundPacketCount: () => _transport.inboundPacketCount,
+          onTimeout: _handleKeepAliveTimeout,
+        )
       : null;
 
   SSHAuthMethod? _currentAuthMethod;
@@ -702,7 +750,9 @@ class SSHClient {
     SSHChannelController channel,
     Iterable<_SessionRequest> requests,
   ) async {
-    if (!pipelineChannelRequests) {
+    final usePipeline =
+        pipelineChannelRequests && (_unpipelinedDepth[this] ?? 0) == 0;
+    if (!usePipeline) {
       // Each request is taken from [requests] only once the one before it has
       // been answered, so nothing past a refusal is even constructed, let
       // alone sent.
@@ -772,7 +822,10 @@ class SSHClient {
     await _authenticated.future;
 
     final channelController = await _openSessionChannel();
-    channelController.sendSubsystem(subsystem);
+    if (!await channelController.sendSubsystem(subsystem)) {
+      channelController.close();
+      throw SSHChannelRequestError('Failed to start subsystem: $subsystem');
+    }
   }
 
   /// Open a new SFTP session. Returns a [SftpClient] that can be used to
@@ -781,13 +834,30 @@ class SSHClient {
     await _authenticated.future;
 
     final channelController = await _openSessionChannel();
-    channelController.sendSubsystem('sftp');
-
-    return SftpClient(
+    final subsystemReply = channelController.sendSubsystem('sftp');
+    final client = SftpClient(
       channelController.channel,
       printDebug: printDebug,
       printTrace: printTrace,
     );
+    unawaited(
+      subsystemReply.then<void>(
+        (accepted) {
+          if (!accepted) {
+            client.failWithError(
+              SSHChannelRequestError('Failed to start sftp subsystem'),
+              StackTrace.current,
+            );
+            channelController.destroy();
+          }
+        },
+        onError: (Object error, StackTrace stackTrace) {
+          client.failWithError(error, stackTrace);
+        },
+      ),
+    );
+
+    return client;
   }
 
   /// Create a new [SSHHttpClient] that can be used to make HTTP requests
@@ -1172,6 +1242,40 @@ class SSHClient {
       SSHAuthAbortError('Authentication timed out'),
       StackTrace.current,
     );
+  }
+
+  void _handleKeepAliveTimeout(Object error, StackTrace stackTrace) {
+    if (isClosed) return;
+    printDebug?.call('SSHClient._handleKeepAliveTimeout');
+    _transport.closeWithError(
+      SSHSocketError('Keepalive timed out'),
+      stackTrace,
+    );
+  }
+
+  Future<bool> _checkLiveness({
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    if (isClosed) return false;
+    final packetsBefore = _transport.inboundPacketCount;
+    final pingFuture = ping();
+    try {
+      await pingFuture.timeout(timeout);
+      return !isClosed;
+    } on TimeoutException catch (_, stackTrace) {
+      pingFuture.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+      if (isClosed) return false;
+      if (_transport.inboundPacketCount != packetsBefore) {
+        return true;
+      }
+      _transport.closeWithError(
+        SSHSocketError('Keepalive timed out'),
+        stackTrace,
+      );
+      return false;
+    } catch (_) {
+      return false;
+    }
   }
 
   void _handleUserauthFailure(Uint8List payload) {
@@ -2010,4 +2114,35 @@ class SSHRemoteForward {
 
   @override
   String toString() => '$runtimeType($host:$port)';
+}
+
+/// Liveness helpers on [SSHClient] that do not break external
+/// `implements SSHClient` mocks/fakes.
+extension SSHClientLiveness on SSHClient {
+  /// Sends a bounded keepalive probe and returns whether the peer responded
+  /// (or delivered any authenticated SSH packet) within [timeout].
+  ///
+  /// For a real [SSHClient], timing out with no inbound traffic tears down the
+  /// transport with [SSHSocketError].
+  Future<bool> checkLiveness({
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    final live = SSHClient._liveClients[this];
+    if (live != null) {
+      return live._checkLiveness(timeout: timeout);
+    }
+    try {
+      if (isClosed) return false;
+      final pingFuture = ping();
+      try {
+        await pingFuture.timeout(timeout);
+        return !isClosed;
+      } on TimeoutException {
+        pingFuture.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+        return false;
+      }
+    } catch (_) {
+      return false;
+    }
+  }
 }

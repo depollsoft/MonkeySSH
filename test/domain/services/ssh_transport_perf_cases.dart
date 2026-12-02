@@ -1,13 +1,53 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:dartssh2/src/ssh_channel.dart';
+import 'package:dartssh2/src/ssh_keepalive.dart';
 import 'package:dartssh2/src/utils/fast_aes_gcm.dart';
 import 'package:dartssh2/src/utils/openssh_chacha20_poly1305.dart';
 import 'package:dartssh2/src/utils/ssh_compression.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pointycastle/export.dart';
+
+class _SilentSshSocket implements SSHSocket {
+  final _stream = StreamController<Uint8List>();
+  // ignore: close_sinks, closed in close()/destroy()
+  final _sink = StreamController<List<int>>();
+  final _done = Completer<void>();
+  bool destroyed = false;
+  bool closed = false;
+
+  @override
+  Stream<Uint8List> get stream => _stream.stream;
+
+  @override
+  StreamSink<List<int>> get sink => _sink.sink;
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  Future<void> flush() async {}
+
+  @override
+  Future<void> close() async {
+    closed = true;
+    if (!_done.isCompleted) _done.complete();
+    await _sink.close();
+    await _stream.close();
+  }
+
+  @override
+  void destroy() {
+    destroyed = true;
+    if (!_done.isCompleted) _done.complete();
+    unawaited(_sink.close());
+    unawaited(_stream.close());
+  }
+}
 
 /// Registers tests from ssh_transport_perf_test.dart.
 void registerDomainServicesSshTransportPerfTests() {
@@ -190,6 +230,210 @@ void registerDomainServicesSshTransportPerfTests() {
           throwsA(isA<SSHPacketError>()),
         );
       });
+    });
+
+    group('SSHKeepAlive bounded timeout', () {
+      test(
+        'fires onTimeout after maxMissed consecutive unanswered pings',
+        () async {
+          var pingCalls = 0;
+          final timedOut = Completer<Object>();
+          final keepAlive = SSHKeepAlive(
+            ping: () {
+              pingCalls++;
+              return Completer<void>().future;
+            },
+            interval: const Duration(milliseconds: 15),
+            timeout: const Duration(milliseconds: 15),
+            maxMissed: 2,
+            readInboundPacketCount: () => 0,
+            onTimeout: (error, _) {
+              if (!timedOut.isCompleted) timedOut.complete(error);
+            },
+          );
+          addTearDown(keepAlive.stop);
+          keepAlive.start();
+
+          final error = await timedOut.future.timeout(
+            const Duration(seconds: 2),
+          );
+          expect(error, isA<TimeoutException>());
+          expect(pingCalls, 2);
+        },
+      );
+
+      test('skips keepalive pings while inbound packets advance', () async {
+        var pingCalls = 0;
+        var inboundPackets = 0;
+        var timedOut = false;
+        final keepAlive = SSHKeepAlive(
+          ping: () async {
+            pingCalls++;
+          },
+          interval: const Duration(milliseconds: 15),
+          timeout: const Duration(milliseconds: 15),
+          maxMissed: 2,
+          readInboundPacketCount: () => ++inboundPackets,
+          onTimeout: (_, _) => timedOut = true,
+        );
+        addTearDown(keepAlive.stop);
+        keepAlive.start();
+
+        await Future<void>.delayed(const Duration(milliseconds: 70));
+        expect(pingCalls, 0);
+        expect(timedOut, isFalse);
+      });
+
+      test(
+        'inbound traffic during a stalled ping clears the miss count',
+        () async {
+          var pingCalls = 0;
+          var inboundPackets = 0;
+          var timedOut = false;
+          final keepAlive = SSHKeepAlive(
+            ping: () {
+              pingCalls++;
+              // Simulate an unrelated authenticated packet arriving mid-probe.
+              inboundPackets++;
+              return Completer<void>().future;
+            },
+            interval: const Duration(milliseconds: 15),
+            timeout: const Duration(milliseconds: 15),
+            maxMissed: 2,
+            readInboundPacketCount: () => inboundPackets,
+            onTimeout: (_, _) => timedOut = true,
+          );
+          addTearDown(keepAlive.stop);
+          keepAlive.start();
+
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+          expect(pingCalls, greaterThanOrEqualTo(2));
+          expect(timedOut, isFalse);
+        },
+      );
+
+      test(
+        'resets missed count after a successful ping between misses',
+        () async {
+          var pingCalls = 0;
+          var timedOut = false;
+          final keepAlive = SSHKeepAlive(
+            ping: () {
+              pingCalls++;
+              // Miss #1, succeed #2, miss #3 -> never 2 consecutive misses.
+              if (pingCalls == 2) return Future<void>.value();
+              return Completer<void>().future;
+            },
+            interval: const Duration(milliseconds: 15),
+            timeout: const Duration(milliseconds: 15),
+            maxMissed: 2,
+            readInboundPacketCount: () => 0,
+            onTimeout: (_, _) => timedOut = true,
+          );
+          addTearDown(keepAlive.stop);
+          keepAlive.start();
+
+          await Future<void>.delayed(const Duration(milliseconds: 75));
+          keepAlive.stop();
+          expect(pingCalls, greaterThanOrEqualTo(2));
+          expect(timedOut, isFalse);
+        },
+      );
+    });
+
+    group('SftpClient lifecycle and SSHClient helpers', () {
+      test('SftpClient.isClosed tracks close and failWithError', () async {
+        final controller = SSHChannelController(
+          localId: 1,
+          localMaximumPacketSize: 32768,
+          localInitialWindowSize: 1 << 20,
+          remoteId: 2,
+          remoteInitialWindowSize: 1 << 20,
+          remoteMaximumPacketSize: 32768,
+          sendMessage: (_) {},
+        );
+        final sftp = SftpClient(controller.channel);
+        expect(sftp.isClosed, isFalse);
+
+        final failure = SSHChannelRequestError('sftp subsystem refused');
+        sftp
+          // ignore: invalid_use_of_internal_member
+          ..failWithError(failure, StackTrace.current)
+          // Second call must be a safe no-op.
+          // ignore: invalid_use_of_internal_member
+          ..failWithError(failure, StackTrace.current);
+
+        expect(sftp.isClosed, isTrue);
+        await expectLater(sftp.handshake, throwsA(same(failure)));
+        await expectLater(sftp.stat('/'), throwsA(same(failure)));
+      });
+
+      test(
+        'SSHClient.destroySocket destroys underlying socket immediately',
+        () {
+          final socket = _SilentSshSocket();
+          final client = SSHClient(
+            socket,
+            username: 'tester',
+            keepAliveInterval: null,
+          );
+          client.authenticated.ignore();
+          client.done.ignore();
+          expect(socket.destroyed, isFalse);
+
+          SSHClient.destroySocket(client);
+          expect(socket.destroyed, isTrue);
+        },
+      );
+
+      test(
+        'SSHClient.checkLiveness tears down unresponsive real client',
+        () async {
+          final socket = _SilentSshSocket();
+          final client = SSHClient(
+            socket,
+            username: 'tester',
+            keepAliveInterval: null,
+          );
+          client.authenticated.ignore();
+          client.done.ignore();
+
+          final alive = await client.checkLiveness(
+            timeout: const Duration(milliseconds: 25),
+          );
+          expect(alive, isFalse);
+          await expectLater(
+            client.done.timeout(const Duration(seconds: 1)),
+            throwsA(isA<SSHSocketError>()),
+          );
+          expect(client.isClosed, isTrue);
+        },
+      );
+
+      test(
+        'SSHClient.withoutChannelRequestPipelining nests and returns value',
+        () async {
+          final socket = _SilentSshSocket();
+          final client = SSHClient(
+            socket,
+            username: 'tester',
+            keepAliveInterval: null,
+            pipelineChannelRequests: true,
+          );
+          client.authenticated.ignore();
+          client.done.ignore();
+          addTearDown(() => SSHClient.destroySocket(client));
+
+          final value = await SSHClient.withoutChannelRequestPipelining(
+            client,
+            () => SSHClient.withoutChannelRequestPipelining(
+              client,
+              () async => 42,
+            ),
+          );
+          expect(value, 42);
+        },
+      );
     });
   });
 }

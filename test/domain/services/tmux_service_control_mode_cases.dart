@@ -3396,6 +3396,63 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           await service.clearCache(65);
         },
       );
+
+      test('matches control-mode %begin/%end by block id, keeps %-prefixed lines, and survives invalid UTF-8', () async {
+        final client = _MockSshClient();
+        final session = _buildSession(client, connectionId: 66);
+        const service = TmuxService();
+        final stdoutController = StreamController<Uint8List>();
+        addTearDown(stdoutController.close);
+
+        final written = <String>[];
+        final controlExec = _buildInteractiveExecSession(
+          stdoutController: stdoutController,
+          onWrite: (cmd) {
+            written.add(cmd.trim());
+            if (cmd.contains('refresh-client -B')) {
+              stdoutController.add(
+                _utf8Bytes('%begin 1700 1 1\n%end 1700 1 1\n'),
+              );
+            } else if (cmd.contains('list-windows')) {
+              // Emit invalid UTF-8 in a notification, then a command block
+              // whose payload includes spoofed %end/%error lines and %0 text.
+              stdoutController
+                ..add(Uint8List.fromList([0xFF, 0xFE, 0x0A]))
+                ..add(
+                  _utf8Bytes(
+                    '%begin 1700 2 1\n'
+                    '${_tmuxWindowLine(id: '@1', panePid: 100, title: '%end 9999 99 1')}\n'
+                    '%begin 9999 99 0\n'
+                    '%begin 9999 99 1\n'
+                    '%end 9999 99 1\n'
+                    '%error 9999 99 1\n'
+                    '%0 literal percent line\n'
+                    '${_tmuxWindowLine(id: '@2', panePid: 200, title: '%begin 8888 88 0')}\n'
+                    '%end 1700 2 1\n',
+                  ),
+                );
+            }
+          },
+        );
+        _stubExec(client, (command) {
+          if (command.contains('-CC attach-session')) {
+            return controlExec;
+          }
+          return _buildOpenExecSession(stdout: _doneMarker());
+        });
+
+        final sub = service.watchWindowChanges(session, 'main').listen((_) {});
+        addTearDown(sub.cancel);
+        await pumpEventQueue();
+
+        final windows = await service.listWindows(session, 'main');
+        expect(windows.map((w) => w.id).toList(), ['@1', '@2']);
+        expect(windows.first.paneTitle, '%end 9999 99 1');
+        expect(windows.last.paneTitle, '%begin 8888 88 0');
+
+        await sub.cancel();
+        await service.clearCache(66);
+      });
     });
   });
 }

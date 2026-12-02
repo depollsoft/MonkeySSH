@@ -36,6 +36,13 @@ const _kDownloadMaxPendingRequests = 128;
 const _kMaxPacketLength = 256 * 1024;
 
 class SftpClient {
+  static final _liveStates = Expando<TerminalState>('SftpClient.terminalState');
+
+  /// Returns whether [client] is a real [SftpClient] whose underlying channel
+  /// or session has terminated. Returns `false` for mock/fake implementations.
+  static bool isClientClosed(SftpClient client) =>
+      _liveStates[client]?.isTerminated ?? false;
+
   final SSHChannel _channel;
 
   final SSHPrintHandler? printDebug;
@@ -43,6 +50,7 @@ class SftpClient {
   final SSHPrintHandler? printTrace;
 
   SftpClient(this._channel, {this.printDebug, this.printTrace}) {
+    _liveStates[this] = _terminalState;
     _handshake.future.ignore();
     _channel.stream.listen(
       _handleData,
@@ -263,6 +271,13 @@ class SftpClient {
   Future<void> _closeClient() async {
     _closeError(SftpAbortError('SFTP client closed'));
     await _channel.close();
+  }
+
+  /// Terminates this client with [error] (e.g. when the `sftp` subsystem
+  /// request is rejected or the channel dies before the subsystem reply).
+  @internal
+  void failWithError(Object error, [StackTrace? stackTrace]) {
+    _closeError(error, stackTrace);
   }
 
   void _closeError(Object error, [StackTrace? stackTrace]) {
@@ -591,4 +606,11 @@ class SftpClient {
     printTrace?.call('<- $_channel: $packet');
     _dispatchReply(packet);
   }
+}
+
+/// Lifecycle state helpers on [SftpClient] that do not break external
+/// `implements SftpClient` mocks/fakes.
+extension SftpClientLifecycle on SftpClient {
+  /// Whether this SFTP client's channel or session has terminated.
+  bool get isClosed => SftpClient.isClientClosed(this);
 }

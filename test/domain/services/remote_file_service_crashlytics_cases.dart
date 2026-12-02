@@ -129,7 +129,7 @@ void registerRemoteFileServiceCrashlyticsTests() {
       });
     }
 
-    test('awaits writes in order and applies permissions after close', () async {
+    test('pipelines writes and waits for all before close and chmod', () async {
       final firstWrite = Completer<void>();
       final calls = <String>[];
       when(
@@ -154,7 +154,7 @@ void registerRemoteFileServiceCrashlyticsTests() {
         ]),
       );
       await Future<void>.delayed(Duration.zero);
-      expect(calls, ['0:[1, 2]']);
+      expect(calls, ['0:[1, 2]', '2:[3]']);
       firstWrite.complete();
       await upload;
       expect(calls, ['0:[1, 2]', '2:[3]', 'close', 'chmod']);

@@ -447,27 +447,100 @@ void registerRemoteFileServiceIoTests() {
         verify(() => remoteFile.close()).called(1);
       });
 
-      test('awaits the progress callback before the next write', () async {
-        final order = <String>[];
+      test(
+        'serializes progress callbacks in offset order while pipelining writes',
+        () async {
+          final progressEvents = <String>[];
+          final firstWrite = Completer<void>();
+          var writesStarted = 0;
+          when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
+              .thenAnswer((invocation) async {
+                writesStarted++;
+                if (invocation.namedArguments[#offset] == 0) {
+                  await firstWrite.future;
+                }
+              });
+
+          final upload = service.uploadStream(
+            sftp: sftp,
+            remotePath: '/remote/file',
+            stream: Stream.fromIterable([
+              [1],
+              [2],
+            ]),
+            onProgress: (uploadedBytes) async {
+              progressEvents.add('start $uploadedBytes');
+              await Future<void>.delayed(Duration.zero);
+              progressEvents.add('end $uploadedBytes');
+            },
+          );
+
+          await Future<void>.delayed(Duration.zero);
+          // Second chunk is pipelined without waiting for chunk 1 to settle.
+          expect(writesStarted, 2);
+          // Progress must not advance past the still-in-flight first chunk.
+          expect(progressEvents, isEmpty);
+
+          firstWrite.complete();
+          await upload;
+
+          expect(progressEvents, ['start 1', 'end 1', 'start 2', 'end 2']);
+        },
+      );
+
+      test('pipelines multiple 64 KiB chunks concurrently in flight', () async {
+        var inFlight = 0;
+        var maxInFlight = 0;
+        final gates = <Completer<void>>[];
         when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
-            .thenAnswer((invocation) async {
-              order.add('write ${invocation.namedArguments[#offset]}');
+            .thenAnswer((_) {
+              inFlight++;
+              if (inFlight > maxInFlight) maxInFlight = inFlight;
+              final gate = Completer<void>();
+              gates.add(gate);
+              return gate.future.whenComplete(() => inFlight--);
             });
 
-        await service.uploadStream(
+        final chunk = Uint8List(64 * 1024);
+        final upload = service.uploadStream(
+          sftp: sftp,
+          remotePath: '/remote/file',
+          stream: Stream.fromIterable(List.filled(6, chunk)),
+        );
+
+        await Future<void>.delayed(Duration.zero);
+        expect(maxInFlight, greaterThanOrEqualTo(4));
+        expect(gates.length, 6);
+
+        for (final gate in gates) {
+          gate.complete();
+        }
+        await upload;
+        verify(() => remoteFile.close()).called(1);
+      });
+
+      test('cancels pipelined upload cleanly when onProgress throws', () async {
+        final secondWrite = Completer<void>();
+        when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
+            .thenAnswer((invocation) async {
+              if (invocation.namedArguments[#offset] != 0) {
+                await secondWrite.future;
+              }
+            });
+
+        final upload = service.uploadStream(
           sftp: sftp,
           remotePath: '/remote/file',
           stream: Stream.fromIterable([
-            [1],
-            [2],
+            [1, 2],
+            [3, 4],
           ]),
-          onProgress: (uploadedBytes) async {
-            await Future<void>.delayed(Duration.zero);
-            order.add('progress $uploadedBytes');
-          },
+          onProgress: (_) => throw StateError('cancelled by user'),
         );
 
-        expect(order, ['write 0', 'progress 1', 'write 1', 'progress 2']);
+        secondWrite.complete();
+        await expectLater(upload, throwsStateError);
+        verify(() => remoteFile.close()).called(1);
       });
     });
 
