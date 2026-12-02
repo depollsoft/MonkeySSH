@@ -61,6 +61,7 @@ import '../../domain/services/agent_session_discovery_service.dart';
 import '../../domain/services/agent_worktree_service.dart';
 import '../../domain/services/app_review_demo_service.dart';
 import '../../domain/services/app_review_prompt_service.dart';
+import '../../domain/services/auth_service.dart';
 import '../../domain/services/clipboard_content_service.dart';
 import '../../domain/services/device_debug_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
@@ -94,6 +95,7 @@ import '../../domain/services/terminal_wake_lock_service.dart';
 import '../../domain/services/tmux_service.dart';
 import '../controllers/acp_chat_actions_controller.dart';
 import '../controllers/acp_open_chats.dart';
+import '../controllers/native_acp_window_preloader.dart';
 import '../controllers/system_keyboard_visibility_controller.dart';
 import '../controllers/terminal_session_controller.dart';
 import '../controllers/terminal_visibility_controller.dart';
@@ -1012,6 +1014,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   double _tmuxSidebarDragOffset = 0;
   AcpSessionKey? _activeNativeAcpSessionKey;
   String? _autoOpenedNativeAcpBridgeId;
+  NativeAcpWindowPreloader? _nativeAcpWindowPreloader;
   String? _openingNativeAcpBridgeId;
   String? _openingNativeAcpSessionId;
   int? _openingNativeAcpRequestGeneration;
@@ -8437,6 +8440,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           }
           _syncTerminalProgressFromActiveMonkeyMuxWindow(session, windows);
           _syncActiveNativeAcpMuxWindow(session, windows);
+          _preloadNativeAcpMuxWindows(session, windows);
         }
         _publishActiveMuxWindowSnapshot(session, windows);
         _syncAutomaticPortForwardProcessRoots(
@@ -8545,6 +8549,49 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         workingDirectory: active.currentPath,
         requestedSessionId: target?.acpSessionId,
       ),
+    );
+  }
+
+  /// Attaches this connection's other native windows in the background, after
+  /// the current one, so each shows its conversation as soon as it is
+  /// selected.
+  ///
+  /// Only Pro keeps more than one native chat live, and nothing attaches
+  /// while the app is locked or in the background.
+  void _preloadNativeAcpMuxWindows(
+    SshSession session,
+    List<TmuxWindow> windows,
+  ) {
+    (_nativeAcpWindowPreloader ??= NativeAcpWindowPreloader(
+      manager: ref.read(acpSessionManagerProvider),
+      canPreload: _canPreloadNativeAcpWindows,
+      autoApprovePermissions: () => _startClisInYoloMode,
+      foregroundOpen: () => _openingNativeAcpWindow,
+    )).update(
+      hostId: session.hostId,
+      connectionId: session.connectionId,
+      windows: windows,
+      fallbackWorkingDirectory:
+          _workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~',
+    );
+  }
+
+  bool _canPreloadNativeAcpWindows(int connectionId) {
+    if (!mounted ||
+        _connectionId != connectionId ||
+        _activeMuxBackend != RemoteMuxBackend.monkeyMux) {
+      return false;
+    }
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null && lifecycle != AppLifecycleState.resumed) {
+      return false;
+    }
+    if (ref.read(authStateProvider) == AuthState.locked) return false;
+    final monetization =
+        ref.read(monetizationStateProvider).asData?.value ??
+        ref.read(monetizationServiceProvider).currentState;
+    return monetization.allowsFeature(
+      MonetizationFeature.concurrentAcpSessions,
     );
   }
 
@@ -9863,6 +9910,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!mounted) {
       return;
     }
+    // A window still attaching in the background loads at full speed now
+    // that the user is looking at it, and enters recents.
+    ref.read(acpSessionManagerProvider).adoptBackgroundReconnect(key);
     if (key.hostId != widget.hostId) {
       unawaited(
         context.push<void>(
@@ -11292,6 +11342,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // A launch whose command may already be running is kept and checked,
     // never removed blind.
     _settleWorktreeLaunch(launched: true);
+    _nativeAcpWindowPreloader?.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _terminalVisibility.dispose();
     _pasteUploadProgress.dispose();
@@ -11364,6 +11415,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _stopSharedClipboardSync();
       _syncTerminalWakeLock();
     } else if (state == AppLifecycleState.resumed && _wasBackgrounded) {
+      _nativeAcpWindowPreloader?.resume();
       // Android dismisses the IME when the app loses its window. Asking it
       // to show again from the first resumed callback can be ignored while the
       // old bottom inset remains, leaving a keyboard-sized blank region. Keep
@@ -13175,9 +13227,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               .getSession(connectionId);
       if (session != null) {
         hasSession = true;
-        _syncAppThemeOverrideFromSession(session);
       }
     }
+    _endAppThemeOverridePreview();
     setState(() => _sessionThemeOverride = theme);
     DiagnosticsLogService.instance.info(
       'terminal.theme',
@@ -13249,6 +13301,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     setState(() => _sessionThemeOverride = theme);
     _lastBuildAppliedTheme = theme;
     _applyTerminalThemeToSession(theme, reason: 'theme_picker_preview');
+    _previewAppThemeOverride(theme);
   }
 
   void _restoreThemePickerPreview({
@@ -13258,6 +13311,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     setState(() => _sessionThemeOverride = previousSessionThemeOverride);
     _lastBuildAppliedTheme = previousTheme;
     _applyTerminalThemeToSession(previousTheme, reason: 'theme_picker_cancel');
+    _endAppThemeOverridePreview();
   }
 
   Future<void> _saveThemeToHost(

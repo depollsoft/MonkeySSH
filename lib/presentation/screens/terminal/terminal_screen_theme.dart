@@ -990,6 +990,32 @@ extension _TerminalScreenTheme on _TerminalScreenState {
     );
   }
 
+  /// Shows [theme] in the app chrome and the native chat, which take their
+  /// colors from the app theme instead of the terminal session.
+  void _previewAppThemeOverride(TerminalThemeData theme) {
+    final session = _connectionId == null
+        ? null
+        : _sessionsNotifier?.getSession(_connectionId!);
+    _terminalAppThemeOverrideNotifier.activeOverride = TerminalAppThemeOverride(
+      owner: _terminalAppThemeOverrideOwner,
+      lightThemeId: session?.terminalThemeLightId,
+      darkThemeId: session?.terminalThemeDarkId,
+      previewTheme: theme,
+    );
+  }
+
+  /// Drops a previewed theme, returning the app theme to the session's.
+  void _endAppThemeOverridePreview() {
+    final session = _connectionId == null
+        ? null
+        : _sessionsNotifier?.getSession(_connectionId!);
+    if (session == null) {
+      _clearAppThemeOverride();
+    } else {
+      _syncAppThemeOverrideFromSession(session);
+    }
+  }
+
   void _clearAppThemeOverride() => _terminalAppThemeOverrideNotifier
       .clearForOwner(_terminalAppThemeOverrideOwner);
 

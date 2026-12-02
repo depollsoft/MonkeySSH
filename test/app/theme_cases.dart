@@ -187,11 +187,13 @@ void registerThemeTests() {
           ]) {
             expect(fill, isNot(scheme.surfaceContainerHighest));
           }
-          if (theme.brightness == Brightness.light) {
-            expect(
-              scheme.surfaceContainerHigh,
-              isNot(theme.scaffoldBackgroundColor),
-            );
+          // The composer and the activity and unread bars sit on the page.
+          for (final fill in [
+            scheme.surfaceContainerLow,
+            scheme.surfaceContainer,
+            scheme.surfaceContainerHigh,
+          ]) {
+            expect(fill, isNot(theme.scaffoldBackgroundColor));
           }
         }
         // Dark keeps the tone it already had.
@@ -269,6 +271,30 @@ void registerThemeTests() {
 
         expect(theme.scaffoldBackgroundColor, overrideTheme.background);
         expect(theme.colorScheme.onSurface, overrideTheme.foreground);
+      });
+
+      test('builds app theme from a previewed theme that is not installed', () {
+        const terminalThemeSettings = TerminalThemeSettings(
+          lightThemeId: TerminalThemes.defaultLightThemeId,
+          darkThemeId: TerminalThemes.defaultDarkThemeId,
+        );
+        final previewTheme = TerminalThemes.tokyoNightNight.copyWith(
+          id: 'not-installed',
+          background: const Color(0xFF123456),
+        );
+
+        final theme = buildTerminalAppTheme(
+          brightness: Brightness.dark,
+          terminalThemeSettings: terminalThemeSettings,
+          terminalThemes: TerminalThemes.all,
+          terminalAppThemeOverride: TerminalAppThemeOverride(
+            owner: const Object(),
+            darkThemeId: TerminalThemes.dracula.id,
+            previewTheme: previewTheme,
+          ),
+        );
+
+        expect(theme.scaffoldBackgroundColor, previewTheme.background);
       });
 
       test('uses Flutter predictive back transitions on Android', () {

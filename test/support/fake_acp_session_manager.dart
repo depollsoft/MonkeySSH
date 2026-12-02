@@ -185,6 +185,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
   /// Whether each [reconnectSession] call asked to take the input over.
   final List<bool> reconnectTakeOvers = <bool>[];
 
+  /// The `stillWanted` check of each reconnect, in call order.
+  final List<bool Function()?> reconnectStillWanted = <bool Function()?>[];
+
   /// MCP servers returned by [loadMcpServers].
   List<AcpMcpServerConfig> mcpServers = const <AcpMcpServerConfig>[];
   final List<bool> reconnectSelectOnSuccess = <bool>[];
@@ -345,9 +348,16 @@ class FakeAcpSessionManager extends AcpSessionManager {
     stopped.add(key.value);
   }
 
+  /// Reasons passed to [detachSession], in call order.
+  final List<AcpDetachReason> detachReasons = <AcpDetachReason>[];
+
   @override
-  Future<void> detachSession(AcpSessionKey key) async {
+  Future<void> detachSession(
+    AcpSessionKey key, {
+    AcpDetachReason reason = AcpDetachReason.user,
+  }) async {
     detached.add(key.value);
+    detachReasons.add(reason);
   }
 
   @override
@@ -539,7 +549,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
     AcpSessionWorkspaceOptions? workspace,
     bool takeOver = false,
     ValueChanged<AcpSessionKey>? onSessionPublished,
+    bool Function()? stillWanted,
   }) async {
+    reconnectStillWanted.add(stillWanted);
     reconnectTakeOvers.add(takeOver);
     reconnectWorkspaces.add(workspace);
     reconnectChoosers.add(chooseAuthentication);

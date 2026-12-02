@@ -47,6 +47,18 @@ enum AcpConnectionStatus {
   closed,
 }
 
+/// Why a session is [AcpConnectionStatus.detached].
+enum AcpDetachReason {
+  /// The user detached it.
+  user,
+
+  /// The app locked.
+  authLock,
+
+  /// The SSH connection to its host ended.
+  connectionLost,
+}
+
 /// Status of the current prompt turn for a session.
 enum AcpPromptStatus {
   /// No prompt turn is in flight.
@@ -348,6 +360,7 @@ final class AcpSessionState {
     required this.lastActivityAt,
     this.title,
     this.attached = true,
+    this.detachReason,
     this.initialization,
     List<AcpAuthMethod> authMethods = const <AcpAuthMethod>[],
     this.pendingAuthentication = false,
@@ -422,6 +435,10 @@ final class AcpSessionState {
 
   /// Whether a local client is currently attached to the remote bridge.
   final bool attached;
+
+  /// Why the session was last detached locally. Cleared once it is ready
+  /// again; null for a read-only view of a chat another device holds.
+  final AcpDetachReason? detachReason;
 
   /// When the session was first created locally.
   final DateTime createdAt;
@@ -614,6 +631,8 @@ final class AcpSessionState {
     bool clearTitle = false,
     AcpConnectionStatus? status,
     bool? attached,
+    AcpDetachReason? detachReason,
+    bool clearDetachReason = false,
     DateTime? lastActivityAt,
     AcpInitializeResult? initialization,
     List<AcpAuthMethod>? authMethods,
@@ -655,6 +674,9 @@ final class AcpSessionState {
     title: clearTitle ? null : (title ?? this.title),
     status: status ?? this.status,
     attached: attached ?? this.attached,
+    detachReason: clearDetachReason
+        ? null
+        : (detachReason ?? this.detachReason),
     createdAt: createdAt,
     lastActivityAt: lastActivityAt ?? this.lastActivityAt,
     initialization: initialization ?? this.initialization,
@@ -702,6 +724,7 @@ final class AcpSessionState {
           title == other.title &&
           status == other.status &&
           attached == other.attached &&
+          detachReason == other.detachReason &&
           createdAt == other.createdAt &&
           lastActivityAt == other.lastActivityAt &&
           initialization == other.initialization &&
@@ -788,6 +811,7 @@ final class AcpSessionState {
     timeline,
     Object.hash(
       notice,
+      detachReason,
       authStatus,
       const MapEquality<String, AcpChildActivity>().hash(childStates),
       const MapEquality<String, AcpLiveTool>().hash(liveTools),

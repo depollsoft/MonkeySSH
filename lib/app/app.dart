@@ -117,11 +117,13 @@ ThemeData buildTerminalAppTheme({
       terminalAppThemeOverride?.darkThemeId ??
           terminalThemeSettings.darkThemeId,
   };
-  final terminalTheme = TerminalThemes.resolveById(
-    brightness: brightness,
-    themeId: themeId,
-    additionalThemes: terminalThemes,
-  );
+  final terminalTheme =
+      terminalAppThemeOverride?.previewTheme ??
+      TerminalThemes.resolveById(
+        brightness: brightness,
+        themeId: themeId,
+        additionalThemes: terminalThemes,
+      );
   return FluttyTheme.fromTerminalTheme(terminalTheme, brightness: brightness);
 }
 

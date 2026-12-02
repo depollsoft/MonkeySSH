@@ -57,12 +57,14 @@ final class AcpBridgeSession {
     AcpInputDelivery Function(String sessionId)? promptDelivery,
     Future<void> Function()? waitForReplay,
     bool Function()? supportsAgentHandoff,
+    void Function({required bool background})? setBackgroundIngest,
   }) : _onClose = onClose,
        _supportsAgentHandoff = supportsAgentHandoff,
        _skippedHistoricalReplay = skippedHistoricalReplay,
        _lastDeliveredSequence = lastDeliveredSequence,
        _promptDelivery = promptDelivery,
-       _waitForReplay = waitForReplay;
+       _waitForReplay = waitForReplay,
+       _setBackgroundIngest = setBackgroundIngest;
 
   /// Requests current bridge metadata over the attached transport.
   final Future<MonkeyMuxAcpBridgeMetadata> Function() readStatus;
@@ -85,6 +87,13 @@ final class AcpBridgeSession {
   /// Whether the bridge can serve the agent handoff tools to a session set
   /// up over this attachment. Known once the bridge has said hello.
   bool get supportsAgentHandoff => _supportsAgentHandoff?.call() ?? false;
+
+  final void Function({required bool background})? _setBackgroundIngest;
+
+  /// Takes in bridge output as background work, in short turns that leave
+  /// the UI most of each frame, or at full speed again.
+  void setBackgroundIngest({required bool background}) =>
+      _setBackgroundIngest?.call(background: background);
 
   /// Waits until buffered output from the current bridge attachment arrives.
   Future<void> waitForReplay() async => _waitForReplay?.call();
@@ -324,6 +333,8 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
       waitForReplay: () =>
           transport.waitForReplay(timeout: defaultRequestTimeout),
       supportsAgentHandoff: () => transport.supportsAgentHandoff,
+      setBackgroundIngest: ({required background}) =>
+          transport.backgroundIngest = background,
       onClose: client.close,
     );
   }
