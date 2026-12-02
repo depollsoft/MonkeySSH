@@ -5104,6 +5104,19 @@ class _SessionController {
     AcpHistoryLoad? historyLoad;
     final replayedTail = <AcpSessionNotification>[];
     var historyLost = false;
+    // The worker's timeline arrives before any output after the load. A
+    // worker that died took the replay with it, and the transport has
+    // failed: the load fails too, however the agent answered it.
+    Future<void> settleHistoryLoad() async {
+      await historyLoad?.finish();
+      if (historyLost) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.sshChannel,
+          'The history load worker stopped.',
+        );
+      }
+    }
+
     var loaded = false;
     try {
       // Cached initialization can finish before the SSH handshake. Its replay
@@ -5203,21 +5216,12 @@ class _SessionController {
         if (historyLoad != null) _historyLoadLateWrites = [];
       }
       final result = await loading;
-      if (historyLoad != null) {
-        // The worker's timeline arrives before any output after the load.
-        await historyLoad.finish();
-        if (historyLost) {
-          // Answered, but the replay is gone and the transport has failed.
-          throw const MonkeyMuxAcpBridgeException(
-            MonkeyMuxAcpBridgeErrorKind.sshChannel,
-            'The history load worker stopped.',
-          );
-        }
-      }
+      await settleHistoryLoad();
       loaded = true;
       return result;
     } on AcpRemoteException catch (error) {
       if (!_isAcpSessionAlreadyLoadedError(error, sessionId)) rethrow;
+      await settleHistoryLoad();
       _diagnostics.info(
         'acp.session',
         'already_loaded_reused',
@@ -5887,9 +5891,20 @@ class _SessionController {
       _rootOutputRevision++;
     }
     if (toTimeline) {
-      _historyLoadLateWrites?.add(
-        (timeline) => _applyUpdateToTimeline(notification, timeline),
-      );
+      // State-only updates never reach a timeline, and a worker stops before
+      // anything else written here, so the list stays short.
+      if (_historyLoadLateWrites case final late?
+          when late.length < _maxHistoryLoadLateWrites &&
+              switch (update) {
+                AcpContentChunkUpdate() ||
+                AcpToolCallUpdate() ||
+                AcpActivityUpdate() ||
+                AcpCursorUpdate() => true,
+                AcpPlanUpdate() => notification.sessionId != _key.acpSessionId,
+                _ => false,
+              }) {
+        late.add((timeline) => _applyUpdateToTimeline(notification, timeline));
+      }
       _applyUpdateToTimeline(
         notification,
         _loadingTimelineBuilder ?? _timelineBuilder,
@@ -5975,6 +5990,7 @@ class _SessionController {
   }
 
   static const _maxPromptSuggestions = 8;
+  static const _maxHistoryLoadLateWrites = 1024;
 
   static List<T> _bounded<T>(List<T> values, int maxLength) =>
       values.length <= maxLength

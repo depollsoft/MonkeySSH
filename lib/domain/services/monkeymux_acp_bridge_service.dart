@@ -3182,6 +3182,7 @@ final class _HistoryLoad implements AcpHistoryLoad {
     _HistoryCredit? credit,
   }) {
     if (finishing) {
+      unreadBytes += credit?.bytes ?? 0;
       held.add((
         raw: raw,
         credit: credit,
