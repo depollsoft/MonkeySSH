@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.277"
+	monkeyMuxVersion                  = "0.1.278"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -1500,6 +1500,8 @@ func main() {
 		mcpProxyCommand(os.Args[2:])
 	case handoffSubcommand:
 		handoffMcpCommand(os.Args[2:])
+	case anyAgentSubcommand:
+		anyAgentCommand(os.Args[2:])
 	case "pi-agent":
 		piAgentCommand(os.Args[2:])
 	case "agent-launch":

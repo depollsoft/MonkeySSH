@@ -297,6 +297,51 @@ reports none in flight:
 {"jsonrpc":"2.0","method":"monkeyssh/host/prompt","params":{"sessionId":"...","prompt":[{"type":"text","text":"..."}]}}
 ```
 
+### Any-agent chat
+
+A bridge started with provider id `builtin:any-agent` runs `monkeymux acp-any`
+as its provider, whatever command the client sent. That process is an ACP
+agent to the bridge and an ACP client to the real agents, so one chat can be
+answered by any of them, turn by turn. It starts the agents named in the
+client's `monkeyssh/handoff/configure` message, which the bridge passes on as
+`_monkeymux/any_agent/configure`; `session/new` waits up to 45 seconds for it.
+
+- **Models.** Clients see one select option, `any_agent_model` (category
+  `model`), with a group per agent and values `AGENT_ID/MODEL_ID`. An agent's
+  own model option, or its older `models` list, becomes its group. The other
+  options shown are those of the selected agent, and are replaced with a
+  `config_option_update` when the selection moves to another agent; older
+  session modes are shown as a select option `any_agent_mode`. Setting
+  `any_agent_model` answers at once and starts the agent, or changes its
+  model, behind the answer.
+- **Starting agents.** A new chat starts the agent picked last (stored with
+  each agent's model list in `~/.monkeyssh/state/any-agent/models.json`, or
+  under `$XDG_STATE_HOME/monkeyssh/any-agent`). Agents whose models are not
+  stored, or were stored more than a week ago, are started once to list
+  them, two at a time, and stopped two minutes later if unused. An agent
+  the user switched away from stops after 30 minutes without a turn; the
+  selected one stays. An agent that fails to start is listed as "Not
+  available" with the reason, and a prompt for it returns that reason. All
+  agents run in the provider's process group and stop with the bridge.
+- **Turns.** A prompt goes to the agent selected when it arrives and waits
+  for another agent's running turn. An agent that has not seen all of the
+  conversation gets a note ahead of the user's blocks with the messages it
+  missed, as text, newest kept first up to 64 KB, 12 KB each; a prompt that
+  opens with a slash command carries none and the next one does. When the
+  answering agent or model changes, the router first sends an
+  `agent_message_chunk` with its own `messageId` whose text is
+  `[MonkeySSH: this message is from MonkeySSH, not the user.]`, a blank line
+  and `Now answering: AGENT · MODEL`. MonkeySSH shows it as a status line.
+- **Requests.** An agent's requests (`session/request_permission`,
+  `elicitation/create`, file and terminal calls) reach the client under ids
+  `monkeymux-any-route-N` with the chat's session id, and the answers go back
+  to the agent that asked. An agent's echo of a prompt is dropped.
+- **History.** No agent holds the whole conversation, so the router stores
+  every conversation update it sent, one file per session, next to
+  `models.json`. `session/load` replays that file, for a running chat and for
+  one resumed on a new bridge. After a resume each agent starts a new session
+  of its own and is told the conversation in its first note.
+
 ### Push notifications
 
 When the app opts in, it registers each device with the `push_register`

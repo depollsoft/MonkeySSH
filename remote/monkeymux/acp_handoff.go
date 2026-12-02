@@ -465,7 +465,18 @@ func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json
 			close(state.configured)
 		}
 		state.mu.Unlock()
+		anyAgent := b.providerID == anyAgentProviderID
 		b.mu.Unlock()
+		if anyAgent && config.Enabled {
+			// An any-agent chat's provider starts the agents itself.
+			if frame, err := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  anyAgentMethodConfigure,
+				"params":  map[string]any{"agents": config.Agents},
+			}); err == nil {
+				_ = b.queueProviderInput(frame, nil)
+			}
+		}
 	}
 	if len(message.ID) > 0 && string(message.ID) != "null" {
 		result, _ := json.Marshal(map[string]bool{"accepted": accepted})

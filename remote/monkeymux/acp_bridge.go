@@ -861,6 +861,13 @@ func newAcpBridge(
 		return nil, err
 	}
 	cmd := newAcpProviderCommand(command)
+	if providerID == anyAgentProviderID {
+		// An any-agent chat's provider is MonkeyMux itself, which starts the
+		// real agents; the client's command only names the kind of chat.
+		if cmd, err = anyAgentProviderCommand(); err != nil {
+			return nil, err
+		}
+	}
 	cmd.Dir = expandedCwd
 	cmd.Env = withForwardedAgentSocket(slices.Clone(os.Environ()))
 	stdin, err := cmd.StdinPipe()
