@@ -32,20 +32,30 @@ abstract interface class MonkeyMuxAcpStream {
 /// A bridge stream that can hand its output over undecoded, for a reader
 /// that decodes it away from the UI isolate.
 abstract interface class MonkeyMuxAcpRawOutput {
-  /// While set, each control line carrying this stream's output goes to the
-  /// sink as it arrived, with the server credit it holds, instead of being
-  /// decoded into [MonkeyMuxAcpStream.output]. Lines keep their order across
-  /// a change of sink. A line is a view of the receive buffer: a sink that
-  /// keeps one copies it.
+  /// While set, this stream's output goes to the sink instead of
+  /// [MonkeyMuxAcpStream.output], in order: each control line carrying it as
+  /// it arrived (`raw`), or its decoded bytes when a line was not in the
+  /// shape that can be routed undecoded. Either comes with the server credit
+  /// it holds. Output already on its way to the stream's listener is
+  /// delivered there first. A raw line is a view of the receive buffer: a
+  /// sink that keeps one copies it.
   // ignore: avoid_setters_without_getters
-  set rawLineSink(void Function(Uint8List line, int credit)? sink);
+  set outputSink(MonkeyMuxAcpOutputSink? sink);
 
-  /// Returns the server [credit] of raw lines that were read.
-  void rawConsumed(int credit);
+  /// Returns the server [credit] of output the sink was given.
+  void sinkConsumed(int credit);
 
-  /// Decodes a raw line into [MonkeyMuxAcpStream.output] after all.
-  void deliverRawLine(Uint8List line);
+  /// The bridge output a raw control line carries, or `null` if it is not
+  /// one. Does not account for its credit.
+  Uint8List? decodeRawLine(Uint8List line);
 }
+
+/// Takes a bridge stream's output. See [MonkeyMuxAcpRawOutput.outputSink].
+typedef MonkeyMuxAcpOutputSink = void Function(
+  Uint8List bytes,
+  int credit, {
+  required bool raw,
+});
 
 const _acpStreamDataPrefix = '{"type":"acp_stream_data","data":"';
 const _acpStreamDataStreamKey = '","stream":"';
@@ -176,38 +186,40 @@ final class _MonkeyMuxAcpControlStream
     _returnCredit();
   }
 
-  void Function(Uint8List line, int credit)? _rawLineSink;
+  MonkeyMuxAcpOutputSink? _outputSink;
 
   @override
-  set rawLineSink(void Function(Uint8List line, int credit)? sink) =>
-      _rawLineSink = sink;
+  set outputSink(MonkeyMuxAcpOutputSink? sink) => _outputSink = sink;
+
+  /// The sink, once decoded output still on its way to the listener has
+  /// arrived there: what follows it must not overtake it.
+  MonkeyMuxAcpOutputSink? get _readySink =>
+      _ended || _undeliveredOutput > 0 ? null : _outputSink;
 
   bool _takeRawLine(Uint8List line, int credit) {
-    final sink = _rawLineSink;
-    // Decoded output still on its way to the listener goes first: this line
-    // is decoded behind it rather than handed over ahead of it.
-    if (sink == null || _ended || _undeliveredOutput > 0) return false;
-    sink(line, credit);
+    final sink = _readySink;
+    if (sink == null) return false;
+    sink(line, credit, raw: true);
     return true;
   }
 
   @override
-  void rawConsumed(int credit) {
+  void sinkConsumed(int credit) {
     _creditDue += credit;
     _returnCredit();
   }
 
   @override
-  void deliverRawLine(Uint8List line) {
+  Uint8List? decodeRawLine(Uint8List line) {
     final String text;
     try {
       text = utf8.decode(line);
     } on FormatException {
-      return;
+      return null;
     }
     final response = _MonkeyMuxControlResponse.tryParse(text);
-    if (response == null || response.type != 'acp_stream_data') return;
-    _deliver(response.data ?? '', response.bytes ?? 0);
+    if (response == null || response.type != 'acp_stream_data') return null;
+    return utf8.encode(response.data ?? '');
   }
 
   void _deliver(String data, int bytes) {
@@ -217,6 +229,10 @@ final class _MonkeyMuxAcpControlStream
       // Nothing for the listener to consume, so the credit is due now.
       _creditDue += bytes;
       _returnCredit();
+      return;
+    }
+    if (_readySink case final sink?) {
+      sink(output, bytes, raw: false);
       return;
     }
     _unconsumed.add(_UnconsumedAcpOutput(output.length, bytes));

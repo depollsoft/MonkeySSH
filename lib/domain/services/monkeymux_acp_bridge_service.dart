@@ -1497,6 +1497,14 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
           },
         ),
       );
+      // A channel without flow credit is bounded by pausing it instead.
+      final subscription = _stdoutSubscription;
+      if (load.unreadBytes > _wireInputPauseBytes &&
+          _wireInputPausedSubscription == null &&
+          subscription != null) {
+        subscription.pause();
+        _wireInputPausedSubscription = subscription;
+      }
       return;
     }
     _wireInputChunks.add((generation: generation, bytes: bytes, counted: true));
@@ -1729,29 +1737,50 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
   void _routeRawOutput(_HistoryLoad? load) {
     final channel = _channel;
     if (channel is! _MonkeyMuxAcpBridgeChannel) return;
-    final Object raw = channel._stream;
-    if (raw is! MonkeyMuxAcpRawOutput) return;
+    final Object stream = channel._stream;
+    if (stream is! MonkeyMuxAcpRawOutput) return;
     final generation = _generation;
-    raw.rawLineSink = load == null
+    stream.outputSink = load == null
         ? null
-        : (line, credit) {
+        : (bytes, credit, {required raw}) {
+            if (generation != _generation) return;
             if (!identical(_historyLoad, load)) {
-              raw.deliverRawLine(line);
-            } else if (generation == _generation) {
-              load.give(
-                line,
-                raw: raw,
-                credit: (bytes: credit, give: () => raw.rawConsumed(credit)),
-              );
+              // Unreachable while a load owns the sink; decode as usual.
+              final wire = raw ? stream.decodeRawLine(bytes) : bytes;
+              stream.sinkConsumed(credit);
+              if (wire != null && wire.isNotEmpty) _requeueWire(wire);
+              return;
             }
+            load.give(
+              bytes,
+              raw: raw ? stream : null,
+              credit: (bytes: credit, give: () => stream.sinkConsumed(credit)),
+            );
           };
+  }
+
+  /// Takes wire bytes whose flow credit is accounted for elsewhere.
+  void _requeueWire(Uint8List bytes) {
+    _wireInputChunks.add((
+      generation: _generation,
+      bytes: bytes,
+      counted: false,
+    ));
+    if (!_wireInputPumpActive) {
+      _wireInputPumpActive = true;
+      unawaited(_pumpWireInput());
+    }
   }
 
   void _handleHistoryBatch(_HistoryLoad load, AcpHistoryLoadBatch batch) {
     if (!identical(_historyLoad, load)) return;
     if (batch.consumed) {
       final credit = load.sent.removeFirst().credit;
-      if (credit != null) _returnHistoryCredit(load, credit);
+      if (credit != null) {
+        load.unreadBytes -= credit.bytes;
+        _returnHistoryCredit(load, credit);
+      }
+      if (load.unreadBytes <= _wireInputResumeBytes) _resumeWireInput();
     }
     if (batch.generation == load.channel) {
       for (final item in batch.items) {
@@ -1871,6 +1900,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     _historyLoad = null;
     _routeRawOutput(null);
     load.returnOwedCredit();
+    _resumeWireInput();
     final result = load.result;
     _diagnostics.debug(
       'acp.transport',
@@ -1929,15 +1959,14 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
       ];
       for (final input in unread) {
         if (input.generation != load.channel) continue;
+        // Returned in arrival order, whichever form each came in.
         final raw = input.raw;
-        if (raw != null) {
-          // Decoding the line accounts for its credit again.
-          raw.deliverRawLine(input.bytes);
-        } else {
-          input.credit?.give();
+        final wire = raw == null ? input.bytes : raw.decodeRawLine(input.bytes);
+        input.credit?.give();
+        if (wire != null && wire.isNotEmpty) {
           _wireInputChunks.add((
             generation: generation,
-            bytes: input.bytes,
+            bytes: wire,
             counted: false,
           ));
         }
@@ -3119,6 +3148,9 @@ final class _HistoryLoad implements AcpHistoryLoad {
   /// late to tell a lost channel's leftovers apart.
   int channel = 0;
 
+  /// Bytes given to the worker that it has not reported reading.
+  int unreadBytes = 0;
+
   /// Output that arrived after the worker was told to finish.
   final held = <_HistoryLoadInput>[];
 
@@ -3165,6 +3197,7 @@ final class _HistoryLoad implements AcpHistoryLoad {
       worker.addControlLine(bytes, channel);
     }
     sent.add((raw: raw, credit: credit));
+    unreadBytes += credit?.bytes ?? 0;
   }
 
   /// Drops what the lost channel had not delivered. The bridge sends it

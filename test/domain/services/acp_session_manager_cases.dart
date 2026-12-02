@@ -2399,23 +2399,45 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect((entries.last as AcpToolCallEntry).startedAt, isNotNull);
         });
 
-        test('keeps the old transcript when the worker is lost', () async {
-          final state = await load(
-            _FakeConnector(
-              serverFactory: (_, _) => _FakeAcpServer(
-                supportsResume: false,
-                replayUpdatesOnLoad: const [
-                  {
-                    'sessionUpdate': 'agent_message_chunk',
-                    'content': {'type': 'text', 'text': 'Replayed here'},
-                  },
-                ],
-              ),
-            ),
-            handedOver: null,
+        test('fails the load when the worker is lost', () async {
+          final connector =
+              _FakeConnector(
+                  serverFactory: (_, _) => _FakeAcpServer(
+                    supportsResume: false,
+                    replayUpdatesOnLoad: const [
+                      {
+                        'sessionUpdate': 'agent_message_chunk',
+                        'content': {'type': 'text', 'text': 'Replayed here'},
+                      },
+                    ],
+                  ),
+                )
+                ..availableBridges.add('replay-bridge')
+                ..beginHistoryLoad = ({
+                  required sessionId,
+                  required loadRequestId,
+                  required maxFrameBytes,
+                  required childSessionIds,
+                  required toolCallDefaults,
+                  required onTimeline,
+                }) => _FakeHistoryLoad(() => onTimeline(null, 0));
+          final loadManager = buildManagerWith(connector);
+          final launched = await loadManager.reconnectSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            bridgeId: 'replay-bridge',
+            acpSessionId: 'hist-session',
+            cwd: '/repo',
           );
           // The replay that did arrive is not shown as the whole history.
-          expect(state.timeline.entries, isEmpty);
+          expect(
+            launched,
+            isA<AcpSessionLaunchFailed>().having(
+              (failed) => failed.error.kind,
+              'kind',
+              AcpSessionErrorKind.transport,
+            ),
+          );
         });
       });
 

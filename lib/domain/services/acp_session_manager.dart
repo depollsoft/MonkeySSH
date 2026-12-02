@@ -4120,9 +4120,12 @@ class _SessionController {
         },
       );
   AcpTimelineBuilder? _loadingTimelineBuilder;
-  // MCP UI tool events that arrived while a worker isolate held the loading
-  // timeline, or `null` when none does.
-  List<McpUiToolEvent>? _historyLoadMcpUiEvents;
+  // What this isolate wrote to its own loading timeline while a worker
+  // isolate was building the real one, or `null` when none is. The worker
+  // stops before anything that writes there, so these are stragglers from
+  // before it started; they are written again to the worker's timeline when
+  // it arrives.
+  List<_TimelineWrite>? _historyLoadLateWrites;
   // The attachment whose notifications currently confirm live activity.
   _BridgeAttachment? _liveActivityAttachment;
   final Queue<AcpSessionNotification> _pendingSessionUpdates =
@@ -5179,8 +5182,8 @@ class _SessionController {
           childSessionIds: _childParents.keys.toSet(),
           toolCallDefaults: toolCallDefaults,
           onTimeline: (timeline, absorbedCount) {
-            final deferred = _historyLoadMcpUiEvents;
-            _historyLoadMcpUiEvents = null;
+            final late = _historyLoadLateWrites;
+            _historyLoadLateWrites = null;
             if (timeline == null) {
               // The worker died with the replay it had read, and the
               // transport has failed. Keep the conversation as it was.
@@ -5189,17 +5192,28 @@ class _SessionController {
             }
             if (!identical(_loadingTimelineBuilder, ownTimeline)) return;
             timeline.rebindClock(_clock);
-            for (final event in deferred ?? const <McpUiToolEvent>[]) {
-              timeline.applyMcpUiToolEvent(event, createSnapshot: false);
+            for (final write in late ?? const <_TimelineWrite>[]) {
+              write(timeline);
             }
             loadingTimeline = timeline;
             _loadingTimelineBuilder = timeline;
             if (absorbedCount > 0) _rootOutputRevision++;
           },
         );
-        if (historyLoad != null) _historyLoadMcpUiEvents = [];
+        if (historyLoad != null) _historyLoadLateWrites = [];
       }
       final result = await loading;
+      if (historyLoad != null) {
+        // The worker's timeline arrives before any output after the load.
+        await historyLoad.finish();
+        if (historyLost) {
+          // Answered, but the replay is gone and the transport has failed.
+          throw const MonkeyMuxAcpBridgeException(
+            MonkeyMuxAcpBridgeErrorKind.sshChannel,
+            'The history load worker stopped.',
+          );
+        }
+      }
       loaded = true;
       return result;
     } on AcpRemoteException catch (error) {
@@ -5212,9 +5226,9 @@ class _SessionController {
       _historyRestoreUnavailable = true;
       return null;
     } finally {
-      // The worker's timeline arrives before any output after the load.
+      // A load that failed still takes the worker's unread output back.
       if (historyLoad != null) await historyLoad.finish();
-      _historyLoadMcpUiEvents = null;
+      _historyLoadLateWrites = null;
       await _drainHistoryReplayNotifications();
       // Some live providers acknowledge load with only setup/usage. Keep
       // the conversation the bridge delivered in that case.
@@ -5320,8 +5334,9 @@ class _SessionController {
   void _onMcpUiToolEvent(McpUiToolEvent event) {
     if (_disposed || !_manager._shouldHandleMcpUiEvent(this, event)) return;
     _applyReceivedSessionUpdates();
-    // A worker holds the loading timeline: the event joins it at the handover.
-    _historyLoadMcpUiEvents?.add(event);
+    _historyLoadLateWrites?.add(
+      (timeline) => timeline.applyMcpUiToolEvent(event, createSnapshot: false),
+    );
     (_loadingTimelineBuilder ?? _timelineBuilder).applyMcpUiToolEvent(
       event,
       createSnapshot: false,
@@ -5872,6 +5887,9 @@ class _SessionController {
       _rootOutputRevision++;
     }
     if (toTimeline) {
+      _historyLoadLateWrites?.add(
+        (timeline) => _applyUpdateToTimeline(notification, timeline),
+      );
       _applyUpdateToTimeline(
         notification,
         _loadingTimelineBuilder ?? _timelineBuilder,
@@ -7567,3 +7585,5 @@ final acpSessionManagerProvider = Provider<AcpSessionManager>((ref) {
 final acpSessionManagerStateProvider = StreamProvider<AcpSessionManagerState>(
   (ref) => ref.watch(acpSessionManagerProvider).states,
 );
+
+typedef _TimelineWrite = void Function(AcpTimelineBuilder timeline);

@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import '../models/acp_json.dart';
 import '../models/acp_timeline.dart';
 import '../models/acp_updates.dart';
+import '../models/mcp_ui.dart';
 import '../models/monkeymux_acp_bridge.dart';
 
 /// A run of bridge output sequences whose updates the worker applied, both
@@ -37,7 +38,8 @@ typedef AcpHistoryLoadInput = ({
 /// that change session state (plan, usage, modes, commands, title) pass
 /// through untouched; the timeline ignores those. It stops, leaving the rest
 /// of its input unread, at the load's response and at anything whose handling
-/// depends on the controller: a new child session or a replayed pending frame.
+/// depends on the controller: a new child session, a replayed pending frame,
+/// a permission request or an MCP UI tool event.
 final class AcpHistoryAbsorber {
   /// Creates an absorber for the load of [sessionId] that [loadRequestId]
   /// started on [bridgeId].
@@ -172,8 +174,11 @@ final class AcpHistoryAbsorber {
     if (type == 'hello') _helloSeen = true;
     if (type == 'pending' &&
         data is Map &&
-        data['method'] == 'session/update') {
-      // Replayed transcript frames go to whichever timeline is loading.
+        (data['method'] == 'session/update' ||
+            data['method'] == 'session/request_permission' ||
+            data['method'] == kMcpUiToolEventMethod)) {
+      // Replayed transcript frames, and the tool call of a replayed
+      // permission request, go to whichever timeline is loading.
       stopReason = 'pending_replay';
       return false;
     }
@@ -198,7 +203,15 @@ final class AcpHistoryAbsorber {
       if (data['id'] == loadRequestId) stopReason = 'loaded';
       return true;
     }
-    if (data['method'] != 'session/update' || data.containsKey('id')) {
+    final method = data['method'];
+    if (method == 'session/request_permission' ||
+        method == kMcpUiToolEventMethod) {
+      // The controller puts a permission's tool call and an MCP UI event
+      // into the loading timeline, at this point of the replay.
+      stopReason = 'timeline_event';
+      return false;
+    }
+    if (method != 'session/update' || data.containsKey('id')) {
       _pass(frame, out);
       return true;
     }

@@ -201,13 +201,30 @@ void main() {
       expect(absorber.absorbedCount, 1);
     });
 
-    test('stops before a new child session and a replayed pending frame', () {
+    test('stops before what the controller writes to the timeline itself', () {
       for (final (reason, frame) in [
         (
           'child_session',
           _frame(
             _update({'sessionUpdate': 'subagent_update', 'sessionId': 'child'}),
           ),
+        ),
+        (
+          'timeline_event',
+          _frame({
+            'jsonrpc': '2.0',
+            'id': 3,
+            'method': 'session/request_permission',
+            'params': {'sessionId': _session},
+          }),
+        ),
+        (
+          'timeline_event',
+          _frame({
+            'jsonrpc': '2.0',
+            'method': 'monkeyssh/mcp_ui/tool_event',
+            'params': <String, Object?>{},
+          }),
         ),
         (
           'pending_replay',

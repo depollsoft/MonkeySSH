@@ -3940,7 +3940,18 @@ touch "$HOME/installed"
                 (at + size).clamp(0, wire.length),
               );
               sent += utf8.encode(data).length;
-              h.controls.single.addText(serverLine(stream, data));
+              // Every third line is valid but not in the server's field
+              // order, so it is decoded here and must still keep its place.
+              h.controls.single.addText(
+                (at ~/ size) % 3 == 2
+                    ? _frame({
+                        'type': 'acp_stream_data',
+                        'stream': stream,
+                        'data': data,
+                        'bytes': utf8.encode(data).length,
+                      })
+                    : serverLine(stream, data),
+              );
             }
           }
 
