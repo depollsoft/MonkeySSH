@@ -727,9 +727,7 @@ class AcpSessionManager {
     // Attaching to a custom agent's running bridge starts no process, so it
     // needs no approval: an edited or deleted definition must not strand its
     // live sessions. The launch error applies only if a process must start.
-    final isBuiltin = acpBuiltinProviders.any(
-      (provider) => provider.id == providerId,
-    );
+    final isBuiltin = isAcpAppDefinedProviderId(providerId);
     if (launch is _LaunchError &&
         (isBuiltin || launchCommandOverride != null)) {
       return AcpSessionLaunchFailed(key, launch.error);
@@ -1666,7 +1664,7 @@ class AcpSessionManager {
       label: controller._providerLabel,
       argv: controller._launchArgv,
     );
-    if (!acpBuiltinProviders.any((p) => p.id == key.providerId)) {
+    if (!isAcpAppDefinedProviderId(key.providerId)) {
       // A custom agent restarts only with the name and command approved
       // now; if its definition changed or went away, it is just marked
       // signed in.
@@ -2824,9 +2822,7 @@ class AcpSessionManager {
       }
       // A custom agent starts again only with the command its definition
       // approves now, from a folder it allows, as a new launch would.
-      final builtin = acpBuiltinProviders.any(
-        (provider) => provider.id == launch.providerId,
-      );
+      final builtin = isAcpAppDefinedProviderId(launch.providerId);
       _setupFailures
         ..remove(value)
         ..[value] = _FailedSetup(
@@ -3399,6 +3395,13 @@ class AcpSessionManager {
     String providerId, {
     AcpLaunchCommand? launchCommandOverride,
   }) async {
+    if (providerId == kAcpAnyAgentProviderId) {
+      return _ResolvedLaunch(
+        providerId: providerId,
+        label: kAcpAnyAgentLabel,
+        argv: acpAnyAgentLaunchCommand.argv,
+      );
+    }
     final builtin = acpBuiltinProviders.firstWhereOrNull(
       (provider) => provider.id == providerId,
     );

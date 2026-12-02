@@ -201,6 +201,36 @@ MonkeyMux runs the handoff on the host, so it carries on while the app is away.
 10. Turn the setting off and ask Claude, in the same chat, to hand off again.
     It is told handoff is turned off.
 
+## Any-agent chat
+
+Needs the same setup as agent handoff: a MonkeyMux host with two agents
+installed and signed in, and **Settings → agents → Agent handoff** turned on.
+
+1. Open the new-window menu. **Any agent** is listed above **Empty terminal**;
+   with the setting off it is not. Start it. The chat opens on the model you
+   picked last in an any-agent chat, or on the first agent that starts.
+2. Open the model selector. Every installed agent is a group; the group of
+   the model in use is open and the others are one row each. A group reads
+   **Not available** with the reason when its agent is not signed in or could
+   not start. The first chat on a host starts each agent once to list its
+   models, so groups fill in over the first half minute; later chats list
+   them at once.
+3. Send a message. A line naming the agent and model appears above the
+   answer. The other selectors (effort, mode) are those of that agent.
+4. Pick a model of another agent and ask it about something only the first
+   agent was told. It knows, the line above its answer names it, and the
+   other selectors and the slash commands are now its own. Its first answer
+   takes as long as the agent takes to start.
+5. Switch back and ask the first agent what the second one said. It knows.
+6. Have one agent change a file and the other read it; both see the same
+   working directory.
+7. Close and reopen the app. The chat shows every turn with its agent line.
+   Close the chat, then reopen it from Recents: the same, and the next
+   answer still knows the conversation.
+8. With YOLO mode off, ask for a command. The permission request appears in
+   the chat whichever agent asked.
+9. Close the chat. The agents' processes end with it.
+
 ## Audio
 
 Audio attachments appear only for agents that advertise

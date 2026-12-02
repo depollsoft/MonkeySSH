@@ -585,6 +585,17 @@ AcpTimelineEntry? _mapMessage(
       );
     case d.AcpMessageRole.agent:
       final entryId = acpPresentationEntryId(entry);
+      // An any-agent chat says who answers from here on in a message of
+      // its own, which reads as a byline rather than as something said.
+      if (entry.content case [d.AcpTextContent(:final text)]) {
+        if (acpAnyAgentByline(text) case final who?) {
+          return AcpStatusEntry(
+            id: entryId,
+            parentToolCallId: entry.parentToolCallId,
+            message: who,
+          );
+        }
+      }
       final userVisibleBlocks = <d.AcpContentBlock>[
         for (final block in entry.content)
           if (_isForUser(block)) block,

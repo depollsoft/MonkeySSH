@@ -163,6 +163,20 @@ const kAcpHandoffMessageHeader =
 /// reporting ([label]), the task's name ([detail]) and what they said.
 typedef AcpHandoffMessage = ({String label, String? detail, String body});
 
+const _anyAgentByline = '$kAcpHandoffMessageHeader\n\nNow answering: ';
+
+/// Reads [text] as the line MonkeyMux writes into an any-agent chat when
+/// another agent or model starts answering, and returns who answers, such
+/// as `Codex · GPT-6`. Returns `null` for any other text.
+///
+/// The line arrives as an agent message of its own, so that it stays in
+/// place in the agents' history and reads sensibly in other clients.
+String? acpAnyAgentByline(String text) {
+  if (!text.startsWith(_anyAgentByline)) return null;
+  final who = text.substring(_anyAgentByline.length).trim();
+  return who.isEmpty || who.contains('\n') ? null : who;
+}
+
 final _handoffFinished = RegExp(
   r'^(.+?) finished handed-off task t\d+ \("(.*?)"\)\. Its final message:\n\n',
 );

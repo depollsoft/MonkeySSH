@@ -9113,7 +9113,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _NativeAcpLaunchState(
         generation: generation,
         providerId: providerId,
-        providerLabel: provider?.label ?? 'Native agent',
+        providerLabel:
+            provider?.label ??
+            (providerId == kAcpAnyAgentProviderId
+                ? kAcpAnyAgentLabel
+                : 'Native agent'),
         phase: _NativeAcpLaunchPhase.resolvingAdapter,
         resuming: resumeSessionId != null,
         startedAt: DateTime.now(),

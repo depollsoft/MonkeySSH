@@ -401,6 +401,35 @@ void registerPresentationModelsAcpTimelineMapperContentTests() {
       expect(resource.mimeType, 'text/markdown');
     });
 
+    test('an any-agent chat names who answers in a line of its own', () {
+      final entries = _map([
+        _message(AcpMessageRole.user, [
+          {'type': 'text', 'text': 'Which is faster?'},
+        ]),
+        _message(AcpMessageRole.agent, [
+          {
+            'type': 'text',
+            'text':
+                '$kAcpHandoffMessageHeader\n\n'
+                'Now answering: Codex · GPT-6',
+          },
+        ]),
+      ]);
+      expect(entries.first, isA<p.AcpUserPromptEntry>());
+      final byline = entries.last as p.AcpStatusEntry;
+      expect(byline.message, 'Codex · GPT-6');
+      expect(byline.body, isNull);
+
+      // An agent that merely quotes the header says something of its own.
+      expect(acpAnyAgentByline('$kAcpHandoffMessageHeader\n\nHello'), isNull);
+      expect(
+        acpAnyAgentByline(
+          '$kAcpHandoffMessageHeader\n\nNow answering: Codex\n\nand more',
+        ),
+        isNull,
+      );
+    });
+
     group('a message MonkeyMux wrote about handed-off tasks', () {
       p.AcpTimelineEntry mapped(String text) => _map([
         _message(AcpMessageRole.user, [

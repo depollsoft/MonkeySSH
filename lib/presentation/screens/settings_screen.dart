@@ -663,7 +663,8 @@ class _AgentsSection extends StatelessWidget {
         title: 'Agent handoff',
         subtitle:
             'Let an agent in a native chat give tasks to the other agents '
-            'on the host. Each task opens as its own chat. Experimental.',
+            'on the host, and start an “Any agent” chat that switches '
+            'between their models. Experimental.',
         setEnabled: (notifier, {required enabled}) =>
             notifier.setEnabled(enabled: enabled),
       ),

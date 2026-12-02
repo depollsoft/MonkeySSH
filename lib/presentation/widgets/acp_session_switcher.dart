@@ -128,10 +128,7 @@ String acpSwitcherEntrySubtitle(AcpSwitcherEntry entry, {DateTime? now}) {
   final session = entry.session;
   final recent = entry.recent;
   final provider =
-      session?.providerLabel ??
-      acpBuiltinProviders
-          .firstWhereOrNull((p) => p.id == recent!.providerId)
-          ?.label;
+      session?.providerLabel ?? acpAppDefinedProviderLabel(recent!.providerId);
   final activity = session?.lastActivityAt ?? recent!.lastActivityAt;
   return [
     ?provider,
