@@ -197,11 +197,13 @@ class AcpComposerController extends ChangeNotifier {
         const AcpAttachmentPreparationService(),
     AcpAttachmentUploader? Function()? uploaderBuilder,
     AcpSessionState? initialSession,
+    bool Function(String command)? onShellCommand,
   }) : _manager = manager,
        _sessionKey = sessionKey,
        _preparationService = preparationService,
        _uploaderBuilder = uploaderBuilder,
-       _session = initialSession {
+       _session = initialSession,
+       _onShellCommand = onShellCommand {
     _recomputeSlash();
   }
 
@@ -218,6 +220,7 @@ class AcpComposerController extends ChangeNotifier {
   AcpSessionState? _session;
   List<AcpAvailableCommand> _clientCommands = const <AcpAvailableCommand>[];
   void Function(AcpAvailableCommand command)? _onClientCommand;
+  bool Function(String command)? _onShellCommand;
   var _sendingPaused = false;
   var _text = '';
   var _caret = 0;
@@ -299,6 +302,19 @@ class AcpComposerController extends ChangeNotifier {
   /// Whether a slash-command picker should currently be shown.
   bool get isSlashActive => _slashQuery != null && _slashCommands.isNotEmpty;
 
+  /// Whether leading `!` shell commands are enabled on this composer.
+  bool get supportsShellCommands => _onShellCommand != null;
+
+  /// Whether the draft currently has a leading `!` to run a command directly
+  /// in an inline terminal rather than prompting the agent.
+  bool get isShellCommandMode =>
+      _onShellCommand != null && _text.startsWith('!');
+
+  /// The shell command text after the leading `!`, trimmed, or empty when not
+  /// in shell command mode or nothing follows `!`.
+  String get shellCommandText =>
+      isShellCommandMode ? _text.substring(1).trim() : '';
+
   /// Attachment safety and resource limits in effect.
   AcpAttachmentLimits get limits => _preparationService.limits;
 
@@ -337,16 +353,23 @@ class AcpComposerController extends ChangeNotifier {
 
   /// Whether the primary action can send or queue the current draft right now.
   ///
-  /// While a new session is set up, a draft is queued for when it is ready.
-  /// Attachments wait until the agent has said what content it accepts,
-  /// since that decides how they are sent.
-  bool get canSend =>
-      _sendState == _SendState.idle &&
-      hasContent &&
-      (isSessionReady ||
-          (queuesUntilReady &&
-              (_attachments.isEmpty || _session!.initialization != null))) &&
-      !_sendingPaused;
+  /// In leading `!` shell mode, a non-empty command can run directly even while
+  /// the agent is busy or still setting up. Otherwise, while a new session is
+  /// set up, a draft is queued for when it is ready; attachments wait until the
+  /// agent has said what content it accepts, since that decides how they are
+  /// sent.
+  bool get canSend {
+    if (_sendState != _SendState.idle || _sendingPaused) {
+      return false;
+    }
+    if (isShellCommandMode) {
+      return shellCommandText.isNotEmpty;
+    }
+    return hasContent &&
+        (isSessionReady ||
+            (queuesUntilReady &&
+                (_attachments.isEmpty || _session!.initialization != null)));
+  }
 
   /// Whether sending is held while the chat hands over to another session.
   bool get sendingPaused => _sendingPaused;
@@ -631,6 +654,19 @@ class AcpComposerController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Sets the handler invoked when the user runs a leading `!` shell command.
+  ///
+  /// Returning `true` clears the composer text while leaving any staged
+  /// attachments untouched for the next agent prompt.
+  void setShellCommandHandler(bool Function(String command)? onRun) {
+    final hadHandler = _onShellCommand != null;
+    _onShellCommand = onRun;
+    if (_disposed) return;
+    if (hadHandler != (onRun != null)) {
+      notifyListeners();
+    }
+  }
+
   /// Sets the commands this app runs itself, such as `/resume`.
   ///
   /// They are offered in the slash picker ahead of the agent's own commands
@@ -718,6 +754,23 @@ class AcpComposerController extends ChangeNotifier {
     }
     // Before attachments are prepared: an app-owned command never reaches
     // the agent, and its attachments stay in the draft for the next prompt.
+    if (isShellCommandMode) {
+      final command = shellCommandText;
+      final handler = _onShellCommand;
+      if (command.isEmpty || handler == null) {
+        return false;
+      }
+      if (!handler(command) || _disposed) {
+        return false;
+      }
+      _text = '';
+      _caret = 0;
+      _error = null;
+      _clearRestoredNoticeWhenEmpty();
+      _recomputeSlash();
+      notifyListeners();
+      return true;
+    }
     if (_clientCommandForDraft() case final command?) {
       _runClientCommand(command);
       return true;

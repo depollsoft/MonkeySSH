@@ -231,9 +231,10 @@ final class _ExportWriter {
         continue;
       }
       if (entry is AcpUsageEntry ||
+          entry is AcpInlineTerminalEntry ||
           (entry is AcpStatusEntry && entry.id == 'status-connection')) {
-        // Context-window usage and the live connection state describe the
-        // app at export time, not the conversation.
+        // Context-window usage, local inline terminal runs, and the live
+        // connection state describe the app rather than the agent transcript.
         continue;
       }
       if (entry is AcpThoughtEntry && !includeReasoning) {
@@ -292,6 +293,7 @@ final class _ExportWriter {
         _writePrompt(entry);
         return;
       case AcpUsageEntry():
+      case AcpInlineTerminalEntry():
         return;
       case AcpAssistantMessageEntry():
       case AcpThoughtEntry():
@@ -356,6 +358,7 @@ final class _ExportWriter {
       case AcpSubagentTranscriptEntry():
       case AcpUserPromptEntry():
       case AcpUsageEntry():
+      case AcpInlineTerminalEntry():
         break;
     }
   }

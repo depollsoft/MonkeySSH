@@ -11,6 +11,7 @@ import '../models/acp_timeline.dart';
 import 'acp_audio_player.dart';
 import 'acp_entry_actions.dart';
 import 'acp_inline_image.dart';
+import 'acp_inline_terminal.dart';
 import 'acp_markdown.dart';
 import 'acp_markdown_paths.dart';
 import 'acp_mcp_app_actions.dart';
@@ -1501,6 +1502,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             onTap: () => _toggleActivity(entry.id),
           ),
         );
+      case AcpInlineTerminalEntry():
+        return AcpInlineTerminalCard(entry: entry);
     }
   }
 

@@ -1941,6 +1941,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // The extra-keys Ctrl turns Enter into send in the native composer, the
     // way Ctrl+Enter does on a hardware keyboard.
     _nativeComposerFocusController
+      ..keyboardToolbarController = _toolbarController
       ..isSendModifierArmed = (() => _toolbarController.isCtrlActive)
       ..consumeSendModifier = _toolbarController.consumeOneShot
       // The keyboard button follows the composer's focus, which a hardware
@@ -10101,6 +10102,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       chatActions: _nativeChatActions,
       preferredFontSize: fontSize,
       preferredFontFamily: fontFamily,
+      preferredTerminalTheme: _currentTheme,
       onFontSizeCommitted: _commitNativeAgentFontSize,
       onExitEmbedded: _showTerminalViewport,
       onSessionChanged: _openNativeAcpSession,
