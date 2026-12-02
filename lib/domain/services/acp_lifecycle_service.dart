@@ -127,6 +127,9 @@ class AcpLifecycleService {
   /// can no longer see. Foreground lifecycle events never auto-reconnect an
   /// auth-detached session; the user must unlock and open it explicitly.
   Future<void> handleAuthLocked() async {
+    // Also covers a background attach the list below misses because it
+    // isn't live yet.
+    _sessionManager.setAppLocked(locked: true);
     final live = _sessionManager.state.sessions
         .where((session) => session.isLive)
         .toList(growable: false);
@@ -134,9 +137,16 @@ class AcpLifecycleService {
     // another's.
     await Future.wait([
       for (final session in live)
-        _detachSafely(session.key, reason: 'auth_locked'),
+        _detachSafely(session.key, reason: AcpDetachReason.authLock),
     ]);
   }
+
+  /// Call when the app unlocks.
+  ///
+  /// A lock detach still waiting for a session's load then does nothing, and
+  /// background attaches may run again. Sessions the lock detached stay
+  /// detached until the user opens them.
+  void handleAuthUnlocked() => _sessionManager.setAppLocked(locked: false);
 
   /// Call whenever the set of currently connected SSH hosts may have
   /// changed (for example after [SshService] active-session changes).
@@ -150,20 +160,20 @@ class AcpLifecycleService {
     await Future.wait([
       for (final session in live)
         if (!_hasActiveSshSession(session.key.hostId))
-          _detachSafely(session.key, reason: 'ssh_disconnected'),
+          _detachSafely(session.key, reason: AcpDetachReason.connectionLost),
     ]);
   }
 
   Future<bool> _detachSafely(
     AcpSessionKey key, {
-    required String reason,
+    required AcpDetachReason reason,
   }) async {
     try {
-      await _sessionManager.detachSession(key);
+      await _sessionManager.detachSession(key, reason: reason);
       _diagnostics.info(
         'acp.lifecycle',
         'auto_detached',
-        fields: {'hostId': key.hostId, 'reason': reason},
+        fields: {'hostId': key.hostId, 'reason': _diagnosticsReason(reason)},
       );
       return true;
     } on Object catch (error) {
@@ -172,13 +182,19 @@ class AcpLifecycleService {
         'auto_detach_failed',
         fields: {
           'hostId': key.hostId,
-          'reason': reason,
+          'reason': _diagnosticsReason(reason),
           'errorType': error.runtimeType,
         },
       );
       return false;
     }
   }
+
+  static String _diagnosticsReason(AcpDetachReason reason) => switch (reason) {
+    AcpDetachReason.authLock => 'auth_locked',
+    AcpDetachReason.connectionLost => 'ssh_disconnected',
+    AcpDetachReason.user => 'user',
+  };
 
   void _onManagerStateChanged(AcpSessionManagerState state) {
     final currentKeyValues = <String>{};
@@ -421,7 +437,7 @@ final acpSshConnectivityWatcherProvider = Provider<void>((ref) {
 });
 
 /// Reacts to auth-state transitions into `locked` by detaching every live
-/// ACP session locally.
+/// ACP session locally, and tells the lifecycle when the app unlocks.
 ///
 /// Kept as its own provider for the same reason as
 /// [acpSshConnectivityWatcherProvider].
@@ -430,6 +446,8 @@ final acpAuthLockWatcherProvider = Provider<void>((ref) {
   ref.listen<AuthState>(authStateProvider, (previous, next) {
     if (next == AuthState.locked && previous != AuthState.locked) {
       unawaited(service.handleAuthLocked());
+    } else if (previous == AuthState.locked && next != AuthState.locked) {
+      service.handleAuthUnlocked();
     }
   });
 });

@@ -82,6 +82,26 @@ final class AcpSessionLaunchBlocked extends AcpSessionLaunchResult {
   final AcpConcurrencyRequiresChoice decision;
 }
 
+/// The error of a background reconnect that was not wanted when its turn
+/// came: the app was locked, or `stillWanted` on
+/// [AcpSessionManager.reconnectSession] said no.
+///
+/// Retrying later is safe.
+const acpBackgroundReconnectDeferred = AcpSessionError(
+  kind: AcpSessionErrorKind.cancelled,
+  message: 'The background attach was put off.',
+  retryable: true,
+);
+
+/// The error of a background reconnect of a session the user or the app lock
+/// detached, including one the lock detached as its load ended.
+///
+/// It should not be retried: the user opens the window when they want it.
+const acpBackgroundReconnectCancelled = AcpSessionError(
+  kind: AcpSessionErrorKind.cancelled,
+  message: 'The background attach was cancelled.',
+);
+
 /// The requested launch failed with a safe, categorized error.
 @immutable
 final class AcpSessionLaunchFailed extends AcpSessionLaunchResult {
@@ -255,6 +275,12 @@ class AcpSessionManager {
   // bridges waits for it before entering the queue; nothing else does.
   final Map<String, Set<Future<void>>> _bridgeWork =
       <String, Set<Future<void>>>{};
+
+  // Background reconnects from their call until they return.
+  final Set<_BackgroundAttach> _backgroundAttaches = <_BackgroundAttach>{};
+
+  // Whether the app is locked; see [setAppLocked].
+  var _appLocked = false;
 
   // Setups of sessions already open in a chat that failed, by the key the
   // chat showed, with what starting them again needs. Bounded: recent only.
@@ -549,6 +575,17 @@ class AcpSessionManager {
   /// Without an explicit [workspace], the session re-sends the MCP servers
   /// and additional directories it was last opened with (from its tracked
   /// controller or recent-session record), falling back to the defaults.
+  ///
+  /// A background preload loads the window's history on a transport of its
+  /// own at a pace that leaves the UI room, until anything else waits for
+  /// that bridge, such as the user opening the window or a detach, stop or
+  /// close of it; see [adoptBackgroundReconnect]. Its session enters recents
+  /// only once the user opens it. It never reattaches a session the user or
+  /// the app lock detached ([acpBackgroundReconnectCancelled]), and never
+  /// starts a bridge for a window whose bridge has gone. Just before
+  /// attaching it returns [acpBackgroundReconnectDeferred] instead if the app
+  /// is locked or [stillWanted], when given, says no. See [setAppLocked] for
+  /// a lock that comes while it loads.
   Future<AcpSessionLaunchResult> reconnectSession({
     required int hostId,
     required String providerId,
@@ -566,6 +603,59 @@ class AcpSessionManager {
     AcpSessionWorkspaceOptions? workspace,
     bool takeOver = false,
     ValueChanged<AcpSessionKey>? onSessionPublished,
+    bool Function()? stillWanted,
+  }) {
+    final background = selectOnSuccess
+        ? null
+        : _BackgroundAttach(
+            AcpBridgeKey(host: AcpHostKey(hostId), bridgeId: bridgeId),
+          );
+    if (background != null) _backgroundAttaches.add(background);
+    final result = _reconnectSession(
+      hostId: hostId,
+      providerId: providerId,
+      bridgeId: bridgeId,
+      acpSessionId: acpSessionId,
+      cwd: cwd,
+      confirmInstall: confirmInstall,
+      chooseAuthentication: chooseAuthentication,
+      launchCommandOverride: launchCommandOverride,
+      providerLabelOverride: providerLabelOverride,
+      autoApprovePermissions: autoApprovePermissions,
+      selectOnSuccess: selectOnSuccess,
+      knownRemoteBridge: knownRemoteBridge,
+      replace: replace,
+      workspace: workspace,
+      takeOver: takeOver,
+      onSessionPublished: onSessionPublished,
+      background: background,
+      stillWanted: stillWanted,
+    );
+    if (background == null) return result;
+    return result.whenComplete(() => _backgroundAttaches.remove(background));
+  }
+
+  /// Body of [reconnectSession]. A [background] preload is one that does not
+  /// select its session.
+  Future<AcpSessionLaunchResult> _reconnectSession({
+    required int hostId,
+    required String providerId,
+    required String bridgeId,
+    required String acpSessionId,
+    required String cwd,
+    required MonkeyMuxInstallConfirmation? confirmInstall,
+    required AcpAuthenticationChooser? chooseAuthentication,
+    required AcpLaunchCommand? launchCommandOverride,
+    required String? providerLabelOverride,
+    required bool autoApprovePermissions,
+    required bool selectOnSuccess,
+    required MonkeyMuxAcpBridgeMetadata? knownRemoteBridge,
+    required List<AcpSessionKey> replace,
+    required AcpSessionWorkspaceOptions? workspace,
+    required bool takeOver,
+    required ValueChanged<AcpSessionKey>? onSessionPublished,
+    required _BackgroundAttach? background,
+    required bool Function()? stillWanted,
   }) async {
     if (_disposed) throw const AcpConnectionClosedException();
     if (selectOnSuccess) _telemetry.featureOpened();
@@ -589,7 +679,7 @@ class AcpSessionManager {
           return _Done(AcpSessionLaunchStarted(key));
         }
         return _Continue(
-          reconnectSession(
+          _reconnectSession(
             hostId: hostId,
             providerId: providerId,
             bridgeId: bridgeId,
@@ -606,6 +696,8 @@ class AcpSessionManager {
             workspace: workspace,
             takeOver: takeOver,
             onSessionPublished: onSessionPublished,
+            background: background,
+            stillWanted: stillWanted,
           ),
         );
       });
@@ -726,7 +818,7 @@ class AcpSessionManager {
         if (selectOnSuccess) _select(key.value);
         return _Done(AcpSessionLaunchStarted(key));
       }
-      Future<AcpSessionLaunchResult> again() => reconnectSession(
+      Future<AcpSessionLaunchResult> again() => _reconnectSession(
         hostId: hostId,
         providerId: providerId,
         bridgeId: bridgeId,
@@ -738,12 +830,36 @@ class AcpSessionManager {
         providerLabelOverride: providerLabelOverride,
         autoApprovePermissions: autoApprovePermissions,
         selectOnSuccess: selectOnSuccess,
+        knownRemoteBridge: null,
+        replace: const <AcpSessionKey>[],
         workspace: workspace,
         takeOver: takeOver,
         onSessionPublished: onSessionPublished,
+        background: background,
+        stillWanted: stillWanted,
       );
       // What was looked up about the bridge may be stale now.
       if (_bridgeEpoch(key.bridge) != epoch) return _Continue(again());
+
+      if (background != null) {
+        // Never undo a detach the user or the lock asked for, even one that
+        // ran while this waited, or attach a window the user is closing.
+        final reason = existing?.state.detachReason;
+        if (_closedWindowBridges.contains(key.bridge.value) ||
+            (existing?.state.status == AcpConnectionStatus.detached &&
+                reason != null &&
+                reason != AcpDetachReason.connectionLost)) {
+          return _Done(
+            AcpSessionLaunchFailed(key, acpBackgroundReconnectCancelled),
+          );
+        }
+        // Nothing attaches behind the app lock.
+        if (_appLocked || !(stillWanted?.call() ?? true)) {
+          return _Done(
+            AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred),
+          );
+        }
+      }
 
       final decision = _evaluate(key.value);
       if (_blockedByStartingLaunch(decision)) {
@@ -840,6 +956,14 @@ class AcpSessionManager {
             ? null
             : _reserveSlot();
         _notifyPublished(onSessionPublished, key);
+        // Like staying detached, a background reattach leaves recents alone
+        // until the user opens the session again; one they are looking at
+        // counts as open.
+        if (background != null &&
+            !background.adopted &&
+            _selectedKeyValue != key.value) {
+          existing.openedByUser = false;
+        }
         final pending = () async {
           // Re-send this workspace on the reattached session's load/resume.
           existing
@@ -849,6 +973,7 @@ class AcpSessionManager {
             await existing.reconnect(
               remoteBridge: liveBridge,
               chooseAuthentication: chooseAuthentication,
+              background: background,
             );
           } on AcpConnectionClosedException catch (error) {
             return AcpSessionLaunchFailed(key, _mapBridgeError(error));
@@ -867,6 +992,12 @@ class AcpSessionManager {
             // deferred.
             existing._commitPublishedState();
           }
+          if (background != null && _appLocked && !existing.isHeldElsewhere) {
+            // The app locked while this reattached, perhaps before the
+            // lock saw it live: it stays detached like the others.
+            await existing.detach(AcpDetachReason.authLock);
+            return AcpSessionLaunchFailed(key, acpBackgroundReconnectCancelled);
+          }
           // A session selected while this one reattached stays selected.
           if (selectOnSuccess &&
               (_selectedKeyValue == selectedBefore ||
@@ -876,7 +1007,9 @@ class AcpSessionManager {
             _emit();
           }
           if (!existing.isHeldElsewhere) _resolveSetupFailure(key.value);
-          if (selectOnSuccess && !existing.isHeldElsewhere) {
+          if ((selectOnSuccess || (background?.adopted ?? false)) &&
+              !existing.isHeldElsewhere) {
+            existing.openedByUser = true;
             await _recordRecent(existing.state);
           }
           return AcpSessionLaunchStarted(key);
@@ -906,6 +1039,7 @@ class AcpSessionManager {
           takeOver: takeOver,
           replacing: heldElsewhere ? existing : null,
           onSessionPublished: onSessionPublished,
+          background: background,
         ),
       );
     });
@@ -969,7 +1103,45 @@ class AcpSessionManager {
     _select(key.value);
     // A new session still being set up has no id to come back to.
     if (key.acpSessionId.isEmpty) return;
+    await _adoptBackgroundReconnect(key);
     await _recentSessions.setLastSelected(key);
+  }
+
+  /// Treats [key]'s window as opened by the user: a background attach of it
+  /// loads at full speed from now on, and its session enters recents, now if
+  /// it is ready and otherwise once it is.
+  void adoptBackgroundReconnect(AcpSessionKey key) =>
+      unawaited(_adoptBackgroundReconnect(key));
+
+  Future<void> _adoptBackgroundReconnect(AcpSessionKey key) async {
+    for (final attach in _backgroundAttaches) {
+      if (attach.bridge == key.bridge) attach.adopt();
+    }
+    final controller = _controllerFor(key);
+    if (controller == null ||
+        controller.openedByUser ||
+        controller.state.status != AcpConnectionStatus.ready ||
+        controller.isHeldElsewhere) {
+      return;
+    }
+    controller.openedByUser = true;
+    await _recordRecent(controller.state);
+  }
+
+  /// Tells the manager whether the app is locked.
+  ///
+  /// While it is, no background reconnect attaches. One loading history when
+  /// the lock comes finishes at full speed, and if the app is still locked
+  /// then, detaches its session for the lock, since the lock's own detaches
+  /// cover only sessions that were live. A lock detach that waited for a load
+  /// and runs once the app is unlocked again does nothing: the user can see
+  /// that session now.
+  void setAppLocked({required bool locked}) {
+    _appLocked = locked;
+    if (!locked) return;
+    for (final attach in _backgroundAttaches) {
+      attach.hurry();
+    }
   }
 
   /// Why the setup of the session a chat showed under [key] failed, if it
@@ -1614,12 +1786,27 @@ class AcpSessionManager {
   }
 
   /// Detaches locally from [key] while leaving the remote bridge running.
-  Future<void> detachSession(AcpSessionKey key) {
+  ///
+  /// [reason] is recorded on the session; see [AcpSessionState.detachReason].
+  /// An [AcpDetachReason.authLock] detach does nothing unless the app is
+  /// locked ([setAppLocked]) when it runs.
+  Future<void> detachSession(
+    AcpSessionKey key, {
+    AcpDetachReason reason = AcpDetachReason.user,
+  }) {
     // Nothing queued is sent once a detach is asked for, even when the
     // session's setup finishes first; reopening it sends the rest.
     final held = _holdDispatch([key]);
+    final requested = _controllerFor(key) != null;
     return _runOnBridges<void>([key.bridge], () async {
-      await _requireController(key).detach();
+      // Its first attach failed while this waited: nothing is left attached.
+      if (requested && _controllerFor(key) == null) return const _Done(null);
+      final controller = _requireController(key);
+      // A lock detach that waited for a load is moot once the app unlocked.
+      if (reason == AcpDetachReason.authLock && !_appLocked) {
+        return const _Done(null);
+      }
+      await controller.detach(reason);
       return const _Done(null);
     }).whenComplete(() => _releaseDispatch(held));
   }
@@ -2408,13 +2595,15 @@ class AcpSessionManager {
     ValueChanged<AcpSessionKey>? onSessionPublished,
     _SlotReservation? reservation,
     ({String? value})? selectionBaseline,
+    _BackgroundAttach? background,
   }) async {
     final bridgeKey = AcpBridgeKey(
       host: AcpHostKey(hostId),
       bridgeId: bridgeId,
     );
+    final sharedAttachment = _liveAttachment(bridgeKey);
     final attachment =
-        _liveAttachment(bridgeKey) ??
+        sharedAttachment ??
         _BridgeAttachment(
           bridgeKey: bridgeKey,
           providerId: launch.providerId,
@@ -2451,7 +2640,17 @@ class AcpSessionManager {
       // history load as one opened on a new bridge.
       freshBridge: startedBridge || loadStoredSession,
       detachedTurnPollInterval: _detachedTurnPollInterval,
+      openedByUser: selectOnSuccess,
     ).._acquireLease(attachment);
+    // Only a transport this open made is its own to pace; a shared one
+    // carries other sessions.
+    if (background != null &&
+        sharedAttachment == null &&
+        background.pace(
+          () => controller.setBackgroundIngest(background: false),
+        )) {
+      controller.setBackgroundIngest(background: true);
+    }
 
     final selectedKeyBeforeProvisional = _selectedKeyValue;
     // What was selected when the operation began; a later choice stands.
@@ -2576,7 +2775,9 @@ class AcpSessionManager {
             AcpBridgeKey(host: AcpHostKey(hostId), bridgeId: bridgeId).value,
           ) ||
           !(startedBridge ||
-              (onSessionPublished != null && reattachedId != null))) {
+              (onSessionPublished != null && reattachedId != null) ||
+              // A background attach the user opened shows in a chat too.
+              (background?.adopted ?? false))) {
         return;
       }
       // Nothing queued during setup reached the agent: it goes back to the
@@ -2708,10 +2909,20 @@ class AcpSessionManager {
         } else {
           _emit();
         }
+        if (controller._backgroundIngest) {
+          controller.setBackgroundIngest(background: false);
+        }
+        if (background != null && _appLocked) {
+          // The app locked while this attached: it stays detached like the
+          // others.
+          await controller.detach(AcpDetachReason.authLock);
+          return AcpSessionLaunchFailed(key, acpBackgroundReconnectCancelled);
+        }
         // It has a session again: what was queued for a failed setup of it
         // runs now.
         _resolveSetupFailure(previousPublishedKey ?? key.value);
-        if (selectOnSuccess) await _recordRecent(controller.state);
+        if (background?.adopted ?? false) controller.openedByUser = true;
+        if (controller.openedByUser) await _recordRecent(controller.state);
         _diagnostics.info(
           'acp.manager',
           'session_open',
@@ -3343,6 +3554,11 @@ class AcpSessionManager {
       bridges.any(_bridgeWork.containsKey);
 
   Future<void> _awaitBridgeWork(Set<String> bridges) async {
+    // Whatever waits for a background attach wants it done, so it loads at
+    // full speed from now on.
+    for (final attach in _backgroundAttaches) {
+      if (bridges.contains(attach.bridge.value)) attach.hurry();
+    }
     final pending = [for (final bridge in bridges) ...?_bridgeWork[bridge]];
     if (pending.isNotEmpty) await Future.wait(pending);
   }
@@ -3537,6 +3753,45 @@ final class _SlotReservation {
   }
 }
 
+/// One background reconnect, from its call until it returns.
+///
+/// Its history load runs as work on its bridge like any other, so it holds up
+/// nothing else. It is paced to leave the UI room until anything waits for
+/// it ([hurry]): the user opening its window ([adopt]), another request for
+/// its bridge, or the app lock.
+final class _BackgroundAttach {
+  _BackgroundAttach(this.bridge);
+
+  /// The bridge this reconnect attaches to.
+  final AcpBridgeKey bridge;
+
+  var _adopted = false;
+  void Function()? _liftPacing;
+
+  /// Whether the user opened the window while it attached.
+  bool get adopted => _adopted;
+
+  /// Whether to pace the history load starting now. If so, [lift] ends the
+  /// pacing once anything waits for the load.
+  bool pace(void Function() lift) {
+    if (_adopted) return false;
+    _liftPacing = lift;
+    return true;
+  }
+
+  /// Lets the load in progress, if any, run at full speed.
+  void hurry() {
+    final lift = _liftPacing;
+    _liftPacing = null;
+    lift?.call();
+  }
+
+  void adopt() {
+    _adopted = true;
+    hurry();
+  }
+}
+
 /// A reference-counted attachment to one remote bridge (one writer client).
 ///
 /// Multiple sessions (for example, an original and its fork) can share a single
@@ -3653,6 +3908,10 @@ class _BridgeAttachment {
     _refCount = 0;
     await _close(permanent: true);
   }
+
+  /// Takes in this attachment's output as background work, or at full speed.
+  void setBackgroundIngest({required bool background}) =>
+      _session.setBackgroundIngest(background: background);
 
   Future<void> _close({required bool permanent}) =>
       _closeFuture ??= _performClose(permanent: permanent);
@@ -3784,6 +4043,12 @@ const _maxSessionListEntries = 200;
 const _sessionUpdateTurnMaxCount = 16;
 const _sessionUpdateTurnTimeBudget = Duration(milliseconds: 4);
 
+/// Work per turn while a background attach applies its history.
+const _backgroundSessionUpdateTurnTimeBudget = Duration(milliseconds: 2);
+
+/// Pause after each background turn, leaving most of each frame to the UI.
+const _backgroundSessionUpdatePause = Duration(milliseconds: 8);
+
 /// Owns the normalized state and streaming lifecycle for one ACP session.
 class _SessionController {
   _SessionController({
@@ -3798,6 +4063,7 @@ class _SessionController {
     required bool autoApprovePermissions,
     required bool freshBridge,
     required Duration detachedTurnPollInterval,
+    this.openedByUser = true,
   }) : _manager = manager,
        _providerLabel = providerLabel,
        _launchArgv = List<String>.unmodifiable(launchArgv),
@@ -3890,6 +4156,21 @@ class _SessionController {
   AcpSessionState? _publishedState;
   late AcpSessionKey _key;
   var _holdsAttachment = false;
+
+  /// Whether the user opened this session here. Only those are recorded as
+  /// recent; a background attach is not, until the user opens it.
+  bool openedByUser = true;
+
+  var _backgroundIngest = false;
+
+  /// Takes in and applies this session's output as background work while a
+  /// background attach loads it, or at full speed. See
+  /// [AcpBridgeSession.setBackgroundIngest].
+  void setBackgroundIngest({required bool background}) {
+    _backgroundIngest = background;
+    attachment.setBackgroundIngest(background: background);
+  }
+
   var _disposed = false;
 
   /// Current immutable working state.
@@ -5385,7 +5666,10 @@ class _SessionController {
         } while (_sessionUpdatesApplied < targetAppliedCount &&
             _pendingSessionUpdates.isNotEmpty &&
             turnCount < _sessionUpdateTurnMaxCount &&
-            turn.elapsed < _sessionUpdateTurnTimeBudget);
+            turn.elapsed <
+                (_backgroundIngest
+                    ? _backgroundSessionUpdateTurnTimeBudget
+                    : _sessionUpdateTurnTimeBudget));
         if (_sessionUpdatesApplied < targetAppliedCount) {
           if (!_historyReplayPublicationHeld &&
               !_disposed &&
@@ -5396,7 +5680,9 @@ class _SessionController {
             _manager._onControllerChanged(this);
           }
           yieldCount += 1;
-          await Future<void>.delayed(Duration.zero);
+          await Future<void>.delayed(
+            _backgroundIngest ? _backgroundSessionUpdatePause : Duration.zero,
+          );
         }
       }
       // Apply replay chronologically off-screen for protocol correctness, then
@@ -5448,6 +5734,8 @@ class _SessionController {
   }
 
   void _scheduleRecentPersistence() {
+    // A session attached in the background enters recents once opened.
+    if (!openedByUser) return;
     _recentPersistTimer?.cancel();
     _recentPersistTimer = Timer(
       const Duration(milliseconds: 500),
@@ -6353,11 +6641,46 @@ class _SessionController {
   /// no lease) is a no-op and never decrements the shared attachment's
   /// reference count a second time. A detached original therefore can never
   /// stop a bridge still used by a fork.
-  Future<void> detach() async {
-    if (!_holdsAttachment) return;
+  Future<void> detach(AcpDetachReason reason) async {
+    if (!_holdsAttachment) {
+      if (_state.remoteWriter != null) return;
+      if (_state.status == AcpConnectionStatus.failed) {
+        // A reattach that failed on its transport before this detach ran,
+        // most often because the connection was lost, ends detached for this
+        // detach's reason: a lost connection leaves it to reattach with the
+        // connection, and a user or lock detach queued first still counts.
+        final kind = _state.error?.kind;
+        if (kind == AcpSessionErrorKind.transport ||
+            kind == AcpSessionErrorKind.timeout) {
+          _update(
+            (s) => s.copyWith(
+              status: AcpConnectionStatus.detached,
+              detachReason: reason,
+              clearError: true,
+            ),
+          );
+        }
+        return;
+      }
+      // Already detached. A detach by the user or the lock replaces the
+      // reason. A lost connection only fills in a missing one, so cleanup
+      // that arrives late never makes a window the user detached look like
+      // one to reattach.
+      final current = _state.detachReason;
+      if (_state.status == AcpConnectionStatus.detached &&
+          current != reason &&
+          (reason != AcpDetachReason.connectionLost || current == null)) {
+        _update((s) => s.copyWith(detachReason: reason));
+      }
+      return;
+    }
     _stopDetachedTurnMonitor();
     _update(
-      (s) => s.copyWith(status: AcpConnectionStatus.detached, attached: false),
+      (s) => s.copyWith(
+        status: AcpConnectionStatus.detached,
+        attached: false,
+        detachReason: reason,
+      ),
     );
     await _cancelSubscriptions();
     final closed = await _releaseLease();
@@ -6374,9 +6697,13 @@ class _SessionController {
   /// cancels any stale subscriptions before resubscribing, balances the
   /// attachment lease, and surfaces failures as a typed [_LaunchException]
   /// after recording safe error state — it never throws a raw error.
+  ///
+  /// A [background] reattach paces the transport it opens; see
+  /// [_BackgroundAttach].
   Future<void> reconnect({
     required MonkeyMuxAcpBridgeMetadata remoteBridge,
     AcpAuthenticationChooser? chooseAuthentication,
+    _BackgroundAttach? background,
   }) async {
     final wasDetached = _state.status == AcpConnectionStatus.detached;
     _stopDetachedTurnMonitor();
@@ -6444,6 +6771,14 @@ class _SessionController {
       _manager._attachments[bridgeKey.value] = target;
     }
     _acquireLease(target);
+    // Only a transport this reattach opened is paced; a shared one carries
+    // sessions the user may be watching.
+    setBackgroundIngest(
+      background:
+          background != null &&
+          !identical(existing, target) &&
+          background.pace(() => setBackgroundIngest(background: false)),
+    );
 
     _update(
       (s) => s.copyWith(
@@ -6484,8 +6819,10 @@ class _SessionController {
               ? AcpPromptStatus.streaming
               : AcpPromptStatus.idle,
           clearError: true,
+          clearDetachReason: true,
         ),
       );
+      if (_backgroundIngest) setBackgroundIngest(background: false);
       if (detachedTurnRunning) {
         _startDetachedTurnMonitor();
       } else {
@@ -6493,6 +6830,7 @@ class _SessionController {
       }
       _manager._telemetry.reconnectOutcome(succeeded: true);
     } on Object catch (error) {
+      _backgroundIngest = false;
       final mapped = error is _LaunchException
           ? error.error
           : _mapClientError(error);

@@ -21,6 +21,13 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import '../../helpers/acp_test_fakes.dart';
 import '../../support/fake_acp_session_manager.dart';
 
+class _LockRecordingAcpSessionManager extends FakeAcpSessionManager {
+  final locks = <bool>[];
+
+  @override
+  void setAppLocked({required bool locked}) => locks.add(locked);
+}
+
 class _RecordingAcpNotificationService extends LocalNotificationService {
   final calls =
       <
@@ -160,6 +167,25 @@ void registerDomainServicesAcpLifecycleServiceTests() {
     });
 
     group('auth lock cleanup', () {
+      test('tells the manager when the app locks and unlocks', () async {
+        final recording = _LockRecordingAcpSessionManager();
+        final notifications = _RecordingAcpNotificationService();
+        final locking = AcpLifecycleService(
+          sessionManager: recording,
+          hasActiveSshSession: (_) => true,
+          notificationService: notifications,
+          diagnostics: const NoopDiagnosticsLogger(),
+        );
+        addTearDown(locking.dispose);
+        addTearDown(recording.dispose);
+        addTearDown(notifications.dispose);
+
+        await locking.handleAuthLocked();
+        expect(recording.locks, [true]);
+        locking.handleAuthUnlocked();
+        expect(recording.locks, [true, false]);
+      });
+
       test(
         'detaches every live session without stopping remote bridges',
         () async {
@@ -170,7 +196,9 @@ void registerDomainServicesAcpLifecycleServiceTests() {
 
           expect(
             manager.state.sessions.every(
-              (session) => session.status == AcpConnectionStatus.detached,
+              (session) =>
+                  session.status == AcpConnectionStatus.detached &&
+                  session.detachReason == AcpDetachReason.authLock,
             ),
             isTrue,
           );
@@ -220,6 +248,8 @@ void registerDomainServicesAcpLifecycleServiceTests() {
             for (final s in manager.state.sessions) s.key.hostId: s,
           };
           expect(byHost[1]!.status, AcpConnectionStatus.detached);
+          // A lost connection is the one detach a reconnect may undo.
+          expect(byHost[1]!.detachReason, AcpDetachReason.connectionLost);
           expect(byHost[2]!.status, AcpConnectionStatus.ready);
           expect(connector.stoppedBridges, isEmpty);
         },

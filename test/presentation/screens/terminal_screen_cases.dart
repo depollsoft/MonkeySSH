@@ -1095,6 +1095,14 @@ const _proMonetizationState = MonetizationState(
   debugUnlocked: false,
 );
 
+const _freeMonetizationState = MonetizationState(
+  billingAvailability: MonetizationBillingAvailability.available,
+  entitlements: MonetizationEntitlements.free(),
+  offers: [],
+  debugUnlockAvailable: false,
+  debugUnlocked: false,
+);
+
 TextEditingValue _editingValue(String text, {required int selectionOffset}) =>
     TextEditingValue(
       text: '$_deleteDetectionMarker$text',
@@ -5534,6 +5542,40 @@ void registerTerminalScreenTests({required int partIndex}) {
     }
 
     if (partIndex == 1) {
+      testWidgets(
+        'expanding the bar shows windows that changed while it was collapsed',
+        (tester) async {
+          final events = StreamController<TmuxWindowChangeEvent>.broadcast();
+          addTearDown(events.close);
+          final tmuxService = _MockTmuxService();
+          await pumpTmuxScreen(
+            tester,
+            tmuxService,
+            windowEvents: events.stream,
+          );
+          await _settle(tester);
+
+          // The collapsed bar keeps its unseen list; a rename lands meanwhile.
+          const renamed = [
+            TmuxWindow(index: 0, name: 'shell', isActive: true),
+            TmuxWindow(index: 1, name: 'renamed-agent', isActive: false),
+          ];
+          when(() => tmuxService.listWindows(session, 'work'))
+              .thenAnswer((_) async => renamed);
+          events.add(const TmuxWindowListEvent(renamed));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 50));
+
+          await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 350));
+          expect(find.textContaining('renamed-agent'), findsWidgets);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
       testWidgets('a snippet key sequence stops when the mux window changes', (
         tester,
       ) async {
@@ -12526,6 +12568,187 @@ void registerTerminalScreenTests({required int partIndex}) {
         variant: TargetPlatformVariant.only(TargetPlatform.macOS),
       );
 
+      for (final pro in [true, false]) {
+        testWidgets(
+          pro
+              ? 'attaches other native windows in the background and opens '
+                    'one without waiting'
+              : 'leaves native windows for the user without Pro',
+          (tester) async {
+            await tester.binding.setSurfaceSize(const Size(1100, 800));
+            addTearDown(() => tester.binding.setSurfaceSize(null));
+            final tmuxService = _MockTmuxService();
+            final monkeyMuxService = _MockMonkeyMuxService();
+            final windowEvents = StreamController<TmuxWindowChangeEvent>();
+            addTearDown(windowEvents.close);
+            const codexBridgeId = '0123456789abcdef0123456789abcdef';
+            const piBridgeId = 'abcdef0123456789abcdef0123456789';
+            final codexKey = fakeAcpKey(
+              hostId: host.id,
+              providerId: AcpBuiltinProviderIds.codex,
+              bridgeId: codexBridgeId,
+              acpSessionId: 'codex-session',
+            );
+            MonkeyMuxAcpBridgeMetadata bridge(
+              String id,
+              String providerId,
+              String sessionId,
+              DateTime lastActivity,
+            ) => MonkeyMuxAcpBridgeMetadata(
+              id: id,
+              providerId: providerId,
+              sessionId: sessionId,
+              cwd: '/home/dev/project',
+              provider: providerId,
+              commandHash: 'hash',
+              state: MonkeyMuxAcpProviderState.running,
+              clientCount: 0,
+              pendingRequestCount: 0,
+              inFlightTurnCount: 0,
+              lastActivity: lastActivity,
+              startedAt: DateTime(2026),
+              nextSequence: 1,
+            );
+            final acpManager = FakeAcpSessionManager(isProUnlocked: pro)
+              ..remoteBridges = [
+                bridge(
+                  piBridgeId,
+                  AcpBuiltinProviderIds.pi,
+                  'pi-session',
+                  DateTime(2026),
+                ),
+                bridge(
+                  codexBridgeId,
+                  AcpBuiltinProviderIds.codex,
+                  codexKey.acpSessionId,
+                  DateTime(2026, 2),
+                ),
+              ]
+              ..reconnectSessionResults.add(AcpSessionLaunchStarted(codexKey))
+              ..reconnectSessionState = fakeAcpSession(
+                key: codexKey,
+                providerLabel: 'Codex',
+              );
+            addTearDown(acpManager.dispose);
+            var windows = const <TmuxWindow>[
+              TmuxWindow(index: 0, id: '@1', name: 'shell', isActive: true),
+              TmuxWindow(
+                index: 2,
+                id: '@3',
+                name: 'Codex',
+                isActive: false,
+                currentPath: '/home/dev/project',
+                nativeAcpBridgeId: codexBridgeId,
+                nativeAcpProviderId: AcpBuiltinProviderIds.codex,
+              ),
+              TmuxWindow(
+                index: 3,
+                id: '@4',
+                name: 'Pi',
+                isActive: false,
+                currentPath: '/home/dev/project',
+                nativeAcpBridgeId: piBridgeId,
+                nativeAcpProviderId: AcpBuiltinProviderIds.pi,
+              ),
+            ];
+            host = _buildHost(
+              id: host.id,
+              tmuxSessionName: 'work',
+              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+            );
+            when(
+              () =>
+                  monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
+            ).thenAnswer((_) async => true);
+            when(() => monkeyMuxService.listWindows(session, 'work'))
+                .thenAnswer((_) async => windows);
+            when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+                .thenAnswer((_) => windowEvents.stream);
+            when(
+              () => monkeyMuxService.selectWindow(
+                session,
+                'work',
+                2,
+                windowId: any(named: 'windowId'),
+                extraFlags: any(named: 'extraFlags'),
+                clientImageSignatures: any(named: 'clientImageSignatures'),
+                suppressReplay: any(named: 'suppressReplay'),
+              ),
+            ).thenAnswer((_) async {
+              windows = [
+                for (final window in windows)
+                  window.copyWith(isActive: window.index == 2),
+              ];
+              for (final window in windows) {
+                windowEvents.add(TmuxWindowSnapshotEvent(window));
+              }
+            });
+            when(() => tmuxService.prefetchInstalledAgentTools(session))
+                .thenAnswer((_) async {});
+
+            await pumpScreen(
+              tester,
+              tmuxService: tmuxService,
+              monkeyMuxService: monkeyMuxService,
+              acpSessionManager: acpManager,
+              monetizationState: pro
+                  ? _proMonetizationState
+                  : _freeMonetizationState,
+            );
+            for (
+              var attempt = 0;
+              attempt < 20 && acpManager.reconnects.length < 2;
+              attempt++
+            ) {
+              await tester.pump(const Duration(milliseconds: 100));
+            }
+            if (!pro) {
+              expect(acpManager.reconnects, isEmpty);
+              return;
+            }
+
+            // The most recently active window goes first, and neither takes
+            // the screen from the shell.
+            expect(
+              [for (final call in acpManager.reconnects) call.bridgeId],
+              [codexBridgeId, piBridgeId],
+            );
+            expect(acpManager.reconnectSelectOnSuccess, [false, false]);
+            expect(
+              acpManager.reconnectKnownBridges.map((bridge) => bridge?.id),
+              [codexBridgeId, piBridgeId],
+            );
+            expect(session.activeNativeAcpSessionKey, isNull);
+            verifyNever(
+              () => monkeyMuxService.selectWindow(
+                session,
+                'work',
+                2,
+                windowId: any(named: 'windowId'),
+                extraFlags: any(named: 'extraFlags'),
+                clientImageSignatures: any(named: 'clientImageSignatures'),
+                suppressReplay: any(named: 'suppressReplay'),
+              ),
+            );
+
+            // Selecting the attached window opens it without another attach.
+            await tester.tap(
+              find.byKey(const ValueKey('tmux-sidebar-window-2')),
+            );
+            for (
+              var attempt = 0;
+              attempt < 20 && session.activeNativeAcpSessionKey == null;
+              attempt++
+            ) {
+              await tester.pump(const Duration(milliseconds: 50));
+            }
+            expect(session.activeNativeAcpSessionKey, codexKey);
+            expect(acpManager.reconnects, hasLength(2));
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+        );
+      }
+
       testWidgets(
         'recreates an expired native bridge from recents and removes its stale mux window',
         (tester) async {
@@ -12912,17 +13135,20 @@ void registerTerminalScreenTests({required int partIndex}) {
           when(() => tmuxService.prefetchInstalledAgentTools(session))
               .thenAnswer((_) async {});
 
+          // A free user stops the other chat to continue; without Pro no
+          // window attaches in the background.
           await pumpScreen(
             tester,
             tmuxService: tmuxService,
             monkeyMuxService: monkeyMuxService,
             acpSessionManager: acpManager,
+            monetizationState: _freeMonetizationState,
           );
           await tester.pump(const Duration(milliseconds: 100));
           expect(
             acpManager.reconnects,
             isEmpty,
-            reason: 'startup must not speculatively attach native bridges',
+            reason: 'free users get no background attaches',
           );
           await tester.tap(find.byKey(const ValueKey('tmux-sidebar-window-2')));
           for (

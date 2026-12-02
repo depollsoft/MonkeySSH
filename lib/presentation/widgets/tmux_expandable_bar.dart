@@ -484,6 +484,11 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
 
   late MuxWindowProjection _projection;
 
+  /// The window list kept, unseen, while the bar is collapsed. Reusing the
+  /// same widget skips rebuilding and laying out every row each time the bar
+  /// rebuilds, as it does whenever a native session changes state.
+  Widget? _hiddenWindowList;
+
   AcpSessionState? get _activeNativeAcpEntry => _nativeAcpSessions
       .where((session) => session.key == widget.activeNativeAcpSessionKey)
       .firstOrNull;
@@ -1624,7 +1629,15 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                     clipBehavior: Clip.hardEdge,
                     child: Offstage(
                       offstage: contentHeight <= 0,
-                      child: _withKeyboardNavigation(_buildWindowList(theme)),
+                      // Nothing animates unseen, such as a loading spinner
+                      // in a list kept from before the windows arrived.
+                      child: TickerMode(
+                        enabled: contentHeight > 0,
+                        child: _windowListFor(
+                          theme,
+                          hidden: contentHeight <= 0,
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -1634,6 +1647,14 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         ),
       ),
     );
+  }
+
+  Widget _windowListFor(ThemeData theme, {required bool hidden}) {
+    final list = hidden && _hiddenWindowList != null
+        ? _hiddenWindowList!
+        : _withKeyboardNavigation(_buildWindowList(theme));
+    _hiddenWindowList = hidden ? list : null;
+    return list;
   }
 
   Widget _buildSidebar(BuildContext context) {

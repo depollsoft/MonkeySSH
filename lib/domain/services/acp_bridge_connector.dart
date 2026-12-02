@@ -56,11 +56,13 @@ final class AcpBridgeSession {
     int Function()? lastDeliveredSequence,
     AcpInputDelivery Function(String sessionId)? promptDelivery,
     Future<void> Function()? waitForReplay,
+    void Function({required bool background})? setBackgroundIngest,
   }) : _onClose = onClose,
        _skippedHistoricalReplay = skippedHistoricalReplay,
        _lastDeliveredSequence = lastDeliveredSequence,
        _promptDelivery = promptDelivery,
-       _waitForReplay = waitForReplay;
+       _waitForReplay = waitForReplay,
+       _setBackgroundIngest = setBackgroundIngest;
 
   /// Requests current bridge metadata over the attached transport.
   final Future<MonkeyMuxAcpBridgeMetadata> Function() readStatus;
@@ -78,6 +80,12 @@ final class AcpBridgeSession {
   final int Function()? _lastDeliveredSequence;
   final AcpInputDelivery Function(String sessionId)? _promptDelivery;
   final Future<void> Function()? _waitForReplay;
+  final void Function({required bool background})? _setBackgroundIngest;
+
+  /// Takes in bridge output as background work, in short turns that leave
+  /// the UI most of each frame, or at full speed again.
+  void setBackgroundIngest({required bool background}) =>
+      _setBackgroundIngest?.call(background: background);
 
   /// Waits until buffered output from the current bridge attachment arrives.
   Future<void> waitForReplay() async => _waitForReplay?.call();
@@ -310,6 +318,8 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
       promptDelivery: transport.promptDelivery,
       waitForReplay: () =>
           transport.waitForReplay(timeout: defaultRequestTimeout),
+      setBackgroundIngest: ({required background}) =>
+          transport.backgroundIngest = background,
       onClose: client.close,
     );
   }
