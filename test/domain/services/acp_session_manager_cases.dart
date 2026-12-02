@@ -626,7 +626,6 @@ class _FakeConnector implements AcpBridgeConnector {
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
-    bool background = false,
   }) async {
     if (startError case final error?) throw error;
     final bridgeId = 'bridge-${++_bridgeCounter}';

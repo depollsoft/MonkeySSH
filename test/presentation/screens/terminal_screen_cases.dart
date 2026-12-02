@@ -23,6 +23,7 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/port_forward_repository.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
+import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
@@ -44,7 +45,6 @@ import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart' as monkey_themes;
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_concurrency_policy.dart';
-import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
@@ -11977,15 +11977,9 @@ void registerTerminalScreenTests({required int partIndex}) {
           AcpHandoffEvent event(AcpHandoffEventKind kind, {int? hostId}) =>
               AcpHandoffEvent(
                 kind: kind,
-                parent: parent,
-                child: hostId == null
-                    ? child
-                    : fakeAcpKey(
-                        hostId: hostId,
-                        providerId: AcpBuiltinProviderIds.codex,
-                        bridgeId: childBridge,
-                        acpSessionId: 'child-session',
-                      ),
+                hostId: hostId ?? host.id,
+                bridgeId: childBridge,
+                providerId: AcpBuiltinProviderIds.codex,
                 fromLabel: 'Claude Agent',
                 toLabel: 'Codex',
                 title: 'Review the diff',

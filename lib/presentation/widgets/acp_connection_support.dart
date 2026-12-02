@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
+import '../../domain/models/acp_handoff.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/agent_launch_preset.dart';
@@ -21,7 +22,6 @@ import '../../domain/services/acp_launch_profile_service.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_management_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
-import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/monkeymux_acp_bridge_service.dart';
 import '../../domain/services/monkeymux_installer_service.dart';
 import '../../domain/services/monkeymux_service.dart';
@@ -1070,14 +1070,11 @@ final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
   /// Creates the lookup.
   RemoteAcpHandoffAgents({
     required SshSession? Function(int hostId) sessionFor,
-    required Future<bool> Function(int hostId) startsInYoloMode,
     MonkeyMuxService? monkeyMux,
   }) : _sessionFor = sessionFor,
-       _startsInYoloMode = startsInYoloMode,
        _monkeyMux = monkeyMux;
 
   final SshSession? Function(int hostId) _sessionFor;
-  final Future<bool> Function(int hostId) _startsInYoloMode;
   final MonkeyMuxService? _monkeyMux;
 
   /// The short id agents name [provider] by.
@@ -1088,16 +1085,17 @@ final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
   };
 
   @override
-  Future<List<AcpHandoffAgent>> list(int hostId) async {
+  Future<List<AcpHandoffAgent>> list(
+    int hostId, {
+    required bool startInYoloMode,
+  }) async {
     final session = _sessionFor(hostId);
     if (session == null) return const <AcpHandoffAgent>[];
-    final Map<String, String> found;
-    try {
-      found = await loadAcpRemoteExecutables(session, monkeyMux: _monkeyMux);
-    } on Object {
-      return const <AcpHandoffAgent>[];
-    }
-    return [
+    final found = await loadAcpRemoteExecutables(
+      session,
+      monkeyMux: _monkeyMux,
+    );
+    return Future.wait([
       for (final provider in acpBuiltinProviders)
         if (provider.executableProbe.requiredExecutableNames.every(
               found.containsKey,
@@ -1105,69 +1103,80 @@ final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
             provider.executableProbe.candidateExecutableNames.any(
               found.containsKey,
             ))
-          AcpHandoffAgent(
-            id: agentId(provider),
-            providerId: provider.id,
-            label: provider.label,
-            aliases: [provider.tool.commandName, provider.tool.label],
-          ),
-    ];
+          _resolve(session, provider, found, startInYoloMode: startInYoloMode),
+    ]);
   }
 
-  @override
-  Future<AcpHandoffLaunch> resolve(int hostId, AcpHandoffAgent agent) async {
-    final session = _sessionFor(hostId);
-    final provider = acpBuiltinProviders.firstWhereOrNull(
-      (candidate) => candidate.id == agent.providerId,
+  Future<AcpHandoffAgent> _resolve(
+    SshSession session,
+    AcpBuiltinProvider provider,
+    Map<String, String> found, {
+    required bool startInYoloMode,
+  }) async {
+    final id = agentId(provider);
+    final aliases = [provider.tool.commandName, provider.tool.label];
+    AcpHandoffAgent unavailable(String problem) => AcpHandoffAgent.unavailable(
+      id: id,
+      providerId: provider.id,
+      label: provider.label,
+      aliases: aliases,
+      problem: problem,
     );
-    if (session == null || provider == null) {
-      return AcpHandoffLaunch.unavailable(
-        '${agent.label} is not available on this machine.',
-      );
-    }
-    final startInYoloMode = await _startsInYoloMode(hostId);
-    final Iterable<String> candidates;
-    if (provider.id == AcpBuiltinProviderIds.antigravity) {
-      try {
-        candidates = [
-          await resolveAntigravityAcpExecutable(session, monkeyMux: _monkeyMux),
-        ];
-      } on AntigravityAcpUnavailable catch (error) {
-        return AcpHandoffLaunch.unavailable(error.message);
+    try {
+      final Iterable<String> candidates;
+      if (provider.id == AcpBuiltinProviderIds.antigravity) {
+        try {
+          candidates = [
+            await resolveAntigravityAcpExecutable(
+              session,
+              monkeyMux: _monkeyMux,
+            ),
+          ];
+        } on AntigravityAcpUnavailable catch (error) {
+          return unavailable(error.message);
+        }
+      } else {
+        candidates = provider.executableProbe.candidateExecutableNames
+            .map((name) => found[name])
+            .nonNulls;
       }
-    } else {
-      final found = await loadAcpRemoteExecutables(
-        session,
-        monkeyMux: _monkeyMux,
-      );
-      candidates = provider.executableProbe.candidateExecutableNames
-          .map((name) => found[name])
-          .nonNulls;
-    }
-    for (final executable in candidates) {
-      final status = await _checkAcpSupport(
-        session,
-        provider,
-        executable,
-        _monkeyMux,
-      );
-      if (status == AcpSupportStatus.missing) continue;
-      return AcpHandoffLaunch.ready(
-        command: applyAcpAgentLaunchSettings(
+      for (final executable in candidates) {
+        final status = await _checkAcpSupport(
+          session,
+          provider,
+          executable,
+          _monkeyMux,
+        );
+        if (status == AcpSupportStatus.missing) continue;
+        final launch = applyAcpAgentLaunchSettings(
           provider: provider,
           command: AcpLaunchCommand(
             executable: executable,
             arguments: provider.launchCommand.arguments,
           ),
           startInYoloMode: startInYoloMode,
-        ),
-        autoApprovePermissions: startInYoloMode,
+        );
+        return AcpHandoffAgent(
+          id: id,
+          providerId: provider.id,
+          label: provider.label,
+          aliases: aliases,
+          command: buildMonkeyMuxAcpProviderCommand(
+            [launch.executable, ...launch.arguments],
+            isWindows: session.remoteIsWindows,
+            providerId: provider.id,
+          ),
+        );
+      }
+    } on Object {
+      return unavailable(
+        'MonkeySSH could not check ${provider.label} on this machine.',
       );
     }
-    return AcpHandoffLaunch.unavailable(
-      '${agent.label} is not set up for native chat on this machine. The '
-      'user needs to start a ${agent.label} chat from MonkeySSH once, which '
-      'offers to install what is missing.',
+    return unavailable(
+      '${provider.label} is not set up for native chat on this machine. The '
+      'user needs to start a ${provider.label} chat from MonkeySSH once, '
+      'which offers to install what is missing.',
     );
   }
 }
@@ -1178,18 +1187,21 @@ final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
 /// their agents get the handoff tools; the terminal screen does.
 final acpHandoffServiceProvider = Provider<AcpHandoffService>((ref) {
   final sshService = ref.watch(sshServiceProvider);
-  final preferences = ref.watch(hostCliLaunchPreferencesServiceProvider);
   final service = AcpHandoffService(
     manager: ref.watch(acpSessionManagerProvider),
     agents: RemoteAcpHandoffAgents(
       sessionFor: (hostId) => sshService.getSessionsForHost(hostId).firstOrNull,
-      startsInYoloMode: (hostId) async =>
-          (await preferences.getPreferencesForHost(hostId)).startInYoloMode,
       monkeyMux: ref.watch(monkeyMuxServiceProvider),
     ),
     isEnabled: () => ref.read(acpAgentHandoffNotifierProvider),
   );
-  ref.onDispose(service.dispose);
+  // Chats that are open learn at once that the setting changed.
+  ref
+    ..listen(
+      acpAgentHandoffNotifierProvider,
+      (_, _) => service.settingChanged(),
+    )
+    ..onDispose(service.dispose);
   return service;
 });
 

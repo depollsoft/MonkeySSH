@@ -31,7 +31,6 @@ final class AcpRecentSessionRef {
     this.cwd,
     this.mcpServerIds,
     this.additionalDirectories = const <String>[],
-    this.openedByAgent = false,
   });
 
   /// Attempts to parse a stored reference, returning `null` when the shape or
@@ -69,7 +68,6 @@ final class AcpRecentSessionRef {
       additionalDirectories: boundedAdditionalDirectories(
         _readStrings(json['additionalDirectories']),
       ),
-      openedByAgent: json['openedByAgent'] == true,
     );
   }
 
@@ -99,15 +97,10 @@ final class AcpRecentSessionRef {
   /// Additional absolute workspace directories sent with this session.
   final List<String> additionalDirectories;
 
-  /// Whether another agent's handoff opened this session; see
-  /// [AcpSessionWorkspaceOptions.openedByAgent].
-  final bool openedByAgent;
-
   /// The workspace choices to re-send when this session is reconnected.
   AcpSessionWorkspaceOptions get workspace => AcpSessionWorkspaceOptions(
     mcpServerIds: mcpServerIds,
     additionalDirectories: additionalDirectories,
-    openedByAgent: openedByAgent,
   );
 
   /// When the session was first created.
@@ -135,7 +128,6 @@ final class AcpRecentSessionRef {
     if (mcpServerIds != null) 'mcpServerIds': mcpServerIds,
     if (additionalDirectories.isNotEmpty)
       'additionalDirectories': additionalDirectories,
-    if (openedByAgent) 'openedByAgent': true,
     'createdAt': createdAt.toUtc().toIso8601String(),
     'lastActivityAt': lastActivityAt.toUtc().toIso8601String(),
   };
@@ -155,7 +147,6 @@ final class AcpRecentSessionRef {
     cwd: cwd ?? this.cwd,
     mcpServerIds: mcpServerIds ?? this.mcpServerIds,
     additionalDirectories: additionalDirectories ?? this.additionalDirectories,
-    openedByAgent: openedByAgent,
     createdAt: createdAt,
     lastActivityAt: lastActivityAt,
   );
@@ -204,7 +195,6 @@ final class AcpRecentSessionRef {
             additionalDirectories,
             other.additionalDirectories,
           ) &&
-          openedByAgent == other.openedByAgent &&
           createdAt == other.createdAt &&
           lastActivityAt == other.lastActivityAt;
 
@@ -220,7 +210,6 @@ final class AcpRecentSessionRef {
         ? null
         : const ListEquality<String>().hash(mcpServerIds),
     const ListEquality<String>().hash(additionalDirectories),
-    openedByAgent,
     createdAt,
     lastActivityAt,
   );

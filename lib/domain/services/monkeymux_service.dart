@@ -1264,9 +1264,6 @@ class MonkeyMuxService implements RemoteMultiplexerService {
   ///
   /// This preserves the server's inherited login/security environment without
   /// spawning a second detached helper process.
-  ///
-  /// With [background] the new window does not become the active one; a
-  /// server older than that option makes it active as before.
   Future<TerminalClientCommandResult> startAcpBridge(
     SshSession session,
     String sessionName, {
@@ -1274,7 +1271,6 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     required String provider,
     required String command,
     required String cwd,
-    bool background = false,
     SshExecPriority priority = SshExecPriority.normal,
   }) async {
     if (isAppReviewDemoSession(session)) {
@@ -1292,7 +1288,6 @@ class MonkeyMuxService implements RemoteMultiplexerService {
         'provider': provider,
         'command': command,
         'cwd': cwd,
-        if (background) 'background': true,
       },
       priority: priority,
       useWorkspaceChannel: true,

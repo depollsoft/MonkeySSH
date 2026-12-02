@@ -124,9 +124,6 @@ final class AcpBridgeSession {
 abstract interface class AcpBridgeConnector {
   /// Starts a new persistent provider bridge on [hostId] and returns its
   /// opaque identifier.
-  ///
-  /// With [background] its MonkeyMux window opens without becoming the
-  /// active window, for a chat the user did not ask to look at.
   Future<MonkeyMuxAcpBridgeStartResult> startBridge({
     required int hostId,
     required String providerId,
@@ -134,7 +131,6 @@ abstract interface class AcpBridgeConnector {
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
-    bool background = false,
   });
 
   /// Lists running bridges on [hostId], installing or updating MonkeyMux after
@@ -213,7 +209,6 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
-    bool background = false,
   }) async {
     final session = await _sessionResolver(hostId);
     // Restoring an expired bridge can supply the default command without
@@ -237,7 +232,6 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
       launchArgv: command,
       cwd: cwd,
       confirmInstall: confirmInstall,
-      background: background,
     );
   }
 

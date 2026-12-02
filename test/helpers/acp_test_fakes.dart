@@ -288,9 +288,6 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
   /// Whether attached bridges advertise the agent handoff tools.
   final bool supportsAgentHandoff;
 
-  /// Bridge IDs started with `background: true`.
-  final Set<String> backgroundBridges = <String>{};
-
   /// Creates the [FakeAcpTransport] for each [connect] call.
   final FakeAcpTransport Function(
     int hostId,
@@ -374,7 +371,6 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
-    bool background = false,
   }) async {
     started.add((
       providerId: providerId,
@@ -384,7 +380,6 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
     ));
     final bridgeId = 'bridge-${++_bridgeCounter}';
     availableBridges.add(bridgeId);
-    if (background) backgroundBridges.add(bridgeId);
     runningLabels[bridgeId] = providerLabel;
     return MonkeyMuxAcpBridgeStartResult(bridgeId: bridgeId);
   }

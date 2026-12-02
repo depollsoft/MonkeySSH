@@ -173,7 +173,6 @@ class _Connector implements AcpBridgeConnector {
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
-    bool background = false,
   }) async {
     final bridgeId = 'bridge-${++_bridgeCount}';
     bridges.add(bridgeId);

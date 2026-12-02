@@ -55,7 +55,8 @@ final class AcpClient {
   final _authStatusUpdates = StreamController<AcpAuthStatus>.broadcast(
     sync: true,
   );
-  final _handoffCalls = StreamController<AcpHandoffCall>.broadcast(sync: true);
+  final _handoffEvents = StreamController<AcpJsonMap>.broadcast(sync: true);
+  final _hostPrompts = StreamController<AcpHostPrompt>.broadcast(sync: true);
   // Exactly one capability router answers provider-to-client requests. Keep a
   // small, bridge-bounded pre-listener queue because pending replay can arrive
   // as soon as the transport attaches, before that router has rebound. The
@@ -139,67 +140,65 @@ final class AcpClient {
   /// Proxied MCP UI tool lifecycle notifications (`monkeyssh/mcp_ui/tool_event`).
   Stream<McpUiToolEvent> get mcpUiToolEvents => _mcpUiToolEvents.stream;
 
-  /// Agent handoff tool calls the bridge relays (`monkeyssh/handoff/call`).
-  ///
-  /// The bridge repeats a call until it is claimed, so the same call id can
-  /// arrive more than once.
-  Stream<AcpHandoffCall> get handoffCalls => _handoffCalls.stream;
+  /// Handed-off tasks starting and ending (`monkeyssh/handoff/event`), as
+  /// the bridge's raw params.
+  Stream<AcpJsonMap> get handoffEvents => _handoffEvents.stream;
 
-  /// Claims the handoff call [callId], so the bridge stops repeating it and
-  /// waits for [answerHandoffCall]. Returns whether the bridge is still
-  /// waiting for it: a call read late, after the agent was told it failed,
-  /// must not be carried out.
-  Future<bool> claimHandoffCall(
-    String callId, {
-    Duration timeout = const Duration(seconds: 15),
-  }) async {
-    final result = await connection.request(
-      kAcpHandoffAckMethod,
-      params: <String, Object?>{'callId': callId},
-      timeout: timeout,
-    );
-    return result is Map && result['pending'] == true;
-  }
+  /// Prompts the bridge sent a session itself (`monkeyssh/host/prompt`).
+  Stream<AcpHostPrompt> get hostPrompts => _hostPrompts.stream;
 
-  /// Answers the handoff call [callId].
-  Future<void> answerHandoffCall(String callId, AcpHandoffAnswer answer) =>
-      connection.notify(
-        kAcpHandoffResultMethod,
-        params: <String, Object?>{
-          'callId': callId,
-          'text': answer.text,
-          if (answer.isError) 'isError': true,
-        },
-      );
+  /// Tells the bridge how agents are started for a handoff. [config] is an
+  /// [AcpHandoffConfig] in its wire form.
+  Future<void> configureHandoff(AcpJsonMap config) =>
+      connection.notify(kAcpHandoffConfigureMethod, params: config);
+
+  /// The capabilities [initialize] announces when given none.
+  static const defaultCapabilities = AcpClientCapabilities(
+    meta: <String, Object?>{
+      'subagent-transcript': true,
+      'terminal_output': true,
+      kMcpUiExtensionId: <String, Object?>{
+        'mimeTypes': <String>[kMcpUiHtmlMimeType],
+      },
+    },
+  );
+
+  /// The identity [initialize] announces when given none.
+  static const defaultClientInfo = AcpImplementation(
+    name: 'monkeyssh',
+    title: 'MonkeySSH',
+    version: '1',
+  );
+
+  /// The params of the `initialize` request [initialize] sends.
+  static AcpJsonMap initializeParams({
+    int protocolVersion = 1,
+    AcpClientCapabilities capabilities = defaultCapabilities,
+    AcpImplementation clientInfo = defaultClientInfo,
+    AcpJsonMap meta = const <String, Object?>{},
+  }) => <String, Object?>{
+    'protocolVersion': protocolVersion,
+    'clientCapabilities': capabilities.toJson(),
+    'clientInfo': clientInfo.toJson(),
+    if (meta.isNotEmpty) '_meta': meta,
+  };
 
   /// Initializes the ACP connection.
   Future<AcpInitializeResult> initialize({
     int protocolVersion = 1,
-    AcpClientCapabilities capabilities = const AcpClientCapabilities(
-      meta: <String, Object?>{
-        'subagent-transcript': true,
-        'terminal_output': true,
-        kMcpUiExtensionId: <String, Object?>{
-          'mimeTypes': <String>[kMcpUiHtmlMimeType],
-        },
-      },
-    ),
-    AcpImplementation clientInfo = const AcpImplementation(
-      name: 'monkeyssh',
-      title: 'MonkeySSH',
-      version: '1',
-    ),
+    AcpClientCapabilities capabilities = defaultCapabilities,
+    AcpImplementation clientInfo = defaultClientInfo,
     AcpJsonMap meta = const <String, Object?>{},
     Duration? timeout,
   }) async {
     final result = await connection.request(
       'initialize',
-      params: <String, Object?>{
-        'protocolVersion': protocolVersion,
-        'clientCapabilities': capabilities.toJson(),
-        'clientInfo': clientInfo.toJson(),
-        if (meta.isNotEmpty) '_meta': meta,
-      },
+      params: initializeParams(
+        protocolVersion: protocolVersion,
+        capabilities: capabilities,
+        clientInfo: clientInfo,
+        meta: meta,
+      ),
       timeout: timeout,
     );
     final parsed = AcpInitializeResult.fromJson(_requireObject(result));
@@ -792,7 +791,8 @@ final class AcpClient {
     await _serverRequestCancellations.close();
     await _elicitationCompletions.close();
     await _mcpUiToolEvents.close();
-    await _handoffCalls.close();
+    await _handoffEvents.close();
+    await _hostPrompts.close();
     await _authStatusUpdates.close();
   }
 
@@ -846,10 +846,16 @@ final class AcpClient {
           }
         }
         return;
-      case kAcpHandoffCallMethod:
+      case kAcpHandoffEventMethod:
         final params = AcpJson.object(notification.params);
-        final call = params == null ? null : AcpHandoffCall.tryFromJson(params);
-        if (call != null) _handoffCalls.add(call);
+        if (params != null) _handoffEvents.add(params);
+        return;
+      case kAcpHostPromptMethod:
+        final params = AcpJson.object(notification.params);
+        final prompt = params == null
+            ? null
+            : AcpHostPrompt.tryFromJson(params);
+        if (prompt != null) _hostPrompts.add(prompt);
         return;
       case 'session/update':
         break;

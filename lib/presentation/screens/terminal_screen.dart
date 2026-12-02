@@ -27,6 +27,7 @@ import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
 import '../../data/repositories/port_forward_repository.dart';
 import '../../data/repositories/snippet_repository.dart';
+import '../../domain/models/acp_handoff.dart';
 import '../../domain/models/acp_native_preview.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_recent_session.dart';
@@ -51,7 +52,6 @@ import '../../domain/models/terminal_progress.dart';
 import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/models/tmux_state.dart';
-import '../../domain/services/acp_handoff_service.dart';
 import '../../domain/services/acp_launch_profile_service.dart';
 import '../../domain/services/acp_notification_target.dart';
 import '../../domain/services/acp_session_manager.dart';
@@ -9871,10 +9871,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   void _onAgentHandoffEvent(AcpHandoffEvent event) {
     if (!mounted ||
         event.kind != AcpHandoffEventKind.started ||
-        event.child.hostId != widget.hostId) {
+        event.hostId != widget.hostId) {
       return;
     }
-    final bridgeId = event.child.bridgeId;
+    final bridgeId = event.bridgeId;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(

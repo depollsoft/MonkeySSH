@@ -3,9 +3,12 @@
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -14,33 +17,33 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 
 import '../../helpers/acp_test_fakes.dart';
 
-typedef _Prompt = ({FakeAcpTransport wire, Object id, String text});
-
 class _Agents implements AcpHandoffAgents {
-  List<AcpHandoffAgent> agents = const [
-    AcpHandoffAgent(
-      id: 'codex',
-      providerId: AcpBuiltinProviderIds.codex,
-      label: 'Codex',
-      aliases: ['codex-cli'],
-    ),
-    AcpHandoffAgent(
-      id: 'claude',
-      providerId: AcpBuiltinProviderIds.claudeAgent,
-      label: 'Claude Agent',
-    ),
-  ];
-  String? problem;
-  bool yolo = false;
+  final calls = <({int hostId, bool yolo})>[];
+  Exception? error;
 
   @override
-  Future<List<AcpHandoffAgent>> list(int hostId) async => agents;
-
-  @override
-  Future<AcpHandoffLaunch> resolve(int hostId, AcpHandoffAgent agent) async =>
-      problem == null
-      ? AcpHandoffLaunch.ready(autoApprovePermissions: yolo)
-      : AcpHandoffLaunch.unavailable(problem!);
+  Future<List<AcpHandoffAgent>> list(
+    int hostId, {
+    required bool startInYoloMode,
+  }) async {
+    calls.add((hostId: hostId, yolo: startInYoloMode));
+    if (error case final error?) throw error;
+    return [
+      AcpHandoffAgent(
+        id: 'codex',
+        providerId: AcpBuiltinProviderIds.codex,
+        label: 'Codex',
+        aliases: const ['codex-cli'],
+        command: startInYoloMode ? 'exec codex-acp --yolo' : 'exec codex-acp',
+      ),
+      const AcpHandoffAgent.unavailable(
+        id: 'antigravity',
+        providerId: AcpBuiltinProviderIds.antigravity,
+        label: 'Antigravity',
+        problem: 'Antigravity is not set up for native chat.',
+      ),
+    ];
+  }
 }
 
 Future<void> _pump() => pumpAcpEventLoop();
@@ -51,69 +54,63 @@ void registerDomainServicesAcpHandoffServiceTests() {
     late AppDatabase database;
     late FakeAcpBridgeConnector connector;
     late AcpSessionManager manager;
+    late AcpHandoffService service;
     late _Agents agents;
-    late List<_Prompt> prompts;
-    late Set<String> expiredCalls;
+    late DateTime now;
     var enabled = true;
-    var callCounter = 0;
+    var turnsInFlight = 0;
+    var bridgeOffersHandoff = true;
 
-    setUp(() {
-      database = AppDatabase.forTesting(NativeDatabase.memory());
-      prompts = [];
-      expiredCalls = {};
-      enabled = true;
-      callCounter = 0;
-      agents = _Agents();
+    void build() {
       connector = FakeAcpBridgeConnector(
-        supportsAgentHandoff: true,
-        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
-          onRequest: (wire, id, method, params) {
-            if (method == kAcpHandoffAckMethod) {
-              // The bridge says whether the call is still waiting.
-              wire.reply(id, {
-                'pending': !expiredCalls.contains(params['callId']),
-              });
-              return true;
-            }
-            if (method != 'session/prompt') return false;
-            final blocks = (params['prompt']! as List).cast<Map>();
-            prompts.add((
-              wire: wire,
-              id: id,
-              text: blocks.map((block) => block['text']).join(),
-            ));
-            return true;
-          },
-        ),
+        supportsAgentHandoff: bridgeOffersHandoff,
+        metadataBuilder: (bridgeId) =>
+            fakeAcpBridgeMetadata(bridgeId, inFlightTurnCount: turnsInFlight),
       );
       manager = AcpSessionManager(
         connector: connector,
         recentSessions: AcpRecentSessionsService(SettingsService(database)),
         isProUnlocked: () => true,
         diagnostics: const NoopDiagnosticsLogger(),
+        detachedTurnPollInterval: const Duration(milliseconds: 10),
       );
-      final service = AcpHandoffService(
+      service = AcpHandoffService(
         manager: manager,
         agents: agents,
         isEnabled: () => enabled,
         diagnostics: const NoopDiagnosticsLogger(),
+        clock: () => now,
       );
+    }
+
+    setUp(() {
+      database = AppDatabase.forTesting(NativeDatabase.memory());
+      enabled = true;
+      turnsInFlight = 0;
+      bridgeOffersHandoff = true;
+      now = DateTime(2026, 12);
+      agents = _Agents();
+      build();
       addTearDown(() async {
-        await service.dispose();
+        service.dispose();
         await manager.dispose();
         await database.close();
       });
     });
 
-    Future<AcpSessionKey> startParent() async {
+    Future<AcpSessionKey> start({bool autoApprove = false}) async {
       final result = await manager.startNewSession(
         hostId: 1,
         providerId: AcpBuiltinProviderIds.copilotCli,
         cwd: '/repo',
+        autoApprovePermissions: autoApprove,
       );
       await _pump();
       return (result as AcpSessionLaunchStarted).key;
     }
+
+    FakeAcpTransport wireOf(AcpSessionKey key) =>
+        connector.transports[key.bridgeId]!;
 
     Map<String, Object?>? handoffServer(FakeAcpTransport wire) {
       final servers =
@@ -125,303 +122,211 @@ void registerDomainServicesAcpHandoffServiceTests() {
           ?.cast<String, Object?>();
     }
 
-    /// Relays a tool call the way the bridge does and returns its answer.
-    Future<({String text, bool isError})> call(
-      AcpSessionKey parent,
-      String tool,
-      Map<String, Object?> arguments, {
-      String? scope,
-      String? callId,
-    }) async {
-      final wire = connector.transports[parent.bridgeId]!;
-      final id = callId ?? 'call-${++callCounter}';
-      wire.notify(kAcpHandoffCallMethod, {
-        'callId': id,
-        'scope': scope ?? (handoffServer(wire)!['args']! as List).single,
-        'tool': tool,
-        'arguments': arguments,
-      });
-      Map<String, Object?>? answer() => wire.notifications
-          .where(
-            (notification) =>
-                notification.method == kAcpHandoffResultMethod &&
-                notification.params['callId'] == id,
-          )
-          .firstOrNull
-          ?.params;
-      for (var attempt = 0; attempt < 50 && answer() == null; attempt++) {
-        await _pump();
-      }
-      final params = answer();
-      expect(params, isNotNull, reason: 'no answer for $tool');
+    List<Map<String, Object?>> configs(FakeAcpTransport wire) => [
+      for (final notification in wire.notifications)
+        if (notification.method == kAcpHandoffConfigureMethod)
+          notification.params,
+    ];
+
+    AcpSessionState stateOf(AcpSessionKey key) =>
+        manager.state.byKeyValue(key.value)!;
+
+    test('a chat is given the handoff server and its bridge is told how to '
+        'start the other agents', () async {
+      final key = await start();
+      final wire = wireOf(key);
+
+      final server = handoffServer(wire)!;
+      expect(server['name'], kAcpHandoffServerName);
       expect(
-        wire
-            .paramsFor(kAcpHandoffAckMethod)
-            .where((claim) => claim['callId'] == id),
-        hasLength(1),
+        (server['args']! as List).single,
+        matches(RegExp(r'^[0-9a-f]{32}$')),
       );
-      return (
-        text: params!['text']! as String,
-        isError: params['isError'] == true,
-      );
-    }
 
-    /// Ends the agent's turn for [prompt] after it says [message].
-    Future<void> finish(
-      _Prompt prompt,
-      String message, {
-      String stopReason = 'end_turn',
-    }) async {
-      final sessionId =
-          prompt.wire.paramsFor('session/prompt').last['sessionId']! as String;
-      prompt.wire
-        ..notify('session/update', {
-          'sessionId': sessionId,
-          'update': {
-            'sessionUpdate': 'agent_message_chunk',
-            'content': {'type': 'text', 'text': message},
-          },
-        })
-        ..reply(prompt.id, {'stopReason': stopReason});
-      await _pump();
-      await _pump();
-    }
-
-    test(
-      'a session gets the handoff tools only while the setting is on',
-      () async {
-        final on = await startParent();
-        final server = handoffServer(connector.transports[on.bridgeId]!);
-        expect(server, isNotNull);
-        expect(server!['name'], kAcpHandoffServerName);
-        expect((server['args']! as List).single, matches(r'^[0-9a-f]{32}$'));
-
-        enabled = false;
-        final off = await startParent();
-        expect(handoffServer(connector.transports[off.bridgeId]!), isNull);
-        // An agent that still has the tools from earlier is told they are off.
-        final answer = await call(on, 'list_agents', const {});
-        expect(answer.isError, isTrue);
-        expect(answer.text, contains('turned off'));
-      },
-    );
-
-    test(
-      'a handed-off task opens a background chat and wakes its parent',
-      () async {
-        final parent = await startParent();
-        final started = await call(parent, 'delegate_task', {
-          'agent': 'Codex',
-          'task': 'Review the diff\nand report problems.',
-        });
-        expect(started.isError, isFalse);
-        expect(started.text, contains('Started task t1 with Codex'));
-
-        expect(connector.started, hasLength(2));
-        expect(connector.started.last.providerId, AcpBuiltinProviderIds.codex);
-        expect(connector.started.last.cwd, '/repo');
-        final childBridge = connector.availableBridges.last;
-        expect(connector.backgroundBridges, {childBridge});
-        final childWire = connector.transports[childBridge]!;
-        // The task's own agent cannot hand off again.
-        expect(handoffServer(childWire), isNull);
-        expect(prompts.single.wire, same(childWire));
-        expect(prompts.single.text, 'Review the diff\nand report problems.');
-
-        final listed = await call(parent, 'list_agents', const {});
-        expect(listed.text, contains('- codex: Codex'));
-        expect(
-          listed.text,
-          contains('t1 (Codex, "Review the diff"): still working'),
-        );
-        final status = await call(parent, 'task_status', {'task_id': 't1'});
-        expect(status.text, contains('still working'));
-
-        await finish(prompts.single, 'Two problems found.');
-        expect(prompts, hasLength(2));
-        expect(prompts.last.wire, same(connector.transports[parent.bridgeId]));
-        expect(
-          prompts.last.text,
-          contains('Codex finished handed-off task t1'),
-        );
-        expect(prompts.last.text, contains('Two problems found.'));
-      },
-    );
-
-    test('a call that waits returns the result and sends no message', () async {
-      final parent = await startParent();
-      final pending = call(parent, 'delegate_task', {
-        'agent': 'codex-cli',
-        'task': 'Say hello',
-        'title': 'Greeting',
-        'wait_seconds': 30,
-      });
-      for (var attempt = 0; attempt < 50 && prompts.isEmpty; attempt++) {
-        await _pump();
-      }
-      await finish(prompts.single, 'Hello.');
-      final answer = await pending;
-      expect(answer.isError, isFalse);
-      expect(answer.text, contains('Codex finished'));
-      expect(answer.text, contains('Hello.'));
-      expect(prompts, hasLength(1));
-
-      // The same chat takes a follow-up, and its answer comes back the same way.
-      final followUp = call(parent, 'task_send', {
-        'task_id': 't1',
-        'message': 'Say it again',
-        'wait_seconds': 30,
-      });
-      for (var attempt = 0; attempt < 50 && prompts.length < 2; attempt++) {
-        await _pump();
-      }
-      expect(prompts.last.text, 'Say it again');
-      expect(prompts.last.wire, same(prompts.first.wire));
-      await finish(prompts.last, 'Hello again.');
-      expect((await followUp).text, contains('Hello again.'));
-      expect(prompts, hasLength(2));
+      final config = configs(wire).single;
+      expect(config['enabled'], isTrue);
+      expect(config['autoApprove'], isFalse);
+      expect(config['agents'], [
+        {
+          'id': 'codex',
+          'label': 'Codex',
+          'aliases': ['codex-cli'],
+          'providerId': AcpBuiltinProviderIds.codex,
+          'command': 'exec codex-acp',
+        },
+        {
+          'id': 'antigravity',
+          'label': 'Antigravity',
+          'providerId': AcpBuiltinProviderIds.antigravity,
+          'problem': 'Antigravity is not set up for native chat.',
+        },
+      ]);
+      // The bridge starts agents while the app is away, so what it announces
+      // leaves out what only an attached app can serve.
+      final initialize = config['initialize']! as Map;
+      expect(initialize['protocolVersion'], 1);
+      final capabilities = initialize['clientCapabilities']! as Map;
+      expect(capabilities.containsKey('fs'), isFalse);
+      expect(capabilities['terminal'], isNot(true));
+      expect(agents.calls, [(hostId: 1, yolo: false)]);
     });
 
-    test('a result read with task_status is not sent again', () async {
-      final parent = await startParent();
-      await call(parent, 'delegate_task', {'agent': 'codex', 'task': 'Check'});
-      final waiting = call(parent, 'task_status', {
-        'task_id': 't1',
-        'wait_seconds': 30,
-      });
-      await _pump();
-      await finish(prompts.single, 'All good.');
-      expect((await waiting).text, contains('All good.'));
-      expect(prompts, hasLength(1));
-      // It stays readable.
-      final again = await call(parent, 'task_status', {'task_id': 't1'});
-      expect(again.text, contains('All good.'));
-    });
-
-    test('a stopped task says so and needs no message', () async {
-      final parent = await startParent();
-      await call(parent, 'delegate_task', {
-        'agent': 'codex',
-        'task': 'Long job',
-      });
-      final busy = await call(parent, 'task_send', {
-        'task_id': 't1',
-        'message': 'More',
-      });
-      expect(busy.isError, isTrue);
-      expect(busy.text, contains('still working'));
-
-      final cancelled = await call(parent, 'task_cancel', {'task_id': 't1'});
-      expect(cancelled.text, contains('Asked Codex to stop task t1'));
-      expect(prompts.single.wire.methods, contains('session/cancel'));
-      await finish(prompts.single, 'Partial.', stopReason: 'cancelled');
-      expect(prompts, hasLength(1));
-      final status = await call(parent, 'task_status', {'task_id': 't1'});
-      expect(status.text, contains('was stopped'));
-      expect(status.text, contains('Partial.'));
-    });
-
-    test('a task whose chat fails tells its parent', () async {
-      final parent = await startParent();
-      await call(parent, 'delegate_task', {'agent': 'codex', 'task': 'Job'});
-      prompts.single.wire.replyError(prompts.single.id, -32000, 'boom');
-      await _pump();
-      await _pump();
-      expect(prompts, hasLength(2));
-      expect(prompts.last.text, contains('did not finish'));
-    });
-
-    test('calls that cannot start a task explain why', () async {
-      final parent = await startParent();
-      final unknown = await call(parent, 'delegate_task', {
-        'agent': 'gemini',
-        'task': 'x',
-      });
-      expect(unknown.isError, isTrue);
-      expect(unknown.text, contains('Available: codex, claude'));
-
-      agents.problem = 'Codex needs the user to sign in.';
-      final unavailable = await call(parent, 'delegate_task', {
-        'agent': 'codex',
-        'task': 'x',
-      });
-      expect(unavailable.isError, isTrue);
-      expect(unavailable.text, 'Codex needs the user to sign in.');
-
-      final missing = await call(parent, 'delegate_task', {'agent': 'codex'});
-      expect(missing.text, contains('`task` is required'));
-      final noTask = await call(parent, 'task_status', {'task_id': 't9'});
-      expect(noTask.isError, isTrue);
-      expect(connector.started, hasLength(1));
-    });
-
-    test('a call the bridge gave up on is not carried out', () async {
-      final parent = await startParent();
-      final wire = connector.transports[parent.bridgeId]!;
-      expiredCalls.add('late');
-      wire.notify(kAcpHandoffCallMethod, {
-        'callId': 'late',
-        'scope': (handoffServer(wire)!['args']! as List).single,
-        'tool': 'delegate_task',
-        'arguments': {'agent': 'codex', 'task': 'Too late'},
-      });
-      for (var attempt = 0; attempt < 5; attempt++) {
-        await _pump();
-      }
-      expect(wire.paramsFor(kAcpHandoffAckMethod), hasLength(1));
-      expect(connector.started, hasLength(1));
+    test('a handed-off chat is started as permissive as the chat that hands '
+        'off, and no more', () async {
+      final key = await start(autoApprove: true);
+      final wire = wireOf(key);
+      final config = configs(wire).single;
+      expect(config['autoApprove'], isTrue);
       expect(
-        wire.notifications.where(
-          (notification) => notification.method == kAcpHandoffResultMethod,
-        ),
-        isEmpty,
+        ((config['agents']! as List).first as Map)['command'],
+        'exec codex-acp --yolo',
+      );
+
+      await manager.setAutoApprovePermissions(key, enabled: false);
+      await _pump();
+      final updated = configs(wire).last;
+      expect(updated['autoApprove'], isFalse);
+      expect(
+        ((updated['agents']! as List).first as Map)['command'],
+        'exec codex-acp',
       );
     });
 
-    test('a task belongs to the conversation that started it', () async {
-      final first = await startParent();
-      final second = await startParent();
-      await call(first, 'delegate_task', {'agent': 'codex', 'task': 'Mine'});
-      final other = await call(second, 'task_status', {'task_id': 't1'});
-      expect(other.isError, isTrue);
-      expect(other.text, contains('No such task'));
+    test('nothing is offered while the setting is off, and open chats are '
+        'told when it changes', () async {
+      enabled = false;
+      final off = await start();
+      expect(handoffServer(wireOf(off)), isNull);
+      expect(configs(wireOf(off)).single, containsPair('enabled', false));
+      expect(agents.calls, isEmpty);
+
+      enabled = true;
+      service.settingChanged();
+      await _pump();
+      expect(configs(wireOf(off)).last, containsPair('enabled', true));
+
+      enabled = false;
+      service.settingChanged();
+      await _pump();
+      expect(configs(wireOf(off)).last, containsPair('enabled', false));
+    });
+
+    test('a bridge that cannot hand off is sent nothing', () async {
+      service.dispose();
+      await manager.dispose();
+      bridgeOffersHandoff = false;
+      build();
+      final key = await start();
+      expect(handoffServer(wireOf(key)), isNull);
+      expect(configs(wireOf(key)), isEmpty);
+      expect(agents.calls, isEmpty);
     });
 
     test(
-      'a repeated call runs once, and an unknown scope reaches the session',
+      'a host is asked for its agents once for chats opened together',
       () async {
-        final parent = await startParent();
-        final wire = connector.transports[parent.bridgeId]!;
-        for (var repeat = 0; repeat < 3; repeat++) {
-          wire.notify(kAcpHandoffCallMethod, {
-            'callId': 'same',
-            'scope': 'scope-from-an-earlier-app-run',
-            'tool': 'delegate_task',
-            'arguments': {'agent': 'codex', 'task': 'Once'},
-          });
-        }
-        for (var attempt = 0; attempt < 50 && prompts.isEmpty; attempt++) {
-          await _pump();
-        }
-        await _pump();
-        expect(connector.started, hasLength(2));
-        expect(
-          wire.notifications.where(
-            (notification) => notification.method == kAcpHandoffResultMethod,
-          ),
-          hasLength(1),
-        );
+        await start();
+        await start();
+        expect(agents.calls, hasLength(1));
+
+        now = now.add(service.cacheFor + const Duration(seconds: 1));
+        await start();
+        expect(agents.calls, hasLength(2));
       },
     );
 
-    test('the host\'s auto-approve setting carries over to the task', () async {
-      final parent = await startParent();
-      agents.yolo = true;
-      await call(parent, 'delegate_task', {'agent': 'codex', 'task': 'Go'});
-      final child = manager.state.sessions.last;
-      expect(child.key.bridgeId, isNot(parent.bridgeId));
-      expect(child.autoApprovePermissions, isTrue);
-      expect(prompts.single.text, 'Go');
+    test(
+      'a host that cannot be asked offers no agents and is asked again',
+      () async {
+        agents.error = Exception('offline');
+        final first = await start();
+        final config = configs(wireOf(first)).single;
+        expect(config['enabled'], isTrue);
+        expect(config['agents'], isEmpty);
+
+        agents.error = null;
+        final second = await start();
+        expect(configs(wireOf(second)).single['agents'], hasLength(2));
+      },
+    );
+
+    test('a task the bridge reports for this chat is published', () async {
+      final key = await start();
+      final events = <AcpHandoffEvent>[];
+      final subscription = service.events.listen(events.add);
+      addTearDown(subscription.cancel);
+      Map<String, Object?> event(String sessionId) => {
+        'kind': 'started',
+        'taskId': 't1',
+        'sessionId': sessionId,
+        'title': 'Review the parser',
+        'agentId': 'codex',
+        'agentLabel': 'Codex',
+        'providerId': AcpBuiltinProviderIds.codex,
+        'bridgeId': 'child-bridge',
+        'fromLabel': 'Copilot CLI',
+      };
+      wireOf(key)
+        ..notify(kAcpHandoffEventMethod, event('another-session'))
+        ..notify(kAcpHandoffEventMethod, event(key.acpSessionId));
+      await _pump();
+
+      final published = events.single;
+      expect(published.kind, AcpHandoffEventKind.started);
+      expect(published.hostId, 1);
+      expect(published.bridgeId, 'child-bridge');
+      expect(published.providerId, AcpBuiltinProviderIds.codex);
+      expect(published.fromLabel, 'Copilot CLI');
+      expect(published.toLabel, 'Codex');
+      expect(published.title, 'Review the parser');
+    });
+
+    test('a prompt the bridge sent shows in the chat, and the chat waits for '
+        'that turn before sending its own', () async {
+      final key = await start();
+      final wire = wireOf(key);
+      turnsInFlight = 1;
+      wire.notify(kAcpHostPromptMethod, {
+        'sessionId': key.acpSessionId,
+        'prompt': [
+          {'type': 'text', 'text': '[MonkeySSH] Codex finished task t1.'},
+        ],
+      });
+      await _pump();
+
+      final shown = stateOf(key).timeline.entries.whereType<AcpMessageEntry>();
+      expect(shown.single.role, AcpMessageRole.user);
+      expect(
+        shown.single.content.whereType<AcpTextContent>().single.text,
+        '[MonkeySSH] Codex finished task t1.',
+      );
+      expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
+
+      // The user's own message waits for the agent to finish that turn.
+      final sent = manager.prompt(key, const [AcpTextContent('and then?')]);
+      await _pump();
+      expect(wire.paramsFor('session/prompt'), isEmpty);
+      // The turn was watched as it ran, so nothing is loaded again after it.
+      expect(wire.methods, isNot(contains('session/load')));
+
+      turnsInFlight = 0;
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(wire.paramsFor('session/prompt'), hasLength(1));
+      expect(wire.methods, isNot(contains('session/load')));
+      sent.ignore();
+    });
+
+    test('a prompt the bridge sent another session is ignored', () async {
+      final key = await start();
+      wireOf(key).notify(kAcpHostPromptMethod, {
+        'sessionId': 'another-session',
+        'prompt': [
+          {'type': 'text', 'text': 'not for this chat'},
+        ],
+      });
+      await _pump();
+      expect(stateOf(key).timeline.entries, isEmpty);
+      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
     });
   });
 }

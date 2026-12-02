@@ -1738,29 +1738,17 @@ touch "$HOME/installed"
     expect(channel.writes.map(_decodeFrame), contains(containsPair('ack', 1)));
   });
 
-  test('relays handoff calls from a bridge that advertises them', () async {
+  test('carries the handoff messages of a bridge that hands off', () async {
     late _TestChannel channel;
+    Map<String, Object?> output(String method, Map<String, Object?> params) => {
+      'version': 1,
+      'type': 'output',
+      'bridgeId': _bridgeId,
+      'data': {'jsonrpc': '2.0', 'method': method, 'params': params},
+    };
     channel = _TestChannel(
       onWrite: (value) {
         final message = jsonDecode(value) as Map<String, dynamic>;
-        final data = message['data'];
-        if (message['type'] == 'input' &&
-            data is Map &&
-            data['method'] == kAcpHandoffAckMethod) {
-          // The bridge answers a claim directly, like the call itself.
-          channel.addText(
-            _frame({
-              'version': 1,
-              'type': 'output',
-              'bridgeId': _bridgeId,
-              'data': {
-                'jsonrpc': '2.0',
-                'id': data['id'],
-                'result': {'pending': true},
-              },
-            }),
-          );
-        }
         if (message['type'] != 'hello') return;
         channel
           ..addText(
@@ -1774,23 +1762,27 @@ touch "$HOME/installed"
               'bridge': _metadata(),
             }),
           )
-          // The bridge sends a call outside the replay sequence.
+          // The bridge sends both outside the replay sequence.
           ..addText(
-            _frame({
-              'version': 1,
-              'type': 'output',
-              'bridgeId': _bridgeId,
-              'data': {
-                'jsonrpc': '2.0',
-                'method': kAcpHandoffCallMethod,
-                'params': {
-                  'callId': 'call-1',
-                  'scope': 'scope-1',
-                  'tool': 'delegate_task',
-                  'arguments': {'agent': 'codex', 'task': 'Review'},
-                },
-              },
-            }),
+            _frame(
+              output(kAcpHostPromptMethod, {
+                'sessionId': 'session-1',
+                'prompt': [
+                  {'type': 'text', 'text': 'Codex finished task t1.'},
+                ],
+              }),
+            ),
+          )
+          ..addText(
+            _frame(
+              output(kAcpHandoffEventMethod, {
+                'kind': 'started',
+                'sessionId': 'session-1',
+                'bridgeId': _otherBridgeId,
+                'agentLabel': 'Codex',
+                'title': 'Review',
+              }),
+            ),
           );
       },
     );
@@ -1805,18 +1797,23 @@ touch "$HOME/installed"
     expect(transport.supportsAgentHandoff, isFalse);
     final client = AcpClient(AcpJsonRpcConnection(transport: transport));
     addTearDown(client.close);
+    final event = client.handoffEvents.first;
 
-    final call = await client.handoffCalls.first;
+    final prompt = await client.hostPrompts.first;
     expect(transport.supportsAgentHandoff, isTrue);
-    expect(call.callId, 'call-1');
-    expect(call.scope, 'scope-1');
-    expect(call.tool, 'delegate_task');
-    expect(call.arguments, {'agent': 'codex', 'task': 'Review'});
+    expect(prompt.sessionId, 'session-1');
+    expect(prompt.text, 'Codex finished task t1.');
+    expect(
+      AcpHandoffEvent.tryFromJson(7, await event),
+      isA<AcpHandoffEvent>()
+          .having((event) => event.hostId, 'hostId', 7)
+          .having((event) => event.bridgeId, 'bridgeId', _otherBridgeId)
+          .having((event) => event.toLabel, 'toLabel', 'Codex'),
+    );
 
-    expect(await client.claimHandoffCall('call-1'), isTrue);
-    await client.answerHandoffCall(
-      'call-1',
-      const AcpHandoffAnswer.error('Codex is not installed.'),
+    await client.configureHandoff(
+      const AcpHandoffConfig(enabled: true)
+          .toJson(initialize: AcpClient.initializeParams()),
     );
     final inputs = channel.writes
         .map(_decodeFrame)
@@ -1826,17 +1823,12 @@ touch "$HOME/installed"
     expect(inputs, [
       {
         'jsonrpc': '2.0',
-        'id': isNotNull,
-        'method': kAcpHandoffAckMethod,
-        'params': {'callId': 'call-1'},
-      },
-      {
-        'jsonrpc': '2.0',
-        'method': kAcpHandoffResultMethod,
+        'method': kAcpHandoffConfigureMethod,
         'params': {
-          'callId': 'call-1',
-          'text': 'Codex is not installed.',
-          'isError': true,
+          'enabled': true,
+          'autoApprove': false,
+          'initialize': containsPair('protocolVersion', 1),
+          'agents': isEmpty,
         },
       },
     ]);

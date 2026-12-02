@@ -653,9 +653,6 @@ final class MonkeyMuxAcpBridgeService {
   String get _resolvedDeviceLabel => _deviceLabel ??= currentAcpDeviceLabel();
 
   /// Starts a persistent bridge using the exact approved [launchArgv].
-  ///
-  /// With [background] the bridge's MonkeyMux window is created without
-  /// becoming the active window.
   Future<MonkeyMuxAcpBridgeStartResult> start({
     required SshSession session,
     required String providerId,
@@ -663,7 +660,6 @@ final class MonkeyMuxAcpBridgeService {
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
-    bool background = false,
   }) async {
     _validateLaunch(providerId, providerLabel, cwd);
     final installation = await _installer.ensureInstalled(
@@ -700,7 +696,6 @@ final class MonkeyMuxAcpBridgeService {
         providerLabel: providerLabel,
         providerCommand: providerCommand,
         cwd: cwd,
-        background: background,
       );
       _requireType(message, 'started');
       final bridgeId = _readBridgeId(message['bridgeId']);
@@ -742,7 +737,6 @@ final class MonkeyMuxAcpBridgeService {
     required String providerLabel,
     required String providerCommand,
     required String cwd,
-    required bool background,
   }) async {
     final arguments = [
       'acp',
@@ -773,7 +767,6 @@ final class MonkeyMuxAcpBridgeService {
         provider: providerLabel,
         command: providerCommand,
         cwd: cwd,
-        background: background,
       );
       if ((result.exitCode ?? 0) != 0 || result.output.trim().isEmpty) {
         throw const MonkeyMuxAcpBridgeException(
