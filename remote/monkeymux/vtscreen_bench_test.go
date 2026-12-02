@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"net"
 	"os"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func benchTranscript(n int) []byte {
@@ -116,4 +118,53 @@ func BenchmarkVTScreenReflowFullScrollback(b *testing.B) {
 		s.Resize(69, 55)
 		s.Resize(146, 26)
 	}
+}
+
+type discardBenchConn struct{}
+
+func (discardBenchConn) Read([]byte) (int, error)         { return 0, nil }
+func (discardBenchConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (discardBenchConn) Close() error                     { return nil }
+func (discardBenchConn) LocalAddr() net.Addr              { return testAddr("local") }
+func (discardBenchConn) RemoteAddr() net.Addr             { return testAddr("remote") }
+func (discardBenchConn) SetDeadline(time.Time) error      { return nil }
+func (discardBenchConn) SetReadDeadline(time.Time) error  { return nil }
+func (discardBenchConn) SetWriteDeadline(time.Time) error { return nil }
+
+func benchmarkHandleWindowOutput(b *testing.B, payload []byte) {
+	b.Helper()
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		server := newMuxServerWithSize("bench", 80, 24)
+		window := &muxWindow{
+			id:           "@1",
+			index:        0,
+			lastActivity: time.Now(),
+		}
+		server.windows = []*muxWindow{window}
+		server.activeID = "@1"
+		conn := discardBenchConn{}
+		client := newAttachClient(conn, controlMessage{ClientID: "bench", Width: 80, Height: 24})
+		server.mu.Lock()
+		server.attachClients = map[net.Conn]*attachClient{conn: client}
+		server.attachConn = conn
+		server.mu.Unlock()
+		b.StartTimer()
+		for off := 0; off < len(payload); off += 32 * 1024 {
+			end := min(off+32*1024, len(payload))
+			server.handleWindowOutput("@1", payload[off:end])
+		}
+		b.StopTimer()
+		client.close()
+	}
+}
+
+func BenchmarkHandleWindowOutputTUI(b *testing.B) {
+	benchmarkHandleWindowOutput(b, benchTUIFrames(80, 24, 1<<20))
+}
+
+func BenchmarkHandleWindowOutputTranscript(b *testing.B) {
+	benchmarkHandleWindowOutput(b, benchTranscript(1<<20))
 }
