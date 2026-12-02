@@ -163,6 +163,39 @@ void registerWidgetAcpEntryActionsTests() {
       expect(_actions, findsNothing);
     });
 
+    testWidgets('keeps a wrapped prompt timestamp close to the bubble edge', (
+      tester,
+    ) async {
+      await _pumpThread(
+        tester,
+        [
+          AcpUserPromptEntry(
+            id: 'msg-0',
+            startedAt: _sent,
+            parts: const [
+              AcpResourcePart(
+                AcpResourceRef(uri: 'file:///repo/notes.md', name: 'notes.md'),
+              ),
+            ],
+          ),
+        ],
+        forkPoints: {
+          'msg-0': [_point('before', AcpForkSide.before)],
+        },
+      );
+      expect(_layout(tester).debugSharesLastLine, isFalse);
+      final bubble = tester.getRect(find.byType(AcpUserPromptView));
+      final time = tester.getRect(_time);
+      final target = tester.getRect(_corner);
+      expect(bubble.bottom - time.bottom, lessThanOrEqualTo(14));
+      expect(target.height, greaterThanOrEqualTo(32));
+
+      await tester.tapAt(target.bottomCenter - const Offset(0, 1));
+      await tester.pumpAndSettle();
+      expect(findTooltip('Fork before this message'), findsOneWidget);
+      expect(tester.getRect(find.byType(AcpUserPromptView)), bubble);
+    });
+
     testWidgets('history shows a quiet marker that opens its actions', (
       tester,
     ) async {

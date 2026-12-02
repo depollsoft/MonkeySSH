@@ -3251,6 +3251,68 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
       }
 
+      testWidgets('theme picker previews drive the app theme until cancelled', (
+        tester,
+      ) async {
+        session.terminalThemeLightId =
+            monkey_themes.TerminalThemes.githubLightDefault.id;
+        await pumpScreen(tester);
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(TerminalScreen)),
+        );
+        await openTerminalOverflowMenu(tester);
+        await tester.tap(terminalMenuItemButton('Change Theme'));
+        await _settle(tester);
+        const previewTheme = monkey_themes.TerminalThemes.dracula;
+        tester
+            .widget<TerminalThemePicker>(find.byType(TerminalThemePicker))
+            .onThemePreviewed!(previewTheme);
+        await _settle(tester);
+
+        final preview = container.read(terminalAppThemeOverrideProvider);
+        expect(preview?.previewTheme, previewTheme);
+        expect(
+          preview?.lightThemeId,
+          monkey_themes.TerminalThemes.githubLightDefault.id,
+        );
+
+        await tester.tap(find.text('Cancel'));
+        await _settle(tester);
+
+        final restored = container.read(terminalAppThemeOverrideProvider);
+        expect(restored?.previewTheme, isNull);
+        expect(
+          restored?.lightThemeId,
+          monkey_themes.TerminalThemes.githubLightDefault.id,
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+
+      testWidgets('a chosen theme replaces its preview in the app theme', (
+        tester,
+      ) async {
+        await pumpScreen(tester);
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(TerminalScreen)),
+        );
+        await openTerminalOverflowMenu(tester);
+        await tester.tap(terminalMenuItemButton('Change Theme'));
+        await _settle(tester);
+        const chosenTheme = monkey_themes.TerminalThemes.dracula;
+        final picker = tester.widget<TerminalThemePicker>(
+          find.byType(TerminalThemePicker),
+        );
+        picker.onThemePreviewed!(chosenTheme);
+        await _settle(tester);
+        picker.onThemeSelected(chosenTheme);
+        await _settle(tester);
+
+        final chosen = container.read(terminalAppThemeOverrideProvider);
+        expect(chosen?.previewTheme, isNull);
+        expect(chosen?.lightThemeId, chosenTheme.id);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+
       testWidgets(
         'terminal link snapshots follow resizes without terminal output',
         (tester) async {

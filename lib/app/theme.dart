@@ -120,10 +120,14 @@ abstract final class FluttyTheme {
 
     // Chips, badges, bars and the composer sit on this tone. Unset, the
     // container roles fall back to `surface`, which in light themes is the
-    // same as the cards they sit on, so those fills vanished. Dark keeps
-    // `surface`: a step down from the card it already was.
+    // same as the cards they sit on, so those fills vanished. The default
+    // dark `surface` already sits between the page and the card. A dark
+    // terminal theme's `surface` is its page, so its fills sit halfway to
+    // the card (7%) instead, which keeps them visible on both.
     final recessed = isDark
-        ? surface
+        ? (terminalTheme == null
+              ? surface
+              : _blend(background, textPrimary, 0.035))
         : terminalTheme == null
         ? _recessedLight
         : _blend(background, textPrimary, 0.06);

@@ -139,6 +139,12 @@ class AcpUserPromptView extends StatelessWidget {
     final count = segmentCount;
     final isFirstSegment = index == null || index == 0;
     final isLastSegment = index == null || count == null || index == count - 1;
+    // The timestamp's tap target already leaves space below its label.
+    final bottomInset = trailing != null
+        ? FluttyTheme.spacingXs
+        : isLastSegment
+        ? _inset
+        : FluttyTheme.spacingSm;
     const radius = Radius.circular(FluttyTheme.radiusMd);
     final showStatus = entry.queued && isFirstSegment;
     // Steering keeps the button's slot, hidden, so the header occupies the
@@ -283,7 +289,7 @@ class AcpUserPromptView extends StatelessWidget {
                     ? _inset
                     : FluttyTheme.spacingSm,
                 _inset,
-                isLastSegment ? _inset : FluttyTheme.spacingSm,
+                bottomInset,
               ),
               child: AcpTrailingCorner(
                 corner: trailing,

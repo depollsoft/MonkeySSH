@@ -206,8 +206,11 @@ saturated signal (teal) plus two functional status hues (red, amber).
 > Chips, badges, the composer and other fills that sit on cards use the
 > `surfaceContainer`/`Low`/`High` roles. In dark they are Slate Surface, a step
 > below the card; in light they are Recessed (`#EEF0F6`), a step below both the
-> white card and the page. Unbordered fills that must read on the page and on
-> cards alike (inline code, blockquotes, progress tracks) use `outlineVariant`.
+> white card and the page. Terminal-derived themes blend the background toward
+> the foreground instead: 3.5% in dark (halfway to the 7% card, so the
+> composer and bars on the page show as well as badges on cards) and 6% in
+> light (below the 2.5% card). Unbordered fills that must read on the page and
+> on cards alike (inline code, blockquotes, progress tracks) use `outlineVariant`.
 
 ### Tertiary (status)
 - **Alert Red** (`#FF4757`): Errors, destructive actions, failure states.

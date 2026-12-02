@@ -1230,6 +1230,36 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(gatedManager.setupFailure(kept), isNotNull);
       });
 
+      test('closing a window whose agent never answers ends its setup '
+          'without waiting for it', () async {
+        build();
+        final launching = await launchUntilPublished();
+        final closed = published.single;
+        final notSent = expectLater(
+          gatedManager.prompt(closed, const [AcpTextContent('never mind')]),
+          throwsA(isA<AcpPromptNotSentException>()),
+        );
+        await _pump();
+
+        // session/new is never answered.
+        await gatedManager
+            .releaseSessionsForClosingMuxWindow(
+              hostId: closed.hostId,
+              bridgeId: closed.bridgeId,
+            )
+            .timeout(const Duration(seconds: 5));
+        expect(await launching, isA<AcpSessionLaunchFailed>());
+        await notSent;
+        expect(gatedManager.state.sessions, isEmpty);
+        expect(gatedManager.setupFailure(closed), isNull);
+        expect(gatedManager.takeReturnedPrompts(closed), isEmpty);
+
+        // The bridge id is free for whatever starts next on this host.
+        final relaunching = await launchUntilPublished();
+        answerNewSession(published.last);
+        expect(await relaunching, isA<AcpSessionLaunchStarted>());
+      });
+
       test('nothing queued is sent once its window is closing, even when '
           'setup finishes first, unless the window stays open', () async {
         build();
