@@ -444,6 +444,28 @@ func (r *handoffTestRig) noWake(wait time.Duration) {
 	}
 }
 
+// noProviderLine fails if the calling agent's provider is sent a line that
+// contains text within wait.
+func (r *handoffTestRig) noProviderLine(text string, wait time.Duration) {
+	r.t.Helper()
+	deadline := time.After(wait)
+	for {
+		select {
+		case line := <-r.lines:
+			if strings.Contains(line, text) {
+				r.t.Fatalf("the calling agent's provider was sent: %s", line)
+			}
+		case <-deadline:
+			return
+		}
+	}
+}
+
+// shown is the session clients see a task's agent under.
+func (r *handoffTestRig) shown(taskID string) string {
+	return handoffShownSession(r.parent.id, taskID)
+}
+
 func (r *handoffTestRig) endParentTurn(id string) {
 	r.parent.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%q,"result":{"stopReason":"end_turn"}}`, id)), "", nil)
 }
@@ -489,11 +511,49 @@ func TestHandoffWaitingCallReturnsTheOtherAgentsFinalMessage(t *testing.T) {
 	}
 	// The caller has the result, so no message repeats it.
 	rig.noWake(150 * time.Millisecond)
-	// Clients were told about the task and about the prompt the bridge sent.
-	if event := rig.frame(func(data string) bool { return strings.Contains(data, handoffMethodEvent) }); !strings.Contains(event, `"kind":"started"`) ||
-		!strings.Contains(event, `"agentLabel":"Codex"`) || !strings.Contains(event, `"title":"Review calc.py"`) {
-		t.Fatalf("event = %s", event)
+	// Clients saw the other agent as a subagent of the calling session, from
+	// the moment the task was handed off: its name and task, the task as the
+	// message it answers, what it streamed, and its end.
+	shown := rig.shown("t1")
+	for _, want := range []string{
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent-1","update":{` +
+			`"sessionUpdate":"subagent_update","sessionId":"` + shown + `","title":"Codex","description":"Review calc.py",` +
+			`"capabilities":{"cancel":{}},"state":{"state":"running"}}}}`,
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` + shown + `","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Review calc.py"}}}}`,
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` + shown + `","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Looking."}}}}`,
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` + shown + `","update":{"sessionUpdate":"tool_call","toolCallId":"1","title":"Read"}}}`,
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` + shown + `","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"add() is correct."}}}}`,
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent-1","update":{"sessionUpdate":"subagent_update","sessionId":"` + shown + `","state":{"state":"idle","stopReason":"end_turn"}}}}`,
+	} {
+		if got := rig.frame(func(data string) bool { return strings.Contains(data, shown) }); !handoffJSONEqual(t, got, want) {
+			t.Fatalf("frame = %s\nwant    %s", got, want)
+		}
 	}
+	// The agent's own session id is its bridge's business.
+	select {
+	case frame := <-rig.frames:
+		if strings.Contains(string(frame.Data), "child-1") {
+			t.Fatalf("the agent's own session reached the client: %s", frame.Data)
+		}
+	case <-time.After(50 * time.Millisecond):
+	}
+	if info := rig.parent.snapshot(); info.ActiveChildren != 0 {
+		t.Fatalf("active children = %d after the task ended", info.ActiveChildren)
+	}
+}
+
+func handoffJSONEqual(t *testing.T, got string, want string) bool {
+	t.Helper()
+	var a, b any
+	if err := json.Unmarshal([]byte(got), &a); err != nil {
+		t.Fatalf("%v in %s", err, got)
+	}
+	if err := json.Unmarshal([]byte(want), &b); err != nil {
+		t.Fatalf("%v in %s", err, want)
+	}
+	left, _ := json.Marshal(a)
+	right, _ := json.Marshal(b)
+	return string(left) == string(right)
 }
 
 func TestHandoffResultWakesTheCallingAgentWhenItIsIdle(t *testing.T) {
@@ -522,11 +582,16 @@ func TestHandoffResultWakesTheCallingAgentWhenItIsIdle(t *testing.T) {
 	if !strings.Contains(notice, `"sessionId":"parent-1"`) || !strings.Contains(notice, "Looks right.") {
 		t.Fatalf("notice = %s", notice)
 	}
-	if turns := rig.parent.snapshot().InFlightTurn; turns != 1 {
-		t.Fatalf("turns in flight = %d, want the bridge's prompt", turns)
+	// The agent's own turn ended with a result still on its way, so it does
+	// not count as finished until the turn that takes the result has ended.
+	if info := rig.parent.snapshot(); info.InFlightTurn != 1 || info.CompletedTurns != 0 {
+		t.Fatalf("turns in flight = %d, completed = %d", info.InFlightTurn, info.CompletedTurns)
 	}
 	rig.endParentTurn(id)
 	rig.noWake(100 * time.Millisecond)
+	if info := rig.parent.snapshot(); info.CompletedTurns != 1 || info.ActiveChildren != 0 {
+		t.Fatalf("completed turns = %d, active children = %d", info.CompletedTurns, info.ActiveChildren)
+	}
 	if text, _ := rig.call("task_status", `{"task_id":"t1"}`); !strings.Contains(text, "Looks right.") {
 		t.Fatalf("status = %q", text)
 	}
@@ -639,11 +704,117 @@ func TestHandoffChatApprovesOnItsOwnOnlyWhenTheCallingChatDoes(t *testing.T) {
 		case <-time.After(100 * time.Millisecond):
 		}
 		text, _ := rig.call("task_status", `{"task_id":"t1"}`)
-		if text != "Task t1 (Codex): waiting for the user to approve a request in its chat. "+
+		if text != "Task t1 (Codex): waiting for the user to approve a request. "+
 			"Its final message will arrive in this conversation when it finishes." {
 			t.Fatalf("status = %q", text)
 		}
+		// The user is asked in the calling chat, under an id of its bridge.
+		asked := rig.frame(func(data string) bool { return strings.Contains(data, acpPermissionRequestMethod) })
+		if !handoffJSONEqual(t, asked, strings.NewReplacer(`"id":41`, `"id":"monkeymux-relay-1"`, "child-1", rig.shown("t1")).Replace(request)) {
+			t.Fatalf("request = %s", asked)
+		}
+		_ = rig.frame(func(data string) bool { return strings.Contains(data, `"state":"requires_action"`) })
+		// The request counts for the calling chat, where the user answers it.
+		if info := rig.parent.snapshot(); info.PendingPermission != 1 ||
+			info.PermissionSessionRef != acpPushSessionIDRef("parent-1") {
+			t.Fatalf("pending permission requests = %d for %q", info.PendingPermission, info.PermissionSessionRef)
+		}
+		writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":"monkeymux-relay-1","result":{"outcome":{"outcome":"selected","optionId":"yes"}}}`)
+		select {
+		case answer := <-child.answers:
+			if !handoffJSONEqual(t, answer, `{"jsonrpc":"2.0","id":41,"result":{"outcome":{"outcome":"selected","optionId":"yes"}}}`) {
+				t.Fatalf("answer = %s", answer)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the user's answer did not reach the other agent")
+		}
+		_ = rig.frame(func(data string) bool { return strings.Contains(data, `"state":"running"`) })
+		// The calling agent's own provider never sees the exchange.
+		rig.noProviderLine("monkeymux-relay", 100*time.Millisecond)
+		if info := rig.parent.snapshot(); info.PendingPermission != 0 {
+			t.Fatalf("pending permission requests = %d after the answer", info.PendingPermission)
+		}
 	})
+	t.Run("withdrawn", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x"}`); isError {
+			t.Fatal(text)
+		}
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{raw: request}
+		_ = rig.frame(func(data string) bool { return strings.Contains(data, acpPermissionRequestMethod) })
+		child.turns <- handoffTestTurn{raw: `{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":41}}`}
+		if withdrawn := rig.frame(func(data string) bool { return strings.Contains(data, acpCancelRequestMethod) }); !handoffJSONEqual(t, withdrawn,
+			`{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"monkeymux-relay-1"}}`) {
+			t.Fatalf("withdrawal = %s", withdrawn)
+		}
+		rig.noProviderLine("monkeymux-relay", 100*time.Millisecond)
+		if info := rig.parent.snapshot(); info.PendingPermission != 0 {
+			t.Fatalf("pending permission requests = %d after the withdrawal", info.PendingPermission)
+		}
+		// A late answer has nowhere to go.
+		writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":"monkeymux-relay-1","result":{"outcome":{"outcome":"cancelled"}}}`)
+		rig.noProviderLine("monkeymux-relay", 100*time.Millisecond)
+	})
+}
+
+// The user stops a handed-off agent the way they stop any subagent. The
+// calling agent's provider knows no such session, so it is not asked, and
+// the calling agent is told its task ended.
+func TestHandoffClientCanStopTheOtherAgent(t *testing.T) {
+	const request = `{"jsonrpc":"2.0","id":41,"method":"session/request_permission","params":{"sessionId":"child-1","toolCall":{"toolCallId":"1"},"options":[{"optionId":"yes","kind":"allow_once"}]}}`
+	child := newHandoffTestAgent(t, "")
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+	if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x"}`); isError {
+		t.Fatal(text)
+	}
+	_ = handoffTestPrompt(t, child)
+	child.turns <- handoffTestTurn{raw: request}
+	_ = rig.frame(func(data string) bool { return strings.Contains(data, acpPermissionRequestMethod) })
+	writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"`+rig.shown("t1")+`"}}`)
+	select {
+	case session := <-child.cancels:
+		if session != "child-1" {
+			t.Fatalf("cancelled session = %q", session)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the other agent was not stopped")
+	}
+	rig.noProviderLine("session/cancel", 50*time.Millisecond)
+	// What it was asking is answered as cancelled and taken back.
+	select {
+	case answer := <-child.answers:
+		if !handoffJSONEqual(t, answer, `{"jsonrpc":"2.0","id":41,"result":{"outcome":{"outcome":"cancelled"}}}`) {
+			t.Fatalf("answer = %s", answer)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the pending request was not answered")
+	}
+	// The request is taken back and the agent reported stopped, in either
+	// order: one follows the user's stop, the other the agent's own end.
+	withdrawn, stopped := false, false
+	for !withdrawn || !stopped {
+		frame := rig.frame(func(data string) bool {
+			return strings.Contains(data, acpCancelRequestMethod) || strings.Contains(data, `"state":"idle"`)
+		})
+		if strings.Contains(frame, acpCancelRequestMethod) {
+			withdrawn = true
+		} else if stopped = true; !strings.Contains(frame, `"stopReason":"cancelled"`) {
+			t.Fatalf("state = %s", frame)
+		}
+	}
+	id, wake := rig.wake()
+	if !strings.Contains(wake, "Handed-off task t1 (\"x\") with Codex was stopped. It was stopped before it answered.") {
+		t.Fatalf("wake = %q", wake)
+	}
+	rig.endParentTurn(id)
+	// A request addressed to it is refused rather than sent to a provider
+	// that does not know the session.
+	writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":90,"method":"session/prompt","params":{"sessionId":"`+rig.shown("t1")+`","prompt":[]}}`)
+	if refused := rig.frame(func(data string) bool { return strings.Contains(data, `"id":90`) }); !strings.Contains(refused, `"error"`) {
+		t.Fatalf("answer = %s", refused)
+	}
 }
 
 func TestHandoffStoppingTheCallingAgentStopsItsTasksAndDropsTheirResults(t *testing.T) {
@@ -702,7 +873,7 @@ func TestHandoffTaskCanBeStoppedAndWrittenToAgain(t *testing.T) {
 	}
 }
 
-func TestHandoffChatClosingFailsItsTaskAndTellsTheCallingAgent(t *testing.T) {
+func TestHandoffAgentEndingFailsItsTaskAndTellsTheCallingAgent(t *testing.T) {
 	child := newHandoffTestAgent(t, "")
 	rig := newHandoffTestRig(t, handoffTestConfig, child)
 	if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x"}`); isError {
@@ -716,12 +887,12 @@ func TestHandoffChatClosingFailsItsTaskAndTellsTheCallingAgent(t *testing.T) {
 	child.bridge.stop()
 	id, wake := rig.wake()
 	if !strings.Contains(wake, "Handed-off task t1 (\"x\") with Codex did not finish. "+
-		"Its chat was closed or its agent stopped before it answered. What it had said:\n\nHalf an answer") {
+		"Its agent stopped before it answered. What it had said:\n\nHalf an answer") {
 		t.Fatalf("wake = %q", wake)
 	}
 	rig.endParentTurn(id)
 	if text, isError := rig.call("task_send", `{"task_id":"t1","message":"again"}`); !isError ||
-		text != "Task t1's chat is closed. Start a new task instead." {
+		text != "Task t1 has ended and takes no more messages. Start a new task with what it needs to know." {
 		t.Fatalf("send = %q", text)
 	}
 }
@@ -786,6 +957,84 @@ func TestHandoffRefusesWhatItCannotStart(t *testing.T) {
 	}
 }
 
+// A client that reconnects rebuilds the conversation from the calling
+// agent's history, which has nothing of another agent's work. The bridge
+// adds what it holds of it: after the tool call that started the task when
+// the history shows one, and before the load ends otherwise.
+func TestHandoffAgentIsPartOfAHistoryLoad(t *testing.T) {
+	child := newHandoffTestAgent(t, "Looks right.")
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+	if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"Review calc.py","summary":"Review","wait_seconds":30}`); isError {
+		t.Fatal(text)
+	}
+	shown := rig.shown("t1")
+	_ = rig.frame(func(data string) bool { return strings.Contains(data, `"state":"idle"`) })
+	history := func(data string) bool {
+		return strings.Contains(data, shown) || strings.Contains(data, `"id":2`) || strings.Contains(data, "toolCallId")
+	}
+	const toolCall = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"9","status":"completed","rawOutput":"Task t1: Codex finished. Its final message:\n\nLooks right."}}}`
+	agentPart := []string{
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent-1","update":{"sessionUpdate":"subagent_update","sessionId":"` + shown + `","title":"Codex","description":"Review"}}}`,
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` + shown + `","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Review calc.py"}}}}`,
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` + shown + `","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Looks right."}}}}`,
+	}
+	for name, replayed := range map[string][]string{"after its tool call": {toolCall}, "before the load ends": nil} {
+		id := 20 + len(replayed)
+		writeMcpUiClientInput(t, rig.conn, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"session/load","params":{"sessionId":"parent-1","cwd":"/tmp","mcpServers":[]}}`, id))
+		_ = waitProviderLine(t, rig.lines, 2*time.Second)
+		for _, frame := range replayed {
+			rig.parent.publish("output", json.RawMessage(frame), "", nil)
+		}
+		rig.parent.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{}}`, id)), "", nil)
+		want := append(append(append([]string{}, replayed...), agentPart...), fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{}}`, id),
+			// Its state is told again once the load is over, since a client
+			// takes a state only from a live update.
+			`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent-1","update":{"sessionUpdate":"subagent_update","sessionId":"`+shown+`","state":{"state":"idle","stopReason":"end_turn"}}}}`)
+		for _, frame := range want {
+			if got := rig.frame(history); !handoffJSONEqual(t, got, frame) {
+				t.Fatalf("%s: frame = %s\nwant    %s", name, got, frame)
+			}
+		}
+	}
+}
+
+// Agents that finished are kept for a follow-up, but only so many: starting
+// one more stops the one that has waited longest, and the calling chat's
+// bridge stopping stops them all.
+func TestHandoffKeepsAFewFinishedAgentsAndStopsThemWithTheChat(t *testing.T) {
+	agents := make([]*handoffTestAgent, handoffMaxLiveAgents+1)
+	for index := range agents {
+		agents[index] = newHandoffTestAgent(t, "Done.")
+	}
+	rig := newHandoffTestRig(t, handoffTestConfig, agents...)
+	for index := range agents {
+		if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x","wait_seconds":30}`); isError ||
+			!strings.Contains(text, "Codex finished") {
+			t.Fatalf("task %d = %q (error %v)", index+1, text, isError)
+		}
+	}
+	stopped := func(agent *handoffTestAgent) bool { return agent.bridge.snapshot().State == "stopped" }
+	if !stopped(agents[0]) || stopped(agents[1]) {
+		t.Fatalf("stopped: first %v, second %v", stopped(agents[0]), stopped(agents[1]))
+	}
+	if text, isError := rig.call("task_send", `{"task_id":"t1","message":"more"}`); !isError ||
+		!strings.HasPrefix(text, "Task t1 has ended and takes no more messages.") {
+		t.Fatalf("send to a stopped agent = %q", text)
+	}
+	if text, isError := rig.call("task_status", `{"task_id":"t1"}`); isError || !strings.Contains(text, "Done.") {
+		t.Fatalf("status of a stopped agent's task = %q", text)
+	}
+	rig.parent.stop()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if stopped(agents[1]) && stopped(agents[len(agents)-1]) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the agents outlived the calling chat's bridge")
+		}
+	}
+}
+
 func TestHandoffNeedsTheClientsConfiguration(t *testing.T) {
 	t.Run("none yet", func(t *testing.T) {
 		rig := newHandoffTestRig(t, "")
@@ -831,7 +1080,7 @@ func TestHandoffAgentThatNeedsSignInFailsTheTask(t *testing.T) {
 	rig := newHandoffTestRig(t, handoffTestConfig, &handoffTestAgent{bridge: bridge})
 	text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x","wait_seconds":30}`)
 	if !isError || text != "Task t1 with Codex did not finish. Codex needs the user to sign in first. "+
-		"They can do that by opening its chat in MonkeySSH." {
+		"They can do that by starting a chat with it in MonkeySSH." {
 		t.Fatalf("answer = %q (error %v)", text, isError)
 	}
 }

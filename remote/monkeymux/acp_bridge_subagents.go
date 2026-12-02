@@ -152,6 +152,9 @@ func (b *acpBridge) subagentsBusyLocked(root string, now time.Time) bool {
 	if root == "" {
 		return false
 	}
+	if b.handoffBusy[root] {
+		return true
+	}
 	for _, activity := range b.subagents {
 		if activity.root == root && b.subagentActiveLocked(activity, now) {
 			return true
@@ -169,7 +172,8 @@ func (b *acpBridge) activeSubagentCountLocked(now time.Time) int {
 			count++
 		}
 	}
-	return count
+	// A handed-off task that ended still has its result to hand over.
+	return max(count, min(len(b.handoffBusy), 1))
 }
 
 // settleHeldTurnsLocked counts each turn held for subagents whose session no

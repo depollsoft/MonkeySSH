@@ -293,17 +293,22 @@ func (b *acpBridge) notifyClients(data json.RawMessage) {
 	}
 }
 
-// hostBlockedOn reports what the provider waits on the user for: "permission",
-// "input" or nothing.
-func (b *acpBridge) hostBlockedOn() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	attention := b.push.pendingAttentionLocked(b.pendingRequests)
-	switch {
-	case attention.permission > 0:
-		return "permission"
-	case attention.input > 0:
-		return "input"
+// acpAllowOnceOption returns the allow-once option of a permission request,
+// or nothing when it offers none.
+func acpAllowOnceOption(requestParams json.RawMessage) string {
+	var params struct {
+		Options []struct {
+			OptionID string `json:"optionId"`
+			Kind     string `json:"kind"`
+		} `json:"options"`
+	}
+	if json.Unmarshal(requestParams, &params) != nil {
+		return ""
+	}
+	for _, option := range params.Options {
+		if option.Kind == "allow_once" && option.OptionID != "" {
+			return option.OptionID
+		}
 	}
 	return ""
 }
@@ -313,33 +318,231 @@ func (b *acpBridge) hostBlockedOn() string {
 // option. A request without one is left for the user. The app may answer the
 // same request; the bridge forwards whichever answer claims it first.
 func (b *acpBridge) hostApprovePermission(request acpEnvelope) {
-	var params struct {
-		Options []struct {
-			OptionID string `json:"optionId"`
-			Kind     string `json:"kind"`
-		} `json:"options"`
-	}
-	if json.Unmarshal(request.Params, &params) != nil {
+	option := acpAllowOnceOption(request.Params)
+	if option == "" {
 		return
 	}
-	for _, option := range params.Options {
-		if option.Kind != "allow_once" || option.OptionID == "" {
+	b.hostAnswer(request.ID, "result", map[string]any{
+		"outcome": map[string]string{"outcome": "selected", "optionId": option},
+	})
+}
+
+// hostAnswer answers one of the provider's own requests as the bridge, with
+// a result or an error. Like a client's answer, it reaches the provider only
+// if no other answer claimed the request first.
+func (b *acpBridge) hostAnswer(id json.RawMessage, field string, value any) {
+	if response, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, field: value}); err == nil {
+		b.hostAnswerRaw(response)
+	}
+}
+
+// hostAnswerRaw is hostAnswer for an answer that is already encoded.
+func (b *acpBridge) hostAnswerRaw(response json.RawMessage) {
+	envelope := parseAcpEnvelope(response)
+	if b.claimClientResponse(envelope) == acpClaimForward {
+		_ = b.forwardInput(response, envelope)
+	}
+}
+
+// hostPublish puts a frame the bridge wrote itself into the provider's
+// output, so it takes a sequence, is replayed to a client that attaches
+// later and is read like anything the provider said.
+func (b *acpBridge) hostPublish(frame any) bool {
+	data, err := json.Marshal(frame)
+	return err == nil && b.hostPublishRaw(data)
+}
+
+// hostPublishRaw is hostPublish for a frame that is already encoded.
+func (b *acpBridge) hostPublishRaw(data json.RawMessage) bool {
+	b.mu.Lock()
+	running := b.state == "running"
+	b.mu.Unlock()
+	return running && b.publish("output", data, "", nil)
+}
+
+// hostPublishUpdate publishes a live session/update for sessionID.
+func (b *acpBridge) hostPublishUpdate(sessionID string, update map[string]any) bool {
+	data, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params":  map[string]any{"sessionId": sessionID, "update": update},
+	})
+	return err == nil && b.hostPublishLive(data)
+}
+
+// acpHostRelayFrame is one frame a driven bridge's provider wrote.
+type acpHostRelayFrame struct {
+	envelope acpEnvelope
+	data     json.RawMessage
+	// cancelled is the key of a request of its own the provider withdrew.
+	cancelled string
+	// approving is set for a permission request the bridge answers itself.
+	approving bool
+}
+
+// acpHostRelayIDPrefix starts the id of every request a bridge publishes for
+// another bridge's provider.
+const acpHostRelayIDPrefix = "monkeymux-relay-"
+
+func isAcpHostRelayKey(key string) bool {
+	return strings.HasPrefix(key, `"`+acpHostRelayIDPrefix)
+}
+
+// addHostRoute has the answer to the request key go to deliver instead of
+// this bridge's provider.
+func (b *acpBridge) addHostRoute(key string, deliver func(response json.RawMessage)) {
+	b.mu.Lock()
+	if b.hostRoutes == nil {
+		b.hostRoutes = map[string]func(json.RawMessage){}
+	}
+	b.hostRoutes[key] = deliver
+	b.mu.Unlock()
+}
+
+func (b *acpBridge) dropHostRoute(key string) {
+	b.mu.Lock()
+	delete(b.hostRoutes, key)
+	b.mu.Unlock()
+}
+
+// takeHostRoute returns where a response goes when it is not for this
+// bridge's provider.
+func (b *acpBridge) takeHostRoute(envelope acpEnvelope) func(json.RawMessage) {
+	if len(envelope.ID) == 0 || len(envelope.Method) > 0 {
+		return nil
+	}
+	key := acpRequestKey(envelope.ID)
+	if !isAcpHostRelayKey(key) {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	route := b.hostRoutes[key]
+	delete(b.hostRoutes, key)
+	if route == nil {
+		// The request was withdrawn; its answer has nowhere to go.
+		return func(json.RawMessage) {}
+	}
+	return route
+}
+
+// addHostChild records a session this bridge shows for another bridge's
+// agent.
+func (b *acpBridge) addHostChild(session string) {
+	b.mu.Lock()
+	if b.hostChildren == nil {
+		b.hostChildren = map[string]bool{}
+	}
+	b.hostChildren[session] = true
+	b.mu.Unlock()
+}
+
+// hostPublishLive publishes a frame about a host child's present: its state,
+// what it streams, what it asks. During a history load a client reads
+// everything as the past, so the frame waits for the load to end.
+func (b *acpBridge) hostPublishLive(data json.RawMessage) bool {
+	deadline := time.Now().Add(acpHostLoadWait)
+	for {
+		b.mu.Lock()
+		loading := len(b.loadingSessions) > 0 && b.state == "running"
+		b.mu.Unlock()
+		if !loading || time.Now().After(deadline) {
+			return b.hostPublishRaw(data)
+		}
+		select {
+		case <-b.done:
+			return false
+		case <-time.After(acpHostIdlePoll):
+		}
+	}
+}
+
+// acpHostLoadWait bounds how long a live frame waits for a history load.
+var acpHostLoadWait = 30 * time.Second
+
+// hostChildFramesLocked returns the frames that show a host child and its
+// descendants again: their announcements, then what the transcript holds of
+// their conversation.
+func (b *acpBridge) hostChildFramesLocked(child string) []json.RawMessage {
+	var frames []json.RawMessage
+	for _, association := range b.childAssociations {
+		if !b.sessionInTreeLocked(association.Update.Child, child) {
 			continue
 		}
-		response, err := json.Marshal(map[string]any{
+		update := map[string]any{"sessionUpdate": "subagent_update", "sessionId": association.Update.Child}
+		if association.Update.Title != nil {
+			update["title"] = association.Update.Title
+		}
+		if association.Update.Description != nil {
+			update["description"] = association.Update.Description
+		}
+		frame, err := json.Marshal(map[string]any{
 			"jsonrpc": "2.0",
-			"id":      request.ID,
-			"result": map[string]any{
-				"outcome": map[string]string{"outcome": "selected", "optionId": option.OptionID},
-			},
+			"method":  "session/update",
+			"params":  map[string]any{"sessionId": association.Parent, "update": update},
 		})
-		if err != nil {
-			return
+		if err == nil {
+			frames = append(frames, frame)
 		}
-		envelope := parseAcpEnvelope(response)
-		if b.claimClientResponse(envelope) == acpClaimForward {
-			_ = b.forwardInput(response, envelope)
+	}
+	for _, entry := range b.transcript.entries {
+		if entry.prompt || acpSessionStateKind(entry.kind) || b.stagedLoadLocked(entry) != nil ||
+			!b.sessionInTreeLocked(entry.sessionID, child) {
+			continue
 		}
+		frames = append(frames, entry.encoded())
+	}
+	return frames
+}
+
+// replayHostChild publishes a host child's part of the conversation into the
+// history load loadID, once per load.
+func (b *acpBridge) replayHostChild(loadID string, child string) {
+	b.mu.Lock()
+	if !b.hostChildren[child] || b.hostChildReplays[child] == loadID {
+		b.mu.Unlock()
 		return
 	}
+	if b.hostChildReplays == nil {
+		b.hostChildReplays = map[string]string{}
+	}
+	b.hostChildReplays[child] = loadID
+	frames := b.hostChildFramesLocked(child)
+	b.mu.Unlock()
+	for _, frame := range frames {
+		b.publish("output", frame, "", nil)
+	}
+}
+
+// replayHostChildrenForLoad runs before the response to a client request is
+// published. If the request is a history load, the host children of its
+// session that the load has not carried yet are published first, so they are
+// part of the history the client rebuilds.
+func (b *acpBridge) replayHostChildrenForLoad(requestID string) {
+	b.mu.Lock()
+	root, loading := b.loadingSessions[requestID]
+	var children []string
+	if loading {
+		for _, association := range b.childAssociations {
+			child := association.Update.Child
+			if b.hostChildren[child] && b.hostChildReplays[child] != requestID &&
+				b.sessionInTreeLocked(child, root) {
+				children = append(children, child)
+			}
+		}
+	}
+	b.mu.Unlock()
+	if !loading {
+		return
+	}
+	for _, child := range children {
+		b.replayHostChild(requestID, child)
+	}
+	b.mu.Lock()
+	for child, load := range b.hostChildReplays {
+		if load == requestID {
+			delete(b.hostChildReplays, child)
+		}
+	}
+	b.mu.Unlock()
 }

@@ -1,35 +1,44 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
 
-// A handed-off task is an ordinary native chat the bridge started: a second
-// bridge with its own MonkeyMux window, which the user can open, answer and
-// write to like any other. The bridge that owns the calling agent keeps the
-// task here, drives the other agent's turns and hands each result back:
-// as the answer of a tool call that is waiting for it, and otherwise as a new
-// message to the calling agent once that agent is idle.
+// A handed-off task runs in a second bridge the calling chat's bridge
+// started, with no window: clients see its agent as a subagent of the calling
+// session (acp_handoff_relay.go). The calling bridge keeps the task here,
+// drives the other agent's turns and hands each result back: as the answer
+// of a tool call that is waiting for it, and otherwise as a new message to
+// the calling agent once that agent is idle.
 //
-// Tasks live as long as the calling chat's bridge. They need no client: the
-// rules a client would apply are fixed when it configures the bridge.
+// Tasks live as long as the calling chat's bridge, and their agents stop
+// with it. They need no client: the rules a client would apply are fixed
+// when it configures the bridge.
 //
-//   - Permissions: a handed-off chat approves on its own exactly when the
+//   - Permissions: a handed-off agent approves on its own exactly when the
 //     calling chat does, never more. Anything left to ask is answered by the
-//     user in that chat; the calling agent is only told the task is waiting.
+//     user in the calling chat; the calling agent is only told the task is
+//     waiting.
 //   - Results: one result is handed over once. Reading it through a tool
 //     call cancels the message that would have carried it, and results that
 //     end while the agent is busy arrive together.
 //   - Stop: the user stopping the calling agent stops its running tasks and
 //     drops the results it was owed, which stay readable through task_status.
+//     Stopping one task's agent ends that task, and the calling agent is
+//     told.
 const (
 	handoffMaxRunningTasks = 4
+	// handoffMaxLiveAgents bounds the handed-off agents one bridge keeps
+	// running, working or kept for a follow-up.
+	handoffMaxLiveAgents   = 4
 	handoffMaxTrackedTasks = 64
 	handoffMaxTaskRunes    = 100_000
 	handoffMaxTitleRunes   = 80
@@ -66,11 +75,20 @@ type handoffTask struct {
 	cwd     string
 	child   *acpBridge
 
+	// shown is the session clients see the agent under.
+	shown string
+
 	// The rest is guarded by the bridge state's mu.
+	// childSession is the session the agent opened, once it has.
 	childSession string
-	status       handoffTaskStatus
-	result       string
-	turn         int
+	// closed is set once the agent was stopped; the task keeps its result.
+	closed bool
+	// relayed holds the agent's requests that wait for a client's answer,
+	// by the id this bridge published them under.
+	relayed map[string]handoffRelayedRequest
+	status  handoffTaskStatus
+	result  string
+	turn    int
 	// delivered is set once the calling agent was given the current result.
 	delivered bool
 	// quiet drops the message that would carry the current result.
@@ -82,6 +100,10 @@ type handoffTask struct {
 	waiters    int
 	delivering int
 	settled    chan struct{}
+
+	// announcing orders the task's announcements; announced is the last.
+	announcing sync.Mutex
+	announced  string
 }
 
 func handoffFailure(text string) handoffCallOutcome {
@@ -111,7 +133,7 @@ func handoffResultText(text string) string {
 		return text
 	}
 	return handoffClip(text, handoffMaxResultRunes) +
-		"\n\n[Cut here: the message was longer. The rest is in its chat.]"
+		"\n\n[Cut here: the message was longer.]"
 }
 
 // matchHandoffAgent finds the agent a caller named: by id, label or alias,
@@ -191,9 +213,9 @@ func handoffStatusWord(task *handoffTask, blocked string) string {
 	}
 	switch blocked {
 	case "permission":
-		return "waiting for the user to approve a request in its chat"
+		return "waiting for the user to approve a request"
 	case "input":
-		return "waiting for the user to answer a question in its chat"
+		return "waiting for the user to answer a question"
 	}
 	return "still working"
 }
@@ -224,6 +246,7 @@ func (b *acpBridge) runHandoffTool(
 	var arguments struct {
 		Agent       string  `json:"agent"`
 		Task        string  `json:"task"`
+		Summary     string  `json:"summary"`
 		Title       string  `json:"title"`
 		TaskID      string  `json:"task_id"`
 		Message     string  `json:"message"`
@@ -237,13 +260,15 @@ func (b *acpBridge) runHandoffTool(
 	case "list_agents":
 		return state.listAgents(config, scope.sessionID)
 	case "delegate_task":
-		return state.delegate(ctx, b, config, scope, arguments.Agent, arguments.Task, arguments.Title, wait)
+		// `title` is what the argument was called before.
+		return state.delegate(ctx, b, config, scope, arguments.Agent, arguments.Task,
+			cmp.Or(arguments.Summary, arguments.Title), wait)
 	case "task_status":
 		return state.status(ctx, scope.sessionID, arguments.TaskID, wait)
 	case "task_send":
 		return state.send(ctx, b, scope.sessionID, arguments.TaskID, arguments.Message, wait)
 	case "task_cancel":
-		return state.cancel(scope.sessionID, arguments.TaskID)
+		return state.cancel(b, scope.sessionID, arguments.TaskID)
 	}
 	return handoffFailure("Unknown tool.")
 }
@@ -262,28 +287,21 @@ func (s *handoffBridgeState) listAgents(config *handoffConfig, session string) h
 			lines = append(lines, line)
 		}
 	}
-	type row struct {
-		task    *handoffTask
-		running bool
-	}
+	type row struct{ task *handoffTask }
 	s.mu.Lock()
 	var rows []row
 	for _, task := range s.tasksOfLocked(session) {
-		rows = append(rows, row{task, task.status == handoffTaskRunning})
+		rows = append(rows, row{task})
 	}
 	s.mu.Unlock()
 	if len(rows) > 0 {
 		lines = append(lines, "", "Tasks handed off from this conversation:")
+		s.mu.Lock()
 		for _, row := range rows {
-			blocked := ""
-			if row.running {
-				blocked = row.task.child.hostBlockedOn()
-			}
-			s.mu.Lock()
 			lines = append(lines, fmt.Sprintf("- %s (%s, %q): %s", row.task.id,
-				row.task.agent.Label, row.task.title, handoffStatusWord(row.task, blocked)))
-			s.mu.Unlock()
+				row.task.agent.Label, row.task.title, handoffStatusWord(row.task, row.task.blockedOnLocked())))
 		}
+		s.mu.Unlock()
 	}
 	return handoffCallOutcome{Text: strings.Join(lines, "\n")}
 }
@@ -344,10 +362,35 @@ func (s *handoffBridgeState) delegate(
 			"Wait for one to finish or cancel one.", handoffMaxRunningTasks))
 	}
 	s.launching[scope.sessionID]++
+	// An agent kept for a follow-up makes room for a new one, oldest first.
+	var evicted []*handoffTask
+	live := 0
+	for _, launching := range s.launching {
+		live += launching
+	}
+	for _, task := range s.tasks {
+		if !task.closed {
+			live++
+		}
+	}
+	for _, task := range s.tasks {
+		if live <= handoffMaxLiveAgents {
+			break
+		}
+		if !task.closed && task.status != handoffTaskRunning {
+			task.closed = true
+			evicted = append(evicted, task)
+			live--
+		}
+	}
 	s.mu.Unlock()
+	s.syncBusy(b, scope.sessionID)
+	for _, task := range evicted {
+		task.child.stop()
+	}
 
 	// The launch does not end with the call: an agent that withdraws the
-	// call must not leave a window without a task.
+	// call must not leave a process without a task.
 	launchCtx, cancel := context.WithTimeout(s.ctx, handoffLaunchTimeout)
 	child, err := b.handoffLauncher(launchCtx, b, *agent, cwd, config.AutoApprove)
 	cancel()
@@ -355,43 +398,78 @@ func (s *handoffBridgeState) delegate(
 	s.launching[scope.sessionID]--
 	if err != nil {
 		s.mu.Unlock()
+		s.syncBusy(b, scope.sessionID)
 		return handoffFailure(fmt.Sprintf("%s could not start: %s.", agent.Label, err.Error()))
 	}
 	s.nextTask++
+	taskID := fmt.Sprintf("t%d", s.nextTask)
 	task := &handoffTask{
-		id:      fmt.Sprintf("t%d", s.nextTask),
+		id:      taskID,
+		shown:   handoffShownSession(b.id, taskID),
 		session: scope.sessionID,
 		agent:   *agent,
 		title:   handoffTitle(title, instructions),
 		cwd:     cwd,
 		child:   child,
 		turn:    1,
+		relayed: map[string]handoffRelayedRequest{},
 		settled: make(chan struct{}),
 	}
 	s.tasks = append(s.tasks, task)
-	s.trimTasksLocked()
+	forgotten := s.trimTasksLocked()
 	s.mu.Unlock()
-	b.emitHandoffEvent("started", task)
-	go s.runTurn(b, task, 1, handoffFirstPrompt(b.provider, instructions), config.Initialize)
+	for _, old := range forgotten {
+		s.closeTask(old)
+	}
+	child.mu.Lock()
+	child.hostRelay = func(frame acpHostRelayFrame) { s.relay(b, task, frame) }
+	child.mu.Unlock()
+	s.syncBusy(b, scope.sessionID)
+	go s.runTurn(b, task, 1, handoffFirstPrompt(b.provider, instructions), instructions, config.Initialize)
 
 	if outcome, ok := s.waitForResult(ctx, task, wait); ok {
 		return outcome
 	}
-	return handoffCallOutcome{Text: fmt.Sprintf("Started task %s with %s. It runs in its own chat, "+
-		"which the user can open in MonkeySSH. Its final message will arrive in this conversation "+
-		"as a new message, so do not poll: carry on with other work, or end your turn if nothing "+
-		"is left.", task.id, agent.Label)}
+	return handoffCallOutcome{Text: fmt.Sprintf("Started task %s with %s. The user sees it working "+
+		"in this conversation. Its final message will arrive here as a new message, so do not "+
+		"poll: carry on with other work, or end your turn if nothing is left.", task.id, agent.Label)}
 }
 
-// trimTasksLocked forgets the oldest ended tasks over the limit.
-func (s *handoffBridgeState) trimTasksLocked() {
+// trimTasksLocked forgets the oldest ended tasks over the limit and returns
+// them, for their agents to be stopped.
+func (s *handoffBridgeState) trimTasksLocked() []*handoffTask {
+	var forgotten []*handoffTask
 	for index := 0; len(s.tasks) > handoffMaxTrackedTasks && index < len(s.tasks); {
 		if s.tasks[index].status == handoffTaskRunning {
 			index++
 			continue
 		}
+		forgotten = append(forgotten, s.tasks[index])
 		s.tasks = append(s.tasks[:index], s.tasks[index+1:]...)
 	}
+	return forgotten
+}
+
+// blockedOnLocked reports what a running task waits on the user for:
+// "permission", "input" or nothing.
+func (t *handoffTask) blockedOnLocked() string {
+	blocked := ""
+	if t.status != handoffTaskRunning {
+		return blocked
+	}
+	for _, request := range t.relayed {
+		if request.permission {
+			return "permission"
+		}
+		blocked = "input"
+	}
+	return blocked
+}
+
+func (s *handoffBridgeState) blockedOn(task *handoffTask) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return task.blockedOnLocked()
 }
 
 // The other agent is told who is writing: it would otherwise take the task
@@ -425,12 +503,11 @@ func (s *handoffBridgeState) status(
 	if outcome, ok := s.waitForResult(ctx, task, wait); ok {
 		return outcome
 	}
-	blocked := task.child.hostBlockedOn()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return handoffCallOutcome{Text: fmt.Sprintf("Task %s (%s): %s. Its final message will arrive "+
 		"in this conversation when it finishes.", task.id, task.agent.Label,
-		handoffStatusWord(task, blocked))}
+		handoffStatusWord(task, task.blockedOnLocked()))}
 }
 
 func (s *handoffBridgeState) send(
@@ -458,9 +535,10 @@ func (s *handoffBridgeState) send(
 		return handoffFailure(fmt.Sprintf("%s is still working on task %s. Wait for its result, "+
 			"or stop it with task_cancel first.", task.agent.Label, task.id))
 	}
-	if task.childSession == "" || !task.child.hostRunning() {
+	if task.childSession == "" || task.closed || !task.child.hostRunning() {
 		s.mu.Unlock()
-		return handoffFailure(fmt.Sprintf("Task %s's chat is closed. Start a new task instead.", task.id))
+		return handoffFailure(fmt.Sprintf("Task %s has ended and takes no more messages. "+
+			"Start a new task with what it needs to know.", task.id))
 	}
 	task.turn++
 	task.status = handoffTaskRunning
@@ -471,7 +549,8 @@ func (s *handoffBridgeState) send(
 	task.settled = make(chan struct{})
 	turn := task.turn
 	s.mu.Unlock()
-	go s.runTurn(b, task, turn, handoffFollowUpPrompt(b.provider, message), nil)
+	s.syncBusy(b, session)
+	go s.runTurn(b, task, turn, handoffFollowUpPrompt(b.provider, message), message, nil)
 
 	if outcome, ok := s.waitForResult(ctx, task, wait); ok {
 		return outcome
@@ -480,7 +559,7 @@ func (s *handoffBridgeState) send(
 		"this conversation as a new message.", task.agent.Label, task.id)}
 }
 
-func (s *handoffBridgeState) cancel(session string, taskID string) handoffCallOutcome {
+func (s *handoffBridgeState) cancel(b *acpBridge, session string, taskID string) handoffCallOutcome {
 	s.mu.Lock()
 	task := s.findLocked(session, taskID)
 	if task == nil {
@@ -492,27 +571,40 @@ func (s *handoffBridgeState) cancel(session string, taskID string) handoffCallOu
 		return handoffCallOutcome{Text: fmt.Sprintf("Task %s is not running: %s. It keeps its result.",
 			task.id, handoffStatusWord(task, ""))}
 	}
+	s.mu.Unlock()
 	// The caller asked for the stop, so it needs no message about it.
+	if !s.stopTask(b, task, true) {
+		return handoffFailure(fmt.Sprintf("Task %s could not be stopped; its agent may have ended.", task.id))
+	}
+	return handoffCallOutcome{Text: fmt.Sprintf("Asked %s to stop task %s.", task.agent.Label, task.id)}
+}
+
+// stopTask ends a running task's turn as stopped and takes back what it was
+// asking the user. With quiet the calling agent gets no message about it.
+func (s *handoffBridgeState) stopTask(b *acpBridge, task *handoffTask, quiet bool) bool {
+	s.mu.Lock()
+	if task.status != handoffTaskRunning {
+		s.mu.Unlock()
+		return true
+	}
 	task.stopRequested = true
-	task.quiet = true
+	if quiet {
+		task.quiet = true
+	}
 	childSession := task.childSession
 	s.mu.Unlock()
+	s.syncBusy(b, task.session)
+	var err error
 	if childSession != "" {
-		if err := task.child.hostNotify("session/cancel", map[string]string{"sessionId": childSession}); err != nil {
-			return handoffFailure(fmt.Sprintf("Task %s could not be stopped; its chat may be closed.", task.id))
-		}
+		err = task.child.hostNotify("session/cancel", map[string]string{"sessionId": childSession})
 	}
-	return handoffCallOutcome{Text: fmt.Sprintf("Asked %s to stop task %s. Its chat stays open "+
-		"for the user.", task.agent.Label, task.id)}
+	s.withdrawRequests(b, task, "", true)
+	return err == nil
 }
 
 // parentStopped runs when the user stopped the turn of session.
-func (s *handoffBridgeState) parentStopped(session string) {
-	type stop struct {
-		child   *acpBridge
-		session string
-	}
-	var stops []stop
+func (s *handoffBridgeState) parentStopped(b *acpBridge, session string) {
+	var running []*handoffTask
 	s.mu.Lock()
 	for _, task := range s.tasksOfLocked(session) {
 		if task.delivered {
@@ -520,16 +612,14 @@ func (s *handoffBridgeState) parentStopped(session string) {
 		}
 		task.quiet = true
 		if task.status == handoffTaskRunning {
-			task.stopRequested = true
-			if task.childSession != "" {
-				stops = append(stops, stop{task.child, task.childSession})
-			}
+			running = append(running, task)
 		}
 	}
 	s.mu.Unlock()
-	for _, stop := range stops {
-		_ = stop.child.hostNotify("session/cancel", map[string]string{"sessionId": stop.session})
+	for _, task := range running {
+		s.stopTask(b, task, true)
 	}
+	s.syncBusy(b, session)
 }
 
 // waitForResult returns the answer carrying the task's result when its
@@ -562,7 +652,7 @@ func (s *handoffBridgeState) waitForResult(
 			case <-poll.C:
 				// One poll can catch a request the bridge is about to
 				// approve on its own; two in a row is a request that waits.
-				if task.child.hostBlockedOn() != "" {
+				if s.blockedOn(task) != "" {
 					blockedPolls++
 				} else {
 					blockedPolls = 0
@@ -600,18 +690,18 @@ func (s *handoffBridgeState) waitForResult(
 
 // finishDelivery records whether an answer carrying a task's result reached
 // its caller.
-func (s *handoffBridgeState) finishDelivery(task *handoffTask, turn int, delivered bool) {
+func (s *handoffBridgeState) finishDelivery(b *acpBridge, task *handoffTask, turn int, delivered bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	task.delivering--
-	if task.turn != turn {
-		return
-	}
-	if delivered {
+	switch {
+	case task.turn != turn:
+	case delivered:
 		task.delivered = true
-		return
+	default:
+		s.scheduleWakeIfOwedLocked(task)
 	}
-	s.scheduleWakeIfOwedLocked(task)
+	s.mu.Unlock()
+	s.syncBusy(b, task.session)
 }
 
 func (t *handoffTask) owedLocked() bool {
@@ -628,15 +718,24 @@ func (s *handoffBridgeState) scheduleWakeIfOwedLocked(task *handoffTask) {
 }
 
 // runTurn drives one turn of a task's agent: for the first, the agent's
-// session setup, then the prompt, then the result.
+// session setup, then the prompt, then the result. text is what the agent
+// is sent, and shown the part of it the calling agent wrote.
 func (s *handoffBridgeState) runTurn(
 	b *acpBridge,
 	task *handoffTask,
 	turn int,
 	text string,
+	shown string,
 	initialize json.RawMessage,
 ) {
+	// Clients are told before anything else happens, so the user sees the
+	// agent from the moment it was given the task, and everything it then
+	// streams has a subagent to belong to.
+	s.announce(b, task, false)
+	s.showPrompt(b, task, shown)
 	status, result := s.driveTurn(task, text, initialize)
+	// Whatever it still asked the user has no one left to answer to.
+	s.withdrawRequests(b, task, "", true)
 	s.mu.Lock()
 	if task.turn != turn {
 		s.mu.Unlock()
@@ -646,12 +745,16 @@ func (s *handoffBridgeState) runTurn(
 	task.result = handoffResultText(result)
 	close(task.settled)
 	s.scheduleWakeIfOwedLocked(task)
+	started := task.childSession != ""
 	s.mu.Unlock()
-	kind := "finished"
-	if status == handoffTaskFailed {
-		kind = "failed"
+	s.announce(b, task, false)
+	s.syncBusy(b, task.session)
+	if !started || !task.child.hostRunning() {
+		// An agent that never opened a session, or ended, has no follow-up.
+		s.closeTask(task)
+		return
 	}
-	b.emitHandoffEvent(kind, task)
+	go s.closeWhenIdle(task, turn)
 }
 
 func (s *handoffBridgeState) driveTurn(
@@ -700,7 +803,7 @@ func (s *handoffBridgeState) driveTurn(
 		return handoffTaskFailed, fmt.Sprintf("%s reported an error: %s.%s", label,
 			handoffClip(strings.TrimSpace(rpcError.Message), 300), said)
 	case err != nil:
-		return handoffTaskFailed, "Its chat was closed or its agent stopped before it answered." + said
+		return handoffTaskFailed, "Its agent stopped before it answered." + said
 	}
 	s.mu.Lock()
 	stopRequested := task.stopRequested
@@ -729,8 +832,8 @@ func handoffSetupProblem(label string, err error) string {
 	var rpcError *acpHostRPCError
 	switch {
 	case errors.As(err, &rpcError) && rpcError.Code == acpAuthRequiredCode:
-		return fmt.Sprintf("%s needs the user to sign in first. They can do that by opening its "+
-			"chat in MonkeySSH.", label)
+		return fmt.Sprintf("%s needs the user to sign in first. They can do that by starting a "+
+			"chat with it in MonkeySSH.", label)
 	case errors.As(err, &rpcError):
 		return fmt.Sprintf("%s could not start a session: %s.", label,
 			handoffClip(strings.TrimSpace(rpcError.Message), 300))
@@ -766,6 +869,7 @@ func (s *handoffBridgeState) wakeSession(b *acpBridge, session string) {
 		if len(due) == 0 {
 			delete(s.wakers, session)
 			s.mu.Unlock()
+			s.syncBusy(b, session)
 			return
 		}
 		text, sent := handoffWakeText(due)
@@ -776,16 +880,18 @@ func (s *handoffBridgeState) wakeSession(b *acpBridge, session string) {
 		}
 		s.mu.Unlock()
 		if _, err := b.hostPrompt(s.ctx, session, text); err != nil {
-			// The results stay readable through task_status; a later task
-			// ending tries the message again.
+			// The agent did not take the message. The results stay
+			// readable through task_status, and nothing waits on them.
 			s.mu.Lock()
 			for index, task := range sent {
 				if task.turn == turns[index] {
 					task.delivered = false
+					task.quiet = true
 				}
 			}
 			delete(s.wakers, session)
 			s.mu.Unlock()
+			s.syncBusy(b, session)
 			return
 		}
 	}
@@ -823,27 +929,4 @@ func handoffWakeText(due []*handoffTask) (string, []*handoffTask) {
 	return "[MonkeySSH: this message is from MonkeySSH, not the user.]\n\n" +
 		strings.Join(parts, "\n\n---\n\n") +
 		"\n\n(Reply to a task with task_send, or carry on.)", due
-}
-
-// emitHandoffEvent tells attached clients that a task started or ended, so
-// they can point the user at its chat. Nothing depends on it arriving.
-func (b *acpBridge) emitHandoffEvent(kind string, task *handoffTask) {
-	data, err := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"method":  handoffMethodEvent,
-		"params": map[string]string{
-			"kind":       kind,
-			"taskId":     task.id,
-			"sessionId":  task.session,
-			"title":      task.title,
-			"agentId":    task.agent.ID,
-			"agentLabel": task.agent.Label,
-			"providerId": task.agent.ProviderID,
-			"bridgeId":   task.child.id,
-			"fromLabel":  b.provider,
-		},
-	})
-	if err == nil {
-		b.notifyClients(data)
-	}
 }

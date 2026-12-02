@@ -23,11 +23,12 @@ import (
 // sends in a session's mcpServers. That server holds no state: each tool call
 // goes to the bridge, which carries it out (acp_handoff_tasks.go).
 //
-// The bridge starts the other agent itself, as a native chat with its own
-// MonkeyMux window, sends it the task and hands its final message back, so a
-// handoff runs to the end while no client is attached. The client's part is
-// to say beforehand how each agent is started (the configure message), since
-// only it knows which agents are set up and with which flags.
+// The bridge starts the other agent itself, behind a second bridge with no
+// window, sends it the task and hands its final message back, so a handoff
+// runs to the end while no client is attached. Clients see the other agent
+// as a subagent of the calling chat (acp_handoff_relay.go). The client's part
+// is to say beforehand how each agent is started (the configure message),
+// since only it knows which agents are set up and with which flags.
 const (
 	acpAgentHandoffCapability = "agent_handoff"
 
@@ -37,7 +38,6 @@ const (
 	handoffSubcommand    = "mcp-handoff"
 
 	handoffMethodConfigure = "monkeyssh/handoff/configure"
-	handoffMethodEvent     = "monkeyssh/handoff/event"
 
 	handoffHelloFrameType  = "handoff_hello"
 	handoffCallFrameType   = "handoff_call"
@@ -139,8 +139,8 @@ func (c *handoffConfig) valid() bool {
 	return true
 }
 
-// handoffLauncher starts an agent as a native chat with its own window and
-// returns its bridge.
+// handoffLauncher starts an agent behind a bridge of its own and returns
+// that bridge.
 type handoffLauncher func(
 	ctx context.Context,
 	parent *acpBridge,
@@ -169,6 +169,10 @@ type handoffBridgeState struct {
 	stop context.CancelFunc
 	// wake hands a session the results it is owed.
 	wake func(session string)
+	// nextRelay numbers the requests published for handed-off agents.
+	nextRelay uint64
+	// busyMu orders syncBusy calls; it is taken before mu and the bridge's.
+	busyMu sync.Mutex
 }
 
 func (b *acpBridge) ensureHandoffState() *handoffBridgeState {
@@ -190,6 +194,7 @@ func (b *acpBridge) ensureHandoffState() *handoffBridgeState {
 			go func() {
 				<-done
 				state.stop()
+				state.closeAll()
 			}()
 		}
 	}
@@ -197,7 +202,7 @@ func (b *acpBridge) ensureHandoffState() *handoffBridgeState {
 }
 
 // offersHandoff reports whether this bridge can carry out handoffs: it runs
-// in a MonkeyMux server, which can open windows, and its own agent was not
+// in a MonkeyMux server, which can start agents, and its own agent was not
 // started by a handoff. One level keeps a task from fanning out unseen.
 func (b *acpBridge) offersHandoff() bool {
 	return b.handoffLauncher != nil && b.handoffParent == ""
@@ -428,7 +433,7 @@ func (b *acpBridge) handleHandoffConnection(
 	if outcome.delivers != nil {
 		// A caller that left before the answer never read the result, so
 		// the result still has to reach its agent some other way.
-		state.finishDelivery(outcome.delivers, outcome.turn, err == nil && ctx.Err() == nil)
+		state.finishDelivery(b, outcome.delivers, outcome.turn, err == nil && ctx.Err() == nil)
 	}
 }
 
@@ -490,7 +495,7 @@ func (b *acpBridge) observeHandoffClientInput(raw json.RawMessage) {
 		return
 	}
 	if session := acpSessionID(message.Params); session != "" {
-		state.parentStopped(session)
+		state.parentStopped(b, session)
 	}
 }
 
@@ -561,10 +566,9 @@ const handoffMcpInstructions = "MonkeySSH can hand work to the other coding agen
 	"machine (for example Claude Code, Codex, Copilot, Antigravity or OpenCode). Use these tools when " +
 	"the user asks for another agent or model by name, or wants a second opinion or an independent " +
 	"review from a different agent. For ordinary subtasks use your own subagent tools. Call " +
-	"list_agents before the first delegate_task. Each handed-off task opens as its own chat in the " +
-	"user's MonkeySSH app, where they can watch it, answer its permission requests and reply to it. " +
-	"The other agent has the same permissions as this conversation, and only the user can approve " +
-	"what it asks for."
+	"list_agents before the first delegate_task. The user sees a handed-off agent working inside " +
+	"this conversation, like one of your subagents, and can stop it there. The other agent has the " +
+	"same permissions as this conversation, and only the user can approve what it asks for."
 
 func handoffObjectSchema(required []string, properties map[string]any) map[string]any {
 	return map[string]any{
@@ -599,9 +603,9 @@ var handoffMcpTools = []handoffMcpTool{
 	{
 		Name:  "delegate_task",
 		Title: "Hand off a task",
-		Description: "Hand a task to another coding agent on this machine. It opens as its own chat " +
-			"in the user's MonkeySSH app, in this conversation's working directory, and starts with " +
-			"only `task`: none of this conversation's history, so include what it needs (the goal, " +
+		Description: "Hand a task to another coding agent on this machine. It works in this " +
+			"conversation's working directory and starts with only `task`: none of this " +
+			"conversation's history, so include what it needs (the goal, " +
 			"the files that matter, constraints, what to report back). Returns a task id at once. " +
 			"When the agent finishes, its final message arrives in this conversation as a new " +
 			"message, so do not poll: carry on with other work, or end your turn if nothing is left.",
@@ -614,7 +618,9 @@ var handoffMcpTools = []handoffMcpTool{
 				"type":        "string",
 				"description": "The complete instructions for the other agent.",
 			},
-			"title": map[string]any{
+			// Clients lead a tool call with its `summary`, so the user
+			// reads what was handed off rather than the tool's name.
+			"summary": map[string]any{
 				"type":        "string",
 				"description": "A few words naming the task, shown to the user.",
 			},
@@ -625,7 +631,7 @@ var handoffMcpTools = []handoffMcpTool{
 		Name:  "task_status",
 		Title: "Check a handed-off task",
 		Description: "Read a handed-off task: whether its agent is still working, is waiting for " +
-			"the user to approve or answer something in its chat, was stopped or has finished, with " +
+			"the user to approve or answer something, was stopped or has finished, with " +
 			"the agent's final message once it has. Do not call it on a running task just to wait: " +
 			"its result arrives by itself.",
 		InputSchema: handoffObjectSchema([]string{"task_id"}, map[string]any{
@@ -636,9 +642,9 @@ var handoffMcpTools = []handoffMcpTool{
 	{
 		Name:  "task_send",
 		Title: "Reply to a handed-off task",
-		Description: "Send a follow-up message to the agent of a handed-off task. Its chat keeps " +
-			"its context, so use this to answer its question, respond to its result or ask for " +
-			"more. The reply arrives the same way as the first result.",
+		Description: "Send a follow-up message to the agent of a handed-off task. It keeps its " +
+			"context for a while after it finishes, so use this to answer its question, respond to " +
+			"its result or ask for more. The reply arrives the same way as the first result.",
 		InputSchema: handoffObjectSchema([]string{"task_id", "message"}, map[string]any{
 			"task_id": handoffTaskIDSchema,
 			"message": map[string]any{
@@ -651,8 +657,8 @@ var handoffMcpTools = []handoffMcpTool{
 	{
 		Name:  "task_cancel",
 		Title: "Stop a handed-off task",
-		Description: "Stop the agent's current work on a handed-off task. Its chat stays open " +
-			"for the user, and a task that already finished keeps its result.",
+		Description: "Stop the agent's current work on a handed-off task. A task that already " +
+			"finished keeps its result.",
 		InputSchema: handoffObjectSchema([]string{"task_id"}, map[string]any{
 			"task_id": handoffTaskIDSchema,
 		}),

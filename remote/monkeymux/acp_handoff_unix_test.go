@@ -55,9 +55,10 @@ func TestHandoffAgentHelper(t *testing.T) {
 }
 
 // A handoff through a real server: the calling chat's bridge starts the other
-// agent as a native chat in a background window, with no client attached to
-// it, and returns that agent's answer.
-func TestHandoffStartsTheOtherAgentInABackgroundWindow(t *testing.T) {
+// agent with no window and no client of its own, shows it as a subagent of
+// the calling session, returns that agent's answer, and stops it when the
+// calling chat's bridge stops.
+func TestHandoffStartsTheOtherAgentWithoutAWindow(t *testing.T) {
 	dir := shortUnixSocketDir(t)
 	t.Setenv("XDG_RUNTIME_DIR", dir)
 	t.Setenv("SHELL", "/bin/sh")
@@ -118,11 +119,14 @@ func TestHandoffStartsTheOtherAgentInABackgroundWindow(t *testing.T) {
 	if !slices.Contains(hello.Capabilities, acpAgentHandoffCapability) {
 		t.Fatalf("hello capabilities = %v", hello.Capabilities)
 	}
+	frames := make(chan string, 256)
 	go func() {
 		for {
-			if _, err := readAcpWireFrame(reader); err != nil {
+			frame, err := readAcpWireFrame(reader)
+			if err != nil {
 				return
 			}
+			frames <- string(frame.Data)
 		}
 	}()
 	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`)
@@ -153,27 +157,49 @@ func TestHandoffStartsTheOtherAgentInABackgroundWindow(t *testing.T) {
 		t.Fatalf("outcome = %#v", outcome)
 	}
 
-	windows := server.snapshots()
-	if len(windows) != 2 || !windows[0].Active || windows[1].Active || windows[1].Name != "Second Agent" {
+	if windows := server.snapshots(); len(windows) != 1 {
 		t.Fatalf("windows = %#v", windows)
 	}
-	server.mu.Lock()
-	childID := server.windows[1].nativeAcpBridgeID
-	server.mu.Unlock()
-	childSocket, err := acpSocketPath(childID)
-	if err != nil {
+	eventsMu.Lock()
+	if slices.Contains(events, "active_window_changed") || slices.Contains(events, "window_added") {
+		t.Fatalf("control events = %v", events)
+	}
+	eventsMu.Unlock()
+	// The calling chat's client was shown the other agent and its answer.
+	for _, want := range []string{
+		`"sessionUpdate":"subagent_update","state":{"state":"running"},"title":"Second Agent"`,
+		`"update":{"content":{"text":"Say the word\nbanana","type":"text"},"sessionUpdate":"user_message_chunk"}`,
+		`"text":"helper saw: banana"`,
+		`"state":{"state":"idle","stopReason":"end_turn"}`,
+	} {
+		deadline := time.After(5 * time.Second)
+		for found := false; !found; {
+			select {
+			case frame := <-frames:
+				found = strings.Contains(frame, want)
+			case <-deadline:
+				t.Fatalf("the client was not sent %s", want)
+			}
+		}
+	}
+
+	ids, err := listAcpBridgeIDs()
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("bridges = %v (%v)", ids, err)
+	}
+	childID := ids[0]
+	if childID == started.BridgeID {
+		childID = ids[1]
+	}
+	if err := requestAcpBridgeStopAndWait(started.BridgeID); err != nil {
 		t.Fatal(err)
 	}
-	// The app can open the chat like one it started: the bridge knows its
-	// session, and offers that chat's agent no handoff of its own.
-	_, _, childHello := dialMcpUiTestClient(t, childSocket, acpWireMessage{})
-	if childHello.Bridge == nil || childHello.Bridge.SessionID != "helper-session" ||
-		childHello.Bridge.Cwd != dir || slices.Contains(childHello.Capabilities, acpAgentHandoffCapability) {
-		t.Fatalf("child hello = %#v (bridge %#v)", childHello, childHello.Bridge)
-	}
-	eventsMu.Lock()
-	defer eventsMu.Unlock()
-	if slices.Contains(events, "active_window_changed") || !slices.Contains(events, "window_added") {
-		t.Fatalf("control events = %v", events)
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := acpBridgeStatus(childID); err != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the other agent outlived the calling chat's bridge")
+		}
 	}
 }

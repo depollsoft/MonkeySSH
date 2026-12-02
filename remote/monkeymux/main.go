@@ -6986,9 +6986,6 @@ type createWindowOptions struct {
 	// programResume starts the window with a command reported through
 	// OSC 7577 instead of command.
 	programResume *programResumeState
-	// background leaves the active window as it is, for a window nobody
-	// asked to look at. The first window of a session is always active.
-	background bool
 }
 
 func newWindowAgentTool(
@@ -7040,7 +7037,6 @@ func (s *muxServer) createWindowWithStarter(
 	var foregroundProcessGroup int
 	var refreshPendingFocus bool
 	var refreshPendingResize bool
-	var background bool
 	cwd := resolveStartupDirectory(options.cwd)
 
 	shell := defaultShellPath()
@@ -7224,13 +7220,10 @@ func (s *muxServer) createWindowWithStarter(
 	if window.setCellPixelSize(s.cellWidthPx, s.cellHeightPx) {
 		window.reportCellPixelSize()
 	}
-	background = options.background && s.activeID != ""
-	if !background {
-		if s.activeID != "" && s.activeID != window.id {
-			s.lastActiveID = s.activeID
-		}
-		s.activeID = window.id
+	if s.activeID != "" && s.activeID != window.id {
+		s.lastActiveID = s.activeID
 	}
+	s.activeID = window.id
 	s.refreshWindowVisibilityLocked()
 	// Seed the Kitty image cache from any restored history so an image shown
 	// before a server restart can still be replayed on the next reattach.
@@ -7239,25 +7232,21 @@ func (s *muxServer) createWindowWithStarter(
 	}
 	s.clearAlertsLocked(window.id)
 	var imageFollowUp []byte
-	if !background {
-		replay, imageFollowUp = s.replayBytesWithImageFollowUpLocked(window, nil)
-		foregroundProcessGroup = window.foregroundProcessGroupLocked()
-	}
+	replay, imageFollowUp = s.replayBytesWithImageFollowUpLocked(window, nil)
+	foregroundProcessGroup = window.foregroundProcessGroupLocked()
 	snapshots = s.snapshotsLocked()
 	addedSnapshot = snapshotByID(snapshots, window.id)
 	refreshPendingFocus =
-		!background && s.pendingFocusRefreshConn != nil &&
+		s.pendingFocusRefreshConn != nil &&
 			s.pendingFocusRefreshConn == s.attachConn
 	refreshPendingResize =
-		!background && s.pendingResizeWidth > 0 && s.pendingResizeHeight > 0
+		s.pendingResizeWidth > 0 && s.pendingResizeHeight > 0
 	s.mu.Unlock()
 
 	// attachMu has been held since before activation, as in
 	// selectWindowWithSkip, so a concurrent selection cannot publish another
-	// window's screen between this activation and its replay. A background
-	// window is not shown, so attached terminals keep the screen they have.
-	redrew := !background &&
-		s.broadcastAttachReplayAndResizeLocked(replay, imageFollowUp, window)
+	// window's screen between this activation and its replay.
+	redrew := s.broadcastAttachReplayAndResizeLocked(replay, imageFollowUp, window)
 	s.attachMu.Unlock()
 	if refreshPendingFocus || refreshPendingResize {
 		s.refreshPendingClientViewport(refreshPendingFocus, refreshPendingResize)
@@ -7291,13 +7280,11 @@ func (s *muxServer) createWindowWithStarter(
 		Session: s.session,
 		Windows: snapshots,
 	})
-	if !background {
-		s.broadcast(controlResponse{
-			Type:    "active_window_changed",
-			Session: s.session,
-			Windows: snapshots,
-		})
-	}
+	s.broadcast(controlResponse{
+		Type:    "active_window_changed",
+		Session: s.session,
+		Windows: snapshots,
+	})
 	return window, nil
 }
 
@@ -10969,46 +10956,10 @@ func startAcpBridgeInProcess(
 	}
 }
 
-var errNativeAcpWindow = errors.New("unable to create native agent window")
-
-// startNativeAcpWindow starts a provider behind a bridge and gives it a
-// native agent window. With background the window does not become active.
-func (s *muxServer) startNativeAcpWindow(
-	ctx context.Context,
-	providerID string,
-	provider string,
-	command string,
-	cwd string,
-	background bool,
-	configure func(*acpBridge),
-) (*acpBridge, *muxWindow, error) {
-	bridge, err := startAcpBridgeInProcess(ctx, providerID, provider, command, cwd, configure)
-	if err != nil {
-		return nil, nil, err
-	}
-	windowArgs, err := nativeAcpWindowArguments(bridge.id)
-	if err != nil {
-		_ = stopNativeAcpBridgeForWindow(bridge.id)
-		return nil, nil, errNativeAcpWindow
-	}
-	window, err := s.createWindow(createWindowOptions{
-		name:                provider,
-		cwd:                 cwd,
-		args:                windowArgs,
-		nativeAcpBridgeID:   bridge.id,
-		nativeAcpProviderID: providerID,
-		background:          background,
-	})
-	if err != nil {
-		_ = stopNativeAcpBridgeForWindow(bridge.id)
-		return nil, nil, errNativeAcpWindow
-	}
-	return bridge, window, nil
-}
-
-// offerAgentHandoff lets a bridge's agent hand tasks to other agents, each
-// started as a native chat in a window of this session.
-func (s *muxServer) offerAgentHandoff(bridge *acpBridge) {
+// offerAgentHandoff lets a bridge's agent hand tasks to other agents. Each
+// gets a bridge of its own and no window: clients see it as a subagent of the
+// chat that started it, and it stops with that chat's bridge.
+func offerAgentHandoff(bridge *acpBridge) {
 	bridge.handoffLauncher = func(
 		ctx context.Context,
 		parent *acpBridge,
@@ -11016,12 +10967,11 @@ func (s *muxServer) offerAgentHandoff(bridge *acpBridge) {
 		cwd string,
 		autoApprove bool,
 	) (*acpBridge, error) {
-		child, _, err := s.startNativeAcpWindow(ctx, agent.ProviderID, agent.Label, agent.Command, cwd, true,
+		return startAcpBridgeInProcess(ctx, agent.ProviderID, agent.Label, agent.Command, cwd,
 			func(child *acpBridge) {
 				child.handoffParent = parent.id
 				child.hostAutoApprove = autoApprove
 			})
-		return child, err
 	}
 }
 
@@ -11036,23 +10986,41 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 	go func() {
 		defer c.untrackCommand(commandKey)
 		defer cancel()
-		bridge, window, err := s.startNativeAcpWindow(
+		bridge, err := startAcpBridgeInProcess(
 			ctx,
 			request.ProviderID,
 			request.Provider,
 			request.Command,
 			request.Cwd,
-			false,
-			s.offerAgentHandoff,
+			offerAgentHandoff,
 		)
 		if err != nil {
 			c.sendError(request, err)
 			return
 		}
+		bridgeID := bridge.id
+		windowArgs, err := nativeAcpWindowArguments(bridgeID)
+		if err != nil {
+			_ = stopNativeAcpBridgeForWindow(bridgeID)
+			c.sendError(request, errors.New("unable to create native agent window"))
+			return
+		}
+		window, err := s.createWindow(createWindowOptions{
+			name:                request.Provider,
+			cwd:                 request.Cwd,
+			args:                windowArgs,
+			nativeAcpBridgeID:   bridgeID,
+			nativeAcpProviderID: request.ProviderID,
+		})
+		if err != nil {
+			_ = stopNativeAcpBridgeForWindow(bridgeID)
+			c.sendError(request, errors.New("unable to create native agent window"))
+			return
+		}
 		frame, err := json.Marshal(acpWireMessage{
 			Version:  acpBridgeProtocolVersion,
 			Type:     "started",
-			BridgeID: bridge.id,
+			BridgeID: bridgeID,
 			WindowID: window.id,
 		})
 		if err != nil {

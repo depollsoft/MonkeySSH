@@ -303,12 +303,27 @@ type acpBridge struct {
 	hostWaiters     map[string]chan acpEnvelope
 	hostTurns       map[string]*acpHostTurn
 	hostAutoApprove bool
+	// hostRelay, on a bridge another bridge drives, is given each frame its
+	// provider wrote once this bridge has handled it.
+	hostRelay func(acpHostRelayFrame)
+	// hostRoutes maps the id of a request this bridge published on behalf
+	// of another bridge's provider to what delivers the answer.
+	hostRoutes map[string]func(response json.RawMessage)
+	// hostChildren holds the sessions this bridge shows for agents of other
+	// bridges. Its own provider knows none of them, so a history load does
+	// not bring them back; hostChildReplays maps each to the load that
+	// already carried it.
+	hostChildren     map[string]bool
+	hostChildReplays map[string]string
 	// handoffLauncher starts the agents this bridge's agent hands tasks
 	// to; handoffParent is the bridge whose agent started this one.
 	handoffLauncher handoffLauncher
 	handoffParent   string
-	stopOnce        sync.Once
-	done            chan struct{}
+	// handoffBusy holds the sessions with a handed-off task still running
+	// or a result still owed, which count as working like a subagent does.
+	handoffBusy map[string]bool
+	stopOnce    sync.Once
+	done        chan struct{}
 }
 
 func (b *acpBridge) maxPendingReplayBytes() int {
@@ -1664,6 +1679,10 @@ func (b *acpBridge) publish(
 	}
 	child, transcriptKind, transcriptSession := classifySessionUpdate(envelope)
 	messageBytes := len(data) + acpReplayEventOverheadBytes
+	if providerResponseID != "" && len(envelope.Error) == 0 {
+		// A load is about to end: what it could not replay goes first.
+		b.replayHostChildrenForLoad(providerResponseID)
+	}
 	b.mu.Lock()
 	historicalChild := child != nil && b.childInLoadLocked(child.Parent)
 	if historicalChild {
@@ -1703,6 +1722,14 @@ func (b *acpBridge) publish(
 		// the old one and must not touch this one if its write fails.
 		delete(b.claimedRequests, pendingID)
 		b.push.observeProviderRequestLocked(envelope.method, pendingID, envelope.Params)
+		// A subagent asks in its parent's chat, which is the chat a client
+		// shows and the one a notification is about.
+		if request, waits := b.push.attention[pendingID]; waits {
+			if index, child := b.childIndex[acpSessionID(envelope.Params)]; child && b.childAssociations[index].root != "" {
+				request.sessionRef = acpPushSessionIDRef(b.childAssociations[index].root)
+				b.push.attention[pendingID] = request
+			}
+		}
 		hostApprove = b.hostAutoApprove && envelope.method == acpPermissionRequestMethod
 		// A reused id names a new request; only an older one was cancelled.
 		b.forgetCancelledRequestLocked(pendingID)
@@ -1710,6 +1737,31 @@ func (b *acpBridge) publish(
 	var cancelResponse json.RawMessage
 	if cancelledID != "" {
 		cancelResponse = b.cancelPendingRequestLocked(cancelledID)
+		if isAcpHostRelayKey(cancelledID) {
+			// The request came from another bridge's provider, which that
+			// bridge has answered; this provider never sent it.
+			delete(b.hostRoutes, cancelledID)
+			cancelResponse = nil
+		}
+	}
+	var hostRelay func(acpHostRelayFrame)
+	if eventType == "output" {
+		hostRelay = b.hostRelay
+	}
+	// A load replays the tool call that started a handed-off agent; that
+	// agent's part of the conversation belongs right after it.
+	hostReplayLoad := ""
+	if len(b.hostChildren) > 0 && (transcriptKind == "tool_call" || transcriptKind == "tool_call_update") {
+		for id, root := range b.loadingSessions {
+			if b.sessionInTreeLocked(transcriptSession, root) {
+				hostReplayLoad = id
+				break
+			}
+		}
+	}
+	loadedSession, loadFinished := "", false
+	if providerResponseID != "" && len(b.hostChildren) > 0 {
+		loadedSession, loadFinished = b.loadingSessions[providerResponseID]
 	}
 	var failedMcpUiEntries []*mcpUiServerEntry
 	var hostWaiter chan acpEnvelope
@@ -1793,6 +1845,17 @@ func (b *acpBridge) publish(
 	}
 	if hostWaiter != nil {
 		hostWaiter <- envelope
+	}
+	if hostRelay != nil {
+		hostRelay(acpHostRelayFrame{envelope: envelope, data: data, cancelled: cancelledID, approving: hostApprove})
+	}
+	if hostReplayLoad != "" {
+		if child := b.handoffChildStartedBy(transcriptSession, data); child != "" {
+			b.replayHostChild(hostReplayLoad, child)
+		}
+	}
+	if loadFinished {
+		b.handoffLoadFinished(loadedSession)
 	}
 	if hostApprove {
 		// Answering writes to the provider, which must never block the
@@ -2223,7 +2286,8 @@ func (b *acpBridge) handleAttach(
 				})
 				continue
 			}
-			if b.handleHandoffClientMessage(client, message.Data) {
+			if b.handleHandoffClientMessage(client, message.Data) ||
+				b.handleHandoffChildInput(message.Data) {
 				continue
 			}
 			envelope := parseAcpEnvelope(message.Data)
@@ -2279,6 +2343,12 @@ func (b *acpBridge) handleAttach(
 // and rewriting a session setup's MCP servers on the way. A frame the provider
 // did not take leaves nothing behind.
 func (b *acpBridge) forwardInput(data json.RawMessage, envelope acpEnvelope) error {
+	if route := b.takeHostRoute(envelope); route != nil {
+		// The answer belongs to another bridge's provider.
+		route(data)
+		b.observeClientMessage(envelope)
+		return nil
+	}
 	providerData := data
 	var rollbackMcpServers func()
 	requestID, trackedRequest := b.trackClientRequest(envelope)
