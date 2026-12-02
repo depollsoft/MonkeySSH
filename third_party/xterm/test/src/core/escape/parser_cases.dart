@@ -483,6 +483,62 @@ void registerEscapeParserTests() {
           ..write(']2;title\x07');
         verify(handler.setTitle('title')).called(1);
       });
+
+      test('incremental string sequences survive 1-byte chunking', () {
+        final handler = MockEscapeHandler();
+        final parser = EscapeParser(handler);
+        const sequences = '\x1b]2;chunked-title\x1b\\'
+            '\x1bP+q544e\x1b\\'
+            '\x1b_Ga=T,f=100;aGk=\x1b\\'
+            '\x1bXignored\x1b\\ok';
+        for (var i = 0; i < sequences.length; i++) {
+          parser.write(sequences[i]);
+        }
+        verify(handler.setTitle('chunked-title')).called(1);
+        verify(handler.sendTermcapReport(['544e'])).called(1);
+        final args = verify(
+          handler.graphicsCommandStart(captureAny),
+        ).captured.single;
+        expect(args, {'a': 'T', 'f': '100'});
+        final chunk = verify(
+          handler.graphicsDataChunk(captureAny),
+        ).captured.single;
+        expect(chunk, [0x68, 0x69]);
+        verify(handler.graphicsCommandEnd()).called(1);
+        verify(handler.writeChar(0x6f)).called(1); // 'o'
+        verify(handler.writeChar(0x6b)).called(1); // 'k'
+      });
+
+      test('ESC split across writes aborts an in-flight OSC and runs CSI', () {
+        final handler = MockEscapeHandler();
+        EscapeParser(handler)
+          ..write('\x1b]2;aborted\x1b')
+          ..write('[38;5;214m');
+        verifyNever(handler.setTitle(any));
+        verify(handler.setForegroundColor256(214)).called(1);
+      });
+
+      test('oversized OSC and DCS are capped and resume cleanly', () {
+        final handler = MockEscapeHandler();
+        final parser = EscapeParser(handler);
+        parser.write('\x1b]2;');
+        final chunk = 'a' * 65536;
+        for (var i = 0; i < 80; i++) {
+          parser.write(chunk);
+        }
+        parser.write('\x07');
+        verifyNever(handler.setTitle(any));
+
+        parser.write('\x1bP+q');
+        for (var i = 0; i < 4; i++) {
+          parser.write(chunk);
+        }
+        parser.write('\x1b\\');
+        verifyNever(handler.sendTermcapReport(any));
+
+        parser.write('\x1b]2;after-cap\x07');
+        verify(handler.setTitle('after-cap')).called(1);
+      });
     });
   });
 }

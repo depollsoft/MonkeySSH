@@ -100,14 +100,24 @@ void _writeRowText(BufferLine row, StringBuffer out, List<int>? columns) {
       columns?.add(pendingBlankStart + blank);
     }
     pendingBlankCount = 0;
-    // The rest of the cell's grapheme cluster belongs to the same column.
-    for (final cellCodePoint in [codePoint, ...row.getGraphemeExtras(column)]) {
-      out.writeCharCode(cellCodePoint);
-      if (columns != null) {
+    // Emit the base code point directly to avoid allocating a per-cell list
+    // across all scrollback rows; only read grapheme extras when present.
+    out.writeCharCode(codePoint);
+    if (columns != null) {
+      columns.add(column);
+      if (codePoint > 0xFFFF) {
+        // A supplementary code point is two UTF-16 code units.
         columns.add(column);
-        if (cellCodePoint > 0xFFFF) {
-          // A supplementary code point is two UTF-16 code units.
+      }
+    }
+    if (row.hasGraphemeExtras(column)) {
+      for (final extra in row.getGraphemeExtras(column)) {
+        out.writeCharCode(extra);
+        if (columns != null) {
           columns.add(column);
+          if (extra > 0xFFFF) {
+            columns.add(column);
+          }
         }
       }
     }

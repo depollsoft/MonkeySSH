@@ -148,5 +148,93 @@ void registerMonkeyTerminalViewSelectionTests() {
         );
       }
     }
+
+    testWidgets(
+      'pure input does not repaint or emit spurious selection notifications',
+      (tester) async {
+        final terminal = Terminal()
+          ..resize(40, 4)
+          ..write('hello world');
+        final controller = TerminalController();
+        addTearDown(controller.dispose);
+        final render = await pumpTerminal(
+          tester,
+          terminal,
+          controller,
+          useSystemSelection: true,
+        );
+
+        selectWord(render, const CellOffset(1, 0));
+        await tester.pumpAndSettle();
+
+        var selectionNotifications = 0;
+        render.addListener(() => selectionNotifications++);
+        addTearDown(() {});
+        final paintCountBefore = render.paintCount;
+
+        terminal
+          ..textInput('a')
+          ..keyInput(TerminalKey.enter);
+        await tester.pump();
+
+        expect(render.paintCount, paintCountBefore);
+        expect(selectionNotifications, 0);
+
+        // Writing new text elsewhere on screen with unchanged selection offsets
+        // must not force-notify SelectableRegion.
+        terminal.write('\r\nsecond line');
+        await tester.pump();
+        expect(selectionNotifications, 0);
+      },
+    );
+
+    testWidgets(
+      'inlineUnderlinesListenable repaints render object without widget rebuild',
+      (tester) async {
+        final terminal = Terminal()
+          ..resize(40, 4)
+          ..write('lib/main.dart');
+        final underlines = ValueNotifier<List<TerminalTextUnderline>>(const []);
+        addTearDown(underlines.dispose);
+        var buildCount = 0;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) {
+                  buildCount++;
+                  return SizedBox(
+                    width: 400,
+                    height: 120,
+                    child: MonkeyTerminalView(
+                      terminal,
+                      hardwareKeyboardOnly: true,
+                      inlineUnderlinesListenable: underlines,
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final view = tester.widget<MonkeyTerminalView>(
+          find.byType(MonkeyTerminalView),
+        );
+        final render = tester
+            .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
+            .renderTerminal;
+        final buildsBefore = buildCount;
+        final paintsBefore = render.paintCount;
+
+        underlines.value = const [(row: 0, startColumn: 0, endColumn: 12)];
+        await tester.pump();
+
+        expect(buildCount, buildsBefore);
+        expect(render.paintCount, greaterThan(paintsBefore));
+        expect(view.inlineUnderlines, hasLength(1));
+      },
+    );
   });
 }
