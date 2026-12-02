@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:isolate';
 import 'dart:typed_data';
@@ -12,6 +13,27 @@ import '../models/monkeymux_acp_bridge.dart';
 /// A run of bridge output sequences whose updates the worker applied, both
 /// ends included. The transport still commits and acknowledges each one.
 typedef AcpAbsorbedSequences = ({int first, int last});
+
+/// A child session the history announces that the absorber does not know.
+/// Whether the loading session takes the child is the controller's decision:
+/// the absorber reads nothing more until it is answered.
+final class AcpChildSessionQuery {
+  /// Creates a query.
+  const AcpChildSessionQuery({
+    required this.id,
+    required this.parent,
+    required this.child,
+  });
+
+  /// Identifies the query in its answer.
+  final int id;
+
+  /// Session whose update announced [child].
+  final String parent;
+
+  /// The announced session.
+  final String child;
+}
 
 /// Bridge input a worker was given: one undecoded MonkeyMux control line, or
 /// wire bytes the transport had already decoded.
@@ -34,12 +56,16 @@ typedef AcpHistoryLoadInput = ({
 ///
 /// It applies only what the session controller would apply to its loading
 /// timeline and to nothing else: content chunks, tool calls, activity and
-/// cursors of the loading session, and of children it already owns. Updates
-/// that change session state (plan, usage, modes, commands, title) pass
-/// through untouched; the timeline ignores those. It stops, leaving the rest
-/// of its input unread, at the load's response and at anything whose handling
-/// depends on the controller: a new child session, a replayed pending frame,
-/// a permission request or an MCP UI tool event.
+/// cursors of the loading session, and of its child sessions. Updates that
+/// change session state (plan, usage, modes, commands, title) pass through
+/// untouched; the timeline ignores those. It stops, leaving the rest of its
+/// input unread, at the load's response and at anything the controller
+/// writes to the timeline itself: a replayed pending frame, a permission
+/// request or an MCP UI tool event.
+///
+/// A child session belongs to the load once the controller has taken it. At
+/// the first update that announces one, the absorber emits an
+/// [AcpChildSessionQuery] and waits for [resolveChild].
 final class AcpHistoryAbsorber {
   /// Creates an absorber for the load of [sessionId] that [loadRequestId]
   /// started on [bridgeId].
@@ -47,12 +73,14 @@ final class AcpHistoryAbsorber {
     required this.bridgeId,
     required this.sessionId,
     required this.loadRequestId,
-    Set<String> childSessionIds = const {},
+    Map<String, String> childParents = const {},
     Map<String, AcpToolCallEntry> toolCallDefaults = const {},
     this.maxFrameBytes = monkeyMuxAcpBridgeMaxFrameBytes,
     bool connected = false,
-  }) : _children = Set.of(childSessionIds),
+    int handshakeHighWater = 0,
+  }) : _children = Map.of(childParents),
        _helloSeen = connected,
+       _handshakeHighWater = handshakeHighWater,
        timeline = AcpTimelineBuilder(
          toolCallDefaults: toolCallDefaults,
          recordTimestamps: false,
@@ -73,10 +101,19 @@ final class AcpHistoryAbsorber {
   /// The transcript built so far.
   final AcpTimelineBuilder timeline;
 
-  final Set<String> _children;
+  /// Child sessions the controller owns, each with the session that
+  /// announced it.
+  final Map<String, String> _children;
+  AcpChildSessionQuery? _query;
+  var _queries = 0;
+  ({String child, String parent, bool adopt})? _answer;
   final _partial = <String>[];
   var _partialLength = 0;
   bool _helloSeen;
+
+  /// The channel's sequence high water at its handshake. Output up to it is
+  /// the bridge's replay.
+  int _handshakeHighWater;
   var _highWater = 0;
   int? _runFirst;
   var _runLast = 0;
@@ -87,12 +124,34 @@ final class AcpHistoryAbsorber {
   /// Updates applied to [timeline].
   int absorbedCount = 0;
 
-  /// Forgets the partial frame and handshake of a channel that was replaced.
+  /// The query the absorber waits on, if any. Until [resolveChild] answers
+  /// it, [addWireText] only keeps what it is given.
+  AcpChildSessionQuery? get childQuery => _query;
+
+  /// Answers the query [id]: whether the controller took the child. Reads
+  /// on from the update that announced it, appending to [out] as
+  /// [addWireText] does. An answer to any other query is ignored.
+  void resolveChild(int id, List<Object> out, {required bool adopt}) {
+    // A refusal leaves the announcement to be dropped, as the controller
+    // drops it.
+    final query = _query;
+    if (query == null || query.id != id || stopReason != null) return;
+    _query = null;
+    _answer = (child: query.child, parent: query.parent, adopt: adopt);
+    addWireText(takeCarry(), out);
+    _answer = null;
+  }
+
+  /// Forgets the partial frame, handshake and open query of a channel that
+  /// was replaced. The bridge sends that output again.
   void reset() {
     if (stopReason != null) return;
     _partial.clear();
     _partialLength = 0;
     _helloSeen = false;
+    _handshakeHighWater = 0;
+    _query = null;
+    _answer = null;
   }
 
   /// Wire text not read: a partial frame, or after a stop everything from
@@ -109,7 +168,7 @@ final class AcpHistoryAbsorber {
   /// updates and a [Uint8List] for each frame left to the transport.
   void addWireText(String text, List<Object> out) {
     var start = 0;
-    while (stopReason == null) {
+    while (stopReason == null && _query == null) {
       final newline = text.indexOf('\n', start);
       if (newline < 0) break;
       var frame = text.substring(start, newline);
@@ -122,7 +181,8 @@ final class AcpHistoryAbsorber {
       if (_readFrame(frame, out)) {
         start = newline + 1;
       } else {
-        // Leave the frame that stopped the load for the transport.
+        // Leave the frame that stopped the load for the transport, or the
+        // one that waits on a query to be read again.
         _keep(frame);
         _keep('\n');
         start = newline + 1;
@@ -132,7 +192,9 @@ final class AcpHistoryAbsorber {
     if (start < text.length) {
       _keep(start == 0 ? text : text.substring(start));
     }
-    if (stopReason == null && _partialLength > maxFrameBytes) {
+    if (stopReason == null &&
+        _query == null &&
+        _partialLength > maxFrameBytes) {
       // Longer in UTF-16 units than the frame limit in bytes: the transport
       // reports the oversized frame.
       stopReason = 'frame_too_large';
@@ -157,7 +219,8 @@ final class AcpHistoryAbsorber {
     _runFirst = null;
   }
 
-  /// Reads one frame. Returns false when the load stops before it.
+  /// Reads one frame. Returns false when the load stops before it, or waits
+  /// on a query about it.
   bool _readFrame(String line, List<Object> out) {
     final frame = line.endsWith('\r')
         ? line.substring(0, line.length - 1)
@@ -171,7 +234,12 @@ final class AcpHistoryAbsorber {
     }
     final type = message['type'];
     final data = message['data'];
-    if (type == 'hello') _helloSeen = true;
+    if (type == 'hello') {
+      _helloSeen = true;
+      final bridge = message['bridge'];
+      final next = bridge is Map ? bridge['nextSequence'] : null;
+      _handshakeHighWater = next is int && next > 0 ? next : 0;
+    }
     if (type == 'pending' &&
         data is Map &&
         (data['method'] == 'session/update' ||
@@ -215,27 +283,72 @@ final class AcpHistoryAbsorber {
       _pass(frame, out);
       return true;
     }
-    if (_announcesChild(data)) {
-      // Whether this controller takes the child is its decision.
-      stopReason = 'child_session';
-      return false;
-    }
-    final applied = _fitsFrameLimit(frame)
-        ? appliedUpdate(data, sessionId: sessionId, childSessionIds: _children)
+    final owned = _fitsFrameLimit(frame)
+        ? _ownedUpdate(data, sessionId: sessionId, childParents: _children)
         : null;
-    if (applied == null) {
+    if (owned == null) {
       _pass(frame, out);
       return true;
     }
-    final (:update, :child) = applied;
+    final (:update, :session) = owned;
+    final scope = session == sessionId ? null : session;
     // A reconnect resends what the transport had not committed. Updates
-    // already applied here are committed again without being applied twice.
-    if (sequence == 0 || sequence > _highWater) {
+    // already read here are committed again without being applied twice.
+    final resent = sequence != 0 && sequence <= _highWater;
+    var applies = _applies(update, scope);
+    var applied = update;
+    if (update case AcpActivityUpdate(kind: 'subagent_update', :final fields)) {
+      // The transport takes out of a historical announcement what describes
+      // the child now, before the controller sees it.
+      final historicalChild = message['historicalChild'] == true;
+      if (sequence != 0 &&
+          (historicalChild || sequence <= _handshakeHighWater)) {
+        applied = AcpActivityUpdate({
+          for (final MapEntry(:key, :value) in fields.entries)
+            if (key != 'state' &&
+                !(historicalChild &&
+                    (key == 'cwd' || key == 'additionalDirectories')))
+              key: value,
+        });
+      }
+      // The controller drops an announcement it does not accept.
+      final child = AcpJson.identifier(fields, 'sessionId');
+      final answer = _answer;
+      _answer = null;
+      if (resent) {
+        applies = false;
+      } else if (child == null ||
+          child.isEmpty ||
+          child == sessionId ||
+          child == session) {
+        applies = false;
+      } else if (_children[child] case final parent?) {
+        applies = parent == session;
+      } else if (answer != null &&
+          answer.child == child &&
+          answer.parent == session) {
+        if (answer.adopt) _children[child] = session;
+        applies = answer.adopt;
+      } else {
+        _endRun(out);
+        final query = _query = AcpChildSessionQuery(
+          id: ++_queries,
+          parent: session,
+          child: child,
+        );
+        out.add(query);
+        return false;
+      }
+    } else if (!applies) {
+      _pass(frame, out);
+      return true;
+    }
+    if (applies && !resent) {
       try {
         timeline.apply(
-          update,
+          applied,
           createSnapshot: false,
-          childSessionId: child,
+          childSessionId: scope,
           recordTimestamps: false,
         );
       } on Object {
@@ -257,23 +370,39 @@ final class AcpHistoryAbsorber {
     return true;
   }
 
-  bool _announcesChild(Map<Object?, Object?> data) {
-    final params = AcpJson.object(data['params']);
-    if (params == null) return false;
-    final session = AcpJson.identifier(params, 'sessionId');
-    if (session != sessionId && !_children.contains(session)) return false;
-    return AcpJson.objectField(params, 'update')?['sessionUpdate'] ==
-        'subagent_update';
-  }
-
   /// The update in [data], the JSON-RPC message of a bridge output frame, if
   /// an absorber loading [sessionId] applies it to its timeline, with the
   /// child session it belongs to. `null` for everything it leaves to the
-  /// transport.
+  /// transport. [childParents] maps each child session the load owns to the
+  /// session that announced it.
   static ({AcpSessionUpdate update, String? child})? appliedUpdate(
     Map<Object?, Object?> data, {
     required String sessionId,
-    required Set<String> childSessionIds,
+    required Map<String, String> childParents,
+  }) {
+    final owned = _ownedUpdate(
+      data,
+      sessionId: sessionId,
+      childParents: childParents,
+    );
+    if (owned == null) return null;
+    final (:update, :session) = owned;
+    final scope = session == sessionId ? null : session;
+    if (update case AcpActivityUpdate(kind: 'subagent_update', :final fields)) {
+      final child = AcpJson.identifier(fields, 'sessionId');
+      if (child == null || childParents[child] != session) return null;
+    } else if (!_applies(update, scope)) {
+      return null;
+    }
+    return (update: update, child: scope);
+  }
+
+  /// The update of a `session/update` notification in [data] for the loading
+  /// session or one of its children, with the session it is for.
+  static ({AcpSessionUpdate update, String session})? _ownedUpdate(
+    Map<Object?, Object?> data, {
+    required String sessionId,
+    required Map<String, String> childParents,
   }) {
     if (data['jsonrpc'] != '2.0' ||
         data['method'] != 'session/update' ||
@@ -283,26 +412,32 @@ final class AcpHistoryAbsorber {
     final params = AcpJson.object(data['params']);
     if (params == null) return null;
     final session = AcpJson.identifier(params, 'sessionId');
-    if (session != sessionId && !childSessionIds.contains(session)) return null;
-    final AcpSessionUpdate update;
+    if (session == null ||
+        (session != sessionId && !childParents.containsKey(session))) {
+      return null;
+    }
     try {
-      update = AcpSessionNotification.fromJson(AcpJson.immutableObject(params))
-          .update;
+      return (
+        update: AcpSessionNotification.fromJson(AcpJson.immutableObject(params))
+            .update,
+        session: session,
+      );
     } on Object {
       return null;
     }
-    final child = session == sessionId ? null : session;
-    final applies = switch (update) {
-      AcpActivityUpdate(kind: 'subagent_update') => false,
-      AcpContentChunkUpdate() ||
-      AcpToolCallUpdate() ||
-      AcpActivityUpdate() => true,
-      AcpCursorUpdate() => child == null,
-      AcpPlanUpdate() => child != null,
-      _ => false,
-    };
-    return applies ? (update: update, child: child) : null;
   }
+
+  /// Whether the controller applies [update] of the child session [scope],
+  /// or of the loading session when that is `null`, to its timeline.
+  static bool _applies(AcpSessionUpdate update, String? scope) =>
+      switch (update) {
+        AcpContentChunkUpdate() ||
+        AcpToolCallUpdate() ||
+        AcpActivityUpdate() => true,
+        AcpCursorUpdate() => scope == null,
+        AcpPlanUpdate() => scope != null,
+        _ => false,
+      };
 
   /// The highest output sequence whose update was applied to [timeline].
   int get absorbedThrough => _highWater;
@@ -340,15 +475,24 @@ typedef AcpHistoryTimelineHandler = void Function(
   int absorbedCount,
 );
 
+/// Decides whether the loading session takes [child], which an update of
+/// [parent] announced in the history, and records it if so. `null` leaves
+/// the decision, and the rest of the load, to the controller's own handling
+/// of that update: the worker then ends before it.
+typedef AcpHistoryChildHandler = bool? Function(String parent, String child);
+
 /// Starts a worker for the load of [sessionId] that [loadRequestId] began, or
-/// returns `null` when the transport cannot run one now.
+/// returns `null` when the transport cannot run one now. [childParents] maps
+/// each child session the controller owns to the session that announced it;
+/// [onChildSession] is asked about every other child the history announces.
 typedef AcpHistoryLoadStarter = AcpHistoryLoad? Function({
   required String sessionId,
   required Object loadRequestId,
   required int maxFrameBytes,
-  required Set<String> childSessionIds,
+  required Map<String, String> childParents,
   required Map<String, AcpToolCallEntry> toolCallDefaults,
   required AcpHistoryTimelineHandler onTimeline,
+  required AcpHistoryChildHandler onChildSession,
 });
 
 /// What the worker reports after reading one input.
@@ -364,11 +508,14 @@ final class AcpHistoryLoadBatch {
   /// Channel generation of the input.
   final int generation;
 
-  /// Whether the input was taken. An input the worker could not decode is
-  /// left unread and returned by [AcpHistoryLoadWorker.finish].
+  /// Whether this reports an input as read. False for an input the worker
+  /// could not decode, which [AcpHistoryLoadWorker.finish] returns, and for
+  /// the rest of an input that was reported read when it asked about a
+  /// child session.
   final bool consumed;
 
-  /// [AcpAbsorbedSequences] and passthrough frames ([Uint8List]), in order.
+  /// [AcpAbsorbedSequences], passthrough frames ([Uint8List]) and at most
+  /// one [AcpChildSessionQuery], which then comes last, in order.
   final List<Object> items;
 
   /// Set once the worker stops reading. Later inputs are returned unread.
@@ -428,10 +575,11 @@ final class AcpHistoryLoadWorker {
     required Object loadRequestId,
     required void Function(AcpHistoryLoadBatch batch) onBatch,
     required void Function() onLost,
-    Set<String> childSessionIds = const {},
+    Map<String, String> childParents = const {},
     Map<String, AcpToolCallEntry> toolCallDefaults = const {},
     int maxFrameBytes = monkeyMuxAcpBridgeMaxFrameBytes,
     bool connected = false,
+    int handshakeHighWater = 0,
   }) {
     final worker = AcpHistoryLoadWorker._(onBatch, onLost);
     worker._port.listen(worker._onMessage);
@@ -444,10 +592,11 @@ final class AcpHistoryLoadWorker {
           bridgeId: bridgeId,
           sessionId: sessionId,
           loadRequestId: loadRequestId,
-          childSessionIds: childSessionIds,
+          childParents: childParents,
           toolCallDefaults: toolCallDefaults,
           maxFrameBytes: maxFrameBytes,
           connected: connected,
+          handshakeHighWater: handshakeHighWater,
         ),
         onExit: worker._exitPort.sendPort,
         debugName: 'acp-history-load',
@@ -482,6 +631,10 @@ final class AcpHistoryLoadWorker {
 
   /// Tells the worker the bridge channel was replaced.
   void reset() => _send(const [2]);
+
+  /// Answers the worker's [AcpChildSessionQuery] with that [id]: whether
+  /// the controller took the child. The worker reads nothing until then.
+  void answerChild(int id, {required bool adopt}) => _send([4, id, adopt]);
 
   /// Ends the worker. Completes with what it built and everything it left
   /// unread, or with `null` if the isolate died. Nothing may be added after.
@@ -543,10 +696,11 @@ typedef _WorkerSetup = ({
   String bridgeId,
   String sessionId,
   Object loadRequestId,
-  Set<String> childSessionIds,
+  Map<String, String> childParents,
   Map<String, AcpToolCallEntry> toolCallDefaults,
   int maxFrameBytes,
   bool connected,
+  int handshakeHighWater,
 });
 
 void _workerMain(_WorkerSetup setup) {
@@ -554,54 +708,29 @@ void _workerMain(_WorkerSetup setup) {
     bridgeId: setup.bridgeId,
     sessionId: setup.sessionId,
     loadRequestId: setup.loadRequestId,
-    childSessionIds: setup.childSessionIds,
+    childParents: setup.childParents,
     toolCallDefaults: setup.toolCallDefaults,
     maxFrameBytes: setup.maxFrameBytes,
     connected: setup.connected,
+    handshakeHighWater: setup.handshakeHighWater,
   );
   final unread = <AcpHistoryLoadInput>[];
+  // Inputs that arrived while a child query was open, oldest first.
+  final waiting = Queue<AcpHistoryLoadInput>();
   var carryGeneration = 0;
   final port = ReceivePort('acp-history-load-input');
   setup.reply.send(port.sendPort);
-  port.listen((message) {
-    final fields = message! as List<Object?>;
-    switch (fields[0]) {
-      case 2:
-        absorber.reset();
-        return;
-      case 3:
-        port.close();
-        Isolate.exit(
-          setup.reply,
-          AcpHistoryLoadResult(
-            timeline: absorber.timeline,
-            carry: utf8.encode(absorber.takeCarry()),
-            carryGeneration: carryGeneration,
-            unread: unread,
-            absorbedCount: absorber.absorbedCount,
-            absorbedThrough: absorber.absorbedThrough,
-            stopReason: absorber.stopReason,
-          ),
-        );
-    }
-    final controlLine = fields[0] == 0;
-    final generation = fields[1]! as int;
-    final bytes = (fields[2]! as TransferableTypedData)
-        .materialize()
-        .asUint8List();
+
+  void read(AcpHistoryLoadInput input) {
     if (absorber.stopReason != null) {
-      unread.add((
-        controlLine: controlLine,
-        generation: generation,
-        bytes: bytes,
-      ));
+      unread.add(input);
       return;
     }
     final items = <Object>[];
     String? text;
     try {
-      final decoded = utf8.decode(bytes);
-      if (!controlLine) {
+      final decoded = utf8.decode(input.bytes);
+      if (!input.controlLine) {
         text = decoded;
       } else if (jsonDecode(decoded) case {
         'type': 'acp_stream_data',
@@ -615,22 +744,83 @@ void _workerMain(_WorkerSetup setup) {
     if (text == null) {
       // Not what the transport said it was. It decodes this one itself.
       absorber.stopReason = 'undecodable_input';
-      unread.add((
-        controlLine: controlLine,
-        generation: generation,
-        bytes: bytes,
-      ));
+      unread.add(input);
     } else {
-      carryGeneration = generation;
+      carryGeneration = input.generation;
       absorber.addWireText(text, items);
     }
     setup.reply.send(
       AcpHistoryLoadBatch(
-        generation: generation,
+        generation: input.generation,
         consumed: text != null,
         items: items,
         stopReason: absorber.stopReason,
       ),
     );
+  }
+
+  port.listen((message) {
+    final fields = message! as List<Object?>;
+    switch (fields[0]) {
+      case 2:
+        absorber.reset();
+        // What waited on a query came from the channel that was lost.
+        while (waiting.isNotEmpty) {
+          setup.reply.send(
+            AcpHistoryLoadBatch(
+              generation: waiting.removeFirst().generation,
+              consumed: true,
+              items: const [],
+              stopReason: null,
+            ),
+          );
+        }
+        return;
+      case 3:
+        port.close();
+        Isolate.exit(
+          setup.reply,
+          AcpHistoryLoadResult(
+            timeline: absorber.timeline,
+            carry: utf8.encode(absorber.takeCarry()),
+            carryGeneration: carryGeneration,
+            unread: [...unread, ...waiting],
+            absorbedCount: absorber.absorbedCount,
+            absorbedThrough: absorber.absorbedThrough,
+            stopReason: absorber.stopReason,
+          ),
+        );
+      case 4:
+        if (absorber.childQuery?.id != fields[1]) return;
+        // The rest of the input that asked, which was reported read then.
+        final items = <Object>[];
+        absorber.resolveChild(
+          fields[1]! as int,
+          items,
+          adopt: fields[2]! as bool,
+        );
+        setup.reply.send(
+          AcpHistoryLoadBatch(
+            generation: carryGeneration,
+            consumed: false,
+            items: items,
+            stopReason: absorber.stopReason,
+          ),
+        );
+        while (waiting.isNotEmpty && absorber.childQuery == null) {
+          read(waiting.removeFirst());
+        }
+        return;
+    }
+    final input = (
+      controlLine: fields[0] == 0,
+      generation: fields[1]! as int,
+      bytes: (fields[2]! as TransferableTypedData).materialize().asUint8List(),
+    );
+    if (absorber.childQuery != null) {
+      waiting.add(input);
+    } else {
+      read(input);
+    }
   });
 }

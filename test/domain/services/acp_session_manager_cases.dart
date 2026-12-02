@@ -2319,6 +2319,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           int absorbedCount = 1,
           void Function(Map<Symbol, Object?> arguments)? onStart,
           void Function(AcpSessionManager manager)? onManager,
+          FutureOr<void> Function(AcpHistoryChildHandler ask)? whileLoading,
         }) async {
           connector.availableBridges.add('replay-bridge');
           connector.beginHistoryLoad =
@@ -2326,18 +2327,21 @@ void registerDomainServicesAcpSessionManagerTests() {
                 required sessionId,
                 required loadRequestId,
                 required maxFrameBytes,
-                required childSessionIds,
+                required childParents,
                 required toolCallDefaults,
                 required onTimeline,
+                required onChildSession,
               }) {
                 onStart?.call({
                   #sessionId: sessionId,
                   #loadRequestId: loadRequestId,
                   #maxFrameBytes: maxFrameBytes,
+                  #childParents: childParents,
                 });
-                return _FakeHistoryLoad(
-                  () => onTimeline(handedOver, absorbedCount),
-                );
+                return _FakeHistoryLoad(() async {
+                  await whileLoading?.call(onChildSession);
+                  onTimeline(handedOver, absorbedCount);
+                });
               };
           final loadManager = buildManagerWith(connector);
           onManager?.call(loadManager);
@@ -2399,6 +2403,72 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect((entries.last as AcpToolCallEntry).startedAt, isNotNull);
         });
 
+        test('takes the child sessions the worker asks about', () async {
+          final connector = _FakeConnector(
+            serverFactory: (_, _) => _FakeAcpServer(supportsResume: false),
+          );
+          late AcpSessionManager loadManager;
+          final answers = <bool?>[];
+          final handedOver = workerTimeline()
+            ..apply(
+              AcpSessionUpdate.fromJson(const {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': 'From the kid'},
+              }),
+              createSnapshot: false,
+              childSessionId: 'kid',
+            );
+          final state = await load(
+            connector,
+            handedOver: handedOver,
+            absorbedCount: 2,
+            onManager: (created) => loadManager = created,
+            whileLoading: (ask) async {
+              answers.addAll([
+                ask('hist-session', 'kid'),
+                // Asked again after a reconnect.
+                ask('hist-session', 'kid'),
+                ask('kid', 'grandkid'),
+                // Its own parent, another parent's child, a session it does
+                // not own.
+                ask('hist-session', 'hist-session'),
+                ask('hist-session', 'grandkid'),
+                ask('stranger', 'pet'),
+              ]);
+              // A child with a request already waiting: taking it writes
+              // the permission's tool call, so the controller does that at
+              // the announcement itself.
+              connector.servers['replay-bridge']!.requestPermission(
+                'waiting-kid',
+                'ask-tool',
+              );
+              await _pump();
+              answers.add(ask('hist-session', 'waiting-kid'));
+            },
+          );
+          expect(answers, [true, true, true, false, false, false, null]);
+          expect(
+            loadManager.childWorkingDirectory(state.key, 'waiting-kid'),
+            isNull,
+          );
+          final key = state.key;
+          expect(loadManager.childWorkingDirectory(key, 'kid'), '/repo');
+          expect(loadManager.childWorkingDirectory(key, 'grandkid'), '/repo');
+          expect(loadManager.childWorkingDirectory(key, 'pet'), isNull);
+          // History says nothing about what a child is doing now.
+          expect(state.childStates, isEmpty);
+          // The child's later output reaches this conversation.
+          connector.servers['replay-bridge']!.pushUpdate('kid', {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'kid-tool',
+            'title': 'Kid at work',
+            'status': 'in_progress',
+          });
+          await _pump();
+          final after = loadManager.state.byKeyValue(key.value)!;
+          expect(after.liveTools.values.single.sessionId, 'kid');
+        });
+
         test('fails the load when the worker is lost', () async {
           final connector =
               _FakeConnector(
@@ -2417,9 +2487,10 @@ void registerDomainServicesAcpSessionManagerTests() {
                   required sessionId,
                   required loadRequestId,
                   required maxFrameBytes,
-                  required childSessionIds,
+                  required childParents,
                   required toolCallDefaults,
                   required onTimeline,
+                  required onChildSession,
                 }) => _FakeHistoryLoad(() => onTimeline(null, 0));
           final loadManager = buildManagerWith(connector);
           final launched = await loadManager.reconnectSession(
@@ -7325,13 +7396,13 @@ Future<void> _pump() => Future<void>.delayed(const Duration(milliseconds: 20));
 final class _FakeHistoryLoad implements AcpHistoryLoad {
   _FakeHistoryLoad(this._handOver);
 
-  final void Function() _handOver;
+  final FutureOr<void> Function() _handOver;
   var _finished = false;
 
   @override
   Future<void> finish() async {
     if (_finished) return;
     _finished = true;
-    _handOver();
+    await _handOver();
   }
 }

@@ -14,11 +14,21 @@ const _session = 'session-1';
 
 var _sequence = 0;
 
-String _frame(Map<String, Object?> data, {String type = 'output', int? at}) =>
-    '${jsonEncode({'version': 1, 'type': type, 'bridgeId': _bridge, if (type == 'output') 'sequence': at ?? ++_sequence, 'data': data})}\n';
+String _frame(
+  Map<String, Object?> data, {
+  String type = 'output',
+  int? at,
+  bool historicalChild = false,
+}) =>
+    '${jsonEncode({'version': 1, 'type': type, 'bridgeId': _bridge, if (type == 'output') 'sequence': at ?? ++_sequence, 'historicalChild': ?(historicalChild ? true : null), 'data': data})}\n';
 
-String _hello() =>
-    '${jsonEncode({'version': 1, 'type': 'hello', 'bridgeId': _bridge})}\n';
+String _hello({int? nextSequence}) =>
+    '${jsonEncode({
+      'version': 1,
+      'type': 'hello',
+      'bridgeId': _bridge,
+      'bridge': {'id': _bridge, 'nextSequence': ?nextSequence},
+    })}\n';
 
 Map<String, Object?> _update(
   Map<String, Object?> update, {
@@ -88,13 +98,115 @@ List<Object?> _reference(Iterable<Map<String, Object?>> updates) {
   return describeAcpTimeline(builder.snapshot());
 }
 
-AcpHistoryAbsorber _absorber({Set<String> children = const {}}) =>
+AcpHistoryAbsorber _absorber({Map<String, String> children = const {}}) =>
     AcpHistoryAbsorber(
       bridgeId: _bridge,
       sessionId: _session,
       loadRequestId: 7,
-      childSessionIds: children,
+      childParents: children,
     );
+
+Map<String, Object?> _subagent(String child) => {
+  'sessionUpdate': 'subagent_update',
+  'sessionId': child,
+  'title': 'Helper $child',
+  'state': {'state': 'running'},
+};
+
+/// A history in which the root starts `kid`, and `kid` starts `grandkid`.
+/// Each entry is the session an update is for and the update.
+List<(String, Map<String, Object?>)> _familyHistory() => [
+  (_session, _chunk('user_message_chunk', 'Do it with help')),
+  (_session, _subagent('kid')),
+  ('kid', _chunk('agent_message_chunk', 'Kid here. ')),
+  (
+    'kid',
+    {
+      'sessionUpdate': 'tool_call',
+      'toolCallId': 'kid-tool',
+      'title': 'Kid reads',
+      'kind': 'read',
+      'status': 'completed',
+    },
+  ),
+  ('kid', _subagent('grandkid')),
+  ('grandkid', _chunk('agent_message_chunk', 'Grandkid here.')),
+  (
+    'kid',
+    {
+      'sessionUpdate': 'plan',
+      'entries': [
+        {'content': 'Kid step', 'priority': 'medium', 'status': 'pending'},
+      ],
+    },
+  ),
+  (_session, _subagent('kid')),
+  (_session, _chunk('agent_message_chunk', 'All done.')),
+];
+
+/// What the controller's loading timeline holds after [updates], given the
+/// sessions it [owns].
+List<Object?> _familyReference(
+  Iterable<(String, Map<String, Object?>)> updates, {
+  Set<String> owns = const {_session, 'kid', 'grandkid'},
+}) {
+  final builder = AcpTimelineBuilder(recordTimestamps: false);
+  for (final (session, update) in updates) {
+    if (!owns.contains(session)) continue;
+    if (update['sessionUpdate'] == 'subagent_update' &&
+        !owns.contains(update['sessionId'])) {
+      continue;
+    }
+    final parsed = AcpSessionUpdate.fromJson(update);
+    if (parsed is AcpPlanUpdate && session == _session) continue;
+    builder.apply(
+      parsed,
+      createSnapshot: false,
+      childSessionId: session == _session ? null : session,
+      recordTimestamps: false,
+    );
+  }
+  return describeAcpTimeline(builder.snapshot());
+}
+
+/// Feeds [text] in pieces of [size], answering each child query with
+/// [adopt]. Returns the queries in order.
+List<AcpChildSessionQuery> _feed(
+  AcpHistoryAbsorber absorber,
+  String text,
+  List<Object> items, {
+  int? size,
+  bool Function(AcpChildSessionQuery query)? adopt,
+}) {
+  final queries = <AcpChildSessionQuery>[];
+  void answer() {
+    for (
+      var query = absorber.childQuery;
+      query != null;
+      query = absorber.childQuery
+    ) {
+      expect(items.last, same(query));
+      queries.add(query);
+      absorber.resolveChild(query.id, items, adopt: adopt?.call(query) ?? true);
+    }
+  }
+
+  final step = size ?? text.length;
+  for (var at = 0; at < text.length; at += step) {
+    absorber.addWireText(
+      text.substring(at, (at + step).clamp(0, text.length)),
+      items,
+    );
+    answer();
+  }
+  return queries;
+}
+
+List<int> _absorbed(List<Object> items) => [
+  for (final item in items)
+    if (item is AcpAbsorbedSequences)
+      for (var s = item.first; s <= item.last; s++) s,
+];
 
 List<Map<String, Object?>> _passed(List<Object> items) => [
   for (final item in items)
@@ -204,12 +316,6 @@ void main() {
     test('stops before what the controller writes to the timeline itself', () {
       for (final (reason, frame) in [
         (
-          'child_session',
-          _frame(
-            _update({'sessionUpdate': 'subagent_update', 'sessionId': 'child'}),
-          ),
-        ),
-        (
           'timeline_event',
           _frame({
             'jsonrpc': '2.0',
@@ -242,7 +348,7 @@ void main() {
     });
 
     test('applies an owned child session and leaves other sessions alone', () {
-      final absorber = _absorber(children: {'child'});
+      final absorber = _absorber(children: {'child': _session});
       final items = <Object>[];
       absorber.addWireText(
         _hello() +
@@ -270,6 +376,209 @@ void main() {
         describeAcpTimeline(expected.snapshot()),
       );
       expect(_passed(items).last['sequence'], 3);
+    });
+
+    test('asks about each new child session and applies what it brings', () {
+      final history = _familyHistory();
+      final text =
+          _hello() +
+          [
+            for (final (session, update) in history)
+              _frame(_update(update, session: session)),
+          ].join();
+      for (final size in [1, 9, 200, text.length]) {
+        final absorber = _absorber();
+        final items = <Object>[];
+        final queries = _feed(absorber, text, items, size: size);
+        expect(
+          [for (final query in queries) (query.parent, query.child)],
+          [(_session, 'kid'), ('kid', 'grandkid')],
+          reason: 'size $size',
+        );
+        expect(
+          describeAcpTimeline(absorber.timeline.snapshot()),
+          _familyReference(history),
+          reason: 'size $size',
+        );
+        expect(absorber.stopReason, isNull);
+        expect(absorber.takeCarry(), isEmpty);
+        // The kid's plan is the only update here the worker applies; the
+        // controller keeps none of a child's state.
+        expect(_absorbed(items), [for (var s = 1; s <= history.length; s++) s]);
+        expect(_passed(items), hasLength(1));
+        _sequence = 0;
+      }
+    });
+
+    test('reads nothing past a child query until it is answered', () {
+      final absorber = _absorber();
+      final items = <Object>[];
+      final before = _frame(_update(_chunk('agent_message_chunk', 'before')));
+      final asks = _frame(_update(_subagent('kid')));
+      final after = _frame(
+        _update(_chunk('agent_message_chunk', 'kid'), session: 'kid'),
+      );
+      absorber.addWireText('${_hello()}$before$asks${after}partial', items);
+      final query = absorber.childQuery!;
+      expect(items.last, same(query));
+      expect(items[items.length - 2], (first: 1, last: 1));
+      expect(absorber.absorbedCount, 1);
+      // More input only waits, however much of it there is.
+      final more = _frame(
+        _update(_chunk('agent_message_chunk', ' more'), session: 'kid'),
+      );
+      items.clear();
+      absorber.addWireText(' frame\n$more', items);
+      expect(items, isEmpty);
+      expect(absorber.stopReason, isNull);
+      absorber
+        ..resolveChild(query.id + 1, items, adopt: true)
+        ..resolveChild(query.id, items, adopt: true);
+      expect(absorber.childQuery, isNull);
+      expect(_absorbed(items), [2, 3, 4]);
+      expect(utf8.decode(items.whereType<Uint8List>().single), 'partial frame');
+      expect(absorber.absorbedCount, 4);
+      // A finish while it waits hands the asking update back unread.
+      final again = _absorber();
+      items.clear();
+      again.addWireText('${_hello()}$asks$after', items);
+      expect(again.childQuery, isNotNull);
+      expect(again.takeCarry(), '$asks$after');
+    });
+
+    test('leaves a child the controller refuses to its own handling', () {
+      final history = _familyHistory();
+      final absorber = _absorber();
+      final items = <Object>[];
+      final text =
+          _hello() +
+          [
+            for (final (session, update) in history)
+              _frame(_update(update, session: session)),
+          ].join();
+      final queries = _feed(absorber, text, items, adopt: (_) => false);
+      // Asked at each announcement: the controller may answer differently.
+      expect(queries.map((query) => query.child), ['kid', 'kid']);
+      expect(
+        describeAcpTimeline(absorber.timeline.snapshot()),
+        _familyReference(history, owns: {_session}),
+      );
+      // The refused announcements are committed and dropped, as the
+      // controller does. The refused child's own updates pass through.
+      expect(_absorbed(items), [1, 2, 8, 9]);
+      expect(_passed(items).skip(1).map((frame) => frame['sequence']), [
+        3,
+        4,
+        5,
+        6,
+        7,
+      ]);
+    });
+
+    test('drops announcements the controller would drop without asking', () {
+      final absorber = _absorber(children: {'kid': _session, 'pet': 'kid'});
+      final items = <Object>[];
+      // Itself, its announcer, nothing, and another parent's child.
+      absorber.addWireText(
+        _hello() +
+            _frame(_update(_subagent(_session))) +
+            _frame(_update(_subagent('kid'), session: 'kid')) +
+            _frame(_update({'sessionUpdate': 'subagent_update'})) +
+            _frame(_update(_subagent('pet'))) +
+            _frame(_update(_subagent('pet'), session: 'kid')),
+        items,
+      );
+      expect(absorber.childQuery, isNull);
+      expect(_absorbed(items), [1, 2, 3, 4, 5]);
+      expect(absorber.absorbedCount, 1);
+      expect(
+        describeAcpTimeline(absorber.timeline.snapshot()),
+        _familyReference([('kid', _subagent('pet'))], owns: {'kid', 'pet'}),
+      );
+    });
+
+    test('applies a historical announcement as the transport delivers it', () {
+      final announcement = {
+        ..._subagent('kid'),
+        'cwd': '/somewhere',
+        'additionalDirectories': ['/else'],
+      };
+      final withoutState = Map.of(announcement)..remove('state');
+      final bare = Map.of(withoutState)
+        ..remove('cwd')
+        ..remove('additionalDirectories');
+      for (final (label, hello, historical, expected) in [
+        // The bridge marks announcements made while the parent loads.
+        ('marked', _hello(), true, bare),
+        // Output up to the handshake's high water is the bridge's replay.
+        ('replayed', _hello(nextSequence: 1), false, withoutState),
+        ('live', _hello(), false, announcement),
+      ]) {
+        _sequence = 0;
+        final absorber = _absorber(children: {'kid': _session})
+          ..addWireText(
+            hello + _frame(_update(announcement), historicalChild: historical),
+            [],
+          );
+        expect(
+          describeAcpTimeline(absorber.timeline.snapshot()),
+          _familyReference([(_session, expected)]),
+          reason: label,
+        );
+      }
+    });
+
+    test('asks again when the channel is replaced under an open query', () {
+      final absorber = _absorber();
+      final items = <Object>[];
+      final first = _frame(_update(_chunk('agent_message_chunk', 'one')));
+      final asks = _frame(_update(_subagent('kid')));
+      final kid = _frame(
+        _update(_chunk('agent_message_chunk', 'kid'), session: 'kid'),
+      );
+      absorber.addWireText('${_hello()}$first$asks$kid', items);
+      final stale = absorber.childQuery!;
+      absorber.reset();
+      expect(absorber.childQuery, isNull);
+      items.clear();
+      // The answer to the lost channel's query changes nothing.
+      absorber.resolveChild(stale.id, items, adopt: true);
+      expect(items, isEmpty);
+      final queries = _feed(absorber, '${_hello()}$first$asks$kid', items);
+      expect(queries.single.id, isNot(stale.id));
+      expect(_absorbed(items), [1, 2, 3]);
+      expect(absorber.absorbedCount, 3);
+      // A later resend of the announcement is committed, not applied again.
+      absorber.reset();
+      items.clear();
+      absorber.addWireText('${_hello()}$asks$kid', items);
+      expect(absorber.childQuery, isNull);
+      expect(_absorbed(items), [2, 3]);
+      expect(absorber.absorbedCount, 3);
+    });
+
+    test('names what a transport skips when the bridge resends it', () {
+      final parents = {'kid': _session};
+      bool applied(Map<String, Object?> update, {String session = _session}) =>
+          AcpHistoryAbsorber.appliedUpdate(
+            _update(update, session: session),
+            sessionId: _session,
+            childParents: parents,
+          ) !=
+          null;
+      expect(applied(_chunk('agent_message_chunk', 'x')), isTrue);
+      expect(
+        applied(_chunk('agent_message_chunk', 'x'), session: 'kid'),
+        isTrue,
+      );
+      expect(applied(_subagent('kid')), isTrue);
+      // The controller still has to judge these itself.
+      expect(applied(_subagent('kid'), session: 'kid'), isFalse);
+      expect(applied(_subagent('stranger')), isFalse);
+      expect(
+        applied(_chunk('agent_message_chunk', 'x'), session: 'x'),
+        isFalse,
+      );
     });
 
     test('commits a resent update again without applying it twice', () {
@@ -416,6 +725,124 @@ void main() {
         );
       },
     );
+
+    test('waits for the answer about a child, holding later input', () async {
+      final asks = _frame(_update(_subagent('kid')));
+      final kid = _frame(
+        _update(_chunk('agent_message_chunk', 'Kid. '), session: 'kid'),
+      );
+      final more = _frame(
+        _update(_chunk('agent_message_chunk', 'More.'), session: 'kid'),
+      );
+      final batches = <AcpHistoryLoadBatch>[];
+      final settled = Completer<void>();
+      late final AcpHistoryLoadWorker worker;
+      worker = AcpHistoryLoadWorker.start(
+        bridgeId: _bridge,
+        sessionId: _session,
+        loadRequestId: 7,
+        onBatch: (batch) {
+          batches.add(batch);
+          if (batch.items.lastOrNull case final AcpChildSessionQuery query) {
+            expect((query.parent, query.child), (_session, 'kid'));
+            // Input that arrives before the answer is read after it.
+            worker
+              ..addWireBytes(utf8.encode(more), 1)
+              ..answerChild(query.id + 5, adopt: false)
+              ..answerChild(query.id, adopt: true);
+          }
+          if (batches.length == 3) settled.complete();
+        },
+        onLost: () => fail('worker lost'),
+      )..addWireBytes(utf8.encode('${_hello()}$asks$kid'), 1);
+      await settled.future;
+      expect(batches.map((batch) => batch.consumed), [true, false, true]);
+      expect(_absorbed(batches[1].items), [1, 2]);
+      expect(_absorbed(batches[2].items), [3]);
+      final result = (await worker.finish())!;
+      expect(result.unread, isEmpty);
+      expect(
+        describeAcpTimeline(result.timeline.snapshot()),
+        _familyReference([
+          (_session, _subagent('kid')),
+          ('kid', _chunk('agent_message_chunk', 'Kid. ')),
+          ('kid', _chunk('agent_message_chunk', 'More.')),
+        ]),
+      );
+    });
+
+    test(
+      'asks again after the channel is replaced, and frees what waited',
+      () async {
+        final asks = _frame(_update(_subagent('kid')));
+        final kid = _frame(
+          _update(_chunk('agent_message_chunk', 'Kid.'), session: 'kid'),
+        );
+        final batches = <AcpHistoryLoadBatch>[];
+        final settled = Completer<void>();
+        var asked = 0;
+        late final AcpHistoryLoadWorker worker;
+        worker = AcpHistoryLoadWorker.start(
+          bridgeId: _bridge,
+          sessionId: _session,
+          loadRequestId: 7,
+          onBatch: (batch) {
+            batches.add(batch);
+            if (batch.items.lastOrNull case final AcpChildSessionQuery query) {
+              asked += 1;
+              if (asked == 1) {
+                // The channel drops with the query open and input behind it.
+                worker
+                  ..addWireBytes(utf8.encode(kid), 1)
+                  ..reset()
+                  ..addWireBytes(utf8.encode('${_hello()}$asks$kid'), 2);
+              } else {
+                worker.answerChild(query.id, adopt: true);
+              }
+            }
+            if (batches.length == 4) settled.complete();
+          },
+          onLost: () => fail('worker lost'),
+        )..addWireBytes(utf8.encode('${_hello()}$asks'), 1);
+        await settled.future;
+        expect(asked, 2);
+        expect(
+          [for (final batch in batches) (batch.generation, batch.consumed)],
+          [(1, true), (1, true), (2, true), (2, false)],
+        );
+        expect(batches[1].items, isEmpty);
+        expect(_absorbed(batches[3].items), [1, 2]);
+        final result = (await worker.finish())!;
+        expect(result.absorbedCount, 2);
+        expect(result.unread, isEmpty);
+      },
+    );
+
+    test('hands back the update that asked when it ends unanswered', () async {
+      final asks = _frame(_update(_subagent('kid')));
+      final kid = utf8.encode(
+        _frame(_update(_chunk('agent_message_chunk', 'Kid.'), session: 'kid')),
+      );
+      final asked = Completer<void>();
+      final worker = AcpHistoryLoadWorker.start(
+        bridgeId: _bridge,
+        sessionId: _session,
+        loadRequestId: 7,
+        connected: true,
+        onBatch: (batch) {
+          if (batch.items.lastOrNull is AcpChildSessionQuery) asked.complete();
+        },
+        onLost: () => fail('worker lost'),
+      )..addWireBytes(utf8.encode('${asks}half'), 4);
+      await asked.future;
+      worker.addWireBytes(kid, 4);
+      final result = (await worker.finish())!;
+      expect(result.stopReason, isNull);
+      expect(utf8.decode(result.carry), '${asks}half');
+      expect(result.carryGeneration, 4);
+      expect(result.unread.single.bytes, kid);
+      expect(result.timeline.isEmpty, isTrue);
+    });
 
     test('returns an input it cannot decode instead of dropping it', () async {
       final stopped = Completer<AcpHistoryLoadBatch>();

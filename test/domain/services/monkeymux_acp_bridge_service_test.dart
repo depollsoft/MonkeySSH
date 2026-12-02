@@ -3967,8 +3967,9 @@ touch "$HOME/installed"
             sessionId: sessionId,
             loadRequestId: 7,
             maxFrameBytes: acpJsonRpcDefaultMaxFrameBytes,
-            childSessionIds: const {},
+            childParents: const {},
             toolCallDefaults: const {},
+            onChildSession: (_, _) => false,
             onTimeline: (built, count) {
               timeline = built;
               absorbedCount = count;
@@ -4059,8 +4060,9 @@ touch "$HOME/installed"
           sessionId: sessionId,
           loadRequestId: 7,
           maxFrameBytes: acpJsonRpcDefaultMaxFrameBytes,
-          childSessionIds: const {},
+          childParents: const {},
           toolCallDefaults: const {},
+          onChildSession: (_, _) => false,
           onTimeline: (built, _) => timeline = built,
         )!;
         final history = [for (var i = 1; i <= 60; i++) chunk('Chunk $i. ')];
@@ -4105,6 +4107,189 @@ touch "$HOME/installed"
       });
 
       test(
+        'asks about each child session where the history names it',
+        () async {
+          final h = harness(connectionId: 1814);
+          final transport = h.bridge.connect(
+            sessionProvider: () async => h.session,
+            bridgeId: _bridgeId,
+            providerId: 'copilot',
+          );
+          addTearDown(transport.close);
+          final received = <Map<String, Object?>>[];
+          final frames = transport.incomingFrames.listen(
+            (frame) => received.add(frame.message),
+          );
+          addTearDown(frames.cancel);
+          await _waitUntil(() => transport.isConnected);
+          final stream = framesOfType(
+            h.streamFrames,
+            'acp_stream_open',
+          ).single['stream'];
+          int acknowledged() => framesOfType(
+            h.streamFrames,
+            'acp_stream_ack',
+          ).fold<int>(0, (sum, frame) => sum + (frame['bytes']! as int));
+          await _waitUntil(() => acknowledged() > 0);
+          var sent = acknowledged();
+          Map<String, Object?> of(
+            String session,
+            Map<String, Object?> update,
+          ) => {
+            'jsonrpc': '2.0',
+            'method': 'session/update',
+            'params': {'sessionId': session, 'update': update},
+          };
+          Map<String, Object?> subagent(String child) => {
+            'sessionUpdate': 'subagent_update',
+            'sessionId': child,
+            'title': 'Helper',
+          };
+          final history = [
+            (sessionId, chunk('Root. ')),
+            (sessionId, usage),
+            (sessionId, subagent('kid')),
+            ('kid', chunk('Kid. ')),
+            (sessionId, subagent('stranger')),
+            ('stranger', chunk('Not ours.')),
+            ('kid', subagent('grandkid')),
+            ('grandkid', chunk('Grandkid.')),
+            (sessionId, chunk('Done.')),
+          ];
+          AcpTimelineBuilder? timeline;
+          final asked = <(String, String, int, int)>[];
+          final load = transport.beginHistoryLoad(
+            sessionId: sessionId,
+            loadRequestId: 7,
+            maxFrameBytes: acpJsonRpcDefaultMaxFrameBytes,
+            childParents: const {},
+            toolCallDefaults: const {},
+            onChildSession: (parent, child) {
+              asked.add((
+                parent,
+                child,
+                received.length,
+                transport.lastDeliveredSequence,
+              ));
+              return child != 'stranger';
+            },
+            onTimeline: (built, _) => timeline = built,
+          )!;
+          final wire = StringBuffer();
+          for (final (index, (session, entry)) in history.indexed) {
+            wire.write(_historyOutput(index + 1, of(session, entry)));
+          }
+          wire.write(
+            _historyOutput(history.length + 1, {
+              'jsonrpc': '2.0',
+              'id': 7,
+              'result': <String, Object?>{},
+            }),
+          );
+          final text = wire.toString();
+          final size = (text.length / 7).ceil();
+          for (var at = 0; at < text.length; at += size) {
+            final data = text.substring(at, (at + size).clamp(0, text.length));
+            sent += utf8.encode(data).length;
+            h.controls.single.addText(serverLine(stream, data));
+          }
+          await _waitUntil(() => received.any((frame) => frame['id'] == 7));
+          await load.finish();
+          // Each child is asked about once everything before its announcement
+          // is handled here, and before anything after it is read.
+          expect(asked, [
+            (sessionId, 'kid', 1, 2),
+            (sessionId, 'stranger', 1, 4),
+            ('kid', 'grandkid', 2, 6),
+          ]);
+          final expected = AcpTimelineBuilder(recordTimestamps: false);
+          for (final (session, entry) in history) {
+            if (session == 'stranger' ||
+                entry == usage ||
+                entry['sessionId'] == 'stranger') {
+              continue;
+            }
+            expected.apply(
+              AcpSessionUpdate.fromJson(entry),
+              createSnapshot: false,
+              childSessionId: session == sessionId ? null : session,
+              recordTimestamps: false,
+            );
+          }
+          expect(
+            describeAcpTimeline(timeline!.snapshot()),
+            describeAcpTimeline(expected.snapshot()),
+          );
+          // The refused child's update is left to whoever owns that session.
+          expect(received, hasLength(3));
+          expect((received[1]['params']! as Map)['sessionId'], 'stranger');
+          expect(transport.lastDeliveredSequence, history.length + 1);
+          await _waitUntil(() => acknowledged() == sent);
+        },
+      );
+
+      test('ends before a child the controller wants to take itself', () async {
+        final h = harness(connectionId: 1815);
+        final transport = h.bridge.connect(
+          sessionProvider: () async => h.session,
+          bridgeId: _bridgeId,
+          providerId: 'copilot',
+        );
+        addTearDown(transport.close);
+        final received = <Map<String, Object?>>[];
+        final frames = transport.incomingFrames.listen(
+          (frame) => received.add(frame.message),
+        );
+        addTearDown(frames.cancel);
+        await _waitUntil(() => transport.isConnected);
+        final stream = framesOfType(
+          h.streamFrames,
+          'acp_stream_open',
+        ).single['stream'];
+        AcpTimelineBuilder? timeline;
+        var asked = 0;
+        final load = transport.beginHistoryLoad(
+          sessionId: sessionId,
+          loadRequestId: 7,
+          maxFrameBytes: acpJsonRpcDefaultMaxFrameBytes,
+          childParents: const {},
+          toolCallDefaults: const {},
+          onChildSession: (_, _) {
+            asked += 1;
+            return null;
+          },
+          onTimeline: (built, _) {
+            timeline = built;
+            expect(received, isEmpty);
+          },
+        )!;
+        final announcement = update({
+          'sessionUpdate': 'subagent_update',
+          'sessionId': 'kid',
+        });
+        h.controls.single.addText(
+          serverLine(
+            stream,
+            _historyOutput(1, update(chunk('Before.'))) +
+                _historyOutput(2, announcement) +
+                _historyOutput(3, update(chunk('After.'))),
+          ),
+        );
+        // The transport ends the worker itself.
+        await _waitUntil(() => timeline != null);
+        await load.finish();
+        expect(asked, 1);
+        expect(
+          describeAcpTimeline(timeline!.snapshot()),
+          reference([chunk('Before.')]),
+        );
+        // The announcement and what follows it are handled here, in order.
+        await _waitUntil(() => received.length == 2);
+        expect(received.first['params'], announcement['params']);
+        expect(transport.lastDeliveredSequence, 3);
+      });
+
+      test(
         'hands back a partial transcript when the load is abandoned',
         () async {
           final h = harness(connectionId: 1812);
@@ -4129,8 +4314,9 @@ touch "$HOME/installed"
             sessionId: sessionId,
             loadRequestId: 7,
             maxFrameBytes: acpJsonRpcDefaultMaxFrameBytes,
-            childSessionIds: const {},
+            childParents: const {},
             toolCallDefaults: const {},
+            onChildSession: (_, _) => false,
             onTimeline: (built, _) => timeline = built,
           )!;
           // Only one history load runs on a worker at a time.
@@ -4139,8 +4325,9 @@ touch "$HOME/installed"
               sessionId: 'other',
               loadRequestId: 8,
               maxFrameBytes: acpJsonRpcDefaultMaxFrameBytes,
-              childSessionIds: const {},
+              childParents: const {},
               toolCallDefaults: const {},
+              onChildSession: (_, _) => false,
               onTimeline: (_, _) {},
             ),
             isNull,
@@ -4180,8 +4367,9 @@ touch "$HOME/installed"
           sessionId: sessionId,
           loadRequestId: 7,
           maxFrameBytes: acpJsonRpcDefaultMaxFrameBytes,
-          childSessionIds: const {},
+          childParents: const {},
           toolCallDefaults: const {},
+          onChildSession: (_, _) => false,
           onTimeline: (_, _) => handedOver = true,
         )!;
         await transport.close();

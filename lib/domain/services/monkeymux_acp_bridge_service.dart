@@ -1150,7 +1150,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
   // The last history load a worker built, while the bridge may still resend
   // output from before its end: a channel that dropped with updates the
   // worker had applied and this transport had not committed.
-  ({String sessionId, Set<String> childSessionIds, int through})?
+  ({String sessionId, Map<String, String> childParents, int through})?
   _absorbedHistory;
   var _decodingLargeFrame = false;
   final _outgoingFrame = <int>[];
@@ -1671,6 +1671,8 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
   /// timeline of its own; this transport still commits and acknowledges
   /// every frame, and handles all other frames as usual. [onTimeline] gets
   /// the timeline when the worker ends, before any later output is handled.
+  /// [onChildSession] is asked, in the order of the output, about each child
+  /// session the history announces that is not in [childParents].
   ///
   /// Returns `null` when no worker can take over right now. The load then
   /// runs here as before.
@@ -1678,9 +1680,10 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     required String sessionId,
     required Object loadRequestId,
     required int maxFrameBytes,
-    required Set<String> childSessionIds,
+    required Map<String, String> childParents,
     required Map<String, AcpToolCallEntry> toolCallDefaults,
     required AcpHistoryTimelineHandler onTimeline,
+    required AcpHistoryChildHandler onChildSession,
   }) {
     if (kIsWeb ||
         _historyLoad != null ||
@@ -1690,15 +1693,22 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
         _decodingLargeFrame) {
       return null;
     }
-    final load = _HistoryLoad(this, onTimeline, sessionId, childSessionIds);
+    final load = _HistoryLoad(
+      this,
+      onTimeline,
+      onChildSession,
+      sessionId,
+      Map.of(childParents),
+    );
     load.worker = AcpHistoryLoadWorker.start(
       bridgeId: _bridgeId,
       sessionId: sessionId,
       loadRequestId: loadRequestId,
-      childSessionIds: childSessionIds,
+      childParents: childParents,
       toolCallDefaults: toolCallDefaults,
       maxFrameBytes: math.min(maxFrameBytes, monkeyMuxAcpBridgeMaxFrameBytes),
       connected: true,
+      handshakeHighWater: _handshakeHighWaterSequence ?? 0,
       onBatch: (batch) => _handleHistoryBatch(load, batch),
       onLost: () => _finishHistoryLoad(load),
     );
@@ -1854,6 +1864,17 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
               for (var sequence = first; sequence <= last; sequence++) {
                 if (!_commitAbsorbedOutput(sequence)) break;
               }
+            case final AcpChildSessionQuery query:
+              // A worker told to finish returns the update that asked, and
+              // the controller then sees it here.
+              if (load.finishing) break;
+              final adopt = load.onChildSession(query.parent, query.child);
+              if (adopt == null) {
+                _finishHistoryLoad(load);
+                break;
+              }
+              if (adopt) load.childParents[query.child] = query.parent;
+              load.worker.answerChild(query.id, adopt: adopt);
           }
           if (_closed || _terminalFailure || turn.elapsed >= timeBudget) break;
         }
@@ -1928,7 +1949,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     if (result.absorbedThrough > _lastDeliveredSequence) {
       _absorbedHistory = (
         sessionId: load.sessionId,
-        childSessionIds: load.childSessionIds,
+        childParents: load.childParents,
         through: result.absorbedThrough,
       );
     }
@@ -2368,7 +2389,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
       } else if (AcpHistoryAbsorber.appliedUpdate(
             data,
             sessionId: absorbed.sessionId,
-            childSessionIds: absorbed.childSessionIds,
+            childParents: absorbed.childParents,
           ) !=
           null) {
         // Resent after the worker ended: its timeline already has this.
@@ -3122,12 +3143,17 @@ final class _HistoryLoad implements AcpHistoryLoad {
   _HistoryLoad(
     this._transport,
     this.onTimeline,
+    this.onChildSession,
     this.sessionId,
-    this.childSessionIds,
+    this.childParents,
   );
 
   final String sessionId;
-  final Set<String> childSessionIds;
+
+  /// Child sessions of the load, each with the session that announced it:
+  /// the controller's at the start and those it took since.
+  final Map<String, String> childParents;
+  final AcpHistoryChildHandler onChildSession;
 
   final MonkeyMuxAcpTransport _transport;
   final AcpHistoryTimelineHandler onTimeline;

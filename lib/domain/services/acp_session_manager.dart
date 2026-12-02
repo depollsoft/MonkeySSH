@@ -5192,8 +5192,25 @@ class _SessionController {
           sessionId: sessionId,
           loadRequestId: loadRequestId,
           maxFrameBytes: connection.maxFrameSize,
-          childSessionIds: _childParents.keys.toSet(),
+          childParents: Map.of(_childParents),
           toolCallDefaults: toolCallDefaults,
+          onChildSession: (parent, child) {
+            if (_disposed || !_ownsSession(parent)) return false;
+            final known = _childParents.containsKey(child);
+            // Taking a child shows its pending requests, and a permission
+            // writes its tool call to the timeline at this point of the
+            // history: the rest of the load is then applied here.
+            if (!known &&
+                (attachment.capabilityService?.registry.requests.any(
+                      (request) => request.sessionId == child,
+                    ) ??
+                    false)) {
+              return null;
+            }
+            if (!_admitChild(child, announcedBy: parent)) return false;
+            if (!known) _syncAllowedRoots();
+            return true;
+          },
           onTimeline: (timeline, absorbedCount) {
             final late = _historyLoadLateWrites;
             _historyLoadLateWrites = null;
@@ -5519,6 +5536,37 @@ class _SessionController {
     return directories;
   }
 
+  /// Whether [child], which an update of the owned session [announcedBy]
+  /// names as its subagent, is a child of this conversation. A child seen
+  /// for the first time is taken unless another conversation on the bridge
+  /// has it.
+  bool _admitChild(String child, {required String announcedBy}) {
+    if (child.isEmpty || child == _key.acpSessionId || child == announcedBy) {
+      return false;
+    }
+    final parent = _childParents[child];
+    if (parent != null) return parent == announcedBy;
+    final claimed = _manager._controllers.values.any(
+      (other) =>
+          !identical(other, this) &&
+          identical(other.attachment, attachment) &&
+          other._ownsSession(child),
+    );
+    if (_childParents.length >= 256 || claimed) return false;
+    _childParents[child] = announcedBy;
+    attachment.capabilityService?.setSessionAutoApprovePermissions(
+      child,
+      enabled: _autoApprovePermissions,
+    );
+    final registry = attachment.capabilityService?.registry;
+    if (registry != null && registry.requests.isNotEmpty) {
+      scheduleMicrotask(() {
+        if (!_disposed) _onCapabilityRequestsChanged(registry.requests);
+      });
+    }
+    return true;
+  }
+
   void _onSessionUpdate(
     AcpSessionNotification notification, {
     int? receivedRequests,
@@ -5528,35 +5576,9 @@ class _SessionController {
       :final fields,
     )) {
       final child = AcpJson.identifier(fields, 'sessionId');
-      if (child == null ||
-          child.isEmpty ||
-          child == _key.acpSessionId ||
-          child == notification.sessionId) {
-        return;
-      }
+      if (child == null) return;
       final parent = _childParents[child];
-      if (parent == null) {
-        final claimed = _manager._controllers.values.any(
-          (other) =>
-              !identical(other, this) &&
-              identical(other.attachment, attachment) &&
-              other._ownsSession(child),
-        );
-        if (_childParents.length >= 256 || claimed) return;
-        _childParents[child] = notification.sessionId;
-        attachment.capabilityService?.setSessionAutoApprovePermissions(
-          child,
-          enabled: _autoApprovePermissions,
-        );
-        final registry = attachment.capabilityService?.registry;
-        if (registry != null && registry.requests.isNotEmpty) {
-          scheduleMicrotask(() {
-            if (!_disposed) _onCapabilityRequestsChanged(registry.requests);
-          });
-        }
-      } else if (parent != notification.sessionId) {
-        return;
-      }
+      if (!_admitChild(child, announcedBy: notification.sessionId)) return;
       final historical = attachment.client.connection.isLoadingSession(
         _key.acpSessionId,
       );
