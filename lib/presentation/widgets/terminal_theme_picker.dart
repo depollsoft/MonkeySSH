@@ -277,44 +277,94 @@ class _TerminalThemePickerState extends ConsumerState<TerminalThemePicker> {
     final lightThemes = builtInThemes.where((t) => !t.isDark).toList();
 
     final installedThemeIds = installedThemes.map((theme) => theme.id).toSet();
+    final resolvedSelectedThemeId = widget.selectedThemeId == null
+        ? null
+        : TerminalThemes.resolveThemeId(widget.selectedThemeId!);
+    final liveSection = _buildLiveRepositorySection(
+      installedThemeIds: installedThemeIds,
+      liveResultsAsync: liveResultsAsync,
+    );
 
-    return ListView(
-      padding: const EdgeInsets.symmetric(horizontal: 16),
-      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-      children: [
-        if (customThemes.isNotEmpty) ...[
-          const _SectionHeader(title: 'Custom Themes'),
-          _ThemeGridSection(
-            themes: customThemes,
-            selectedThemeId: widget.selectedThemeId,
-            onThemeSelected: _handleThemeActivated,
-            onLongPress: _handleCustomThemeLongPress,
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final contentWidth = (constraints.maxWidth - 32).clamp(
+          0.0,
+          double.infinity,
+        );
+        final crossAxisCount = contentWidth < 420
+            ? 2
+            : (contentWidth < 720 ? 3 : 4);
+        Widget buildGridSliver(
+          List<TerminalThemeData> sectionThemes, {
+          ValueChanged<TerminalThemeData>? onLongPress,
+        }) => SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          sliver: SliverGrid.builder(
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: crossAxisCount,
+              mainAxisSpacing: 12,
+              crossAxisSpacing: 12,
+              childAspectRatio: 0.9,
+            ),
+            itemCount: sectionThemes.length,
+            itemBuilder: (context, index) {
+              final theme = sectionThemes[index];
+              return ThemePreviewCard(
+                theme: theme,
+                isSelected: theme.id == resolvedSelectedThemeId,
+                onTap: () => _handleThemeActivated(theme),
+                onLongPress: onLongPress != null
+                    ? () => onLongPress(theme)
+                    : null,
+              );
+            },
           ),
-          const SizedBox(height: 16),
-        ],
-        if (darkThemes.isNotEmpty) ...[
-          const _SectionHeader(title: 'Dark Themes'),
-          _ThemeGridSection(
-            themes: darkThemes,
-            selectedThemeId: widget.selectedThemeId,
-            onThemeSelected: _handleThemeActivated,
-          ),
-          const SizedBox(height: 16),
-        ],
-        if (lightThemes.isNotEmpty) ...[
-          const _SectionHeader(title: 'Light Themes'),
-          _ThemeGridSection(
-            themes: lightThemes,
-            selectedThemeId: widget.selectedThemeId,
-            onThemeSelected: _handleThemeActivated,
-          ),
-        ],
-        ..._buildLiveRepositorySection(
-          installedThemeIds: installedThemeIds,
-          liveResultsAsync: liveResultsAsync,
-        ),
-        const SizedBox(height: 24),
-      ],
+        );
+
+        return CustomScrollView(
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          slivers: [
+            if (customThemes.isNotEmpty) ...[
+              const SliverPadding(
+                padding: EdgeInsets.symmetric(horizontal: 16),
+                sliver: SliverToBoxAdapter(
+                  child: _SectionHeader(title: 'Custom Themes'),
+                ),
+              ),
+              buildGridSliver(
+                customThemes,
+                onLongPress: _handleCustomThemeLongPress,
+              ),
+              const SliverToBoxAdapter(child: SizedBox(height: 16)),
+            ],
+            if (darkThemes.isNotEmpty) ...[
+              const SliverPadding(
+                padding: EdgeInsets.symmetric(horizontal: 16),
+                sliver: SliverToBoxAdapter(
+                  child: _SectionHeader(title: 'Dark Themes'),
+                ),
+              ),
+              buildGridSliver(darkThemes),
+              const SliverToBoxAdapter(child: SizedBox(height: 16)),
+            ],
+            if (lightThemes.isNotEmpty) ...[
+              const SliverPadding(
+                padding: EdgeInsets.symmetric(horizontal: 16),
+                sliver: SliverToBoxAdapter(
+                  child: _SectionHeader(title: 'Light Themes'),
+                ),
+              ),
+              buildGridSliver(lightThemes),
+            ],
+            if (liveSection.isNotEmpty)
+              SliverPadding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                sliver: SliverList.list(children: liveSection),
+              ),
+            const SliverToBoxAdapter(child: SizedBox(height: 24)),
+          ],
+        );
+      },
     );
   }
 
@@ -1053,56 +1103,6 @@ class _CurrentSelectionPreview extends StatelessWidget {
           Icon(Icons.check_circle, color: colorScheme.primary, size: 24),
         ],
       ),
-    );
-  }
-}
-
-class _ThemeGridSection extends StatelessWidget {
-  const _ThemeGridSection({
-    required this.themes,
-    required this.selectedThemeId,
-    required this.onThemeSelected,
-    this.onLongPress,
-  });
-
-  final List<TerminalThemeData> themes;
-  final String? selectedThemeId;
-  final ValueChanged<TerminalThemeData> onThemeSelected;
-  final ValueChanged<TerminalThemeData>? onLongPress;
-
-  @override
-  Widget build(BuildContext context) {
-    final resolvedSelectedThemeId = selectedThemeId == null
-        ? null
-        : TerminalThemes.resolveThemeId(selectedThemeId!);
-
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final width = constraints.maxWidth;
-        final crossAxisCount = width < 420 ? 2 : (width < 720 ? 3 : 4);
-        return GridView.builder(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: crossAxisCount,
-            mainAxisSpacing: 12,
-            crossAxisSpacing: 12,
-            childAspectRatio: 0.9,
-          ),
-          itemCount: themes.length,
-          itemBuilder: (context, index) {
-            final theme = themes[index];
-            return ThemePreviewCard(
-              theme: theme,
-              isSelected: theme.id == resolvedSelectedThemeId,
-              onTap: () => onThemeSelected(theme),
-              onLongPress: onLongPress != null
-                  ? () => onLongPress!(theme)
-                  : null,
-            );
-          },
-        );
-      },
     );
   }
 }

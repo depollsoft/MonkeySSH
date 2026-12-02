@@ -55,9 +55,9 @@ class _CursorBlockState extends State<CursorBlock> {
   }
 
   void _syncTimer() {
-    final reduceMotion =
-        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
-    if (widget.blink && !reduceMotion) {
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    final tickersEnabled = TickerMode.valuesOf(context).enabled;
+    if (widget.blink && !reduceMotion && tickersEnabled) {
       _timer ??= Timer.periodic(const Duration(milliseconds: 530), (_) {
         if (mounted) {
           setState(() => _on = !_on);

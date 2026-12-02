@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:collection';
+
 import 'package:flutter/services.dart';
 import 'package:highlight/highlight.dart' show highlight;
 import 'package:material_ui/material_ui.dart';
@@ -8,6 +11,62 @@ import 'acp_path_text.dart';
 import 'highlight_nodes.dart';
 import 'syntax_highlight_controller.dart' show syntaxHighlightSizeLimit;
 import 'syntax_highlight_theme.dart';
+
+/// Called whenever [buildAcpHighlightSpans] invokes `highlight.parse`.
+@visibleForTesting
+VoidCallback? debugOnAcpCodeBlockHighlightParse;
+
+typedef _HighlightCacheKey = ({
+  String code,
+  String language,
+  Brightness brightness,
+});
+
+const int _highlightSpanCacheLimit = 64;
+const Duration _streamingHighlightThrottle = Duration(milliseconds: 250);
+
+final LinkedHashMap<_HighlightCacheKey, List<TextSpan>> _highlightSpanCache =
+    LinkedHashMap<_HighlightCacheKey, List<TextSpan>>();
+
+/// Clears the shared code-block syntax highlight LRU cache (for tests).
+@visibleForTesting
+void clearAcpHighlightSpanCache() => _highlightSpanCache.clear();
+
+void _putHighlightSpanCache(_HighlightCacheKey key, List<TextSpan> spans) {
+  _highlightSpanCache.remove(key);
+  if (_highlightSpanCache.length >= _highlightSpanCacheLimit) {
+    _highlightSpanCache.remove(_highlightSpanCache.keys.first);
+  }
+  _highlightSpanCache[key] = spans;
+}
+
+List<TextSpan> _cachedHighlightSpans(
+  String code, {
+  required Brightness brightness,
+  String? language,
+  bool writeToCache = true,
+}) {
+  if (language == null ||
+      language.isEmpty ||
+      code.length > syntaxHighlightSizeLimit) {
+    return [TextSpan(text: code)];
+  }
+  final key = (code: code, language: language, brightness: brightness);
+  final cached = _highlightSpanCache.remove(key);
+  if (cached != null) {
+    _highlightSpanCache[key] = cached;
+    return cached;
+  }
+  final spans = buildAcpHighlightSpans(
+    code,
+    theme: defaultAcpSyntaxTheme(brightness),
+    language: language,
+  );
+  if (writeToCache) {
+    _putHighlightSpanCache(key, spans);
+  }
+  return spans;
+}
 
 /// Builds syntax-highlighted [TextSpan]s for a block of [code].
 ///
@@ -28,6 +87,7 @@ List<TextSpan> buildAcpHighlightSpans(
     return [TextSpan(text: code)];
   }
   try {
+    debugOnAcpCodeBlockHighlightParse?.call();
     final nodes = highlight.parse(code, language: language).nodes;
     if (nodes == null || nodes.isEmpty) {
       return [TextSpan(text: code)];
@@ -59,6 +119,7 @@ class AcpCodeBlock extends StatefulWidget {
     this.onCopy,
     this.onTapPath,
     this.fadeOverflow = false,
+    this.isStreaming = false,
   });
 
   /// The code to display.
@@ -77,6 +138,12 @@ class AcpCodeBlock extends StatefulWidget {
   /// "scroll for more".
   final bool fadeOverflow;
 
+  /// Whether the surrounding assistant message is actively streaming tokens.
+  ///
+  /// When true, syntax re-tokenisation is throttled and path linkification is
+  /// deferred until streaming settles so fast chunks stay smooth.
+  final bool isStreaming;
+
   @override
   State<AcpCodeBlock> createState() => _AcpCodeBlockState();
 }
@@ -86,7 +153,12 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
   // Highlighting is tokenised once per (code, language, brightness) so the
   // copied badge, theme refreshes and unrelated ancestor rebuilds cost nothing.
   Brightness? _brightness;
+  List<TextSpan> _highlightedSpans = const [];
+  String _highlightedCode = '';
+  String? _highlightedLanguage;
   late List<TextSpan> _spans;
+  Timer? _streamHighlightTimer;
+  bool _hasPendingStreamHighlight = false;
 
   @override
   void didChangeDependencies() {
@@ -94,24 +166,136 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
     final brightness = Theme.of(context).brightness;
     if (brightness != _brightness) {
       _brightness = brightness;
-      _spans = _highlight(brightness);
+      _highlightNow(brightness);
+      if (widget.isStreaming) {
+        _startStreamThrottleCooldown();
+      }
     }
   }
 
   @override
   void didUpdateWidget(AcpCodeBlock oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.code != widget.code ||
-        oldWidget.language != widget.language) {
-      _spans = _highlight(_brightness!);
+    final codeOrLangChanged =
+        oldWidget.code != widget.code || oldWidget.language != widget.language;
+    final finishedStreaming = oldWidget.isStreaming && !widget.isStreaming;
+    if (finishedStreaming) {
+      _cancelStreamThrottle();
+      final brightness = _brightness!;
+      if (_highlightedCode != widget.code ||
+          _highlightedLanguage != widget.language) {
+        _highlightNow(brightness);
+      } else {
+        _cacheCompletedSpans(brightness);
+      }
+      return;
+    }
+    if (!codeOrLangChanged) {
+      return;
+    }
+    final brightness = _brightness!;
+    if (!widget.isStreaming) {
+      _cancelStreamThrottle();
+      _highlightNow(brightness);
+      return;
+    }
+    // Check LRU cache first so completed blocks in the same virtual segment
+    // never re-parse or throttle.
+    final language = widget.language;
+    if (language != null &&
+        language.isNotEmpty &&
+        _highlightSpanCache.containsKey((
+          code: widget.code,
+          language: language,
+          brightness: brightness,
+        ))) {
+      _cancelStreamThrottle();
+      _highlightNow(brightness);
+      return;
+    }
+    if (_streamHighlightTimer == null) {
+      _highlightNow(brightness);
+      _startStreamThrottleCooldown();
+      return;
+    }
+    // Reuse already-highlighted prefix spans and append the newly streamed tail
+    // until the trailing throttle tick refreshes syntax colours.
+    if (_highlightedLanguage == widget.language &&
+        _highlightedCode.isNotEmpty &&
+        widget.code.startsWith(_highlightedCode)) {
+      final suffix = widget.code.substring(_highlightedCode.length);
+      _spans = suffix.isEmpty
+          ? _highlightedSpans
+          : [..._highlightedSpans, TextSpan(text: suffix)];
+    } else {
+      _spans = [TextSpan(text: widget.code)];
+    }
+    _hasPendingStreamHighlight = true;
+  }
+
+  void _startStreamThrottleCooldown() {
+    _streamHighlightTimer?.cancel();
+    _hasPendingStreamHighlight = false;
+    _streamHighlightTimer = Timer(
+      _streamingHighlightThrottle,
+      _onStreamThrottleExpired,
+    );
+  }
+
+  void _cancelStreamThrottle() {
+    _streamHighlightTimer?.cancel();
+    _streamHighlightTimer = null;
+    _hasPendingStreamHighlight = false;
+  }
+
+  void _cacheCompletedSpans(Brightness brightness) {
+    final language = widget.language;
+    if (language == null ||
+        language.isEmpty ||
+        widget.code.length > syntaxHighlightSizeLimit) {
+      return;
+    }
+    _putHighlightSpanCache((
+      code: widget.code,
+      language: language,
+      brightness: brightness,
+    ), _highlightedSpans);
+  }
+
+  void _highlightNow(Brightness brightness) {
+    final spans = _cachedHighlightSpans(
+      widget.code,
+      brightness: brightness,
+      language: widget.language,
+      writeToCache: !widget.isStreaming,
+    );
+    _highlightedSpans = spans;
+    _highlightedCode = widget.code;
+    _highlightedLanguage = widget.language;
+    _spans = spans;
+  }
+
+  void _onStreamThrottleExpired() {
+    _streamHighlightTimer = null;
+    if (!mounted || _brightness == null || !_hasPendingStreamHighlight) {
+      return;
+    }
+    _hasPendingStreamHighlight = false;
+    if (_highlightedCode == widget.code &&
+        _highlightedLanguage == widget.language) {
+      return;
+    }
+    setState(() => _highlightNow(_brightness!));
+    if (widget.isStreaming) {
+      _startStreamThrottleCooldown();
     }
   }
 
-  List<TextSpan> _highlight(Brightness brightness) => buildAcpHighlightSpans(
-    widget.code,
-    theme: defaultAcpSyntaxTheme(brightness),
-    language: widget.language,
-  );
+  @override
+  void dispose() {
+    _cancelStreamThrottle();
+    super.dispose();
+  }
 
   Future<void> _copy() async {
     await Clipboard.setData(ClipboardData(text: widget.code));
@@ -169,6 +353,7 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
                     style: baseStyle,
                     spans: _spans,
                     onTapPath: widget.onTapPath,
+                    deferPathDetection: widget.isStreaming,
                   ),
                 ),
               ),

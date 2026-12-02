@@ -303,10 +303,13 @@ class _AcpToolElapsedLabelState extends State<AcpToolElapsedLabel> {
   }
 
   void _syncTimer() {
-    final reduceMotion =
-        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    final tickersEnabled = TickerMode.valuesOf(context).enabled;
     final shouldTick =
-        widget.active && widget.completedAt == null && !reduceMotion;
+        widget.active &&
+        widget.completedAt == null &&
+        !reduceMotion &&
+        tickersEnabled;
     if (!shouldTick) {
       _timer?.cancel();
       _timer = null;
@@ -563,8 +566,7 @@ class AcpToolExpandTransition extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final reduceMotion =
-        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final body = expanded ? child : const SizedBox(width: double.infinity);
     if (reduceMotion) return body;
     return AnimatedSize(

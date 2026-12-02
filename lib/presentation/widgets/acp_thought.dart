@@ -371,8 +371,7 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final reduceMotion =
-        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final streaming = widget.entry.status == AcpStreamStatus.streaming;
     final background = scheme.surfaceContainerHighest;
     final mutedForeground = legibleColor(

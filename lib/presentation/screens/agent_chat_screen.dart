@@ -29,7 +29,8 @@ import '../../app/theme.dart';
 import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_authentication.dart';
 import '../../domain/models/acp_composer_draft.dart';
-import '../../domain/models/acp_content.dart' show AcpTextContent;
+import '../../domain/models/acp_content.dart'
+    show AcpContentBlock, AcpTextContent;
 import '../../domain/models/acp_native_preview.dart';
 import '../../domain/models/acp_protocol.dart'
     show AcpAuthState, AcpSteeringOutcome, AcpStopReason;
@@ -40,6 +41,7 @@ import '../../domain/models/acp_terminal_display.dart';
 import '../../domain/models/acp_timeline.dart' as domain;
 import '../../domain/models/acp_updates.dart';
 import '../../domain/models/agent_launch_preset.dart';
+import '../../domain/models/mcp_ui.dart' show McpUiResourcePayload;
 import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_attachment_service.dart';
@@ -1463,6 +1465,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   ValueListenable<AcpTerminalDisplay?> _terminalDisplay(String terminalId) =>
       ref.read(acpSessionManagerProvider).terminalDisplay(_key, terminalId);
 
+  ValueListenable<AcpTerminalDisplay?> Function(String)
+  _terminalDisplayForSession(String child) =>
+      (id) => ref
+          .read(acpSessionManagerProvider)
+          .terminalDisplay(_key, id, childSessionId: child);
+
   /// Shows embedded text in a viewer and opens linked resources like links.
   void _openResource(ui.AcpResourceRef resource, {String? cwd}) {
     final text = resource.text;
@@ -1473,35 +1481,77 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     _openLink(resource.uri, cwd: cwd);
   }
 
+  Future<McpUiResourcePayload> _readMcpUiResource({
+    required String serverId,
+    required String uri,
+  }) => ref
+      .read(acpSessionManagerProvider)
+      .readMcpUiResource(_key, serverId: serverId, uri: uri);
+
+  Future<Map<String, Object?>> _readMcpUiResourceRaw({
+    required String serverId,
+    required String uri,
+  }) => ref
+      .read(acpSessionManagerProvider)
+      .readMcpUiResourceRaw(_key, serverId: serverId, uri: uri);
+
+  Future<Map<String, Object?>> _callMcpUiTool({
+    required String serverId,
+    required String name,
+    Map<String, Object?>? arguments,
+  }) => ref
+      .read(acpSessionManagerProvider)
+      .callMcpUiTool(
+        _key,
+        serverId: serverId,
+        name: name,
+        arguments: arguments,
+      );
+
+  Future<void> _sendMcpUiMessage(List<AcpContentBlock> content) async {
+    await ref
+        .read(acpSessionManagerProvider)
+        .promptWithMcpUiModelContext(_key, content);
+  }
+
+  void _updateMcpUiModelContext(
+    String appId,
+    List<AcpContentBlock> content, {
+    String? title,
+  }) => ref
+      .read(acpSessionManagerProvider)
+      .updateMcpUiModelContext(_key, appId, content, title: title);
+
+  static Future<bool> _defaultOpenMcpLink(Uri uri) =>
+      launchUrl(uri, mode: LaunchMode.externalApplication);
+
+  void _inspectMcpResourceText(ui.AcpResourceRef resource, String text) =>
+      unawaited(_showResourceText(resource, text));
+
+  AcpMcpAppActionsData? _cachedMcpAppActions;
+  AcpMcpAppActionsData? _cachedInheritedMcpAppActions;
+
   AcpMcpAppActionsData _mcpAppActions(BuildContext context) {
     final inherited = AcpMcpAppActions.maybeOf(context);
-    final manager = ref.read(acpSessionManagerProvider);
-    return AcpMcpAppActionsData(
-      readResource: ({required serverId, required uri}) =>
-          manager.readMcpUiResource(_key, serverId: serverId, uri: uri),
-      readResourceRaw: ({required serverId, required uri}) =>
-          manager.readMcpUiResourceRaw(_key, serverId: serverId, uri: uri),
-      callTool: ({required serverId, required name, arguments}) =>
-          manager.callMcpUiTool(
-            _key,
-            serverId: serverId,
-            name: name,
-            arguments: arguments,
-          ),
-      sendMessage: (content) async {
-        await manager.promptWithMcpUiModelContext(_key, content);
-      },
-      updateModelContext: (appId, content, {title}) =>
-          manager.updateMcpUiModelContext(_key, appId, content, title: title),
-      openLink:
-          inherited?.openLink ??
-          (uri) => launchUrl(uri, mode: LaunchMode.externalApplication),
+    final cached = _cachedMcpAppActions;
+    if (cached != null && _cachedInheritedMcpAppActions == inherited) {
+      return cached;
+    }
+    final next = AcpMcpAppActionsData(
+      readResource: _readMcpUiResource,
+      readResourceRaw: _readMcpUiResourceRaw,
+      callTool: _callMcpUiTool,
+      sendMessage: _sendMcpUiMessage,
+      updateModelContext: _updateMcpUiModelContext,
+      openLink: inherited?.openLink ?? _defaultOpenMcpLink,
       inspectResourceText:
-          inherited?.inspectResourceText ??
-          (resource, text) => unawaited(_showResourceText(resource, text)),
+          inherited?.inspectResourceText ?? _inspectMcpResourceText,
       isWebViewSupported: inherited?.isWebViewSupported,
       webViewBuilder: inherited?.webViewBuilder,
     );
+    _cachedInheritedMcpAppActions = inherited;
+    _cachedMcpAppActions = next;
+    return next;
   }
 
   /// Shows a resource whose contents the agent embedded, which may have no
@@ -1546,9 +1596,35 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   void _copyToClipboard(String value, String label) {
     unawaited(Clipboard.setData(ClipboardData(text: value)));
+    if (!mounted) {
+      return;
+    }
     ScaffoldMessenger.of(context)
         .showSnackBar(SnackBar(content: Text('$label copied')));
   }
+
+  void _copyResource(ui.AcpResourceRef resource) =>
+      _copyToClipboard(resource.uri, 'Resource');
+
+  void _copyCode(String code) => _copyToClipboard(code, 'Code');
+
+  void _openLocation(ui.AcpToolLocation location) =>
+      unawaited(_openRemotePath(location.path));
+
+  void _openSubagentFromThread(ui.AcpSubagentTranscriptEntry agent) =>
+      _openSubagent(agent, focus: _search.focus);
+
+  void _handleTargetAtTopChanged(bool value) {
+    _targetAtTop = value;
+    _publishScrollState();
+  }
+
+  void _handleLastVisibleEntryChanged(int index, String rowId) {
+    _lastVisibleEntryIndex = index;
+    _lastVisibleRowId = rowId;
+  }
+
+  void _handleForkAtPoint(AcpForkPoint point) => unawaited(_forkAt(point));
 
   @override
   Widget build(BuildContext context) {
@@ -1664,10 +1740,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           ),
           child: AcpTerminalOutputScope(
             resolver: _terminalDisplay,
-            forSession: (child) =>
-                (id) => ref
-                    .read(acpSessionManagerProvider)
-                    .terminalDisplay(_key, id, childSessionId: child),
+            forSession: _terminalDisplayForSession,
             child: AcpSubagentActions(
               onStop: _stopSubagent,
               onOpen: _openLinkedSession,
@@ -2030,8 +2103,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                             ),
                           AnimatedSize(
                             duration:
-                                MediaQuery.maybeOf(context)
-                                        ?.disableAnimations ??
+                                MediaQuery.maybeDisableAnimationsOf(context) ??
                                     false
                                 ? Duration.zero
                                 : const Duration(milliseconds: 160),
@@ -2307,24 +2379,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               imageResolver: _resolveChatImage,
               onTapImage: _openImageViewer,
               onOpenResource: _openResource,
-              onCopyResource: (resource) =>
-                  _copyToClipboard(resource.uri, 'Resource'),
+              onCopyResource: _copyResource,
               mcpAppActions: _mcpAppActions(context),
               onTapLink: _openMarkdownLink,
-              onCopyCode: (code) => _copyToClipboard(code, 'Code'),
-              onOpenLocation: (location) =>
-                  unawaited(_openRemotePath(location.path)),
-              onOpenSubagent: (agent) =>
-                  _openSubagent(agent, focus: _search.focus),
+              onCopyCode: _copyCode,
+              onOpenLocation: _openLocation,
+              onOpenSubagent: _openSubagentFromThread,
               initialTargetAtTop: _targetAtTop,
-              onTargetAtTopChanged: (value) {
-                _targetAtTop = value;
-                _publishScrollState();
-              },
-              onLastVisibleEntryChanged: (index, rowId) {
-                _lastVisibleEntryIndex = index;
-                _lastVisibleRowId = rowId;
-              },
+              onTargetAtTopChanged: _handleTargetAtTopChanged,
+              onLastVisibleEntryChanged: _handleLastVisibleEntryChanged,
               unreadDivider: unread?.dividerEntryIndex == null
                   ? null
                   : AcpThreadUnreadDivider(
@@ -2336,7 +2399,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               entryActions: AcpEntryActions(
                 forkPoints: _forkPointsOf(session),
                 onCopy: _copyToClipboard,
-                onFork: (point) => unawaited(_forkAt(point)),
+                onFork: _handleForkAtPoint,
               ),
             ),
           ),
@@ -2428,6 +2491,18 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         ? null
         : manager.childWorkingDirectory(key, ownerScope);
     final mcpActions = _mcpAppActions(context).readOnly;
+    ValueListenable<AcpTerminalDisplay?> subagentResolver(String id) =>
+        manager.terminalDisplay(key, id, childSessionId: ownerScope);
+    ValueListenable<AcpTerminalDisplay?> Function(String) subagentForSession(
+      String scope,
+    ) =>
+        (id) => manager.terminalDisplay(key, id, childSessionId: scope);
+    void subagentTapLink(String _, String? href, String? _) =>
+        _openLink(href, cwd: directory());
+    void subagentOpenResource(ui.AcpResourceRef resource) =>
+        _openResource(resource, cwd: directory());
+    void subagentOpenLocation(ui.AcpToolLocation location) =>
+        unawaited(_openRemotePath(location.path, cwd: directory()));
     final route = MaterialPageRoute<void>(
       builder: (context) => AcpSubagentWindow(
         sessionKey: key,
@@ -2437,14 +2512,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         buildThread: (conversation, followTail, pauseFollowing) =>
             _withChatZoom(
               AcpTerminalOutputScope(
-                resolver: (id) => manager.terminalDisplay(
-                  key,
-                  id,
-                  childSessionId: ownerScope,
-                ),
-                forSession: (scope) =>
-                    (id) =>
-                        manager.terminalDisplay(key, id, childSessionId: scope),
+                resolver: subagentResolver,
+                forSession: subagentForSession,
                 child: Builder(
                   builder: (context) => AcpMessageThread(
                     entries: conversation,
@@ -2455,16 +2524,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                     onOpenSubagent: _openSubagent,
                     imageResolver: _resolveChatImage,
                     onTapImage: _openImageViewer,
-                    onTapLink: (_, href, _) =>
-                        _openLink(href, cwd: directory()),
-                    onOpenResource: (resource) =>
-                        _openResource(resource, cwd: directory()),
-                    onOpenLocation: (location) => unawaited(
-                      _openRemotePath(location.path, cwd: directory()),
-                    ),
-                    onCopyCode: (code) => _copyToClipboard(code, 'Code'),
-                    onCopyResource: (resource) =>
-                        _copyToClipboard(resource.uri, 'Resource'),
+                    onTapLink: subagentTapLink,
+                    onOpenResource: subagentOpenResource,
+                    onOpenLocation: subagentOpenLocation,
+                    onCopyCode: _copyCode,
+                    onCopyResource: _copyResource,
                     mcpAppActions: mcpActions,
                   ),
                 ),
