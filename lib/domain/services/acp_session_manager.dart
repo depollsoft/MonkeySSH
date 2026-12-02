@@ -35,6 +35,7 @@ import 'acp_client.dart';
 import 'acp_client_capability_service.dart';
 import 'acp_concurrency_policy.dart';
 import 'acp_executable_probe.dart';
+import 'acp_history_load_worker.dart';
 import 'acp_json_rpc_connection.dart';
 import 'acp_mcp_server_service.dart';
 import 'acp_model_provider_store.dart';
@@ -3913,6 +3914,9 @@ class _BridgeAttachment {
   void setBackgroundIngest({required bool background}) =>
       _session.setBackgroundIngest(background: background);
 
+  /// See [AcpBridgeSession.beginHistoryLoad].
+  AcpHistoryLoadStarter? get beginHistoryLoad => _session.beginHistoryLoad;
+
   Future<void> _close({required bool permanent}) =>
       _closeFuture ??= _performClose(permanent: permanent);
 
@@ -4116,6 +4120,12 @@ class _SessionController {
         },
       );
   AcpTimelineBuilder? _loadingTimelineBuilder;
+  // What this isolate wrote to its own loading timeline while a worker
+  // isolate was building the real one, or `null` when none is. The worker
+  // stops before anything that writes there, so these are stragglers from
+  // before it started; they are written again to the worker's timeline when
+  // it arrives.
+  List<_TimelineWrite>? _historyLoadLateWrites;
   // The attachment whose notifications currently confirm live activity.
   _BridgeAttachment? _liveActivityAttachment;
   final Queue<AcpSessionNotification> _pendingSessionUpdates =
@@ -5091,12 +5101,45 @@ class _SessionController {
     final wasPublicationHeld = _historyReplayPublicationHeld;
     _historyReplayPublicationHeld = true;
     AcpTimelineBuilder? loadingTimeline;
+    AcpHistoryLoad? historyLoad;
+    final replayedTail = <AcpSessionNotification>[];
+    var historyLost = false;
+    // The worker's timeline arrives before any output after the load. A
+    // worker that died took the replay with it, and the transport has
+    // failed: the load fails too, however the agent answered it.
+    Future<void> settleHistoryLoad() async {
+      await historyLoad?.finish();
+      if (historyLost) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.sshChannel,
+          'The history load worker stopped.',
+        );
+      }
+    }
+
     var loaded = false;
     try {
       // Cached initialization can finish before the SSH handshake. Its replay
       // must reach the existing timeline before session/load starts a new one.
       await attachment.waitForReplay();
-      _applyReceivedSessionUpdates();
+      // The attach replayed the transcript's tail, hundreds of updates the
+      // pump has not applied yet. A load that brings the conversation
+      // replaces the timeline they would go into, so building it first is
+      // work thrown away, and done in one go it holds up frames. Their effect
+      // on the session's state is applied now, in order; the timeline gets
+      // them after the load only if the load leaves it in place. A pending
+      // permission needs its tool call from that timeline, so then they are
+      // applied as before.
+      if (_pendingPermissionRequests.isEmpty) {
+        while (_pendingSessionUpdates.isNotEmpty) {
+          final notification = _pendingSessionUpdates.removeFirst();
+          _sessionUpdatesApplied += 1;
+          _applySessionUpdate(notification, toTimeline: false);
+          replayedTail.add(notification);
+        }
+      } else {
+        _applyReceivedSessionUpdates();
+      }
       final previousTools = {
         for (final entry
             in _timelineBuilder
@@ -5105,41 +5148,97 @@ class _SessionController {
                 .whereType<AcpToolCallEntry>())
           entry.toolCallId: entry,
       };
-      loadingTimeline = AcpTimelineBuilder(
-        clock: _clock,
-        toolCallDefaults: {
-          for (final request in _pendingPermissionRequests)
-            acpScopedToolId(
-              _childScope(request.sessionId),
-              request.permission.toolCall.toolCallId,
-            ): previousTools[acpScopedToolId(
+      final toolCallDefaults = {
+        for (final request in _pendingPermissionRequests)
+          acpScopedToolId(
+            _childScope(request.sessionId),
+            request.permission.toolCall.toolCallId,
+          ): previousTools[acpScopedToolId(
+                _childScope(request.sessionId),
+                request.permission.toolCall.toolCallId,
+              )] ??
+              AcpToolCallEntry(
+                toolCallId: acpScopedToolId(
                   _childScope(request.sessionId),
                   request.permission.toolCall.toolCallId,
-                )] ??
-                AcpToolCallEntry(
-                  toolCallId: acpScopedToolId(
-                    _childScope(request.sessionId),
-                    request.permission.toolCall.toolCallId,
-                  ),
-                  parentToolCallId: _childScope(request.sessionId) == null
-                      ? null
-                      : acpChildGroup(request.sessionId),
-                  order: 0,
-                ).merge(request.permission.toolCall),
-        },
+                ),
+                parentToolCallId: _childScope(request.sessionId) == null
+                    ? null
+                    : acpChildGroup(request.sessionId),
+                order: 0,
+              ).merge(request.permission.toolCall),
+      };
+      final ownTimeline = AcpTimelineBuilder(
+        clock: _clock,
+        toolCallDefaults: toolCallDefaults,
       );
-      _loadingTimelineBuilder = loadingTimeline;
-      final result = await attachment.client.loadSession(
+      loadingTimeline = ownTimeline;
+      _loadingTimelineBuilder = ownTimeline;
+      final loading = attachment.client.loadSession(
         sessionId: sessionId,
         cwd: _cwd,
         mcpServers: workspace.mcpServers,
         instructions: workspace.instructions,
         additionalDirectories: workspace.additionalDirectories,
       );
+      // The replay is most of what a load costs, and nothing reads the
+      // timeline until it ends: a worker isolate decodes the replay and
+      // builds the timeline where the transport supports it. `ownTimeline`
+      // then stays empty until the worker's replaces it.
+      final connection = attachment.client.connection;
+      final loadRequestId = connection.loadRequestId(sessionId);
+      if (loadRequestId != null) {
+        historyLoad = attachment.beginHistoryLoad?.call(
+          sessionId: sessionId,
+          loadRequestId: loadRequestId,
+          maxFrameBytes: connection.maxFrameSize,
+          childParents: Map.of(_childParents),
+          toolCallDefaults: toolCallDefaults,
+          onChildSession: (parent, child) {
+            if (_disposed || !_ownsSession(parent)) return false;
+            final known = _childParents.containsKey(child);
+            // Taking a child shows its pending requests, and a permission
+            // writes its tool call to the timeline at this point of the
+            // history: the rest of the load is then applied here.
+            if (!known &&
+                (attachment.capabilityService?.registry.requests.any(
+                      (request) => request.sessionId == child,
+                    ) ??
+                    false)) {
+              return null;
+            }
+            if (!_admitChild(child, announcedBy: parent)) return false;
+            if (!known) _syncAllowedRoots();
+            return true;
+          },
+          onTimeline: (timeline, absorbedCount) {
+            final late = _historyLoadLateWrites;
+            _historyLoadLateWrites = null;
+            if (timeline == null) {
+              // The worker died with the replay it had read, and the
+              // transport has failed. Keep the conversation as it was.
+              historyLost = true;
+              return;
+            }
+            if (!identical(_loadingTimelineBuilder, ownTimeline)) return;
+            timeline.rebindClock(_clock);
+            for (final write in late ?? const <_TimelineWrite>[]) {
+              write(timeline);
+            }
+            loadingTimeline = timeline;
+            _loadingTimelineBuilder = timeline;
+            if (absorbedCount > 0) _rootOutputRevision++;
+          },
+        );
+        if (historyLoad != null) _historyLoadLateWrites = [];
+      }
+      final result = await loading;
+      await settleHistoryLoad();
       loaded = true;
       return result;
     } on AcpRemoteException catch (error) {
       if (!_isAcpSessionAlreadyLoadedError(error, sessionId)) rethrow;
+      await settleHistoryLoad();
       _diagnostics.info(
         'acp.session',
         'already_loaded_reused',
@@ -5148,11 +5247,25 @@ class _SessionController {
       _historyRestoreUnavailable = true;
       return null;
     } finally {
+      // A load that failed still takes the worker's unread output back.
+      if (historyLoad != null) await historyLoad.finish();
+      _historyLoadLateWrites = null;
       await _drainHistoryReplayNotifications();
       // Some live providers acknowledge load with only setup/usage. Keep
       // the conversation the bridge delivered in that case.
-      if (loaded && (!loadingTimeline!.isEmpty || _timelineBuilder.isEmpty)) {
-        _timelineBuilder = loadingTimeline
+      final replayed = loadingTimeline;
+      if (!(loaded && !historyLost && replayed != null && !replayed.isEmpty)) {
+        // The load did not bring the conversation: keep what the bridge
+        // replayed.
+        for (final notification in replayedTail) {
+          _applyUpdateToTimeline(notification, _timelineBuilder);
+        }
+      }
+      if (loaded &&
+          !historyLost &&
+          replayed != null &&
+          (!replayed.isEmpty || _timelineBuilder.isEmpty)) {
+        _timelineBuilder = replayed
           ..retainPendingToolCalls({
             for (final request in _pendingPermissionRequests)
               acpScopedToolId(
@@ -5242,6 +5355,9 @@ class _SessionController {
   void _onMcpUiToolEvent(McpUiToolEvent event) {
     if (_disposed || !_manager._shouldHandleMcpUiEvent(this, event)) return;
     _applyReceivedSessionUpdates();
+    _historyLoadLateWrites?.add(
+      (timeline) => timeline.applyMcpUiToolEvent(event, createSnapshot: false),
+    );
     (_loadingTimelineBuilder ?? _timelineBuilder).applyMcpUiToolEvent(
       event,
       createSnapshot: false,
@@ -5420,6 +5536,37 @@ class _SessionController {
     return directories;
   }
 
+  /// Whether [child], which an update of the owned session [announcedBy]
+  /// names as its subagent, is a child of this conversation. A child seen
+  /// for the first time is taken unless another conversation on the bridge
+  /// has it.
+  bool _admitChild(String child, {required String announcedBy}) {
+    if (child.isEmpty || child == _key.acpSessionId || child == announcedBy) {
+      return false;
+    }
+    final parent = _childParents[child];
+    if (parent != null) return parent == announcedBy;
+    final claimed = _manager._controllers.values.any(
+      (other) =>
+          !identical(other, this) &&
+          identical(other.attachment, attachment) &&
+          other._ownsSession(child),
+    );
+    if (_childParents.length >= 256 || claimed) return false;
+    _childParents[child] = announcedBy;
+    attachment.capabilityService?.setSessionAutoApprovePermissions(
+      child,
+      enabled: _autoApprovePermissions,
+    );
+    final registry = attachment.capabilityService?.registry;
+    if (registry != null && registry.requests.isNotEmpty) {
+      scheduleMicrotask(() {
+        if (!_disposed) _onCapabilityRequestsChanged(registry.requests);
+      });
+    }
+    return true;
+  }
+
   void _onSessionUpdate(
     AcpSessionNotification notification, {
     int? receivedRequests,
@@ -5429,35 +5576,9 @@ class _SessionController {
       :final fields,
     )) {
       final child = AcpJson.identifier(fields, 'sessionId');
-      if (child == null ||
-          child.isEmpty ||
-          child == _key.acpSessionId ||
-          child == notification.sessionId) {
-        return;
-      }
+      if (child == null) return;
       final parent = _childParents[child];
-      if (parent == null) {
-        final claimed = _manager._controllers.values.any(
-          (other) =>
-              !identical(other, this) &&
-              identical(other.attachment, attachment) &&
-              other._ownsSession(child),
-        );
-        if (_childParents.length >= 256 || claimed) return;
-        _childParents[child] = notification.sessionId;
-        attachment.capabilityService?.setSessionAutoApprovePermissions(
-          child,
-          enabled: _autoApprovePermissions,
-        );
-        final registry = attachment.capabilityService?.registry;
-        if (registry != null && registry.requests.isNotEmpty) {
-          scheduleMicrotask(() {
-            if (!_disposed) _onCapabilityRequestsChanged(registry.requests);
-          });
-        }
-      } else if (parent != notification.sessionId) {
-        return;
-      }
+      if (!_admitChild(child, announcedBy: notification.sessionId)) return;
       final historical = attachment.client.connection.isLoadingSession(
         _key.acpSessionId,
       );
@@ -5767,7 +5888,23 @@ class _SessionController {
     }
   }
 
-  void _applySessionUpdate(AcpSessionNotification notification) {
+  void _applyUpdateToTimeline(
+    AcpSessionNotification notification,
+    AcpTimelineBuilder timeline,
+  ) => timeline.apply(
+    notification.update,
+    childSessionId: _childScope(notification.sessionId),
+    createSnapshot: false,
+    // Only live output gets a time; replayed history carries none.
+    recordTimestamps: _historicalNotifications[notification] != true,
+  );
+
+  /// Applies [notification] to the session's state and, unless [toTimeline]
+  /// is false, to its timeline.
+  void _applySessionUpdate(
+    AcpSessionNotification notification, {
+    bool toTimeline = true,
+  }) {
     final update = notification.update;
     if (notification.sessionId == _key.acpSessionId &&
         (update is AcpToolCallUpdate ||
@@ -5775,13 +5912,26 @@ class _SessionController {
             update.kind == 'agent_thought_chunk')) {
       _rootOutputRevision++;
     }
-    (_loadingTimelineBuilder ?? _timelineBuilder).apply(
-      update,
-      childSessionId: _childScope(notification.sessionId),
-      createSnapshot: false,
-      // Only live output gets a time; replayed history carries none.
-      recordTimestamps: _historicalNotifications[notification] != true,
-    );
+    if (toTimeline) {
+      // State-only updates never reach a timeline, and a worker stops before
+      // anything else written here, so the list stays short.
+      if (_historyLoadLateWrites case final late?
+          when late.length < _maxHistoryLoadLateWrites &&
+              switch (update) {
+                AcpContentChunkUpdate() ||
+                AcpToolCallUpdate() ||
+                AcpActivityUpdate() ||
+                AcpCursorUpdate() => true,
+                AcpPlanUpdate() => notification.sessionId != _key.acpSessionId,
+                _ => false,
+              }) {
+        late.add((timeline) => _applyUpdateToTimeline(notification, timeline));
+      }
+      _applyUpdateToTimeline(
+        notification,
+        _loadingTimelineBuilder ?? _timelineBuilder,
+      );
+    }
     _update((s) {
       var next = s.copyWith(lastActivityAt: _clock());
       if (update is AcpNoticeUpdate) {
@@ -5862,6 +6012,7 @@ class _SessionController {
   }
 
   static const _maxPromptSuggestions = 8;
+  static const _maxHistoryLoadLateWrites = 1024;
 
   static List<T> _bounded<T>(List<T> values, int maxLength) =>
       values.length <= maxLength
@@ -7472,3 +7623,5 @@ final acpSessionManagerProvider = Provider<AcpSessionManager>((ref) {
 final acpSessionManagerStateProvider = StreamProvider<AcpSessionManagerState>(
   (ref) => ref.watch(acpSessionManagerProvider).states,
 );
+
+typedef _TimelineWrite = void Function(AcpTimelineBuilder timeline);

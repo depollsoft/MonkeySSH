@@ -1076,7 +1076,7 @@ class AcpTimelineBuilder {
   final List<AcpTimelineEntry> _entries = <AcpTimelineEntry>[];
   final Map<String, int> _toolCallIndex = <String, int>{};
   final Map<String, AcpToolCallEntry> _toolCallDefaults;
-  final DateTime Function() _clock;
+  DateTime Function() _clock;
   final bool _recordTimestamps;
   final _queuedPrompts = <String, AcpMessageEntry>{};
   int _nextOrder = 0;
@@ -1099,6 +1099,11 @@ class AcpTimelineBuilder {
 
   /// Whether any transcript entries have been collected.
   bool get isEmpty => _entries.isEmpty;
+
+  /// Gives this builder the clock of the isolate that now owns it. A builder
+  /// filled on a worker isolate was created with that isolate's clock.
+  // ignore: use_setters_to_change_properties
+  void rebindClock(DateTime Function() clock) => _clock = clock;
 
   /// Appends a locally submitted user prompt so it is visible immediately even
   /// when the ACP provider does not echo user messages.

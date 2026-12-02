@@ -249,8 +249,10 @@ class NativeAcpWindowPreloader {
       if (bridge == null || !_canResume(bridge)) {
         // A gone bridge needs the user: reopening it starts a new process.
         _handled.add(_identity(window));
+        _logSkipped(hostId, bridge == null ? 'bridge_missing' : 'bridge_ended');
       } else if (_heldByAnotherDevice(bridge)) {
         _handled.add(_identity(window));
+        _logSkipped(hostId, 'held_elsewhere');
       } else {
         targets.add((window, bridge));
       }
@@ -293,13 +295,20 @@ class NativeAcpWindowPreloader {
     // The app may have locked or gone to the background during the lookups,
     // and the user may have opened or detached this window meanwhile.
     final connectionId = _connectionId!;
-    if (!_canPreload(connectionId)) return false;
+    if (!_canPreload(connectionId)) {
+      _logSkipped(hostId, 'paused');
+      return false;
+    }
     if (!_needsAttach(bridgeId, providerId)) {
       _handled.add(identity);
+      _logSkipped(hostId, 'attached');
       return true;
     }
     _handled.add(identity);
-    if (acpSessionId == null || acpSessionId.isEmpty) return true;
+    if (acpSessionId == null || acpSessionId.isEmpty) {
+      _logSkipped(hostId, 'no_session');
+      return true;
+    }
     // An attach the user watched fail shows its error and Retry in the chat;
     // trying again is theirs.
     final key = AcpSessionKey.of(
@@ -308,7 +317,10 @@ class NativeAcpWindowPreloader {
       bridgeId: bridgeId,
       acpSessionId: acpSessionId,
     );
-    if (_manager.setupFailure(key) != null) return true;
+    if (_manager.setupFailure(key) != null) {
+      _logSkipped(hostId, 'setup_failed');
+      return true;
+    }
 
     final cwd =
         _firstNonEmpty([
@@ -375,6 +387,7 @@ class NativeAcpWindowPreloader {
         // No room for another live chat. Stop, and try this window again
         // when the next window list arrives.
         if (_isCurrent(generation)) _handled.remove(identity);
+        _logSkipped(hostId, 'no_room');
         return false;
     }
     return true;
@@ -398,6 +411,14 @@ class NativeAcpWindowPreloader {
   /// Whether a client other than this device holds the input. A lease of
   /// this device's own earlier connection is taken back. Device labels are
   /// coarse, so one of two devices of the same kind can pass for the other.
+  /// Records why a window was left unattached. The reason is one of this
+  /// file's own labels, never anything from the host.
+  void _logSkipped(int hostId, String reason) => _diagnostics.debug(
+    'acp.window',
+    'preload_skipped',
+    fields: {'hostId': hostId, 'reason': reason},
+  );
+
   bool _heldByAnotherDevice(MonkeyMuxAcpBridgeMetadata bridge) {
     final writer = bridge.writer;
     return writer != null && writer.label != _deviceLabel();
