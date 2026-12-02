@@ -3525,6 +3525,14 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
   final _menuController = MenuController();
   var _showAll = false;
   var _menuOpen = false;
+
+  /// The group the user opened in a sectioned menu, `''` once they closed
+  /// every group, or `null` to show the current value's group.
+  String? _openGroup;
+
+  /// Above this many grouped choices a menu lists the groups and opens one
+  /// at a time, so a chat that offers every agent's models stays short.
+  static const _sectionedAbove = 12;
   AcpComposerSelectorScope? _selectorScope;
 
   AcpQuickSelectorData get selector => widget.selector;
@@ -3565,6 +3573,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
   void _handleMenuClose() {
     if (!_menuOpen) return;
     _menuOpen = false;
+    _openGroup = null;
     _selectorScope?.onSelectorClosed();
   }
 
@@ -3582,11 +3591,47 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
     }
   }
 
+  Widget _groupItem(
+    String group,
+    int count,
+    ThemeData theme,
+    ButtonStyle itemStyle, {
+    required bool open,
+  }) => TextFieldTapRegion(
+    child: MenuItemButton(
+      key: ValueKey<String>('acp-quick-selector-group-$group'),
+      closeOnActivate: false,
+      requestFocusOnHover: false,
+      style: itemStyle,
+      leadingIcon: SizedBox(
+        width: 24,
+        child: Icon(open ? Icons.expand_more : Icons.chevron_right, size: 18),
+      ),
+      trailingIcon: Text(
+        '$count',
+        style: theme.textTheme.labelSmall?.copyWith(
+          color: theme.colorScheme.onSurfaceVariant,
+        ),
+      ),
+      onPressed: () => setState(() => _openGroup = open ? '' : group),
+      child: Text(
+        group,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: theme.textTheme.bodyMedium?.copyWith(
+          color: theme.colorScheme.onSurface,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    ),
+  );
+
   Widget _choiceItem(
     AcpQuickChoice choice,
     ThemeData theme,
-    ButtonStyle itemStyle,
-  ) {
+    ButtonStyle itemStyle, {
+    bool inGroup = false,
+  }) {
     final scheme = theme.colorScheme;
     final hasDescription = (choice.description ?? '').trim().isNotEmpty;
     return TextFieldTapRegion(
@@ -3612,7 +3657,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              choice.label,
+              inGroup ? choice.name ?? choice.label : choice.label,
               style: theme.textTheme.bodyMedium?.copyWith(
                 color: scheme.onSurface,
               ),
@@ -3643,6 +3688,22 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
     ];
     final hasScope = selector.hiddenChoices.isNotEmpty;
     final visibleChoices = _showAll ? allChoices : selector.choices;
+    final groups = <String, List<AcpQuickChoice>>{};
+    for (final choice in visibleChoices) {
+      if (choice.group case final group?) {
+        (groups[group] ??= <AcpQuickChoice>[]).add(choice);
+      }
+    }
+    final sectioned =
+        groups.length > 1 &&
+        groups.values.fold(0, (sum, group) => sum + group.length) >
+            _sectionedAbove;
+    final openGroup =
+        _openGroup ??
+        visibleChoices
+            .where((choice) => choice.value == selector.currentValue)
+            .firstOrNull
+            ?.group;
     final overlayContext = Overlay.maybeOf(context)?.context;
     final mediaQuery =
         (overlayContext != null ? MediaQuery.maybeOf(overlayContext) : null) ??
@@ -3717,7 +3778,22 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
               ),
             ),
           for (final choice in visibleChoices)
-            _choiceItem(choice, theme, itemStyle),
+            if (!sectioned || choice.group == null)
+              _choiceItem(choice, theme, itemStyle),
+          if (sectioned)
+            for (final MapEntry(key: group, value: choices)
+                in groups.entries) ...[
+              _groupItem(
+                group,
+                choices.length,
+                theme,
+                itemStyle,
+                open: group == openGroup,
+              ),
+              if (group == openGroup)
+                for (final choice in choices)
+                  _choiceItem(choice, theme, itemStyle, inGroup: true),
+            ],
           if (hasScope) ...[
             Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
             TextFieldTapRegion(

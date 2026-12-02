@@ -349,6 +349,8 @@ List<AcpQuickChoice> _quickConfigChoices(AcpSelectConfigOption option) => [
             ? (value.name.isEmpty ? value.value : value.name)
             : '${group.name} · ${value.name.isEmpty ? value.value : value.name}',
         description: value.description,
+        group: group.name.isEmpty ? null : group.name,
+        name: value.name.isEmpty ? value.value : value.name,
       ),
 ];
 
@@ -358,11 +360,19 @@ class AcpQuickChoice {
     required this.value,
     required this.label,
     this.description,
+    this.group,
+    this.name,
   });
 
   final String value;
   final String label;
   final String? description;
+
+  /// Name of the group the agent lists this choice under, if it has one.
+  final String? group;
+
+  /// The choice's name within [group]; [label] names both.
+  final String? name;
 }
 
 @immutable

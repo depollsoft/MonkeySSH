@@ -1288,6 +1288,56 @@ void main() {
     expect(find.text('google/Gemini Pro'), findsOneWidget);
   });
 
+  testWidgets('a model menu with many grouped models opens one group at a '
+      'time', (tester) async {
+    AcpConfigValueGroup group(String id, String name) => AcpConfigValueGroup(
+      id: id,
+      name: name,
+      options: [
+        for (var index = 1; index <= 7; index++)
+          AcpConfigValue(value: '$id/m$index', name: '$name model $index'),
+      ],
+    );
+    final key = fakeAcpKey(providerId: kAcpAnyAgentProviderId);
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(
+          key: key,
+          providerLabel: 'Any agent',
+          configOptions: [
+            AcpSelectConfigOption(
+              id: 'any_agent_model',
+              name: 'Model',
+              category: 'model',
+              currentValue: 'claude/m2',
+              groups: [group('claude', 'Claude'), group('codex', 'Codex')],
+            ),
+          ],
+        ),
+      ],
+    );
+    await tester.pumpWidget(_wrap(manager, routeKey: key));
+    await tester.pumpAndSettle();
+    await _openComposer(tester);
+
+    // The pill names the agent as well as the model.
+    expect(find.text('Claude · Claude model 2'), findsOneWidget);
+    await tester.tap(findTooltip('Change model'));
+    await tester.pumpAndSettle();
+    // The group of the model in use is open; the other is one row.
+    expect(find.text('Claude model 2'), findsOneWidget);
+    expect(find.text('Claude model 7'), findsOneWidget);
+    expect(find.text('Codex'), findsOneWidget);
+    expect(find.text('Codex model 1'), findsNothing);
+
+    await tester.tap(find.text('Codex'));
+    await tester.pumpAndSettle();
+    expect(find.text('Claude model 7'), findsNothing);
+    await tester.tap(find.text('Codex model 3'));
+    await tester.pumpAndSettle();
+    expect(manager.configOptionSets, [('any_agent_model', 'codex/m3')]);
+  });
+
   testWidgets('selector captions stay legible on every terminal theme', (
     tester,
   ) async {
