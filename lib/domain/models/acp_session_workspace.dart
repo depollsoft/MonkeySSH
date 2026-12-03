@@ -122,6 +122,18 @@ final class AcpSessionWorkspaceSetup {
   /// Additional directories to send (empty when unsupported).
   final List<String> additionalDirectories;
 
+  /// This setup with [server] sent after the user's own MCP servers.
+  AcpSessionWorkspaceSetup withMcpServer(AcpJsonMap server) =>
+      AcpSessionWorkspaceSetup(
+        mcpServers: [...mcpServers, server],
+        additionalDirectories: additionalDirectories,
+        unsupportedMcpServerCount: unsupportedMcpServerCount,
+        unreadableMcpServerCount: unreadableMcpServerCount,
+        additionalDirectoriesUnsupported: additionalDirectoriesUnsupported,
+        instructions: instructions,
+        instructionsUnsupported: instructionsUnsupported,
+      );
+
   /// Selected servers skipped because the agent lacks their transport.
   final int unsupportedMcpServerCount;
 

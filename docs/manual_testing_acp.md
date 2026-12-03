@@ -160,6 +160,98 @@ Use a real agent that has earlier sessions on the host (Claude Code or Codex).
 5. Reopen the session from Recents and confirm it keeps the same servers and
    directories.
 
+## Agent handoff
+
+Needs a MonkeyMux host with two agents installed, for example Claude and
+Codex, and **Settings → agents → Agent handoff** turned on (it is off by
+default). Chats started before the setting was turned on do not have the tools.
+MonkeyMux runs the handoff on the host, so it carries on while the app is away.
+
+1. Open a Claude native chat and ask it to hand a small task to Codex, such as
+   "have Codex review calc.py and tell me what it found".
+2. Codex appears in Claude's chat as a subagent, named **Codex** with the task
+   as its role, as soon as Claude hands the task off. No window is added to
+   the window bar. Open the subagent: the task is its first message, followed
+   by what Codex says and does. Claude's window shows as working for as long
+   as Codex is.
+3. When Codex finishes, Claude gets its final message: in the tool's result if
+   Claude chose to wait, otherwise as a folded **Codex finished** entry in
+   Claude's chat, after which Claude answers. Send Claude something while
+   Codex is still working and confirm the result waits its turn behind it.
+4. Hand off a longer task, then close the app (or turn on airplane mode) before
+   Codex finishes. Reopen it a few minutes later: Codex has finished, Claude
+   has received the result and answered it, and the chat shows the whole
+   exchange, with the Codex subagent and its transcript where Claude handed
+   the task off. One notification says Claude finished, after it answered the
+   result, if notifications are on.
+5. With YOLO mode off for the host, hand off a task that needs a command.
+   Codex's permission request appears in Claude's chat, the subagent shows
+   **Needs input**, and Claude, asked how the task is going, says it is
+   waiting for you. Approve it and Codex carries on. With YOLO mode on, both
+   agents run without asking, also while the app is closed.
+6. Ask Claude to follow up with Codex ("ask it to also check the tests"). The
+   same subagent takes the message and keeps its context.
+7. While Codex works on a task, press Stop on the Codex subagent. Codex stops
+   and Claude is told the task was stopped. Hand off again and press Stop in
+   Claude's chat instead: Codex stops too, and no result arrives afterwards.
+8. Ask Claude to hand a task to an agent that is not installed. It is told
+   which agents are available and no subagent appears.
+9. Close Claude's chat while Codex works. Codex's process ends with it
+   (`monkeymux acp list` on the host no longer lists it).
+10. Turn the setting off and ask Claude, in the same chat, to hand off again.
+    It is told handoff is turned off.
+
+## Any-agent chat
+
+Needs the same setup as agent handoff: a MonkeyMux host with two agents
+installed and signed in, and **Settings → agents → Agent handoff** turned on.
+
+1. Open the new-window menu. **Any agent** is listed above **Empty terminal**;
+   with the setting off it is not. Start it. The chat opens on the model you
+   picked last in an any-agent chat, or on the first agent that starts.
+2. Open the model selector. Every installed agent is a group; the group of
+   the model in use is open and the others are one row each. A group reads
+   **Not available** with the reason when its agent is not signed in or could
+   not start. The first chat on a host starts each agent once to list its
+   models, so groups fill in over the first half minute; later chats list
+   them at once.
+3. Send a message. A line naming the agent and model appears above the
+   answer. The other selectors (effort, mode) are those of that agent.
+4. Pick a model of another agent and ask it about something only the first
+   agent was told. It knows, a line above its answer reads **Handed off:**
+   with both agents, and the other selectors and the slash commands are now
+   its own. Its first answer takes as long as the agent takes to start.
+5. Switch back and ask the first agent what the second one said. It knows.
+   Pick another model of the same agent: the line reads **Model changed:**.
+6. Have one agent run a command and change a file, then ask the other what
+   the first one ran and changed without reading anything. It knows the
+   command, its result and the file. Both see the same working directory.
+7. Close and reopen the app. The chat shows every turn with its status
+   lines. Close the chat, then reopen it from Recents: the same, and the
+   next answer still knows the conversation.
+8. With YOLO mode off, ask for a command. The permission request appears in
+   the chat whichever agent asked.
+9. Send `/clear`. A **New context** line appears. Ask either agent what was
+   said before: neither knows.
+10. Close the chat. The agents' processes end with it.
+
+### Handing a normal chat to another agent
+
+1. Start a normal native chat with one agent and exchange a message or two.
+2. Open the model selector. Below the agent's own models, **Hand off to**
+   lists the other agents that are set up. It is absent with the setting
+   off, while a turn runs it refuses with a notice, and an agent that cannot
+   load stored sessions offers none.
+3. Pick an agent. A bar reads **handing off to** with its name, then the chat
+   reloads with the same conversation, as an **Any agent** chat whose model
+   selector has a group per agent with the picked agent selected.
+4. Ask about something from before the handoff. The new agent knows, and its
+   answer sits under a **Handed off:** line.
+5. Pick the first agent's model again and ask what the other one said. It
+   knows, and still remembers its own earlier turns.
+6. A chat nobody has written in yet hands off too: the any-agent chat opens
+   empty on the picked agent.
+
 ## Audio
 
 Audio attachments appear only for agents that advertise

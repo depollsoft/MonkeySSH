@@ -270,6 +270,28 @@ void registerTmuxToolPickerSheetTests() {
         }
       });
 
+      testWidgets('offers an any-agent chat only when it can be started', (
+        tester,
+      ) async {
+        var started = 0;
+        Widget sheet({VoidCallback? onAnyAgent}) => _wrap(
+          TmuxToolPickerSheet(
+            installedToolsFuture: Future.value({AgentLaunchTool.claudeCode}),
+            onToolSelected: (_) {},
+            onEmptyWindow: () {},
+            onAnyAgent: onAnyAgent,
+          ),
+        );
+        await tester.pumpWidget(sheet());
+        await tester.pump();
+        expect(find.text('Any agent'), findsNothing);
+
+        await tester.pumpWidget(sheet(onAnyAgent: () => started++));
+        await tester.pump();
+        await tester.tap(find.text('Any agent'));
+        expect(started, 1);
+      });
+
       testWidgets('invokes callback when a detected tool is tapped', (
         tester,
       ) async {

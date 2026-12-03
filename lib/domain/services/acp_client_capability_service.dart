@@ -664,6 +664,24 @@ final class AcpClientCapabilityService {
     elicitationUrl: true,
   );
 
+  /// What a bridge announces to an agent it starts while this client is away:
+  /// [capabilities] without file access and terminals, which only an attached
+  /// client can serve. Such an agent uses its own tools for both.
+  AcpClientCapabilities get unattendedCapabilities {
+    final attended = capabilities;
+    return AcpClientCapabilities(
+      sessionActivity: attended.sessionActivity,
+      promptSuggestions: attended.promptSuggestions,
+      cursors: attended.cursors,
+      booleanConfigOptions: attended.booleanConfigOptions,
+      terminalAuth: attended.terminalAuth,
+      elicitationForm: attended.elicitationForm,
+      elicitationUrl: attended.elicitationUrl,
+      meta: attended.meta,
+      extensions: attended.extensions,
+    );
+  }
+
   /// Most terminal displays retained, including released terminals.
   static const maxRetainedTerminalDisplays = 64;
 

@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
+import '../../domain/models/acp_handoff.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/agent_launch_preset.dart';
@@ -16,6 +17,7 @@ import '../../domain/models/agent_runtime_info.dart';
 import '../../domain/models/command_names.dart';
 import '../../domain/services/acp_concurrency_policy.dart';
 import '../../domain/services/acp_executable_probe.dart';
+import '../../domain/services/acp_handoff_service.dart';
 import '../../domain/services/acp_launch_profile_service.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_management_service.dart';
@@ -23,6 +25,7 @@ import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/monkeymux_acp_bridge_service.dart';
 import '../../domain/services/monkeymux_installer_service.dart';
 import '../../domain/services/monkeymux_service.dart';
+import '../../domain/services/settings_service.dart';
 import '../../domain/services/ssh_service.dart';
 import 'acp_concurrency_choice.dart';
 import 'connection_attempt_dialog.dart';
@@ -1056,3 +1059,148 @@ Future<AcpSessionLaunchResult?> runAcpLaunchWithConcurrencyResolution(
   }
   return result;
 }
+
+/// The built-in agents a host can run for a handed-off task, started the way
+/// the new-window menu starts them but without asking the user anything.
+///
+/// An agent whose ACP support is not installed is listed, since its command
+/// exists, but cannot be started: installing is the user's decision, which
+/// they make by opening that agent's chat themselves.
+final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
+  /// Creates the lookup.
+  RemoteAcpHandoffAgents({
+    required SshSession? Function(int hostId) sessionFor,
+    MonkeyMuxService? monkeyMux,
+  }) : _sessionFor = sessionFor,
+       _monkeyMux = monkeyMux;
+
+  final SshSession? Function(int hostId) _sessionFor;
+  final MonkeyMuxService? _monkeyMux;
+
+  /// The short id agents name [provider] by.
+  static String agentId(AcpBuiltinProvider provider) => switch (provider.tool) {
+    AgentLaunchTool.antigravity => 'antigravity',
+    AgentLaunchTool.cursorAgent => 'cursor',
+    final tool => tool.commandName,
+  };
+
+  @override
+  Future<List<AcpHandoffAgent>> list(
+    int hostId, {
+    required bool startInYoloMode,
+  }) async {
+    final session = _sessionFor(hostId);
+    if (session == null) return const <AcpHandoffAgent>[];
+    final found = await loadAcpRemoteExecutables(
+      session,
+      monkeyMux: _monkeyMux,
+    );
+    return Future.wait([
+      for (final provider in acpBuiltinProviders)
+        if (provider.executableProbe.requiredExecutableNames.every(
+              found.containsKey,
+            ) &&
+            provider.executableProbe.candidateExecutableNames.any(
+              found.containsKey,
+            ))
+          _resolve(session, provider, found, startInYoloMode: startInYoloMode),
+    ]);
+  }
+
+  Future<AcpHandoffAgent> _resolve(
+    SshSession session,
+    AcpBuiltinProvider provider,
+    Map<String, String> found, {
+    required bool startInYoloMode,
+  }) async {
+    final id = agentId(provider);
+    final aliases = [provider.tool.commandName, provider.tool.label];
+    AcpHandoffAgent unavailable(String problem) => AcpHandoffAgent.unavailable(
+      id: id,
+      providerId: provider.id,
+      label: provider.label,
+      aliases: aliases,
+      problem: problem,
+    );
+    try {
+      final Iterable<String> candidates;
+      if (provider.id == AcpBuiltinProviderIds.antigravity) {
+        try {
+          candidates = [
+            await resolveAntigravityAcpExecutable(
+              session,
+              monkeyMux: _monkeyMux,
+            ),
+          ];
+        } on AntigravityAcpUnavailable catch (error) {
+          return unavailable(error.message);
+        }
+      } else {
+        candidates = provider.executableProbe.candidateExecutableNames
+            .map((name) => found[name])
+            .nonNulls;
+      }
+      for (final executable in candidates) {
+        final status = await _checkAcpSupport(
+          session,
+          provider,
+          executable,
+          _monkeyMux,
+        );
+        if (status == AcpSupportStatus.missing) continue;
+        final launch = applyAcpAgentLaunchSettings(
+          provider: provider,
+          command: AcpLaunchCommand(
+            executable: executable,
+            arguments: provider.launchCommand.arguments,
+          ),
+          startInYoloMode: startInYoloMode,
+        );
+        return AcpHandoffAgent(
+          id: id,
+          providerId: provider.id,
+          label: provider.label,
+          aliases: aliases,
+          command: buildMonkeyMuxAcpProviderCommand(
+            [launch.executable, ...launch.arguments],
+            isWindows: session.remoteIsWindows,
+            providerId: provider.id,
+          ),
+        );
+      }
+    } on Object {
+      return unavailable(
+        'MonkeySSH could not check ${provider.label} on this machine.',
+      );
+    }
+    return unavailable(
+      '${provider.label} is not set up for native chat on this machine. The '
+      'user needs to start a ${provider.label} chat from MonkeySSH once, '
+      'which offers to install what is missing.',
+    );
+  }
+}
+
+/// The app's agent handoff service, registered with the session manager.
+///
+/// Read it once before native chats start so their agents get the handoff
+/// tools; the terminal screen does.
+final acpHandoffServiceProvider = Provider<AcpHandoffService>((ref) {
+  final sshService = ref.watch(sshServiceProvider);
+  final service = AcpHandoffService(
+    manager: ref.watch(acpSessionManagerProvider),
+    agents: RemoteAcpHandoffAgents(
+      sessionFor: (hostId) => sshService.getSessionsForHost(hostId).firstOrNull,
+      monkeyMux: ref.watch(monkeyMuxServiceProvider),
+    ),
+    isEnabled: () => ref.read(acpAgentHandoffNotifierProvider),
+  );
+  // Chats that are open learn at once that the setting changed.
+  ref
+    ..listen(
+      acpAgentHandoffNotifierProvider,
+      (_, _) => service.settingChanged(),
+    )
+    ..onDispose(service.dispose);
+  return service;
+});

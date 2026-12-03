@@ -198,6 +198,22 @@ void registerDomainServicesAcpSessionManagerCustomProviderTests() {
       },
     );
 
+    test('an any-agent chat needs no approval and names its kind to '
+        'MonkeyMux', () async {
+      final result = await manager.startNewSession(
+        hostId: 1,
+        providerId: kAcpAnyAgentProviderId,
+        cwd: '/repo',
+      );
+
+      expect(result, isA<AcpSessionLaunchStarted>());
+      final bridge = connector.started.single;
+      expect(bridge.providerId, kAcpAnyAgentProviderId);
+      expect(bridge.providerLabel, 'Any agent');
+      // MonkeyMux runs itself for this provider, whatever the command says.
+      expect(bridge.launchArgv, ['monkeymux', 'acp-any']);
+    });
+
     test('never runs a launch override for a custom agent', () async {
       final goose = _goose().approve();
       lookup.definitions[goose.id] = goose;

@@ -52,8 +52,13 @@ func TestAcpControlStreamReachesARealBridge(t *testing.T) {
 		Stream:   "chat",
 		BridgeID: startedFrame.BridgeID,
 	})
-	if response := h.read(); response.ID != "open" || response.Type != "acp_stream_opened" {
-		t.Fatalf("open response = %#v", response)
+	// The new window's own events may come first.
+	var opened controlResponse
+	for opened.ID != "open" {
+		opened = h.read()
+	}
+	if opened.Type != "acp_stream_opened" {
+		t.Fatalf("open response = %#v", opened)
 	}
 	// Bridge frames arrive in pieces; read whole lines back out of them.
 	var pending strings.Builder
