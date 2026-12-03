@@ -571,7 +571,11 @@ class _AcpComposerState extends State<AcpComposer>
     final previous = _controller.text;
     final next = _text.text;
     final selection = _text.selection;
-    final insertion = _largePastedInsertion(previous, next);
+    final isShellDraft =
+        _controller.supportsShellCommands && next.startsWith('!');
+    final insertion = isShellDraft
+        ? null
+        : _largePastedInsertion(previous, next);
     // A paste that cannot become a chip (count or size limit) stays in the
     // field as ordinary text next to the error banner.
     if (insertion != null && _controller.addPastedText(insertion.text)) {
@@ -752,12 +756,6 @@ class _AcpComposerState extends State<AcpComposer>
     if (!_controller.isEditable || text.isEmpty) {
       return;
     }
-    if (collapseLargePaste &&
-        shouldCollapseAcpComposerPaste(text) &&
-        _controller.addPastedText(text)) {
-      _focusNode.requestFocus();
-      return;
-    }
     final selection = _text.selection;
     final start = selection.isValid
         ? selection.start.clamp(0, _text.text.length)
@@ -766,6 +764,15 @@ class _AcpComposerState extends State<AcpComposer>
         ? selection.end.clamp(start, _text.text.length)
         : start;
     final next = _text.text.replaceRange(start, end, text);
+    final isShellDraft =
+        _controller.supportsShellCommands && next.startsWith('!');
+    if (collapseLargePaste &&
+        !isShellDraft &&
+        shouldCollapseAcpComposerPaste(text) &&
+        _controller.addPastedText(text)) {
+      _focusNode.requestFocus();
+      return;
+    }
     _controller.setText(next, caret: start + text.length);
     _focusNode.requestFocus();
   }

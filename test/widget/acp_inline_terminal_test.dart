@@ -259,6 +259,75 @@ void main() {
         expect(manager.promptCount, 0);
       },
     );
+
+    testWidgets(
+      'keeps large pasted ! scripts and suffixes inline instead of collapsing to attachments',
+      (tester) async {
+        final manager = _RecordingManager();
+        final ranCommands = <String>[];
+        final controller = AcpComposerController(
+          manager: manager,
+          sessionKey: _key(),
+          initialSession: _session(),
+          onShellCommand: (command) {
+            ranCommands.add(command);
+            return true;
+          },
+        );
+        final focusController = AcpComposerFocusController();
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: FluttyTheme.dark,
+            home: Scaffold(
+              body: Column(
+                children: [
+                  const Expanded(child: SizedBox.expand()),
+                  AcpComposer(
+                    controller: controller,
+                    focusController: focusController,
+                    collapsesWhenUnfocused: false,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+
+        final longScript =
+            '!${List<String>.generate(25, (i) => 'echo line $i').join('\n')}';
+
+        // Direct field paste of a 25-line `!` script stays inline.
+        await tester.enterText(find.byType(TextField), longScript);
+        await tester.pump();
+        expect(controller.attachments, isEmpty);
+        expect(controller.isShellCommandMode, isTrue);
+        expect(controller.text, longScript);
+
+        // Toolbar paste of a 25-line `!` script into an empty field stays inline.
+        controller.setText('');
+        await tester.pump();
+        focusController.pasteText(longScript);
+        await tester.pump();
+        expect(controller.attachments, isEmpty);
+        expect(controller.isShellCommandMode, isTrue);
+        expect(controller.text, longScript);
+
+        // Pasting a 25-line suffix onto an existing `!` draft stays inline.
+        controller.setText('!cat <<EOF\n');
+        await tester.pump();
+        final longSuffix = List<String>.generate(
+          25,
+          (i) => 'row $i',
+        ).join('\n');
+        focusController.pasteText(longSuffix);
+        await tester.pump();
+        expect(controller.attachments, isEmpty);
+        expect(controller.isShellCommandMode, isTrue);
+        expect(controller.text, '!cat <<EOF\n$longSuffix');
+      },
+    );
   });
 
   group('AcpInlineTerminalCard', () {
