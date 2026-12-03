@@ -187,6 +187,8 @@ func (w *muxWindow) readAgentSessionTitle(tool, sessionID, sessionPath, bridgeID
 		// when the window is created and never changes.
 		if providerTool := nativeAgentToolForProvider(w.nativeAcpProviderID); providerTool != "" {
 			tool = providerTool
+		} else if w.nativeAcpProviderID == anyAgentProviderID {
+			tool = anyAgentProviderID
 		}
 	}
 	if tool == "pi" {

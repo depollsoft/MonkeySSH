@@ -470,3 +470,61 @@ func TestNativeAgentSessionTitlePrefersBridgeTitleAndFallsBackToFile(t *testing.
 		t.Fatalf("title after clearing bridge title = %q, want file title", got)
 	}
 }
+
+func TestNativeAgentSessionTitleFallsBackToAnyAgentStore(t *testing.T) {
+	stateHome := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateHome)
+	store, err := newAnyStore(filepath.Join(stateHome, "monkeyssh", "any-agent"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uuidSessionID := "22222222-2222-4222-8222-222222222222"
+	adoptedSessionID := "claude~5f0c7d1e-2b3a-4c8d-9e6f-0a1b2c3d4e5f"
+	store.saveMeta(uuidSessionID, anySessionMeta{
+		Cwd:       "/work/MonkeySSH",
+		Title:     "Stored Any Agent UUID Title",
+		UpdatedAt: time.Now().UTC(),
+	})
+	store.saveMeta(adoptedSessionID, anySessionMeta{
+		Cwd:       "/work/MonkeySSH",
+		Title:     "Stored Adopted Any Agent Title",
+		UpdatedAt: time.Now().UTC(),
+	})
+
+	uuidBridge := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	adoptedBridge := "cccccccccccccccccccccccccccccccc"
+	stubPiTitleBridgeStatus(t, func(id string) (acpBridgeInfo, error) {
+		switch id {
+		case uuidBridge:
+			return acpBridgeInfo{ID: id, SessionID: uuidSessionID, Cwd: "/work/MonkeySSH"}, nil
+		case adoptedBridge:
+			return acpBridgeInfo{ID: id, SessionID: adoptedSessionID, Cwd: "/work/MonkeySSH"}, nil
+		default:
+			return acpBridgeInfo{}, errors.New("unknown bridge")
+		}
+	})
+
+	uuidWindow := &muxWindow{
+		id:                  "@1",
+		name:                "Any agent",
+		command:             "monkeymux acp wait " + uuidBridge,
+		nativeAcpBridgeID:   uuidBridge,
+		nativeAcpProviderID: anyAgentProviderID,
+	}
+	adoptedWindow := &muxWindow{
+		id:                  "@2",
+		name:                "Any agent",
+		command:             "monkeymux acp wait " + adoptedBridge,
+		nativeAcpBridgeID:   adoptedBridge,
+		nativeAcpProviderID: anyAgentProviderID,
+	}
+	server, control := newPiTitleTestServer(uuidWindow)
+	server.windows = []*muxWindow{uuidWindow, adoptedWindow}
+
+	server.refreshQuietAgentSessionTitles()
+	for _, want := range []string{"Stored Any Agent UUID Title", "Stored Adopted Any Agent Title"} {
+		if !strings.Contains(control.String(), `"agentSessionTitle":"`+want+`"`) {
+			t.Fatalf("%q was not broadcast: %s", want, control.String())
+		}
+	}
+}
