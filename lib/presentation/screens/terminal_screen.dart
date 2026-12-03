@@ -7207,6 +7207,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _tmuxStateConnectionId = null;
     _isTmuxBarExpanded = false;
     _tmuxSidebarDragOffset = 0;
+    _autoOpenedNativeAcpBridgeId = null;
     _remoteMuxStartupTool = null;
     _tmuxLaunchWorkingDirectory = null;
     _tmuxWorkingDirectory = null;
@@ -8543,7 +8544,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         bridgeId: bridgeId,
         providerId: providerId,
         workingDirectory: active.currentPath,
-        requestedSessionId: target?.acpSessionId,
+        requestedSessionId: (target?.acpSessionId.isNotEmpty ?? false)
+            ? target!.acpSessionId
+            : null,
       ),
     );
   }
@@ -9104,20 +9107,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
     }
     if (_nativeAcpLaunchState != null) return;
-    final provider = acpBuiltinProviders
-        .where((candidate) => candidate.id == providerId)
-        .firstOrNull;
     final generation = ++_nativeAcpLaunchGeneration;
     _beginNativeAcpLaunch(
       session,
       _NativeAcpLaunchState(
         generation: generation,
         providerId: providerId,
-        providerLabel:
-            provider?.label ??
-            (providerId == kAcpAnyAgentProviderId
-                ? kAcpAnyAgentLabel
-                : 'Native agent'),
+        providerLabel: acpAppDefinedProviderLabel(providerId) ?? 'Native agent',
         phase: _NativeAcpLaunchPhase.resolvingAdapter,
         resuming: resumeSessionId != null,
         startedAt: DateTime.now(),
@@ -9497,16 +9493,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _openingNativeAcpWindow = completer.future;
     _nativeAcpWindowCancellation = cancellation;
     _autoOpenedNativeAcpBridgeId = bridgeId;
-    final provider = acpBuiltinProviders
-        .where((candidate) => candidate.id == providerId)
-        .firstOrNull;
     final generation = ++_nativeAcpLaunchGeneration;
     _beginNativeAcpLaunch(
       sshSession,
       _NativeAcpLaunchState(
         generation: generation,
         providerId: providerId,
-        providerLabel: provider?.label ?? 'Native agent',
+        providerLabel: acpAppDefinedProviderLabel(providerId) ?? 'Native agent',
         phase: _NativeAcpLaunchPhase.startingSession,
         resuming: true,
         startedAt: DateTime.now(),
@@ -9903,6 +9896,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         },
       );
     }
+    _autoOpenedNativeAcpBridgeId = key.bridgeId;
     setState(() {
       _nativeAcpLaunchState = null;
       _activeNativeAcpSessionKey = key;
@@ -11234,15 +11228,26 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return;
     }
     _rememberMonkeyMuxReconnectTarget(_observedSession ?? _activeSession());
+    final activeNativeKey = _activeNativeAcpSessionKey;
+    if (_pendingInitialNativeAcpSessionKey == null &&
+        activeNativeKey != null &&
+        activeNativeKey.hostId == widget.hostId) {
+      _pendingInitialNativeAcpSessionKey = activeNativeKey;
+    }
+    _nativeAcpWindowRequestGeneration++;
+    _nativeAcpLaunchGeneration++;
+    _cancelNativeAcpWindowOpen();
     if (mounted) {
       setState(() {
         _clearTmuxState();
+        _nativeAcpLaunchState = null;
         _isConnecting = true;
         _connectionCancelled = false;
         _error = null;
       });
     } else {
       _clearTmuxState();
+      _nativeAcpLaunchState = null;
       _isConnecting = true;
       _connectionCancelled = false;
       _error = null;
