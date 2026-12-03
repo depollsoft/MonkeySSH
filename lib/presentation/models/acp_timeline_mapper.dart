@@ -1633,17 +1633,19 @@ final class _YamlLikeToolPayloadWriter {
     return (added: 0, removed: _countSplitLines(oldSource));
   }
   final trimmed = _trimCommonLineAffixes(oldSource, newSource);
-  if (trimmed.oldMiddle.isEmpty && trimmed.newMiddle.isEmpty) {
+  final oldMiddle = trimmed.oldMiddle;
+  final newMiddle = trimmed.newMiddle;
+  if (oldMiddle == null && newMiddle == null) {
     return (added: 0, removed: 0);
   }
-  if (trimmed.oldMiddle.isEmpty) {
-    return (added: _countSplitLines(trimmed.newMiddle), removed: 0);
+  if (oldMiddle == null) {
+    return (added: _countSplitLines(newMiddle!), removed: 0);
   }
-  if (trimmed.newMiddle.isEmpty) {
-    return (added: 0, removed: _countSplitLines(trimmed.oldMiddle));
+  if (newMiddle == null) {
+    return (added: 0, removed: _countSplitLines(oldMiddle));
   }
-  final oldLines = trimmed.oldMiddle.split('\n');
-  final newLines = trimmed.newMiddle.split('\n');
+  final oldLines = oldMiddle.split('\n');
+  final newLines = newMiddle.split('\n');
   final distance = _myersEditDistance(oldLines, newLines);
   if (distance == null) {
     return (added: newLines.length, removed: oldLines.length);
@@ -1654,7 +1656,6 @@ final class _YamlLikeToolPayloadWriter {
 }
 
 int _countSplitLines(String source) {
-  if (source.isEmpty) return 0;
   var count = 1;
   var pos = 0;
   while (true) {
@@ -1665,9 +1666,12 @@ int _countSplitLines(String source) {
   }
 }
 
-/// Trims identical leading and trailing whole lines between [oldSource] and
-/// [newSource] before allocating line arrays for diffing.
-({String oldMiddle, String newMiddle}) _trimCommonLineAffixes(
+/// Trims identical leading and trailing whole lines between non-empty
+/// [oldSource] and [newSource] before allocating line arrays for diffing.
+///
+/// A `null` middle means zero remaining lines on that side; an empty string
+/// `''` means one remaining empty line (matching `''.split('\n')`).
+({String? oldMiddle, String? newMiddle}) _trimCommonLineAffixes(
   String oldSource,
   String newSource,
 ) {
@@ -1688,13 +1692,13 @@ int _countSplitLines(String source) {
   int newStart;
   if (firstDiff == minLen) {
     if (oldSource.length == newSource.length) {
-      return (oldMiddle: '', newMiddle: '');
+      return (oldMiddle: null, newMiddle: null);
     }
     if (oldSource.length > minLen && oldSource.codeUnitAt(minLen) == 0x0A) {
-      return (oldMiddle: oldSource.substring(minLen + 1), newMiddle: '');
+      return (oldMiddle: oldSource.substring(minLen + 1), newMiddle: null);
     }
     if (newSource.length > minLen && newSource.codeUnitAt(minLen) == 0x0A) {
-      return (oldMiddle: '', newMiddle: newSource.substring(minLen + 1));
+      return (oldMiddle: null, newMiddle: newSource.substring(minLen + 1));
     }
     oldStart = lastPrefixNewline + 1;
     newStart = lastPrefixNewline + 1;
@@ -1722,7 +1726,7 @@ int _countSplitLines(String source) {
       newEnd > newStart &&
       newSource.codeUnitAt(newEnd - 1) == 0x0A) {
     return (
-      oldMiddle: '',
+      oldMiddle: null,
       newMiddle: newSource.substring(newStart, newEnd - 1),
     );
   }
@@ -1731,7 +1735,7 @@ int _countSplitLines(String source) {
       oldSource.codeUnitAt(oldEnd - 1) == 0x0A) {
     return (
       oldMiddle: oldSource.substring(oldStart, oldEnd - 1),
-      newMiddle: '',
+      newMiddle: null,
     );
   }
 

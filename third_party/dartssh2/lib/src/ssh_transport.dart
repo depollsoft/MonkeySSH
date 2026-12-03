@@ -659,10 +659,17 @@ class SSHTransport {
     closeWithError(SSHSocketError(error), stackTrace);
   }
 
+  /// Whether the remote socket reached EOF while buffered packets were still
+  /// being drained asynchronously.
+  var _socketDone = false;
+
   /// Callback triggered when the socket stream is closed by the remote peer.
   void _onSocketDone() {
     printDebug?.call('SSHTransport._onSocketDone');
-    close();
+    _socketDone = true;
+    if (!_isProcessingData) {
+      close();
+    }
   }
 
   void _scheduleProcessData() {
@@ -685,7 +692,11 @@ class SSHTransport {
       if (_buffer.isNotEmpty && !isClosed) {
         if (_hasNewData || _buffer.length < lengthBefore) {
           _scheduleProcessData();
+          return;
         }
+      }
+      if (_socketDone && !isClosed) {
+        close();
       }
     });
   }

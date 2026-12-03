@@ -684,7 +684,13 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 		return
 	}
 	if watch != nil {
-		if !watch.lastPoll.IsZero() && now.Sub(watch.lastPoll) < watch.pollInterval() {
+		interval := agentSessionStorePollInterval
+		if !exact {
+			interval = watch.pollInterval()
+		} else {
+			watch.unresolvedPolls = 0
+		}
+		if !watch.lastPoll.IsZero() && now.Sub(watch.lastPoll) < interval {
 			s.mu.Unlock()
 			return
 		}

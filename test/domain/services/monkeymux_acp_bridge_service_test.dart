@@ -3914,6 +3914,36 @@ touch "$HOME/installed"
       },
     );
 
+    test('oversized outbound message on decoded-output transport leaves AcpJsonRpcConnection open', () async {
+      final h = harness(connectionId: 1807);
+      final transport = h.bridge.connect(
+        sessionProvider: () async => h.session,
+        bridgeId: _bridgeId,
+        providerId: 'copilot',
+      );
+      final connection = AcpJsonRpcConnection(
+        transport: transport,
+        maxFrameSize: 128,
+      );
+      addTearDown(connection.close);
+      await _waitUntil(() => transport.isConnected);
+
+      await expectLater(
+        connection.notify('session/prompt', params: {'text': 'x' * 256}),
+        throwsA(isA<AcpProtocolException>()),
+      );
+      expect(connection.isClosed, isFalse);
+
+      // Connection remains usable for subsequent messages.
+      await connection.notify('session/prompt', params: {'text': 'ok'});
+      await _waitUntil(
+        () => framesOfType(
+          h.streamFrames,
+          'acp_stream_write',
+        ).any((frame) => (frame['data']! as String).contains('"ok"')),
+      );
+    });
+
     group('history load on a worker', () {
       const sessionId = 'session-1';
       Map<String, Object?> update(Map<String, Object?> update) => {

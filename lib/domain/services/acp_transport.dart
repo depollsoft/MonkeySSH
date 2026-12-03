@@ -46,12 +46,18 @@ abstract interface class AcpDecodedTransport implements AcpTransport {
 /// wrapped envelope once instead of encoding, copying byte-by-byte, decoding,
 /// and re-encoding large attachment prompts on the UI isolate.
 abstract interface class AcpDecodedOutputTransport implements AcpTransport {
-  /// Writes one JSON-RPC [message] object directly.
+  /// Synchronously prepares one JSON-RPC [message] for transmission before
+  /// queuing it on the write pipeline.
+  ///
+  /// Returns `null` if [message] exceeds [maxPayloadBytes] (excluding the
+  /// trailing newline), allowing the caller to raise [AcpProtocolException]
+  /// before touching the write queue or failing the connection.
+  Object? prepareMessage(AcpJsonMap message, {required int maxPayloadBytes});
+
+  /// Writes a frame previously returned by [prepareMessage].
   ///
   /// Throws [AcpTransportClosedException] without writing once closed.
-  /// Returns `false` if [message] exceeds [maxPayloadBytes] (excluding the
-  /// trailing newline), allowing the caller to raise its protocol limit error.
-  Future<bool> writeMessage(AcpJsonMap message, {required int maxPayloadBytes});
+  Future<void> writePreparedMessage(Object prepared);
 }
 
 /// A decoded ACP frame. The transport must provide a deeply immutable message.

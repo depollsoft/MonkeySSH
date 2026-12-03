@@ -1323,23 +1323,40 @@ final class MonkeyMuxAcpTransport
   Stream<AcpDecodedFrame> get incomingFrames => _incoming.stream;
 
   @override
-  Future<bool> writeMessage(
-    AcpJsonMap message, {
-    required int maxPayloadBytes,
-  }) async {
+  Object? prepareMessage(AcpJsonMap message, {required int maxPayloadBytes}) {
     if (_closed || _terminalFailure) {
       throw const AcpTransportClosedException(
         'The ACP bridge transport is closed.',
       );
     }
-    final prepared = _prepareAcpInputMessage(
+    return _prepareAcpInputMessage(
       message,
       maxPayloadBytes: maxPayloadBytes,
       maxBytes: _maxFrameBytes,
     );
-    if (prepared == null) return false;
-    _enqueuePendingInput(prepared);
+  }
+
+  @override
+  Future<void> writePreparedMessage(Object prepared) async {
+    if (_closed || _terminalFailure) {
+      throw const AcpTransportClosedException(
+        'The ACP bridge transport is closed.',
+      );
+    }
+    _enqueuePendingInput(prepared as _InputFrame);
     _flushPendingInput();
+  }
+
+  /// Prepares and writes one decoded JSON-RPC message directly.
+  ///
+  /// Returns `false` if [message] exceeds [maxPayloadBytes].
+  Future<bool> writeMessage(
+    AcpJsonMap message, {
+    required int maxPayloadBytes,
+  }) async {
+    final prepared = prepareMessage(message, maxPayloadBytes: maxPayloadBytes);
+    if (prepared == null) return false;
+    await writePreparedMessage(prepared);
     return true;
   }
 

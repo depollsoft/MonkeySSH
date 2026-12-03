@@ -682,8 +682,19 @@ final class AcpJsonRpcConnection {
     final decodedOutput = _transport is AcpDecodedOutputTransport
         ? _transport
         : null;
+    Object? preparedMessage;
     Uint8List? bytes;
-    if (decodedOutput == null) {
+    if (decodedOutput != null) {
+      preparedMessage = decodedOutput.prepareMessage(
+        message,
+        maxPayloadBytes: maxFrameSize,
+      );
+      if (preparedMessage == null) {
+        throw AcpProtocolException(
+          'ACP frame exceeds maximum size of $maxFrameSize bytes',
+        );
+      }
+    } else {
       bytes = utf8.encode('${jsonEncode(message)}\n');
       if (bytes.length - 1 > maxFrameSize) {
         throw AcpProtocolException(
@@ -701,22 +712,12 @@ final class AcpJsonRpcConnection {
       }
       try {
         if (decodedOutput != null) {
-          final accepted = await decodedOutput.writeMessage(
-            message,
-            maxPayloadBytes: maxFrameSize,
-          );
-          if (!accepted) {
-            throw AcpProtocolException(
-              'ACP frame exceeds maximum size of $maxFrameSize bytes',
-            );
-          }
+          await decodedOutput.writePreparedMessage(preparedMessage!);
         } else {
           await _transport.write(bytes!);
         }
       } on AcpTransportClosedException {
         // The transport closed before this frame, so none of it went out.
-        rethrow;
-      } on AcpProtocolException {
         rethrow;
       } on Object {
         // Part of the frame may have gone out before the write failed.

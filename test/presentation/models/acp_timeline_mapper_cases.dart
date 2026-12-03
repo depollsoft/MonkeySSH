@@ -1223,6 +1223,14 @@ hidden: false
         ('a', 'a\nb', (added: 1, removed: 0)),
         ('a\nb\nc', 'b\nc', (added: 0, removed: 1)),
         ('b\nc', 'a\nb\nc', (added: 1, removed: 0)),
+        ('a\nb', 'a\n\nb', (added: 1, removed: 0)),
+        ('a\n\nb', 'a\nb', (added: 0, removed: 1)),
+        ('a\n', 'a', (added: 0, removed: 1)),
+        ('a', 'a\n', (added: 1, removed: 0)),
+        ('a\n\nb', 'a\nx\nb', (added: 1, removed: 1)),
+        ('a\n\nb', 'a\n\n\nb', (added: 1, removed: 0)),
+        ('x\n\na', '\na', (added: 0, removed: 1)),
+        ('\n\na', 'x\n\na', (added: 1, removed: 1)),
         // >256 edit distance fallback counts all changed lines.
         (
           List.generate(300, (i) => 'old $i').join('\n'),

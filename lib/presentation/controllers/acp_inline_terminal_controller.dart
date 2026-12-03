@@ -597,12 +597,19 @@ class AcpInlineTerminalSession extends ChangeNotifier {
       _parseBacklogChars -= slice.length;
       return slice;
     }
-    final end = _parseBacklogOffset + _parseSliceMaxChars;
+    var end = _parseBacklogOffset + _parseSliceMaxChars;
+    // Never split a UTF-16 surrogate pair across separate terminal.write calls.
+    if (end < first.length && _isHighSurrogate(first.codeUnitAt(end - 1))) {
+      end -= 1;
+    }
     final slice = first.substring(_parseBacklogOffset, end);
     _parseBacklogOffset = end;
     _parseBacklogChars -= slice.length;
     return slice;
   }
+
+  static bool _isHighSurrogate(int codeUnit) =>
+      codeUnit >= 0xD800 && codeUnit <= 0xDBFF;
 
   void _drainParseBacklogSync() {
     _parsePumpTimer?.cancel();

@@ -2079,9 +2079,12 @@ func TestReadProviderOutputFailsMalformedAndOversizedFrames(t *testing.T) {
 	}{
 		{name: "malformed", output: "not-json\n"},
 		{name: "oversized", output: strings.Repeat("x", acpMaxFrameBytes+1) + "\n"},
-		// Within the input limit, but escaping each < to < takes the
-		// wrapped event past the wire limit every client would fail on.
-		{name: "oversized once encoded", output: `"` + strings.Repeat("<", acpMaxFrameBytes/4) + "\"\n"},
+		// Within the input limit, but escaping each U+2028 (3 UTF-8 bytes) to
+		// \u2028 (6 bytes) takes the wrapped event past the wire limit.
+		{name: "oversized once encoded", output: `"` + strings.Repeat("\u2028", acpMaxFrameBytes/5) + "\"\n"},
+		// Within the input limit, but adding the bridge wire envelope takes it
+		// past the wire limit.
+		{name: "oversized once wrapped", output: `"` + strings.Repeat("x", acpMaxFrameBytes-10) + "\"\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			bridge := &acpBridge{

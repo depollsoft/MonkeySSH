@@ -198,5 +198,34 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       expect(fallback.chunks, equals(expectedFallbackChunks));
       expect(fallback.sourceStarts, equals(expectedFallbackStarts));
     });
+
+    test(
+      'incremental splitting detects a data:image/ marker split across updates',
+      () {
+        const budget = 160;
+        final prefix = '${'Line of prose before image.\n' * 12}![img](data:ima';
+        final full = '${prefix}ge/png;base64,QUJD\nRA==)\nAfter image.\n';
+
+        final first = splitAcpMarkdownForVirtualizationIncremental(
+          prefix,
+          targetChars: budget,
+        );
+        expect(first.safeChunkCount, greaterThan(0));
+
+        final second = splitAcpMarkdownForVirtualizationIncremental(
+          full,
+          previous: first,
+          targetChars: budget,
+        );
+        final expectedStarts = <int>[];
+        final expectedChunks = splitAcpMarkdownForVirtualization(
+          full,
+          targetChars: budget,
+          sourceStarts: expectedStarts,
+        );
+        expect(second.chunks, equals(expectedChunks));
+        expect(second.sourceStarts, equals(expectedStarts));
+      },
+    );
   });
 }

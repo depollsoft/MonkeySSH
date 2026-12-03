@@ -102,6 +102,12 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
     return previous;
   }
 
+  const dataImageMarker = 'data:image/';
+  final markerOverlapStart =
+      previous != null &&
+          previous.rawSource.length >= dataImageMarker.length - 1
+      ? previous.rawSource.length - (dataImageMarker.length - 1)
+      : 0;
   final canResume =
       previous != null &&
       previous.targetChars == targetChars &&
@@ -110,7 +116,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
       previous.safeResumeOffset > 0 &&
       source.length >= previous.rawSource.length &&
       source.startsWith(previous.rawSource) &&
-      source.indexOf('data:image/', previous.rawSource.length) < 0;
+      source.indexOf(dataImageMarker, markerOverlapStart) < 0;
 
   if (!canResume) {
     final hasDataImage = source.contains('data:image/');

@@ -570,5 +570,36 @@ void main() {
         expect(find.text('exit 0'), findsOneWidget);
       },
     );
+
+    test('preserves UTF-16 surrogate pairs across budgeted inline terminal parse slices', () async {
+      final process = _FakeInlineProcess();
+      final session = AcpInlineTerminalSession(
+        id: 'inline-surrogate',
+        command: 'printf emoji',
+        cwd: '/tmp',
+        startedAt: DateTime(2026),
+        start: ({
+          required command,
+          required columns,
+          required rows,
+          cwd,
+        }) async => process,
+      );
+      addTearDown(session.dispose);
+
+      unawaited(session.ensureStarted(columns: 80, rows: 12));
+      await Future<void>.delayed(Duration.zero);
+
+      // Place a surrogate-pair emoji right across the 16,384-code-unit slice
+      // boundary (16,383 ASCII chars + 2-unit emoji + trailing marker).
+      final payload = '${'a' * 16383}😀DONE\r\n';
+      process.emit(payload);
+      process.exit.complete(0);
+      await process.outputController.close();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      final snapshot = session.plainTextSnapshot();
+      expect(snapshot, contains('😀DONE'));
+    });
   });
 }

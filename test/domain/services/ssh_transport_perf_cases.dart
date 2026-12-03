@@ -582,6 +582,50 @@ void registerDomainServicesSshTransportPerfTests() {
         expect(packetsWhenTimerRan, greaterThan(0));
         expect(packetsWhenTimerRan, lessThan(6));
       });
+
+      test('SSHTransport defers socket EOF close until a yielded receive burst finishes draining', () async {
+        final socket = _SilentSshSocket();
+        final client = SSHClient(
+          socket,
+          username: 'tester',
+          keepAliveInterval: null,
+        );
+        client.authenticated.ignore();
+        client.done.ignore();
+        addTearDown(() => SSHClient.destroySocket(client));
+
+        final tHooks = transportTestHooks(clientTestHooks(client).transport);
+        const ignoreDataLen = 32763;
+        const payloadLen = 5 + ignoreDataLen;
+        const paddingLen = 11;
+        const packetLen = 1 + payloadLen + paddingLen;
+        final frame = Uint8List(4 + packetLen);
+        ByteData.sublistView(frame)
+          ..setUint32(0, packetLen)
+          ..setUint32(6, ignoreDataLen);
+        frame[4] = paddingLen;
+        frame[5] = 2; // SSH_MSG_IGNORE
+
+        // Complete the version banner first (so _processVersionExchange sees
+        // a normal-sized banner), then deliver 6 packets (~192 KiB > 128 KiB
+        // drain budget) and close the socket stream immediately so EOF
+        // arrives while _processPackets is yielded mid-burst.
+        socket._stream.add(
+          Uint8List.fromList(latin1.encode('SSH-2.0-Test\r\n')),
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        final burst = BytesBuilder(copy: false);
+        for (var i = 0; i < 6; i++) {
+          burst.add(frame);
+        }
+        socket._stream.add(burst.takeBytes());
+        await socket._stream.close();
+
+        await client.done.timeout(const Duration(seconds: 2));
+        expect(tHooks.buffer.length, 0);
+        expect(clientTestHooks(client).transport.inboundPacketCount, 6);
+      });
     });
   });
 }
