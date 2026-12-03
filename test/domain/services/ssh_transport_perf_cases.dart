@@ -547,7 +547,10 @@ void registerDomainServicesSshTransportPerfTests() {
         );
 
         final sftp = SftpClient(controller.channel);
-        addTearDown(sftp.close);
+        addTearDown(() async {
+          controller.destroy();
+          await sftp.close();
+        });
 
         // 1) Stalled readdir: throws TimeoutException and immediately sends
         // SSH_FXP_CLOSE for the opened directory handle.
