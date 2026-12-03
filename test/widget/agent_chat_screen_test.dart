@@ -15,15 +15,18 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
+import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_background_work.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
+import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_native_preview.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/git_working_tree.dart';
@@ -32,15 +35,19 @@ import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/acp_concurrency_policy.dart';
+import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_open_chats.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_chat_typography.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
+import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
 import 'package:monkeyssh/presentation/widgets/acp_elicitation_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
@@ -231,6 +238,93 @@ Future<void> _pumpWithSftpRoute(
 
 /// Opens the composer, which on a phone shows its model and mode pills only
 /// while it has focus.
+class _HandoffOn extends BooleanSettingsNotifier {
+  _HandoffOn() : super('acp_agent_handoff', defaultValue: true);
+
+  @override
+  bool build() => true;
+}
+
+class _FixedHandoffAgents implements AcpHandoffAgents {
+  const _FixedHandoffAgents(this.agents);
+
+  final List<AcpHandoffAgent> agents;
+
+  @override
+  Future<List<AcpHandoffAgent>> list(
+    int hostId, {
+    required bool startInYoloMode,
+  }) async => agents;
+}
+
+/// A manager that records the stored sessions it is asked to open.
+class _HandoffManager extends FakeAcpSessionManager {
+  _HandoffManager({super.sessions});
+
+  final resumes =
+      <({String providerId, String acpSessionId, List<String> replace})>[];
+  final resumeResults = <AcpSessionLaunchResult>[];
+
+  @override
+  Future<AcpSessionLaunchResult> resumeProviderSession({
+    required int hostId,
+    required String providerId,
+    required String acpSessionId,
+    required String cwd,
+    MonkeyMuxInstallConfirmation? confirmInstall,
+    AcpAuthenticationChooser? chooseAuthentication,
+    AcpLaunchCommand? launchCommandOverride,
+    String? providerLabelOverride,
+    bool autoApprovePermissions = false,
+    List<AcpSessionKey> replace = const <AcpSessionKey>[],
+    AcpSessionWorkspaceOptions? workspace,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) async {
+    resumes.add((
+      providerId: providerId,
+      acpSessionId: acpSessionId,
+      replace: [for (final key in replace) key.value],
+    ));
+    return resumeResults.removeAt(0);
+  }
+}
+
+/// Overrides that turn agent handoff on for a host with [agents].
+List<Override> _handoffOverrides(
+  FakeAcpSessionManager manager,
+  List<AcpHandoffAgent> agents,
+) => [
+  acpAgentHandoffNotifierProvider.overrideWith(_HandoffOn.new),
+  acpHandoffServiceProvider.overrideWithValue(
+    AcpHandoffService(
+      manager: manager,
+      agents: _FixedHandoffAgents(agents),
+      isEnabled: () => true,
+    ),
+  ),
+];
+
+const _handoffAgents = [
+  AcpHandoffAgent(
+    id: 'copilot',
+    providerId: 'builtin:copilot-cli',
+    label: 'Copilot CLI',
+    command: 'copilot --acp',
+  ),
+  AcpHandoffAgent(
+    id: 'codex',
+    providerId: 'builtin:codex',
+    label: 'Codex',
+    command: 'codex-acp',
+  ),
+  AcpHandoffAgent.unavailable(
+    id: 'pi',
+    providerId: 'builtin:pi',
+    label: 'Pi',
+    problem: 'Not set up.',
+  ),
+];
+
 Future<void> _openComposer(WidgetTester tester) async {
   await tester.tap(
     find.descendant(
@@ -1336,6 +1430,147 @@ void main() {
     await tester.tap(find.text('Codex model 3'));
     await tester.pumpAndSettle();
     expect(manager.configOptionSets, [('any_agent_model', 'codex/m3')]);
+  });
+
+  testWidgets('a chat hands its conversation to another agent from the model '
+      'menu while agent handoff is on', (tester) async {
+    final key = fakeAcpKey();
+    final manager = _HandoffManager(
+      sessions: [
+        fakeAcpSession(
+          key: key,
+          capabilities: const AcpAgentCapabilities(loadSession: true),
+          timeline: fakeAcpTimeline('What we said so far'),
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: 'model',
+              name: 'Model',
+              currentValue: 'sonnet',
+              category: 'model',
+              options: [
+                AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+                AcpConfigValue(value: 'opus', name: 'Opus'),
+              ],
+            ),
+          ],
+        ),
+      ],
+    );
+    final taken = fakeAcpKey(
+      providerId: kAcpAnyAgentProviderId,
+      bridgeId: 'bridge-2',
+      acpSessionId: 'copilot~session-1',
+    );
+    // The first try fails and leaves this chat as it is.
+    manager.resumeResults.addAll([
+      AcpSessionLaunchFailed(
+        key,
+        const AcpSessionError(
+          kind: AcpSessionErrorKind.unknown,
+          message: 'Copilot CLI could not load this conversation.',
+        ),
+      ),
+      AcpSessionLaunchStarted(taken),
+    ]);
+    final opened = <AcpSessionKey>[];
+    await tester.pumpWidget(
+      _wrap(
+        manager,
+        routeKey: key,
+        embedded: true,
+        onSessionChanged: opened.add,
+        overrides: _handoffOverrides(manager, _handoffAgents),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await _openComposer(tester);
+
+    await tester.tap(findTooltip('Change model'));
+    await tester.pumpAndSettle();
+    // The agents that can take over, below this agent's own models. The
+    // chat's own agent and one that cannot start are not among them.
+    expect(find.text('Opus'), findsOneWidget);
+    expect(find.text('Hand off to'), findsOneWidget);
+    expect(find.text('Codex'), findsOneWidget);
+    expect(find.text('Pi'), findsNothing);
+    expect(
+      find.byKey(const ValueKey('acp-quick-selector-action-copilot')),
+      findsNothing,
+    );
+
+    await tester.tap(find.text('Codex'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Copilot CLI could not load this conversation.'),
+      findsOneWidget,
+    );
+    expect(manager.stopped, isEmpty);
+    expect(opened, isEmpty);
+    // The notice lies over the composer until it goes.
+    tester
+        .state<ScaffoldMessengerState>(find.byType(ScaffoldMessenger).first)
+        .removeCurrentSnackBar();
+    await tester.pumpAndSettle();
+
+    await tester.tap(findTooltip('Change model'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Codex'));
+    await tester.pumpAndSettle();
+    // The any-agent chat loaded this agent's conversation under an id that
+    // names both, the picked agent answers next, and it took this chat's
+    // place.
+    expect(manager.resumes.last.providerId, kAcpAnyAgentProviderId);
+    expect(manager.resumes.last.acpSessionId, 'copilot~session-1');
+    expect(manager.resumes.last.replace, isEmpty);
+    expect(manager.configOptionSets, [(kAcpAnyAgentModelOptionId, 'codex/')]);
+    expect(manager.stopped, [key.value]);
+    expect(opened, [taken]);
+  });
+
+  testWidgets('a chat offers no other agent while handoff is off or its agent '
+      'cannot load a conversation', (tester) async {
+    Future<void> expectNoOffer({
+      required bool handoffOn,
+      required bool loads,
+    }) async {
+      final manager = FakeAcpSessionManager(
+        sessions: [
+          fakeAcpSession(
+            capabilities: AcpAgentCapabilities(loadSession: loads),
+            configOptions: const [
+              AcpSelectConfigOption(
+                id: 'model',
+                name: 'Model',
+                currentValue: 'sonnet',
+                category: 'model',
+                options: [
+                  AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+                  AcpConfigValue(value: 'opus', name: 'Opus'),
+                ],
+              ),
+            ],
+          ),
+        ],
+      );
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          overrides: handoffOn
+              ? _handoffOverrides(manager, _handoffAgents)
+              : const [],
+        ),
+      );
+      await tester.pumpAndSettle();
+      await _openComposer(tester);
+      await tester.tap(findTooltip('Change model'));
+      await tester.pumpAndSettle();
+      expect(find.text('Opus'), findsOneWidget);
+      expect(find.text('Hand off to'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
+
+    await expectNoOffer(handoffOn: false, loads: true);
+    await expectNoOffer(handoffOn: true, loads: false);
   });
 
   testWidgets('selector captions stay legible on every terminal theme', (

@@ -2,6 +2,7 @@
 
 import 'package:flutter/foundation.dart';
 
+import '../../domain/models/acp_handoff.dart';
 import '../../domain/models/acp_protocol.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_state.dart';
@@ -18,6 +19,8 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
   setAutoApprovePermissions,
   String? copilotFusionTier,
   Future<void> Function(String tier)? setCopilotFusionTier,
+  List<AcpHandoffAgent> switchAgents = const <AcpHandoffAgent>[],
+  Future<void> Function(AcpHandoffAgent agent)? switchAgent,
 }) {
   ({List<AcpQuickChoice> visible, List<AcpQuickChoice> hidden})
   partitionPiModelChoices(
@@ -254,13 +257,41 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
       addGeneric(option.name.isEmpty ? option.id : option.name, option);
     }
   }
+  // The other agents this chat can go on with are offered where the model
+  // is picked, since picking one is picking whose models answer next.
+  if (switchAgent != null && switchAgents.isNotEmpty) {
+    final index = selectors.indexWhere((selector) => selector.label == 'Model');
+    final model = index >= 0
+        ? selectors.removeAt(index)
+        : AcpQuickSelectorData(
+            label: 'Agent',
+            currentValue: providerId,
+            choices: [
+              AcpQuickChoice(value: providerId, label: session.providerLabel),
+            ],
+            onSelected: (_) async {},
+          );
+    selectors.insert(
+      index >= 0 ? index : 0,
+      model.withActions(
+        [
+          for (final agent in switchAgents)
+            AcpQuickChoice(value: agent.id, label: agent.label),
+        ],
+        label: 'Hand off to',
+        onAction: (id) =>
+            switchAgent(switchAgents.firstWhere((agent) => agent.id == id)),
+      ),
+    );
+  }
   // A selector whose only choice is the current value has nothing to offer.
   return [
     for (final selector in selectors)
-      if ([
-        ...selector.choices,
-        ...selector.hiddenChoices,
-      ].any((choice) => choice.value != selector.currentValue))
+      if (selector.actions.isNotEmpty ||
+          [
+            ...selector.choices,
+            ...selector.hiddenChoices,
+          ].any((choice) => choice.value != selector.currentValue))
         selector,
   ];
 }
@@ -384,13 +415,39 @@ class AcpQuickSelectorData {
     required this.onSelected,
     this.hiddenChoices = const <AcpQuickChoice>[],
     this.enabled = true,
+    this.actions = const <AcpQuickChoice>[],
+    this.actionsLabel,
+    this.onAction,
   });
+
+  /// This selector, also offering [actions] under [label].
+  AcpQuickSelectorData withActions(
+    List<AcpQuickChoice> actions, {
+    required String label,
+    required Future<void> Function(String value) onAction,
+  }) => AcpQuickSelectorData(
+    label: this.label,
+    currentValue: currentValue,
+    choices: choices,
+    hiddenChoices: hiddenChoices,
+    onSelected: onSelected,
+    enabled: enabled,
+    actions: actions,
+    actionsLabel: label,
+    onAction: onAction,
+  );
 
   final String label;
   final String currentValue;
   final List<AcpQuickChoice> choices;
   final List<AcpQuickChoice> hiddenChoices;
   final Future<void> Function(String value) onSelected;
+
+  /// What the menu offers besides a value of its own, listed below the
+  /// choices under [actionsLabel]: the other agents a chat can go on with.
+  final List<AcpQuickChoice> actions;
+  final String? actionsLabel;
+  final Future<void> Function(String value)? onAction;
 
   /// Whether a choice can be made now.
   final bool enabled;

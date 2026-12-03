@@ -163,18 +163,43 @@ const kAcpHandoffMessageHeader =
 /// reporting ([label]), the task's name ([detail]) and what they said.
 typedef AcpHandoffMessage = ({String label, String? detail, String body});
 
-const _anyAgentByline = '$kAcpHandoffMessageHeader\n\nNow answering: ';
+/// Id of the model option of an any-agent chat. Its values are
+/// `<agent id>/<the agent's own model id>`; an empty model id picks the
+/// agent's own default.
+const kAcpAnyAgentModelOptionId = 'any_agent_model';
 
-/// Reads [text] as the line MonkeyMux writes into an any-agent chat when
-/// another agent or model starts answering, and returns who answers, such
-/// as `Codex · GPT-6`. Returns `null` for any other text.
+/// The session id that asks MonkeyMux for an any-agent chat that takes over
+/// the conversation [sessionId], which agent [agentId] had on its own.
+/// Loading it has that agent load the conversation; the chat shows it and
+/// keeps this id, and any other agent can then be picked to go on with it.
+String acpAnyAgentAdoptedSessionId({
+  required String agentId,
+  required String sessionId,
+}) => '$agentId~$sessionId';
+
+const _anyAgentNotice = '$kAcpHandoffMessageHeader\n\n';
+const _anyAgentAnswering = 'Now answering: ';
+const _anyAgentNoticeStarts = ['Handed off: ', 'Model changed: '];
+const _anyAgentFreshContext = 'New context';
+
+/// Reads [text] as a line MonkeyMux writes into an any-agent chat, and
+/// returns what to show for it: who answers first (`Codex · GPT-6`), who
+/// took over from whom (`Handed off: Claude · Opus → Codex · GPT-6`), a
+/// change of model, or the point the agents start afresh from. Returns
+/// `null` for any other text.
 ///
 /// The line arrives as an agent message of its own, so that it stays in
-/// place in the agents' history and reads sensibly in other clients.
-String? acpAnyAgentByline(String text) {
-  if (!text.startsWith(_anyAgentByline)) return null;
-  final who = text.substring(_anyAgentByline.length).trim();
-  return who.isEmpty || who.contains('\n') ? null : who;
+/// place in the stored conversation and reads sensibly in other clients.
+String? acpAnyAgentNotice(String text) {
+  if (!text.startsWith(_anyAgentNotice)) return null;
+  final line = text.substring(_anyAgentNotice.length).trim();
+  if (line.isEmpty || line.contains('\n')) return null;
+  if (line == _anyAgentFreshContext) return line;
+  if (line.startsWith(_anyAgentAnswering)) {
+    final who = line.substring(_anyAgentAnswering.length).trim();
+    return who.isEmpty ? null : who;
+  }
+  return _anyAgentNoticeStarts.any(line.startsWith) ? line : null;
 }
 
 final _handoffFinished = RegExp(

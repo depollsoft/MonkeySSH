@@ -585,14 +585,15 @@ AcpTimelineEntry? _mapMessage(
       );
     case d.AcpMessageRole.agent:
       final entryId = acpPresentationEntryId(entry);
-      // An any-agent chat says who answers from here on in a message of
-      // its own, which reads as a byline rather than as something said.
+      // An any-agent chat says who answers from here on, and who handed
+      // off to whom, in a message of its own, which reads as a status line
+      // rather than as something said.
       if (entry.content case [d.AcpTextContent(:final text)]) {
-        if (acpAnyAgentByline(text) case final who?) {
+        if (acpAnyAgentNotice(text) case final notice?) {
           return AcpStatusEntry(
             id: entryId,
             parentToolCallId: entry.parentToolCallId,
-            message: who,
+            message: notice,
           );
         }
       }

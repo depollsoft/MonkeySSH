@@ -421,13 +421,21 @@ void registerPresentationModelsAcpTimelineMapperContentTests() {
       expect(byline.body, isNull);
 
       // An agent that merely quotes the header says something of its own.
-      expect(acpAnyAgentByline('$kAcpHandoffMessageHeader\n\nHello'), isNull);
+      expect(acpAnyAgentNotice('$kAcpHandoffMessageHeader\n\nHello'), isNull);
       expect(
-        acpAnyAgentByline(
+        acpAnyAgentNotice(
           '$kAcpHandoffMessageHeader\n\nNow answering: Codex\n\nand more',
         ),
         isNull,
       );
+      // A handoff, a change of model and a fresh start read as written.
+      for (final line in [
+        'Handed off: Claude · Opus 4.5 → Codex · GPT-6',
+        'Model changed: Claude · Opus 4.5 → Claude · Sonnet 4.5',
+        'New context',
+      ]) {
+        expect(acpAnyAgentNotice('$kAcpHandoffMessageHeader\n\n$line'), line);
+      }
     });
 
     group('a message MonkeyMux wrote about handed-off tasks', () {

@@ -218,18 +218,39 @@ installed and signed in, and **Settings → agents → Agent handoff** turned on
 3. Send a message. A line naming the agent and model appears above the
    answer. The other selectors (effort, mode) are those of that agent.
 4. Pick a model of another agent and ask it about something only the first
-   agent was told. It knows, the line above its answer names it, and the
-   other selectors and the slash commands are now its own. Its first answer
-   takes as long as the agent takes to start.
+   agent was told. It knows, a line above its answer reads **Handed off:**
+   with both agents, and the other selectors and the slash commands are now
+   its own. Its first answer takes as long as the agent takes to start.
 5. Switch back and ask the first agent what the second one said. It knows.
-6. Have one agent change a file and the other read it; both see the same
-   working directory.
-7. Close and reopen the app. The chat shows every turn with its agent line.
-   Close the chat, then reopen it from Recents: the same, and the next
-   answer still knows the conversation.
+   Pick another model of the same agent: the line reads **Model changed:**.
+6. Have one agent run a command and change a file, then ask the other what
+   the first one ran and changed without reading anything. It knows the
+   command, its result and the file. Both see the same working directory.
+7. Close and reopen the app. The chat shows every turn with its status
+   lines. Close the chat, then reopen it from Recents: the same, and the
+   next answer still knows the conversation.
 8. With YOLO mode off, ask for a command. The permission request appears in
    the chat whichever agent asked.
-9. Close the chat. The agents' processes end with it.
+9. Send `/clear`. A **New context** line appears. Ask either agent what was
+   said before: neither knows.
+10. Close the chat. The agents' processes end with it.
+
+### Handing a normal chat to another agent
+
+1. Start a normal native chat with one agent and exchange a message or two.
+2. Open the model selector. Below the agent's own models, **Hand off to**
+   lists the other agents that are set up. It is absent with the setting
+   off, while a turn runs it refuses with a notice, and an agent that cannot
+   load stored sessions offers none.
+3. Pick an agent. A bar reads **handing off to** with its name, then the chat
+   reloads with the same conversation, as an **Any agent** chat whose model
+   selector has a group per agent with the picked agent selected.
+4. Ask about something from before the handoff. The new agent knows, and its
+   answer sits under a **Handed off:** line.
+5. Pick the first agent's model again and ask what the other one said. It
+   knows, and still remembers its own earlier turns.
+6. A chat nobody has written in yet hands off too: the any-agent chat opens
+   empty on the picked agent.
 
 ## Audio
 
