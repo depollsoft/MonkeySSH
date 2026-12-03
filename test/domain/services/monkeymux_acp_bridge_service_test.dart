@@ -9,6 +9,7 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
+import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
@@ -1434,6 +1435,46 @@ touch "$HOME/installed"
     expect(commands.first, contains("'/home/demo/project with spaces'"));
   });
 
+  test('parses optional sessionTitle from bridge metadata', () async {
+    final emojiTitle = List.filled(130, '😀').join();
+    final client = MockSshClient();
+    when(() => client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((_) async {
+          final channel = _TestChannel();
+          scheduleMicrotask(() async {
+            channel.addText(
+              _frame({
+                'version': 1,
+                'type': 'list',
+                'bridges': [
+                  {
+                    ..._metadata(),
+                    'providerId': 'any-agent',
+                    'provider': 'Any agent',
+                    'sessionTitle': 'Fix UI Alignment And Reconnect State',
+                  },
+                  {
+                    ..._metadata(id: 'abcdef0123456789abcdef0123456789'),
+                    'sessionTitle': '   ',
+                  },
+                  {
+                    ..._metadata(id: '11111111111111111111111111111111'),
+                    'sessionTitle': emojiTitle,
+                  },
+                ],
+              }),
+            );
+            await channel.remoteClose();
+          });
+          return channel.session;
+        });
+    final bridges = await _bridgeService().list(_sshSession(client));
+    expect(bridges, hasLength(3));
+    expect(bridges[0].sessionTitle, 'Fix UI Alignment And Reconnect State');
+    expect(bridges[1].sessionTitle, isNull);
+    expect(bridges[2].sessionTitle, emojiTitle);
+  });
+
   test('reads request kinds only from bridges that track them', () async {
     final client = MockSshClient();
     Map<String, Object?> bridge(String id, Map<String, Object?> extra) => {
@@ -1737,6 +1778,81 @@ touch "$HOME/installed"
           .any((message) => message['type'] == 'ack'),
     );
     expect(channel.writes.map(_decodeFrame), contains(containsPair('ack', 1)));
+  });
+
+  test('carries the handoff messages of a bridge that hands off', () async {
+    late _TestChannel channel;
+    Map<String, Object?> output(String method, Map<String, Object?> params) => {
+      'version': 1,
+      'type': 'output',
+      'bridgeId': _bridgeId,
+      'data': {'jsonrpc': '2.0', 'method': method, 'params': params},
+    };
+    channel = _TestChannel(
+      onWrite: (value) {
+        final message = jsonDecode(value) as Map<String, dynamic>;
+        if (message['type'] != 'hello') return;
+        channel
+          ..addText(
+            _frame({
+              'version': 1,
+              'type': 'hello',
+              'bridgeId': _bridgeId,
+              'clientId': _otherBridgeId,
+              'canSend': true,
+              'capabilities': ['writer_lease', kAcpAgentHandoffCapability],
+              'bridge': _metadata(),
+            }),
+          )
+          // The bridge sends it outside the replay sequence.
+          ..addText(
+            _frame(
+              output(kAcpHostPromptMethod, {
+                'sessionId': 'session-1',
+                'prompt': [
+                  {'type': 'text', 'text': 'Codex finished task t1.'},
+                ],
+              }),
+            ),
+          );
+      },
+    );
+    final sshClient = MockSshClient();
+    when(() => sshClient.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((_) async => channel.session);
+    final transport = _bridgeService().connect(
+      sessionProvider: () async => _sshSession(sshClient),
+      bridgeId: _bridgeId,
+      providerId: 'copilot',
+    );
+    expect(transport.supportsAgentHandoff, isFalse);
+    final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+    addTearDown(client.close);
+    final prompt = await client.hostPrompts.first;
+    expect(transport.supportsAgentHandoff, isTrue);
+    expect(prompt.sessionId, 'session-1');
+    expect(prompt.text, 'Codex finished task t1.');
+    await client.configureHandoff(
+      const AcpHandoffConfig(enabled: true)
+          .toJson(initialize: AcpClient.initializeParams()),
+    );
+    final inputs = channel.writes
+        .map(_decodeFrame)
+        .where((message) => message['type'] == 'input')
+        .map((message) => message['data'])
+        .toList();
+    expect(inputs, [
+      {
+        'jsonrpc': '2.0',
+        'method': kAcpHandoffConfigureMethod,
+        'params': {
+          'enabled': true,
+          'autoApprove': false,
+          'initialize': containsPair('protocolVersion', 1),
+          'agents': isEmpty,
+        },
+      },
+    ]);
   });
 
   test('replacement transport resumes from the supplied bridge ACK', () async {

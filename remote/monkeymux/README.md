@@ -179,6 +179,201 @@ pipes on every platform—never a POSIX PTY or Windows ConPTY.
 (elicitation) requests and completed prompt turns, plus how many permission and
 input requests are pending right now. Push notifications use them; see below.
 
+### Agent handoff
+
+An agent in one native chat can give a task to another agent on the same
+machine, and MonkeyMux carries the handoff out without a client attached. A
+bridge started by `start_acp_bridge` advertises `agent_handoff` in its hello;
+a bridge started by `monkeymux acp start` and the bridge of an agent that was
+itself handed a task do not.
+
+A client that wants its session's agent to have the tools adds this entry to
+the `mcpServers` of `session/new`, `session/load`, `session/resume` or
+`session/fork`:
+
+```json
+{"name":"monkeyssh","command":"monkeymux:agent-handoff","args":["SCOPE"],"env":[]}
+```
+
+`SCOPE` is 8 to 64 characters of `A-Z a-z 0-9 _ -` that the client picks to
+tell its sessions apart. The bridge replaces the entry with
+`monkeymux mcp-handoff --socket BRIDGE_SOCKET --scope SCOPE`, a stdio MCP
+server, before the request reaches the provider; an entry it cannot honor is
+removed, so the marker itself is never run. The server offers `list_agents`,
+`delegate_task`, `task_status`, `task_send` and `task_cancel`, and passes each
+call to the bridge, which remembers the session and working directory the
+scope was set up with.
+
+The client says how agents are started, since it knows which are set up and
+with which flags. It sends this `input` notification whenever that changes,
+and again after every attach (a request is answered `{"accepted":bool}`):
+
+```json
+{"jsonrpc":"2.0","method":"monkeyssh/handoff/configure","params":{
+  "enabled":true,"autoApprove":false,
+  "initialize":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{}},
+  "agents":[{"id":"codex","label":"Codex","aliases":["codex-cli"],
+             "providerId":"builtin:codex-acp","command":"exec codex-acp"},
+            {"id":"antigravity","label":"Antigravity","providerId":"builtin:antigravity-acp",
+             "problem":"Antigravity is not set up for native chat."}]}}
+```
+
+`initialize` holds the params of the ACP `initialize` request the bridge sends
+an agent it starts, which should leave out what only an attached client can
+serve (`fs`, `terminal`). A call made before the first configure waits 10
+seconds for it.
+
+For `delegate_task` the bridge starts the agent's `command` behind a second
+bridge of the same server, with no window, in the calling session's working
+directory. It then sends that bridge `initialize`, `session/new` and the task
+as a `session/prompt` itself.
+
+Clients see the other agent as a subagent of the calling session, in the ACP
+frames an agent uses for subagents it runs itself, so a client that shows
+subagents needs nothing else:
+
+- `subagent_update` on the calling session names it: `title` is the agent's
+  label, `description` the task's title, `capabilities` is `{"cancel":{}}`
+  and `state` is `running`, `requires_action` or `idle` (with `stopReason`
+  `end_turn` or `cancelled`). Its `sessionId` is `handoff-BRIDGE-TASK`, which
+  the bridge makes up, so the subagent shows from the moment the task is
+  handed off, before its agent has started.
+- The task is published as a `user_message_chunk` of that session, followed
+  by what the agent streams (messages, thoughts, tool calls, plans, its own
+  subagents). Its session state (modes, models, commands, usage) is left out.
+- A `session/request_permission` or `elicitation/create` of the agent is
+  published under the id `monkeymux-relay-N`, and the client's answer is
+  carried back to it. A request it withdraws is withdrawn with
+  `$/cancel_request`. The calling bridge's status counts these requests, so
+  the push notification for a pending request fires for the calling chat.
+- A client's `session/cancel` for the subagent's session stops the task. Any
+  other request addressed to it is answered with an error; nothing addressed
+  to it reaches the calling agent's provider.
+- A history load of the calling session cannot bring another agent's work
+  back, since the calling agent's provider never saw it. The bridge publishes
+  what its transcript holds of each such subagent into the load: after the
+  tool call that started the task when the load replays one, and before the
+  load's response otherwise. Its state follows once the load is over.
+
+While a task runs or its result is still on its way, the calling session
+counts as working: `activeSubagentCount` is at least 1 and the finished-turn
+notification waits, as it does for an agent's own subagents.
+
+Rules the bridge applies:
+
+- **Permissions.** With `autoApprove` the bridge answers
+  `session/request_permission` with the request's `allow_once` option, for the
+  handed-off agent and for the calling chat, as the client does for such a
+  session while it is attached. Without it every request waits for the user in
+  the calling chat. A handed-off agent never gets more than the chat that
+  started it, and the calling agent cannot approve anything: `task_status`
+  only reports that the task waits for the user, and a waiting call returns
+  early.
+- **Results.** A task's result is its agent's last message. A call that waits
+  (`wait_seconds`, at most 40) returns it. Otherwise the bridge sends it to the
+  calling agent as a new prompt once that session has no turn or setup in
+  flight (and, with a client attached, has had none for 750 ms, so the
+  client's own queued prompt goes first). Results that end meanwhile share one
+  prompt, and one already read through `task_status` is not sent again. The
+  prompt starts with the line
+  `[MonkeySSH: this message is from MonkeySSH, not the user.]`, which is how a
+  client tells it from what the user wrote when it comes back in the agent's
+  history.
+- **Stop.** A client's `session/cancel` for the calling session also cancels
+  its running tasks and drops the results it was owed; they stay readable
+  through `task_status`. Cancelling one subagent ends its task, and the
+  calling agent is told.
+- **Limits.** One level: a handed-off agent gets no handoff tools. Four
+  running tasks per session. A bridge keeps at most four handed-off agents
+  alive, working or kept for a follow-up (`task_send`); the one that has waited
+  longest makes room, and one that finished is stopped after 30 minutes. Tasks
+  live in the calling chat's bridge, and their agents stop with it.
+
+The bridge tells attached clients about a prompt it sent, outside the replay
+sequence, so they can treat the turn as running until the bridge status
+reports none in flight:
+
+```json
+{"jsonrpc":"2.0","method":"monkeyssh/host/prompt","params":{"sessionId":"...","prompt":[{"type":"text","text":"..."}]}}
+```
+
+### Any-agent chat
+
+A bridge started with provider id `builtin:any-agent` runs `monkeymux acp-any`
+as its provider, whatever command the client sent. That process is an ACP
+agent to the bridge and an ACP client to the real agents, so one chat can be
+answered by any of them, turn by turn. It starts the agents named in the
+client's `monkeyssh/handoff/configure` message, which the bridge passes on as
+`_monkeymux/any_agent/configure`; `session/new` waits up to 45 seconds for it.
+
+- **Models.** Clients see one select option, `any_agent_model` (category
+  `model`), with a group per agent and values `AGENT_ID/MODEL_ID`. An agent's
+  own model option, or its older `models` list, becomes its group. The other
+  options shown are those of the selected agent, and are replaced with a
+  `config_option_update` when the selection moves to another agent; older
+  session modes are shown as a select option `any_agent_mode`. Setting
+  `any_agent_model` answers at once and starts the agent, or changes its
+  model, behind the answer.
+- **Starting agents.** A new chat starts the agent picked last (stored with
+  each agent's model list in `~/.monkeyssh/state/any-agent/models.json`, or
+  under `$XDG_STATE_HOME/monkeyssh/any-agent`). Agents whose models are not
+  stored, or were stored more than a week ago, are started once to list
+  them, two at a time, and stopped two minutes later if unused. An agent
+  the user switched away from stops after 30 minutes without a turn; the
+  selected one stays. An agent that fails to start is listed as "Not
+  available" with the reason, and a prompt for it returns that reason. All
+  agents run in the provider's process group and stop with the bridge.
+- **Turns.** A prompt goes to the agent selected when it arrives and waits
+  for another agent's running turn. A prompt that opens with a slash command
+  is sent as it is.
+- **Context.** An agent that has not seen all of the conversation gets a note
+  ahead of the user's blocks with what it missed: the messages, the commands
+  other agents ran (`execute` tool calls, with status and up to 4 KB of
+  output), the files they changed (`edit`, `delete` and `move` calls) and
+  their latest plan. Each item is numbered and is either whole or left out.
+  The budget is 64 KB, less when the agent's last `usage_update` leaves less
+  room: its context size minus what is used, the prompt and a quarter kept
+  for the work, counting a byte per token. The user's last message, the last
+  answer and the user's first message are taken first, then the newest of the
+  rest. When items are left out the note lists their numbers and names a
+  file, `SESSION.transcript.md` next to the stored session, that holds every
+  item under a `## #N` heading for the agent to read. An agent that refuses
+  a prompt without writing anything is sent the note again with the next
+  one.
+- **Status lines.** The router adds lines to the conversation as an
+  `agent_message_chunk` with its own `messageId`, whose text is
+  `[MonkeySSH: this message is from MonkeySSH, not the user.]`, a blank line
+  and one of `Now answering: AGENT · MODEL` (the first answer),
+  `Handed off: AGENT · MODEL → AGENT · MODEL`,
+  `Model changed: AGENT · MODEL → AGENT · MODEL` or `New context`. MonkeySSH
+  shows them as status lines.
+- **Fresh start.** `/clear`, `/new` and `/reset` make that point the start of
+  the conversation for every agent: nothing before it is told to an agent
+  again. An agent that has the command runs it itself; for one that has
+  not, the router advertises `/clear` and starts the agent in a new session.
+  The other agents that took part are stopped and start in new sessions.
+- **Requests.** An agent's requests (`session/request_permission`,
+  `elicitation/create`, file and terminal calls) reach the client under ids
+  `monkeymux-any-route-N` with the chat's session id, and the answers go back
+  to the agent that asked. An agent's echo of a prompt is dropped.
+- **History.** No agent holds the whole conversation, so the router stores
+  every conversation update it sent, one file per session, next to
+  `models.json`. `session/load` replays that file, for a running chat and for
+  one resumed on a new bridge. The session's metadata also records each
+  agent's own session id and how much of the conversation it was told. An
+  agent that is started again, after a resume or after it was stopped for
+  being idle, goes on in that session with `session/resume`, or with
+  `session/load` (whose replay is dropped), and is told only what came
+  since. One that can do neither, or fails to, starts a new session and is
+  told the conversation in its first note.
+- **Taking over a chat.** `session/load` with an id of the form
+  `AGENT_ID~SESSION_ID` that is not stored opens a chat on a conversation
+  that agent had on its own: the agent loads `SESSION_ID`, what it replays
+  becomes the chat's stored conversation, and the chat keeps the id it was
+  asked for by. The agent needs `loadSession`; if it has not, or the load
+  fails, the request fails and nothing is stored. MonkeySSH uses this to hand
+  a normal native chat to another agent.
+
 ### Push notifications
 
 When the app opts in, it registers each device with the `push_register`

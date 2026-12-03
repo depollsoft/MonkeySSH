@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
@@ -11,6 +12,7 @@ import '../models/acp_background_work.dart';
 import '../models/acp_client_capabilities.dart' as cap;
 import '../models/acp_content.dart';
 import '../models/acp_elicitation.dart';
+import '../models/acp_handoff.dart';
 import '../models/acp_initial_config_options.dart';
 import '../models/acp_json.dart';
 import '../models/acp_mcp_server.dart';
@@ -346,6 +348,19 @@ class AcpSessionManager {
   /// Whether a launch has checked the concurrency limit but not yet tracked
   /// its session, so a bridge it started may not belong to a session yet.
   bool get hasPendingLaunches => _reservedSlots.isNotEmpty;
+
+  /// Says how agents are started for the sessions whose agents can hand
+  /// tasks to them. While it is `null`, or does not offer handoff, no session
+  /// is given the handoff tools.
+  AcpHandoffHost? handoffHost;
+
+  /// Sends every attached session's bridge the current handoff
+  /// configuration, after [handoffHost] started or stopped offering handoff.
+  void refreshHandoffConfig() {
+    for (final controller in _controllers.values.toList(growable: false)) {
+      unawaited(controller._configureHandoff());
+    }
+  }
 
   /// Canonical values of every currently live session.
   Set<String> get liveSessionKeyValues => _state.liveSessionKeyValues;
@@ -713,9 +728,7 @@ class AcpSessionManager {
     // Attaching to a custom agent's running bridge starts no process, so it
     // needs no approval: an edited or deleted definition must not strand its
     // live sessions. The launch error applies only if a process must start.
-    final isBuiltin = acpBuiltinProviders.any(
-      (provider) => provider.id == providerId,
-    );
+    final isBuiltin = isAcpAppDefinedProviderId(providerId);
     if (launch is _LaunchError &&
         (isBuiltin || launchCommandOverride != null)) {
       return AcpSessionLaunchFailed(key, launch.error);
@@ -1652,7 +1665,7 @@ class AcpSessionManager {
       label: controller._providerLabel,
       argv: controller._launchArgv,
     );
-    if (!acpBuiltinProviders.any((p) => p.id == key.providerId)) {
+    if (!isAcpAppDefinedProviderId(key.providerId)) {
       // A custom agent restarts only with the name and command approved
       // now; if its definition changed or went away, it is just marked
       // signed in.
@@ -2810,9 +2823,7 @@ class AcpSessionManager {
       }
       // A custom agent starts again only with the command its definition
       // approves now, from a folder it allows, as a new launch would.
-      final builtin = acpBuiltinProviders.any(
-        (provider) => provider.id == launch.providerId,
-      );
+      final builtin = isAcpAppDefinedProviderId(launch.providerId);
       _setupFailures
         ..remove(value)
         ..[value] = _FailedSetup(
@@ -3385,6 +3396,13 @@ class AcpSessionManager {
     String providerId, {
     AcpLaunchCommand? launchCommandOverride,
   }) async {
+    if (providerId == kAcpAnyAgentProviderId) {
+      return _ResolvedLaunch(
+        providerId: providerId,
+        label: kAcpAnyAgentLabel,
+        argv: acpAnyAgentLaunchCommand.argv,
+      );
+    }
     final builtin = acpBuiltinProviders.firstWhereOrNull(
       (provider) => provider.id == providerId,
     );
@@ -3867,6 +3885,7 @@ class _BridgeAttachment {
       _session.transportErrors;
   AcpInitializeResult? get initialization => _initialization;
   bool get skippedHistoricalReplay => _session.skippedHistoricalReplay;
+  bool get supportsAgentHandoff => _session.supportsAgentHandoff;
   int get lastDeliveredSequence => _session.lastDeliveredSequence;
   Future<void> waitForReplay() => _session.waitForReplay();
   Future<MonkeyMuxAcpBridgeMetadata> readStatus() => _session.readStatus();
@@ -4150,6 +4169,7 @@ class _SessionController {
   var _promptActive = false;
   _QueuedAcpPrompt? _activePrompt;
   var _detachedTurnInFlight = false;
+  var _detachedTurnRefreshesSetup = true;
   Timer? _detachedTurnStatusTimer;
   Timer? _recentPersistTimer;
   var _detachedTurnMonitorGeneration = 0;
@@ -4159,6 +4179,8 @@ class _SessionController {
 
   StreamSubscription<AcpSessionNotification>? _updatesSub;
   StreamSubscription<McpUiToolEvent>? _mcpUiToolEventsSub;
+  StreamSubscription<AcpHostPrompt>? _hostPromptsSub;
+  var _handoffConfigGeneration = 0;
   StreamSubscription<List<cap.AcpPendingClientRequest>>? _capabilityRequestsSub;
   StreamSubscription<MonkeyMuxAcpTransportState>? _transportSub;
   StreamSubscription<MonkeyMuxAcpBridgeException>? _transportErrorSub;
@@ -4327,7 +4349,98 @@ class _SessionController {
       );
     }
     _applyWorkspaceNotice(setup.notice);
-    return setup;
+    return _offersHandoff
+        ? setup.withMcpServer(acpHandoffMcpServerEntry(_handoffScope))
+        : setup;
+  }
+
+  /// Names this session to the bridge's handoff server, so the bridge can
+  /// tell which session's agent made a call.
+  late final String _handoffScope = _newHandoffScope();
+  static final _handoffScopeRandom = Random.secure();
+
+  static String _newHandoffScope() => [
+    for (var index = 0; index < 16; index++)
+      _handoffScopeRandom.nextInt(256).toRadixString(16).padLeft(2, '0'),
+  ].join();
+
+  /// Whether this session's agent is given the handoff tools at setup. The
+  /// bridge of a chat that was itself handed a task does not offer them.
+  bool get _offersHandoff =>
+      attachment.supportsAgentHandoff &&
+      (_manager.handoffHost?.offersHandoff ?? false);
+
+  /// Tells the bridge how to start other agents, so it can carry out this
+  /// session's handoffs while the app is away. Working that out asks the host
+  /// what is installed, so it runs beside session setup, never ahead of it.
+  Future<void> _configureHandoff() async {
+    final host = _manager.handoffHost;
+    if (host == null || _disposed || !attachment.supportsAgentHandoff) return;
+    final generation = ++_handoffConfigGeneration;
+    final autoApprove = _autoApprovePermissions;
+    final config = host.offersHandoff
+        ? await host.configFor(_key.hostId, autoApprove: autoApprove)
+        : AcpHandoffConfig.disabled;
+    if (_disposed ||
+        generation != _handoffConfigGeneration ||
+        !_holdsAttachment) {
+      return;
+    }
+    try {
+      await attachment.client.configureHandoff(
+        config.toJson(
+          sessionId: _key.acpSessionId.isEmpty ? null : _key.acpSessionId,
+          initialize: AcpClient.initializeParams(
+            capabilities:
+                attachment.capabilityService?.unattendedCapabilities ??
+                AcpClient.defaultCapabilities,
+          ),
+        ),
+      );
+      _diagnostics.info(
+        'acp.handoff',
+        'configured',
+        fields: {
+          'enabled': config.enabled,
+          'agentCount': config.agents.length,
+          'autoApprove': config.autoApprove,
+        },
+      );
+    } on Object catch (error) {
+      _diagnostics.warning(
+        'acp.handoff',
+        'configure_failed',
+        fields: {'errorType': error.runtimeType},
+      );
+    }
+  }
+
+  /// The bridge sent this session a prompt itself. Show it, and treat the
+  /// agent as working until the bridge reports no turn in flight: this client
+  /// did not send the request, so no response for it arrives here.
+  void _onHostPrompt(AcpHostPrompt prompt) {
+    if (_disposed ||
+        prompt.sessionId != _key.acpSessionId ||
+        _historyReplayPublicationHeld) {
+      return;
+    }
+    _applyReceivedSessionUpdates();
+    _timelineBuilder.appendLocalUserPrompt([AcpTextContent(prompt.text)]);
+    final ownTurnRunning = _promptActive;
+    _update(
+      (s) => s.copyWith(
+        promptStatus: AcpPromptStatus.streaming,
+        clearLastStopReason: true,
+        lastActivityAt: _clock(),
+        timeline: _timelineBuilder.snapshot(),
+        promptSuggestions: const <AcpPromptSuggestion>[],
+      ),
+    );
+    // The bridge waits for this session to be idle, so its prompt and one
+    // of this client's cross only if both were sent at the same moment.
+    // That turn's own response then ends the wait.
+    if (ownTurnRunning) return;
+    _startDetachedTurnMonitor(refreshSetup: false);
   }
 
   void _applyWorkspaceNotice(String? notice) {
@@ -4451,6 +4564,7 @@ class _SessionController {
       if (holdHistoryReplay) _historyReplayPublicationHeld = false;
       throw _LaunchException(_key, _mapClientError(error));
     }
+    unawaited(_configureHandoff());
 
     _diagnostics.info(
       'acp.session',
@@ -5394,6 +5508,8 @@ class _SessionController {
         .where((notification) => _ownsSession(notification.sessionId))
         .listen(_onSessionUpdate);
     _mcpUiToolEventsSub = attachment.mcpUiToolEvents.listen(_onMcpUiToolEvent);
+    _hostPromptsSub?.cancel();
+    _hostPromptsSub = attachment.client.hostPrompts.listen(_onHostPrompt);
   }
 
   void _onMcpUiToolEvent(McpUiToolEvent event) {
@@ -6674,6 +6790,8 @@ class _SessionController {
   Future<void> setAutoApprovePermissions({required bool enabled}) async {
     if (_autoApprovePermissions == enabled) return;
     _autoApprovePermissions = enabled;
+    // A handed-off chat approves on its own only when this one does.
+    unawaited(_configureHandoff());
     // A new session still being set up gets the choice once it is named.
     if (_key.acpSessionId.isNotEmpty) {
       attachment.capabilityService?.setSessionAutoApprovePermissions(
@@ -6889,6 +7007,7 @@ class _SessionController {
       acpSessionId,
       enabled: _autoApprovePermissions,
     );
+    unawaited(_configureHandoff());
     _syncAllowedRoots();
     _applySetupResult(setupResult);
     _subscribeTransport();
@@ -7053,6 +7172,7 @@ class _SessionController {
       _subscribeSessionNotifications();
       final init = await attachment.ensureInitialized();
       _update((s) => s.copyWith(initialization: init));
+      unawaited(_configureHandoff());
       unawaited(attachment.authStatus.refresh());
       _syncAllowedRoots();
       _subscribeCapabilityRequests();
@@ -7126,9 +7246,13 @@ class _SessionController {
     }
   }
 
-  void _startDetachedTurnMonitor() {
+  /// Waits for a turn this client did not start to end. With [refreshSetup]
+  /// the session's setup is read again afterwards, for a turn that ran while
+  /// this client was not attached to see it.
+  void _startDetachedTurnMonitor({bool refreshSetup = true}) {
     _stopDetachedTurnMonitor();
     _detachedTurnInFlight = true;
+    _detachedTurnRefreshesSetup = refreshSetup;
     final generation = _detachedTurnMonitorGeneration;
     _scheduleDetachedTurnStatusPoll(generation);
   }
@@ -7161,7 +7285,7 @@ class _SessionController {
         return;
       }
       final init = attachment.initialization;
-      if (init != null) {
+      if (init != null && _detachedTurnRefreshesSetup) {
         try {
           await _establishSession(_key.acpSessionId, init);
         } on Object catch (error) {
@@ -7439,6 +7563,8 @@ class _SessionController {
   Future<void> _cancelSubscriptions() async {
     await _updatesSub?.cancel();
     await _mcpUiToolEventsSub?.cancel();
+    await _hostPromptsSub?.cancel();
+    _hostPromptsSub = null;
     final updatePump = _sessionUpdatePumpFuture;
     if (updatePump != null) await updatePump;
     _pendingSessionUpdates.clear();

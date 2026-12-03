@@ -11,6 +11,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/acp_authentication.dart';
+import '../models/acp_handoff.dart';
 import '../models/acp_json.dart';
 import '../models/acp_provider.dart';
 import '../models/acp_timeline.dart';
@@ -1256,6 +1257,10 @@ final class MonkeyMuxAcpTransport
   /// Whether the first handshake deliberately skipped superseded replay.
   bool didSkipHistoricalReplay() => _skippedHistoricalReplay;
 
+  /// Whether the bridge's last hello advertised the agent handoff tools.
+  bool get supportsAgentHandoff => _supportsAgentHandoff;
+  var _supportsAgentHandoff = false;
+
   /// Waits for a status response queued after the attachment's buffered replay.
   /// This also works when overflow omitted the advertised final sequence.
   Future<void> waitForReplay({Duration timeout = const Duration(seconds: 60)}) {
@@ -2237,6 +2242,10 @@ final class MonkeyMuxAcpTransport
       return;
     }
     final leaseAware = _advertisesWriterLease(message['capabilities']);
+    final capabilities = message['capabilities'];
+    _supportsAgentHandoff =
+        capabilities is List &&
+        capabilities.contains(kAcpAgentHandoffCapability);
     _settleDroppedChannel(
       _readNonNegativeInt(message['previousAcceptedInputs']),
     );
@@ -3448,6 +3457,7 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
   final provider = map['provider'];
   final providerId = _readOptionalMetadataString(map['providerId'], 128);
   final sessionId = _readOptionalMetadataString(map['sessionId'], 4096);
+  final sessionTitle = _readOptionalSessionTitle(map['sessionTitle']);
   final cwd = _readOptionalMetadataString(map['cwd'], 4096);
   final commandHash = map['commandHash'];
   final stateValue = map['state'];
@@ -3494,6 +3504,7 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     id: id,
     providerId: providerId,
     sessionId: sessionId,
+    sessionTitle: sessionTitle,
     cwd: cwd,
     pendingPermissionCount: reportsKinds ? pendingPermissions : null,
     pendingInputCount: reportsKinds ? pendingInputs : null,
@@ -3581,6 +3592,21 @@ String? _readOptionalWindowId(Object? value) {
     );
   }
   return value;
+}
+
+String? _readOptionalSessionTitle(Object? value) {
+  if (value is! String || value.contains('\u0000')) {
+    return null;
+  }
+  final trimmed = value.trim();
+  if (trimmed.isEmpty) {
+    return null;
+  }
+  final runes = trimmed.runes;
+  if (runes.length <= 256) {
+    return trimmed;
+  }
+  return String.fromCharCodes(runes.take(256)).trimRight();
 }
 
 String? _readOptionalMetadataString(Object? value, int maxLength) {

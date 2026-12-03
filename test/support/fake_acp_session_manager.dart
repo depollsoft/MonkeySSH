@@ -250,6 +250,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
 
   final List<(String, Object)> configOptionSets = <(String, Object)>[];
 
+  /// When set, [setConfigOption] throws this error.
+  Exception? setConfigOptionError;
+
   /// Prompts sent with [prompt], in call order.
   final List<List<AcpContentBlock>> sentPrompts = <List<AcpContentBlock>>[];
 
@@ -583,6 +586,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     required Object value,
   }) async {
     configOptionSets.add((configId, value));
+    if (setConfigOptionError case final error?) throw error;
   }
 
   @override

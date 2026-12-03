@@ -154,11 +154,18 @@ class AcpLifecycleService {
   /// Detaches every live ACP session whose host no longer has an active SSH
   /// session, isolating each host's cleanup from every other host's.
   Future<void> handleSshConnectivityChanged() async {
-    final live = _sessionManager.state.sessions
-        .where((session) => session.isLive)
+    final affected = _sessionManager.state.sessions
+        .where(
+          (session) =>
+              session.isLive ||
+              (session.status == AcpConnectionStatus.failed &&
+                  _sessionManager.setupFailure(session.key) == null &&
+                  (session.error?.kind == AcpSessionErrorKind.transport ||
+                      session.error?.kind == AcpSessionErrorKind.timeout)),
+        )
         .toList(growable: false);
     await Future.wait([
-      for (final session in live)
+      for (final session in affected)
         if (!_hasActiveSshSession(session.key.hostId))
           _detachSafely(session.key, reason: AcpDetachReason.connectionLost),
     ]);

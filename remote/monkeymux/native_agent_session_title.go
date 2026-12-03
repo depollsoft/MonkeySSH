@@ -38,41 +38,54 @@ type nativeAgentSessionTitle struct {
 // nativeAgentTitleState is which session a native window's bridge hosts,
 // where that session's files are, and the incremental reads of them.
 type nativeAgentTitleState struct {
-	bridgeID  string
-	tool      string
-	sessionID string
-	checkedAt time.Time
-	claude    claudeSessionTitleScan
-	codex     codexSessionTitleScan
-	copilot   copilotWorkspaceTitle
+	bridgeID     string
+	tool         string
+	sessionID    string
+	anySessionID string
+	sessionTitle string
+	checkedAt    time.Time
+	claude       claudeSessionTitleScan
+	codex        codexSessionTitleScan
+	copilot      copilotWorkspaceTitle
 	// antigravity is keyed on its own session id, so a terminal window can
 	// reuse it for the conversation its agy process is bound to.
 	antigravity antigravityConversationTitle
 }
 
 // title returns the label of the session hosted by a native window's bridge,
-// or "" when the agent has no file-backed title or the file is not written yet.
-// An agent's descriptor carries a nativeTitle reader when its ACP adapter
-// hosts the CLI's own session id, which is how the client resumes a CLI
-// session natively, so the bridge's session id names the same file the
-// terminal window probe reads. Pi has its own reader (see piSessionTitle).
+// or "" when neither the bridge nor the agent's session store has a title yet.
+// Any ACP bridge (built-in or custom) can report the title it saw in
+// session_info_update or session/set_title; built-in agents whose ACP adapter
+// hosts the CLI's own session id (and builtin:any-agent, whose router persists
+// session metadata in its own store) also fall back to reading that store.
+// Pi has its own reader (see piSessionTitle).
 func (lookup *nativeAgentSessionTitle) title(tool, bridgeID string, now time.Time) string {
-	nativeTitle := agentRegistry[tool].nativeTitle
-	if nativeTitle == nil || !validAcpBridgeID(bridgeID) {
+	if !validAcpBridgeID(bridgeID) {
 		return ""
 	}
+	nativeTitle := agentRegistry[tool].nativeTitle
 	lookup.mu.Lock()
 	defer lookup.mu.Unlock()
 	state := &lookup.state
 	if state.bridgeID != bridgeID || state.tool != tool {
 		*state = nativeAgentTitleState{bridgeID: bridgeID, tool: tool}
 	}
-	if state.sessionID == "" || now.Sub(state.checkedAt) >= nativeAgentSessionLookupInterval {
-		// A bridge can load another session, and an agent may write a new
-		// session's file only after its first prompt, so both are rechecked.
+	if state.checkedAt.IsZero() ||
+		(state.sessionID == "" && state.anySessionID == "" && state.sessionTitle == "") ||
+		now.Sub(state.checkedAt) >= nativeAgentSessionLookupInterval {
+		// A bridge can load another session, rename the current one, and an
+		// agent may write a new session's file only after its first prompt,
+		// so both are rechecked.
 		state.checkedAt = now
 		if info, err := acpBridgeStatusForMetadata(bridgeID); err == nil {
-			sessionID := strings.TrimSpace(info.SessionID)
+			state.sessionTitle = summarizePiSessionTitle(info.SessionTitle)
+			rawSessionID := strings.TrimSpace(info.SessionID)
+			if tool == anyAgentProviderID {
+				state.anySessionID = rawSessionID
+			} else {
+				state.anySessionID = ""
+			}
+			sessionID := rawSessionID
 			if !safePiSessionIDPattern.MatchString(sessionID) {
 				sessionID = ""
 			}
@@ -85,7 +98,13 @@ func (lookup *nativeAgentSessionTitle) title(tool, bridgeID string, now time.Tim
 			}
 		}
 	}
-	if state.sessionID == "" {
+	if state.sessionTitle != "" {
+		return state.sessionTitle
+	}
+	if tool == anyAgentProviderID && state.anySessionID != "" {
+		return anyAgentSessionTitle(state.anySessionID)
+	}
+	if nativeTitle == nil || state.sessionID == "" {
 		return ""
 	}
 	home, err := os.UserHomeDir()
@@ -93,6 +112,21 @@ func (lookup *nativeAgentSessionTitle) title(tool, bridgeID string, now time.Tim
 		return ""
 	}
 	return nativeTitle(state, home, state.sessionID, now)
+}
+
+// anyAgentSessionTitle reads the persisted title of a builtin:any-agent chat
+// from the router's state store when the bridge has not seen a live
+// session_info_update yet.
+func anyAgentSessionTitle(sessionID string) string {
+	dir, err := defaultAnyStoreDir()
+	if err != nil {
+		return ""
+	}
+	meta, ok := (&anyStore{dir: dir}).loadMeta(sessionID)
+	if !ok {
+		return ""
+	}
+	return summarizePiSessionTitle(meta.Title)
 }
 
 func codexHomeDirectory(home string) string {

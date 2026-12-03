@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
@@ -35,10 +37,22 @@ class AcpStatusEntryView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    const iconSize = 16.0;
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final visual = _visual(scheme);
     final detail = entry.detail;
+    final messageStyle = theme.textTheme.bodySmall?.copyWith(
+      color: visual.color,
+      fontWeight: FontWeight.w600,
+      height: 4 / 3,
+    );
+    final fontSize = messageStyle?.fontSize ?? 12;
+    final lineHeight =
+        MediaQuery.textScalerOf(context).scale(fontSize) *
+        (messageStyle?.height ?? 4 / 3);
+    final iconBoxHeight = math.max(iconSize, lineHeight);
+    final textTopInset = math.max<double>(0, (iconSize - lineHeight) / 2);
 
     return Semantics(
       container: true,
@@ -46,31 +60,30 @@ class AcpStatusEntryView extends StatelessWidget {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Padding(
-            padding: const EdgeInsets.only(top: 2),
-            child: Icon(visual.icon, size: 16, color: visual.color),
+          SizedBox(
+            height: iconBoxHeight,
+            child: Center(
+              child: Icon(visual.icon, size: iconSize, color: visual.color),
+            ),
           ),
           const SizedBox(width: FluttyTheme.spacingSm),
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  entry.message,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: visual.color,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                if (detail != null && detail.isNotEmpty)
-                  Text(
-                    detail,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: scheme.onSurfaceVariant,
+            child: Padding(
+              padding: EdgeInsets.only(top: textTopInset),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(entry.message, style: messageStyle),
+                  if (detail != null && detail.isNotEmpty)
+                    Text(
+                      detail,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
                     ),
-                  ),
-              ],
+                ],
+              ),
             ),
           ),
         ],

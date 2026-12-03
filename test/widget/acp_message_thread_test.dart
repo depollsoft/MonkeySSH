@@ -3275,4 +3275,72 @@ void main() {
     expect(find.byType(AcpToolCallGroupView), findsNothing);
     expect(find.textContaining('2 reads', findRichText: true), findsNothing);
   });
+
+  testWidgets('status entry aligns its icon with the first line of text', (
+    tester,
+  ) async {
+    Future<void> expectAligned({
+      required AcpStatusEntry entry,
+      double textScale = 1.0,
+      double width = 600,
+      int expectedLines = 1,
+    }) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: FluttyTheme.dark,
+          home: MediaQuery(
+            data: MediaQueryData(textScaler: TextScaler.linear(textScale)),
+            child: Scaffold(
+              body: SizedBox(
+                width: width,
+                child: AcpStatusEntryView(entry: entry),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      final iconRect = tester.getRect(find.byIcon(Icons.info_outline));
+      final textRect = tester.getRect(find.text(entry.message));
+      final firstLineHeight = textRect.height / expectedLines;
+      final firstLineCenterY = textRect.top + firstLineHeight / 2;
+      expect(iconRect.center.dy, closeTo(firstLineCenterY, 0.5));
+    }
+
+    await expectAligned(
+      entry: const AcpStatusEntry(
+        id: 'switch-1',
+        message: 'Antigravity · Gemini 4 Neon',
+      ),
+    );
+    await expectAligned(
+      entry: const AcpStatusEntry(
+        id: 'switch-2',
+        message: 'Antigravity · Gemini 4 Neon',
+      ),
+      textScale: 1.5,
+    );
+    await expectAligned(
+      entry: const AcpStatusEntry(
+        id: 'switch-3',
+        message: 'Antigravity · Gemini 4 Neon',
+      ),
+      textScale: 0.8,
+    );
+    await expectAligned(
+      entry: const AcpStatusEntry(
+        id: 'switch-wrapped',
+        message: 'Antigravity · Gemini 4 Neon',
+      ),
+      width: 240,
+      expectedLines: 2,
+    );
+    await expectAligned(
+      entry: const AcpStatusEntry(
+        id: 'switch-detail',
+        message: 'Antigravity · Gemini 4 Neon',
+        detail: 'Second line of detail text',
+      ),
+    );
+  });
 }

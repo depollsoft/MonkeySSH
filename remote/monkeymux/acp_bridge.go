@@ -137,6 +137,7 @@ type acpBridgeInfo struct {
 	ID             string `json:"id"`
 	ProviderID     string `json:"providerId,omitempty"`
 	SessionID      string `json:"sessionId,omitempty"`
+	SessionTitle   string `json:"sessionTitle,omitempty"`
 	Cwd            string `json:"cwd,omitempty"`
 	Provider       string `json:"provider,omitempty"`
 	CommandHash    string `json:"commandHash,omitempty"`
@@ -285,6 +286,11 @@ type acpBridge struct {
 	loadingSessions      map[string]string // request ID to session/load root
 	transcript           acpTranscriptState
 	sessionSetupRequests map[string]string
+	setTitleRequests     map[string]acpSetTitleRequest
+	stagedLoadTitles     map[string]map[string]acpStagedTitle
+	sessionTitles        map[string]string
+	sessionTitleSeq      map[string]uint64
+	sessionTitleOrder    []string
 	initializeRequestIDs map[string]struct{}
 	initializeResult     json.RawMessage
 	// replayReaders counts attach writers still draining a replay snapshot;
@@ -302,8 +308,34 @@ type acpBridge struct {
 	push                 acpBridgePushSignals
 	socketPath           string
 	mcpUi                *mcpUiBridgeState
-	stopOnce             sync.Once
-	done                 chan struct{}
+	handoff              *handoffBridgeState
+	// Requests the bridge sent to the provider itself; see acp_bridge_host.go.
+	hostNextID               uint64
+	hostWaiters              map[string]chan acpEnvelope
+	hostTurns                map[string]*acpHostTurn
+	hostAutoApprove          bool
+	hostAutoApproveBySession map[string]bool
+	// hostRelay, on a bridge another bridge drives, is given each frame its
+	// provider wrote once this bridge has handled it.
+	hostRelay func(acpHostRelayFrame)
+	// hostRoutes maps the id of a request this bridge published on behalf
+	// of another bridge's provider to what delivers the answer.
+	hostRoutes map[string]func(response json.RawMessage)
+	// hostChildren holds the sessions this bridge shows for agents of other
+	// bridges. Its own provider knows none of them, so a history load does
+	// not bring them back; hostChildReplays maps each to the load that
+	// already carried it.
+	hostChildren     map[string]bool
+	hostChildReplays map[string]string
+	// handoffLauncher starts the agents this bridge's agent hands tasks
+	// to; handoffParent is the bridge whose agent started this one.
+	handoffLauncher handoffLauncher
+	handoffParent   string
+	// handoffBusy holds the sessions with a handed-off task still running
+	// or a result still owed, which count as working like a subagent does.
+	handoffBusy map[string]bool
+	stopOnce    sync.Once
+	done        chan struct{}
 }
 
 func (b *acpBridge) maxPendingReplayBytes() int {
@@ -841,6 +873,13 @@ func newAcpBridge(
 		return nil, err
 	}
 	cmd := newAcpProviderCommand(command)
+	if providerID == anyAgentProviderID {
+		// An any-agent chat's provider is MonkeyMux itself, which starts the
+		// real agents; the client's command only names the kind of chat.
+		if cmd, err = anyAgentProviderCommand(); err != nil {
+			return nil, err
+		}
+	}
 	cmd.Dir = expandedCwd
 	cmd.Env = withForwardedAgentSocket(slices.Clone(os.Environ()))
 	stdin, err := cmd.StdinPipe()
@@ -1147,7 +1186,129 @@ type acpChildAssociation struct {
 const (
 	acpChildTitleMaxBytes       = 4096
 	acpChildDescriptionMaxBytes = 16384
+	acpSessionTitleMaxRunes     = 256
+	acpMaxTrackedSessionTitles  = 64
+	acpMaxSetTitleRequests      = 64
 )
+
+type acpSetTitleRequest struct {
+	sessionID string
+	title     string
+}
+
+type acpStagedTitle struct {
+	title string
+	seq   uint64
+}
+
+func sanitizeAcpSessionTitle(text string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, text)
+	collapsed := []rune(strings.Join(strings.Fields(cleaned), " "))
+	if len(collapsed) == 0 {
+		return ""
+	}
+	if len(collapsed) <= acpSessionTitleMaxRunes {
+		return string(collapsed)
+	}
+	return string(collapsed[:acpSessionTitleMaxRunes])
+}
+
+func parseAcpSetTitleRequest(raw json.RawMessage) (acpSetTitleRequest, bool) {
+	var params struct {
+		SessionID string `json:"sessionId"`
+		Title     string `json:"title"`
+	}
+	if json.Unmarshal(raw, &params) != nil || !validAcpSessionID(params.SessionID) {
+		return acpSetTitleRequest{}, false
+	}
+	return acpSetTitleRequest{
+		sessionID: params.SessionID,
+		title:     sanitizeAcpSessionTitle(params.Title),
+	}, true
+}
+
+func parseAcpSetTitleResult(raw json.RawMessage, fallback string) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return fallback
+	}
+	var result struct {
+		Title *string `json:"title"`
+	}
+	if json.Unmarshal(raw, &result) != nil || result.Title == nil {
+		return fallback
+	}
+	if stored := sanitizeAcpSessionTitle(*result.Title); stored != "" {
+		return stored
+	}
+	return fallback
+}
+
+func parseAcpSessionInfoTitlePatch(raw json.RawMessage) (hasTitle bool, title string) {
+	var params struct {
+		Update map[string]json.RawMessage `json:"update"`
+	}
+	if json.Unmarshal(raw, &params) != nil {
+		return false, ""
+	}
+	rawTitle, present := params.Update["title"]
+	if !present {
+		return false, ""
+	}
+	if string(bytes.TrimSpace(rawTitle)) == "null" {
+		return true, ""
+	}
+	var text string
+	if json.Unmarshal(rawTitle, &text) != nil {
+		return false, ""
+	}
+	return true, sanitizeAcpSessionTitle(text)
+}
+
+func (b *acpBridge) setSessionTitleLocked(sessionID, title string, seq uint64) {
+	if !validAcpSessionID(sessionID) {
+		return
+	}
+	if prevSeq, ok := b.sessionTitleSeq[sessionID]; ok && seq < prevSeq {
+		return
+	}
+	if b.sessionTitleSeq == nil {
+		b.sessionTitleSeq = make(map[string]uint64)
+	}
+	if _, tracked := b.sessionTitleSeq[sessionID]; !tracked {
+		for len(b.sessionTitleOrder) >= acpMaxTrackedSessionTitles {
+			evictIndex := 0
+			if b.sessionTitleOrder[0] == b.sessionID && len(b.sessionTitleOrder) > 1 {
+				evictIndex = 1
+			}
+			evicted := b.sessionTitleOrder[evictIndex]
+			b.sessionTitleOrder = append(b.sessionTitleOrder[:evictIndex], b.sessionTitleOrder[evictIndex+1:]...)
+			delete(b.sessionTitles, evicted)
+			delete(b.sessionTitleSeq, evicted)
+		}
+		b.sessionTitleOrder = append(b.sessionTitleOrder, sessionID)
+	}
+	b.sessionTitleSeq[sessionID] = seq
+	if title == "" {
+		delete(b.sessionTitles, sessionID)
+		return
+	}
+	if b.sessionTitles == nil {
+		b.sessionTitles = make(map[string]string)
+	}
+	b.sessionTitles[sessionID] = title
+}
+
+func (b *acpBridge) sessionTitleLocked() string {
+	if b.sessionID == "" {
+		return ""
+	}
+	return b.sessionTitles[b.sessionID]
+}
 
 // acpChildDisplayField keeps a title or description that is a string or
 // null within max bytes, and drops anything else.
@@ -1437,6 +1598,14 @@ func (b *acpBridge) trackClientRequest(envelope acpEnvelope) (string, bool) {
 	if isAcpSessionSetupMethod(envelope.method) {
 		b.sessionSetupRequests[id] = acpSessionID(envelope.Params)
 	}
+	if envelope.method == "session/set_title" {
+		if req, ok := parseAcpSetTitleRequest(envelope.Params); ok && len(b.setTitleRequests) < acpMaxSetTitleRequests {
+			if b.setTitleRequests == nil {
+				b.setTitleRequests = make(map[string]acpSetTitleRequest)
+			}
+			b.setTitleRequests[id] = req
+		}
+	}
 	if envelope.method == "session/load" {
 		if b.loadingSessions == nil {
 			b.loadingSessions = make(map[string]string)
@@ -1463,6 +1632,8 @@ func (b *acpBridge) untrackClientRequest(id string) {
 	b.mu.Lock()
 	delete(b.inFlightTurns, id)
 	delete(b.sessionSetupRequests, id)
+	delete(b.setTitleRequests, id)
+	delete(b.stagedLoadTitles, id)
 	b.finishLoadingSessionLocked(id)
 	b.forgetTranscriptRequestLocked(id)
 	delete(b.initializeRequestIDs, id)
@@ -1663,6 +1834,7 @@ func (b *acpBridge) publish(
 	pendingID := ""
 	providerResponseID := ""
 	cancelledID := ""
+	hostApprove := false
 	var envelope acpEnvelope
 	if eventType == "output" {
 		envelope, cancelledID = parseAcpProviderOutput(data)
@@ -1691,6 +1863,10 @@ func (b *acpBridge) publish(
 	}
 	child, transcriptKind, transcriptSession := classifySessionUpdate(envelope)
 	messageBytes := len(data) + acpReplayEventOverheadBytes
+	if providerResponseID != "" && len(envelope.Error) == 0 {
+		// A load is about to end: what it could not replay goes first.
+		b.replayHostChildrenForLoad(providerResponseID)
+	}
 	b.mu.Lock()
 	loadID := ""
 	if child != nil {
@@ -1736,15 +1912,54 @@ func (b *acpBridge) publish(
 		// the old one and must not touch this one if its write fails.
 		delete(b.claimedRequests, pendingID)
 		b.push.observeProviderRequestLocked(envelope.method, pendingID, envelope.Params)
+		// A subagent asks in its parent's chat, which is the chat a client
+		// shows and the one a notification is about.
+		if request, waits := b.push.attention[pendingID]; waits {
+			if index, child := b.childIndex[acpSessionID(envelope.Params)]; child && b.childAssociations[index].root != "" {
+				request.sessionRef = acpPushSessionIDRef(b.childAssociations[index].root)
+				b.push.attention[pendingID] = request
+			}
+		}
+		hostApprove = b.hostAutoApproveForSessionLocked(acpSessionID(envelope.Params)) &&
+			envelope.method == acpPermissionRequestMethod
 		// A reused id names a new request; only an older one was cancelled.
 		b.forgetCancelledRequestLocked(pendingID)
 	}
 	var cancelResponse json.RawMessage
 	if cancelledID != "" {
 		cancelResponse = b.cancelPendingRequestLocked(cancelledID)
+		if isAcpHostRelayKey(cancelledID) {
+			// The request came from another bridge's provider, which that
+			// bridge has answered; this provider never sent it.
+			delete(b.hostRoutes, cancelledID)
+			cancelResponse = nil
+		}
+	}
+	var hostRelay func(acpHostRelayFrame)
+	if eventType == "output" {
+		hostRelay = b.hostRelay
+	}
+	// A load replays the tool call that started a handed-off agent; that
+	// agent's part of the conversation belongs right after it.
+	hostReplayLoad := ""
+	if len(b.hostChildren) > 0 && (transcriptKind == "tool_call" || transcriptKind == "tool_call_update") {
+		for id, root := range b.loadingSessions {
+			if b.sessionInTreeLocked(transcriptSession, root) {
+				hostReplayLoad = id
+				break
+			}
+		}
+	}
+	loadedSession, loadFinished := "", false
+	if providerResponseID != "" && len(b.hostChildren) > 0 {
+		loadedSession, loadFinished = b.loadingSessions[providerResponseID]
 	}
 	var failedMcpUiEntries []*mcpUiServerEntry
+	var hostWaiter chan acpEnvelope
 	if providerResponseID != "" {
+		if hostWaiter = b.hostWaiters[providerResponseID]; hostWaiter != nil {
+			delete(b.hostWaiters, providerResponseID)
+		}
 		delete(b.inFlightTurns, providerResponseID)
 		b.finishTranscriptRequestLocked(providerResponseID, envelope)
 		b.finishLoadingSessionLocked(providerResponseID)
@@ -1756,6 +1971,12 @@ func (b *acpBridge) publish(
 				b.initializeResult = envelope.Result
 			}
 			delete(b.initializeRequestIDs, providerResponseID)
+		}
+		if req, ok := b.setTitleRequests[providerResponseID]; ok {
+			if len(envelope.Error) == 0 {
+				b.setSessionTitleLocked(req.sessionID, parseAcpSetTitleResult(envelope.Result, req.title), b.nextSequence+1)
+			}
+			delete(b.setTitleRequests, providerResponseID)
 		}
 		if requestedSessionID, ok := b.sessionSetupRequests[providerResponseID]; ok {
 			resultSessionID := ""
@@ -1770,6 +1991,7 @@ func (b *acpBridge) publish(
 					b.sessionID = requestedSessionID
 				}
 			}
+			b.completeHandoffSetupLocked(providerResponseID, resultSessionID, requestedSessionID, succeeded)
 			failedMcpUiEntries = b.completeMcpUiSessionSetupLocked(
 				providerResponseID,
 				resultSessionID,
@@ -1777,6 +1999,14 @@ func (b *acpBridge) publish(
 				succeeded,
 			)
 			delete(b.sessionSetupRequests, providerResponseID)
+		}
+		if staged, ok := b.stagedLoadTitles[providerResponseID]; ok {
+			if len(envelope.Error) == 0 {
+				for sessionID, patch := range staged {
+					b.setSessionTitleLocked(sessionID, patch.title, patch.seq)
+				}
+			}
+			delete(b.stagedLoadTitles, providerResponseID)
 		}
 	}
 	b.nextSequence++
@@ -1793,7 +2023,29 @@ func (b *acpBridge) publish(
 	}
 	b.appendReplayLocked(message, pendingID)
 	if transcriptKind != "" {
+		if transcriptKind == "session_info_update" {
+			if hasTitle, title := parseAcpSessionInfoTitlePatch(envelope.Params); hasTitle {
+				if loadID := b.childLoadIDLocked(transcriptSession); loadID != "" {
+					if b.stagedLoadTitles == nil {
+						b.stagedLoadTitles = make(map[string]map[string]acpStagedTitle)
+					}
+					staged := b.stagedLoadTitles[loadID]
+					if staged == nil {
+						staged = make(map[string]acpStagedTitle)
+						b.stagedLoadTitles[loadID] = staged
+					}
+					if _, exists := staged[transcriptSession]; exists || len(staged) < acpMaxTrackedSessionTitles {
+						staged[transcriptSession] = acpStagedTitle{title: title, seq: message.Sequence}
+					}
+				} else {
+					b.setSessionTitleLocked(transcriptSession, title, message.Sequence)
+				}
+			}
+		}
 		b.appendTranscriptLocked(transcriptKind, transcriptSession, message.Sequence, data)
+		if turn := b.hostTurns[transcriptSession]; turn != nil {
+			turn.observe(transcriptKind, data)
+		}
 	}
 	b.lastActivity = time.Now()
 	if b.beforePublishVisible != nil {
@@ -1814,6 +2066,25 @@ func (b *acpBridge) publish(
 	b.mu.Unlock()
 	for _, entry := range failedMcpUiEntries {
 		entry.close()
+	}
+	if hostWaiter != nil {
+		hostWaiter <- envelope
+	}
+	if hostRelay != nil {
+		hostRelay(acpHostRelayFrame{envelope: envelope, data: data, cancelled: cancelledID, approving: hostApprove})
+	}
+	if hostReplayLoad != "" {
+		if child := b.handoffChildStartedBy(transcriptSession, data); child != "" {
+			b.replayHostChild(hostReplayLoad, child)
+		}
+	}
+	if loadFinished {
+		b.handoffLoadFinished(loadedSession)
+	}
+	if hostApprove {
+		// Answering writes to the provider, which must never block the
+		// reader of its output.
+		go b.hostApprovePermission(envelope)
 	}
 	for _, client := range detached {
 		client.cancel()
@@ -1966,6 +2237,10 @@ func (b *acpBridge) handleConnection(conn net.Conn) {
 		b.handleMcpProxyConnection(conn, reader, first)
 		return
 	}
+	if first.Type == handoffHelloFrameType {
+		b.handleHandoffConnection(conn, reader, first)
+		return
+	}
 	if first.Type != "hello" || first.Version != acpBridgeProtocolVersion ||
 		(first.BridgeID != "" && first.BridgeID != b.id) {
 		_ = writeAcpWireFrame(conn, acpWireMessage{
@@ -2053,7 +2328,7 @@ func (b *acpBridge) handleAttach(
 			BridgeID:     b.id,
 			ClientID:     clientID,
 			Bridge:       &snapshot,
-			Capabilities: []string{acpWriterLeaseCapability},
+			Capabilities: b.capabilities(),
 			Writer:       b.lastWriterInfoLocked(now),
 			// Read after any displacement above, which records the
 			// same process's old connection.
@@ -2092,7 +2367,7 @@ func (b *acpBridge) handleAttach(
 		CanSend:      canSend,
 		Bridge:       &snapshot,
 		ReplayMode:   replayMode,
-		Capabilities: []string{acpWriterLeaseCapability},
+		Capabilities: b.capabilities(),
 		// Read after the displacement above, which records the same
 		// process's old connection.
 		PreviousAcceptedInputs: b.previousAcceptedInputsLocked(lease),
@@ -2235,6 +2510,10 @@ func (b *acpBridge) handleAttach(
 				})
 				continue
 			}
+			if b.handleHandoffClientMessage(client, message.Data) ||
+				b.handleHandoffChildInput(message.Data) {
+				continue
+			}
 			envelope := parseAcpEnvelope(message.Data)
 			if b.handleMcpUiClientRequest(client, message.Data, envelope) {
 				continue
@@ -2257,24 +2536,7 @@ func (b *acpBridge) handleAttach(
 				continue
 			case acpClaimForward:
 			}
-			providerData := message.Data
-			var rollbackMcpServers func()
-			requestID, trackedRequest := b.trackClientRequest(envelope)
-			if isAcpSessionSetupMethod(envelope.method) {
-				providerData, rollbackMcpServers = b.rewriteSessionMcpServers(
-					message.Data,
-					envelope.method,
-					requestID,
-				)
-			}
-			if err := b.writeProvider(providerData); err != nil {
-				if rollbackMcpServers != nil {
-					rollbackMcpServers()
-				}
-				if trackedRequest {
-					b.untrackClientRequest(requestID)
-				}
-				b.unclaimClientResponse(envelope)
+			if err := b.forwardInput(message.Data, envelope); err != nil {
 				b.refuseClientInput(client)
 				b.enqueue(client, acpWireMessage{
 					Version: acpBridgeProtocolVersion,
@@ -2283,7 +2545,7 @@ func (b *acpBridge) handleAttach(
 				})
 				continue
 			}
-			b.observeClientMessage(envelope)
+			b.observeHandoffClientInput(message.Data)
 		case "status":
 			info := b.snapshot()
 			b.enqueue(client, acpWireMessage{
@@ -2299,6 +2561,41 @@ func (b *acpBridge) handleAttach(
 			})
 		}
 	}
+}
+
+// forwardInput sends one input frame on to the provider, tracking its request
+// and rewriting a session setup's MCP servers on the way. A frame the provider
+// did not take leaves nothing behind.
+func (b *acpBridge) forwardInput(data json.RawMessage, envelope acpEnvelope) error {
+	if route := b.takeHostRoute(envelope); route != nil {
+		// The answer belongs to another bridge's provider.
+		route(data)
+		b.observeClientMessage(envelope)
+		return nil
+	}
+	providerData := data
+	var rollbackMcpServers func()
+	requestID, trackedRequest := b.trackClientRequest(envelope)
+	if isAcpSessionSetupMethod(envelope.method) {
+		providerData, rollbackMcpServers = b.rewriteSessionMcpServers(
+			b.rewriteHandoffMcpServers(data, requestID),
+			envelope.method,
+			requestID,
+		)
+	}
+	if err := b.writeProvider(providerData); err != nil {
+		if rollbackMcpServers != nil {
+			rollbackMcpServers()
+		}
+		if trackedRequest {
+			b.untrackClientRequest(requestID)
+		}
+		b.forgetHandoffSetup(requestID)
+		b.unclaimClientResponse(envelope)
+		return err
+	}
+	b.observeClientMessage(envelope)
+	return nil
 }
 
 func replayModeForAttach(
@@ -2734,6 +3031,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 		ID:             b.id,
 		ProviderID:     b.providerID,
 		SessionID:      b.sessionID,
+		SessionTitle:   b.sessionTitleLocked(),
 		Cwd:            b.cwd,
 		Provider:       b.provider,
 		CommandHash:    b.commandHash,

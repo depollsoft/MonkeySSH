@@ -108,6 +108,8 @@ MonkeyMuxAcpBridgeMetadata _bridge({
   String id = 'bridge-1',
   String? providerId = 'builtin:copilot-cli',
   String? sessionId = 'session-1',
+  String? sessionTitle,
+  String provider = 'Copilot CLI',
   int pending = 0,
   int inFlight = 0,
   int activeSubagents = 0,
@@ -117,8 +119,9 @@ MonkeyMuxAcpBridgeMetadata _bridge({
   id: id,
   providerId: providerId,
   sessionId: sessionId,
+  sessionTitle: sessionTitle,
   cwd: '/home/dev/project',
-  provider: 'Copilot CLI',
+  provider: provider,
   commandHash: 'hash',
   state: MonkeyMuxAcpProviderState.running,
   clientCount: clients,
@@ -386,6 +389,32 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         ]);
         expect(items.last.reason, AttentionReason.signIn);
         expect(items.first.hostLabel, 'Host 1');
+      });
+
+      test('uses bridge sessionTitle for unattached custom bridges', () {
+        final items = buildWaitingOnYouItems(
+          sessions: const [],
+          bridges: HostBridgeMetadata(const {}).withHost(
+            1,
+            HostBridges(
+              connectionId: 10,
+              bridges: [
+                _bridge(
+                  id: 'bridge-any',
+                  providerId: 'any-agent',
+                  provider: 'Any agent',
+                  sessionTitle: 'Fix UI Alignment And Reconnect State',
+                  pending: 1,
+                ),
+              ],
+            ),
+          ),
+          connectedHosts: const {1},
+          hostLabels: const {1: 'mac-mini-pro'},
+        );
+        expect(items, hasLength(1));
+        expect(items.single.title, 'Fix UI Alignment And Reconnect State');
+        expect(items.single.providerLabel, 'Any agent');
       });
     });
 

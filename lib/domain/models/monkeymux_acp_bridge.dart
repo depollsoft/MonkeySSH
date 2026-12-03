@@ -61,6 +61,7 @@ final class MonkeyMuxAcpBridgeMetadata {
     required this.nextSequence,
     this.providerId,
     this.sessionId,
+    this.sessionTitle,
     this.cwd,
     this.pendingPermissionCount,
     this.pendingInputCount,
@@ -76,6 +77,10 @@ final class MonkeyMuxAcpBridgeMetadata {
 
   /// Remote ACP session identifier captured from setup traffic.
   final String? sessionId;
+
+  /// Latest bounded ACP session title captured from session info or rename
+  /// traffic, when reported by a current helper.
+  final String? sessionTitle;
 
   /// Remote working directory retained for reconnecting the session.
   final String? cwd;

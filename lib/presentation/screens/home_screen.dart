@@ -3524,6 +3524,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                         theme,
                         entry.window!,
                         status: ConnectionWindowStatusChip(entry: entry),
+                        bridgeTitle: entry.bridge?.sessionTitle,
                       ),
                 ],
               ),
@@ -4162,8 +4163,15 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     ThemeData theme,
     TmuxWindow window, {
     required Widget status,
+    String? bridgeTitle,
   }) {
-    final title = window.displayTitle;
+    final trimmedBridgeTitle = bridgeTitle?.trim();
+    final title =
+        window.agentSessionDisplayTitle ??
+        ((trimmedBridgeTitle?.isNotEmpty ?? false)
+            ? trimmedBridgeTitle
+            : null) ??
+        window.displayTitle;
     final secondaryTitle =
         window.programStatus?.attentionMessage ?? window.secondaryTitle;
     final iconColor = agentWindowIdentityColor(
