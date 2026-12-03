@@ -1015,6 +1015,9 @@ abstract interface class _AcpBridgeChannel {
 
   void write(Uint8List bytes);
 
+  /// Optional fast path for bridge channels that consume UTF-16 JSON text.
+  void writeText(String text) => write(utf8.encode(text));
+
   void close();
 }
 
@@ -1040,6 +1043,9 @@ final class _SshAcpBridgeChannel implements _AcpBridgeChannel {
 
   @override
   void write(Uint8List bytes) => _session.write(bytes);
+
+  @override
+  void writeText(String text) => _session.write(utf8.encode(text));
 
   @override
   void close() {
@@ -1068,11 +1074,22 @@ final class _MonkeyMuxAcpBridgeChannel implements _AcpBridgeChannel {
   void write(Uint8List bytes) => _stream.write(bytes);
 
   @override
+  void writeText(String text) {
+    final stream = _stream;
+    if (stream is MonkeyMuxAcpTextInput) {
+      (stream as MonkeyMuxAcpTextInput).writeText(text);
+    } else {
+      stream.write(utf8.encode(text));
+    }
+  }
+
+  @override
   void close() => _stream.close();
 }
 
 /// Reconnecting MonkeyMux bridge transport with byte and decoded ACP input.
-final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
+final class MonkeyMuxAcpTransport
+    implements AcpDecodedTransport, AcpDecodedOutputTransport {
   MonkeyMuxAcpTransport._({
     required MonkeyMuxInstallerService installer,
     required MonkeyMuxService? monkeyMux,
@@ -1153,7 +1170,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
   ({String sessionId, Map<String, String> childParents, int through})?
   _absorbedHistory;
   var _decodingLargeFrame = false;
-  final _outgoingFrame = <int>[];
+  final _outgoingFrame = BytesBuilder(copy: false);
   static const _maxPendingInputFrames = 32;
   static const _maxPendingInputBytes = monkeyMuxAcpBridgeMaxFrameBytes;
 
@@ -1306,6 +1323,27 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
   Stream<AcpDecodedFrame> get incomingFrames => _incoming.stream;
 
   @override
+  Future<bool> writeMessage(
+    AcpJsonMap message, {
+    required int maxPayloadBytes,
+  }) async {
+    if (_closed || _terminalFailure) {
+      throw const AcpTransportClosedException(
+        'The ACP bridge transport is closed.',
+      );
+    }
+    final prepared = _prepareAcpInputMessage(
+      message,
+      maxPayloadBytes: maxPayloadBytes,
+      maxBytes: _maxFrameBytes,
+    );
+    if (prepared == null) return false;
+    _enqueuePendingInput(prepared);
+    _flushPendingInput();
+    return true;
+  }
+
+  @override
   Future<void> write(List<int> bytes) async {
     if (_closed || _terminalFailure) {
       throw const AcpTransportClosedException(
@@ -1315,25 +1353,51 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     // While reconnecting, frames queue like pre-handshake input and flush
     // once the new channel completes its handshake. Rejecting them would make
     // the JSON-RPC connection tear down an attachment that is about to resume.
-    for (final byte in bytes) {
-      if (byte == 0x0a) {
-        final frame = List<int>.of(_outgoingFrame);
-        _outgoingFrame.clear();
-        if (frame.isNotEmpty && frame.last == 0x0d) frame.removeLast();
-        if (frame.isEmpty) continue;
-        _enqueuePendingInput(
-          _prepareAcpInputFrame(frame, maxBytes: _maxFrameBytes),
+    final data = bytes is Uint8List ? bytes : Uint8List.fromList(bytes);
+    var start = 0;
+    while (start < data.length) {
+      final newline = data.indexOf(0x0a, start);
+      if (newline < 0) {
+        final remaining = data.length - start;
+        if (_outgoingFrame.length + remaining > _maxFrameBytes) {
+          _outgoingFrame.clear();
+          throw const MonkeyMuxAcpBridgeException(
+            MonkeyMuxAcpBridgeErrorKind.frameTooLarge,
+            'The ACP input frame exceeded the bridge limit.',
+          );
+        }
+        _outgoingFrame.add(
+          start == 0 ? data : Uint8List.sublistView(data, start),
         );
-        continue;
+        break;
       }
-      _outgoingFrame.add(byte);
-      if (_outgoingFrame.length > _maxFrameBytes) {
+      final segmentLen = newline - start;
+      if (_outgoingFrame.length + segmentLen > _maxFrameBytes) {
         _outgoingFrame.clear();
         throw const MonkeyMuxAcpBridgeException(
           MonkeyMuxAcpBridgeErrorKind.frameTooLarge,
           'The ACP input frame exceeded the bridge limit.',
         );
       }
+      Uint8List frame;
+      if (_outgoingFrame.isEmpty) {
+        var end = newline;
+        if (end > start && data[end - 1] == 0x0d) end -= 1;
+        frame = Uint8List.sublistView(data, start, end);
+      } else {
+        if (segmentLen > 0) {
+          _outgoingFrame.add(Uint8List.sublistView(data, start, newline));
+        }
+        frame = _outgoingFrame.takeBytes();
+        if (frame.isNotEmpty && frame.last == 0x0d) {
+          frame = Uint8List.sublistView(frame, 0, frame.length - 1);
+        }
+      }
+      start = newline + 1;
+      if (frame.isEmpty) continue;
+      _enqueuePendingInput(
+        _prepareAcpInputFrame(frame, maxBytes: _maxFrameBytes),
+      );
     }
     _flushPendingInput();
   }
@@ -2883,7 +2947,7 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
 
   void _enqueuePendingInput(_InputFrame frame, {bool first = false}) {
     if (_pendingInputFrames.length >= _maxPendingInputFrames ||
-        _pendingInputBytes + frame.bytes.length > _maxPendingInputBytes) {
+        _pendingInputBytes + frame.byteLength > _maxPendingInputBytes) {
       throw const MonkeyMuxAcpBridgeException(
         MonkeyMuxAcpBridgeErrorKind.frameTooLarge,
         'Too much ACP input is waiting for the bridge.',
@@ -2894,12 +2958,12 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     } else {
       _pendingInputFrames.addLast(frame);
     }
-    _pendingInputBytes += frame.bytes.length;
+    _pendingInputBytes += frame.byteLength;
   }
 
   _InputFrame _removePendingInput() {
     final frame = _pendingInputFrames.removeFirst();
-    _pendingInputBytes -= frame.bytes.length;
+    _pendingInputBytes -= frame.byteLength;
     return frame;
   }
 
@@ -2914,7 +2978,11 @@ final class MonkeyMuxAcpTransport implements AcpDecodedTransport {
     while (_pendingInputFrames.isNotEmpty && _connected) {
       final frame = _removePendingInput();
       try {
-        _channel!.write(frame.bytes);
+        if (frame.text case final text?) {
+          _channel!.writeText(text);
+        } else {
+          _channel!.write(frame.bytes!);
+        }
       } on Object catch (error) {
         _enqueuePendingInput(frame, first: true);
         _handleChannelLoss(_generation, error);
@@ -3245,7 +3313,9 @@ final class _HistoryLoad implements AcpHistoryLoad {
 /// One input frame for the bridge, with the session and JSON-RPC request id
 /// of the prompt it carries, if any.
 typedef _InputFrame = ({
-  Uint8List bytes,
+  Uint8List? bytes,
+  String? text,
+  int byteLength,
   ({String sessionId, Object requestId})? prompt,
 });
 
@@ -3523,6 +3593,69 @@ void _requireType(Map<String, Object?> message, String expected) {
   }
 }
 
+const _acpInputEnvelopePrefix =
+    '{"version":$monkeyMuxAcpBridgeProtocolVersion,"type":"input","data":';
+
+int _utf8EncodedByteLength(String text) {
+  var length = 0;
+  for (var i = 0; i < text.length; i++) {
+    final unit = text.codeUnitAt(i);
+    if (unit < 0x80) {
+      length += 1;
+    } else if (unit < 0x800) {
+      length += 2;
+    } else if (unit >= 0xD800 &&
+        unit <= 0xDBFF &&
+        i + 1 < text.length &&
+        text.codeUnitAt(i + 1) >= 0xDC00 &&
+        text.codeUnitAt(i + 1) <= 0xDFFF) {
+      length += 4;
+      i += 1;
+    } else {
+      length += 3;
+    }
+  }
+  return length;
+}
+
+({String sessionId, Object requestId})? _extractPromptMetadata(
+  Map<Object?, Object?> decoded,
+) {
+  final params = decoded['params'];
+  final sessionId = params is Map ? params['sessionId'] : null;
+  final requestId = decoded['id'];
+  if (decoded['method'] == 'session/prompt' &&
+      requestId != null &&
+      sessionId is String) {
+    return (sessionId: sessionId, requestId: requestId);
+  }
+  return null;
+}
+
+_InputFrame? _prepareAcpInputMessage(
+  AcpJsonMap message, {
+  required int maxPayloadBytes,
+  int maxBytes = monkeyMuxAcpBridgeMaxFrameBytes,
+}) {
+  final payloadJson = jsonEncode(message);
+  final payloadBytes = _utf8EncodedByteLength(payloadJson);
+  if (payloadBytes > maxPayloadBytes) return null;
+  final text = '$_acpInputEnvelopePrefix$payloadJson}\n';
+  final totalBytes = _acpInputEnvelopePrefix.length + payloadBytes + 2;
+  if (totalBytes > maxBytes) {
+    throw const MonkeyMuxAcpBridgeException(
+      MonkeyMuxAcpBridgeErrorKind.frameTooLarge,
+      'The bridge frame exceeded the protocol limit.',
+    );
+  }
+  return (
+    bytes: null,
+    text: text,
+    byteLength: totalBytes,
+    prompt: _extractPromptMetadata(message),
+  );
+}
+
 _InputFrame _prepareAcpInputFrame(
   List<int> frame, {
   int maxBytes = monkeyMuxAcpBridgeMaxFrameBytes,
@@ -3542,21 +3675,16 @@ _InputFrame _prepareAcpInputFrame(
       'ACP input must be a JSON object.',
     );
   }
-  final params = decoded['params'];
-  final sessionId = params is Map ? params['sessionId'] : null;
-  final requestId = decoded['id'];
+  final encoded = _encodeWire({
+    'version': monkeyMuxAcpBridgeProtocolVersion,
+    'type': 'input',
+    'data': decoded,
+  }, maxBytes: maxBytes);
   return (
-    bytes: _encodeWire({
-      'version': monkeyMuxAcpBridgeProtocolVersion,
-      'type': 'input',
-      'data': decoded,
-    }, maxBytes: maxBytes),
-    prompt:
-        decoded['method'] == 'session/prompt' &&
-            requestId != null &&
-            sessionId is String
-        ? (sessionId: sessionId, requestId: requestId)
-        : null,
+    bytes: encoded,
+    text: null,
+    byteLength: encoded.length,
+    prompt: _extractPromptMetadata(decoded),
   );
 }
 

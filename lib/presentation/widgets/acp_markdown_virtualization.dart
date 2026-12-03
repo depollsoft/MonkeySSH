@@ -14,6 +14,50 @@ const int kAcpTextVirtualChunkChars = 2 * 1024;
 
 final _fenceOpenPattern = RegExp('^(`{3,}|~{3,})');
 
+/// Cached segmentation result that supports O(tail) incremental updates when
+/// text is appended to a streaming Markdown message.
+final class AcpMarkdownVirtualSplitState {
+  const AcpMarkdownVirtualSplitState._({
+    required this.rawSource,
+    required this.targetChars,
+    required this.hasDataImage,
+    required this.chunks,
+    required this.sourceStarts,
+    required this.safeChunkCount,
+    required this.safeResumeOffset,
+    required String? safeFenceMarker,
+    required String? safeFenceOpening,
+    required bool safeReopenFence,
+  }) : _safeFenceMarker = safeFenceMarker,
+       _safeFenceOpening = safeFenceOpening,
+       _safeReopenFence = safeReopenFence;
+
+  /// Original unnormalized Markdown source used to produce [chunks].
+  final String rawSource;
+
+  /// Target chunk size passed when computing [chunks].
+  final int targetChars;
+
+  /// Whether [rawSource] contained a `data:image/` marker.
+  final bool hasDataImage;
+
+  /// Unmodifiable list of renderable Markdown segments.
+  final List<String> chunks;
+
+  /// Unmodifiable start offset in normalized source for each segment in [chunks].
+  final List<int> sourceStarts;
+
+  /// Leading prefix of [chunks] guaranteed immutable under suffix appends.
+  final int safeChunkCount;
+
+  /// Character offset in [rawSource] where segment [safeChunkCount] begins.
+  final int safeResumeOffset;
+
+  final String? _safeFenceMarker;
+  final String? _safeFenceOpening;
+  final bool _safeReopenFence;
+}
+
 /// Splits a large Markdown document into independently renderable segments.
 ///
 /// Short documents retain their original identity. Long documents prefer
@@ -30,21 +74,127 @@ List<String> splitAcpMarkdownForVirtualization(
   int targetChars = kAcpMarkdownVirtualChunkChars,
   List<int>? sourceStarts,
 }) {
+  final state = splitAcpMarkdownForVirtualizationIncremental(
+    source,
+    targetChars: targetChars,
+  );
+  sourceStarts?.addAll(state.sourceStarts);
+  return state.chunks;
+}
+
+/// Splits [source] into virtual Markdown segments, reusing finalized prefix
+/// segments from [previous] when [source] appends to [previous.rawSource].
+///
+/// Produces bit-for-bit identical segments and offsets to
+/// [splitAcpMarkdownForVirtualization], while avoiding O(N) full-document
+/// rescans on every streaming update.
+AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
+  String source, {
+  AcpMarkdownVirtualSplitState? previous,
+  int targetChars = kAcpMarkdownVirtualChunkChars,
+}) {
   assert(targetChars > 0);
-  final normalizedSource = normalizeAcpMarkdownDataImages(source);
-  if (normalizedSource.length <= targetChars) {
-    sourceStarts?.add(0);
-    return <String>[normalizedSource];
+
+  if (previous != null &&
+      previous.targetChars == targetChars &&
+      source.length == previous.rawSource.length &&
+      source == previous.rawSource) {
+    return previous;
   }
 
-  final lines = _markdownLines(normalizedSource);
-  final chunks = <String>[];
+  final canResume =
+      previous != null &&
+      previous.targetChars == targetChars &&
+      !previous.hasDataImage &&
+      previous.safeChunkCount > 0 &&
+      previous.safeResumeOffset > 0 &&
+      source.length >= previous.rawSource.length &&
+      source.startsWith(previous.rawSource) &&
+      source.indexOf('data:image/', previous.rawSource.length) < 0;
+
+  if (!canResume) {
+    final hasDataImage = source.contains('data:image/');
+    final normalizedSource = hasDataImage
+        ? normalizeAcpMarkdownDataImages(source)
+        : source;
+    if (normalizedSource.length <= targetChars) {
+      return AcpMarkdownVirtualSplitState._(
+        rawSource: source,
+        targetChars: targetChars,
+        hasDataImage: hasDataImage,
+        chunks: List<String>.unmodifiable(<String>[normalizedSource]),
+        sourceStarts: List<int>.unmodifiable(const <int>[0]),
+        safeChunkCount: 0,
+        safeResumeOffset: 0,
+        safeFenceMarker: null,
+        safeFenceOpening: null,
+        safeReopenFence: false,
+      );
+    }
+    return _splitMarkdownFromOffset(
+      rawSource: source,
+      normalizedSource: normalizedSource,
+      targetChars: targetChars,
+      hasDataImage: hasDataImage,
+      prefixChunks: const <String>[],
+      prefixSourceStarts: const <int>[],
+      startOffset: 0,
+      initialFenceMarker: null,
+      initialFenceOpening: null,
+      reopenInitialFence: false,
+    );
+  }
+
+  // Since neither the prior source nor the appended suffix contains
+  // `data:image/`, normalization is a no-op and `source` is already normalized.
+  return _splitMarkdownFromOffset(
+    rawSource: source,
+    normalizedSource: source,
+    targetChars: targetChars,
+    hasDataImage: false,
+    prefixChunks: previous.chunks.sublist(0, previous.safeChunkCount),
+    prefixSourceStarts: previous.sourceStarts.sublist(
+      0,
+      previous.safeChunkCount,
+    ),
+    startOffset: previous.safeResumeOffset,
+    initialFenceMarker: previous._safeFenceMarker,
+    initialFenceOpening: previous._safeFenceOpening,
+    reopenInitialFence: previous._safeReopenFence,
+  );
+}
+
+AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
+  required String rawSource,
+  required String normalizedSource,
+  required int targetChars,
+  required bool hasDataImage,
+  required List<String> prefixChunks,
+  required List<int> prefixSourceStarts,
+  required int startOffset,
+  required String? initialFenceMarker,
+  required String? initialFenceOpening,
+  required bool reopenInitialFence,
+}) {
+  final chunks = <String>[...prefixChunks];
+  final starts = <int>[...prefixSourceStarts];
   var current = StringBuffer();
-  String? fenceMarker;
-  String? fenceOpening;
+  var fenceMarker = initialFenceMarker;
+  var fenceOpening = initialFenceOpening;
+  if (reopenInitialFence && fenceOpening != null) {
+    current
+      ..write(fenceOpening)
+      ..write('\n');
+  }
   var hasPayload = false;
-  var consumed = 0;
+  var consumed = startOffset;
   int? currentStart;
+
+  var safeChunkCount = prefixChunks.length;
+  var safeResumeOffset = startOffset;
+  var safeFenceMarker = initialFenceMarker;
+  var safeFenceOpening = initialFenceOpening;
+  var safeReopenFence = reopenInitialFence;
 
   void writeSource(String text) {
     currentStart ??= consumed;
@@ -52,7 +202,7 @@ List<String> splitAcpMarkdownForVirtualization(
     current.write(text);
   }
 
-  void flush({bool reopenFence = false}) {
+  void flush({bool reopenFence = false, bool recordCheckpoint = true}) {
     if (current.isEmpty) return;
     if (fenceMarker != null) {
       final separator = current.toString().endsWith('\n') ? '' : '\n';
@@ -61,18 +211,44 @@ List<String> splitAcpMarkdownForVirtualization(
         ..write('$fenceMarker\n');
     }
     chunks.add(current.toString());
-    sourceStarts?.add(currentStart ?? consumed);
+    starts.add(currentStart ?? consumed);
     currentStart = null;
     current = StringBuffer();
     hasPayload = false;
-    if (reopenFence && fenceOpening != null) {
+    final shouldReopen = reopenFence && fenceOpening != null;
+    if (shouldReopen) {
       current
         ..write(fenceOpening)
         ..write('\n');
     }
+    // A flush right after a newline boundary is guaranteed immune to future
+    // suffix appends (provided there are no wrapped data URIs), so streaming
+    // updates can resume directly from here without rescanning earlier text.
+    if (recordCheckpoint &&
+        !hasDataImage &&
+        consumed > 0 &&
+        consumed <= normalizedSource.length &&
+        normalizedSource.codeUnitAt(consumed - 1) == 0x0A) {
+      safeChunkCount = chunks.length;
+      safeResumeOffset = consumed;
+      safeFenceMarker = fenceMarker;
+      safeFenceOpening = fenceOpening;
+      safeReopenFence = shouldReopen;
+    }
   }
 
-  for (final originalLine in lines) {
+  var pos = startOffset;
+  while (pos < normalizedSource.length) {
+    final newline = normalizedSource.indexOf('\n', pos);
+    final String originalLine;
+    if (newline < 0) {
+      originalLine = normalizedSource.substring(pos);
+      pos = normalizedSource.length;
+    } else {
+      originalLine = normalizedSource.substring(pos, newline + 1);
+      pos = newline + 1;
+    }
+
     var isFenceLine = false;
     _updateFenceState(
       originalLine,
@@ -105,7 +281,7 @@ List<String> splitAcpMarkdownForVirtualization(
         // enforces encoded-byte and decoded-pixel limits before display.
         flush();
         chunks.add(line);
-        sourceStarts?.add(consumed);
+        starts.add(consumed);
         consumed += line.length;
         line = '';
         continue;
@@ -140,8 +316,19 @@ List<String> splitAcpMarkdownForVirtualization(
       }
     }
   }
-  flush();
-  return List<String>.unmodifiable(chunks);
+  flush(recordCheckpoint: false);
+  return AcpMarkdownVirtualSplitState._(
+    rawSource: rawSource,
+    targetChars: targetChars,
+    hasDataImage: hasDataImage,
+    chunks: List<String>.unmodifiable(chunks),
+    sourceStarts: List<int>.unmodifiable(starts),
+    safeChunkCount: safeChunkCount,
+    safeResumeOffset: safeResumeOffset,
+    safeFenceMarker: safeFenceMarker,
+    safeFenceOpening: safeFenceOpening,
+    safeReopenFence: safeReopenFence,
+  );
 }
 
 /// Splits large literal user text into bounded, lossless render segments.

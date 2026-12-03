@@ -744,19 +744,55 @@ class AcpToolLocation extends Equatable {
 /// A unified-diff produced by a tool call.
 @immutable
 class AcpDiff extends Equatable {
-  /// Creates a diff.
+  /// Creates a diff with an already-formatted unified diff string.
   const AcpDiff({
     required this.path,
-    required this.unifiedDiff,
+    required String unifiedDiff,
     this.oldText,
     this.newText,
-  });
+  }) : _unifiedDiff = unifiedDiff,
+       _computeUnifiedDiff = null,
+       _computeLineCounts = null;
+
+  /// Creates a diff whose unified diff text is formatted lazily on first read.
+  ///
+  /// Avoids running Myers diff and hunk formatting on the UI isolate for
+  /// collapsed or offscreen tool cards while keeping [unifiedDiff] identical
+  /// whenever expanded, searched, copied, or exported.
+  const AcpDiff.lazy({
+    required this.path,
+    required String Function() computeUnifiedDiff,
+    ({int added, int removed}) Function()? computeLineCounts,
+    this.oldText,
+    this.newText,
+  }) : _unifiedDiff = null,
+       _computeUnifiedDiff = computeUnifiedDiff,
+       _computeLineCounts = computeLineCounts;
+
+  static final Expando<String> _resolvedUnifiedDiffs = Expando<String>(
+    'AcpDiff unifiedDiff',
+  );
+  static final Expando<({int added, int removed})> _resolvedLineCounts =
+      Expando<({int added, int removed})>('AcpDiff lineCounts');
 
   /// The path the diff applies to.
   final String path;
 
+  final String? _unifiedDiff;
+  final String Function()? _computeUnifiedDiff;
+  final ({int added, int removed}) Function()? _computeLineCounts;
+
   /// The pre-formatted unified diff text (with `+`/`-`/context lines).
-  final String unifiedDiff;
+  String get unifiedDiff =>
+      _unifiedDiff ?? (_resolvedUnifiedDiffs[this] ??= _computeUnifiedDiff!());
+
+  /// Fast line-change counts computed without formatting unified diff hunks,
+  /// when this diff was constructed with [AcpDiff.lazy].
+  ({int added, int removed})? get fastLineCounts {
+    final compute = _computeLineCounts;
+    if (compute == null) return null;
+    return _resolvedLineCounts[this] ??= compute();
+  }
 
   /// The original text, when available.
   final String? oldText;
@@ -765,7 +801,9 @@ class AcpDiff extends Equatable {
   final String? newText;
 
   @override
-  List<Object?> get props => [path, unifiedDiff, oldText, newText];
+  List<Object?> get props => _unifiedDiff != null
+      ? [path, _unifiedDiff, oldText, newText]
+      : [path, oldText, newText];
 }
 
 /// Typed, structured presentation payload for an [AcpToolCall].

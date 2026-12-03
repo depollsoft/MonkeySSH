@@ -1188,5 +1188,56 @@ hidden: false
       expect(empty.mimeType, isNull);
       expect(empty.sizeBytes, isNull);
     });
+
+    test('AcpDiff.lazy defers unifiedDiff formatting while providing exact line counts', () {
+      var formattedUnified = false;
+      final diff = p.AcpDiff.lazy(
+        path: 'lib/example.dart',
+        oldText: 'a\nb\nc\n',
+        newText: 'a\nx\ny\nc\n',
+        computeUnifiedDiff: () {
+          formattedUnified = true;
+          return '--- a/lib/example.dart\n+++ b/lib/example.dart\n@@ -1,3 +1,4 @@\n a\n-b\n+x\n+y\n c';
+        },
+        computeLineCounts: () => countAcpUnifiedDiffLines(
+          oldText: 'a\nb\nc\n',
+          newText: 'a\nx\ny\nc\n',
+        ),
+      );
+
+      expect(diff.fastLineCounts, (added: 2, removed: 1));
+      expect(formattedUnified, isFalse);
+
+      final text = diff.unifiedDiff;
+      expect(formattedUnified, isTrue);
+      expect(text, contains('+x'));
+    });
+
+    test('countAcpUnifiedDiffLines matches unified diff across edits, creations, deletions, and large replacements', () {
+      final cases = <(String?, String, ({int added, int removed}))>[
+        (null, 'line1\nline2\nline3', (added: 3, removed: 0)),
+        ('line1\nline2', '', (added: 0, removed: 2)),
+        ('same\nlines', 'same\nlines', (added: 0, removed: 0)),
+        ('a\nb\nc', 'a\nx\ny\nc', (added: 2, removed: 1)),
+        ('a\nb', 'a', (added: 0, removed: 1)),
+        ('a', 'a\nb', (added: 1, removed: 0)),
+        ('a\nb\nc', 'b\nc', (added: 0, removed: 1)),
+        ('b\nc', 'a\nb\nc', (added: 1, removed: 0)),
+        // >256 edit distance fallback counts all changed lines.
+        (
+          List.generate(300, (i) => 'old $i').join('\n'),
+          List.generate(310, (i) => 'new $i').join('\n'),
+          (added: 310, removed: 300),
+        ),
+      ];
+
+      for (final (oldText, newText, expected) in cases) {
+        expect(
+          countAcpUnifiedDiffLines(oldText: oldText, newText: newText),
+          equals(expected),
+          reason: 'old=${oldText?.length} new=${newText.length}',
+        );
+      }
+    });
   });
 }

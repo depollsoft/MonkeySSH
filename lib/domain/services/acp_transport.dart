@@ -39,6 +39,21 @@ abstract interface class AcpDecodedTransport implements AcpTransport {
   Stream<AcpDecodedFrame> get incomingFrames;
 }
 
+/// Optional decoded output for transports that wrap outbound JSON-RPC objects
+/// in an outer wire envelope (such as the MonkeyMux ACP bridge).
+///
+/// Accepting the decoded JSON object directly lets the transport serialize the
+/// wrapped envelope once instead of encoding, copying byte-by-byte, decoding,
+/// and re-encoding large attachment prompts on the UI isolate.
+abstract interface class AcpDecodedOutputTransport implements AcpTransport {
+  /// Writes one JSON-RPC [message] object directly.
+  ///
+  /// Throws [AcpTransportClosedException] without writing once closed.
+  /// Returns `false` if [message] exceeds [maxPayloadBytes] (excluding the
+  /// trailing newline), allowing the caller to raise its protocol limit error.
+  Future<bool> writeMessage(AcpJsonMap message, {required int maxPayloadBytes});
+}
+
 /// A decoded ACP frame. The transport must provide a deeply immutable message.
 final class AcpDecodedFrame {
   /// Creates a frame with its UTF-8 size, excluding the NDJSON newline.

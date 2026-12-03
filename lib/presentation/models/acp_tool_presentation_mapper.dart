@@ -16,6 +16,7 @@ import '../../domain/models/acp_timeline.dart' as d;
 import '../../domain/models/acp_tool_subject.dart';
 import '../widgets/syntax_highlight_language.dart';
 import 'acp_timeline.dart';
+import 'acp_timeline_mapper.dart' show countAcpUnifiedDiffLines;
 
 /// Maximum number of structured search matches surfaced per tool call.
 const int kAcpMaxSearchMatches = 200;
@@ -744,13 +745,15 @@ List<AcpDiff> _computeSynthesizedDiffs({
     final path = filePath ?? 'changes';
     final effectiveNew = newText ?? '';
     return List<AcpDiff>.unmodifiable(<AcpDiff>[
-      AcpDiff(
+      AcpDiff.lazy(
         path: path,
-        unifiedDiff: buildUnifiedDiff(
+        computeUnifiedDiff: () => buildUnifiedDiff(
           path: path,
           oldText: oldText,
           newText: effectiveNew,
         ),
+        computeLineCounts: () =>
+            countAcpUnifiedDiffLines(oldText: oldText, newText: effectiveNew),
         oldText: oldText,
         newText: effectiveNew,
       ),
@@ -783,13 +786,15 @@ List<AcpDiff> _computeSynthesizedDiffs({
           'changes';
       final effectiveNew = editNew ?? '';
       diffs.add(
-        AcpDiff(
+        AcpDiff.lazy(
           path: editPath,
-          unifiedDiff: buildUnifiedDiff(
+          computeUnifiedDiff: () => buildUnifiedDiff(
             path: editPath,
             oldText: editOld,
             newText: effectiveNew,
           ),
+          computeLineCounts: () =>
+              countAcpUnifiedDiffLines(oldText: editOld, newText: effectiveNew),
           oldText: editOld,
           newText: effectiveNew,
         ),
@@ -810,9 +815,11 @@ List<AcpDiff> _computeSynthesizedDiffs({
     ]);
     if (content != null) {
       return List<AcpDiff>.unmodifiable(<AcpDiff>[
-        AcpDiff(
+        AcpDiff.lazy(
           path: filePath,
-          unifiedDiff: buildUnifiedDiff(path: filePath, newText: content),
+          computeUnifiedDiff: () =>
+              buildUnifiedDiff(path: filePath, newText: content),
+          computeLineCounts: () => countAcpUnifiedDiffLines(newText: content),
           newText: content,
         ),
       ]);
@@ -827,6 +834,11 @@ List<AcpDiff> _computeSynthesizedDiffs({
   var added = 0;
   var removed = 0;
   for (final diff in diffs) {
+    if (diff.fastLineCounts case final counts?) {
+      added += counts.added;
+      removed += counts.removed;
+      continue;
+    }
     var inHunk = false;
     for (final line in diff.unifiedDiff.split('\n')) {
       if (line.startsWith('@@')) {

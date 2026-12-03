@@ -214,6 +214,11 @@ String _stripLeadingKeyQuotes(String line) {
   var additions = 0;
   var deletions = 0;
   for (final diff in call.diffs) {
+    if (diff.fastLineCounts case final counts?) {
+      additions += counts.added;
+      deletions += counts.removed;
+      continue;
+    }
     if (diff.unifiedDiff.isEmpty) continue;
     var inHunk = false;
     int? oldLeft;

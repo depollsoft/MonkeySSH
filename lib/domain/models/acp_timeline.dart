@@ -440,19 +440,33 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     final terminalDelta = _extractTerminalMetaDelta(update.meta);
     var nextStreamedOutput = streamedTerminalOutput;
     var nextStreamedTruncated = streamedTerminalOutputTruncated;
+    int? nextStreamedOutputBytes;
     if (terminalDelta.outputChunk case final chunk? when chunk.isNotEmpty) {
-      final combined = nextStreamedOutput == null
-          ? chunk
-          : '$nextStreamedOutput$chunk';
+      final prevOutput = nextStreamedOutput;
+      final prevBytes = prevOutput == null
+          ? 0
+          : (_streamedOutputByteCache[this] ?? _utf8ByteLength(prevOutput));
+      final chunkBytes = _utf8ByteLength(chunk);
+      final combined = prevOutput == null ? chunk : '$prevOutput$chunk';
       if (combined.length > kAcpToolStreamedOutputMaxChars) {
         nextStreamedOutput = _tailSubstring(
           combined,
           kAcpToolStreamedOutputMaxChars,
         );
         nextStreamedTruncated = true;
+        final droppedChars = combined.length - nextStreamedOutput.length;
+        if (droppedChars <= nextStreamedOutput.length) {
+          nextStreamedOutputBytes =
+              prevBytes +
+              chunkBytes -
+              _utf8ByteLengthRange(combined, 0, droppedChars);
+        }
       } else {
         nextStreamedOutput = combined;
+        nextStreamedOutputBytes = prevBytes + chunkBytes;
       }
+    } else if (nextStreamedOutput != null) {
+      nextStreamedOutputBytes = _streamedOutputByteCache[this];
     }
     final nextStreamedTerminalId =
         terminalDelta.terminalId ?? streamedTerminalId;
@@ -501,7 +515,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       ),
       isCancelled: isCancelled,
     );
-    return AcpToolCallEntry(
+    final mergedEntry = AcpToolCallEntry(
       toolCallId: toolCallId,
       order: order,
       title: nextTitle,
@@ -530,6 +544,10 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       streamedTerminalExitCode: nextStreamedExitCode,
       streamedTerminalSignal: nextStreamedSignal,
     );
+    if (nextStreamedOutputBytes != null) {
+      _streamedOutputByteCache[mergedEntry] = nextStreamedOutputBytes;
+    }
+    return mergedEntry;
   }
 
   /// Returns a copy with updated [mcpUiAttachments] and optional status/raw
@@ -916,27 +934,73 @@ int _encodedContentBlockBytes(AcpContentBlock block) {
   }
 }
 
+final Expando<int> _streamedOutputByteCache = Expando<int>(
+  'ACP tool streamed output bytes',
+);
+final Expando<int> _jsonObjectByteCache = Expando<int>(
+  'ACP immutable JSON object bytes',
+);
+final Expando<int> _toolContentByteCache = Expando<int>(
+  'ACP tool content bytes',
+);
+final Expando<int> _toolLocationByteCache = Expando<int>(
+  'ACP tool location bytes',
+);
+
+int _utf8ByteLengthRange(String value, int start, int end) {
+  var bytes = 0;
+  for (var i = start; i < end; i++) {
+    final unit = value.codeUnitAt(i);
+    if (unit < 0x80) {
+      bytes += 1;
+    } else if (unit < 0x800) {
+      bytes += 2;
+    } else if (unit >= 0xD800 &&
+        unit <= 0xDBFF &&
+        i + 1 < end &&
+        value.codeUnitAt(i + 1) >= 0xDC00 &&
+        value.codeUnitAt(i + 1) <= 0xDFFF) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
 int _approximateToolContentBytes(AcpToolContent content) =>
-    _approximateJsonBytes(content.meta) +
-    _approximateJsonBytes(content.extensions) +
-    switch (content) {
-      AcpToolContentBlock(:final content) => approximateContentBlockBytes(
-        content,
-      ),
-      AcpToolDiff(:final path, :final oldText, :final newText) =>
-        _utf8ByteLength(path) +
-            _utf8ByteLength(oldText ?? '') +
-            _utf8ByteLength(newText),
-      AcpToolTerminal(:final terminalId) => terminalId.length + 16,
-      AcpToolSessionReference(:final sessionId) => sessionId.length + 16,
-      AcpUnknownToolContent(:final raw) => _approximateJsonBytes(raw),
-    };
+    _toolContentByteCache[content] ??=
+        _approximateJsonBytes(content.meta) +
+        _approximateJsonBytes(content.extensions) +
+        switch (content) {
+          AcpToolContentBlock(:final content) => approximateContentBlockBytes(
+            content,
+          ),
+          AcpToolDiff(:final path, :final oldText, :final newText) =>
+            _utf8ByteLength(path) +
+                _utf8ByteLength(oldText ?? '') +
+                _utf8ByteLength(newText),
+          AcpToolTerminal(:final terminalId) => terminalId.length + 16,
+          AcpToolSessionReference(:final sessionId) => sessionId.length + 16,
+          AcpUnknownToolContent(:final raw) => _approximateJsonBytes(raw),
+        };
 
 int _approximateJsonBytes(Object? value) {
   if (value == null) return 4;
-  if (value is Map && value.isEmpty) return 2;
-  if (value is List && value.isEmpty) return 2;
+  if (value is Map) {
+    if (value.isEmpty) return 2;
+    return _jsonObjectByteCache[value] ??= _encodeJsonBytes(value);
+  }
+  if (value is List) {
+    if (value.isEmpty) return 2;
+    return _jsonObjectByteCache[value] ??= _encodeJsonBytes(value);
+  }
   if (value is String) return _jsonStringUtf8ByteLength(value);
+  return _encodeJsonBytes(value);
+}
+
+int _encodeJsonBytes(Object value) {
   try {
     return _utf8ByteLength(jsonEncode(value));
   } on Object {
@@ -957,21 +1021,26 @@ int _approximateMessageBytes(AcpMessageEntry entry) {
 }
 
 int _approximateToolLocationBytes(AcpToolLocation location) =>
-    _utf8ByteLength(location.path) +
-    32 +
-    _approximateJsonBytes(location.meta) +
-    _approximateJsonBytes(location.extensions);
+    _toolLocationByteCache[location] ??=
+        _utf8ByteLength(location.path) +
+        32 +
+        _approximateJsonBytes(location.meta) +
+        _approximateJsonBytes(location.extensions);
 
 int _approximateToolCallBytes(AcpToolCallEntry entry) {
   final cached = _timelineEntryByteCache[entry];
   if (cached != null) return cached;
+  final streamedOutput = entry.streamedTerminalOutput;
+  final streamedOutputBytes = streamedOutput == null
+      ? 0
+      : (_streamedOutputByteCache[entry] ??= _utf8ByteLength(streamedOutput));
   var total =
       entry.toolCallId.length +
       (entry.parentToolCallId?.length ?? 0) +
       _utf8ByteLength(entry.title ?? '') +
       _utf8ByteLength(entry.name ?? '') +
       _utf8ByteLength(entry.reason ?? '') +
-      _utf8ByteLength(entry.streamedTerminalOutput ?? '') +
+      streamedOutputBytes +
       _utf8ByteLength(entry.streamedTerminalId ?? '') +
       _utf8ByteLength(entry.streamedTerminalCwd ?? '') +
       _utf8ByteLength(entry.streamedTerminalSignal ?? '') +
