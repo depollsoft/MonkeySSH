@@ -4,7 +4,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/theme.dart';
-import '../../widgets/system_vertical_bar.dart';
 
 /// Top-level settings categories presented on the Settings hub and rail.
 enum SettingsCategory {
@@ -371,66 +370,73 @@ class SettingsHubTile extends StatelessWidget {
     final colorScheme = theme.colorScheme;
     final secondary = settingsSecondaryColor(context);
 
-    return InkWell(
-      onTap: onTap,
-      child: Container(
-        color: selected ? colorScheme.primary.withAlpha(22) : null,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-        constraints: const BoxConstraints(minHeight: 60),
-        child: Row(
-          children: [
-            SettingsIconBadge(
-              icon: icon,
-              accent: accentIcon || selected,
-              warning: warningIcon,
-            ),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.titleMedium?.copyWith(
-                      fontSize: 15,
-                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                      color: colorScheme.onSurface,
+    return Semantics(
+      container: true,
+      button: true,
+      selected: selected,
+      child: InkWell(
+        onTap: onTap,
+        child: Container(
+          color: selected ? colorScheme.primary.withAlpha(22) : null,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          constraints: const BoxConstraints(minHeight: 60),
+          child: Row(
+            children: [
+              SettingsIconBadge(
+                icon: icon,
+                accent: accentIcon || selected,
+                warning: warningIcon,
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontSize: 15,
+                        fontWeight: selected
+                            ? FontWeight.w600
+                            : FontWeight.w500,
+                        color: colorScheme.onSurface,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    summary,
-                    maxLines: summaryMaxLines,
-                    overflow: TextOverflow.ellipsis,
-                    style: summaryMono
-                        ? FluttyTheme.monoStyle.copyWith(
-                            fontSize: 12,
-                            color: secondary,
-                          )
-                        : theme.textTheme.bodySmall?.copyWith(
-                            fontSize: 13,
-                            color: secondary,
-                          ),
-                  ),
-                ],
+                    const SizedBox(height: 2),
+                    Text(
+                      summary,
+                      maxLines: summaryMaxLines,
+                      overflow: TextOverflow.ellipsis,
+                      style: summaryMono
+                          ? FluttyTheme.monoStyle.copyWith(
+                              fontSize: 12,
+                              color: secondary,
+                            )
+                          : theme.textTheme.bodySmall?.copyWith(
+                              fontSize: 13,
+                              color: secondary,
+                            ),
+                    ),
+                  ],
+                ),
               ),
-            ),
-            if (trailing case final trailing?) ...[
-              const SizedBox(width: 8),
-              trailing,
+              if (trailing case final trailing?) ...[
+                const SizedBox(width: 8),
+                trailing,
+              ],
+              if (showChevron) ...[
+                const SizedBox(width: 4),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: 20,
+                  color: secondary.withAlpha(180),
+                ),
+              ],
             ],
-            if (showChevron) ...[
-              const SizedBox(width: 4),
-              Icon(
-                Icons.chevron_right_rounded,
-                size: 20,
-                color: secondary.withAlpha(180),
-              ),
-            ],
-          ],
+          ),
         ),
       ),
     );
@@ -495,38 +501,6 @@ class SettingsSwitchRow<N extends Notifier<bool>> extends ConsumerWidget {
           unawaited(setEnabled(ref.read(provider.notifier), enabled: value)),
     );
   }
-}
-
-/// Full-screen scaffold for a pushed [SettingsCategory] on mobile viewports.
-class SettingsCategoryScaffold extends StatelessWidget {
-  /// Creates a [SettingsCategoryScaffold].
-  const SettingsCategoryScaffold({
-    required this.category,
-    required this.body,
-    super.key,
-  });
-
-  /// Category shown in the AppBar.
-  final SettingsCategory category;
-
-  /// Scrollable category content.
-  final Widget body;
-
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: VerticalBarAppBar(AppBar(title: Text(category.title))),
-    body: SafeArea(
-      top: false,
-      bottom: false,
-      child: Align(
-        alignment: Alignment.topCenter,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 680),
-          child: body,
-        ),
-      ),
-    ),
-  );
 }
 
 /// Shows a single-choice radio dialog for a setting.

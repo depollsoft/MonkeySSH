@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
@@ -15,6 +13,7 @@ import '../../domain/services/push/push_notification_service.dart';
 import '../../domain/services/settings_service.dart';
 import '../../domain/services/telemetry_service.dart';
 import '../widgets/cursor_block.dart';
+import '../widgets/display_fold.dart';
 import '../widgets/font_family_picker.dart';
 import '../widgets/message_of_the_day.dart';
 import '../widgets/premium_badge.dart';
@@ -30,12 +29,13 @@ import 'settings/settings_terminal_section.dart';
 import 'settings_labels.dart';
 
 /// Settings screen organized as a concise category hub with live summaries and
-/// instant search on mobile, and a master-detail layout on wide screens.
+/// instant search on mobile, a fold-aware two-page spread on foldables, and a
+/// master-detail layout on wide screens.
 class SettingsScreen extends ConsumerStatefulWidget {
   /// Creates a new [SettingsScreen].
   const SettingsScreen({this.initialCategory, super.key});
 
-  /// Optional category to pre-select on wide viewports.
+  /// Optional category to pre-select on wide or folded two-pane viewports.
   final SettingsCategory? initialCategory;
 
   @override
@@ -47,6 +47,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
   final _searchController = TextEditingController();
   late SettingsCategory _selectedCategory;
+  SettingsCategory? _narrowActiveCategory;
   var _searchQuery = '';
 
   @override
@@ -66,24 +67,19 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     setState(() => _searchQuery = '');
   }
 
-  void _openCategory(SettingsCategory category, {required bool isWide}) {
+  void _selectCategory(SettingsCategory category, {required bool isTwoPane}) {
     if (_searchQuery.isNotEmpty) {
-      _clearSearch();
+      _searchController.clear();
     }
-    if (isWide) {
-      setState(() => _selectedCategory = category);
-      return;
-    }
-    unawaited(
-      Navigator.of(context).push<void>(
-        MaterialPageRoute<void>(
-          builder: (_) => SettingsCategoryScaffold(
-            category: category,
-            body: _buildCategoryBody(category),
-          ),
-        ),
-      ),
-    );
+    setState(() {
+      _searchQuery = '';
+      _selectedCategory = category;
+      _narrowActiveCategory = isTwoPane ? null : category;
+    });
+  }
+
+  void _closeNarrowCategory() {
+    setState(() => _narrowActiveCategory = null);
   }
 
   Widget _buildCategoryBody(SettingsCategory category) => switch (category) {
@@ -97,6 +93,218 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     SettingsCategory.about => const AboutSettingsBody(),
   };
 
+  Widget _buildDetailHeading(BuildContext context, SettingsCategory category) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 16, 20, 4),
+      child: Semantics(
+        header: true,
+        child: Text.rich(
+          TextSpan(
+            children: [
+              TextSpan(
+                text: category.monoHeader,
+                style: FluttyTheme.displayMono(
+                  fontSize: 18,
+                  color: colorScheme.onSurface,
+                ),
+              ),
+              WidgetSpan(
+                alignment: PlaceholderAlignment.middle,
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 8),
+                  child: CursorBlock(
+                    size: 14,
+                    color: colorScheme.primary,
+                    blink: false,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDetailPane(
+    BuildContext context, {
+    required bool isSearching,
+    required List<SettingsSearchEntry> searchEntries,
+    required bool showHeading,
+  }) => Align(
+    alignment: Alignment.topCenter,
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 680),
+      child: isSearching
+          ? ListView(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
+              children: [
+                SettingsSearchResultsView(
+                  query: _searchQuery,
+                  entries: searchEntries,
+                  onSelectCategory: (category) =>
+                      _selectCategory(category, isTwoPane: true),
+                ),
+              ],
+            )
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (showHeading)
+                  _buildDetailHeading(context, _selectedCategory),
+                Expanded(child: _buildCategoryBody(_selectedCategory)),
+              ],
+            ),
+    ),
+  );
+
+  Widget _buildFoldLayout(
+    BuildContext context, {
+    required DisplayFold fold,
+    required List<SettingsSearchEntry> searchEntries,
+    required bool isSearching,
+  }) {
+    final colorScheme = Theme.of(context).colorScheme;
+
+    if (fold.isVertical) {
+      return ColoredBox(
+        color: Theme.of(context).scaffoldBackgroundColor,
+        child: DisplayFoldSpread(
+          fold: fold,
+          leading: Scaffold(
+            appBar: VerticalBarAppBar(AppBar(title: const Text('Settings'))),
+            body: SafeArea(
+              top: false,
+              bottom: false,
+              right: false,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: colorScheme.surface,
+                  border: Border(right: BorderSide(color: colorScheme.outline)),
+                ),
+                child: ListView(
+                  padding: const EdgeInsets.fromLTRB(
+                    14,
+                    10,
+                    14 + displayFoldContentGutter,
+                    24,
+                  ),
+                  children: [
+                    _SettingsSearchField(
+                      controller: _searchController,
+                      query: _searchQuery,
+                      onChanged: (value) =>
+                          setState(() => _searchQuery = value),
+                      onClear: _clearSearch,
+                    ),
+                    const SizedBox(height: 12),
+                    const _SubscriptionCard(),
+                    _HubCategories(
+                      isTwoPane: true,
+                      selectedCategory: _selectedCategory,
+                      onSelect: (category) =>
+                          _selectCategory(category, isTwoPane: true),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          trailing: Scaffold(
+            appBar: AppBar(
+              automaticallyImplyLeading: false,
+              title: Text(isSearching ? 'Search' : _selectedCategory.title),
+            ),
+            body: SafeArea(
+              top: false,
+              bottom: false,
+              left: false,
+              child: Padding(
+                padding: const EdgeInsets.only(left: displayFoldContentGutter),
+                child: _buildDetailPane(
+                  context,
+                  isSearching: isSearching,
+                  searchEntries: searchEntries,
+                  showHeading: false,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    // Horizontal fold (propped-up posture): keep search and hub on the top page
+    // (visible even when the keyboard covers the bottom page) and the selected
+    // category detail on the bottom page.
+    return ColoredBox(
+      color: Theme.of(context).scaffoldBackgroundColor,
+      child: DisplayFoldSpread(
+        fold: fold,
+        leading: Scaffold(
+          appBar: VerticalBarAppBar(AppBar(title: const Text('Settings'))),
+          body: SafeArea(
+            top: false,
+            bottom: false,
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(
+                16,
+                8,
+                16,
+                16 + displayFoldContentGutter,
+              ),
+              children: [
+                _SettingsSearchField(
+                  controller: _searchController,
+                  query: _searchQuery,
+                  onChanged: (value) => setState(() => _searchQuery = value),
+                  onClear: _clearSearch,
+                ),
+                if (isSearching)
+                  SettingsSearchResultsView(
+                    query: _searchQuery,
+                    entries: searchEntries,
+                    onSelectCategory: (category) =>
+                        _selectCategory(category, isTwoPane: true),
+                  )
+                else ...[
+                  const SizedBox(height: 12),
+                  const _SubscriptionCard(),
+                  _HubCategories(
+                    isTwoPane: true,
+                    selectedCategory: _selectedCategory,
+                    onSelect: (category) =>
+                        _selectCategory(category, isTwoPane: true),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        trailing: Scaffold(
+          appBar: AppBar(
+            automaticallyImplyLeading: false,
+            title: Text(_selectedCategory.title),
+          ),
+          body: SafeArea(
+            top: false,
+            bottom: false,
+            child: Padding(
+              padding: const EdgeInsets.only(top: displayFoldContentGutter),
+              child: _buildDetailPane(
+                context,
+                isSearching: false,
+                searchEntries: searchEntries,
+                showHeading: false,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final pushAvailable = ref.watch(pushNotificationsAvailableProvider);
@@ -104,17 +312,58 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       pushAvailable: pushAvailable,
     );
     final isSearching = _searchQuery.trim().isNotEmpty;
+    final fold = resolveDisplayFold(MediaQuery.of(context));
 
-    return Scaffold(
-      appBar: VerticalBarAppBar(AppBar(title: const Text('Settings'))),
-      body: SafeArea(
-        top: false,
-        bottom: false,
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final isWide = constraints.maxWidth >= _wideLayoutBreakpoint;
-            if (!isWide) {
-              return ListView(
+    if (fold != null) {
+      return _buildFoldLayout(
+        context,
+        fold: fold,
+        searchEntries: searchEntries,
+        isSearching: isSearching,
+      );
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isWide = constraints.maxWidth >= _wideLayoutBreakpoint;
+        if (!isWide) {
+          final activeCategory = _narrowActiveCategory;
+          if (activeCategory != null) {
+            return PopScope(
+              canPop: false,
+              onPopInvokedWithResult: (didPop, _) {
+                if (!didPop) {
+                  _closeNarrowCategory();
+                }
+              },
+              child: Scaffold(
+                appBar: VerticalBarAppBar(
+                  AppBar(
+                    leading: BackButton(onPressed: _closeNarrowCategory),
+                    title: Text(activeCategory.title),
+                  ),
+                ),
+                body: SafeArea(
+                  top: false,
+                  bottom: false,
+                  child: Align(
+                    alignment: Alignment.topCenter,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 680),
+                      child: _buildCategoryBody(activeCategory),
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }
+
+          return Scaffold(
+            appBar: VerticalBarAppBar(AppBar(title: const Text('Settings'))),
+            body: SafeArea(
+              top: false,
+              bottom: false,
+              child: ListView(
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
                 children: [
                   _SettingsSearchField(
@@ -128,26 +377,33 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       query: _searchQuery,
                       entries: searchEntries,
                       onSelectCategory: (category) =>
-                          _openCategory(category, isWide: false),
+                          _selectCategory(category, isTwoPane: false),
                     )
                   else ...[
                     const SizedBox(height: 14),
                     const _SubscriptionCard(),
                     _HubCategories(
-                      isWide: false,
+                      isTwoPane: false,
                       selectedCategory: _selectedCategory,
                       onSelect: (category) =>
-                          _openCategory(category, isWide: false),
+                          _selectCategory(category, isTwoPane: false),
                     ),
                     const SizedBox(height: 8),
                     const MessageOfTheDay(),
                   ],
                 ],
-              );
-            }
+              ),
+            ),
+          );
+        }
 
-            final colorScheme = Theme.of(context).colorScheme;
-            return Row(
+        final colorScheme = Theme.of(context).colorScheme;
+        return Scaffold(
+          appBar: VerticalBarAppBar(AppBar(title: const Text('Settings'))),
+          body: SafeArea(
+            top: false,
+            bottom: false,
+            child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 SizedBox(
@@ -172,78 +428,28 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         const SizedBox(height: 12),
                         const _SubscriptionCard(),
                         _HubCategories(
-                          isWide: true,
+                          isTwoPane: true,
                           selectedCategory: _selectedCategory,
                           onSelect: (category) =>
-                              _openCategory(category, isWide: true),
+                              _selectCategory(category, isTwoPane: true),
                         ),
                       ],
                     ),
                   ),
                 ),
                 Expanded(
-                  child: Align(
-                    alignment: Alignment.topCenter,
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 680),
-                      child: isSearching
-                          ? ListView(
-                              padding: const EdgeInsets.fromLTRB(
-                                16,
-                                12,
-                                16,
-                                32,
-                              ),
-                              children: [
-                                SettingsSearchResultsView(
-                                  query: _searchQuery,
-                                  entries: searchEntries,
-                                  onSelectCategory: (category) =>
-                                      _openCategory(category, isWide: true),
-                                ),
-                              ],
-                            )
-                          : Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                Padding(
-                                  padding: const EdgeInsets.fromLTRB(
-                                    20,
-                                    16,
-                                    20,
-                                    4,
-                                  ),
-                                  child: Row(
-                                    children: [
-                                      Text(
-                                        _selectedCategory.monoHeader,
-                                        style: FluttyTheme.displayMono(
-                                          fontSize: 18,
-                                          color: colorScheme.onSurface,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      CursorBlock(
-                                        size: 14,
-                                        color: colorScheme.primary,
-                                        blink: false,
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                Expanded(
-                                  child: _buildCategoryBody(_selectedCategory),
-                                ),
-                              ],
-                            ),
-                    ),
+                  child: _buildDetailPane(
+                    context,
+                    isSearching: isSearching,
+                    searchEntries: searchEntries,
+                    showHeading: true,
                   ),
                 ),
               ],
-            );
-          },
-        ),
-      ),
+            ),
+          ),
+        );
+      },
     );
   }
 }
@@ -324,12 +530,12 @@ class _SubscriptionCard extends ConsumerWidget {
 
 class _HubCategories extends ConsumerWidget {
   const _HubCategories({
-    required this.isWide,
+    required this.isTwoPane,
     required this.selectedCategory,
     required this.onSelect,
   });
 
-  final bool isWide;
+  final bool isTwoPane;
   final SettingsCategory selectedCategory;
   final ValueChanged<SettingsCategory> onSelect;
 
@@ -375,8 +581,8 @@ class _HubCategories extends ConsumerWidget {
       summary: summary,
       summaryMono: summaryMono,
       trailing: trailing,
-      showChevron: !isWide,
-      selected: isWide && selectedCategory == category,
+      showChevron: !isTwoPane,
+      selected: isTwoPane && selectedCategory == category,
       onTap: () => onSelect(category),
     );
 
@@ -394,7 +600,7 @@ class _HubCategories extends ConsumerWidget {
                 fontLabel: fontFamilyLabel(fontFamily),
                 fontSize: fontSize,
               ),
-              trailing: isWide ? null : const AppearanceHubPaletteDots(),
+              trailing: isTwoPane ? null : const AppearanceHubPaletteDots(),
             ),
             buildCategoryTile(
               SettingsCategory.terminal,
@@ -437,7 +643,7 @@ class _HubCategories extends ConsumerWidget {
             buildCategoryTile(
               SettingsCategory.transfer,
               summary: 'Encrypted .monkeysshx file',
-              trailing: hasTransferAccess || isWide
+              trailing: hasTransferAccess || isTwoPane
                   ? null
                   : const PremiumBadge(),
             ),
@@ -449,9 +655,10 @@ class _HubCategories extends ConsumerWidget {
           children: [
             if (isDiagnosticsLoggingEnabled)
               _DiagnosticsHubTile(
-                isWide: isWide,
+                isTwoPane: isTwoPane,
                 selected:
-                    isWide && selectedCategory == SettingsCategory.diagnostics,
+                    isTwoPane &&
+                    selectedCategory == SettingsCategory.diagnostics,
                 onTap: () => onSelect(SettingsCategory.diagnostics),
               ),
             buildCategoryTile(
@@ -468,12 +675,12 @@ class _HubCategories extends ConsumerWidget {
 
 class _DiagnosticsHubTile extends ConsumerStatefulWidget {
   const _DiagnosticsHubTile({
-    required this.isWide,
+    required this.isTwoPane,
     required this.selected,
     required this.onTap,
   });
 
-  final bool isWide;
+  final bool isTwoPane;
   final bool selected;
   final VoidCallback onTap;
 
@@ -514,7 +721,7 @@ class _DiagnosticsHubTileState extends ConsumerState<_DiagnosticsHubTile> {
       summary: count == 0
           ? 'No events recorded'
           : '$count sanitized event${count == 1 ? '' : 's'} ready',
-      showChevron: !widget.isWide,
+      showChevron: !widget.isTwoPane,
       selected: widget.selected,
       onTap: widget.onTap,
     );

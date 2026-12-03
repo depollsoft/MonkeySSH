@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
 // ignore_for_file: public_member_api_docs
 
@@ -276,7 +277,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('no matching settings'), findsOneWidget);
+      expect(find.textContaining('no matching settings'), findsOneWidget);
 
       await tester.tap(find.byKey(const ValueKey('settings-search-clear')));
       await tester.pumpAndSettle();
@@ -305,6 +306,218 @@ void main() {
       );
       expect(find.text('Custom agents'), findsOneWidget);
       expect(find.text('MCP servers'), findsOneWidget);
+    });
+
+    testWidgets('wide rail exposes button and selected semantics', (
+      tester,
+    ) async {
+      final semantics = tester.ensureSemantics();
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+
+      await _pumpSettingsScreen(tester, db: db, viewport: const Size(960, 720));
+
+      expect(
+        tester.getSemantics(find.byKey(SettingsCategory.appearance.hubKey)),
+        isSemantics(isButton: true, isSelected: true),
+      );
+      expect(
+        tester.getSemantics(find.byKey(SettingsCategory.agents.hubKey)),
+        isSemantics(isButton: true, isSelected: false),
+      );
+
+      await tester.tap(find.byKey(SettingsCategory.agents.hubKey));
+      await tester.pumpAndSettle();
+
+      expect(
+        tester.getSemantics(find.byKey(SettingsCategory.appearance.hubKey)),
+        isSemantics(isButton: true, isSelected: false),
+      );
+      expect(
+        tester.getSemantics(find.byKey(SettingsCategory.agents.hubKey)),
+        isSemantics(isButton: true, isSelected: true),
+      );
+      semantics.dispose();
+    });
+
+    testWidgets(
+      'adapts an open narrow category into master-detail when widened',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+
+        await _pumpSettingsScreen(tester, db: db);
+        await _openCategory(tester, SettingsCategory.agents);
+        expect(find.byKey(SettingsCategory.appearance.hubKey), findsNothing);
+        expect(
+          find.byKey(const ValueKey('settings-agent-window-mode')),
+          findsOneWidget,
+        );
+
+        // Widen to desktop/tablet: rail appears and Agents stays selected.
+        tester.view.physicalSize = const Size(960, 720);
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(SettingsCategory.appearance.hubKey), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('settings-agent-window-mode')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('agents'), findsWidgets);
+
+        // Narrow again and tap Back to return to the hub.
+        tester.view.physicalSize = const Size(390, 844);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byType(BackButton));
+        await tester.pumpAndSettle();
+        expect(find.byKey(SettingsCategory.appearance.hubKey), findsOneWidget);
+      },
+    );
+
+    testWidgets('splits hub and detail across a vertical display fold', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      tester.view.displayFeatures = const [
+        DisplayFeature(
+          bounds: Rect.fromLTRB(455.5, 0, 495.5, 669),
+          type: DisplayFeatureType.fold,
+          state: DisplayFeatureState.postureHalfOpened,
+        ),
+      ];
+      addTearDown(tester.view.resetDisplayFeatures);
+
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        viewport: const Size(951, 669),
+        initialCategory: SettingsCategory.agents,
+      );
+
+      final hubRect = tester.getRect(
+        find.byKey(SettingsCategory.agents.hubKey),
+      );
+      final detailRect = tester.getRect(
+        find.byKey(const ValueKey('settings-agent-window-mode')),
+      );
+      expect(hubRect.right, lessThanOrEqualTo(455.5));
+      expect(detailRect.left, greaterThanOrEqualTo(495.5));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('live appearance preview uses configured 8–32 pt font sizes', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      await _pumpSettingsScreen(tester, db: db);
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(SettingsScreen)),
+      );
+      await container.read(fontSizeNotifierProvider.notifier).setFontSize(32);
+      await _openCategory(tester, SettingsCategory.appearance);
+
+      final previewCard = find.byKey(
+        const ValueKey('settings-appearance-preview'),
+      );
+      final sampleText = tester
+          .widgetList<Text>(
+            find.descendant(of: previewCard, matching: find.byType(Text)),
+          )
+          .firstWhere((text) => text.textSpan != null);
+      expect(sampleText.textSpan!.style!.fontSize, 32);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('search empty state, About wordmark, and detail heading avoid overflow '
+        'under large accessibility text scaling', (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+
+      // 1) Search empty state at 390 px, 200% text scaling.
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            databaseProvider.overrideWithValue(db),
+            authServiceProvider.overrideWithValue(FakeAuthService()),
+            authStateProvider.overrideWith(MockAuthStateNotifier.new),
+          ],
+          child: const MaterialApp(
+            home: MediaQuery(
+              data: MediaQueryData(
+                size: Size(390, 844),
+                textScaler: TextScaler.linear(2),
+              ),
+              child: SettingsScreen(),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('settings-search-field')),
+        'zzz',
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('no matching settings'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // 2) About wordmark at 320 px, 300% text scaling.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      tester.view.physicalSize = const Size(320, 844);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            databaseProvider.overrideWithValue(db),
+            authServiceProvider.overrideWithValue(FakeAuthService()),
+            authStateProvider.overrideWith(MockAuthStateNotifier.new),
+          ],
+          child: const MaterialApp(
+            home: MediaQuery(
+              data: MediaQueryData(
+                size: Size(320, 844),
+                textScaler: TextScaler.linear(3),
+              ),
+              child: SettingsScreen(),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await _openCategory(tester, SettingsCategory.about);
+      expect(tester.takeException(), isNull);
+
+      // 3) Wide detail heading ("security & privacy") at 720 px, 200% scaling.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      tester.view.physicalSize = const Size(720, 844);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            databaseProvider.overrideWithValue(db),
+            authServiceProvider.overrideWithValue(FakeAuthService()),
+            authStateProvider.overrideWith(MockAuthStateNotifier.new),
+          ],
+          child: const MaterialApp(
+            home: MediaQuery(
+              data: MediaQueryData(
+                size: Size(720, 844),
+                textScaler: TextScaler.linear(2),
+              ),
+              child: SettingsScreen(initialCategory: SettingsCategory.security),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('security & privacy'), findsOneWidget);
+      expect(tester.takeException(), isNull);
     });
 
     for (final platform in [TargetPlatform.iOS, TargetPlatform.android]) {

@@ -426,18 +426,28 @@ class AboutSettingsBody extends ConsumerWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  children: [
-                    Text(
-                      appName.toLowerCase(),
-                      style: FluttyTheme.displayMono(
-                        fontSize: 20,
-                        color: colorScheme.onSurface,
+                Text.rich(
+                  TextSpan(
+                    children: [
+                      TextSpan(
+                        text: appName.toLowerCase(),
+                        style: FluttyTheme.displayMono(
+                          fontSize: 20,
+                          color: colorScheme.onSurface,
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 6),
-                    CursorBlock(size: 18, color: colorScheme.primary),
-                  ],
+                      WidgetSpan(
+                        alignment: PlaceholderAlignment.middle,
+                        child: Padding(
+                          padding: const EdgeInsets.only(left: 6),
+                          child: CursorBlock(
+                            size: 18,
+                            color: colorScheme.primary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
                 const SizedBox(height: 6),
                 Text(

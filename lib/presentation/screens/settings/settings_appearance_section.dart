@@ -217,7 +217,7 @@ class _LiveTerminalPreviewCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
-    final previewSize = fontSize.clamp(11.0, 20.0);
+    final previewSize = clampFontSize(fontSize);
     final baseStyle = resolveMonospaceTextStyle(
       fontFamily,
       fontSize: previewSize,
@@ -290,26 +290,27 @@ class _LiveTerminalPreviewCard extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                   ),
                   const SizedBox(height: 4),
-                  Row(
-                    children: [
-                      Text(
-                        r'$ ',
-                        style: baseStyle.copyWith(color: terminalTheme.green),
-                      ),
-                      Flexible(
-                        child: Text(
-                          'monkeymux attach ',
-                          style: baseStyle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                  Text.rich(
+                    TextSpan(
+                      style: baseStyle,
+                      children: [
+                        TextSpan(
+                          text: r'$ ',
+                          style: baseStyle.copyWith(color: terminalTheme.green),
                         ),
-                      ),
-                      _PreviewCursor(
-                        style: cursorStyle,
-                        color: terminalTheme.cursor,
-                        fontSize: previewSize,
-                      ),
-                    ],
+                        const TextSpan(text: 'monkeymux attach '),
+                        WidgetSpan(
+                          alignment: PlaceholderAlignment.middle,
+                          child: _PreviewCursor(
+                            style: cursorStyle,
+                            color: terminalTheme.cursor,
+                            fontSize: previewSize,
+                          ),
+                        ),
+                      ],
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
                 ],
               ),

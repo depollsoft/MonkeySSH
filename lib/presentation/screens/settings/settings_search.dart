@@ -364,19 +364,30 @@ class SettingsSearchResultsView extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  'no matching settings',
-                  style: FluttyTheme.displayMono(
-                    fontSize: 15,
-                    color: colorScheme.onSurface,
+            Text.rich(
+              TextSpan(
+                children: [
+                  TextSpan(
+                    text: 'no matching settings',
+                    style: FluttyTheme.displayMono(
+                      fontSize: 15,
+                      color: colorScheme.onSurface,
+                    ),
                   ),
-                ),
-                const SizedBox(width: 6),
-                CursorBlock(size: 14, color: secondary, blink: false),
-              ],
+                  WidgetSpan(
+                    alignment: PlaceholderAlignment.middle,
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 6),
+                      child: CursorBlock(
+                        size: 14,
+                        color: secondary,
+                        blink: false,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              textAlign: TextAlign.center,
             ),
             const SizedBox(height: 8),
             Text(
