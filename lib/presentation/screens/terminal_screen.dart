@@ -8085,6 +8085,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _syncActiveNativeAcpMuxWindow(session, windows);
       if (_pendingInitialNativeAcpSessionKey != null) {
         _pendingInitialNativeAcpSessionKey = null;
+        final activeBridgeId = activeTmuxWindow(windows)?.nativeAcpBridgeId;
+        if (activeBridgeId != null) {
+          _autoOpenedNativeAcpBridgeId = activeBridgeId;
+        }
         ref
             .read(activeSessionsProvider.notifier)
             .updateSessionNativeAcpFocus(session.connectionId, key: null);
@@ -8115,6 +8119,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _clearPendingInitialMuxWindowTargets();
       if (pendingBridgeId != null &&
           _activeMuxBackend == RemoteMuxBackend.monkeyMux) {
+        final activeBridgeId = activeTmuxWindow(windows)?.nativeAcpBridgeId;
+        if (activeBridgeId != null) {
+          _autoOpenedNativeAcpBridgeId = activeBridgeId;
+        }
         ref
             .read(activeSessionsProvider.notifier)
             .updateSessionNativeAcpFocus(session.connectionId, key: null);
@@ -8126,6 +8134,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         return;
       }
       if (target != null && target.reportMissing) {
+        if (_activeMuxBackend == RemoteMuxBackend.monkeyMux) {
+          final activeBridgeId = activeTmuxWindow(windows)?.nativeAcpBridgeId;
+          if (activeBridgeId != null) {
+            _autoOpenedNativeAcpBridgeId = activeBridgeId;
+          }
+        }
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text("Window ${target.windowIndex} isn't open anymore."),

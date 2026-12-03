@@ -11585,6 +11585,8 @@ void registerTerminalScreenTests({required int partIndex}) {
           (tester) async {
             final tmuxService = _MockTmuxService();
             final monkeyMuxService = _MockMonkeyMuxService();
+            final windowEvents = StreamController<TmuxWindowChangeEvent>();
+            addTearDown(windowEvents.close);
             const bridgeId = '3f9053e1b503a9a6f0ac832fe461346f';
             const otherBridgeId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
             const providerId = AcpBuiltinProviderIds.antigravity;
@@ -11661,13 +11663,17 @@ void registerTerminalScreenTests({required int partIndex}) {
                 index: 0,
                 id: '@1',
                 name: 'shell',
-                isActive: scenario != 'other_native_active',
+                isActive:
+                    scenario != 'other_native_active' &&
+                    scenario != 'missing_push',
               ),
               TmuxWindow(
                 index: 1,
                 id: '@4',
                 name: 'Pi',
-                isActive: scenario == 'other_native_active',
+                isActive:
+                    scenario == 'other_native_active' ||
+                    scenario == 'missing_push',
                 nativeAcpBridgeId: otherBridgeId,
                 nativeAcpProviderId: AcpBuiltinProviderIds.pi,
               ),
@@ -11697,10 +11703,11 @@ void registerTerminalScreenTests({required int partIndex}) {
             ).thenAnswer((_) async => true);
             when(() => monkeyMuxService.listWindows(session, 'work'))
                 .thenAnswer((_) async => windows);
-            // Stream emits nothing: proves the native window opens directly
-            // without waiting on a bar active_window_changed broadcast.
+            // Stream emits nothing during activation: proves the native window
+            // opens directly without waiting on a bar active_window_changed
+            // broadcast.
             when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
-                .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+                .thenAnswer((_) => windowEvents.stream);
             when(
               () => monkeyMuxService.selectWindow(
                 session,
@@ -11753,6 +11760,24 @@ void registerTerminalScreenTests({required int partIndex}) {
                 findsOneWidget,
               );
               expect(session.activeNativeAcpSessionKey, isNull);
+              if (scenario == 'missing_push') {
+                // A subsequent snapshot for the unrelated active native window
+                // must not auto-open it after reporting the target unavailable.
+                windowEvents.add(
+                  const TmuxWindowSnapshotEvent(
+                    TmuxWindow(
+                      index: 1,
+                      id: '@4',
+                      name: 'Pi (updated)',
+                      isActive: true,
+                      nativeAcpBridgeId: otherBridgeId,
+                      nativeAcpProviderId: AcpBuiltinProviderIds.pi,
+                    ),
+                  ),
+                );
+                await _settle(tester);
+                expect(find.byType(AgentChatScreen), findsNothing);
+              }
               return;
             }
             if (scenario == 'unmatched_fork_ref') {
