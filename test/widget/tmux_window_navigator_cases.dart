@@ -488,6 +488,85 @@ void registerTmuxWindowNavigatorTests() {
         },
       );
 
+      test('unattached custom native windows prefer server title, then fallbackTitle, then window name', () {
+        const bridgeId = '97034497e032d18a92e4b0c22d91c423';
+        const windowWithoutServerTitle = TmuxWindow(
+          index: 2,
+          name: 'Any agent',
+          isActive: false,
+          nativeAcpBridgeId: bridgeId,
+          nativeAcpProviderId: 'any-agent',
+        );
+        final windowWithServerTitle = windowWithoutServerTitle.copyWith(
+          agentSessionTitle: 'Server bridge title',
+        );
+
+        expect(
+          MuxWindowPresentation.window(
+            windowWithoutServerTitle,
+            isActive: false,
+            fallbackTitle: 'Cached recent title',
+          ).title,
+          'Cached recent title',
+        );
+        expect(
+          MuxWindowPresentation.window(
+            windowWithServerTitle,
+            isActive: false,
+            fallbackTitle: 'Cached recent title',
+          ).title,
+          'Server bridge title',
+        );
+        expect(
+          MuxWindowPresentation.window(
+            windowWithoutServerTitle,
+            isActive: false,
+            fallbackTitle: '   ',
+          ).title,
+          'Any agent',
+        );
+      });
+
+      test('loadRecentNativeWindowTitles maps newest non-empty title per bridge for host', () async {
+        final manager = FakeAcpSessionManager()
+          ..recents = [
+            AcpRecentSessionRef(
+              hostId: 2,
+              providerId: 'any-agent',
+              bridgeId: 'bridge-1',
+              acpSessionId: 'session-new',
+              title: 'Newest title',
+              cwd: '/repo',
+              createdAt: DateTime(2026),
+              lastActivityAt: DateTime(2026, 1, 2),
+            ),
+            AcpRecentSessionRef(
+              hostId: 2,
+              providerId: 'any-agent',
+              bridgeId: 'bridge-1',
+              acpSessionId: 'session-old',
+              title: 'Older title',
+              cwd: '/repo',
+              createdAt: DateTime(2026),
+              lastActivityAt: DateTime(2026),
+            ),
+            AcpRecentSessionRef(
+              hostId: 99,
+              providerId: 'any-agent',
+              bridgeId: 'bridge-other-host',
+              acpSessionId: 'session-other',
+              title: 'Other host title',
+              cwd: '/repo',
+              createdAt: DateTime(2026),
+              lastActivityAt: DateTime(2026),
+            ),
+          ];
+        addTearDown(manager.dispose);
+
+        final titles = await loadRecentNativeWindowTitles(manager, 2);
+        expect(titles, {('bridge-1', 'any-agent'): 'Newest title'});
+      });
+
       for (final inBar in [false, true]) {
         for (final identity in [
           'terminal',

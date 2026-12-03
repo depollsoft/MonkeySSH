@@ -1000,6 +1000,7 @@ type muxWindow struct {
 	piTitleScan               piSessionTitleScan
 	piNativeSessionBridgeID   string
 	piNativeSessionPath       string
+	piNativeSessionTitle      string
 	piNativeSessionCheckedAt  time.Time
 	// antigravityTitle labels a terminal window's bound Antigravity
 	// conversation. piTitleMu guards it too.

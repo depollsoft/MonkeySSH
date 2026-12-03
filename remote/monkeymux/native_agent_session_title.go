@@ -38,40 +38,45 @@ type nativeAgentSessionTitle struct {
 // nativeAgentTitleState is which session a native window's bridge hosts,
 // where that session's files are, and the incremental reads of them.
 type nativeAgentTitleState struct {
-	bridgeID  string
-	tool      string
-	sessionID string
-	checkedAt time.Time
-	claude    claudeSessionTitleScan
-	codex     codexSessionTitleScan
-	copilot   copilotWorkspaceTitle
+	bridgeID     string
+	tool         string
+	sessionID    string
+	sessionTitle string
+	checkedAt    time.Time
+	claude       claudeSessionTitleScan
+	codex        codexSessionTitleScan
+	copilot      copilotWorkspaceTitle
 	// antigravity is keyed on its own session id, so a terminal window can
 	// reuse it for the conversation its agy process is bound to.
 	antigravity antigravityConversationTitle
 }
 
 // title returns the label of the session hosted by a native window's bridge,
-// or "" when the agent has no file-backed title or the file is not written yet.
-// An agent's descriptor carries a nativeTitle reader when its ACP adapter
-// hosts the CLI's own session id, which is how the client resumes a CLI
-// session natively, so the bridge's session id names the same file the
-// terminal window probe reads. Pi has its own reader (see piSessionTitle).
+// or "" when neither the bridge nor the agent's session store has a title yet.
+// Any ACP bridge (built-in or custom) can report the title it saw in
+// session_info_update or session/set_title; built-in agents whose ACP adapter
+// hosts the CLI's own session id also fall back to reading that session file.
+// Pi has its own reader (see piSessionTitle).
 func (lookup *nativeAgentSessionTitle) title(tool, bridgeID string, now time.Time) string {
-	nativeTitle := agentRegistry[tool].nativeTitle
-	if nativeTitle == nil || !validAcpBridgeID(bridgeID) {
+	if !validAcpBridgeID(bridgeID) {
 		return ""
 	}
+	nativeTitle := agentRegistry[tool].nativeTitle
 	lookup.mu.Lock()
 	defer lookup.mu.Unlock()
 	state := &lookup.state
 	if state.bridgeID != bridgeID || state.tool != tool {
 		*state = nativeAgentTitleState{bridgeID: bridgeID, tool: tool}
 	}
-	if state.sessionID == "" || now.Sub(state.checkedAt) >= nativeAgentSessionLookupInterval {
-		// A bridge can load another session, and an agent may write a new
-		// session's file only after its first prompt, so both are rechecked.
+	if state.checkedAt.IsZero() ||
+		(state.sessionID == "" && state.sessionTitle == "") ||
+		now.Sub(state.checkedAt) >= nativeAgentSessionLookupInterval {
+		// A bridge can load another session, rename the current one, and an
+		// agent may write a new session's file only after its first prompt,
+		// so both are rechecked.
 		state.checkedAt = now
 		if info, err := acpBridgeStatusForMetadata(bridgeID); err == nil {
+			state.sessionTitle = summarizePiSessionTitle(info.SessionTitle)
 			sessionID := strings.TrimSpace(info.SessionID)
 			if !safePiSessionIDPattern.MatchString(sessionID) {
 				sessionID = ""
@@ -85,7 +90,10 @@ func (lookup *nativeAgentSessionTitle) title(tool, bridgeID string, now time.Tim
 			}
 		}
 	}
-	if state.sessionID == "" {
+	if state.sessionTitle != "" {
+		return state.sessionTitle
+	}
+	if nativeTitle == nil || state.sessionID == "" {
 		return ""
 	}
 	home, err := os.UserHomeDir()

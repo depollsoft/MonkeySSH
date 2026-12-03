@@ -401,3 +401,72 @@ func TestQuietTitleRefreshTitlesTerminalAndNativeAntigravityWindows(t *testing.T
 		}
 	}
 }
+
+func TestQuietTitleRefreshUsesBridgeSessionTitleForCustomAndBuiltinAgents(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	customBridge := "88888888888888888888888888888888"
+	openCodeBridge := "99999999999999999999999999999999"
+	titles := map[string]string{
+		customBridge:   "Fix UI Alignment And Reconnect State",
+		openCodeBridge: "OpenCode ACP Title",
+	}
+	stubPiTitleBridgeStatus(t, func(id string) (acpBridgeInfo, error) {
+		title, ok := titles[id]
+		if !ok {
+			return acpBridgeInfo{}, errors.New("unknown bridge")
+		}
+		return acpBridgeInfo{ID: id, SessionID: "sess:" + id[:4], SessionTitle: title, Cwd: "/work"}, nil
+	})
+	custom := &muxWindow{
+		id:                  "@1",
+		name:                "Any agent",
+		command:             "monkeymux acp wait " + customBridge,
+		nativeAcpBridgeID:   customBridge,
+		nativeAcpProviderID: "any-agent",
+	}
+	openCode := &muxWindow{
+		id:                  "@2",
+		name:                "OpenCode",
+		command:             "monkeymux acp wait " + openCodeBridge,
+		nativeAcpBridgeID:   openCodeBridge,
+		nativeAcpProviderID: "builtin:opencode",
+	}
+	server, control := newPiTitleTestServer(custom)
+	server.windows = []*muxWindow{custom, openCode}
+
+	server.refreshQuietAgentSessionTitles()
+	for _, want := range []string{"Fix UI Alignment And Reconnect State", "OpenCode ACP Title"} {
+		if !strings.Contains(control.String(), `"agentSessionTitle":"`+want+`"`) {
+			t.Fatalf("%q was not broadcast: %s", want, control.String())
+		}
+	}
+}
+
+func TestNativeAgentSessionTitlePrefersBridgeTitleAndFallsBackToFile(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	project := filepath.Join(home, ".claude", "projects", "-work")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sessionID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	appendPiTitleTestRecords(t, filepath.Join(project, sessionID+".jsonl"),
+		`{"type":"custom-title","customTitle":"File-backed Claude title"}`+"\n")
+	bridgeID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	bridgeTitle := "Bridge-reported title"
+	stubPiTitleBridgeStatus(t, func(id string) (acpBridgeInfo, error) {
+		return acpBridgeInfo{ID: id, SessionID: sessionID, SessionTitle: bridgeTitle}, nil
+	})
+
+	var lookup nativeAgentSessionTitle
+	now := time.Now()
+	if got := lookup.title("claude", bridgeID, now); got != "Bridge-reported title" {
+		t.Fatalf("title with bridge title = %q, want bridge title", got)
+	}
+	// When the bridge clears its title, the file-backed reader still supplies one.
+	bridgeTitle = ""
+	if got := lookup.title("claude", bridgeID, now.Add(nativeAgentSessionLookupInterval)); got != "File-backed Claude title" {
+		t.Fatalf("title after clearing bridge title = %q, want file title", got)
+	}
+}

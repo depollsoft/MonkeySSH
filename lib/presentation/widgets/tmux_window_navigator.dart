@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' show SemanticsRole;
 
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -1012,6 +1013,8 @@ class _TmuxNavigatorSheet extends ConsumerStatefulWidget {
 class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
   List<TmuxWindow>? _windows;
   AgentLaunchTool? _preferredLaunchTool;
+  Map<(String, String), String> _recentNativeWindowTitles =
+      const <(String, String), String>{};
   StreamSubscription<TmuxWindowChangeEvent>? _windowChangeSubscription;
   bool _isLoadingWindows = true;
   String? _error;
@@ -1077,6 +1080,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       _showingUnconfirmedSeed = true;
     }
     unawaited(_loadPreferredLaunchTool());
+    unawaited(_loadRecentNativeWindowTitles());
     _subscribeToWindowChanges();
     _windowLoader.load();
   }
@@ -1087,7 +1091,20 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     if (oldWidget.session.hostId != widget.session.hostId) {
       _windowLoader.invalidate();
       unawaited(_loadPreferredLaunchTool());
+      unawaited(_loadRecentNativeWindowTitles());
     }
+  }
+
+  Future<void> _loadRecentNativeWindowTitles() async {
+    if (widget.remoteMuxBackend != RemoteMuxBackend.monkeyMux) return;
+    final hostId = widget.session.hostId;
+    final titles = await loadRecentNativeWindowTitles(
+      ref.read(acpSessionManagerProvider),
+      hostId,
+    );
+    if (!mounted || widget.session.hostId != hostId) return;
+    if (mapEquals(_recentNativeWindowTitles, titles)) return;
+    setState(() => _recentNativeWindowTitles = titles);
   }
 
   @override
@@ -1554,6 +1571,12 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       session: nativeSession,
       isActive: isActive,
       showProgress: widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux,
+      fallbackTitle: window.isNativeAcp
+          ? _recentNativeWindowTitles[(
+              window.nativeAcpBridgeId!,
+              window.nativeAcpProviderId!,
+            )]
+          : null,
     );
     return MuxWindowRow(
       key: muxWindowRowKey(window),
@@ -1976,6 +1999,28 @@ class MuxWindowProjection {
       sessionsByBridge[(window.nativeAcpBridgeId, window.nativeAcpProviderId)];
 }
 
+/// Loads persisted native session titles for [hostId], keyed by
+/// `(bridgeId, providerId)`, so unattached native windows keep their title
+/// even before preloading or when talking to an older helper.
+Future<Map<(String, String), String>> loadRecentNativeWindowTitles(
+  AcpSessionManager manager,
+  int hostId,
+) async {
+  try {
+    final recents = await manager.loadRecentSessions();
+    final titles = <(String, String), String>{};
+    for (final recent in recents) {
+      if (recent.hostId != hostId) continue;
+      final title = recent.title?.trim();
+      if (title == null || title.isEmpty) continue;
+      titles.putIfAbsent((recent.bridgeId, recent.providerId), () => title);
+    }
+    return titles;
+  } on Object {
+    return const <(String, String), String>{};
+  }
+}
+
 /// The identity, activity and text rendered by either expanded window list.
 class MuxWindowPresentation {
   /// Projects a server window, optionally substituting store screenshot text.
@@ -1985,11 +2030,14 @@ class MuxWindowPresentation {
     this.session,
     bool showProgress = true,
     String? displayTitle,
+    String? fallbackTitle,
   }) : index = window.index,
        title =
            displayTitle ??
            (session == null
-               ? window.displayTitle
+               ? (window.agentSessionDisplayTitle ??
+                     _nonEmptyTrimmed(fallbackTitle) ??
+                     window.displayTitle)
                : acpSessionDisplayTitle(
                    session,
                    windowTitle: window.agentSessionDisplayTitle,
@@ -2049,6 +2097,11 @@ class MuxWindowPresentation {
           session?.key.providerId ?? window!.nativeAcpProviderId!,
         )
       : window?.foregroundAgentTool;
+
+  static String? _nonEmptyTrimmed(String? value) {
+    final trimmed = value?.trim();
+    return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+  }
 }
 
 /// Keys a server window's row by the window's identity, not its index.

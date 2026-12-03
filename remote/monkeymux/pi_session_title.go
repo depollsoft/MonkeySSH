@@ -127,20 +127,26 @@ func summarizePiSessionTitle(text string) string {
 // in the bucket for the session's cwd; a configured session directory holds it
 // directly. Both places are searched and the id must match exactly one file.
 func nativePiSessionPath(bridgeID string) string {
+	path, _ := nativePiSessionMetadata(bridgeID)
+	return path
+}
+
+func nativePiSessionMetadata(bridgeID string) (path, title string) {
 	if !validAcpBridgeID(bridgeID) {
-		return ""
+		return "", ""
 	}
 	info, err := acpBridgeStatusForMetadata(bridgeID)
 	if err != nil {
-		return ""
+		return "", ""
 	}
+	title = summarizePiSessionTitle(info.SessionTitle)
 	sessionID := strings.TrimSpace(info.SessionID)
 	if !safePiSessionIDPattern.MatchString(sessionID) {
-		return ""
+		return "", title
 	}
 	root := piSessionRootForWorkingDirectory(info.Cwd)
 	if root == "" {
-		return ""
+		return "", title
 	}
 	directories := []string{root}
 	if bucket := piEncodedSessionDirName(info.Cwd); bucket != "" {
@@ -158,12 +164,12 @@ func nativePiSessionPath(bridgeID string) string {
 				continue
 			}
 			if match != "" {
-				return ""
+				return "", title
 			}
 			match = filepath.Join(directory, entry.Name())
 		}
 	}
-	return match
+	return match, title
 }
 
 // readAgentSessionTitle returns the label of a window's agent session.
@@ -209,19 +215,24 @@ func (w *muxWindow) piSessionTitle(sessionPath string, bridgeID string, now time
 	w.piTitleMu.Lock()
 	defer w.piTitleMu.Unlock()
 	path := ""
+	bridgeTitle := ""
 	if bridgeID != "" {
 		// Pi writes a new session's file only after its first prompt, and a
 		// bridge can move to another session, so the lookup is retried.
 		if w.piNativeSessionBridgeID != bridgeID ||
 			now.Sub(w.piNativeSessionCheckedAt) >= nativeAgentSessionLookupInterval {
 			w.piNativeSessionBridgeID = bridgeID
-			w.piNativeSessionPath = nativePiSessionPath(bridgeID)
+			w.piNativeSessionPath, w.piNativeSessionTitle = nativePiSessionMetadata(bridgeID)
 			w.piNativeSessionCheckedAt = now
 		}
 		path = w.piNativeSessionPath
+		bridgeTitle = w.piNativeSessionTitle
 	} else if filepath.IsAbs(sessionPath) &&
 		strings.HasSuffix(strings.ToLower(sessionPath), ".jsonl") {
 		path = filepath.Clean(sessionPath)
+	}
+	if bridgeTitle != "" {
+		return bridgeTitle
 	}
 	return w.piTitleScan.title(path)
 }

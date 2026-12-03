@@ -136,6 +136,7 @@ type acpBridgeInfo struct {
 	ID             string `json:"id"`
 	ProviderID     string `json:"providerId,omitempty"`
 	SessionID      string `json:"sessionId,omitempty"`
+	SessionTitle   string `json:"sessionTitle,omitempty"`
 	Cwd            string `json:"cwd,omitempty"`
 	Provider       string `json:"provider,omitempty"`
 	CommandHash    string `json:"commandHash,omitempty"`
@@ -281,6 +282,9 @@ type acpBridge struct {
 	loadingSessions      map[string]string // request ID to session/load root
 	transcript           acpTranscriptState
 	sessionSetupRequests map[string]string
+	setTitleRequests     map[string]acpSetTitleRequest
+	sessionTitles        map[string]string
+	sessionTitleOrder    []string
 	initializeRequestIDs map[string]struct{}
 	initializeResult     json.RawMessage
 	// replayReaders counts attach writers still draining a replay snapshot;
@@ -1143,7 +1147,122 @@ type acpChildAssociation struct {
 const (
 	acpChildTitleMaxBytes       = 4096
 	acpChildDescriptionMaxBytes = 16384
+	acpSessionTitleMaxRunes     = 256
+	acpMaxTrackedSessionTitles  = 64
+	acpMaxSetTitleRequests      = 64
 )
+
+type acpSetTitleRequest struct {
+	sessionID string
+	title     string
+}
+
+func sanitizeAcpSessionTitle(text string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, text)
+	collapsed := []rune(strings.Join(strings.Fields(cleaned), " "))
+	if len(collapsed) == 0 {
+		return ""
+	}
+	if len(collapsed) <= acpSessionTitleMaxRunes {
+		return string(collapsed)
+	}
+	return string(collapsed[:acpSessionTitleMaxRunes])
+}
+
+func parseAcpSetTitleRequest(raw json.RawMessage) (acpSetTitleRequest, bool) {
+	var params struct {
+		SessionID string `json:"sessionId"`
+		Title     string `json:"title"`
+	}
+	if json.Unmarshal(raw, &params) != nil || !validAcpSessionID(params.SessionID) {
+		return acpSetTitleRequest{}, false
+	}
+	return acpSetTitleRequest{
+		sessionID: params.SessionID,
+		title:     sanitizeAcpSessionTitle(params.Title),
+	}, true
+}
+
+func parseAcpSetTitleResult(raw json.RawMessage, fallback string) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return fallback
+	}
+	var result struct {
+		Title *string `json:"title"`
+	}
+	if json.Unmarshal(raw, &result) != nil || result.Title == nil {
+		return fallback
+	}
+	if stored := sanitizeAcpSessionTitle(*result.Title); stored != "" {
+		return stored
+	}
+	return fallback
+}
+
+func parseAcpSessionInfoTitlePatch(raw json.RawMessage) (hasTitle bool, title string) {
+	var params struct {
+		Update map[string]json.RawMessage `json:"update"`
+	}
+	if json.Unmarshal(raw, &params) != nil {
+		return false, ""
+	}
+	rawTitle, present := params.Update["title"]
+	if !present {
+		return false, ""
+	}
+	if string(bytes.TrimSpace(rawTitle)) == "null" {
+		return true, ""
+	}
+	var text string
+	if json.Unmarshal(rawTitle, &text) != nil {
+		return false, ""
+	}
+	return true, sanitizeAcpSessionTitle(text)
+}
+
+func (b *acpBridge) setSessionTitleLocked(sessionID, title string) {
+	if !validAcpSessionID(sessionID) {
+		return
+	}
+	if title == "" {
+		delete(b.sessionTitles, sessionID)
+		for index, candidate := range b.sessionTitleOrder {
+			if candidate == sessionID {
+				b.sessionTitleOrder = append(b.sessionTitleOrder[:index], b.sessionTitleOrder[index+1:]...)
+				break
+			}
+		}
+		return
+	}
+	if b.sessionTitles == nil {
+		b.sessionTitles = make(map[string]string)
+	}
+	if _, existed := b.sessionTitles[sessionID]; !existed {
+		for len(b.sessionTitleOrder) >= acpMaxTrackedSessionTitles {
+			evictIndex := 0
+			if b.sessionTitleOrder[0] == b.sessionID && len(b.sessionTitleOrder) > 1 {
+				evictIndex = 1
+			}
+			evicted := b.sessionTitleOrder[evictIndex]
+			b.sessionTitleOrder = append(b.sessionTitleOrder[:evictIndex], b.sessionTitleOrder[evictIndex+1:]...)
+			delete(b.sessionTitles, evicted)
+		}
+		b.sessionTitleOrder = append(b.sessionTitleOrder, sessionID)
+	}
+	b.sessionTitles[sessionID] = title
+}
+
+func (b *acpBridge) sessionTitleLocked() string {
+	if b.sessionID == "" {
+		return ""
+	}
+	return b.sessionTitles[b.sessionID]
+}
 
 // acpChildDisplayField keeps a title or description that is a string or
 // null within max bytes, and drops anything else.
@@ -1433,6 +1552,14 @@ func (b *acpBridge) trackClientRequest(envelope acpEnvelope) (string, bool) {
 	if isAcpSessionSetupMethod(envelope.method) {
 		b.sessionSetupRequests[id] = acpSessionID(envelope.Params)
 	}
+	if envelope.method == "session/set_title" {
+		if req, ok := parseAcpSetTitleRequest(envelope.Params); ok && len(b.setTitleRequests) < acpMaxSetTitleRequests {
+			if b.setTitleRequests == nil {
+				b.setTitleRequests = make(map[string]acpSetTitleRequest)
+			}
+			b.setTitleRequests[id] = req
+		}
+	}
 	if envelope.method == "session/load" {
 		if b.loadingSessions == nil {
 			b.loadingSessions = make(map[string]string)
@@ -1459,6 +1586,7 @@ func (b *acpBridge) untrackClientRequest(id string) {
 	b.mu.Lock()
 	delete(b.inFlightTurns, id)
 	delete(b.sessionSetupRequests, id)
+	delete(b.setTitleRequests, id)
 	b.finishLoadingSessionLocked(id)
 	b.forgetTranscriptRequestLocked(id)
 	delete(b.initializeRequestIDs, id)
@@ -1753,6 +1881,12 @@ func (b *acpBridge) publish(
 			}
 			delete(b.initializeRequestIDs, providerResponseID)
 		}
+		if req, ok := b.setTitleRequests[providerResponseID]; ok {
+			if len(envelope.Error) == 0 {
+				b.setSessionTitleLocked(req.sessionID, parseAcpSetTitleResult(envelope.Result, req.title))
+			}
+			delete(b.setTitleRequests, providerResponseID)
+		}
 		if requestedSessionID, ok := b.sessionSetupRequests[providerResponseID]; ok {
 			resultSessionID := ""
 			succeeded := len(envelope.Error) == 0
@@ -1789,6 +1923,11 @@ func (b *acpBridge) publish(
 	}
 	b.appendReplayLocked(message, pendingID)
 	if transcriptKind != "" {
+		if transcriptKind == "session_info_update" {
+			if hasTitle, title := parseAcpSessionInfoTitlePatch(envelope.Params); hasTitle {
+				b.setSessionTitleLocked(transcriptSession, title)
+			}
+		}
 		b.appendTranscriptLocked(transcriptKind, transcriptSession, message.Sequence, data)
 	}
 	b.lastActivity = time.Now()
@@ -2681,6 +2820,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 		ID:             b.id,
 		ProviderID:     b.providerID,
 		SessionID:      b.sessionID,
+		SessionTitle:   b.sessionTitleLocked(),
 		Cwd:            b.cwd,
 		Provider:       b.provider,
 		CommandHash:    b.commandHash,

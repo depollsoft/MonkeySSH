@@ -3361,6 +3361,13 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
   final provider = map['provider'];
   final providerId = _readOptionalMetadataString(map['providerId'], 128);
   final sessionId = _readOptionalMetadataString(map['sessionId'], 4096);
+  final rawSessionTitle = _readOptionalMetadataString(
+    map['sessionTitle'],
+    256,
+  )?.trim();
+  final sessionTitle = (rawSessionTitle?.isNotEmpty ?? false)
+      ? rawSessionTitle
+      : null;
   final cwd = _readOptionalMetadataString(map['cwd'], 4096);
   final commandHash = map['commandHash'];
   final stateValue = map['state'];
@@ -3407,6 +3414,7 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     id: id,
     providerId: providerId,
     sessionId: sessionId,
+    sessionTitle: sessionTitle,
     cwd: cwd,
     pendingPermissionCount: reportsKinds ? pendingPermissions : null,
     pendingInputCount: reportsKinds ? pendingInputs : null,
