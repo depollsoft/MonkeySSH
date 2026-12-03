@@ -62,6 +62,7 @@ import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/mux_session_end_holds.dart';
+import 'package:monkeyssh/domain/services/push/push_event.dart';
 import 'package:monkeyssh/domain/services/remote_clipboard_sync_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
 import 'package:monkeyssh/domain/services/remote_multiplexer_service.dart';
@@ -1970,6 +1971,12 @@ void registerTerminalScreenTests({required int partIndex}) {
     Future<void> pumpScreen(
       WidgetTester tester, {
       AcpSessionKey? initialNativeAcpSessionKey,
+      String? initialNativeAcpBridgeId,
+      String? initialNativeAcpSessionRef,
+      String? initialTmuxSessionName,
+      int? initialTmuxWindowIndex,
+      String? initialTmuxWindowId,
+      bool initialTmuxWindowRequiresVisibleSession = false,
       bool resolveConnection = false,
       ThemeMode themeMode = ThemeMode.light,
       ThemeData? theme,
@@ -2040,6 +2047,13 @@ void registerTerminalScreenTests({required int partIndex}) {
               hostId: host.id,
               connectionId: resolveConnection ? null : session.connectionId,
               initialNativeAcpSessionKey: initialNativeAcpSessionKey,
+              initialNativeAcpBridgeId: initialNativeAcpBridgeId,
+              initialNativeAcpSessionRef: initialNativeAcpSessionRef,
+              initialTmuxSessionName: initialTmuxSessionName,
+              initialTmuxWindowIndex: initialTmuxWindowIndex,
+              initialTmuxWindowId: initialTmuxWindowId,
+              initialTmuxWindowRequiresVisibleSession:
+                  initialTmuxWindowRequiresVisibleSession,
               openedFromLink: openedFromLink,
             ),
           ),
@@ -11556,6 +11570,262 @@ void registerTerminalScreenTests({required int partIndex}) {
           variant: TargetPlatformVariant.only(TargetPlatform.macOS),
         );
       }
+
+      for (final scenario in [
+        'push_bridge',
+        'window_id_only',
+        'fork_ref',
+        'other_native_active',
+        'missing_push',
+      ]) {
+        testWidgets(
+          'push or window notification opens native agent window directly ($scenario)',
+          (tester) async {
+            final tmuxService = _MockTmuxService();
+            final monkeyMuxService = _MockMonkeyMuxService();
+            const bridgeId = '3f9053e1b503a9a6f0ac832fe461346f';
+            const otherBridgeId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+            const providerId = AcpBuiltinProviderIds.antigravity;
+            final primaryKey = AcpSessionKey.of(
+              hostId: host.id,
+              providerId: providerId,
+              bridgeId: bridgeId,
+              acpSessionId: 'antigravity-primary',
+            );
+            final forkKey = AcpSessionKey.of(
+              hostId: host.id,
+              providerId: providerId,
+              bridgeId: bridgeId,
+              acpSessionId: 'antigravity-fork',
+            );
+            final otherKey = AcpSessionKey.of(
+              hostId: host.id,
+              providerId: AcpBuiltinProviderIds.pi,
+              bridgeId: otherBridgeId,
+              acpSessionId: 'pi-session',
+            );
+            final targetKey = scenario == 'fork_ref' ? forkKey : primaryKey;
+            final acpManager =
+                FakeAcpSessionManager(
+                    sessions: [
+                      fakeAcpSession(
+                        key: primaryKey,
+                        providerLabel: 'Antigravity',
+                      ),
+                      fakeAcpSession(
+                        key: forkKey,
+                        providerLabel: 'Antigravity',
+                      ),
+                      fakeAcpSession(key: otherKey, providerLabel: 'Pi'),
+                    ],
+                  )
+                  ..reconnectSessionResult = AcpSessionLaunchStarted(targetKey)
+                  ..reconnectSessionState = fakeAcpSession(
+                    key: targetKey,
+                    providerLabel: 'Antigravity',
+                  );
+            addTearDown(acpManager.dispose);
+            host = _buildHost(
+              id: host.id,
+              tmuxSessionName: 'work',
+              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+            );
+            session
+              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+              ..remoteMuxSessionName = 'work'
+              ..activeNativeAcpSessionKey = scenario == 'fork_ref'
+                  ? primaryKey
+                  : otherKey;
+            var windows = <TmuxWindow>[
+              TmuxWindow(
+                index: 0,
+                id: '@1',
+                name: 'shell',
+                isActive: scenario != 'other_native_active',
+              ),
+              TmuxWindow(
+                index: 1,
+                id: '@4',
+                name: 'Pi',
+                isActive: scenario == 'other_native_active',
+                nativeAcpBridgeId: otherBridgeId,
+                nativeAcpProviderId: AcpBuiltinProviderIds.pi,
+              ),
+              if (scenario != 'missing_push')
+                const TmuxWindow(
+                  index: 2,
+                  id: '@2',
+                  name: 'Antigravity',
+                  isActive: false,
+                  nativeAcpBridgeId: bridgeId,
+                  nativeAcpProviderId: providerId,
+                ),
+            ];
+            final selectSuppressReplayCalls = <bool>[];
+            when(
+              () =>
+                  monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
+            ).thenAnswer((_) async => true);
+            when(() => monkeyMuxService.listWindows(session, 'work'))
+                .thenAnswer((_) async => windows);
+            // Stream emits nothing: proves the native window opens directly
+            // without waiting on a bar active_window_changed broadcast.
+            when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+                .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+            when(
+              () => monkeyMuxService.selectWindow(
+                session,
+                'work',
+                any(),
+                windowId: any(named: 'windowId'),
+                extraFlags: any(named: 'extraFlags'),
+                clientImageSignatures: any(named: 'clientImageSignatures'),
+                suppressReplay: any(named: 'suppressReplay'),
+              ),
+            ).thenAnswer((invocation) async {
+              final index = invocation.positionalArguments[2] as int;
+              selectSuppressReplayCalls.add(
+                invocation.namedArguments[#suppressReplay] as bool? ?? false,
+              );
+              windows = windows
+                  .map(
+                    (window) =>
+                        window.copyWith(isActive: window.index == index),
+                  )
+                  .toList();
+            });
+            when(() => tmuxService.prefetchInstalledAgentTools(session))
+                .thenAnswer((_) async {});
+
+            await pumpScreen(
+              tester,
+              tmuxService: tmuxService,
+              monkeyMuxService: monkeyMuxService,
+              acpSessionManager: acpManager,
+              initialTmuxSessionName: 'work',
+              initialTmuxWindowIndex: 0,
+              initialTmuxWindowId: '@2',
+              initialTmuxWindowRequiresVisibleSession: true,
+              initialNativeAcpBridgeId: scenario == 'window_id_only'
+                  ? null
+                  : bridgeId,
+              initialNativeAcpSessionRef: scenario == 'fork_ref'
+                  ? pushNativeChat(bridgeId, forkKey.acpSessionId)!.sessionRef
+                  : null,
+            );
+            await _settle(tester);
+
+            if (scenario == 'missing_push') {
+              expect(find.byType(AgentChatScreen), findsNothing);
+              expect(
+                find.text('The native agent window is no longer available.'),
+                findsOneWidget,
+              );
+              expect(session.activeNativeAcpSessionKey, isNull);
+              return;
+            }
+
+            final chat = tester.widget<AgentChatScreen>(
+              find.byType(AgentChatScreen),
+            );
+            expect(chat.embedded, isTrue);
+            expect(chat.bridgeId, bridgeId);
+            expect(chat.acpSessionId, targetKey.acpSessionId);
+            expect(session.activeNativeAcpSessionKey, targetKey);
+            expect(windows.singleWhere((window) => window.isActive).id, '@2');
+            expect(selectSuppressReplayCalls, [true]);
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.android),
+        );
+      }
+
+      testWidgets(
+        'terminal window notification clears saved native chat and shows terminal',
+        (tester) async {
+          final tmuxService = _MockTmuxService();
+          final monkeyMuxService = _MockMonkeyMuxService();
+          const bridgeId = '3f9053e1b503a9a6f0ac832fe461346f';
+          final activeNativeKey = AcpSessionKey.of(
+            hostId: host.id,
+            providerId: AcpBuiltinProviderIds.antigravity,
+            bridgeId: bridgeId,
+            acpSessionId: 'antigravity-session',
+          );
+          final acpManager = FakeAcpSessionManager(
+            sessions: [
+              fakeAcpSession(
+                key: activeNativeKey,
+                providerLabel: 'Antigravity',
+              ),
+            ],
+          );
+          addTearDown(acpManager.dispose);
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          session
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'work'
+            ..activeNativeAcpSessionKey = activeNativeKey;
+          var windows = const <TmuxWindow>[
+            TmuxWindow(index: 0, id: '@1', name: 'shell', isActive: false),
+            TmuxWindow(
+              index: 1,
+              id: '@2',
+              name: 'Antigravity',
+              isActive: true,
+              nativeAcpBridgeId: bridgeId,
+              nativeAcpProviderId: AcpBuiltinProviderIds.antigravity,
+            ),
+          ];
+          when(
+            () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
+          ).thenAnswer((_) async => true);
+          when(() => monkeyMuxService.listWindows(session, 'work'))
+              .thenAnswer((_) async => windows);
+          when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+          when(
+            () => monkeyMuxService.selectWindow(
+              session,
+              'work',
+              any(),
+              windowId: any(named: 'windowId'),
+              extraFlags: any(named: 'extraFlags'),
+              clientImageSignatures: any(named: 'clientImageSignatures'),
+              suppressReplay: any(named: 'suppressReplay'),
+            ),
+          ).thenAnswer((invocation) async {
+            final index = invocation.positionalArguments[2] as int;
+            windows = windows
+                .map(
+                  (window) => window.copyWith(isActive: window.index == index),
+                )
+                .toList();
+          });
+          when(() => tmuxService.prefetchInstalledAgentTools(session))
+              .thenAnswer((_) async {});
+
+          await pumpScreen(
+            tester,
+            tmuxService: tmuxService,
+            monkeyMuxService: monkeyMuxService,
+            acpSessionManager: acpManager,
+            initialTmuxSessionName: 'work',
+            initialTmuxWindowIndex: 0,
+            initialTmuxWindowId: '@1',
+            initialTmuxWindowRequiresVisibleSession: true,
+          );
+          await _settle(tester);
+
+          expect(find.byType(AgentChatScreen), findsNothing);
+          expect(session.activeNativeAcpSessionKey, isNull);
+          expect(windows.singleWhere((window) => window.isActive).id, '@1');
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
 
       testWidgets(
         'bar shows server-forwarded background notifications with their text',

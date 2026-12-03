@@ -342,7 +342,37 @@ void registerRouterTests() {
         expect(first.initialNativeAcpSessionKey?.providerId, 'builtin:pi');
         expect(first.initialNativeAcpSessionKey?.bridgeId, 'bridge-1');
         expect(first.initialNativeAcpSessionKey?.acpSessionId, 'session-1');
+        expect(first.initialNativeAcpBridgeId, isNull);
+        expect(first.initialNativeAcpSessionRef, isNull);
         expect(first.key, isNot(repeated.key));
+      });
+
+      test('push native notification route forwards valid bridge id and session ref', () {
+        final router = container.read(routerProvider);
+        final route = router.configuration.routes
+            .whereType<GoRoute>()
+            .singleWhere((route) => route.name == Routes.terminal);
+        const bridgeId = '0123456789abcdef0123456789abcdef';
+        final sessionRef = 'f' * 64;
+        final valid = _terminalScreenFor(
+          router: router,
+          route: route,
+          uri: Uri.parse(
+            '/terminal/7?connectionId=2&tmuxSession=main&tmuxWindow=0'
+            '&tmuxWindowId=%403&b=$bridgeId&sr=$sessionRef&notificationTap=1',
+          ),
+        );
+        expect(valid.initialNativeAcpSessionKey, isNull);
+        expect(valid.initialNativeAcpBridgeId, bridgeId);
+        expect(valid.initialNativeAcpSessionRef, sessionRef);
+
+        final invalid = _terminalScreenFor(
+          router: router,
+          route: route,
+          uri: Uri.parse('/terminal/7?b=not-a-bridge&sr=bad&notificationTap=2'),
+        );
+        expect(invalid.initialNativeAcpBridgeId, isNull);
+        expect(invalid.initialNativeAcpSessionRef, isNull);
       });
 
       test('has no onEnter guard, so notification stacks stay synchronous', () {

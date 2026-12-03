@@ -77,6 +77,7 @@ import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/mux_session_end_holds.dart';
 import '../../domain/services/port_forward_browser_service.dart';
 import '../../domain/services/port_forward_runtime_service.dart';
+import '../../domain/services/push/push_event.dart';
 import '../../domain/services/push/push_local_alerts.dart';
 import '../../domain/services/remote_clipboard_sync_service.dart';
 import '../../domain/services/remote_file_service.dart';
@@ -747,6 +748,8 @@ class TerminalScreen extends ConsumerStatefulWidget {
     this.connectionId,
     this.initialTmuxSessionName,
     this.initialNativeAcpSessionKey,
+    this.initialNativeAcpBridgeId,
+    this.initialNativeAcpSessionRef,
     this.initialTmuxWindowIndex,
     this.initialTmuxWindowId,
     this.initialTmuxWindowRequiresVisibleSession = false,
@@ -766,6 +769,12 @@ class TerminalScreen extends ConsumerStatefulWidget {
 
   /// Native session to select inside the owning MonkeyMux window.
   final AcpSessionKey? initialNativeAcpSessionKey;
+
+  /// Opaque MonkeyMux ACP bridge ID from a push notification tap.
+  final String? initialNativeAcpBridgeId;
+
+  /// SHA-256 reference of the originating ACP session from a push tap.
+  final String? initialNativeAcpSessionRef;
 
   /// Optional tmux session to focus after opening the terminal.
   final String? initialTmuxSessionName;
@@ -1007,6 +1016,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   bool _reserveMuxChromeBeforeActivation = false;
   _InitialTmuxWindowTarget? _pendingInitialTmuxWindowTarget;
   AcpSessionKey? _pendingInitialNativeAcpSessionKey;
+  String? _pendingInitialNativeAcpBridgeId;
+  String? _pendingInitialNativeAcpSessionRef;
   bool _showTmuxBar = true;
   bool _isTmuxBarExpanded = false;
   // Whether a fold layout keeps the mux navigator open on its own page.
@@ -1020,6 +1031,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   NativeAcpWindowPreloader? _nativeAcpWindowPreloader;
   String? _openingNativeAcpBridgeId;
   String? _openingNativeAcpSessionId;
+  String? _openingNativeAcpSessionRef;
   int? _openingNativeAcpRequestGeneration;
   String? _nativeAcpReconnectOwnedKeyValue;
   Future<void>? _openingNativeAcpWindow;
@@ -1972,6 +1984,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         'hasConnectionId': widget.connectionId != null,
         'hasInitialTmuxSession': widget.initialTmuxSessionName != null,
         'hasInitialTmuxWindow': widget.initialTmuxWindowIndex != null,
+        'hasInitialNativeAcpTarget':
+            widget.initialNativeAcpSessionKey != null ||
+            widget.initialNativeAcpBridgeId != null,
       },
     );
     // The extra-keys Ctrl turns Enter into send in the native composer, the
@@ -2001,6 +2016,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _isTmuxBarExpanded = widget.initiallyExpandTmuxWindows;
     _pendingInitialTmuxWindowTarget = _buildInitialTmuxWindowTarget(widget);
     _pendingInitialNativeAcpSessionKey = widget.initialNativeAcpSessionKey;
+    _pendingInitialNativeAcpBridgeId = widget.initialNativeAcpSessionKey == null
+        ? widget.initialNativeAcpBridgeId
+        : null;
+    _pendingInitialNativeAcpSessionRef =
+        _pendingInitialNativeAcpBridgeId == null
+        ? null
+        : widget.initialNativeAcpSessionRef;
     WidgetsBinding.instance.addObserver(this);
     _sharedClipboardSubscription = ref.listenManual<bool>(
       sharedClipboardNotifierProvider,
@@ -3602,6 +3624,26 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
       connectionId = choice.connectionId;
       forceNew = choice.forceNew;
+      final pendingBridgeId = _pendingInitialNativeAcpBridgeId;
+      if (connectionId == null && pendingBridgeId != null) {
+        final bridgeConnectionId = await resolveAcpBridgeConnection(
+          hostId: widget.hostId,
+          bridgeId: pendingBridgeId,
+          acpSessionRef: _pendingInitialNativeAcpSessionRef,
+          sessions: ref
+              .read(activeSessionsProvider)
+              .keys
+              .map(sessions.getSession)
+              .whereType<SshSession>(),
+          listWindows: (session, workspace) =>
+              _monkeyMuxService.listWindows(session, workspace),
+        );
+        if (!mounted) return;
+        if (bridgeConnectionId != null) {
+          connectionId = bridgeConnectionId;
+          forceNew = false;
+        }
+      }
     }
     await _connect(preferredConnectionId: connectionId, forceNew: forceNew);
   }
@@ -3818,9 +3860,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     bool stillOwnsSession() => mounted && identical(session, _activeSession());
     if (!stillOwnsSession()) return;
 
-    _activeNativeAcpSessionKey = _pendingInitialNativeAcpSessionKey == null
-        ? session.activeNativeAcpSessionKey
-        : null;
+    final hasExplicitInitialTarget =
+        _pendingInitialNativeAcpSessionKey != null ||
+        _pendingInitialNativeAcpBridgeId != null ||
+        _pendingInitialTmuxWindowTarget != null;
+    _activeNativeAcpSessionKey = hasExplicitInitialTarget
+        ? null
+        : session.activeNativeAcpSessionKey;
     session.setTerminalParsingPaused(
       paused: _activeNativeAcpSessionKey != null,
     );
@@ -7989,6 +8035,48 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
+  void _clearPendingInitialMuxWindowTargets() {
+    _pendingInitialTmuxWindowTarget = null;
+    _pendingInitialNativeAcpBridgeId = null;
+    _pendingInitialNativeAcpSessionRef = null;
+  }
+
+  TmuxWindow? _matchPendingInitialMuxWindow(
+    List<TmuxWindow> windows, {
+    String? sessionName,
+  }) {
+    final target = _pendingInitialTmuxWindowTarget;
+    if (target != null &&
+        target.sessionName != null &&
+        sessionName != null &&
+        target.sessionName != sessionName) {
+      return null;
+    }
+    final bridgeId = _pendingInitialNativeAcpBridgeId;
+    if (bridgeId != null) {
+      final byBridge = windows
+          .where(
+            (window) =>
+                window.nativeAcpBridgeId == bridgeId && window.isNativeAcp,
+          )
+          .firstOrNull;
+      if (byBridge != null) {
+        return byBridge;
+      }
+    }
+    if (target == null) {
+      return null;
+    }
+    if (target.windowId != null) {
+      return windows
+          .where((window) => window.id == target.windowId)
+          .firstOrNull;
+    }
+    return windows
+        .where((window) => window.index == target.windowIndex)
+        .firstOrNull;
+  }
+
   Future<void> _activateInitialTmuxWindowIfNeeded(
     SshSession session,
     String sessionName,
@@ -8011,35 +8099,88 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return;
     }
     final target = _pendingInitialTmuxWindowTarget;
-    if (target == null ||
-        (target.sessionName != null && target.sessionName != sessionName)) {
+    final pendingBridgeId = _pendingInitialNativeAcpBridgeId;
+    final pendingSessionRef = _pendingInitialNativeAcpSessionRef;
+    if (target == null && pendingBridgeId == null) {
       return;
     }
-    final targetWindow = target.windowId == null
-        ? windows
-              .where((window) => window.index == target.windowIndex)
-              .firstOrNull
-        : windows.where((window) => window.id == target.windowId).firstOrNull;
+    if (target != null &&
+        target.sessionName != null &&
+        target.sessionName != sessionName) {
+      return;
+    }
+    final targetWindow = _matchPendingInitialMuxWindow(
+      windows,
+      sessionName: sessionName,
+    );
     if (targetWindow == null) {
-      if (target.reportMissing) {
-        _pendingInitialTmuxWindowTarget = null;
+      _clearPendingInitialMuxWindowTargets();
+      if (pendingBridgeId != null &&
+          _activeMuxBackend == RemoteMuxBackend.monkeyMux) {
+        ref
+            .read(activeSessionsProvider.notifier)
+            .updateSessionNativeAcpFocus(session.connectionId, key: null);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('The native agent window is no longer available.'),
+          ),
+        );
+        return;
+      }
+      if (target != null && target.reportMissing) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text("Window ${target.windowIndex} isn't open anymore."),
           ),
         );
+      } else if (_activeMuxBackend == RemoteMuxBackend.monkeyMux) {
+        _syncActiveNativeAcpMuxWindow(session, windows);
       }
       return;
     }
-    _pendingInitialTmuxWindowTarget = null;
+    _clearPendingInitialMuxWindowTargets();
+    if (_activeMuxBackend == RemoteMuxBackend.monkeyMux &&
+        targetWindow.isNativeAcp) {
+      try {
+        await _openServerOwnedNativeAcpWindow(
+          session,
+          windowIndex: targetWindow.index,
+          windowId: targetWindow.id,
+          bridgeId: targetWindow.nativeAcpBridgeId!,
+          providerId: targetWindow.nativeAcpProviderId!,
+          workingDirectory: targetWindow.currentPath,
+          requestedSessionRef: targetWindow.nativeAcpBridgeId == pendingBridgeId
+              ? pendingSessionRef
+              : null,
+        );
+      } on Object catch (error) {
+        if (error is! Exception && !isExpectedSshOperationError(error)) {
+          rethrow;
+        }
+        if (mounted) {
+          _showTmuxActionFailure(
+            error,
+            TmuxSwitchWindowAction(targetWindow.index),
+          );
+        }
+      }
+      return;
+    }
     try {
       await _switchTmuxWindow(
         session,
         targetWindow.index,
-        windowId: target.windowId,
-        forceVisibleTmux: target.requiresVisibleSession,
+        windowId: target?.windowId,
+        forceVisibleTmux: target?.requiresVisibleSession ?? false,
         deferPostSwitchExec: false,
       );
+      if (mounted && _activeNativeAcpSessionKey != null) {
+        _showTerminalViewport();
+      } else if (session.activeNativeAcpSessionKey != null) {
+        ref
+            .read(activeSessionsProvider.notifier)
+            .updateSessionNativeAcpFocus(session.connectionId, key: null);
+      }
     } on Object catch (error) {
       if (error is! Exception && !isExpectedSshOperationError(error)) {
         rethrow;
@@ -8542,20 +8683,46 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     List<TmuxWindow> windows,
   ) {
     final target = _pendingInitialNativeAcpSessionKey;
-    final requestedWindow = target == null
-        ? null
-        : windows
-              .where(
-                (window) =>
-                    window.nativeAcpBridgeId == target.bridgeId &&
-                    window.nativeAcpProviderId == target.providerId,
-              )
-              .firstOrNull;
-    if (target != null && requestedWindow == null) {
-      return;
-    }
-    if (requestedWindow != null) {
+    TmuxWindow? requestedWindow;
+    String? requestedSessionId;
+    String? requestedSessionRef;
+    if (target != null) {
+      requestedWindow = windows
+          .where(
+            (window) =>
+                window.nativeAcpBridgeId == target.bridgeId &&
+                window.nativeAcpProviderId == target.providerId,
+          )
+          .firstOrNull;
+      if (requestedWindow == null) {
+        return;
+      }
       _pendingInitialNativeAcpSessionKey = null;
+      if (target.acpSessionId.isNotEmpty) {
+        requestedSessionId = target.acpSessionId;
+      }
+    } else if (_pendingInitialNativeAcpBridgeId != null ||
+        _pendingInitialTmuxWindowTarget != null) {
+      final pendingTarget = _pendingInitialTmuxWindowTarget;
+      final sessionMatches =
+          pendingTarget == null ||
+          pendingTarget.sessionName == null ||
+          _tmuxSessionName == null ||
+          pendingTarget.sessionName == _tmuxSessionName;
+      if (sessionMatches) {
+        final matched = _matchPendingInitialMuxWindow(
+          windows,
+          sessionName: _tmuxSessionName,
+        );
+        if (matched == null || !matched.isNativeAcp) {
+          return;
+        }
+        requestedWindow = matched;
+        if (matched.nativeAcpBridgeId == _pendingInitialNativeAcpBridgeId) {
+          requestedSessionRef = _pendingInitialNativeAcpSessionRef;
+        }
+        _clearPendingInitialMuxWindowTargets();
+      }
     }
     final active = requestedWindow ?? activeTmuxWindow(windows);
     final bridgeId = active?.nativeAcpBridgeId;
@@ -8591,10 +8758,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         bridgeId: bridgeId,
         providerId: providerId,
         workingDirectory: active.currentPath,
-        requestedSessionId: (target?.acpSessionId.isNotEmpty ?? false)
-            ? target!.acpSessionId
-            : null,
-      ),
+        requestedSessionId: requestedSessionId,
+        requestedSessionRef: requestedSessionRef,
+      ).catchError((Object error, StackTrace stackTrace) {
+        if (error is! Exception && !isExpectedSshOperationError(error)) {
+          Error.throwWithStackTrace(error, stackTrace);
+        }
+        if (mounted) {
+          _showTmuxActionFailure(error, TmuxSwitchWindowAction(active.index));
+        }
+      }),
     );
   }
 
@@ -9499,6 +9672,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String? windowId,
     String? workingDirectory,
     String? requestedSessionId,
+    String? requestedSessionRef,
     int? requestGeneration,
   }) {
     // A queued open re-enters here once the previous one settles, possibly
@@ -9511,6 +9685,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (opening != null &&
         _openingNativeAcpBridgeId == bridgeId &&
         _openingNativeAcpSessionId == requestedSessionId &&
+        _openingNativeAcpSessionRef == requestedSessionRef &&
         _openingNativeAcpRequestGeneration ==
             _nativeAcpWindowRequestGeneration) {
       return opening;
@@ -9538,6 +9713,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           providerId: providerId,
           workingDirectory: workingDirectory,
           requestedSessionId: requestedSessionId,
+          requestedSessionRef: requestedSessionRef,
           requestGeneration: requestedGeneration,
         ),
       );
@@ -9547,6 +9723,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final cancellation = Completer<void>();
     _openingNativeAcpBridgeId = bridgeId;
     _openingNativeAcpSessionId = requestedSessionId;
+    _openingNativeAcpSessionRef = requestedSessionRef;
     _openingNativeAcpRequestGeneration = requestedGeneration;
     _openingNativeAcpWindow = completer.future;
     _nativeAcpWindowCancellation = cancellation;
@@ -9574,17 +9751,23 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           providerId: providerId,
           workingDirectory: workingDirectory,
           requestedSessionId: requestedSessionId,
+          requestedSessionRef: requestedSessionRef,
           requestGeneration: requestedGeneration,
           cancellation: cancellation.future,
         );
         completer.complete();
       } on Object catch (error, stackTrace) {
+        if (_autoOpenedNativeAcpBridgeId == bridgeId &&
+            _activeNativeAcpSessionKey?.bridgeId != bridgeId) {
+          _autoOpenedNativeAcpBridgeId = null;
+        }
         completer.completeError(error, stackTrace);
       } finally {
         if (identical(_openingNativeAcpWindow, completer.future)) {
           _openingNativeAcpWindow = null;
           _openingNativeAcpBridgeId = null;
           _openingNativeAcpSessionId = null;
+          _openingNativeAcpSessionRef = null;
           _openingNativeAcpRequestGeneration = null;
         }
         if (identical(_nativeAcpWindowCancellation, cancellation)) {
@@ -9613,10 +9796,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String? windowId,
     String? workingDirectory,
     String? requestedSessionId,
+    String? requestedSessionRef,
   }) async {
     bool requestIsCurrent() =>
         mounted && requestGeneration == _nativeAcpWindowRequestGeneration;
     if (!requestIsCurrent()) return;
+    bool matchesRequestedSession(String candidateSessionId) {
+      if (requestedSessionId != null) {
+        return candidateSessionId == requestedSessionId;
+      }
+      if (requestedSessionRef != null) {
+        return pushNativeChat(bridgeId, candidateSessionId)?.sessionRef ==
+            requestedSessionRef;
+      }
+      return true;
+    }
+
     final manager = ref.read(acpSessionManagerProvider);
     final tracked = manager.state.sessions
         .where(
@@ -9624,8 +9819,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               session.key.hostId == sshSession.hostId &&
               session.key.bridgeId == bridgeId &&
               session.key.providerId == providerId &&
-              (requestedSessionId == null ||
-                  session.key.acpSessionId == requestedSessionId),
+              matchesRequestedSession(session.key.acpSessionId),
         )
         .firstOrNull;
     if (tracked != null && tracked.isLive) {
@@ -9671,6 +9865,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     AcpRecentSessionRef? recent;
     if (tracked == null &&
         (requestedSessionId != null ||
+            requestedSessionRef != null ||
             remoteSessionId == null ||
             remoteSessionId.isEmpty)) {
       final recents = await manager.loadRecentSessions();
@@ -9681,8 +9876,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 candidate.hostId == sshSession.hostId &&
                 candidate.bridgeId == bridgeId &&
                 candidate.providerId == providerId &&
-                (requestedSessionId == null ||
-                    candidate.acpSessionId == requestedSessionId),
+                matchesRequestedSession(candidate.acpSessionId),
           )
           .firstOrNull;
     }
@@ -9691,9 +9885,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     final acpSessionId =
         requestedSessionId ??
-        ((remoteSessionId?.isNotEmpty ?? false)
-            ? remoteSessionId!
-            : tracked?.key.acpSessionId ?? recent?.acpSessionId);
+        (requestedSessionRef != null
+            ? (tracked?.key.acpSessionId ??
+                  recent?.acpSessionId ??
+                  ((remoteSessionId?.isNotEmpty ?? false)
+                      ? remoteSessionId
+                      : null))
+            : ((remoteSessionId?.isNotEmpty ?? false)
+                  ? remoteSessionId!
+                  : tracked?.key.acpSessionId ?? recent?.acpSessionId));
     if (acpSessionId == null || acpSessionId.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(

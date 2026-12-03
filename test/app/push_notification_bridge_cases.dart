@@ -274,6 +274,30 @@ void registerAppPushNotificationBridgeTests() {
         ),
       );
       expect(hostOnly.queryParameters, {'notificationTap': 't2'});
+
+      final nativeTarget = Uri.parse(
+        buildPushNotificationTerminalLocation(
+          PushNavigationTarget(
+            hostId: 4,
+            kind: PushEventKind.finished,
+            sessionName: 'main',
+            windowId: '@3',
+            bridgeId: '0123456789abcdef0123456789abcdef',
+            acpSessionRef: 'a' * 64,
+            connectionId: 21,
+          ),
+          notificationTapId: 't3',
+        ),
+      );
+      expect(nativeTarget.queryParameters, {
+        'connectionId': '21',
+        'tmuxSession': 'main',
+        'tmuxWindow': '0',
+        'tmuxWindowId': '@3',
+        'b': '0123456789abcdef0123456789abcdef',
+        'sr': 'a' * 64,
+        'notificationTap': 't3',
+      });
     });
 
     testWidgets('without push support the bridge is inert', (tester) async {

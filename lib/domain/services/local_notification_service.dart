@@ -740,6 +740,10 @@ const acpAgentChatBridgeQueryKey = 'b';
 /// chat route.
 const acpAgentChatSessionQueryKey = 's';
 
+/// Query key carrying the SHA-256 reference of the originating ACP session
+/// from a push notification tap.
+const acpAgentChatSessionRefQueryKey = 'sr';
+
 /// Safe fallback used when an ACP chat has no route beneath it.
 ///
 /// Native ACP sessions live in the MonkeyMux window navigator, so the fallback
