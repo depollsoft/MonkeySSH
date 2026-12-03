@@ -12,11 +12,18 @@ import '../providers/entity_list_providers.dart';
 
 /// Settings for closed-app agent notifications.
 ///
-/// Self-contained so it can move into the Notifications section planned in
-/// #934. Renders nothing in builds without Firebase or on other platforms.
+/// Self-contained so it can be embedded inside the Notifications settings
+/// category or rendered standalone. Renders nothing in builds without Firebase
+/// or on other platforms.
 class PushNotificationSettingsSection extends ConsumerWidget {
   /// Creates the section.
-  const PushNotificationSettingsSection({super.key});
+  ///
+  /// When [embedded] is true, omits the standalone `push` header so the caller
+  /// can place this section inside a grouped card under its own section title.
+  const PushNotificationSettingsSection({this.embedded = false, super.key});
+
+  /// Whether this section is embedded inside a grouped settings container.
+  final bool embedded;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -33,29 +40,30 @@ class PushNotificationSettingsSection extends ConsumerWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 28, 16, 8),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'push',
-                style: FluttyTheme.displayMono(
-                  fontSize: 13,
-                  color: theme.colorScheme.onSurface,
-                  letterSpacing: 0,
+        if (!embedded)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 28, 16, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'push',
+                  style: FluttyTheme.displayMono(
+                    fontSize: 13,
+                    color: theme.colorScheme.onSurface,
+                    letterSpacing: 0,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 2),
-              Text(
-                'Agent alerts while MonkeySSH is closed',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
+                const SizedBox(height: 2),
+                Text(
+                  'Agent alerts while MonkeySSH is closed',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
-        ),
         SwitchListTile(
           key: const ValueKey('push-settings-enabled'),
           secondary: const Icon(Icons.notifications_active_outlined),
@@ -71,6 +79,13 @@ class PushNotificationSettingsSection extends ConsumerWidget {
         if (state.failure case final failure? when !state.enabled)
           _FailureNote(failure: failure),
         if (state.enabled) ...[
+          if (embedded)
+            Divider(
+              height: 1,
+              thickness: 1,
+              indent: 16,
+              color: theme.colorScheme.outlineVariant,
+            ),
           for (final host in hosts)
             SwitchListTile(
               key: ValueKey('push-settings-host-${host.id}'),
@@ -107,6 +122,13 @@ class PushNotificationSettingsSection extends ConsumerWidget {
                   color: theme.colorScheme.onSurfaceVariant,
                 ),
               ),
+            ),
+          if (embedded)
+            Divider(
+              height: 1,
+              thickness: 1,
+              indent: 16,
+              color: theme.colorScheme.outlineVariant,
             ),
           _SendTestTile(enabled: !state.busy, controller: controller),
         ],

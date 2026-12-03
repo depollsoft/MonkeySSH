@@ -20,6 +20,7 @@ import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
+import 'package:monkeyssh/presentation/screens/settings/settings_components.dart';
 import 'package:monkeyssh/presentation/screens/settings_screen.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
@@ -110,7 +111,14 @@ Future<void> _pumpSettingsScreen(
   bool? pro,
   SecureTransferService? transferService,
   bool settle = true,
+  Size viewport = const Size(390, 844),
+  SettingsCategory? initialCategory,
 }) async {
+  tester.view.physicalSize = viewport;
+  tester.view.devicePixelRatio = 1;
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+
   final access = MonetizationState.initial(debugUnlockAvailable: false)
       .copyWith(
         entitlements: pro ?? false
@@ -136,7 +144,9 @@ Future<void> _pumpSettingsScreen(
         authServiceProvider.overrideWithValue(FakeAuthService()),
         authStateProvider.overrideWith(MockAuthStateNotifier.new),
       ],
-      child: const MaterialApp(home: SettingsScreen()),
+      child: MaterialApp(
+        home: SettingsScreen(initialCategory: initialCategory),
+      ),
     ),
   );
 
@@ -145,6 +155,31 @@ Future<void> _pumpSettingsScreen(
   } else {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
+  }
+}
+
+Future<void> _openCategory(
+  WidgetTester tester,
+  SettingsCategory category, {
+  bool settle = true,
+}) async {
+  final tile = find.byKey(category.hubKey);
+  await tester.scrollUntilVisible(
+    tile,
+    200,
+    scrollable: find.byType(Scrollable).first,
+  );
+  if (settle) {
+    await tester.pumpAndSettle();
+  } else {
+    await tester.pump();
+  }
+  await tester.tap(tile);
+  if (settle) {
+    await tester.pumpAndSettle();
+  } else {
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
   }
 }
 
@@ -176,21 +211,114 @@ void main() {
           .setMockMethodCallHandler(_backgroundSshChannel, null);
     });
 
+    testWidgets('displays hub groups and all core categories cleanly', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+
+      await _pumpSettingsScreen(tester, db: db);
+
+      expect(find.text('Settings'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('settings-search-field')),
+        findsOneWidget,
+      );
+      expect(find.text('MonkeySSH Pro'), findsOneWidget);
+      expect(find.text('workspace'), findsOneWidget);
+      expect(find.text('security & data'), findsOneWidget);
+      expect(find.text('system'), findsOneWidget);
+
+      expect(find.byKey(SettingsCategory.appearance.hubKey), findsOneWidget);
+      expect(find.byKey(SettingsCategory.terminal.hubKey), findsOneWidget);
+      expect(find.byKey(SettingsCategory.agents.hubKey), findsOneWidget);
+      expect(find.byKey(SettingsCategory.notifications.hubKey), findsOneWidget);
+      expect(find.byKey(SettingsCategory.security.hubKey), findsOneWidget);
+      expect(find.byKey(SettingsCategory.transfer.hubKey), findsOneWidget);
+      expect(find.byKey(SettingsCategory.about.hubKey), findsOneWidget);
+    });
+
+    testWidgets('search filters settings across categories and navigates', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+
+      await _pumpSettingsScreen(tester, db: db);
+
+      await tester.enterText(
+        find.byKey(const ValueKey('settings-search-field')),
+        'osc',
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('3 results'), findsOneWidget);
+      expect(find.text('Remote can update clipboard'), findsOneWidget);
+      expect(find.text('Remote can read clipboard'), findsOneWidget);
+      expect(find.text('Desktop notifications'), findsOneWidget);
+
+      await tester.tap(find.text('Desktop notifications'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('in-session alerts'), findsOneWidget);
+      expect(find.text('Bell sound'), findsOneWidget);
+    });
+
+    testWidgets('search shows empty state and clears cleanly', (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+
+      await _pumpSettingsScreen(tester, db: db);
+
+      await tester.enterText(
+        find.byKey(const ValueKey('settings-search-field')),
+        'zzzz-nonexistent',
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('no matching settings'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('settings-search-clear')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(SettingsCategory.appearance.hubKey), findsOneWidget);
+    });
+
+    testWidgets('uses master-detail layout on wide screens', (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+
+      await _pumpSettingsScreen(tester, db: db, viewport: const Size(960, 720));
+
+      expect(
+        find.byKey(const ValueKey('settings-appearance-preview')),
+        findsOneWidget,
+      );
+      expect(find.byKey(SettingsCategory.agents.hubKey), findsOneWidget);
+
+      await tester.tap(find.byKey(SettingsCategory.agents.hubKey));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('settings-agent-window-mode')),
+        findsOneWidget,
+      );
+      expect(find.text('Custom agents'), findsOneWidget);
+      expect(find.text('MCP servers'), findsOneWidget);
+    });
+
     for (final platform in [TargetPlatform.iOS, TargetPlatform.android]) {
       testWidgets('explains platform-specific local clipboard reads', (
         tester,
       ) async {
         final db = AppDatabase.forTesting(NativeDatabase.memory());
         addTearDown(db.close);
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
         await _pumpSettingsScreen(tester, db: db);
+        await _openCategory(tester, SettingsCategory.terminal);
         await tester.scrollUntilVisible(
           find.text('Remote can read clipboard'),
           300,
-          scrollable: find.byType(Scrollable).first,
+          scrollable: find.byType(Scrollable).last,
         );
         await tester.pumpAndSettle();
         expect(
@@ -206,64 +334,16 @@ void main() {
       }, variant: TargetPlatformVariant.only(platform));
     }
 
-    testWidgets('displays all sections', (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
-      await _pumpSettingsScreen(tester, db: db);
-
-      expect(find.text('Settings'), findsOneWidget);
-      expect(find.text('appearance'), findsOneWidget);
-      expect(find.text('security'), findsOneWidget);
-
-      await tester.scrollUntilVisible(
-        find.text('terminal'),
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('terminal'), findsOneWidget);
-
-      await tester.scrollUntilVisible(
-        find.text('import & export'),
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('import & export'), findsOneWidget);
-
-      await tester.scrollUntilVisible(
-        find.text('background ssh'),
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('background ssh'), findsOneWidget);
-
-      await tester.scrollUntilVisible(
-        find.text('about'),
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('about'), findsOneWidget);
-    });
-
     testWidgets(
       'free users must upgrade before enabling agent update indicators',
       (tester) async {
         final db = AppDatabase.forTesting(NativeDatabase.memory());
         addTearDown(db.close);
         await _pumpSettingsScreen(tester, db: db, pro: false);
+        await _openCategory(tester, SettingsCategory.agents);
         final tile = find.byKey(
           const ValueKey('settings-agent-update-notifications'),
         );
-        await tester.scrollUntilVisible(
-          tile,
-          300,
-          scrollable: find.byType(Scrollable).first,
-        );
-        await tester.pumpAndSettle();
         expect(tester.widget<SwitchListTile>(tile).value, isFalse);
         await tester.tap(tile);
         await tester.pumpAndSettle();
@@ -284,15 +364,10 @@ void main() {
       addTearDown(db.close);
 
       await _pumpSettingsScreen(tester, db: db, pro: true);
+      await _openCategory(tester, SettingsCategory.agents);
       final tile = find.byKey(
         const ValueKey('settings-agent-update-notifications'),
       );
-      await tester.scrollUntilVisible(
-        tile,
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.pumpAndSettle();
 
       expect(find.text('Agent update indicators'), findsOneWidget);
       expect(tester.widget<SwitchListTile>(tile).value, isTrue);
@@ -312,13 +387,8 @@ void main() {
       addTearDown(db.close);
 
       await _pumpSettingsScreen(tester, db: db);
+      await _openCategory(tester, SettingsCategory.agents);
       final tile = find.byKey(const ValueKey('settings-agent-window-mode'));
-      await tester.scrollUntilVisible(
-        tile,
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.pumpAndSettle();
 
       expect(find.textContaining('Ask every time'), findsOneWidget);
       expect(
@@ -326,10 +396,6 @@ void main() {
           'Choose Terminal or Native chat for each new agent window.',
         ),
         findsOneWidget,
-      );
-      expect(
-        tester.getTopLeft(tile).dy,
-        greaterThan(tester.getTopLeft(find.text('Font family')).dy),
       );
 
       await tester.tap(tile);
@@ -363,13 +429,7 @@ void main() {
       addTearDown(db.close);
 
       await _pumpSettingsScreen(tester, db: db);
-
-      await tester.scrollUntilVisible(
-        find.text('Shell completion popups'),
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.pumpAndSettle();
+      await _openCategory(tester, SettingsCategory.terminal);
 
       final tile = find.widgetWithText(
         SwitchListTile,
@@ -394,11 +454,12 @@ void main() {
       addTearDown(db.close);
 
       await _pumpSettingsScreen(tester, db: db);
+      await _openCategory(tester, SettingsCategory.terminal);
 
       await tester.scrollUntilVisible(
         find.text('Open forwarded links in app'),
         200,
-        scrollable: find.byType(Scrollable).first,
+        scrollable: find.byType(Scrollable).last,
       );
       await tester.pumpAndSettle();
 
@@ -418,20 +479,14 @@ void main() {
       );
     });
 
-    testWidgets('toggles desktop notifications from terminal settings', (
+    testWidgets('toggles desktop notifications from notifications settings', (
       tester,
     ) async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
 
       await _pumpSettingsScreen(tester, db: db);
-
-      await tester.scrollUntilVisible(
-        find.text('Desktop notifications'),
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.pumpAndSettle();
+      await _openCategory(tester, SettingsCategory.notifications);
 
       final tile = find.widgetWithText(SwitchListTile, 'Desktop notifications');
       expect(tile, findsOneWidget);
@@ -478,51 +533,45 @@ void main() {
       expect(find.text('Lifetime'), findsOneWidget);
     });
 
-    for (final (title, labels, setting, saved) in [
-      (
-        'Theme',
-        ['System default', 'Light', 'Dark'],
-        SettingKeys.themeMode,
+    testWidgets('theme mode and cursor style segmented controls persist', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      await _pumpSettingsScreen(tester, db: db);
+      await _openCategory(tester, SettingsCategory.appearance);
+
+      final themeSelector = find.byKey(
+        const ValueKey('settings-theme-mode-selector'),
+      );
+      expect(themeSelector, findsOneWidget);
+      await tester.tap(
+        find.descendant(of: themeSelector, matching: find.text('Dark')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        await SettingsService(db).getString(SettingKeys.themeMode),
         'dark',
-      ),
-      (
-        'Cursor style',
-        ['Block', 'Underline', 'Bar'],
-        SettingKeys.cursorStyle,
+      );
+
+      final cursorSelector = find.byKey(
+        const ValueKey('settings-cursor-style-selector'),
+      );
+      await tester.scrollUntilVisible(
+        cursorSelector,
+        200,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(of: cursorSelector, matching: find.text('Bar')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        await SettingsService(db).getString(SettingKeys.cursorStyle),
         'bar',
-      ),
-    ]) {
-      testWidgets('$title choices stay ordered and persist selection', (
-        tester,
-      ) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        await _pumpSettingsScreen(tester, db: db);
-        await tester.scrollUntilVisible(
-          find.text(title),
-          200,
-          scrollable: find.byType(Scrollable).first,
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.text(title));
-        await tester.pumpAndSettle();
-        final dialog = find.byType(AlertDialog);
-        expect(
-          tester
-              .widgetList<Text>(
-                find.descendant(of: dialog, matching: find.byType(Text)),
-              )
-              .map((text) => text.data),
-          [title, ...labels],
-        );
-        await tester.tap(
-          find.descendant(of: dialog, matching: find.text(labels.last)),
-        );
-        await tester.pumpAndSettle();
-        expect(find.byType(AlertDialog), findsNothing);
-        expect(await SettingsService(db).getString(setting), saved);
-      });
-    }
+      );
+    });
 
     for (final family in ['monospace', 'JetBrains Mono', 'Custom Mono']) {
       testWidgets('font size preview uses $family', (tester) async {
@@ -535,10 +584,11 @@ void main() {
         await container
             .read(fontFamilyNotifierProvider.notifier)
             .setFontFamily(family);
+        await _openCategory(tester, SettingsCategory.appearance);
         await tester.scrollUntilVisible(
           find.text('Font size'),
           200,
-          scrollable: find.byType(Scrollable).first,
+          scrollable: find.byType(Scrollable).last,
         );
         await tester.pumpAndSettle();
         await tester.tap(find.text('Font size'));
@@ -561,10 +611,11 @@ void main() {
       );
       // Native chat pinch zoom commits up to 32 pt through the same notifier.
       await container.read(fontSizeNotifierProvider.notifier).setFontSize(28);
+      await _openCategory(tester, SettingsCategory.appearance);
       await tester.scrollUntilVisible(
         find.text('Font size'),
         200,
-        scrollable: find.byType(Scrollable).first,
+        scrollable: find.byType(Scrollable).last,
       );
       await tester.pumpAndSettle();
       await tester.tap(find.text('Font size'));
@@ -583,11 +634,12 @@ void main() {
       addTearDown(db.close);
 
       await _pumpSettingsScreen(tester, db: db);
+      await _openCategory(tester, SettingsCategory.appearance);
 
       await tester.scrollUntilVisible(
         find.text('Font family'),
         200,
-        scrollable: find.byType(Scrollable).first,
+        scrollable: find.byType(Scrollable).last,
       );
       await tester.pumpAndSettle();
 
@@ -613,7 +665,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(AlertDialog), findsNothing);
       final container = ProviderScope.containerOf(
-        tester.element(find.byType(SettingsScreen)),
+        tester.element(find.byType(Scaffold)),
       );
       expect(container.read(fontFamilyNotifierProvider), 'JetBrains Mono');
     });
@@ -621,6 +673,10 @@ void main() {
     testWidgets('displays about section with version', (tester) async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
 
       await tester.pumpWidget(
         ProviderScope(
@@ -642,15 +698,10 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.scrollUntilVisible(
-        find.text('App version'),
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.pumpAndSettle();
+      await _openCategory(tester, SettingsCategory.about);
 
       expect(find.text('App version'), findsOneWidget);
-      expect(find.text('0.1.1 "Allen\'s Swamp Monkey" (123)'), findsOneWidget);
+      expect(find.text('0.1.1 "Allen\'s Swamp Monkey" (123)'), findsWidgets);
       expect(find.text('GitHub'), findsOneWidget);
       expect(find.text('App Review Demo'), findsOneWidget);
       expect(find.text('Licenses'), findsOneWidget);
@@ -659,6 +710,10 @@ void main() {
     testWidgets('navigates to App Review demo from About', (tester) async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
       final router = GoRouter(
         routes: [
           GoRoute(
@@ -687,12 +742,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.scrollUntilVisible(
-        find.text('App Review Demo'),
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.pumpAndSettle();
+      await _openCategory(tester, SettingsCategory.about);
 
       await tester.tap(find.text('App Review Demo'));
       await tester.pumpAndSettle();
@@ -703,6 +753,10 @@ void main() {
     testWidgets('displays preview metadata when available', (tester) async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
 
       await tester.pumpWidget(
         ProviderScope(
@@ -726,12 +780,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.scrollUntilVisible(
-        find.text('Preview build'),
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.pumpAndSettle();
+      await _openCategory(tester, SettingsCategory.about);
 
       expect(find.text('Preview build'), findsOneWidget);
       expect(
@@ -747,6 +796,7 @@ void main() {
       addTearDown(db.close);
 
       await _pumpSettingsScreen(tester, db: db);
+      await _openCategory(tester, SettingsCategory.security);
 
       expect(find.text('Set up app lock'), findsOneWidget);
       expect(find.text('Biometric authentication'), findsOneWidget);
@@ -764,6 +814,10 @@ void main() {
     ) async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
 
       await tester.pumpWidget(
         ProviderScope(
@@ -777,6 +831,7 @@ void main() {
       );
 
       await tester.pumpAndSettle();
+      await _openCategory(tester, SettingsCategory.security);
 
       final setupTile = tester.widget<ListTile>(
         find.widgetWithText(ListTile, 'Set up app lock'),
@@ -790,6 +845,10 @@ void main() {
     ) async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
       final router = GoRouter(
         routes: [
           GoRoute(
@@ -818,6 +877,7 @@ void main() {
       );
 
       await tester.pumpAndSettle();
+      await _openCategory(tester, SettingsCategory.security);
 
       await tester.tap(find.text('Set up app lock'));
       await tester.pumpAndSettle();
@@ -830,6 +890,10 @@ void main() {
       (tester) async {
         final db = AppDatabase.forTesting(NativeDatabase.memory());
         addTearDown(db.close);
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
 
         await tester.pumpWidget(
           ProviderScope(
@@ -845,6 +909,7 @@ void main() {
         );
 
         await tester.pumpAndSettle();
+        await _openCategory(tester, SettingsCategory.security);
 
         expect(find.text('Biometric authentication'), findsOneWidget);
         final biometricTile = find.widgetWithText(
@@ -869,6 +934,10 @@ void main() {
     ) async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
 
       await tester.pumpWidget(
         ProviderScope(
@@ -884,6 +953,7 @@ void main() {
       );
 
       await tester.pumpAndSettle();
+      await _openCategory(tester, SettingsCategory.security);
 
       final biometricTile = find.widgetWithText(
         SwitchListTile,
@@ -905,6 +975,10 @@ void main() {
     ) async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
       final authService = _ToggleableBiometricAuthService();
 
       await tester.pumpWidget(
@@ -919,6 +993,7 @@ void main() {
       );
 
       await tester.pumpAndSettle();
+      await _openCategory(tester, SettingsCategory.security);
 
       final biometricTile = find.widgetWithText(
         SwitchListTile,
@@ -939,6 +1014,10 @@ void main() {
       (tester) async {
         final db = AppDatabase.forTesting(NativeDatabase.memory());
         addTearDown(db.close);
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
         final authService = _ChangePinAuthService();
 
         await tester.pumpWidget(
@@ -953,6 +1032,7 @@ void main() {
         );
 
         await tester.pumpAndSettle();
+        await _openCategory(tester, SettingsCategory.security);
 
         await tester.tap(find.text('Change PIN'));
         await tester.pumpAndSettle();
@@ -985,6 +1065,10 @@ void main() {
     ) async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
       final authService = _ChangePinAuthService()..shouldSucceed = true;
 
       await tester.pumpWidget(
@@ -998,6 +1082,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await _openCategory(tester, SettingsCategory.security);
 
       await tester.tap(find.text('Change PIN'));
       await tester.pumpAndSettle();
@@ -1029,6 +1114,10 @@ void main() {
     ) async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
       final reportedErrors = <FlutterErrorDetails>[];
       final originalOnError = FlutterError.onError;
       FlutterError.onError = reportedErrors.add;
@@ -1048,6 +1137,7 @@ void main() {
       );
 
       await tester.pumpAndSettle();
+      await _openCategory(tester, SettingsCategory.security);
 
       await tester.tap(find.text('Change PIN'));
       await tester.pumpAndSettle();
@@ -1084,15 +1174,8 @@ void main() {
       addTearDown(db.close);
 
       await _pumpSettingsScreen(tester, db: db);
+      await _openCategory(tester, SettingsCategory.terminal);
 
-      await tester.scrollUntilVisible(
-        find.text('Battery optimization'),
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.pumpAndSettle();
-
-      expect(find.text('background ssh'), findsOneWidget);
       expect(find.text('Battery optimization'), findsOneWidget);
       expect(find.text('Enabled'), findsOneWidget);
       expect(
@@ -1108,6 +1191,10 @@ void main() {
     ) async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
       final completer = Completer<bool?>();
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(
@@ -1130,13 +1217,7 @@ void main() {
         ),
       );
       await tester.pump();
-
-      await tester.scrollUntilVisible(
-        find.text('Battery optimization'),
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.pump();
+      await _openCategory(tester, SettingsCategory.terminal, settle: false);
 
       final batteryOptimizationTile = find.widgetWithText(
         ListTile,
@@ -1178,13 +1259,7 @@ void main() {
           );
 
       await _pumpSettingsScreen(tester, db: db);
-
-      await tester.scrollUntilVisible(
-        find.text('Battery optimization'),
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.pumpAndSettle();
+      await _openCategory(tester, SettingsCategory.terminal);
 
       expect(find.text('Unavailable'), findsOneWidget);
       expect(
@@ -1219,13 +1294,7 @@ void main() {
             transferService: transferService,
             settle: false,
           );
-          await tester.scrollUntilVisible(
-            find.text('Export app data'),
-            300,
-            scrollable: find.byType(Scrollable).first,
-          );
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 300));
+          await _openCategory(tester, SettingsCategory.transfer, settle: false);
           await tester.tap(find.text('Export app data'));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 300));
@@ -1264,11 +1333,8 @@ void main() {
           expect(find.widgetWithText(SnackBar, message), findsOneWidget);
           expect(find.text('Export failed. Try again.'), findsNothing);
           expect(find.byType(AlertDialog), findsNothing);
-          expect(find.byType(SettingsScreen), findsOneWidget);
           expect(tester.takeException(), isNull);
         } finally {
-          // Pump cleanup inside the test's fake async zone, before database
-          // teardown, and resolve any dialog left open by a failed assertion.
           final navigators = find.byType(Navigator);
           if (navigators.evaluate().isNotEmpty) {
             tester

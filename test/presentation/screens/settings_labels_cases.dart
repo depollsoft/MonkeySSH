@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/app_metadata.dart';
+import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/telemetry_service.dart';
@@ -172,6 +173,74 @@ void registerPresentationScreensSettingsLabelsTests() {
           ),
         ),
         '2.0 (42)',
+      );
+    });
+
+    test('hub summary builders format concise live settings summaries', () {
+      expect(
+        settingsAppearanceSummary(
+          themeMode: ThemeMode.system,
+          fontLabel: 'System Monospace',
+          fontSize: 14,
+        ),
+        'System · 14 pt · System Mono',
+      );
+      expect(
+        settingsAppearanceSummary(
+          themeMode: ThemeMode.dark,
+          fontLabel: 'JetBrains Mono',
+          fontSize: 16,
+        ),
+        'Dark · 16 pt · JetBrains Mono',
+      );
+      expect(
+        settingsTerminalSummary(
+          wakeLock: true,
+          pathLinks: true,
+          sharedClipboard: true,
+        ),
+        'Awake · Links · Clipboard',
+      );
+      expect(
+        settingsTerminalSummary(
+          wakeLock: false,
+          pathLinks: true,
+          sharedClipboard: false,
+        ),
+        'Links · Keyboard',
+      );
+      expect(
+        settingsAgentsSummary(
+          windowMode: AgentWindowModePreference.preferNative,
+          handoffEnabled: true,
+        ),
+        'Prefer native chat · Handoff on',
+      );
+      expect(
+        settingsNotificationsSummary(
+          bellSound: true,
+          desktopNotifications: true,
+          pushAvailable: true,
+          pushEnabled: false,
+        ),
+        'Bell & desktop · Push off',
+      );
+      expect(
+        settingsNotificationsSummary(
+          bellSound: false,
+          desktopNotifications: true,
+          pushAvailable: false,
+          pushEnabled: false,
+        ),
+        'Desktop only',
+      );
+      expect(
+        settingsSecuritySummary(
+          authState: AuthState.unlocked,
+          telemetryAvailable: true,
+          telemetryEnabled: false,
+        ),
+        'App lock on · Analytics off',
       );
     });
   });
