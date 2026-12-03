@@ -300,6 +300,11 @@ class SSHTransport {
   /// A [Mac] used to authenticate data sent from the other side.
   Mac? _remoteMac;
 
+  /// Monotonic count of authenticated SSH packets received from the remote peer.
+  /// Used by [SSHKeepAlive] to avoid false timeouts while data is actively flowing.
+  int get inboundPacketCount => _inboundPacketCount;
+  int _inboundPacketCount = 0;
+
   /// The monotonic sequence number of local packets sent over this transport.
   /// Used for MAC computation and standard packet flow tracing.
   final _localPacketSN = SSHPacketSN.fromZero();
@@ -788,6 +793,7 @@ class SSHTransport {
       if (payload == null) {
         break;
       }
+      _inboundPacketCount += 1;
 
       // Note: no payload-specific length check here. RFC 4253 §6.1's 32768
       // byte figure is the payload size every implementation must *accept*,

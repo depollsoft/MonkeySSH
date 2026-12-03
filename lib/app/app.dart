@@ -151,6 +151,7 @@ class _BackgroundLifecycleBridgeState
   Set<int> _latestPinnedHomeScreenShortcutHostIds = const <int>{};
   bool _hasLoadedHomeScreenShortcutHosts = false;
   bool _hasLoadedPinnedHomeScreenShortcutHostIds = false;
+  AppLifecycleState? _lastLifecycleState;
   late final _tmuxAlertNavigation =
       NotificationNavigationScheduler<TmuxAlertNotificationPayload>(
         canNavigate: () =>
@@ -316,17 +317,15 @@ class _BackgroundLifecycleBridgeState
 
   void _listenForHomeScreenShortcutChanges() {
     final hostRepository = ref.read(hostRepositoryProvider);
-    _homeScreenShortcutHostsSubscription = hostRepository.watchAll().listen((
-      hosts,
-    ) {
-      _latestHomeScreenShortcutHosts = hosts;
-      _hasLoadedHomeScreenShortcutHosts = true;
-      _runLifecycleSync(
-        _syncHomeScreenShortcuts,
-        errorContext:
-            'while syncing home-screen shortcuts after the host list changed',
-      );
-    });
+    _homeScreenShortcutHostsSubscription =
+        hostRepository.watchHostMetadata().listen((hosts) {
+          _latestHomeScreenShortcutHosts = hosts;
+          _hasLoadedHomeScreenShortcutHosts = true;
+          _runLifecycleSync(
+            _syncHomeScreenShortcuts,
+            errorContext: 'while syncing home-screen shortcuts after the host list changed',
+          );
+        });
 
     final preferencesService = ref.read(
       homeScreenShortcutPreferencesServiceProvider,
@@ -410,6 +409,13 @@ class _BackgroundLifecycleBridgeState
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    final previousState = _lastLifecycleState;
+    _lastLifecycleState = state;
+    final returningToForeground =
+        state == AppLifecycleState.resumed &&
+        (previousState == AppLifecycleState.inactive ||
+            previousState == AppLifecycleState.hidden ||
+            previousState == AppLifecycleState.paused);
     final isForeground = switch (state) {
       AppLifecycleState.resumed || AppLifecycleState.inactive => true,
       AppLifecycleState.hidden ||
@@ -421,6 +427,14 @@ class _BackgroundLifecycleBridgeState
         await _syncAuthLifecycle(state);
         if (isForeground) {
           await _syncForegroundBackgroundStatus();
+          if (returningToForeground && mounted) {
+            unawaited(
+              ref
+                  .read(activeSessionsProvider.notifier)
+                  .probeActiveSessionsOnResume()
+                  .catchError((Object _) {}),
+            );
+          }
         } else {
           await _syncBackgroundState();
         }

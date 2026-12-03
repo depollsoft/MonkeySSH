@@ -398,7 +398,7 @@ class ShellCompletionService {
       final stdout = StringBuffer();
       final stdoutFuture = exec.stdout
           .cast<List<int>>()
-          .transform(utf8.decoder)
+          .transform(const Utf8Decoder(allowMalformed: true))
           .forEach((chunk) {
             if (stdout.length >= outputLimit) {
               return;

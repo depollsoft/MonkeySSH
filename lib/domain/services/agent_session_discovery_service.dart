@@ -5339,14 +5339,32 @@ class AgentSessionDiscoveryService {
         session.execute(command),
         _execOutputTimeout,
       );
+      var finished = false;
       try {
         execSession.stderr.drain<void>().ignore();
-        return await _readStdoutUntilDoneMarker(
+        final output = await _readStdoutUntilDoneMarker(
           execSession,
           onTimeout: () => run?.outputTimedOut = true,
         );
+        finished = !(run?.outputTimedOut ?? false);
+        return output;
       } finally {
-        execSession.close();
+        if (finished) {
+          execSession.close();
+        } else {
+          unawaited(
+            closeAbandonedSshExec(execSession, grace: Duration.zero).then<void>(
+              (_) {},
+              onError: (Object _, StackTrace _) {
+                try {
+                  execSession.close();
+                } on Object {
+                  // Best-effort teardown on synthetic mocks or closed peers.
+                }
+              },
+            ),
+          );
+        }
       }
     }, priority: SshExecPriority.low);
   }
@@ -5382,7 +5400,7 @@ class AgentSessionDiscoveryService {
   }) async => (await readCommandOutputUntilMarker(
     execSession.stdout
         .cast<List<int>>()
-        .transform(utf8.decoder)
+        .transform(const Utf8Decoder(allowMalformed: true))
         .timeout(_execOutputTimeout)
         .transform(
           StreamTransformer<String, String>.fromHandlers(

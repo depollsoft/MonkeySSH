@@ -1042,7 +1042,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
     final position = _controller.position;
     final destination = position.minScrollExtent;
-    if (MediaQuery.maybeOf(context)?.disableAnimations ?? false) {
+    if (MediaQuery.maybeDisableAnimationsOf(context) ?? false) {
       _controller.jumpTo(destination);
       return;
     }
@@ -1310,8 +1310,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     // reliable here because a cached off-screen child may be considered
     // revealed without moving the outer CustomScrollView to its beginning.
     if (!mounted) return;
-    final reduceMotion =
-        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     for (var attempt = 0; attempt < 12; attempt++) {
       if (superseded()) return;
       final sliver = _sliverListKey.currentContext?.findRenderObject();
@@ -1927,8 +1926,7 @@ class _UserPromptNavigation extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final reduceMotion =
-        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     return AnimatedOpacity(
       key: const ValueKey('acp-user-prompt-navigation'),
       opacity: visible ? 1 : 0,
@@ -2241,19 +2239,20 @@ class _AssistantMessage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final streaming = entry.status == AcpStreamStatus.streaming;
-    final markdownView = AcpMarkdown(
-      data: markdown ?? entry.markdown,
-      onTapLink: onTapLink,
-      imageResolver: imageResolver,
-      onTapImage: onTapImage,
-      onCopyCode: onCopyCode,
-    );
     final part = partIndex;
     final count = partCount;
     final partDescription = part != null && count != null
         ? ', part ${part + 1} of $count'
         : '';
     final isFinalPart = part == null || count == null || part == count - 1;
+    final markdownView = AcpMarkdown(
+      data: markdown ?? entry.markdown,
+      onTapLink: onTapLink,
+      imageResolver: imageResolver,
+      onTapImage: onTapImage,
+      onCopyCode: onCopyCode,
+      isStreaming: streaming && isFinalPart,
+    );
     // Audio clips and MCP App cards follow the message text, on its final
     // virtual segment only, so players and cards are built only once that
     // segment is laid out and disposed with it when scrolled away.

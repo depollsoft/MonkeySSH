@@ -313,19 +313,12 @@ class AuthService {
     required String pin,
     required List<int> salt,
     required int iterations,
-  }) async {
-    final pbkdf2 = Pbkdf2(
-      macAlgorithm: Hmac.sha256(),
-      iterations: iterations,
-      bits: _pinKdfBits,
-    );
-    final secretKey = await pbkdf2.deriveKey(
-      secretKey: SecretKey(utf8.encode(pin)),
-      nonce: salt,
-    );
-    final hashBytes = await secretKey.extractBytes();
-    return base64Encode(hashBytes);
-  }
+  }) => compute(_derivePinHashIsolate, (
+    pin: pin,
+    salt: Uint8List.fromList(salt),
+    iterations: iterations,
+    bits: _pinKdfBits,
+  ));
 
   ({int iterations, String hash})? _parsePinRecord(String value) {
     try {
@@ -373,6 +366,22 @@ class AuthService {
     }
     return mismatch == 0;
   }
+}
+
+Future<String> _derivePinHashIsolate(
+  ({String pin, Uint8List salt, int iterations, int bits}) args,
+) async {
+  final pbkdf2 = Pbkdf2(
+    macAlgorithm: Hmac.sha256(),
+    iterations: args.iterations,
+    bits: args.bits,
+  );
+  final secretKey = await pbkdf2.deriveKey(
+    secretKey: SecretKey(utf8.encode(args.pin)),
+    nonce: args.salt,
+  );
+  final hashBytes = await secretKey.extractBytes();
+  return base64Encode(hashBytes);
 }
 
 Future<String> _defaultLocalizedReason() async {

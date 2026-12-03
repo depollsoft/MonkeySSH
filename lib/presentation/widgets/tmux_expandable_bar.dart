@@ -745,7 +745,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     );
     if (hasNewAlert &&
         mounted &&
-        !(MediaQuery.maybeOf(context)?.disableAnimations ?? false)) {
+        !(MediaQuery.maybeDisableAnimationsOf(context) ?? false)) {
       unawaited(_bounceController.forward(from: 0));
     }
     final notifiedWindowKeys = _syncForwardedNotifications(windows);

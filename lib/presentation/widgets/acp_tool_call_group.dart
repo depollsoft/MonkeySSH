@@ -131,8 +131,7 @@ class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
     final surfaces = AcpToolSurfaces.of(context);
     final monoStyle = AcpChatTypography.monoStyleOf(context);
     final summary = _summary;
-    final reduceMotion =
-        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final active = summary.activeCall;
     final surfaceBackground = surfaces.header;
     final primaryText = legibleDiffColor(

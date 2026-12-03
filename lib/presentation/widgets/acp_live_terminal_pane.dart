@@ -206,8 +206,7 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
       setState(() => _followTail = true);
     }
     if (!_scroll.hasClients) return;
-    final reduceMotion =
-        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final target = _scroll.position.maxScrollExtent;
     if (reduceMotion) {
       _scroll.jumpTo(target);

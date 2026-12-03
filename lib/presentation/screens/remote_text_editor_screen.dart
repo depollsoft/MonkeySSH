@@ -78,21 +78,6 @@ double resolveRemoteEditorVisualScale({
 int resolveRemoteEditorGutterDigitSlots(int lineCount) =>
     math.max(_remoteEditorGutterDigitSlots, lineCount.toString().length);
 
-TextPainter _layoutUnwrappedEditorTextSpan({
-  required InlineSpan textSpan,
-  required TextDirection textDirection,
-  required TextScaler textScaler,
-}) => TextPainter(
-  text: textSpan,
-  textDirection: textDirection,
-  textScaler: textScaler,
-)..layout();
-
-double _measureLaidOutUnwrappedEditorContentWidth(
-  TextPainter painter,
-  double trailingSlack,
-) => painter.width > 0 ? painter.width + trailingSlack : 0;
-
 /// Computes the text offsets where each logical line begins.
 @visibleForTesting
 List<int> computeRemoteEditorLineStartOffsets(String text) {
@@ -265,15 +250,42 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   bool _isPinchZooming = false;
   String? _cachedText;
   List<int> _cachedLineStartOffsets = const [0];
+  int _cachedLongestLineStart = 0;
+  int _cachedLongestLineEnd = 0;
+  int _cachedLongestNonAsciiStart = -1;
+  int _cachedLongestNonAsciiEnd = -1;
+  String _cachedLongestLine = '';
+  String _cachedLongestNonAsciiLine = '';
   TextSelection? _cachedSelection;
   ({int line, int column}) _cachedCaretPosition = (line: 1, column: 1);
+  bool _lastHasUnsavedChanges = false;
+  int _lastLineCount = 1;
+  String _lastLongestLine = '';
+  String _lastLongestNonAsciiLine = '';
   String? _cachedMeasuredWidthText;
   double? _cachedMeasuredWidth;
-  TextPainter? _cachedMeasuredTextPainter;
   TextDirection? _cachedMeasuredWidthTextDirection;
   double? _cachedMeasuredWidthTextScale;
   String? _cachedMeasuredWidthFontFamily;
   double? _cachedMeasuredWidthFontSize;
+  ({
+    String? fontFamily,
+    double? fontSize,
+    double? height,
+    TextDirection textDirection,
+    TextScaler textScaler,
+    double lineHeight,
+  })?
+  _cachedLineHeight;
+  ({
+    int digits,
+    String? fontFamily,
+    double? fontSize,
+    TextDirection textDirection,
+    TextScaler textScaler,
+    double width,
+  })?
+  _cachedGutterWidth;
   String? _cachedCaretXText;
   String? _cachedCaretXFontFamily;
   double? _cachedCaretXFontSize;
@@ -296,6 +308,10 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     widget.controller.addListener(_handleControllerChanged);
     _editorScrollController.addListener(_syncLineNumberScrollOffset);
     _refreshCachedMetrics();
+    _lastHasUnsavedChanges = _hasUnsavedChanges;
+    _lastLineCount = _lineCount;
+    _lastLongestLine = _cachedLongestLine;
+    _lastLongestNonAsciiLine = _cachedLongestNonAsciiLine;
     _scheduleSelectionVisibilityUpdate();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
@@ -316,10 +332,12 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
       _cachedSelection = null;
       _cachedMeasuredWidthText = null;
       _cachedMeasuredWidth = null;
-      _cachedMeasuredTextPainter?.dispose();
-      _cachedMeasuredTextPainter = null;
       _cachedCaretX = null;
       _refreshCachedMetrics();
+      _lastHasUnsavedChanges = _hasUnsavedChanges;
+      _lastLineCount = _lineCount;
+      _lastLongestLine = _cachedLongestLine;
+      _lastLongestNonAsciiLine = _cachedLongestNonAsciiLine;
       _scheduleSelectionVisibilityUpdate();
     }
     if (oldWidget.initialFontSize != widget.initialFontSize &&
@@ -350,7 +368,6 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
 
   @override
   void dispose() {
-    _cachedMeasuredTextPainter?.dispose();
     widget.controller.removeListener(_handleControllerChanged);
     _editorFocusNode.dispose();
     _editorScrollController
@@ -385,6 +402,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
         nextText: text,
         previousLineStartOffsets: _cachedLineStartOffsets,
       );
+      _updateLongestLineBounds(text, _cachedLineStartOffsets);
       _cachedText = text;
     }
 
@@ -398,12 +416,81 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     }
   }
 
+  void _updateLongestLineBounds(String text, List<int> lineStarts) {
+    var longestStart = 0;
+    var longestEnd = 0;
+    var longestLen = -1;
+    var longestNonAsciiStart = -1;
+    var longestNonAsciiEnd = -1;
+    var longestNonAsciiWeightedLen = -1;
+    final lineCount = lineStarts.length;
+    for (var i = 0; i < lineCount; i++) {
+      final start = lineStarts[i];
+      var end = i + 1 < lineCount ? lineStarts[i + 1] - 1 : text.length;
+      if (end > start && text.codeUnitAt(end - 1) == 13) {
+        end--;
+      }
+      final len = end - start;
+      if (len > longestLen) {
+        longestLen = len;
+        longestStart = start;
+        longestEnd = end;
+      }
+      // Weight non-ASCII code units as double-width so same-length wide-glyph
+      // edits (e.g. 'aあ' -> 'いあ') still win as the widest non-ASCII line.
+      if (len * 2 > longestNonAsciiWeightedLen) {
+        var nonAsciiCount = 0;
+        for (var j = start; j < end; j++) {
+          if (text.codeUnitAt(j) > 0x7F) {
+            nonAsciiCount++;
+          }
+        }
+        if (nonAsciiCount > 0) {
+          final weightedLen = len + nonAsciiCount;
+          if (weightedLen > longestNonAsciiWeightedLen) {
+            longestNonAsciiWeightedLen = weightedLen;
+            longestNonAsciiStart = start;
+            longestNonAsciiEnd = end;
+          }
+        }
+      }
+    }
+    _cachedLongestLineStart = longestStart;
+    _cachedLongestLineEnd = longestEnd;
+    _cachedLongestNonAsciiStart = longestNonAsciiStart;
+    _cachedLongestNonAsciiEnd = longestNonAsciiEnd;
+    _cachedLongestLine = longestEnd > longestStart
+        ? text.substring(longestStart, longestEnd)
+        : '';
+    _cachedLongestNonAsciiLine =
+        longestNonAsciiStart >= 0 && longestNonAsciiEnd > longestNonAsciiStart
+        ? text.substring(longestNonAsciiStart, longestNonAsciiEnd)
+        : '';
+  }
+
   void _handleControllerChanged() {
     if (!mounted) {
       return;
     }
     _refreshCachedMetrics();
-    setState(() {});
+    final unsaved = _hasUnsavedChanges;
+    final lineCount = _lineCount;
+    final longestLine = _cachedLongestLine;
+    final longestNonAsciiLine = _cachedLongestNonAsciiLine;
+    final needsScreenRebuild =
+        _previewing ||
+        unsaved != _lastHasUnsavedChanges ||
+        lineCount != _lastLineCount ||
+        (!_wrapLines &&
+            (longestLine != _lastLongestLine ||
+                longestNonAsciiLine != _lastLongestNonAsciiLine));
+    _lastHasUnsavedChanges = unsaved;
+    _lastLineCount = lineCount;
+    _lastLongestLine = longestLine;
+    _lastLongestNonAsciiLine = longestNonAsciiLine;
+    if (needsScreenRebuild) {
+      setState(() {});
+    }
     _scheduleSelectionVisibilityUpdate();
   }
 
@@ -425,6 +512,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
       }
       setState(() {
         _initialText = savedText;
+        _lastHasUnsavedChanges = _hasUnsavedChanges;
         _saving = false;
       });
       _popAfterSave(true);
@@ -552,6 +640,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
       // The edits are safe in the copy, so leaving needs no confirmation.
       setState(() {
         _initialText = text;
+        _lastHasUnsavedChanges = _hasUnsavedChanges;
         _saving = false;
       });
       _popAfterSave(RemoteEditorSavedCopy(copyName));
@@ -591,6 +680,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
       );
       setState(() {
         _initialText = text;
+        _lastHasUnsavedChanges = _hasUnsavedChanges;
         _saving = false;
       });
       _showSnackBar('Loaded the host version of "${widget.fileName}"');
@@ -654,16 +744,11 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     );
     final textDirection = Directionality.of(context);
     final textScaler = MediaQuery.textScalerOf(context);
-    final measuredTextPainter = _layoutUnwrappedContentTextPainter(
-      context,
-      editorStyle,
-    );
     final caretX = _resolveCaretX(
-      painter: measuredTextPainter,
       selection: selection,
       style: editorStyle,
       textDirection: textDirection,
-      textScale: textScaler.scale(1),
+      textScaler: textScaler,
     );
     final currentOffset = _horizontalScrollController.offset;
     final viewportEnd = currentOffset + _editorViewportWidth;
@@ -789,93 +874,195 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     );
   }
 
-  InlineSpan _buildMeasuredTextSpan(BuildContext context, TextStyle style) =>
-      widget.controller.buildTextSpan(
-        context: context,
-        style: style,
-        withComposing: false,
-      );
-
   double _measureLineHeight(BuildContext context, TextStyle style) {
+    final textDirection = Directionality.of(context);
+    final textScaler = MediaQuery.textScalerOf(context);
+    final cached = _cachedLineHeight;
+    if (cached != null &&
+        cached.fontFamily == style.fontFamily &&
+        cached.fontSize == style.fontSize &&
+        cached.height == style.height &&
+        cached.textDirection == textDirection &&
+        cached.textScaler == textScaler) {
+      return cached.lineHeight;
+    }
     final painter = TextPainter(
       text: TextSpan(text: '0', style: style),
-      textDirection: Directionality.of(context),
-      textScaler: MediaQuery.textScalerOf(context),
+      textDirection: textDirection,
+      textScaler: textScaler,
       maxLines: 1,
     )..layout();
     final height = painter.height;
     painter.dispose();
+    _cachedLineHeight = (
+      fontFamily: style.fontFamily,
+      fontSize: style.fontSize,
+      height: style.height,
+      textDirection: textDirection,
+      textScaler: textScaler,
+      lineHeight: height,
+    );
     return height;
   }
 
   double _resolveGutterWidth(BuildContext context, TextStyle style) {
     final digits = resolveRemoteEditorGutterDigitSlots(_lineCount);
+    final textDirection = Directionality.of(context);
+    final textScaler = MediaQuery.textScalerOf(context);
+    final cached = _cachedGutterWidth;
+    if (cached != null &&
+        cached.digits == digits &&
+        cached.fontFamily == style.fontFamily &&
+        cached.fontSize == style.fontSize &&
+        cached.textDirection == textDirection &&
+        cached.textScaler == textScaler) {
+      return cached.width;
+    }
     final painter = TextPainter(
       text: TextSpan(text: ''.padRight(digits, '8'), style: style),
-      textDirection: Directionality.of(context),
-      textScaler: MediaQuery.textScalerOf(context),
+      textDirection: textDirection,
+      textScaler: textScaler,
+      maxLines: 1,
+    )..layout();
+    final width =
+        painter.width +
+        _remoteEditorGutterLeftPadding +
+        _remoteEditorGutterRightPadding;
+    painter.dispose();
+    _cachedGutterWidth = (
+      digits: digits,
+      fontFamily: style.fontFamily,
+      fontSize: style.fontSize,
+      textDirection: textDirection,
+      textScaler: textScaler,
+      width: width,
+    );
+    return width;
+  }
+
+  double _measureLineSpanWidth(
+    InlineSpan lineSpan, {
+    required TextDirection textDirection,
+    required TextScaler textScaler,
+  }) {
+    final painter = TextPainter(
+      text: lineSpan,
+      textDirection: textDirection,
+      textScaler: textScaler,
       maxLines: 1,
     )..layout();
     final width = painter.width;
     painter.dispose();
-    return width +
-        _remoteEditorGutterLeftPadding +
-        _remoteEditorGutterRightPadding;
+    return width;
   }
 
-  TextPainter _layoutUnwrappedContentTextPainter(
+  InlineSpan _lineSpanForRange(
     BuildContext context,
     TextStyle style,
-  ) {
+    String text,
+    int start,
+    int end, {
+    TextSpan? cachedFullSpan,
+  }) {
+    if (start >= end || start < 0 || end > text.length) {
+      return TextSpan(text: '', style: style);
+    }
+    if (widget.controller.runtimeType == TextEditingController) {
+      return TextSpan(text: text.substring(start, end), style: style);
+    }
+    final fullSpan =
+        cachedFullSpan ??
+        widget.controller.buildTextSpan(
+          context: context,
+          style: style,
+          withComposing: false,
+        );
+    return _sliceTextSpan(fullSpan, start, end, fallbackStyle: style);
+  }
+
+  double _measureUnwrappedContentWidth(BuildContext context, TextStyle style) {
     final text = widget.controller.text;
     final textDirection = Directionality.of(context);
     final textScaler = MediaQuery.textScalerOf(context);
     final textScale = textScaler.scale(1);
 
-    if (_cachedMeasuredTextPainter != null &&
-        _cachedMeasuredWidth != null &&
+    if (_cachedMeasuredWidth != null &&
         identical(_cachedMeasuredWidthText, text) &&
         _cachedMeasuredWidthTextDirection == textDirection &&
         _cachedMeasuredWidthTextScale == textScale &&
         _cachedMeasuredWidthFontFamily == style.fontFamily &&
         _cachedMeasuredWidthFontSize == style.fontSize) {
-      return _cachedMeasuredTextPainter!;
+      return _cachedMeasuredWidth!;
     }
 
-    final painter = _layoutUnwrappedEditorTextSpan(
-      textSpan: _buildMeasuredTextSpan(context, style),
-      textDirection: textDirection,
-      textScaler: textScaler,
-    );
+    if (!identical(_cachedText, text)) {
+      _refreshCachedMetrics();
+    }
+    final fullSpan = widget.controller.runtimeType == TextEditingController
+        ? null
+        : widget.controller.buildTextSpan(
+            context: context,
+            style: style,
+            withComposing: false,
+          );
+    var maxLineWidth = 0.0;
+    if (_cachedLongestLineEnd > _cachedLongestLineStart &&
+        _cachedLongestLineEnd <= text.length) {
+      maxLineWidth = _measureLineSpanWidth(
+        _lineSpanForRange(
+          context,
+          style,
+          text,
+          _cachedLongestLineStart,
+          _cachedLongestLineEnd,
+          cachedFullSpan: fullSpan,
+        ),
+        textDirection: textDirection,
+        textScaler: textScaler,
+      );
+    }
+    if (_cachedLongestNonAsciiStart >= 0 &&
+        (_cachedLongestNonAsciiStart != _cachedLongestLineStart ||
+            _cachedLongestNonAsciiEnd != _cachedLongestLineEnd) &&
+        _cachedLongestNonAsciiEnd <= text.length) {
+      final nonAsciiWidth = _measureLineSpanWidth(
+        _lineSpanForRange(
+          context,
+          style,
+          text,
+          _cachedLongestNonAsciiStart,
+          _cachedLongestNonAsciiEnd,
+          cachedFullSpan: fullSpan,
+        ),
+        textDirection: textDirection,
+        textScaler: textScaler,
+      );
+      if (nonAsciiWidth > maxLineWidth) {
+        maxLineWidth = nonAsciiWidth;
+      }
+    }
+    final measuredWidth = maxLineWidth > 0
+        ? maxLineWidth + _unwrappedEditorTrailingSlack
+        : 0.0;
     _cachedMeasuredWidthText = text;
-    _cachedMeasuredWidth = _measureLaidOutUnwrappedEditorContentWidth(
-      painter,
-      _unwrappedEditorTrailingSlack,
-    );
-    _cachedMeasuredTextPainter?.dispose();
-    _cachedMeasuredTextPainter = painter;
+    _cachedMeasuredWidth = measuredWidth;
     _cachedMeasuredWidthTextDirection = textDirection;
     _cachedMeasuredWidthTextScale = textScale;
     _cachedMeasuredWidthFontFamily = style.fontFamily;
     _cachedMeasuredWidthFontSize = style.fontSize;
-    return painter;
-  }
-
-  double _measureUnwrappedContentWidth(BuildContext context, TextStyle style) {
-    _layoutUnwrappedContentTextPainter(context, style);
-    return _cachedMeasuredWidth!;
+    return measuredWidth;
   }
 
   /// Returns the caret's horizontal pixel position, caching the result when
   /// text identity, style, direction, scale, and extent offset are unchanged.
   double _resolveCaretX({
-    required TextPainter painter,
     required TextSelection selection,
     required TextStyle style,
     required TextDirection textDirection,
-    required double textScale,
+    required TextScaler textScaler,
   }) {
     final text = widget.controller.text;
+    final textScale = textScaler.scale(1);
     final extentOffset = selection.extentOffset.clamp(0, text.length);
     if (_cachedCaretX != null &&
         identical(_cachedCaretXText, text) &&
@@ -886,9 +1073,27 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
         _cachedCaretXExtentOffset == extentOffset) {
       return _cachedCaretX!;
     }
-    final caretX = painter
-        .getOffsetForCaret(TextPosition(offset: extentOffset), Rect.zero)
-        .dx;
+    if (!identical(_cachedText, text)) {
+      _refreshCachedMetrics();
+    }
+    final lineIndex = _resolveRemoteEditorLineIndex(
+      _cachedLineStartOffsets,
+      extentOffset,
+    );
+    final lineStartOffset = _cachedLineStartOffsets[lineIndex];
+    final caretX = lineStartOffset >= extentOffset
+        ? 0.0
+        : _measureLineSpanWidth(
+            _lineSpanForRange(
+              context,
+              style,
+              text,
+              lineStartOffset,
+              extentOffset,
+            ),
+            textDirection: textDirection,
+            textScaler: textScaler,
+          );
     _cachedCaretXText = text;
     _cachedCaretXFontFamily = style.fontFamily;
     _cachedCaretXFontSize = style.fontSize;
@@ -910,7 +1115,6 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
       pinchFontSize: _pinchFontSize,
     );
     final lineHeight = _measureLineHeight(context, editorTextStyle);
-    final caretPosition = _caretPosition;
     final previewBuilder = widget.previewBuilder;
     final previewing = _previewing && previewBuilder != null;
     // One title for both modes; the toggle says which one is showing.
@@ -1011,7 +1215,6 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                       editorTextStyle: editorTextStyle,
                       editorVisualScale: editorVisualScale,
                       lineHeight: lineHeight,
-                      caretPosition: caretPosition,
                       displayedFontSize: displayedFontSize,
                     ),
                   ),
@@ -1038,7 +1241,6 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     required TextStyle editorTextStyle,
     required double editorVisualScale,
     required double lineHeight,
-    required ({int line, int column}) caretPosition,
     required double displayedFontSize,
   }) => SafeArea(
     top: false,
@@ -1162,12 +1364,18 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                     runSpacing: 8,
                     spacing: 16,
                     children: [
-                      Text(
-                        'Line ${caretPosition.line}, Column ${caretPosition.column}',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: colors.statusForeground,
-                          fontWeight: FontWeight.w600,
-                        ),
+                      ValueListenableBuilder<TextEditingValue>(
+                        valueListenable: widget.controller,
+                        builder: (context, _, _) {
+                          final pos = _caretPosition;
+                          return Text(
+                            'Line ${pos.line}, Column ${pos.column}',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: colors.statusForeground,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          );
+                        },
                       ),
                       Text(
                         _wrapLines ? 'Wrap on' : 'Wrap off',
@@ -1320,4 +1528,61 @@ List<int> _updateRemoteEditorLineStartOffsets({
     return previousLineStartOffsets;
   }
   return computeRemoteEditorLineStartOffsets(nextText);
+}
+
+/// Extracts the styled sub-span covering `[start, end)` from [root] so a single
+/// line can be measured without laying out the entire document.
+TextSpan _sliceTextSpan(
+  TextSpan root,
+  int start,
+  int end, {
+  required TextStyle fallbackStyle,
+}) {
+  final out = <TextSpan>[];
+  var offset = 0;
+
+  void visit(TextSpan span, TextStyle inheritedStyle) {
+    if (offset >= end) {
+      return;
+    }
+    final effectiveStyle = span.style == null
+        ? inheritedStyle
+        : inheritedStyle.merge(span.style);
+    final text = span.text;
+    if (text != null && text.isNotEmpty) {
+      final spanStart = offset;
+      final spanEnd = offset + text.length;
+      offset = spanEnd;
+      if (spanEnd > start && spanStart < end) {
+        final sliceStart = math.max(0, start - spanStart);
+        final sliceEnd = math.min(text.length, end - spanStart);
+        out.add(
+          TextSpan(
+            text: text.substring(sliceStart, sliceEnd),
+            style: effectiveStyle,
+          ),
+        );
+      }
+    }
+    final children = span.children;
+    if (children != null) {
+      for (final child in children) {
+        if (offset >= end) {
+          break;
+        }
+        if (child is TextSpan) {
+          visit(child, effectiveStyle);
+        }
+      }
+    }
+  }
+
+  visit(root, fallbackStyle);
+  if (out.isEmpty) {
+    return TextSpan(text: '', style: fallbackStyle);
+  }
+  if (out.length == 1) {
+    return out.first;
+  }
+  return TextSpan(style: fallbackStyle, children: out);
 }

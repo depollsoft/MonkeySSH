@@ -223,6 +223,27 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     return null;
   }
 
+  static const _maxTerminalPathCacheEntries = 256;
+
+  int _terminalPathSnapshotRowSignature(
+    Buffer buffer,
+    int startRow,
+    int endRow,
+  ) {
+    const mask = 0x3FFFFFFFFFFFFFFF;
+    const prime = 0x100000001b3;
+    final from = max(0, startRow - 1);
+    final to = min(buffer.height - 1, endRow + 1);
+    var hash = (0xcbf29ce484222325 ^ ((startRow << 16) | endRow)) & mask;
+    for (var i = from; i <= to; i++) {
+      final line = buffer.lines[i];
+      hash = ((hash ^ identityHashCode(line)) * prime) & mask;
+      hash = ((hash ^ line.revision) * prime) & mask;
+      hash = ((hash ^ (line.isWrapped ? 1 : 0)) * prime) & mask;
+    }
+    return hash;
+  }
+
   _TerminalPathTapSnapshot? _buildTerminalPathTapSnapshot(int row) {
     final buffer = _terminal.buffer;
     if (row < 0 || row >= buffer.height) {
@@ -244,16 +265,20 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       buffer.viewHeight,
       buffer.height,
     );
-    if (_terminalPathSnapshotCacheGeneration != _terminalContentGeneration ||
-        _terminalPathSnapshotCacheGeometry != geometry) {
-      _terminalPathSnapshotCacheGeneration = _terminalContentGeneration;
+    if (_terminalPathSnapshotCacheGeometry != geometry) {
       _terminalPathSnapshotCacheGeometry = geometry;
       _terminalPathSnapshotCache.clear();
-      _terminalPathAnalysisCache.clear();
     }
 
-    if (_terminalPathSnapshotCache.containsKey(cacheKey)) {
-      return _terminalPathSnapshotCache[cacheKey];
+    final cached = _terminalPathSnapshotCache[cacheKey];
+    if (cached != null &&
+        cached.rowSignature ==
+            _terminalPathSnapshotRowSignature(
+              buffer,
+              cached.startRow,
+              cached.endRow,
+            )) {
+      return cached.snapshot;
     }
 
     final lineSnapshots = <int, ({String text, List<int> columnOffsets})>{};
@@ -308,7 +333,15 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       rowStarts: rowStarts,
       columnOffsets: columnOffsets,
     );
-    _terminalPathSnapshotCache[cacheKey] = snapshot;
+    if (_terminalPathSnapshotCache.length >= _maxTerminalPathCacheEntries) {
+      _terminalPathSnapshotCache.remove(_terminalPathSnapshotCache.keys.first);
+    }
+    _terminalPathSnapshotCache[cacheKey] = (
+      startRow: startRow,
+      endRow: endRow,
+      rowSignature: _terminalPathSnapshotRowSignature(buffer, startRow, endRow),
+      snapshot: snapshot,
+    );
     return snapshot;
   }
 
@@ -360,7 +393,8 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     if (_hoveredTerminalPathUnderline == underline) {
       return;
     }
-    _updateState(() => _hoveredTerminalPathUnderline = underline);
+    _hoveredTerminalPathUnderline = underline;
+    _syncInlineUnderlinesNotifier();
   }
 
   void _clearPendingTerminalTargetTap() {
@@ -398,7 +432,6 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         );
       }
       _syncTerminalLiveOutputAutoScroll();
-      _updateState(() {});
     }
   }
 
@@ -408,7 +441,6 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     }
 
     _syncTerminalLiveOutputAutoScroll();
-    _updateState(() {});
     if (_terminalOutputPauseTouchPointers.isNotEmpty ||
         !_shouldFollowLiveOutput ||
         _isTerminalOutputFollowPaused) {
@@ -419,8 +451,12 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
   }
 
   void _syncTerminalLiveOutputAutoScroll() {
+    final enabled = _terminalLiveOutputAutoScrollEnabled;
+    if (_liveOutputAutoScrollNotifier.value != enabled) {
+      _liveOutputAutoScrollNotifier.value = enabled;
+    }
     _terminalViewKey.currentState?.renderTerminal.liveOutputAutoScroll =
-        _terminalLiveOutputAutoScrollEnabled;
+        enabled;
   }
 
   void _handleTerminalPointerDown(PointerDownEvent event) {
@@ -750,7 +786,8 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     if (_hoveredTerminalPathUnderline == null || !mounted) {
       return;
     }
-    _updateState(() => _hoveredTerminalPathUnderline = null);
+    _hoveredTerminalPathUnderline = null;
+    _syncInlineUnderlinesNotifier();
   }
 
   bool _shouldShowTerminalPathBadge(String path) =>
@@ -764,13 +801,15 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     }
 
     _isTerminalPathUnderlineRefreshQueued = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _isTerminalPathUnderlineRefreshQueued = false;
-      if (!mounted) {
-        return;
-      }
-      _refreshVisibleTerminalPathUnderlines();
-    });
+    WidgetsBinding.instance
+      ..scheduleFrame()
+      ..addPostFrameCallback((_) {
+        _isTerminalPathUnderlineRefreshQueued = false;
+        if (!mounted) {
+          return;
+        }
+        _refreshVisibleTerminalPathUnderlines();
+      });
   }
 
   void _refreshVisibleTerminalPathUnderlines() {
@@ -807,12 +846,11 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         ref.read(terminalPathLinkUnderlinesNotifierProvider);
     if (!_isMobilePlatform || !showsUnderlines || terminalViewState == null) {
       if (_visibleTerminalPathUnderlines.isNotEmpty) {
-        _updateState(
-          () => _visibleTerminalPathUnderlines =
-              const <
-                ({String path, TerminalTextUnderline underline, Rect touchRect})
-              >[],
-        );
+        _visibleTerminalPathUnderlines =
+            const <
+              ({String path, TerminalTextUnderline underline, Rect touchRect})
+            >[];
+        _syncInlineUnderlinesNotifier();
       }
       return;
     }
@@ -885,7 +923,8 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     }
 
     if (!listEquals(_visibleTerminalPathUnderlines, underlines)) {
-      _updateState(() => _visibleTerminalPathUnderlines = underlines);
+      _visibleTerminalPathUnderlines = underlines;
+      _syncInlineUnderlinesNotifier();
     }
   }
 
@@ -959,6 +998,9 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       detectedPaths: detectTerminalFilePathMatches(normalizedSnapshot),
       normalizedSnapshot: normalizedSnapshot,
     );
+    if (_terminalPathAnalysisCache.length >= _maxTerminalPathCacheEntries) {
+      _terminalPathAnalysisCache.remove(_terminalPathAnalysisCache.keys.first);
+    }
     _terminalPathAnalysisCache[pathSnapshot.text] = analysis;
     return analysis;
   }

@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -49,11 +51,44 @@ abstract final class FluttyTheme {
   /// Large border radius.
   static const double radiusLg = 16;
 
+  static ThemeData? _cachedLight;
+  static bool? _cachedLightSystemFonts;
+  static ThemeData? _cachedDark;
+  static bool? _cachedDarkSystemFonts;
+  static final LinkedHashMap<
+    ({TerminalThemeData theme, Brightness brightness, bool systemFonts}),
+    ThemeData
+  >
+  _terminalThemeCache =
+      LinkedHashMap<
+        ({TerminalThemeData theme, Brightness brightness, bool systemFonts}),
+        ThemeData
+      >();
+  static const int _terminalThemeCacheLimit = 16;
+
   /// Light theme.
-  static ThemeData get light => _buildTheme(Brightness.light);
+  static ThemeData get light {
+    final cached = _cachedLight;
+    if (cached != null && _cachedLightSystemFonts == debugUseSystemFonts) {
+      return cached;
+    }
+    final built = _buildTheme(Brightness.light);
+    _cachedLight = built;
+    _cachedLightSystemFonts = debugUseSystemFonts;
+    return built;
+  }
 
   /// Dark theme.
-  static ThemeData get dark => _buildTheme(Brightness.dark);
+  static ThemeData get dark {
+    final cached = _cachedDark;
+    if (cached != null && _cachedDarkSystemFonts == debugUseSystemFonts) {
+      return cached;
+    }
+    final built = _buildTheme(Brightness.dark);
+    _cachedDark = built;
+    _cachedDarkSystemFonts = debugUseSystemFonts;
+    return built;
+  }
 
   /// Uses system text styles instead of bundled fonts when true.
   ///
@@ -66,7 +101,24 @@ abstract final class FluttyTheme {
   static ThemeData fromTerminalTheme(
     TerminalThemeData terminalTheme, {
     required Brightness brightness,
-  }) => _buildTheme(brightness, terminalTheme: terminalTheme);
+  }) {
+    final key = (
+      theme: terminalTheme,
+      brightness: brightness,
+      systemFonts: debugUseSystemFonts,
+    );
+    final cached = _terminalThemeCache.remove(key);
+    if (cached != null) {
+      _terminalThemeCache[key] = cached;
+      return cached;
+    }
+    final built = _buildTheme(brightness, terminalTheme: terminalTheme);
+    if (_terminalThemeCache.length >= _terminalThemeCacheLimit) {
+      _terminalThemeCache.remove(_terminalThemeCache.keys.first);
+    }
+    _terminalThemeCache[key] = built;
+    return built;
+  }
 
   static ThemeData _buildTheme(
     Brightness brightness, {

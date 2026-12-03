@@ -2314,7 +2314,7 @@ class MuxWindowProgressIndicator extends StatelessWidget {
     final percentage = progress.percentage;
     final hasPercentage = percentage != null;
     final disableAnimations =
-        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+        MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final indicatorValue = hasPercentage
         ? progress.fraction
         : (disableAnimations ? 0.5 : null);

@@ -31,11 +31,16 @@ Future<void> main() async {
   _installPerformanceDiagnostics();
   final database = AppDatabase();
   final settingsService = SettingsService(database);
+  // Preload non-draft settings in a single SQLite query in parallel with
+  // Firebase initialization so theme/font/settings notifiers resolve
+  // synchronously on the first frame without theme flash.
+  final preloadFuture = settingsService.preload().catchError((Object _) {});
   final telemetryService = await createTelemetryService(
     settingsService: settingsService,
+    waitForSdkCollectionSync: false,
   );
+  await preloadFuture;
   installTelemetryErrorHandlers(telemetryService);
-  await _escapeLegacySnippetKeyTokens(database);
   // Android shows pushes itself (they arrive as data only). Registering the
   // handler only names the entry point; it contacts nothing.
   if (telemetryService.status == TelemetryServiceStatus.ready &&
@@ -61,6 +66,10 @@ Future<void> main() async {
       child: const FluttyApp(),
     ),
   );
+  if (!settingsService.isPreloaded ||
+      settingsService.peekString(snippetKeyTokensEscapedSetting) == null) {
+    unawaited(_escapeLegacySnippetKeyTokens(database));
+  }
   // Scrollback exports left from an earlier run stay in temporary storage
   // only until the next start.
   unawaited(cleanUpTerminalScrollbackExports().catchError((Object _) => 0));

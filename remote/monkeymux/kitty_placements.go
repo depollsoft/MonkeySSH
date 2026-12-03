@@ -989,9 +989,29 @@ func kittyScreenModeChanges(data []byte) []kittyScreenModeChange {
 			return changes
 		}
 		if final := data[end]; final == 'h' || final == 'l' {
-			for _, param := range bytes.Split(data[start+3:end], []byte{';'}) {
-				mode, err := strconv.Atoi(string(param))
-				if err == nil && (mode == 1047 || mode == 1049) {
+			params := data[start+3 : end]
+			for len(params) > 0 {
+				sep := bytes.IndexByte(params, ';')
+				var param []byte
+				if sep < 0 {
+					param = params
+					params = nil
+				} else {
+					param = params[:sep]
+					params = params[sep+1:]
+				}
+				// Strip leading zeros to match strconv.Atoi semantics.
+				for len(param) > 1 && param[0] == '0' {
+					param = param[1:]
+				}
+				var mode int
+				switch string(param) {
+				case "1047":
+					mode = 1047
+				case "1049":
+					mode = 1049
+				}
+				if mode != 0 {
 					// It takes effect at its final byte.
 					changes = append(changes, kittyScreenModeChange{
 						offset: end,

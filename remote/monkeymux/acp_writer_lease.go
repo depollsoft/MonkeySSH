@@ -193,7 +193,10 @@ func (b *acpBridge) displaceWriterLocked(
 // writeLeaseNotice sends a displaced client its lease notice, once.
 func writeLeaseNotice(client *acpBridgeClient) {
 	if client.leaseNotice != nil {
-		_ = writeAcpWireFrame(client.conn, *client.leaseNotice)
+		_ = writeAcpWireFrame(
+			acpDeadlineWriter{conn: client.conn, timeout: socketTimeout},
+			*client.leaseNotice,
+		)
 	}
 }
 

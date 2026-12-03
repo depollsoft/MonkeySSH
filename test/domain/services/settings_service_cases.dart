@@ -866,6 +866,144 @@ void registerDomainServicesSettingsServiceTests() {
       // methods that can race with test teardown and cause "database closed"
       // errors.
       // The FutureProvider tests above provide coverage for the provider initialization.
+
+      group('preload cache', () {
+        test('preloads non-draft settings, excludes large prefixes, and stays coherent on mutations', () async {
+          await service.setString(SettingKeys.themeMode, 'dark');
+          await service.setInt(SettingKeys.terminalFontSize, 18);
+          await service.setBool(SettingKeys.bellSound, value: false);
+          await service.setString(
+            '${SettingKeys.acpComposerDraftPrefix}[1,"p","s"]',
+            'draft-body',
+          );
+          await service.setString(
+            '${SettingKeys.acpWorkspaceInstructionsPrefix}[1,"/repo"]',
+            'instructions',
+          );
+          await service.setString(
+            '${SettingKeys.acpModelProvidersPrefix}[1,"p"]',
+            '[]',
+          );
+
+          await service.preload();
+          expect(service.isPreloaded, isTrue);
+          expect(service.peekString(SettingKeys.themeMode), 'dark');
+          expect(service.peekInt(SettingKeys.terminalFontSize), 18);
+          expect(
+            service.peekBool(SettingKeys.bellSound, defaultValue: true),
+            isFalse,
+          );
+          // Large/per-session prefixes are intentionally excluded from cache.
+          expect(
+            service.peekString(
+              '${SettingKeys.acpComposerDraftPrefix}[1,"p","s"]',
+            ),
+            isNull,
+          );
+          expect(
+            service.peekString(
+              '${SettingKeys.acpWorkspaceInstructionsPrefix}[1,"/repo"]',
+            ),
+            isNull,
+          );
+          expect(
+            service.peekString('${SettingKeys.acpModelProvidersPrefix}[1,"p"]'),
+            isNull,
+          );
+          // Direct getString still reads uncached prefix rows from SQLite.
+          expect(
+            await service.getString(
+              '${SettingKeys.acpComposerDraftPrefix}[1,"p","s"]',
+            ),
+            'draft-body',
+          );
+
+          // Mutations keep the preloaded cache coherent.
+          await service.setString(SettingKeys.themeMode, 'light');
+          expect(service.peekString(SettingKeys.themeMode), 'light');
+          await service.replaceString(
+            SettingKeys.themeMode,
+            expected: 'light',
+            value: 'system',
+          );
+          expect(service.peekString(SettingKeys.themeMode), 'system');
+          await service.setStrings({
+            SettingKeys.terminalFontSize: '20',
+            SettingKeys.bellSound: null,
+          });
+          expect(service.peekInt(SettingKeys.terminalFontSize), 20);
+          expect(service.peekString(SettingKeys.bellSound), isNull);
+          await service.updateJson('json_setting', (_) => {'count': 3});
+          expect(await service.getJson('json_setting'), {'count': 3});
+          await service.delete('json_setting');
+          expect(service.peekString('json_setting'), isNull);
+        });
+
+        test('preloaded notifiers resolve synchronously on first read and clear cache on generation invalidation', () async {
+          await service.setString(SettingKeys.themeMode, 'dark');
+          await service.setBool(
+            SettingKeys.terminalThemesApplyToApp,
+            value: false,
+          );
+          await service.setInt(SettingKeys.terminalFontSize, 20);
+          await service.setString(
+            SettingKeys.defaultTerminalThemeDark,
+            TerminalThemes.dracula.id,
+          );
+          await service.preload();
+
+          final container = ProviderContainer(
+            overrides: [
+              databaseProvider.overrideWithValue(db),
+              settingsServiceProvider.overrideWithValue(service),
+            ],
+          );
+          addTearDown(container.dispose);
+
+          // Synchronous initial read returns persisted values immediately.
+          expect(container.read(themeModeNotifierProvider), ThemeMode.dark);
+          expect(
+            container.read(terminalThemesApplyToAppNotifierProvider),
+            isFalse,
+          );
+          expect(container.read(fontSizeNotifierProvider), 20.0);
+          expect(
+            container.read(terminalThemeSettingsProvider).darkThemeId,
+            TerminalThemes.dracula.id,
+          );
+
+          // Simulate a direct SQL replacement (migration import) + invalidation.
+          await db
+              .into(db.settings)
+              .insertOnConflictUpdate(
+                SettingsCompanion.insert(
+                  key: SettingKeys.themeMode,
+                  value: 'light',
+                ),
+              );
+          container.invalidate(settingsGenerationProvider);
+          expect(service.isPreloaded, isFalse);
+          expect(await service.getString(SettingKeys.themeMode), 'light');
+        });
+
+        test('concurrent write invalidates an in-flight preload instead of serving stale values', () async {
+          await service.setString(SettingKeys.themeMode, 'dark');
+
+          // Kick off preload() and concurrently write a new value before
+          // preload() resolves so the pre-write snapshot cannot shadow it.
+          final preloadFuture = service.preload();
+          final writeFuture = service.setString(SettingKeys.themeMode, 'light');
+          await Future.wait([preloadFuture, writeFuture]);
+
+          expect(service.isPreloaded, isFalse);
+          expect(await service.getString(SettingKeys.themeMode), 'light');
+
+          // A subsequent preload caches the updated value cleanly.
+          await service.preload();
+          expect(service.isPreloaded, isTrue);
+          expect(service.peekString(SettingKeys.themeMode), 'light');
+        });
+      });
     });
   });
 }

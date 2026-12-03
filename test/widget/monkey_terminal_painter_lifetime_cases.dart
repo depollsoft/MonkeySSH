@@ -9,10 +9,16 @@ import 'package:xterm/xterm.dart';
 
 class _ParagraphCanvas extends Fake implements Canvas {
   final paragraphs = <ui.Paragraph>[];
+  final lines = <(Offset, Offset, Color)>[];
 
   @override
   void drawParagraph(ui.Paragraph paragraph, Offset offset) {
     paragraphs.add(paragraph);
+  }
+
+  @override
+  void drawLine(Offset p1, Offset p2, Paint paint) {
+    lines.add((p1, p2, paint.color));
   }
 }
 
@@ -235,5 +241,38 @@ void registerMonkeyTerminalPainterLifetimeTests() {
         reason: 'a theme change must drop the memoised colours',
       );
     });
+
+    test(
+      'paintLineInlineUnderlines draws coalesced lines without paragraphs',
+      () {
+        final painter = MonkeyTerminalPainter(
+          theme: TerminalThemes.defaultTheme,
+          textStyle: const TerminalStyle(fontSize: 17),
+          textScaler: TextScaler.noScaling,
+        );
+        addTearDown(painter.dispose);
+        final terminal = Terminal()
+          ..resize(32, 1)
+          ..write('lib/main.dart \x1b[31merr\x1b[0m');
+        final line = terminal.buffer.lines[0];
+        final canvas = _ParagraphCanvas();
+
+        painter.paintLineInlineUnderlines(canvas, Offset.zero, line, const [
+          (row: 0, startColumn: 0, endColumn: 12),
+          (row: 0, startColumn: 14, endColumn: 16),
+        ]);
+
+        expect(canvas.paragraphs, isEmpty);
+        expect(canvas.lines, hasLength(2));
+        expect(
+          canvas.lines[0].$2.dx - canvas.lines[0].$1.dx,
+          closeTo(13 * painter.cellSize.width, 0.01),
+        );
+        expect(
+          canvas.lines[1].$2.dx - canvas.lines[1].$1.dx,
+          closeTo(3 * painter.cellSize.width, 0.01),
+        );
+      },
+    );
   });
 }

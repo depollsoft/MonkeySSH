@@ -447,27 +447,281 @@ void registerRemoteFileServiceIoTests() {
         verify(() => remoteFile.close()).called(1);
       });
 
-      test('awaits the progress callback before the next write', () async {
-        final order = <String>[];
+      test(
+        'serializes progress callbacks in offset order while pipelining writes',
+        () async {
+          final progressEvents = <String>[];
+          final firstWrite = Completer<void>();
+          var writesStarted = 0;
+          when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
+              .thenAnswer((invocation) async {
+                writesStarted++;
+                if (invocation.namedArguments[#offset] == 0) {
+                  await firstWrite.future;
+                }
+              });
+
+          final upload = service.uploadStream(
+            sftp: sftp,
+            remotePath: '/remote/file',
+            stream: Stream.fromIterable([
+              [1],
+              [2],
+            ]),
+            onProgress: (uploadedBytes) async {
+              progressEvents.add('start $uploadedBytes');
+              await Future<void>.delayed(Duration.zero);
+              progressEvents.add('end $uploadedBytes');
+            },
+          );
+
+          await Future<void>.delayed(Duration.zero);
+          // Second chunk is pipelined without waiting for chunk 1 to settle.
+          expect(writesStarted, 2);
+          // Progress must not advance past the still-in-flight first chunk.
+          expect(progressEvents, isEmpty);
+
+          firstWrite.complete();
+          await upload;
+
+          expect(progressEvents, ['start 1', 'end 1', 'start 2', 'end 2']);
+        },
+      );
+
+      test('pipelines multiple 64 KiB chunks concurrently in flight', () async {
+        var inFlight = 0;
+        var maxInFlight = 0;
+        final gates = <Completer<void>>[];
         when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
-            .thenAnswer((invocation) async {
-              order.add('write ${invocation.namedArguments[#offset]}');
+            .thenAnswer((_) {
+              inFlight++;
+              if (inFlight > maxInFlight) maxInFlight = inFlight;
+              final gate = Completer<void>();
+              gates.add(gate);
+              return gate.future.whenComplete(() => inFlight--);
             });
 
-        await service.uploadStream(
+        final chunk = Uint8List(64 * 1024);
+        final upload = service.uploadStream(
+          sftp: sftp,
+          remotePath: '/remote/file',
+          stream: Stream.fromIterable(List.filled(6, chunk)),
+        );
+
+        await Future<void>.delayed(Duration.zero);
+        expect(maxInFlight, greaterThanOrEqualTo(4));
+        expect(gates.length, 6);
+
+        for (final gate in gates) {
+          gate.complete();
+        }
+        await upload;
+        verify(() => remoteFile.close()).called(1);
+      });
+
+      test('cancels pipelined upload cleanly when onProgress throws', () async {
+        final secondWrite = Completer<void>();
+        when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
+            .thenAnswer((invocation) async {
+              if (invocation.namedArguments[#offset] != 0) {
+                await secondWrite.future;
+              }
+            });
+
+        final upload = service.uploadStream(
           sftp: sftp,
           remotePath: '/remote/file',
           stream: Stream.fromIterable([
-            [1],
-            [2],
+            [1, 2],
+            [3, 4],
           ]),
-          onProgress: (uploadedBytes) async {
-            await Future<void>.delayed(Duration.zero);
-            order.add('progress $uploadedBytes');
+          onProgress: (_) => throw StateError('cancelled by user'),
+        );
+
+        secondWrite.complete();
+        await expectLater(upload, throwsStateError);
+        verify(() => remoteFile.close()).called(1);
+      });
+
+      test('bounds outstanding window across >32 chunks when first write is delayed', () async {
+        final firstWrite = Completer<void>();
+        var writesStarted = 0;
+        when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
+            .thenAnswer((invocation) async {
+              writesStarted++;
+              if (invocation.namedArguments[#offset] == 0) {
+                await firstWrite.future;
+              }
+            });
+
+        final reported = <int>[];
+        final chunk = Uint8List(10);
+        final upload = service.uploadStream(
+          sftp: sftp,
+          remotePath: '/remote/file',
+          stream: Stream.fromIterable(List.filled(40, chunk)),
+          onProgress: reported.add,
+        );
+
+        await pumpEventQueue();
+        expect(writesStarted, 32);
+        expect(reported, isEmpty);
+
+        firstWrite.complete();
+        await upload;
+
+        expect(writesStarted, 40);
+        expect(reported, [for (var i = 1; i <= 40; i++) i * 10]);
+        verify(() => remoteFile.close()).called(1);
+      });
+
+      test('bounds outstanding window across >32 chunks when async onProgress is slow', () async {
+        var writesStarted = 0;
+        when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
+            .thenAnswer((_) async {
+              writesStarted++;
+            });
+
+        final firstProgress = Completer<void>();
+        final reported = <int>[];
+        final chunk = Uint8List(10);
+        final upload = service.uploadStream(
+          sftp: sftp,
+          remotePath: '/remote/file',
+          stream: Stream.fromIterable(List.filled(40, chunk)),
+          onProgress: (bytes) async {
+            if (bytes == 10) {
+              await firstProgress.future;
+            }
+            reported.add(bytes);
           },
         );
 
-        expect(order, ['write 0', 'progress 1', 'write 1', 'progress 2']);
+        await pumpEventQueue();
+        expect(writesStarted, 32);
+        expect(reported, isEmpty);
+
+        firstProgress.complete();
+        await upload;
+
+        expect(writesStarted, 40);
+        expect(reported, [for (var i = 1; i <= 40; i++) i * 10]);
+        verify(() => remoteFile.close()).called(1);
+      });
+
+      test('waits before dispatching a 1 MiB slice when 1.5 MiB is already in flight', () async {
+        var inFlightBytes = 0;
+        var maxInFlightBytes = 0;
+        final gates = <Completer<void>>[];
+        when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
+            .thenAnswer((invocation) {
+              final data = invocation.positionalArguments.single as Uint8List;
+              inFlightBytes += data.length;
+              if (inFlightBytes > maxInFlightBytes) {
+                maxInFlightBytes = inFlightBytes;
+              }
+              final gate = Completer<void>();
+              gates.add(gate);
+              return gate.future.whenComplete(() {
+                inFlightBytes -= data.length;
+              });
+            });
+
+        final upload = service.uploadStream(
+          sftp: sftp,
+          remotePath: '/remote/file',
+          stream: Stream.fromIterable([
+            Uint8List(768 * 1024),
+            Uint8List(768 * 1024),
+            Uint8List(1024 * 1024),
+          ]),
+        );
+
+        await pumpEventQueue();
+        // First two 768 KiB chunks = 1.5 MiB; the 1 MiB chunk must wait so
+        // in-flight bytes never exceed the 2 MiB budget.
+        expect(gates.length, 2);
+        expect(inFlightBytes, 1536 * 1024);
+
+        gates[0].complete();
+        await pumpEventQueue();
+        // 768 KiB + 1 MiB = 1.75 MiB <= 2 MiB, so the 3rd chunk dispatches.
+        expect(gates.length, 3);
+        expect(maxInFlightBytes, lessThanOrEqualTo(2 * 1024 * 1024));
+
+        gates[1].complete();
+        gates[2].complete();
+        await upload;
+        verify(() => remoteFile.close()).called(1);
+      });
+
+      test(
+        'dispatches a single slice larger than the byte budget when idle',
+        () async {
+          const smallBudgetService = RemoteFileService(
+            maxInFlightUploadBytes: 512 * 1024,
+          );
+          final gates = <Completer<void>>[];
+          when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
+              .thenAnswer((_) {
+                final gate = Completer<void>();
+                gates.add(gate);
+                return gate.future;
+              });
+
+          final upload = smallBudgetService.uploadStream(
+            sftp: sftp,
+            remotePath: '/remote/file',
+            stream: Stream.fromIterable([
+              Uint8List(1024 * 1024),
+              Uint8List(1024 * 1024),
+            ]),
+          );
+
+          await pumpEventQueue();
+          expect(gates.length, 1);
+
+          gates[0].complete();
+          await pumpEventQueue();
+          expect(gates.length, 2);
+
+          gates[1].complete();
+          await upload;
+          verify(() => remoteFile.close()).called(1);
+        },
+      );
+
+      test('bounds write draining and cleanup when onProgress cancels while a sibling write stalls', () async {
+        const fastCancelService = RemoteFileService(
+          cancelDrainTimeout: Duration(milliseconds: 30),
+        );
+        final stalledWrite = Completer<void>();
+        when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
+            .thenAnswer((invocation) async {
+              if (invocation.namedArguments[#offset] != 0) {
+                await stalledWrite.future;
+              }
+            });
+
+        await expectLater(
+          fastCancelService
+              .uploadStream(
+                sftp: sftp,
+                remotePath: '/remote/file',
+                stream: Stream.fromIterable([
+                  [1, 2],
+                  [3, 4],
+                ]),
+                onProgress: (_) => throw StateError('cancelled by user'),
+              )
+              .timeout(const Duration(seconds: 2)),
+          throwsStateError,
+        );
+        verify(() => remoteFile.close()).called(1);
+
+        // Late failure on the abandoned sibling write must not surface unhandled.
+        stalledWrite.completeError(StateError('late abandoned write failure'));
+        await pumpEventQueue();
       });
     });
 

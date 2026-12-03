@@ -1909,7 +1909,7 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
   final lines = StreamIterator(
     execSession.stdout
         .cast<List<int>>()
-        .transform(utf8.decoder)
+        .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter()),
   );
   try {
@@ -1977,7 +1977,7 @@ Future<T?> _readHelperLines<T>(
   final lines = StreamIterator(
     execSession.stdout
         .cast<List<int>>()
-        .transform(utf8.decoder)
+        .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter()),
   );
   try {
@@ -2534,13 +2534,7 @@ class _MonkeyMuxWindowChangeObserver {
         return;
       }
     }
-    final String text;
-    try {
-      text = utf8.decode(line);
-    } on FormatException catch (error, stackTrace) {
-      _handleError(error, stackTrace);
-      return;
-    }
+    final text = utf8.decode(line, allowMalformed: true);
     _handleLine(text);
   }
 
@@ -2666,8 +2660,17 @@ class _MonkeyMuxWindowChangeObserver {
     operation: operation,
   );
 
+  bool get _isSessionClientClosed {
+    try {
+      return session.client.isClosed;
+    } on Object {
+      return false;
+    }
+  }
+
   void _scheduleReconnect() {
     if (_disposed ||
+        _isSessionClientClosed ||
         _controller.isClosed ||
         !_controller.hasListener ||
         _controlSession != null ||
@@ -2679,7 +2682,10 @@ class _MonkeyMuxWindowChangeObserver {
     _reconnectAttempts += 1;
     _reconnectTimer = Timer(delay, () {
       _reconnectTimer = null;
-      if (_disposed || _controller.isClosed || !_controller.hasListener) {
+      if (_disposed ||
+          _isSessionClientClosed ||
+          _controller.isClosed ||
+          !_controller.hasListener) {
         return;
       }
       unawaited(_ensureStarted());

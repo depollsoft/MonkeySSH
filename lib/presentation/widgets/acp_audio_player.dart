@@ -657,7 +657,7 @@ class _Well extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return AnimatedContainer(
-      duration: MediaQuery.maybeOf(context)?.disableAnimations ?? false
+      duration: MediaQuery.maybeDisableAnimationsOf(context) ?? false
           ? Duration.zero
           : const Duration(milliseconds: 120),
       curve: Curves.easeOutCubic,

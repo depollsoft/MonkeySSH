@@ -2,6 +2,37 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:xterm/xterm.dart';
 
 void registerTerminalInputTests() {
+  test('input methods notify listeners without advancing bufferRevision', () {
+    final output = <String>[];
+    final terminal = Terminal(onOutput: output.add);
+    var notifications = 0;
+    terminal.addListener(() => notifications++);
+    final initialRevision = terminal.bufferRevision;
+
+    expect(terminal.keyInput(TerminalKey.enter), isTrue);
+    terminal.textInput('a');
+    terminal.paste('bc');
+
+    expect(output, ['\r', 'a', 'bc']);
+    expect(notifications, 3);
+    expect(terminal.bufferRevision, initialRevision);
+
+    terminal.write('x');
+    expect(terminal.bufferRevision, greaterThan(initialRevision));
+    final afterWriteRevision = terminal.bufferRevision;
+
+    terminal.writeSilently('y');
+    expect(terminal.bufferRevision, greaterThan(afterWriteRevision));
+    final afterSilentRevision = terminal.bufferRevision;
+
+    terminal.resize(40, 10);
+    expect(terminal.bufferRevision, greaterThan(afterSilentRevision));
+    final afterResizeRevision = terminal.bufferRevision;
+
+    terminal.notifyListeners();
+    expect(terminal.bufferRevision, greaterThan(afterResizeRevision));
+  });
+
   test('input methods notify listeners after emitting output', () {
     final output = <String>[];
     final terminal = Terminal(onOutput: output.add);
