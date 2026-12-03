@@ -21,6 +21,7 @@ import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
+import 'package:monkeyssh/domain/services/acp_history_load_worker.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -579,6 +580,9 @@ class _FakeCapabilityTerminalProcess implements AcpTerminalProcess {
 class _FakeConnector implements AcpBridgeConnector {
   _FakeConnector({this.serverFactory, this.capabilityBinding});
 
+  /// Stands in for a transport that builds a load's history on a worker.
+  AcpHistoryLoadStarter? beginHistoryLoad;
+
   final _FakeAcpServer Function(int hostId, String bridgeId)? serverFactory;
 
   /// When set, returned for every [resolveCapabilityBinding] call, mirroring
@@ -743,6 +747,7 @@ class _FakeConnector implements AcpBridgeConnector {
       setBackgroundIngest: ({required background}) => backgroundIngest
           .putIfAbsent(bridgeId, () => <bool>[])
           .add(background),
+      beginHistoryLoad: beginHistoryLoad,
       onClose: () async {
         await client.close();
         await states.close();
@@ -2235,6 +2240,277 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(tool.completedAt, isNull);
         },
       );
+
+      group('output the attach replays ahead of a history load', () {
+        Future<AcpSessionState> reconnect({
+          required List<Map<String, Object?>> loaded,
+        }) async {
+          final connector =
+              _FakeConnector(
+                  serverFactory: (_, _) => _FakeAcpServer(
+                    supportsResume: false,
+                    replayUpdatesOnLoad: loaded,
+                  ),
+                )
+                ..availableBridges.add('replay-bridge')
+                ..waitForReplay = (server) async {
+                  server
+                    ..pushUpdate('hist-session', {
+                      'sessionUpdate': 'agent_message_chunk',
+                      'content': {'type': 'text', 'text': 'Replayed tail'},
+                    })
+                    ..pushUpdate('hist-session', {
+                      'sessionUpdate': 'available_commands_update',
+                      'availableCommands': [
+                        {'name': 'review', 'description': 'Review code'},
+                      ],
+                    });
+                };
+          final loadManager = buildManagerWith(connector);
+          final launched = await loadManager.reconnectSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            bridgeId: 'replay-bridge',
+            acpSessionId: 'hist-session',
+            cwd: '/repo',
+          );
+          final key = (launched as AcpSessionLaunchStarted).key;
+          return loadManager.state.byKeyValue(key.value)!;
+        }
+
+        List<String> texts(AcpSessionState state) => [
+          for (final entry in state.timeline.entries)
+            ((entry as AcpMessageEntry).content.single as AcpTextContent).text,
+        ];
+
+        test('is replaced by the loaded conversation, state kept', () async {
+          final state = await reconnect(
+            loaded: const [
+              {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': 'Loaded conversation'},
+              },
+            ],
+          );
+          expect(texts(state), ['Loaded conversation']);
+          expect(state.availableCommands.single.name, 'review');
+        });
+
+        test('stays when the load brings no conversation', () async {
+          final state = await reconnect(loaded: const []);
+          expect(texts(state), ['Replayed tail']);
+          expect(state.availableCommands.single.name, 'review');
+        });
+      });
+
+      group('a history load built on a worker', () {
+        AcpTimelineBuilder workerTimeline() =>
+            AcpTimelineBuilder(recordTimestamps: false)..apply(
+              AcpSessionUpdate.fromJson(const {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': 'Built on the worker'},
+              }),
+              createSnapshot: false,
+            );
+
+        Future<AcpSessionState> load(
+          _FakeConnector connector, {
+          required AcpTimelineBuilder? handedOver,
+          int absorbedCount = 1,
+          void Function(Map<Symbol, Object?> arguments)? onStart,
+          void Function(AcpSessionManager manager)? onManager,
+          FutureOr<void> Function(AcpHistoryChildHandler ask)? whileLoading,
+        }) async {
+          connector.availableBridges.add('replay-bridge');
+          connector.beginHistoryLoad =
+              ({
+                required sessionId,
+                required loadRequestId,
+                required maxFrameBytes,
+                required childParents,
+                required toolCallDefaults,
+                required onTimeline,
+                required onChildSession,
+              }) {
+                onStart?.call({
+                  #sessionId: sessionId,
+                  #loadRequestId: loadRequestId,
+                  #maxFrameBytes: maxFrameBytes,
+                  #childParents: childParents,
+                });
+                return _FakeHistoryLoad(() async {
+                  await whileLoading?.call(onChildSession);
+                  onTimeline(handedOver, absorbedCount);
+                });
+              };
+          final loadManager = buildManagerWith(connector);
+          onManager?.call(loadManager);
+          final launched = await loadManager.reconnectSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            bridgeId: 'replay-bridge',
+            acpSessionId: 'hist-session',
+            cwd: '/repo',
+          );
+          final key = (launched as AcpSessionLaunchStarted).key;
+          return loadManager.state.byKeyValue(key.value)!;
+        }
+
+        String text(AcpTimelineEntry entry) =>
+            ((entry as AcpMessageEntry).content.single as AcpTextContent).text;
+
+        test('becomes the transcript when the load ends', () async {
+          Map<Symbol, Object?>? started;
+          final state = await load(
+            _FakeConnector(
+              serverFactory: (_, _) => _FakeAcpServer(supportsResume: false),
+            ),
+            handedOver: workerTimeline(),
+            onStart: (arguments) => started = arguments,
+          );
+          expect(started![#sessionId], 'hist-session');
+          expect(started![#loadRequestId], isNotNull);
+          expect(started![#maxFrameBytes], acpJsonRpcDefaultMaxFrameBytes);
+          expect(state.timeline.entries.map(text), ['Built on the worker']);
+          expect(state.status, AcpConnectionStatus.ready);
+        });
+
+        test('takes later output on this isolate', () async {
+          final connector = _FakeConnector(
+            serverFactory: (_, _) => _FakeAcpServer(supportsResume: false),
+          );
+          late AcpSessionManager loadManager;
+          final state = await load(
+            connector,
+            handedOver: workerTimeline(),
+            onManager: (created) => loadManager = created,
+          );
+          connector.servers['replay-bridge']!.pushUpdate('hist-session', {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'live-tool',
+            'title': 'Live',
+            'status': 'in_progress',
+          });
+          await _pump();
+          final entries = loadManager.state
+              .byKeyValue(state.key.value)!
+              .timeline
+              .entries;
+          expect(entries, hasLength(2));
+          expect(text(entries.first), 'Built on the worker');
+          // Live output is timed, by the clock of the isolate that has the
+          // timeline now.
+          expect((entries.last as AcpToolCallEntry).startedAt, isNotNull);
+        });
+
+        test('takes the child sessions the worker asks about', () async {
+          final connector = _FakeConnector(
+            serverFactory: (_, _) => _FakeAcpServer(supportsResume: false),
+          );
+          late AcpSessionManager loadManager;
+          final answers = <bool?>[];
+          final handedOver = workerTimeline()
+            ..apply(
+              AcpSessionUpdate.fromJson(const {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': 'From the kid'},
+              }),
+              createSnapshot: false,
+              childSessionId: 'kid',
+            );
+          final state = await load(
+            connector,
+            handedOver: handedOver,
+            absorbedCount: 2,
+            onManager: (created) => loadManager = created,
+            whileLoading: (ask) async {
+              answers.addAll([
+                ask('hist-session', 'kid'),
+                // Asked again after a reconnect.
+                ask('hist-session', 'kid'),
+                ask('kid', 'grandkid'),
+                // Its own parent, another parent's child, a session it does
+                // not own.
+                ask('hist-session', 'hist-session'),
+                ask('hist-session', 'grandkid'),
+                ask('stranger', 'pet'),
+              ]);
+              // A child with a request already waiting: taking it writes
+              // the permission's tool call, so the controller does that at
+              // the announcement itself.
+              connector.servers['replay-bridge']!.requestPermission(
+                'waiting-kid',
+                'ask-tool',
+              );
+              await _pump();
+              answers.add(ask('hist-session', 'waiting-kid'));
+            },
+          );
+          expect(answers, [true, true, true, false, false, false, null]);
+          expect(
+            loadManager.childWorkingDirectory(state.key, 'waiting-kid'),
+            isNull,
+          );
+          final key = state.key;
+          expect(loadManager.childWorkingDirectory(key, 'kid'), '/repo');
+          expect(loadManager.childWorkingDirectory(key, 'grandkid'), '/repo');
+          expect(loadManager.childWorkingDirectory(key, 'pet'), isNull);
+          // History says nothing about what a child is doing now.
+          expect(state.childStates, isEmpty);
+          // The child's later output reaches this conversation.
+          connector.servers['replay-bridge']!.pushUpdate('kid', {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'kid-tool',
+            'title': 'Kid at work',
+            'status': 'in_progress',
+          });
+          await _pump();
+          final after = loadManager.state.byKeyValue(key.value)!;
+          expect(after.liveTools.values.single.sessionId, 'kid');
+        });
+
+        test('fails the load when the worker is lost', () async {
+          final connector =
+              _FakeConnector(
+                  serverFactory: (_, _) => _FakeAcpServer(
+                    supportsResume: false,
+                    replayUpdatesOnLoad: const [
+                      {
+                        'sessionUpdate': 'agent_message_chunk',
+                        'content': {'type': 'text', 'text': 'Replayed here'},
+                      },
+                    ],
+                  ),
+                )
+                ..availableBridges.add('replay-bridge')
+                ..beginHistoryLoad = ({
+                  required sessionId,
+                  required loadRequestId,
+                  required maxFrameBytes,
+                  required childParents,
+                  required toolCallDefaults,
+                  required onTimeline,
+                  required onChildSession,
+                }) => _FakeHistoryLoad(() => onTimeline(null, 0));
+          final loadManager = buildManagerWith(connector);
+          final launched = await loadManager.reconnectSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            bridgeId: 'replay-bridge',
+            acpSessionId: 'hist-session',
+            cwd: '/repo',
+          );
+          // The replay that did arrive is not shown as the whole history.
+          expect(
+            launched,
+            isA<AcpSessionLaunchFailed>().having(
+              (failed) => failed.error.kind,
+              'kind',
+              AcpSessionErrorKind.transport,
+            ),
+          );
+        });
+      });
 
       test('debounces and bounds later session metadata in recents', () async {
         final key = await startCopilot();
@@ -7116,3 +7392,17 @@ void registerDomainServicesAcpSessionManagerTests() {
 }
 
 Future<void> _pump() => Future<void>.delayed(const Duration(milliseconds: 20));
+
+final class _FakeHistoryLoad implements AcpHistoryLoad {
+  _FakeHistoryLoad(this._handOver);
+
+  final FutureOr<void> Function() _handOver;
+  var _finished = false;
+
+  @override
+  Future<void> finish() async {
+    if (_finished) return;
+    _finished = true;
+    await _handOver();
+  }
+}

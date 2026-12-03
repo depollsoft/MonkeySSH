@@ -2211,7 +2211,7 @@ class _MonkeyMuxWindowChangeObserver {
   Timer? _reconnectTimer;
   // Cancelled in _cleanup().
   // ignore: cancel_subscriptions
-  StreamSubscription<String>? _stdoutSubscription;
+  StreamSubscription<Uint8List>? _stdoutSubscription;
   // Cancelled in _cleanup().
   // ignore: cancel_subscriptions
   StreamSubscription<void>? _doneSubscription;
@@ -2368,11 +2368,11 @@ class _MonkeyMuxWindowChangeObserver {
       }
       _controlSession = controlSession;
       controlSession.stderr.drain<void>().ignore();
-      _stdoutSubscription = controlSession.stdout
-          .cast<List<int>>()
-          .transform(utf8.decoder)
-          .transform(const LineSplitter())
-          .listen(_handleLine, onError: _handleError);
+      final lines = _ControlLineSplitter(_handleLineBytes);
+      _stdoutSubscription = controlSession.stdout.listen(
+        lines.add,
+        onError: _handleError,
+      );
       _doneSubscription = controlSession.done.asStream().listen(
         (_) => _handleClosed(),
         onError: _handleError,
@@ -2519,6 +2519,29 @@ class _MonkeyMuxWindowChangeObserver {
     // Nothing else completes a request that is still queued or that outlived
     // its observer, so always settle it here.
     request.completeError(error, stackTrace);
+  }
+
+  /// Takes one control line. A line of bridge output for a stream that hands
+  /// its output over undecoded goes there as it is: decoding it is most of
+  /// what the line costs, and that stream's reader does it elsewhere.
+  void _handleLineBytes(Uint8List line) {
+    if (_disposed) return;
+    final tail = _acpStreamDataTail(line);
+    if (tail != null) {
+      final stream = _acpStreams[tail.stream];
+      if (stream != null && stream._takeRawLine(line, tail.credit)) {
+        _lastLineAt = DateTime.now();
+        return;
+      }
+    }
+    final String text;
+    try {
+      text = utf8.decode(line);
+    } on FormatException catch (error, stackTrace) {
+      _handleError(error, stackTrace);
+      return;
+    }
+    _handleLine(text);
   }
 
   void _handleLine(String line) {

@@ -6,6 +6,7 @@ import '../models/monkeymux_acp_bridge.dart';
 import 'acp_client.dart';
 import 'acp_client_capability_service.dart';
 import 'acp_executable_probe.dart';
+import 'acp_history_load_worker.dart';
 import 'acp_json_rpc_connection.dart';
 import 'monkeymux_acp_bridge_service.dart';
 import 'monkeymux_installer_service.dart';
@@ -58,6 +59,7 @@ final class AcpBridgeSession {
     Future<void> Function()? waitForReplay,
     bool Function()? supportsAgentHandoff,
     void Function({required bool background})? setBackgroundIngest,
+    this.beginHistoryLoad,
   }) : _onClose = onClose,
        _supportsAgentHandoff = supportsAgentHandoff,
        _skippedHistoricalReplay = skippedHistoricalReplay,
@@ -89,6 +91,10 @@ final class AcpBridgeSession {
   bool get supportsAgentHandoff => _supportsAgentHandoff?.call() ?? false;
 
   final void Function({required bool background})? _setBackgroundIngest;
+
+  /// Starts a worker isolate that builds a loading session's transcript, on
+  /// transports that can hand their output to one.
+  final AcpHistoryLoadStarter? beginHistoryLoad;
 
   /// Takes in bridge output as background work, in short turns that leave
   /// the UI most of each frame, or at full speed again.
@@ -329,6 +335,7 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
       supportsAgentHandoff: () => transport.supportsAgentHandoff,
       setBackgroundIngest: ({required background}) =>
           transport.backgroundIngest = background,
+      beginHistoryLoad: transport.beginHistoryLoad,
       onClose: client.close,
     );
   }
