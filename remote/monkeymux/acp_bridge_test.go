@@ -2507,4 +2507,23 @@ func TestAcpBridgeTracksSessionTitleAcrossUpdatesAndRenames(t *testing.T) {
 	if afterFailedLoad != "Stable Title" {
 		t.Fatalf("SessionTitle after failed load = %q, want %q", afterFailedLoad, "Stable Title")
 	}
+
+	// When two overlapping loads of the same session finish out of order, the
+	// older load finishing later must not overwrite the newer load's title.
+	olderLoad := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":6,"method":"session/load","params":{"sessionId":"sess-2"}}`))
+	bridge.trackClientRequest(olderLoad)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-2","update":{"sessionUpdate":"session_info_update","title":"Older Reload Title"}}}`), "", nil)
+	newerLoad := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":7,"method":"session/load","params":{"sessionId":"sess-2"}}`))
+	bridge.trackClientRequest(newerLoad)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-2","update":{"sessionUpdate":"session_info_update","title":"Newer Reload Title"}}}`), "", nil)
+	// Newer load succeeds first.
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":7,"result":{}}`), "", nil)
+	// Older load succeeds second and must not clobber the newer title.
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":6,"result":{}}`), "", nil)
+	bridge.mu.Lock()
+	afterReversedLoads := bridge.snapshotLocked().SessionTitle
+	bridge.mu.Unlock()
+	if afterReversedLoads != "Newer Reload Title" {
+		t.Fatalf("SessionTitle after reversed overlapping loads = %q, want %q", afterReversedLoads, "Newer Reload Title")
+	}
 }

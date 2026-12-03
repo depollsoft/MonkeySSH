@@ -283,8 +283,9 @@ type acpBridge struct {
 	transcript           acpTranscriptState
 	sessionSetupRequests map[string]string
 	setTitleRequests     map[string]acpSetTitleRequest
-	stagedLoadTitles     map[string]map[string]string
+	stagedLoadTitles     map[string]map[string]acpStagedTitle
 	sessionTitles        map[string]string
+	sessionTitleSeq      map[string]uint64
 	sessionTitleOrder    []string
 	initializeRequestIDs map[string]struct{}
 	initializeResult     json.RawMessage
@@ -1158,6 +1159,11 @@ type acpSetTitleRequest struct {
 	title     string
 }
 
+type acpStagedTitle struct {
+	title string
+	seq   uint64
+}
+
 func sanitizeAcpSessionTitle(text string) string {
 	cleaned := strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
@@ -1226,24 +1232,17 @@ func parseAcpSessionInfoTitlePatch(raw json.RawMessage) (hasTitle bool, title st
 	return true, sanitizeAcpSessionTitle(text)
 }
 
-func (b *acpBridge) setSessionTitleLocked(sessionID, title string) {
+func (b *acpBridge) setSessionTitleLocked(sessionID, title string, seq uint64) {
 	if !validAcpSessionID(sessionID) {
 		return
 	}
-	if title == "" {
-		delete(b.sessionTitles, sessionID)
-		for index, candidate := range b.sessionTitleOrder {
-			if candidate == sessionID {
-				b.sessionTitleOrder = append(b.sessionTitleOrder[:index], b.sessionTitleOrder[index+1:]...)
-				break
-			}
-		}
+	if prevSeq, ok := b.sessionTitleSeq[sessionID]; ok && seq < prevSeq {
 		return
 	}
-	if b.sessionTitles == nil {
-		b.sessionTitles = make(map[string]string)
+	if b.sessionTitleSeq == nil {
+		b.sessionTitleSeq = make(map[string]uint64)
 	}
-	if _, existed := b.sessionTitles[sessionID]; !existed {
+	if _, tracked := b.sessionTitleSeq[sessionID]; !tracked {
 		for len(b.sessionTitleOrder) >= acpMaxTrackedSessionTitles {
 			evictIndex := 0
 			if b.sessionTitleOrder[0] == b.sessionID && len(b.sessionTitleOrder) > 1 {
@@ -1252,8 +1251,17 @@ func (b *acpBridge) setSessionTitleLocked(sessionID, title string) {
 			evicted := b.sessionTitleOrder[evictIndex]
 			b.sessionTitleOrder = append(b.sessionTitleOrder[:evictIndex], b.sessionTitleOrder[evictIndex+1:]...)
 			delete(b.sessionTitles, evicted)
+			delete(b.sessionTitleSeq, evicted)
 		}
 		b.sessionTitleOrder = append(b.sessionTitleOrder, sessionID)
+	}
+	b.sessionTitleSeq[sessionID] = seq
+	if title == "" {
+		delete(b.sessionTitles, sessionID)
+		return
+	}
+	if b.sessionTitles == nil {
+		b.sessionTitles = make(map[string]string)
 	}
 	b.sessionTitles[sessionID] = title
 }
@@ -1885,7 +1893,7 @@ func (b *acpBridge) publish(
 		}
 		if req, ok := b.setTitleRequests[providerResponseID]; ok {
 			if len(envelope.Error) == 0 {
-				b.setSessionTitleLocked(req.sessionID, parseAcpSetTitleResult(envelope.Result, req.title))
+				b.setSessionTitleLocked(req.sessionID, parseAcpSetTitleResult(envelope.Result, req.title), b.nextSequence+1)
 			}
 			delete(b.setTitleRequests, providerResponseID)
 		}
@@ -1912,8 +1920,8 @@ func (b *acpBridge) publish(
 		}
 		if staged, ok := b.stagedLoadTitles[providerResponseID]; ok {
 			if len(envelope.Error) == 0 {
-				for sessionID, title := range staged {
-					b.setSessionTitleLocked(sessionID, title)
+				for sessionID, patch := range staged {
+					b.setSessionTitleLocked(sessionID, patch.title, patch.seq)
 				}
 			}
 			delete(b.stagedLoadTitles, providerResponseID)
@@ -1937,18 +1945,18 @@ func (b *acpBridge) publish(
 			if hasTitle, title := parseAcpSessionInfoTitlePatch(envelope.Params); hasTitle {
 				if loadID := b.childLoadIDLocked(transcriptSession); loadID != "" {
 					if b.stagedLoadTitles == nil {
-						b.stagedLoadTitles = make(map[string]map[string]string)
+						b.stagedLoadTitles = make(map[string]map[string]acpStagedTitle)
 					}
 					staged := b.stagedLoadTitles[loadID]
 					if staged == nil {
-						staged = make(map[string]string)
+						staged = make(map[string]acpStagedTitle)
 						b.stagedLoadTitles[loadID] = staged
 					}
 					if _, exists := staged[transcriptSession]; exists || len(staged) < acpMaxTrackedSessionTitles {
-						staged[transcriptSession] = title
+						staged[transcriptSession] = acpStagedTitle{title: title, seq: message.Sequence}
 					}
 				} else {
-					b.setSessionTitleLocked(transcriptSession, title)
+					b.setSessionTitleLocked(transcriptSession, title, message.Sequence)
 				}
 			}
 		}
