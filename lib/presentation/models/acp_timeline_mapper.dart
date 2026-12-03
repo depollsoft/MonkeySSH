@@ -178,6 +178,8 @@ String? buildAcpConversationPreview(
               : 'Plan: ${clean(entry.plan.markdown!)}',
         AcpUsageEntry() || AcpThoughtEntry() => '',
         AcpStatusEntry() => clean(entry.message),
+        AcpInlineTerminalEntry(:final command) =>
+          'Terminal: !${clean(command)}',
         AcpSubagentTranscriptEntry() => '',
       };
       if (line.isNotEmpty) {

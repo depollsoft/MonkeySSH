@@ -1941,6 +1941,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // The extra-keys Ctrl turns Enter into send in the native composer, the
     // way Ctrl+Enter does on a hardware keyboard.
     _nativeComposerFocusController
+      ..keyboardToolbarController = _toolbarController
       ..isSendModifierArmed = (() => _toolbarController.isCtrlActive)
       ..consumeSendModifier = _toolbarController.consumeOneShot
       // The keyboard button follows the composer's focus, which a hardware
@@ -10101,6 +10102,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       chatActions: _nativeChatActions,
       preferredFontSize: fontSize,
       preferredFontFamily: fontFamily,
+      preferredTerminalTheme: _currentTheme,
       onFontSizeCommitted: _commitNativeAgentFontSize,
       onExitEmbedded: _showTerminalViewport,
       onSessionChanged: _openNativeAcpSession,
@@ -12490,14 +12492,20 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         snippetFolders: _keyboardToolbarSnippetFolders,
       );
     }
+    final inlineTerminal = showsNativeAgent
+        ? _nativeComposerFocusController.activeInlineTerminal
+        : null;
+    final showsNativeComposer = showsNativeAgent && inlineTerminal == null;
     return KeyboardToolbar(
       controller: _toolbarController,
-      terminal: _terminal,
-      onKeyPressed: showsNativeAgent ? null : _handleKeyboardToolbarKeyPressed,
-      onTextInput: showsNativeAgent
+      terminal: inlineTerminal ?? _terminal,
+      onKeyPressed: inlineTerminal != null
+          ? _nativeComposerFocusController.notifyInlineTerminalKeyPressed
+          : (showsNativeComposer ? null : _handleKeyboardToolbarKeyPressed),
+      onTextInput: showsNativeComposer
           ? _nativeComposerFocusController.insertText
           : null,
-      onSpecialKey: showsNativeAgent
+      onSpecialKey: showsNativeComposer
           ? _nativeComposerFocusController.sendSpecialKey
           : null,
       onPasteRequested: showsNativeAgent
@@ -12510,15 +12518,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               _nativeComposerFocusController.insertText,
             )
           : _pasteKeyboardToolbarSnippet,
-      onPasteMediaRequested: showsNativeAgent
+      onPasteMediaRequested: showsNativeComposer
           ? _nativeComposerFocusController.pickPhotos
-          : _pastePickedMedia,
-      onPasteFilesRequested: showsNativeAgent
+          : (showsNativeAgent ? null : _pastePickedMedia),
+      onPasteFilesRequested: showsNativeComposer
           ? _nativeComposerFocusController.pickFiles
-          : _pastePickedFiles,
+          : (showsNativeAgent ? null : _pastePickedFiles),
       snippets: _keyboardToolbarSnippets,
       snippetFolders: _keyboardToolbarSnippetFolders,
-      terminalFocusNode: showsNativeAgent ? null : _terminalFocusNode,
+      terminalFocusNode: showsNativeAgent
+          ? _nativeComposerFocusController.activeInlineTerminalFocusNode
+          : _terminalFocusNode,
     );
   }
 

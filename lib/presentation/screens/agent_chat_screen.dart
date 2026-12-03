@@ -55,6 +55,7 @@ import '../../domain/services/ssh_service.dart';
 import '../controllers/acp_chat_actions_controller.dart';
 import '../controllers/acp_composer_controller.dart';
 import '../controllers/acp_composer_draft_persistence.dart';
+import '../controllers/acp_inline_terminal_controller.dart';
 import '../controllers/acp_open_chats.dart';
 import '../controllers/acp_sftp_client_cache.dart';
 import '../controllers/acp_transcript_search_controller.dart';
@@ -81,6 +82,7 @@ import '../widgets/acp_connection_support.dart';
 import '../widgets/acp_elicitation_surface.dart';
 import '../widgets/acp_entry_actions.dart';
 import '../widgets/acp_inline_image.dart';
+import '../widgets/acp_inline_terminal.dart';
 import '../widgets/acp_markdown_paths.dart';
 import '../widgets/acp_mcp_app_actions.dart';
 import '../widgets/acp_mcp_app_card.dart';
@@ -107,6 +109,7 @@ import '../widgets/brand_error_state.dart';
 import '../widgets/cursor_block.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/image_viewer_screen.dart';
+import '../widgets/keyboard_toolbar.dart';
 import '../widgets/scroll_edge_fade.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/terminal_menu_style.dart';
@@ -196,6 +199,8 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.connectOnMount = true,
     this.preferredFontSize,
     this.preferredFontFamily,
+    this.preferredTerminalTheme,
+    this.inlineTerminalStarter,
     this.onFontSizeCommitted,
     this.onExitEmbedded,
     this.onSessionChanged,
@@ -241,6 +246,12 @@ class AgentChatScreen extends ConsumerStatefulWidget {
   /// Terminal/host font family used by the embedded conversation.
   final String? preferredFontFamily;
 
+  /// Active terminal color palette used by inline miniature terminals.
+  final TerminalThemeData? preferredTerminalTheme;
+
+  /// Optional inline `!` terminal process starter override for tests.
+  final AcpInlineTerminalProcessStarter? inlineTerminalStarter;
+
   /// Persists a font size committed by a completed pinch gesture.
   final ValueChanged<double>? onFontSizeCommitted;
 
@@ -278,6 +289,7 @@ class AgentChatScreen extends ConsumerStatefulWidget {
 class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   late AcpSessionKey _key;
   late final AcpOpenChats _openChats;
+  late final AcpInlineTerminalRegistry _inlineTerminals;
   late final ValueListenable<int> _returnedPrompts;
   var _retryingSetup = false;
   late final AcpComposerController _composer;
@@ -307,6 +319,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   final AcpSftpClientCache _sftpCache = AcpSftpClientCache();
   // Standalone chats own a focus controller for the focus-composer shortcut.
   final _ownComposerFocusController = AcpComposerFocusController();
+  final _inlineTerminalToolbar = KeyboardToolbarController();
+  AcpInlineTerminalSession? _focusedInlineTerminal;
+  List<ui.AcpTimelineEntry>? _lastBaseEntries;
+  List<ui.AcpTimelineEntry>? _mergedBaseEntries;
+  List<AcpInlineTerminalSession>? _mergedInlineTerminals;
+  List<ui.AcpTimelineEntry>? _mergedEntries;
   final _requestAnchor = GlobalKey();
   String? _selectedRequest;
   AcpThreadSearchFocus? _activityFocus;
@@ -349,6 +367,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       acpSessionId: widget.acpSessionId,
     );
     _openChats = ref.read(acpOpenChatsProvider)..add(_key, _isOnScreen);
+    _inlineTerminals = ref.read(acpInlineTerminalsProvider)
+      ..addListener(_onInlineTerminalsChanged);
     _returnedPrompts =
         ref.read(acpSessionManagerProvider).returnedPromptsRevision
           ..addListener(_takeReturnedPromptsLater);
@@ -364,6 +384,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       sessionKey: _key,
       uploaderBuilder: _buildUploader,
       initialSession: manager.state.byKeyValue(_key.value),
+      onShellCommand: _runInlineTerminalCommand,
     );
     _syncClientCommands();
     _draftPersistence = AcpComposerDraftPersistence(
@@ -510,6 +531,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     // Messages handed back under the old key, and not yet in the composer,
     // come along.
     ref.read(acpSessionManagerProvider).moveReturnedPrompts(_key, next);
+    _inlineTerminals.rekey(_key, next);
     _openChats
       ..remove(_key, _isOnScreen)
       ..add(next, _isOnScreen);
@@ -679,6 +701,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     resumeSession: () => unawaited(_resumeStoredSession()),
   );
 
+  void _onInlineTerminalsChanged() {
+    if (mounted) setState(() {});
+  }
+
   void _onSearchChanged() {
     if (mounted) setState(() {});
   }
@@ -723,6 +749,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   @override
   void dispose() {
     _openChats.remove(_key, _isOnScreen);
+    _inlineTerminals.removeListener(_onInlineTerminalsChanged);
     _returnedPrompts.removeListener(_takeReturnedPromptsLater);
     _composer.removeListener(_takeReturnedPrompts);
     // A server-driven window switch can remove this chat underneath its routes.
@@ -746,8 +773,105 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       ..removeListener(_onScroll)
       ..dispose();
     _draftPersistence.dispose();
+    _inlineTerminalToolbar.dispose();
     _composer.dispose();
     super.dispose();
+  }
+
+  bool _runInlineTerminalCommand(String command) {
+    final trimmed = command.trim();
+    if (trimmed.isEmpty) return false;
+    final session =
+        _lastSession ??
+        ref.read(acpSessionManagerProvider).state.byKeyValue(_key.value);
+    final anchorId = resolveAcpInlineTerminalAnchorId(
+      _lastBaseEntries ?? const <ui.AcpTimelineEntry>[],
+    );
+    final starter = _buildInlineTerminalStarter(
+      sshService: ref.read(sshServiceProvider),
+      hostId: widget.hostId,
+      override: widget.inlineTerminalStarter,
+    );
+    _inlineTerminals.launch(
+      sessionKey: _key,
+      command: trimmed,
+      cwd: session?.cwd,
+      anchorEntryId: anchorId,
+      start: starter,
+    );
+    if (mounted) {
+      setState(() {
+        _autoScroll = true;
+        _showJumpToLatest = false;
+      });
+      _scheduleAutoScroll();
+    }
+    return true;
+  }
+
+  /// Builds a starter independent of widget [State] / `ref`, so a retained
+  /// terminal can still be restarted after window switches dispose this screen.
+  static AcpInlineTerminalProcessStarter _buildInlineTerminalStarter({
+    required SshService sshService,
+    required int hostId,
+    AcpInlineTerminalProcessStarter? override,
+  }) => ({required command, required columns, required rows, cwd}) async {
+    if (override != null) {
+      return override(command: command, cwd: cwd, columns: columns, rows: rows);
+    }
+    final sshSession = sshService.getSessionsForHost(hostId).firstOrNull;
+    if (sshSession == null) {
+      throw StateError('No active SSH session');
+    }
+    return startAcpInlineTerminalOverSsh(
+      sshSession,
+      command: command,
+      cwd: cwd,
+      columns: columns,
+      rows: rows,
+    );
+  };
+
+  void _handleFocusedInlineTerminalChanged(
+    AcpInlineTerminalSession session, {
+    required bool focused,
+  }) {
+    final next = focused
+        ? session
+        : (identical(_focusedInlineTerminal, session)
+              ? null
+              : _focusedInlineTerminal);
+    if (identical(next, _focusedInlineTerminal) || !mounted) return;
+    setState(() => _focusedInlineTerminal = next);
+  }
+
+  Future<void> _pasteClipboardIntoFocusedInlineTerminal() async {
+    final focusController =
+        widget.composerFocusController ?? _ownComposerFocusController;
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text;
+    if (text == null || text.isEmpty || !mounted) return;
+    if (focusController.hasInlineTerminalFocus) {
+      focusController.pasteText(text);
+    } else {
+      _focusedInlineTerminal?.terminal.paste(text);
+    }
+  }
+
+  List<ui.AcpTimelineEntry> _mergeEntriesWithInlineTerminals(
+    List<ui.AcpTimelineEntry> baseEntries,
+    List<AcpInlineTerminalSession> inlineTerminals,
+  ) {
+    if (identical(baseEntries, _mergedBaseEntries) &&
+        listEquals(inlineTerminals, _mergedInlineTerminals) &&
+        _mergedEntries != null) {
+      return _mergedEntries!;
+    }
+    final merged = mergeAcpInlineTerminals(baseEntries, inlineTerminals);
+    _mergedBaseEntries = baseEntries;
+    _mergedInlineTerminals = inlineTerminals;
+    _mergedEntries = merged;
+    return merged;
   }
 
   void _queuePreviewPublish(
@@ -1784,7 +1908,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           }
         case ui.AcpSubagentTranscriptEntry() ||
             ui.AcpPlanEntry() ||
-            ui.AcpUsageEntry():
+            ui.AcpUsageEntry() ||
+            ui.AcpInlineTerminalEntry():
           break;
       }
       if (lines.length >= 6) break;
@@ -1858,13 +1983,27 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
     _ensurePiModelScope(session);
     _lastSession = session;
-    final entries = _lastEntries = _timelineMapperCache.map(session);
+    final baseEntries = _lastBaseEntries = _timelineMapperCache.map(session);
+    final inlineTerminals = _inlineTerminals.sessionsFor(_key);
+    final entries = _lastEntries = _mergeEntriesWithInlineTerminals(
+      baseEntries,
+      inlineTerminals,
+    );
     _search.updateEntries(entries);
     final unread = _unread.evaluate(session, entries);
     final activity = acpSessionActivityDisplay(session);
     _queuePreviewPublish(session, entries, activity);
     final toolTitles = _toolTitles(session);
     final prompts = _prompts(session, toolTitles, entries);
+    final isMobile =
+        Theme.of(context).platform == TargetPlatform.iOS ||
+        Theme.of(context).platform == TargetPlatform.android;
+    final focusedInlineTerminal = _focusedInlineTerminal;
+    final showStandaloneInlineToolbar =
+        !widget.embedded &&
+        isMobile &&
+        focusedInlineTerminal != null &&
+        focusedInlineTerminal.isInteractive;
 
     return Scaffold(
       resizeToAvoidBottomInset: !widget.embedded,
@@ -1947,12 +2086,26 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                               ),
                             ),
                           Expanded(
-                            child: _buildTranscript(
-                              session,
-                              entries,
-                              unread,
-                              measure: measure,
-                              gutter: gutter,
+                            child: AcpInlineTerminalScope(
+                              resolve: (id) => _inlineTerminals.byId(_key, id),
+                              focusController:
+                                  widget.composerFocusController ??
+                                  _ownComposerFocusController,
+                              keyboardToolbarController:
+                                  widget
+                                      .composerFocusController
+                                      ?.keyboardToolbarController ??
+                                  _inlineTerminalToolbar,
+                              terminalTheme: widget.preferredTerminalTheme,
+                              onFocusedTerminalChanged:
+                                  _handleFocusedInlineTerminalChanged,
+                              child: _buildTranscript(
+                                session,
+                                entries,
+                                unread,
+                                measure: measure,
+                                gutter: gutter,
+                              ),
                             ),
                           ),
                           // Search steers the scroll position while it is open,
@@ -2109,11 +2262,25 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                                       widget.composerFocusController ??
                                       _ownComposerFocusController,
                                   controls: _buildQuickConfigControls(session),
-                                  useBottomSafeArea: !widget.embedded,
+                                  useBottomSafeArea:
+                                      !widget.embedded &&
+                                      !showStandaloneInlineToolbar,
                                 ),
                               ),
                             ),
                           ),
+                          if (showStandaloneInlineToolbar)
+                            KeyboardToolbar(
+                              controller: _inlineTerminalToolbar,
+                              terminal: focusedInlineTerminal.terminal,
+                              onKeyPressed: _ownComposerFocusController
+                                  .notifyInlineTerminalKeyPressed,
+                              onPasteRequested: () => unawaited(
+                                _pasteClipboardIntoFocusedInlineTerminal(),
+                              ),
+                              terminalFocusNode: _ownComposerFocusController
+                                  .activeInlineTerminalFocusNode,
+                            ),
                         ],
                       );
                     },
