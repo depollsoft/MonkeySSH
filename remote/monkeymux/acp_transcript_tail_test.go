@@ -768,14 +768,14 @@ func TestAcpHistoricalChildTakesLaterTitleAndDescriptionPatchesInLoad(t *testing
 		t.Fatalf("association = %s, %v", encoded, err)
 	}
 
-	// Once seen live, a later failed load keeps the live title.
-	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child","state":{"state":"idle"}}}}`)
+	// Even without an intervening live update, a later failed load cannot
+	// overwrite the labels retained from the completed load.
 	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"root"}}`)
-	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child","title":"Stale"}}}`)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child","title":"Stale","description":"StaleRole"}}}`)
 	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"failed"}}`)
 
 	encoded, err = json.Marshal(bridge.childAssociations[0])
-	if err != nil || !strings.Contains(string(encoded), `"title":"Scout"`) {
+	if err != nil || !strings.Contains(string(encoded), `"title":"Scout"`) || !strings.Contains(string(encoded), `"description":"Explore"`) {
 		t.Fatalf("association after failed load = %s, %v", encoded, err)
 	}
 }
