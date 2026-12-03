@@ -3384,22 +3384,25 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     }
     switch (result) {
       case AcpSessionLaunchStarted(:final key):
+        // The new chat is on screen before this one's window closes, so
+        // closing it does not move the user to some other window.
+        if (mounted) {
+          if (widget.embedded) {
+            widget.onSessionChanged?.call(key);
+          } else {
+            context.replace(
+              buildAgentChatLocation(
+                hostId: key.hostId,
+                providerId: key.providerId,
+                bridgeId: key.bridgeId,
+                acpSessionId: key.acpSessionId,
+              ),
+            );
+          }
+        }
         // The conversation lives in the new chat now; this one's agent
         // would only hold a second copy of it.
         unawaited(manager.stopSession(previous));
-        if (!mounted) return;
-        if (widget.embedded) {
-          widget.onSessionChanged?.call(key);
-        } else {
-          context.replace(
-            buildAgentChatLocation(
-              hostId: key.hostId,
-              providerId: key.providerId,
-              bridgeId: key.bridgeId,
-              acpSessionId: key.acpSessionId,
-            ),
-          );
-        }
       case AcpSessionLaunchFailed(:final error):
         if (mounted) _showSnack(error.message);
       case AcpSessionLaunchBlocked():

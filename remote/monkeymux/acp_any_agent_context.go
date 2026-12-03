@@ -523,7 +523,7 @@ func anyOmittedLine(missed []anyNumbered, chosen []bool, transcript string) stri
 		return ""
 	}
 	var line strings.Builder
-	fmt.Fprintf(&line, "\n\n[%d of these %d items are left out to fit", len(numbers), len(missed))
+	fmt.Fprintf(&line, "\n\n[Left out to fit (%d of %d items)", len(numbers), len(missed))
 	if transcript == "" {
 		line.WriteString(".]")
 		return line.String()

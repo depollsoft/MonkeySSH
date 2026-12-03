@@ -654,7 +654,7 @@ func TestAnyAgentLeavesOutWholeItemsAndSaysWhereTheyAre(t *testing.T) {
 	store, _ := newAnyStore(dir)
 	path := store.transcriptPath(session)
 	anyTestContains(t, got,
-		"[1 of these 2 items are left out to fit: #2. Read one only if the request needs it: "+
+		"[Left out to fit (1 of 2 items): #2. Read one only if the request needs it: "+
 			"the whole conversation is in "+path+", one section per item, headed \"## #N\".]",
 		"#1 · User:\nfirst question\n\n[End of the earlier conversation.")
 	if strings.Contains(got, "long answer") || len(got) > anyContextBudgetBytes {
@@ -693,7 +693,7 @@ func TestAnyAgentContextBudgetFollowsTheAgentsContext(t *testing.T) {
 	rig.prompt(session, "second question")
 	got := beta.prompt(0)
 	// About a thousand bytes are left: room for the question, not the answer.
-	anyTestContains(t, got, "[1 of these 2 items are left out to fit: #2.", "#1 · User:\nfirst question")
+	anyTestContains(t, got, "[Left out to fit (1 of 2 items): #2.", "#1 · User:\nfirst question")
 	if strings.Contains(got, "xxxx") {
 		t.Fatalf("the note does not fit the agent's context:\n%s", got)
 	}
