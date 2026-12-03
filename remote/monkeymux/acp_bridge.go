@@ -1122,9 +1122,10 @@ const acpMaxChildrenPerRoot = 256
 // fields, so a client that reconnects sees which children still work and
 // which it can stop.
 type acpChildAssociation struct {
-	root   string
-	Parent string `json:"sessionId"`
-	Update struct {
+	root           string
+	historicalOnly bool
+	Parent         string `json:"sessionId"`
+	Update         struct {
 		Kind         string          `json:"sessionUpdate"`
 		Child        string          `json:"sessionId"`
 		Cwd          json.RawMessage `json:"cwd,omitempty"`
@@ -1251,6 +1252,9 @@ func (b *acpBridge) retainChildLocked(child *acpChildAssociation) bool {
 		known := &b.childAssociations[index]
 		if known.Parent != child.Parent {
 			return false
+		}
+		if !child.historicalOnly {
+			known.historicalOnly = false
 		}
 		if child.Update.Cwd != nil {
 			known.Update.Cwd = child.Update.Cwd
@@ -1656,14 +1660,17 @@ func (b *acpBridge) publish(
 	b.mu.Lock()
 	historicalChild := child != nil && b.childInLoadLocked(child.Parent)
 	if historicalChild {
+		child.historicalOnly = true
 		child.Update.Cwd = nil
 		child.Update.Directories = nil
 		// A replayed state or capability describes a past run.
 		child.Update.Capabilities = nil
 		child.Update.State = nil
-		// A known child keeps its current title and description: a load that
-		// fails must not leave its history's labels behind.
-		if _, known := b.childIndex[child.Update.Child]; known {
+		// A child already seen live keeps its current title and description:
+		// a load that fails must not leave its history's labels behind. A
+		// child first discovered during a load still takes later title and
+		// description patches from that load.
+		if index, known := b.childIndex[child.Update.Child]; known && !b.childAssociations[index].historicalOnly {
 			child.Update.Title = nil
 			child.Update.Description = nil
 		}

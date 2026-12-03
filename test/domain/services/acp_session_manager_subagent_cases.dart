@@ -11,9 +11,12 @@ import 'package:monkeyssh/domain/models/acp_json.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart';
+import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
+import 'package:monkeyssh/domain/services/acp_history_load_worker.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
@@ -478,5 +481,210 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
       expect(state.childStates['child']?.status, 'running');
       expect(state.childStates['child']?.canCancel, isTrue);
     });
+
+    test('resumed session preserves subagent names on post-load state-only '
+        'updates, even after timeline trimming', () async {
+      final (:manager, connector: _, wire: _) = build(
+        onRequest: (transport, id, method, _) {
+          if (method != 'session/load') return false;
+          // Early subagent launched before >500 entries so its announcement is
+          // evicted from the bounded timeline during load.
+          announce(transport, 'root', 'early', {
+            'title': 'Audit auth',
+            'description': 'Explore',
+            'state': {'state': 'running'},
+          });
+          for (var i = 0; i < 510; i++) {
+            transport.notify('session/update', {
+              'sessionId': 'root',
+              'update': {
+                'sessionUpdate': 'agent_message_chunk',
+                'messageId': 'msg-$i',
+                'content': {'type': 'text', 'text': 'step $i'},
+              },
+            });
+          }
+          // Recent subagent still inside the bounded timeline window.
+          announce(transport, 'root', 'recent', {
+            'title': 'Write tests',
+            'description': 'general-purpose',
+            'state': {'state': 'running'},
+          });
+          // End-of-load historical state-only updates (like claude-agent-acp
+          // RfdSubagentReplay.finish()).
+          announce(transport, 'root', 'recent', {
+            'state': {'state': 'idle', 'stopReason': 'completed'},
+          });
+          announce(transport, 'root', 'early', {
+            'state': {'state': 'idle', 'stopReason': 'completed'},
+          });
+          transport.reply(id, {});
+          // Post-load live currentStates() sends state-only updates without
+          // repeating title or description.
+          announce(transport, 'root', 'early', {
+            'state': {'state': 'idle', 'stopReason': 'completed'},
+          });
+          announce(transport, 'root', 'recent', {
+            'state': {'state': 'idle', 'stopReason': 'completed'},
+          });
+          return true;
+        },
+      );
+      final result = await manager.resumeProviderSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        acpSessionId: 'root',
+        cwd: '/repo',
+      );
+      final key = (result as AcpSessionLaunchStarted).key;
+      await _pump();
+      final state = manager.state.byKeyValue(key.value)!;
+      expect(state.childStates['early'], (
+        status: 'idle',
+        title: 'Audit auth',
+        description: 'Explore',
+        canCancel: false,
+        stopping: false,
+      ));
+      expect(state.childStates['recent'], (
+        status: 'idle',
+        title: 'Write tests',
+        description: 'general-purpose',
+        canCancel: false,
+        stopping: false,
+      ));
+      expect(state.timeline.childLabels['early'], (
+        title: 'Audit auth',
+        description: 'Explore',
+      ));
+      // The trimmed subagent was not re-dumped as a nameless row at the end.
+      expect(
+        state.timeline.entries.whereType<AcpActivityRecord>().where(
+          (r) => r.kind == 'child' && r.id == 'early',
+        ),
+        isEmpty,
+      );
+    });
+
+    test('resumed session loaded on worker preserves subagent names on '
+        'post-load state-only updates', () async {
+      final (:manager, :connector, wire: _) = build(
+        onRequest: (transport, id, method, _) {
+          if (method != 'session/load') return false;
+          transport.reply(id, {});
+          announce(transport, 'root', 'early', {
+            'state': {'state': 'idle', 'stopReason': 'completed'},
+          });
+          return true;
+        },
+      );
+      connector.beginHistoryLoad =
+          ({
+            required sessionId,
+            required loadRequestId,
+            required maxFrameBytes,
+            required childParents,
+            required toolCallDefaults,
+            required onTimeline,
+            required onChildSession,
+          }) {
+            expect(onChildSession('root', 'early'), isTrue);
+            final built =
+                AcpTimelineBuilder(
+                    limits: const AcpTimelineLimits(maxEntries: 2),
+                  )
+                  ..apply(
+                    AcpActivityUpdate({
+                      'sessionUpdate': 'subagent_update',
+                      'sessionId': 'early',
+                      'title': 'Worker subagent',
+                      'description': 'Explore',
+                    }),
+                  )
+                  ..apply(
+                    AcpSessionUpdate.fromJson({
+                      'sessionUpdate': 'agent_message_chunk',
+                      'messageId': 'm1',
+                      'content': {'type': 'text', 'text': 'one'},
+                    }),
+                  )
+                  ..apply(
+                    AcpSessionUpdate.fromJson({
+                      'sessionUpdate': 'agent_message_chunk',
+                      'messageId': 'm2',
+                      'content': {'type': 'text', 'text': 'two'},
+                    }),
+                  );
+            onTimeline(built, 3);
+            return _CompletedHistoryLoad();
+          };
+      final result = await manager.resumeProviderSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        acpSessionId: 'root',
+        cwd: '/repo',
+      );
+      final key = (result as AcpSessionLaunchStarted).key;
+      await _pump();
+      final state = manager.state.byKeyValue(key.value)!;
+      expect(state.childStates['early'], (
+        status: 'idle',
+        title: 'Worker subagent',
+        description: 'Explore',
+        canCancel: false,
+        stopping: false,
+      ));
+    });
+
+    test(
+      'a reconnect keeps a subagent name when the live snapshot omits it',
+      () async {
+        final (:manager, :connector, :wire) = build();
+        final key = await start(manager);
+        final transport = wire(key.bridgeId);
+        // The connector owns and closes this controller.
+        // ignore: close_sinks
+        final states = connector.stateControllers.single;
+        announce(transport, key.acpSessionId, 'child', {
+          'title': 'probe subagent',
+          'description': 'Explore',
+          'capabilities': {'cancel': <String, Object?>{}},
+          'state': {'state': 'running'},
+        });
+        await _pump();
+        states.add(
+          MonkeyMuxAcpTransportState(
+            status: MonkeyMuxAcpTransportStatus.reconnecting,
+            bridgeId: key.bridgeId,
+            lastDeliveredSequence: 2,
+          ),
+        );
+        await _pump();
+        states.add(
+          MonkeyMuxAcpTransportState(
+            status: MonkeyMuxAcpTransportStatus.connected,
+            bridgeId: key.bridgeId,
+            lastDeliveredSequence: 2,
+          ),
+        );
+        await _pump();
+        announce(transport, key.acpSessionId, 'child', {
+          'state': {'state': 'idle'},
+        });
+        await _pump();
+        expect(manager.state.byKeyValue(key.value)!.childStates['child'], (
+          status: 'idle',
+          title: 'probe subagent',
+          description: 'Explore',
+          canCancel: false,
+          stopping: false,
+        ));
+      },
+    );
   });
+}
+
+class _CompletedHistoryLoad implements AcpHistoryLoad {
+  @override
+  Future<void> finish() async {}
 }

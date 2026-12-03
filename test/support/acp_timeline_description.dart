@@ -6,6 +6,10 @@ import 'package:monkeyssh/domain/models/acp_updates.dart';
 /// never produce equal entries.
 List<Object?> describeAcpTimeline(AcpTimeline timeline) => [
   timeline.overflowed,
+  {
+    for (final MapEntry(:key, :value) in timeline.childLabels.entries)
+      key: [value.title, value.description],
+  },
   for (final entry in [...timeline.entries, ...timeline.queuedPrompts])
     _describeEntry(entry),
 ];

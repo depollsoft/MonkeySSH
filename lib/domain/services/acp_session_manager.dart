@@ -4094,6 +4094,8 @@ class _SessionController {
   // A child is registered synchronously on receipt, ahead of any capability
   // requests that follow it in the same read from the shared bridge.
   final _childParents = <String, String>{};
+  final _childLabels = <String, AcpChildLabel>{};
+  Map<String, AcpChildLabel>? _loadingChildLabels;
   final _childCwds = <String, String>{};
   final _childDirectories = <String, List<String>>{};
   bool _ownsSession(String? id) =>
@@ -5174,6 +5176,7 @@ class _SessionController {
       );
       loadingTimeline = ownTimeline;
       _loadingTimelineBuilder = ownTimeline;
+      _loadingChildLabels = <String, AcpChildLabel>{};
       final loading = attachment.client.loadSession(
         sessionId: sessionId,
         cwd: _cwd,
@@ -5265,6 +5268,18 @@ class _SessionController {
           !historyLost &&
           replayed != null &&
           (!replayed.isEmpty || _timelineBuilder.isEmpty)) {
+        for (final entry in replayed.childLabels.entries) {
+          if (!_state.childStates.containsKey(entry.key)) {
+            _rememberChildLabel(entry.key, entry.value);
+          }
+        }
+        for (final entry
+            in (_loadingChildLabels ?? const <String, AcpChildLabel>{})
+                .entries) {
+          if (!_state.childStates.containsKey(entry.key)) {
+            _rememberChildLabel(entry.key, entry.value);
+          }
+        }
         _timelineBuilder = replayed
           ..retainPendingToolCalls({
             for (final request in _pendingPermissionRequests)
@@ -5284,6 +5299,7 @@ class _SessionController {
       }
       // Failed loads discard the partial replay and retain the original.
       _loadingTimelineBuilder = null;
+      _loadingChildLabels = null;
       if (!wasPublicationHeld) {
         _finishHistoryReplayPublication();
         _update(
@@ -5582,6 +5598,26 @@ class _SessionController {
       final historical = attachment.client.connection.isLoadingSession(
         _key.acpSessionId,
       );
+      if (fields.containsKey('title') || fields.containsKey('description')) {
+        if (historical) {
+          final target = _loadingChildLabels;
+          if (target != null) {
+            final base =
+                target[child] ?? _loadingTimelineBuilder?.childLabels[child];
+            _putBoundedChildLabel(
+              target,
+              child,
+              _patchChildLabel(base, fields),
+            );
+          }
+        } else if (notification.isReplay &&
+            !_state.childStates.containsKey(child)) {
+          _rememberChildLabel(
+            child,
+            _patchChildLabel(_childLabels[child], fields),
+          );
+        }
+      }
       // Replayed and loaded state and capabilities are history: only a live
       // update (including the bridge's unsequenced association snapshot) can
       // confirm work or permit a cancel.
@@ -5592,6 +5628,12 @@ class _SessionController {
               fields.containsKey('description') ||
               fields.containsKey('capabilities'))) {
         final previous = _state.childStates[child];
+        final remembered = previous != null
+            ? (title: previous.title, description: previous.description)
+            : (_loadingChildLabels?[child] ??
+                  _loadingTimelineBuilder?.childLabels[child] ??
+                  _timelineBuilder.childLabels[child] ??
+                  _childLabels[child]);
         final reported = AcpJson.objectField(fields, 'state');
         final state = reported?['state'];
         if (state == 'idle' && reported?['stopReason'] == 'cancelled') {
@@ -5609,16 +5651,14 @@ class _SessionController {
                 'requires_action' => 'requires_action',
                 _ => 'unknown',
               };
+        final label = _patchChildLabel(remembered, fields);
+        _rememberChildLabel(child, label);
         _state = _state.copyWith(
           childStates: {
             ..._state.childStates,
             child: (
-              title: fields.containsKey('title')
-                  ? _activityTitle(fields['title'])
-                  : previous?.title,
-              description: fields.containsKey('description')
-                  ? _activityTitle(fields['description'])
-                  : previous?.description,
+              title: label.title,
+              description: label.description,
               status: status,
               // Replaced as a whole; only an object `cancel` permits it.
               canCancel: fields.containsKey('capabilities')
@@ -5681,6 +5721,31 @@ class _SessionController {
       return;
     }
     _enqueueTimelineUpdate(notification);
+  }
+
+  static AcpChildLabel _patchChildLabel(
+    AcpChildLabel? base,
+    Map<String, Object?> fields,
+  ) => (
+    title: fields.containsKey('title')
+        ? _activityTitle(fields['title'])
+        : base?.title,
+    description: fields.containsKey('description')
+        ? _activityTitle(fields['description'])
+        : base?.description,
+  );
+
+  void _rememberChildLabel(String child, AcpChildLabel label) =>
+      _putBoundedChildLabel(_childLabels, child, label);
+
+  static void _putBoundedChildLabel(
+    Map<String, AcpChildLabel> target,
+    String child,
+    AcpChildLabel label,
+  ) {
+    target.remove(child);
+    if (target.length >= 256) target.remove(target.keys.first);
+    target[child] = label;
   }
 
   static bool _isChildWorking(String status) =>

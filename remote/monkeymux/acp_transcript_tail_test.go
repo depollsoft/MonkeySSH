@@ -755,6 +755,31 @@ func TestAcpChildKeepsItsTitleThroughAFailedLoad(t *testing.T) {
 	}
 }
 
+func TestAcpHistoricalChildTakesLaterTitleAndDescriptionPatchesInLoad(t *testing.T) {
+	bridge := newTestAcpBridge()
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"root"}}`)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child","capabilities":{}}}}`)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child","title":"Scout"}}}`)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child","description":"Explore"}}}`)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":1,"result":{}}`)
+
+	encoded, err := json.Marshal(bridge.childAssociations[0])
+	if err != nil || !strings.Contains(string(encoded), `"title":"Scout"`) || !strings.Contains(string(encoded), `"description":"Explore"`) {
+		t.Fatalf("association = %s, %v", encoded, err)
+	}
+
+	// Once seen live, a later failed load keeps the live title.
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child","state":{"state":"idle"}}}}`)
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"root"}}`)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child","title":"Stale"}}}`)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"failed"}}`)
+
+	encoded, err = json.Marshal(bridge.childAssociations[0])
+	if err != nil || !strings.Contains(string(encoded), `"title":"Scout"`) {
+		t.Fatalf("association after failed load = %s, %v", encoded, err)
+	}
+}
+
 func TestAcpTranscriptDropsTheEchoOfARejectedPrompt(t *testing.T) {
 	bridge := newTestAcpBridge()
 	transcriptTestPrompt(t, bridge, "session/prompt", 1, "rejected")
