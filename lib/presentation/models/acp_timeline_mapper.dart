@@ -15,6 +15,7 @@ import 'dart:convert';
 import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_background_work.dart' as d;
 import '../../domain/models/acp_content.dart' as d;
+import '../../domain/models/acp_handoff.dart';
 import '../../domain/models/acp_protocol.dart' as d;
 import '../../domain/models/acp_session_state.dart' as d;
 import '../../domain/models/acp_timeline.dart' as d;
@@ -595,6 +596,7 @@ AcpTimelineEntry? _mapMessage(
       : AcpStreamStatus.complete;
   switch (entry.role) {
     case d.AcpMessageRole.user:
+      if (_mapHandoffMessage(entry) case final reported?) return reported;
       final parts = _mapPromptParts(entry.content);
       if (parts.isEmpty) {
         return null;
@@ -609,6 +611,18 @@ AcpTimelineEntry? _mapMessage(
       );
     case d.AcpMessageRole.agent:
       final entryId = acpPresentationEntryId(entry);
+      // An any-agent chat says who answers from here on, and who handed
+      // off to whom, in a message of its own, which reads as a status line
+      // rather than as something said.
+      if (entry.content case [d.AcpTextContent(:final text)]) {
+        if (acpAnyAgentNotice(text) case final notice?) {
+          return AcpStatusEntry(
+            id: entryId,
+            parentToolCallId: entry.parentToolCallId,
+            message: notice,
+          );
+        }
+      }
       final userVisibleBlocks = <d.AcpContentBlock>[
         for (final block in entry.content)
           if (_isForUser(block)) block,
@@ -640,6 +654,31 @@ AcpTimelineEntry? _mapMessage(
         startedAt: entry.startedAt,
       );
   }
+}
+
+/// A handed-off task's result reaches the agent as a message MonkeyMux
+/// wrote. The user did not write it, so it reads as the other agent
+/// reporting back, with what it said folded away.
+AcpStatusEntry? _mapHandoffMessage(d.AcpMessageEntry entry) {
+  if (entry.queued) return null;
+  final AcpHandoffMessage? message;
+  if (entry.content case [d.AcpTextContent(:final text)]) {
+    message = acpHandoffMessage(text);
+  } else {
+    message = null;
+  }
+  if (message == null) return null;
+  final id = acpPresentationEntryId(entry);
+  return AcpStatusEntry(
+    id: id,
+    parentToolCallId: entry.parentToolCallId,
+    message: message.detail == null
+        ? message.label
+        : '${message.label} · ${message.detail}',
+    body: message.body.isEmpty
+        ? null
+        : AcpAssistantMessageEntry(id: '$id-body', markdown: message.body),
+  );
 }
 
 List<AcpPromptPart> _mapPromptParts(List<d.AcpContentBlock> content) {

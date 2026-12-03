@@ -57,9 +57,11 @@ final class AcpBridgeSession {
     int Function()? lastDeliveredSequence,
     AcpInputDelivery Function(String sessionId)? promptDelivery,
     Future<void> Function()? waitForReplay,
+    bool Function()? supportsAgentHandoff,
     void Function({required bool background})? setBackgroundIngest,
     this.beginHistoryLoad,
   }) : _onClose = onClose,
+       _supportsAgentHandoff = supportsAgentHandoff,
        _skippedHistoricalReplay = skippedHistoricalReplay,
        _lastDeliveredSequence = lastDeliveredSequence,
        _promptDelivery = promptDelivery,
@@ -82,6 +84,12 @@ final class AcpBridgeSession {
   final int Function()? _lastDeliveredSequence;
   final AcpInputDelivery Function(String sessionId)? _promptDelivery;
   final Future<void> Function()? _waitForReplay;
+  final bool Function()? _supportsAgentHandoff;
+
+  /// Whether the bridge can serve the agent handoff tools to a session set
+  /// up over this attachment. Known once the bridge has said hello.
+  bool get supportsAgentHandoff => _supportsAgentHandoff?.call() ?? false;
+
   final void Function({required bool background})? _setBackgroundIngest;
 
   /// Starts a worker isolate that builds a loading session's transcript, on
@@ -324,6 +332,7 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
       promptDelivery: transport.promptDelivery,
       waitForReplay: () =>
           transport.waitForReplay(timeout: defaultRequestTimeout),
+      supportsAgentHandoff: () => transport.supportsAgentHandoff,
       setBackgroundIngest: ({required background}) =>
           transport.backgroundIngest = background,
       beginHistoryLoad: transport.beginHistoryLoad,

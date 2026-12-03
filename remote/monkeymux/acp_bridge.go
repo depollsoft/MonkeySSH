@@ -304,8 +304,34 @@ type acpBridge struct {
 	push                 acpBridgePushSignals
 	socketPath           string
 	mcpUi                *mcpUiBridgeState
-	stopOnce             sync.Once
-	done                 chan struct{}
+	handoff              *handoffBridgeState
+	// Requests the bridge sent to the provider itself; see acp_bridge_host.go.
+	hostNextID               uint64
+	hostWaiters              map[string]chan acpEnvelope
+	hostTurns                map[string]*acpHostTurn
+	hostAutoApprove          bool
+	hostAutoApproveBySession map[string]bool
+	// hostRelay, on a bridge another bridge drives, is given each frame its
+	// provider wrote once this bridge has handled it.
+	hostRelay func(acpHostRelayFrame)
+	// hostRoutes maps the id of a request this bridge published on behalf
+	// of another bridge's provider to what delivers the answer.
+	hostRoutes map[string]func(response json.RawMessage)
+	// hostChildren holds the sessions this bridge shows for agents of other
+	// bridges. Its own provider knows none of them, so a history load does
+	// not bring them back; hostChildReplays maps each to the load that
+	// already carried it.
+	hostChildren     map[string]bool
+	hostChildReplays map[string]string
+	// handoffLauncher starts the agents this bridge's agent hands tasks
+	// to; handoffParent is the bridge whose agent started this one.
+	handoffLauncher handoffLauncher
+	handoffParent   string
+	// handoffBusy holds the sessions with a handed-off task still running
+	// or a result still owed, which count as working like a subagent does.
+	handoffBusy map[string]bool
+	stopOnce    sync.Once
+	done        chan struct{}
 }
 
 func (b *acpBridge) maxPendingReplayBytes() int {
@@ -843,6 +869,13 @@ func newAcpBridge(
 		return nil, err
 	}
 	cmd := newAcpProviderCommand(command)
+	if providerID == anyAgentProviderID {
+		// An any-agent chat's provider is MonkeyMux itself, which starts the
+		// real agents; the client's command only names the kind of chat.
+		if cmd, err = anyAgentProviderCommand(); err != nil {
+			return nil, err
+		}
+	}
 	cmd.Dir = expandedCwd
 	cmd.Env = withForwardedAgentSocket(slices.Clone(os.Environ()))
 	stdin, err := cmd.StdinPipe()
@@ -1797,6 +1830,7 @@ func (b *acpBridge) publish(
 	pendingID := ""
 	providerResponseID := ""
 	cancelledID := ""
+	hostApprove := false
 	var envelope acpEnvelope
 	if eventType == "output" {
 		envelope, cancelledID = parseAcpProviderOutput(data)
@@ -1825,6 +1859,10 @@ func (b *acpBridge) publish(
 	}
 	child, transcriptKind, transcriptSession := classifySessionUpdate(envelope)
 	messageBytes := len(data) + acpReplayEventOverheadBytes
+	if providerResponseID != "" && len(envelope.Error) == 0 {
+		// A load is about to end: what it could not replay goes first.
+		b.replayHostChildrenForLoad(providerResponseID)
+	}
 	b.mu.Lock()
 	loadID := ""
 	if child != nil {
@@ -1870,15 +1908,54 @@ func (b *acpBridge) publish(
 		// the old one and must not touch this one if its write fails.
 		delete(b.claimedRequests, pendingID)
 		b.push.observeProviderRequestLocked(envelope.method, pendingID, envelope.Params)
+		// A subagent asks in its parent's chat, which is the chat a client
+		// shows and the one a notification is about.
+		if request, waits := b.push.attention[pendingID]; waits {
+			if index, child := b.childIndex[acpSessionID(envelope.Params)]; child && b.childAssociations[index].root != "" {
+				request.sessionRef = acpPushSessionIDRef(b.childAssociations[index].root)
+				b.push.attention[pendingID] = request
+			}
+		}
+		hostApprove = b.hostAutoApproveForSessionLocked(acpSessionID(envelope.Params)) &&
+			envelope.method == acpPermissionRequestMethod
 		// A reused id names a new request; only an older one was cancelled.
 		b.forgetCancelledRequestLocked(pendingID)
 	}
 	var cancelResponse json.RawMessage
 	if cancelledID != "" {
 		cancelResponse = b.cancelPendingRequestLocked(cancelledID)
+		if isAcpHostRelayKey(cancelledID) {
+			// The request came from another bridge's provider, which that
+			// bridge has answered; this provider never sent it.
+			delete(b.hostRoutes, cancelledID)
+			cancelResponse = nil
+		}
+	}
+	var hostRelay func(acpHostRelayFrame)
+	if eventType == "output" {
+		hostRelay = b.hostRelay
+	}
+	// A load replays the tool call that started a handed-off agent; that
+	// agent's part of the conversation belongs right after it.
+	hostReplayLoad := ""
+	if len(b.hostChildren) > 0 && (transcriptKind == "tool_call" || transcriptKind == "tool_call_update") {
+		for id, root := range b.loadingSessions {
+			if b.sessionInTreeLocked(transcriptSession, root) {
+				hostReplayLoad = id
+				break
+			}
+		}
+	}
+	loadedSession, loadFinished := "", false
+	if providerResponseID != "" && len(b.hostChildren) > 0 {
+		loadedSession, loadFinished = b.loadingSessions[providerResponseID]
 	}
 	var failedMcpUiEntries []*mcpUiServerEntry
+	var hostWaiter chan acpEnvelope
 	if providerResponseID != "" {
+		if hostWaiter = b.hostWaiters[providerResponseID]; hostWaiter != nil {
+			delete(b.hostWaiters, providerResponseID)
+		}
 		delete(b.inFlightTurns, providerResponseID)
 		b.finishTranscriptRequestLocked(providerResponseID, envelope)
 		b.finishLoadingSessionLocked(providerResponseID)
@@ -1910,6 +1987,7 @@ func (b *acpBridge) publish(
 					b.sessionID = requestedSessionID
 				}
 			}
+			b.completeHandoffSetupLocked(providerResponseID, resultSessionID, requestedSessionID, succeeded)
 			failedMcpUiEntries = b.completeMcpUiSessionSetupLocked(
 				providerResponseID,
 				resultSessionID,
@@ -1961,6 +2039,9 @@ func (b *acpBridge) publish(
 			}
 		}
 		b.appendTranscriptLocked(transcriptKind, transcriptSession, message.Sequence, data)
+		if turn := b.hostTurns[transcriptSession]; turn != nil {
+			turn.observe(transcriptKind, data)
+		}
 	}
 	b.lastActivity = time.Now()
 	if b.beforePublishVisible != nil {
@@ -1981,6 +2062,25 @@ func (b *acpBridge) publish(
 	b.mu.Unlock()
 	for _, entry := range failedMcpUiEntries {
 		entry.close()
+	}
+	if hostWaiter != nil {
+		hostWaiter <- envelope
+	}
+	if hostRelay != nil {
+		hostRelay(acpHostRelayFrame{envelope: envelope, data: data, cancelled: cancelledID, approving: hostApprove})
+	}
+	if hostReplayLoad != "" {
+		if child := b.handoffChildStartedBy(transcriptSession, data); child != "" {
+			b.replayHostChild(hostReplayLoad, child)
+		}
+	}
+	if loadFinished {
+		b.handoffLoadFinished(loadedSession)
+	}
+	if hostApprove {
+		// Answering writes to the provider, which must never block the
+		// reader of its output.
+		go b.hostApprovePermission(envelope)
 	}
 	for _, client := range detached {
 		client.cancel()
@@ -2133,6 +2233,10 @@ func (b *acpBridge) handleConnection(conn net.Conn) {
 		b.handleMcpProxyConnection(conn, reader, first)
 		return
 	}
+	if first.Type == handoffHelloFrameType {
+		b.handleHandoffConnection(conn, reader, first)
+		return
+	}
 	if first.Type != "hello" || first.Version != acpBridgeProtocolVersion ||
 		(first.BridgeID != "" && first.BridgeID != b.id) {
 		_ = writeAcpWireFrame(conn, acpWireMessage{
@@ -2220,7 +2324,7 @@ func (b *acpBridge) handleAttach(
 			BridgeID:     b.id,
 			ClientID:     clientID,
 			Bridge:       &snapshot,
-			Capabilities: []string{acpWriterLeaseCapability},
+			Capabilities: b.capabilities(),
 			Writer:       b.lastWriterInfoLocked(now),
 			// Read after any displacement above, which records the
 			// same process's old connection.
@@ -2259,7 +2363,7 @@ func (b *acpBridge) handleAttach(
 		CanSend:      canSend,
 		Bridge:       &snapshot,
 		ReplayMode:   replayMode,
-		Capabilities: []string{acpWriterLeaseCapability},
+		Capabilities: b.capabilities(),
 		// Read after the displacement above, which records the same
 		// process's old connection.
 		PreviousAcceptedInputs: b.previousAcceptedInputsLocked(lease),
@@ -2402,6 +2506,10 @@ func (b *acpBridge) handleAttach(
 				})
 				continue
 			}
+			if b.handleHandoffClientMessage(client, message.Data) ||
+				b.handleHandoffChildInput(message.Data) {
+				continue
+			}
 			envelope := parseAcpEnvelope(message.Data)
 			if b.handleMcpUiClientRequest(client, message.Data, envelope) {
 				continue
@@ -2424,24 +2532,7 @@ func (b *acpBridge) handleAttach(
 				continue
 			case acpClaimForward:
 			}
-			providerData := message.Data
-			var rollbackMcpServers func()
-			requestID, trackedRequest := b.trackClientRequest(envelope)
-			if isAcpSessionSetupMethod(envelope.method) {
-				providerData, rollbackMcpServers = b.rewriteSessionMcpServers(
-					message.Data,
-					envelope.method,
-					requestID,
-				)
-			}
-			if err := b.writeProvider(providerData); err != nil {
-				if rollbackMcpServers != nil {
-					rollbackMcpServers()
-				}
-				if trackedRequest {
-					b.untrackClientRequest(requestID)
-				}
-				b.unclaimClientResponse(envelope)
+			if err := b.forwardInput(message.Data, envelope); err != nil {
 				b.refuseClientInput(client)
 				b.enqueue(client, acpWireMessage{
 					Version: acpBridgeProtocolVersion,
@@ -2450,7 +2541,7 @@ func (b *acpBridge) handleAttach(
 				})
 				continue
 			}
-			b.observeClientMessage(envelope)
+			b.observeHandoffClientInput(message.Data)
 		case "status":
 			info := b.snapshot()
 			b.enqueue(client, acpWireMessage{
@@ -2466,6 +2557,41 @@ func (b *acpBridge) handleAttach(
 			})
 		}
 	}
+}
+
+// forwardInput sends one input frame on to the provider, tracking its request
+// and rewriting a session setup's MCP servers on the way. A frame the provider
+// did not take leaves nothing behind.
+func (b *acpBridge) forwardInput(data json.RawMessage, envelope acpEnvelope) error {
+	if route := b.takeHostRoute(envelope); route != nil {
+		// The answer belongs to another bridge's provider.
+		route(data)
+		b.observeClientMessage(envelope)
+		return nil
+	}
+	providerData := data
+	var rollbackMcpServers func()
+	requestID, trackedRequest := b.trackClientRequest(envelope)
+	if isAcpSessionSetupMethod(envelope.method) {
+		providerData, rollbackMcpServers = b.rewriteSessionMcpServers(
+			b.rewriteHandoffMcpServers(data, requestID),
+			envelope.method,
+			requestID,
+		)
+	}
+	if err := b.writeProvider(providerData); err != nil {
+		if rollbackMcpServers != nil {
+			rollbackMcpServers()
+		}
+		if trackedRequest {
+			b.untrackClientRequest(requestID)
+		}
+		b.forgetHandoffSetup(requestID)
+		b.unclaimClientResponse(envelope)
+		return err
+	}
+	b.observeClientMessage(envelope)
+	return nil
 }
 
 func replayModeForAttach(

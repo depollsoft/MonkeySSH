@@ -378,6 +378,7 @@ Future<TmuxNavigatorAction?> showTmuxNewWindowPicker({
   Future<Set<AgentLaunchTool>>? installedToolsFuture,
   AgentLaunchTool? preferredTool,
   Map<AgentLaunchTool, String> nativeAcpProviderIds = const {},
+  bool offerAnyAgent = false,
 }) {
   // From a keyboard shortcut the list takes focus, so the first arrow
   // lands on a tool.
@@ -412,6 +413,14 @@ Future<TmuxNavigatorAction?> showTmuxNewWindowPicker({
         onEmptyWindow: () {
           Navigator.pop(context, const TmuxNewWindowAction());
         },
+        onAnyAgent: offerAnyAgent
+            ? () => Navigator.pop(
+                context,
+                const TmuxNewAcpSessionAction(
+                  providerId: kAcpAnyAgentProviderId,
+                ),
+              )
+            : null,
       ),
     ),
   );
@@ -797,6 +806,11 @@ Future<TmuxNavigatorAction?> pickTmuxNewWindowAction({
     installedToolsFuture: installedToolsFuture,
     preferredTool: preferredTool,
     nativeAcpProviderIds: nativeAcpProviderIds,
+    // An any-agent chat is the agents of a handoff taking turns, so it is
+    // offered with it.
+    offerAnyAgent:
+        remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
+        ref.read(acpAgentHandoffNotifierProvider),
   );
 }
 
@@ -1699,6 +1713,7 @@ class TmuxToolPickerSheet extends StatelessWidget {
   const TmuxToolPickerSheet({
     required this.onToolSelected,
     required this.onEmptyWindow,
+    this.onAnyAgent,
     this.onToolLongPressed,
     this.installedToolsFuture,
     this.preferredTool,
@@ -1728,6 +1743,10 @@ class TmuxToolPickerSheet extends StatelessWidget {
 
   /// Called when the user selects an empty window.
   final VoidCallback onEmptyWindow;
+
+  /// Called when the user starts a chat that any installed agent can answer.
+  /// The row is left out while this is `null`.
+  final VoidCallback? onAnyAgent;
 
   /// All tools that can be shown in the picker, in display order.
   static const _allTools = AgentLaunchTool.uiDisplayOrder;
@@ -1868,6 +1887,25 @@ class TmuxToolPickerSheet extends StatelessWidget {
                   },
                 ),
                 const Divider(height: 1),
+                if (onAnyAgent != null)
+                  ListTile(
+                    key: const ValueKey('tmux-new-window-any-agent'),
+                    visualDensity: _tmuxNavigatorDenseVisualDensity,
+                    minTileHeight: 42,
+                    contentPadding: _tmuxNavigatorTilePadding,
+                    horizontalTitleGap: 12,
+                    minLeadingWidth: 20,
+                    leading: Icon(
+                      Icons.hub_outlined,
+                      color: theme.colorScheme.onSurfaceVariant,
+                      size: 18,
+                    ),
+                    title: const Text(kAcpAnyAgentLabel),
+                    subtitle: const Text(
+                      'One chat. Pick any agent’s model, and switch as you go.',
+                    ),
+                    onTap: onAnyAgent,
+                  ),
                 ListTile(
                   visualDensity: _tmuxNavigatorDenseVisualDensity,
                   minTileHeight: 42,

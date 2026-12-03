@@ -50,6 +50,37 @@ abstract final class AcpBuiltinProviderIds {
   static const openClaw = '${acpBuiltinProviderIdPrefix}openclaw-acp';
 }
 
+/// Provider of an "any agent" chat: one native chat answered by whichever
+/// installed agent's model is selected, turn by turn.
+///
+/// It is not in [acpBuiltinProviders] because nothing is installed for it:
+/// MonkeyMux itself is the provider process, and starts the real agents.
+const kAcpAnyAgentProviderId = '${acpBuiltinProviderIdPrefix}any-agent';
+
+/// Name of an any-agent chat.
+const kAcpAnyAgentLabel = 'Any agent';
+
+/// The command MonkeyMux is sent for an any-agent chat. MonkeyMux runs its
+/// own executable whatever this says; it only names the kind of chat.
+final acpAnyAgentLaunchCommand = AcpLaunchCommand(
+  executable: 'monkeymux',
+  arguments: const ['acp-any'],
+);
+
+/// Whether [providerId] is a provider the app defines, so its command needs
+/// no approval by the user.
+bool isAcpAppDefinedProviderId(String providerId) =>
+    providerId == kAcpAnyAgentProviderId ||
+    acpBuiltinProviders.any((provider) => provider.id == providerId);
+
+/// The name of a provider the app defines, or `null` for any other id.
+String? acpAppDefinedProviderLabel(String providerId) =>
+    providerId == kAcpAnyAgentProviderId
+    ? kAcpAnyAgentLabel
+    : acpBuiltinProviders
+          .firstWhereOrNull((provider) => provider.id == providerId)
+          ?.label;
+
 /// Resolves the terminal-agent identity sharing a built-in ACP provider.
 AgentLaunchTool? agentLaunchToolForBuiltinAcpProviderId(String providerId) =>
     acpBuiltinProviders

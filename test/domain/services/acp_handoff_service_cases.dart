@@ -1,0 +1,301 @@
+// ignore_for_file: public_member_api_docs
+
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_handoff.dart';
+import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart';
+import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
+import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
+
+import '../../helpers/acp_test_fakes.dart';
+
+class _Agents implements AcpHandoffAgents {
+  final calls = <({int hostId, bool yolo})>[];
+  Exception? error;
+
+  @override
+  Future<List<AcpHandoffAgent>> list(
+    int hostId, {
+    required bool startInYoloMode,
+  }) async {
+    calls.add((hostId: hostId, yolo: startInYoloMode));
+    if (error case final error?) throw error;
+    return [
+      AcpHandoffAgent(
+        id: 'codex',
+        providerId: AcpBuiltinProviderIds.codex,
+        label: 'Codex',
+        aliases: const ['codex-cli'],
+        command: startInYoloMode ? 'exec codex-acp --yolo' : 'exec codex-acp',
+      ),
+      const AcpHandoffAgent.unavailable(
+        id: 'antigravity',
+        providerId: AcpBuiltinProviderIds.antigravity,
+        label: 'Antigravity',
+        problem: 'Antigravity is not set up for native chat.',
+      ),
+    ];
+  }
+}
+
+Future<void> _pump() => pumpAcpEventLoop();
+
+/// Registers tests for the agent handoff service.
+void registerDomainServicesAcpHandoffServiceTests() {
+  group('acp_handoff_service', () {
+    late AppDatabase database;
+    late FakeAcpBridgeConnector connector;
+    late AcpSessionManager manager;
+    late AcpHandoffService service;
+    late _Agents agents;
+    late DateTime now;
+    var enabled = true;
+    var turnsInFlight = 0;
+    var bridgeOffersHandoff = true;
+
+    void build() {
+      connector = FakeAcpBridgeConnector(
+        supportsAgentHandoff: bridgeOffersHandoff,
+        metadataBuilder: (bridgeId) =>
+            fakeAcpBridgeMetadata(bridgeId, inFlightTurnCount: turnsInFlight),
+      );
+      manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: AcpRecentSessionsService(SettingsService(database)),
+        isProUnlocked: () => true,
+        diagnostics: const NoopDiagnosticsLogger(),
+        detachedTurnPollInterval: const Duration(milliseconds: 10),
+      );
+      service = AcpHandoffService(
+        manager: manager,
+        agents: agents,
+        isEnabled: () => enabled,
+        diagnostics: const NoopDiagnosticsLogger(),
+        clock: () => now,
+      );
+    }
+
+    setUp(() {
+      database = AppDatabase.forTesting(NativeDatabase.memory());
+      enabled = true;
+      turnsInFlight = 0;
+      bridgeOffersHandoff = true;
+      now = DateTime(2026, 12);
+      agents = _Agents();
+      build();
+      addTearDown(() async {
+        service.dispose();
+        await manager.dispose();
+        await database.close();
+      });
+    });
+
+    Future<AcpSessionKey> start({bool autoApprove = false}) async {
+      final result = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/repo',
+        autoApprovePermissions: autoApprove,
+      );
+      await _pump();
+      return (result as AcpSessionLaunchStarted).key;
+    }
+
+    FakeAcpTransport wireOf(AcpSessionKey key) =>
+        connector.transports[key.bridgeId]!;
+
+    Map<String, Object?>? handoffServer(FakeAcpTransport wire) {
+      final servers =
+          (wire.paramsFor('session/new').single['mcpServers']! as List)
+              .cast<Map>();
+      return servers
+          .where((server) => server['command'] == kAcpHandoffMarkerCommand)
+          .firstOrNull
+          ?.cast<String, Object?>();
+    }
+
+    List<Map<String, Object?>> configs(FakeAcpTransport wire) => [
+      for (final notification in wire.notifications)
+        if (notification.method == kAcpHandoffConfigureMethod)
+          notification.params,
+    ];
+
+    AcpSessionState stateOf(AcpSessionKey key) =>
+        manager.state.byKeyValue(key.value)!;
+
+    test('a chat is given the handoff server and its bridge is told how to '
+        'start the other agents', () async {
+      final key = await start();
+      final wire = wireOf(key);
+
+      final server = handoffServer(wire)!;
+      expect(server['name'], kAcpHandoffServerName);
+      expect(
+        (server['args']! as List).single,
+        matches(RegExp(r'^[0-9a-f]{32}$')),
+      );
+
+      final config = configs(wire).single;
+      expect(config['enabled'], isTrue);
+      expect(config['autoApprove'], isFalse);
+      expect(config['agents'], [
+        {
+          'id': 'codex',
+          'label': 'Codex',
+          'aliases': ['codex-cli'],
+          'providerId': AcpBuiltinProviderIds.codex,
+          'command': 'exec codex-acp',
+        },
+        {
+          'id': 'antigravity',
+          'label': 'Antigravity',
+          'providerId': AcpBuiltinProviderIds.antigravity,
+          'problem': 'Antigravity is not set up for native chat.',
+        },
+      ]);
+      // The bridge starts agents while the app is away, so what it announces
+      // leaves out what only an attached app can serve.
+      final initialize = config['initialize']! as Map;
+      expect(initialize['protocolVersion'], 1);
+      final capabilities = initialize['clientCapabilities']! as Map;
+      expect(capabilities.containsKey('fs'), isFalse);
+      expect(capabilities['terminal'], isNot(true));
+      expect(agents.calls, [(hostId: 1, yolo: false)]);
+    });
+
+    test('a handed-off chat is started as permissive as the chat that hands '
+        'off, and no more', () async {
+      final key = await start(autoApprove: true);
+      final wire = wireOf(key);
+      final config = configs(wire).single;
+      expect(config['autoApprove'], isTrue);
+      expect(
+        ((config['agents']! as List).first as Map)['command'],
+        'exec codex-acp --yolo',
+      );
+
+      await manager.setAutoApprovePermissions(key, enabled: false);
+      await _pump();
+      final updated = configs(wire).last;
+      expect(updated['autoApprove'], isFalse);
+      expect(
+        ((updated['agents']! as List).first as Map)['command'],
+        'exec codex-acp',
+      );
+    });
+
+    test('nothing is offered while the setting is off, and open chats are '
+        'told when it changes', () async {
+      enabled = false;
+      final off = await start();
+      expect(handoffServer(wireOf(off)), isNull);
+      expect(configs(wireOf(off)).single, containsPair('enabled', false));
+      expect(agents.calls, isEmpty);
+
+      enabled = true;
+      service.settingChanged();
+      await _pump();
+      expect(configs(wireOf(off)).last, containsPair('enabled', true));
+
+      enabled = false;
+      service.settingChanged();
+      await _pump();
+      expect(configs(wireOf(off)).last, containsPair('enabled', false));
+    });
+
+    test('a bridge that cannot hand off is sent nothing', () async {
+      service.dispose();
+      await manager.dispose();
+      bridgeOffersHandoff = false;
+      build();
+      final key = await start();
+      expect(handoffServer(wireOf(key)), isNull);
+      expect(configs(wireOf(key)), isEmpty);
+      expect(agents.calls, isEmpty);
+    });
+
+    test(
+      'a host is asked for its agents once for chats opened together',
+      () async {
+        await start();
+        await start();
+        expect(agents.calls, hasLength(1));
+
+        now = now.add(service.cacheFor + const Duration(seconds: 1));
+        await start();
+        expect(agents.calls, hasLength(2));
+      },
+    );
+
+    test(
+      'a host that cannot be asked offers no agents and is asked again',
+      () async {
+        agents.error = Exception('offline');
+        final first = await start();
+        final config = configs(wireOf(first)).single;
+        expect(config['enabled'], isTrue);
+        expect(config['agents'], isEmpty);
+
+        agents.error = null;
+        final second = await start();
+        expect(configs(wireOf(second)).single['agents'], hasLength(2));
+      },
+    );
+
+    test('a prompt the bridge sent shows in the chat, and the chat waits for '
+        'that turn before sending its own', () async {
+      final key = await start();
+      final wire = wireOf(key);
+      turnsInFlight = 1;
+      wire.notify(kAcpHostPromptMethod, {
+        'sessionId': key.acpSessionId,
+        'prompt': [
+          {'type': 'text', 'text': '[MonkeySSH] Codex finished task t1.'},
+        ],
+      });
+      await _pump();
+
+      final shown = stateOf(key).timeline.entries.whereType<AcpMessageEntry>();
+      expect(shown.single.role, AcpMessageRole.user);
+      expect(
+        shown.single.content.whereType<AcpTextContent>().single.text,
+        '[MonkeySSH] Codex finished task t1.',
+      );
+      expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
+
+      // The user's own message waits for the agent to finish that turn.
+      final sent = manager.prompt(key, const [AcpTextContent('and then?')]);
+      await _pump();
+      expect(wire.paramsFor('session/prompt'), isEmpty);
+      // The turn was watched as it ran, so nothing is loaded again after it.
+      expect(wire.methods, isNot(contains('session/load')));
+
+      turnsInFlight = 0;
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(wire.paramsFor('session/prompt'), hasLength(1));
+      expect(wire.methods, isNot(contains('session/load')));
+      sent.ignore();
+    });
+
+    test('a prompt the bridge sent another session is ignored', () async {
+      final key = await start();
+      wireOf(key).notify(kAcpHostPromptMethod, {
+        'sessionId': 'another-session',
+        'prompt': [
+          {'type': 'text', 'text': 'not for this chat'},
+        ],
+      });
+      await _pump();
+      expect(stateOf(key).timeline.entries, isEmpty);
+      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+    });
+  });
+}

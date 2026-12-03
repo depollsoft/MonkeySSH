@@ -31,6 +31,7 @@ import '../../domain/models/acp_authentication.dart';
 import '../../domain/models/acp_composer_draft.dart';
 import '../../domain/models/acp_content.dart'
     show AcpContentBlock, AcpTextContent;
+import '../../domain/models/acp_handoff.dart';
 import '../../domain/models/acp_native_preview.dart';
 import '../../domain/models/acp_protocol.dart'
     show AcpAuthState, AcpSteeringOutcome, AcpStopReason;
@@ -320,6 +321,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   /// Id of that session, to tell its approvals from this chat's own.
   String? _resumingSessionId;
+
+  /// The agent this chat is being handed to, while its any-agent chat opens.
+  String? _handingOffTo;
+
+  /// The other agents this chat can go on with: those of the host, while
+  /// agent handoff is on and this chat's agent can load its conversation
+  /// into the chat that takes over.
+  List<AcpHandoffAgent> _switchAgents = const <AcpHandoffAgent>[];
+  AcpHandoffAgent? _ownHandoffAgent;
+  Future<void>? _loadingSwitchAgents;
   var _takeOverFailed = false;
   AcpSessionError? _connectError;
   var _providerSignInRequested = false;
@@ -395,6 +406,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       onShellCommand: _runInlineTerminalCommand,
     );
     _syncClientCommands();
+    _syncSwitchAgents(manager.state.byKeyValue(_key.value));
     _draftPersistence = AcpComposerDraftPersistence(
       controller: _composer,
       store: ref.read(acpComposerDraftStoreProvider),
@@ -1336,6 +1348,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       setMode: (value) => manager.setMode(_key, value),
       setAutoApprovePermissions: ({required enabled}) =>
           manager.setAutoApprovePermissions(_key, enabled: enabled),
+      switchAgents: _handingOffTo == null && _resumingSessionTitle == null
+          ? _switchAgents
+          : const <AcpHandoffAgent>[],
+      switchAgent: _handOffTo,
       copilotFusionTier: _copilotFusionTier,
       setCopilotFusionTier: (tier) async {
         final result = await manager.prompt(_key, [
@@ -1813,6 +1829,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         null => null,
       },
     );
+    ref.listen<bool>(acpAgentHandoffNotifierProvider, (_, _) {
+      _syncSwitchAgents(ref.read(sessionProvider));
+    });
     ref.listen<AcpSessionState?>(sessionProvider, (previousSession, session) {
       if (session != null && session.key != _key) {
         _followSetupKey(session);
@@ -1832,6 +1851,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       }
       _composer.updateSession(session);
       _syncClientCommands();
+      _syncSwitchAgents(session);
       if (!identical(previousSession?.timeline, session?.timeline)) {
         _scheduleAutoScroll();
       }
@@ -2251,7 +2271,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                           if (_resumingSessionTitle case final title?)
                             _ResumeProgressBar(
                               key: const ValueKey('acp-chat-resume-progress'),
-                              title: title,
+                              text: 'loading $title',
+                              gutter: gutter,
+                            )
+                          else if (_handingOffTo case final agent?)
+                            _ResumeProgressBar(
+                              key: const ValueKey('acp-chat-handoff-progress'),
+                              text: 'handing off to $agent',
                               gutter: gutter,
                             ),
                           if (session.remoteWriter case final writer?
@@ -3490,6 +3516,162 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     }
   }
 
+  /// Finds out which other agents this chat can go on with, once its agent
+  /// has said it can load a stored conversation.
+  void _syncSwitchAgents(AcpSessionState? session) {
+    final offered =
+        session != null &&
+        _key.providerId != kAcpAnyAgentProviderId &&
+        _key.acpSessionId.isNotEmpty &&
+        !session.queuesPromptsDuringSetup &&
+        session.capabilities.loadSession &&
+        ref.read(acpAgentHandoffNotifierProvider);
+    if (!offered) {
+      if (_switchAgents.isNotEmpty) {
+        setState(() => _switchAgents = const <AcpHandoffAgent>[]);
+      }
+      return;
+    }
+    if (_switchAgents.isNotEmpty || _loadingSwitchAgents != null) return;
+    final hostId = _key.hostId;
+    final providerId = _key.providerId;
+    _loadingSwitchAgents = () async {
+      try {
+        final config = await ref
+            .read(acpHandoffServiceProvider)
+            .configFor(hostId, autoApprove: session.autoApprovePermissions);
+        if (!mounted ||
+            _key.providerId != providerId ||
+            !ref.read(acpAgentHandoffNotifierProvider)) {
+          return;
+        }
+        final own = config.agents
+            .where(
+              (agent) =>
+                  agent.providerId == providerId && agent.command != null,
+            )
+            .firstOrNull;
+        // A chat whose own agent the host cannot start that way has nobody
+        // to load its conversation for the others.
+        if (own == null) return;
+        setState(() {
+          _ownHandoffAgent = own;
+          _switchAgents = [
+            for (final agent in config.agents)
+              if (agent.id != own.id && agent.command != null) agent,
+          ];
+        });
+      } finally {
+        _loadingSwitchAgents = null;
+      }
+    }();
+  }
+
+  /// Goes on with this conversation in an any-agent chat answered by
+  /// [agent]: this chat's agent loads the conversation there, [agent] is
+  /// told it with the next message, and that chat takes this one's place.
+  Future<void> _handOffTo(AcpHandoffAgent agent) async {
+    final own = _ownHandoffAgent;
+    final manager = ref.read(acpSessionManagerProvider);
+    final session = manager.state.byKeyValue(_key.value);
+    if (own == null ||
+        session == null ||
+        _handingOffTo != null ||
+        !ref.read(acpAgentHandoffNotifierProvider)) {
+      return;
+    }
+    if (session.promptStatus != AcpPromptStatus.idle ||
+        session.timeline.queuedPrompts.isNotEmpty) {
+      _showSnack('Stop the current turn before handing off.');
+      return;
+    }
+    final previous = _key;
+    // A conversation nobody has written in yet is not stored anywhere: the
+    // other agent simply starts one.
+    final empty = session.timeline.entries.isEmpty;
+    setState(() => _handingOffTo = agent.label);
+    // A prompt sent now would go to the chat being replaced.
+    _composer.sendingPaused = true;
+    Future<AcpSessionLaunchResult> launch(List<AcpSessionKey> replace) => empty
+        ? manager.startNewSession(
+            hostId: previous.hostId,
+            providerId: kAcpAnyAgentProviderId,
+            cwd: session.cwd,
+            autoApprovePermissions: session.autoApprovePermissions,
+            replace: replace,
+          )
+        : manager.resumeProviderSession(
+            hostId: previous.hostId,
+            providerId: kAcpAnyAgentProviderId,
+            acpSessionId: acpAnyAgentAdoptedSessionId(
+              agentId: own.id,
+              sessionId: previous.acpSessionId,
+            ),
+            cwd: session.cwd,
+            autoApprovePermissions: session.autoApprovePermissions,
+            replace: replace,
+          );
+    AcpSessionLaunchResult? result;
+    AcpSessionKey? startedKey;
+    try {
+      // This chat stays as it is until the other one has the conversation.
+      // When no further chat may run, it gives up its place first.
+      result = await launch(const <AcpSessionKey>[]);
+      if (result is AcpSessionLaunchBlocked) result = await launch([previous]);
+      if (result case AcpSessionLaunchStarted(:final key)) {
+        startedKey = key;
+        // An empty model id is the agent's own default model.
+        await manager.setConfigOption(
+          key,
+          configId: kAcpAnyAgentModelOptionId,
+          value: '${agent.id}/',
+        );
+      }
+    } on Object {
+      if (startedKey != null) {
+        unawaited(manager.stopSession(startedKey));
+      }
+      result = AcpSessionLaunchFailed(
+        previous,
+        AcpSessionError(
+          kind: AcpSessionErrorKind.unknown,
+          message: 'Couldn’t hand off to ${agent.label}. Try again.',
+        ),
+      );
+    } finally {
+      if (mounted) {
+        _composer.sendingPaused = false;
+        setState(() => _handingOffTo = null);
+      }
+    }
+    switch (result) {
+      case AcpSessionLaunchStarted(:final key):
+        // The new chat is on screen before this one's window closes, so
+        // closing it does not move the user to some other window.
+        if (mounted) {
+          if (widget.embedded) {
+            widget.onSessionChanged?.call(key);
+          } else {
+            context.replace(
+              buildAgentChatLocation(
+                hostId: key.hostId,
+                providerId: key.providerId,
+                bridgeId: key.bridgeId,
+                acpSessionId: key.acpSessionId,
+              ),
+            );
+          }
+        }
+        // The conversation lives in the new chat now; this one's agent
+        // would only hold a second copy of it.
+        unawaited(manager.stopSession(previous));
+      case AcpSessionLaunchFailed(:final error):
+        if (mounted) _showSnack(error.message);
+      case AcpSessionLaunchBlocked():
+        break;
+    }
+  }
+
   static const _resumeCommand = AcpAvailableCommand(
     name: 'resume',
     description: 'Switch this chat to an earlier session',
@@ -3777,6 +3959,14 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
   final _menuController = MenuController();
   var _showAll = false;
   var _menuOpen = false;
+
+  /// The group the user opened in a sectioned menu, `''` once they closed
+  /// every group, or `null` to show the current value's group.
+  String? _openGroup;
+
+  /// Above this many grouped choices a menu lists the groups and opens one
+  /// at a time, so a chat that offers every agent's models stays short.
+  static const _sectionedAbove = 12;
   AcpComposerSelectorScope? _selectorScope;
 
   AcpQuickSelectorData get selector => widget.selector;
@@ -3817,6 +4007,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
   void _handleMenuClose() {
     if (!_menuOpen) return;
     _menuOpen = false;
+    _openGroup = null;
     _selectorScope?.onSelectorClosed();
   }
 
@@ -3834,11 +4025,47 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
     }
   }
 
+  Widget _groupItem(
+    String group,
+    int count,
+    ThemeData theme,
+    ButtonStyle itemStyle, {
+    required bool open,
+  }) => TextFieldTapRegion(
+    child: MenuItemButton(
+      key: ValueKey<String>('acp-quick-selector-group-$group'),
+      closeOnActivate: false,
+      requestFocusOnHover: false,
+      style: itemStyle,
+      leadingIcon: SizedBox(
+        width: 24,
+        child: Icon(open ? Icons.expand_more : Icons.chevron_right, size: 18),
+      ),
+      trailingIcon: Text(
+        '$count',
+        style: theme.textTheme.labelSmall?.copyWith(
+          color: theme.colorScheme.onSurfaceVariant,
+        ),
+      ),
+      onPressed: () => setState(() => _openGroup = open ? '' : group),
+      child: Text(
+        group,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: theme.textTheme.bodyMedium?.copyWith(
+          color: theme.colorScheme.onSurface,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    ),
+  );
+
   Widget _choiceItem(
     AcpQuickChoice choice,
     ThemeData theme,
-    ButtonStyle itemStyle,
-  ) {
+    ButtonStyle itemStyle, {
+    bool inGroup = false,
+  }) {
     final scheme = theme.colorScheme;
     final hasDescription = (choice.description ?? '').trim().isNotEmpty;
     return TextFieldTapRegion(
@@ -3864,7 +4091,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              choice.label,
+              inGroup ? choice.name ?? choice.label : choice.label,
               style: theme.textTheme.bodyMedium?.copyWith(
                 color: scheme.onSurface,
               ),
@@ -3895,6 +4122,22 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
     ];
     final hasScope = selector.hiddenChoices.isNotEmpty;
     final visibleChoices = _showAll ? allChoices : selector.choices;
+    final groups = <String, List<AcpQuickChoice>>{};
+    for (final choice in visibleChoices) {
+      if (choice.group case final group?) {
+        (groups[group] ??= <AcpQuickChoice>[]).add(choice);
+      }
+    }
+    final sectioned =
+        groups.length > 1 &&
+        groups.values.fold(0, (sum, group) => sum + group.length) >
+            _sectionedAbove;
+    final openGroup =
+        _openGroup ??
+        visibleChoices
+            .where((choice) => choice.value == selector.currentValue)
+            .firstOrNull
+            ?.group;
     final overlayContext = Overlay.maybeOf(context)?.context;
     final mediaQuery =
         (overlayContext != null ? MediaQuery.maybeOf(overlayContext) : null) ??
@@ -3969,7 +4212,22 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
               ),
             ),
           for (final choice in visibleChoices)
-            _choiceItem(choice, theme, itemStyle),
+            if (!sectioned || choice.group == null)
+              _choiceItem(choice, theme, itemStyle),
+          if (sectioned)
+            for (final MapEntry(key: group, value: choices)
+                in groups.entries) ...[
+              _groupItem(
+                group,
+                choices.length,
+                theme,
+                itemStyle,
+                open: group == openGroup,
+              ),
+              if (group == openGroup)
+                for (final choice in choices)
+                  _choiceItem(choice, theme, itemStyle, inGroup: true),
+            ],
           if (hasScope) ...[
             Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
             TextFieldTapRegion(
@@ -3989,6 +4247,51 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
                 ),
               ),
             ),
+          ],
+          if (selector.actions.isNotEmpty) ...[
+            Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
+            if (selector.actionsLabel case final label?)
+              TextFieldTapRegion(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(
+                    TerminalMenuStyles.itemHorizontalPadding,
+                    10,
+                    TerminalMenuStyles.itemHorizontalPadding,
+                    4,
+                  ),
+                  child: Text(
+                    label,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ),
+            for (final action in selector.actions)
+              TextFieldTapRegion(
+                child: MenuItemButton(
+                  key: ValueKey<String>(
+                    'acp-quick-selector-action-${action.value}',
+                  ),
+                  requestFocusOnHover: false,
+                  style: itemStyle,
+                  leadingIcon: const SizedBox(
+                    width: 24,
+                    child: Icon(Icons.arrow_forward, size: 18),
+                  ),
+                  onPressed: () =>
+                      unawaited(selector.onAction?.call(action.value)),
+                  child: Text(
+                    action.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                ),
+              ),
           ],
         ],
         builder: (context, menuController, _) => _buildPill(
@@ -4371,12 +4674,13 @@ class _AgentChatZoomSurfaceState extends State<_AgentChatZoomSurface> {
 /// screen. Sits on the composer, where the user just asked for it.
 class _ResumeProgressBar extends StatelessWidget {
   const _ResumeProgressBar({
-    required this.title,
+    required this.text,
     required this.gutter,
     super.key,
   });
 
-  final String title;
+  /// What is going on, in the bar's lowercase voice: `loading <title>`.
+  final String text;
   final double gutter;
 
   @override
@@ -4386,7 +4690,7 @@ class _ResumeProgressBar extends StatelessWidget {
     return Semantics(
       container: true,
       liveRegion: true,
-      label: 'Loading $title',
+      label: '${text[0].toUpperCase()}${text.substring(1)}',
       excludeSemantics: true,
       child: DecoratedBox(
         decoration: BoxDecoration(
@@ -4405,7 +4709,7 @@ class _ResumeProgressBar extends StatelessWidget {
               const SizedBox(width: FluttyTheme.spacingSm),
               Expanded(
                 child: Text(
-                  'loading $title',
+                  text,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: mono.copyWith(

@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.278"
+	monkeyMuxVersion                  = "0.1.280"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -1505,6 +1505,10 @@ func main() {
 		acpCommand(os.Args[2:])
 	case "mcp-proxy":
 		mcpProxyCommand(os.Args[2:])
+	case handoffSubcommand:
+		handoffMcpCommand(os.Args[2:])
+	case anyAgentSubcommand:
+		anyAgentCommand(os.Args[2:])
 	case "pi-agent":
 		piAgentCommand(os.Args[2:])
 	case "agent-launch":
@@ -11148,31 +11152,37 @@ func (c *controlClient) close() {
 	c.closeAcpControlStreams()
 }
 
+// startAcpBridgeInProcess starts a provider behind a bridge served from this
+// process. configure sets the bridge up before any client can reach it.
 func startAcpBridgeInProcess(
 	ctx context.Context,
 	providerID string,
 	provider string,
 	command string,
 	cwd string,
-) (string, error) {
+	configure func(*acpBridge),
+) (*acpBridge, error) {
 	if err := validateAcpLaunch(provider, command, cwd); err != nil {
-		return "", err
+		return nil, err
 	}
 	if err := validateAcpProviderID(providerID); err != nil {
-		return "", err
+		return nil, err
 	}
 	id, err := newAcpBridgeID()
 	if err != nil {
-		return "", errors.New("unable to allocate ACP bridge")
+		return nil, errors.New("unable to allocate ACP bridge")
 	}
 	bridge, err := newAcpBridge(id, providerID, provider, command, cwd)
 	if errors.Is(err, errCursorAgentKeychainLocked) {
-		return "", errCursorAgentKeychainLocked
+		return nil, errCursorAgentKeychainLocked
 	}
 	if err != nil {
-		return "", errors.New("unable to start ACP provider")
+		return nil, errors.New("unable to start ACP provider")
 	}
 	bridge.providerID = providerID
+	if configure != nil {
+		configure(bridge)
+	}
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- serveAcpBridge(bridge) }()
 
@@ -11184,17 +11194,36 @@ func startAcpBridgeInProcess(
 			if err == nil {
 				err = errors.New("ACP bridge stopped before startup")
 			}
-			return "", err
+			return nil, err
 		case <-ctx.Done():
 			bridge.stop()
-			return "", errors.New("ACP bridge did not start")
+			return nil, errors.New("ACP bridge did not start")
 		case <-ticker.C:
 			conn, err := dialAcpBridge(id)
 			if err == nil {
 				_ = conn.Close()
-				return id, nil
+				return bridge, nil
 			}
 		}
+	}
+}
+
+// offerAgentHandoff lets a bridge's agent hand tasks to other agents. Each
+// gets a bridge of its own and no window: clients see it as a subagent of the
+// chat that started it, and it stops with that chat's bridge.
+func offerAgentHandoff(bridge *acpBridge) {
+	bridge.handoffLauncher = func(
+		ctx context.Context,
+		parent *acpBridge,
+		agent handoffAgent,
+		cwd string,
+		autoApprove bool,
+	) (*acpBridge, error) {
+		return startAcpBridgeInProcess(ctx, agent.ProviderID, agent.Label, agent.Command, cwd,
+			func(child *acpBridge) {
+				child.handoffParent = parent.id
+				child.hostAutoApprove = autoApprove
+			})
 	}
 }
 
@@ -11209,17 +11238,19 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 	go func() {
 		defer c.untrackCommand(commandKey)
 		defer cancel()
-		bridgeID, err := startAcpBridgeInProcess(
+		bridge, err := startAcpBridgeInProcess(
 			ctx,
 			request.ProviderID,
 			request.Provider,
 			request.Command,
 			request.Cwd,
+			offerAgentHandoff,
 		)
 		if err != nil {
 			c.sendError(request, err)
 			return
 		}
+		bridgeID := bridge.id
 		windowArgs, err := nativeAcpWindowArguments(bridgeID)
 		if err != nil {
 			_ = stopNativeAcpBridgeForWindow(bridgeID)

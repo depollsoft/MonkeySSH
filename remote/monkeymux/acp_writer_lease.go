@@ -15,6 +15,14 @@ import (
 // it over, and receives a `lease` frame when another client takes it.
 const acpWriterLeaseCapability = "writer_lease"
 
+// capabilities is what the bridge's hello advertises.
+func (b *acpBridge) capabilities() []string {
+	if b.offersHandoff() {
+		return []string{acpWriterLeaseCapability, acpAgentHandoffCapability}
+	}
+	return []string{acpWriterLeaseCapability}
+}
+
 const acpDeviceLabelMaxRunes = 48
 
 // acpWriterStaleAfter bounds how long a writer may stay silent before another

@@ -1987,6 +1987,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _monkeyMuxService = ref.read(monkeyMuxServiceProvider);
     _muxSessionEndHolds = ref.read(muxSessionEndHoldsProvider);
     _monkeyMuxInstallerService = ref.read(monkeyMuxInstallerServiceProvider);
+    // Reading the service registers it, so chats started from here get the
+    // handoff tools when the setting is on.
+    ref.read(acpHandoffServiceProvider);
     _uploadProgressListenable = Listenable.merge([
       _pasteUploadProgress,
       _monkeyMuxInstallerService.uploadProgress,
@@ -7252,6 +7255,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _tmuxStateConnectionId = null;
     _isTmuxBarExpanded = false;
     _tmuxSidebarDragOffset.value = 0;
+    _autoOpenedNativeAcpBridgeId = null;
     _remoteMuxStartupTool = null;
     _tmuxLaunchWorkingDirectory = null;
     _tmuxWorkingDirectory = null;
@@ -8587,7 +8591,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         bridgeId: bridgeId,
         providerId: providerId,
         workingDirectory: active.currentPath,
-        requestedSessionId: target?.acpSessionId,
+        requestedSessionId: (target?.acpSessionId.isNotEmpty ?? false)
+            ? target!.acpSessionId
+            : null,
       ),
     );
   }
@@ -9064,10 +9070,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }
 
   String? _acpProviderLabel(String providerId) {
-    final builtin = acpBuiltinProviders
-        .where((candidate) => candidate.id == providerId)
-        .firstOrNull;
-    if (builtin != null) return builtin.label;
+    final appDefined = acpAppDefinedProviderLabel(providerId);
+    if (appDefined != null) return appDefined;
     if (!ref.read(acpProvidersProvider.exists)) return null;
     return ref
         .read(acpProvidersProvider)
@@ -9951,6 +9955,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         },
       );
     }
+    _autoOpenedNativeAcpBridgeId = key.bridgeId;
     setState(() {
       _nativeAcpLaunchState = null;
       _activeNativeAcpSessionKey = key;
@@ -11287,15 +11292,26 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _nativeAcpWindowRequestGeneration++;
     _cancelNativeAcpWindowOpen();
     _rememberMonkeyMuxReconnectTarget(_observedSession ?? _activeSession());
+    final activeNativeKey = _activeNativeAcpSessionKey;
+    if (_pendingInitialNativeAcpSessionKey == null &&
+        activeNativeKey != null &&
+        activeNativeKey.hostId == widget.hostId) {
+      _pendingInitialNativeAcpSessionKey = activeNativeKey;
+    }
+    _nativeAcpWindowRequestGeneration++;
+    _nativeAcpLaunchGeneration++;
+    _cancelNativeAcpWindowOpen();
     if (mounted) {
       setState(() {
         _clearTmuxState();
+        _nativeAcpLaunchState = null;
         _isConnecting = true;
         _connectionCancelled = false;
         _error = null;
       });
     } else {
       _clearTmuxState();
+      _nativeAcpLaunchState = null;
       _isConnecting = true;
       _connectionCancelled = false;
       _error = null;
