@@ -681,6 +681,83 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         ));
       },
     );
+
+    test('a failed load error followed by a state-only update in the same '
+        'read does not promote staged replay labels', () async {
+      var failLoad = false;
+      final (:manager, connector: _, :wire) = build(
+        onRequest: (transport, id, method, _) {
+          if (method != 'session/load' || !failLoad) return false;
+          announce(transport, 'root', 'child', {
+            'title': 'Stale replay title',
+            'description': 'Stale role',
+          });
+          // Error response and live state-only update arrive together before
+          // `_loadExistingSession`'s `finally` runs.
+          transport.push({
+            'jsonrpc': '2.0',
+            'id': id,
+            'error': {'code': -32603, 'message': 'load failed'},
+          });
+          announce(transport, 'root', 'child', {
+            'state': {'state': 'idle'},
+          });
+          return true;
+        },
+      );
+      final result = await manager.resumeProviderSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        acpSessionId: 'root',
+        cwd: '/repo',
+      );
+      final key = (result as AcpSessionLaunchStarted).key;
+      await _pump();
+      final transport = wire(key.bridgeId);
+      announce(transport, 'root', 'child', {
+        'title': 'Live title',
+        'description': 'Explore',
+        'state': {'state': 'running'},
+      });
+      await _pump();
+      await manager.detachSession(key);
+      await _pump();
+      // Reconnecting clears childStates while the controller still retains the
+      // live labels; a failing load must keep them intact.
+      failLoad = true;
+      final reconnected = await manager.reconnectSession(
+        hostId: key.hostId,
+        providerId: key.providerId,
+        bridgeId: key.bridgeId,
+        acpSessionId: key.acpSessionId,
+        cwd: '/repo',
+      );
+      expect(reconnected, isA<AcpSessionLaunchFailed>());
+      await _pump();
+      // A subsequent state-only update after reconnect still resolves the live
+      // label rather than the discarded replay label.
+      failLoad = false;
+      final recovered = await manager.reconnectSession(
+        hostId: key.hostId,
+        providerId: key.providerId,
+        bridgeId: key.bridgeId,
+        acpSessionId: key.acpSessionId,
+        cwd: '/repo',
+      );
+      expect(recovered, isA<AcpSessionLaunchStarted>());
+      await _pump();
+      announce(wire(key.bridgeId), 'root', 'child', {
+        'state': {'state': 'idle'},
+      });
+      await _pump();
+      expect(manager.state.byKeyValue(key.value)!.childStates['child'], (
+        status: 'idle',
+        title: 'Live title',
+        description: 'Explore',
+        canCancel: false,
+        stopping: false,
+      ));
+    });
   });
 }
 

@@ -4096,6 +4096,8 @@ class _SessionController {
   final _childParents = <String, String>{};
   final _childLabels = <String, AcpChildLabel>{};
   Map<String, AcpChildLabel>? _loadingChildLabels;
+  Map<String, ({bool needsTitle, bool needsDescription})>?
+  _deferredLoadLabelFields;
   final _childCwds = <String, String>{};
   final _childDirectories = <String, List<String>>{};
   bool _ownsSession(String? id) =>
@@ -5177,6 +5179,8 @@ class _SessionController {
       loadingTimeline = ownTimeline;
       _loadingTimelineBuilder = ownTimeline;
       _loadingChildLabels = <String, AcpChildLabel>{};
+      _deferredLoadLabelFields =
+          <String, ({bool needsTitle, bool needsDescription})>{};
       final loading = attachment.client.loadSession(
         sessionId: sessionId,
         cwd: _cwd,
@@ -5268,17 +5272,40 @@ class _SessionController {
           !historyLost &&
           replayed != null &&
           (!replayed.isEmpty || _timelineBuilder.isEmpty)) {
-        for (final entry in replayed.childLabels.entries) {
-          if (!_state.childStates.containsKey(entry.key)) {
+        final loadedLabels = <String, AcpChildLabel>{
+          ...replayed.childLabels,
+          ...?_loadingChildLabels,
+        };
+        final deferred = _deferredLoadLabelFields;
+        Map<String, AcpChildActivity>? hydratedStates;
+        for (final entry in loadedLabels.entries) {
+          final pending = deferred?[entry.key];
+          final live = _state.childStates[entry.key];
+          if (live == null) {
             _rememberChildLabel(entry.key, entry.value);
+          } else if (pending != null &&
+              (pending.needsTitle || pending.needsDescription)) {
+            final title = pending.needsTitle ? entry.value.title : live.title;
+            final description = pending.needsDescription
+                ? entry.value.description
+                : live.description;
+            _rememberChildLabel(entry.key, (
+              title: title,
+              description: description,
+            ));
+            if (title != live.title || description != live.description) {
+              (hydratedStates ??= Map.of(_state.childStates))[entry.key] = (
+                title: title,
+                description: description,
+                status: live.status,
+                canCancel: live.canCancel,
+                stopping: live.stopping,
+              );
+            }
           }
         }
-        for (final entry
-            in (_loadingChildLabels ?? const <String, AcpChildLabel>{})
-                .entries) {
-          if (!_state.childStates.containsKey(entry.key)) {
-            _rememberChildLabel(entry.key, entry.value);
-          }
+        if (hydratedStates != null) {
+          _state = _state.copyWith(childStates: hydratedStates);
         }
         _timelineBuilder = replayed
           ..retainPendingToolCalls({
@@ -5300,6 +5327,7 @@ class _SessionController {
       // Failed loads discard the partial replay and retain the original.
       _loadingTimelineBuilder = null;
       _loadingChildLabels = null;
+      _deferredLoadLabelFields = null;
       if (!wasPublicationHeld) {
         _finishHistoryReplayPublication();
         _update(
@@ -5628,12 +5656,29 @@ class _SessionController {
               fields.containsKey('description') ||
               fields.containsKey('capabilities'))) {
         final previous = _state.childStates[child];
-        final remembered = previous != null
+        // Never hydrate from an in-flight load's staged labels before the load
+        // confirms success; if a live update arrives in the same read as the
+        // load response, defer hydration until `_loadExistingSession` commits.
+        final committed = previous != null
             ? (title: previous.title, description: previous.description)
-            : (_loadingChildLabels?[child] ??
-                  _loadingTimelineBuilder?.childLabels[child] ??
-                  _timelineBuilder.childLabels[child] ??
-                  _childLabels[child]);
+            : (_timelineBuilder.childLabels[child] ?? _childLabels[child]);
+        if (_deferredLoadLabelFields case final deferred?) {
+          final existing = deferred[child];
+          final needsTitle =
+              !fields.containsKey('title') &&
+              (existing?.needsTitle ?? previous == null);
+          final needsDescription =
+              !fields.containsKey('description') &&
+              (existing?.needsDescription ?? previous == null);
+          if (needsTitle || needsDescription) {
+            deferred[child] = (
+              needsTitle: needsTitle,
+              needsDescription: needsDescription,
+            );
+          } else {
+            deferred.remove(child);
+          }
+        }
         final reported = AcpJson.objectField(fields, 'state');
         final state = reported?['state'];
         if (state == 'idle' && reported?['stopReason'] == 'cancelled') {
@@ -5651,7 +5696,7 @@ class _SessionController {
                 'requires_action' => 'requires_action',
                 _ => 'unknown',
               };
-        final label = _patchChildLabel(remembered, fields);
+        final label = _patchChildLabel(committed, fields);
         _rememberChildLabel(child, label);
         _state = _state.copyWith(
           childStates: {
