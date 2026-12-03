@@ -12499,9 +12499,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     return KeyboardToolbar(
       controller: _toolbarController,
       terminal: inlineTerminal ?? _terminal,
-      onKeyPressed: showsNativeComposer
-          ? null
-          : _handleKeyboardToolbarKeyPressed,
+      onKeyPressed: inlineTerminal != null
+          ? _nativeComposerFocusController.notifyInlineTerminalKeyPressed
+          : (showsNativeComposer ? null : _handleKeyboardToolbarKeyPressed),
       onTextInput: showsNativeComposer
           ? _nativeComposerFocusController.insertText
           : null,

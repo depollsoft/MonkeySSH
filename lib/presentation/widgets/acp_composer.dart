@@ -92,6 +92,10 @@ abstract interface class AcpInlineTerminalInputTarget {
 
   /// Sends one special toolbar key (arrows, Tab, Esc, Enter, etc.).
   void sendSpecialKey(TerminalKey key);
+
+  /// Clears transient mobile IME state after an external toolbar key writes
+  /// directly to [terminal].
+  void onExternalToolbarKeyPressed();
 }
 
 /// Controls the native composer (and any focused inline miniature terminal)
@@ -213,6 +217,11 @@ class AcpComposerFocusController {
     }
     _state?._handleExternalKey(key);
   }
+
+  /// Notifies the focused inline terminal that an external extra-keys toolbar
+  /// button wrote directly to its terminal, so its mobile IME buffer resets.
+  void notifyInlineTerminalKeyPressed() =>
+      _focusedInlineTerminal?.onExternalToolbarKeyPressed();
 
   /// Opens the composer's photo/media picker.
   Future<void> pickPhotos() async =>

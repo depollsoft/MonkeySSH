@@ -18,6 +18,15 @@ import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../support/fake_acp_session_manager.dart';
 
+final class _RekeyableFakeManager extends FakeAcpSessionManager {
+  _RekeyableFakeManager({required super.sessions, required this.rekeys});
+
+  final Stream<AcpSessionRekey> rekeys;
+
+  @override
+  Stream<AcpSessionRekey> get sessionRekeys => rekeys;
+}
+
 final class _FakeInlineProcess implements AcpInlineTerminalProcess {
   final outputController = StreamController<List<int>>.broadcast();
   final exit = Completer<int?>();
@@ -354,9 +363,77 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
 
       // Permanently removing the session disposes its terminals and closes PTYs.
       manager.emit(AcpSessionManagerState());
+      await Future<void>.delayed(Duration.zero);
       await pumpEventQueue();
       expect(registry.sessionsFor(key), isEmpty);
       expect(proc.closed, isTrue);
+    });
+
+    test('acpInlineTerminalsProvider preserves terminals when new-key state '
+        'arrives before sessionRekeys', () async {
+      final setupKey = _sessionKey(sessionId: '');
+      final namedKey = _sessionKey(sessionId: 'named-42');
+      final now = DateTime(2026);
+      final provisional = AcpSessionState(
+        key: setupKey,
+        providerLabel: 'Copilot',
+        cwd: '/repo',
+        status: AcpConnectionStatus.initializing,
+        createdAt: now,
+        lastActivityAt: now,
+      );
+      final rekeys = StreamController<AcpSessionRekey>.broadcast();
+      final manager = _RekeyableFakeManager(
+        sessions: [provisional],
+        rekeys: rekeys.stream,
+      );
+      final container = ProviderContainer(
+        overrides: [acpSessionManagerProvider.overrideWithValue(manager)],
+      );
+      addTearDown(() async {
+        container.dispose();
+        await manager.dispose();
+        await rekeys.close();
+      });
+
+      final registry = container.read(acpInlineTerminalsProvider);
+      final proc = _FakeInlineProcess();
+      final terminalSession = registry.launch(
+        sessionKey: setupKey,
+        command: 'git status',
+        start: ({
+          required command,
+          required columns,
+          required rows,
+          cwd,
+        }) async => proc,
+      );
+      unawaited(terminalSession.ensureStarted());
+      await pumpEventQueue();
+
+      // Simulate open() publishing the named-key state BEFORE finishOpen()
+      // emits sessionRekeys in the same microtask turn.
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            AcpSessionState(
+              key: namedKey,
+              providerLabel: 'Copilot',
+              cwd: '/repo',
+              status: AcpConnectionStatus.ready,
+              createdAt: now,
+              lastActivityAt: now,
+            ),
+          ],
+        ),
+      );
+      rekeys.add((from: setupKey, to: namedKey));
+      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
+
+      expect(registry.sessionsFor(setupKey), isEmpty);
+      expect(registry.sessionsFor(namedKey), [terminalSession]);
+      expect(proc.closed, isFalse);
     });
 
     test(

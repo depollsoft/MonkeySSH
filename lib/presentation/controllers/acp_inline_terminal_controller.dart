@@ -691,6 +691,7 @@ class AcpInlineTerminalRegistry extends ChangeNotifier {
 final acpInlineTerminalsProvider = Provider<AcpInlineTerminalRegistry>((ref) {
   final manager = ref.watch(acpSessionManagerProvider);
   final registry = AcpInlineTerminalRegistry();
+  var disposed = false;
   final trackedKeys = <String>{
     for (final session in manager.state.sessions)
       if (session.status != AcpConnectionStatus.closed) session.key.value,
@@ -713,11 +714,21 @@ final acpInlineTerminalsProvider = Provider<AcpInlineTerminalRegistry>((ref) {
     trackedKeys
       ..clear()
       ..addAll(activeKeys);
-    for (final keyValue in removed) {
-      registry.disposeSessionByKeyValue(keyValue);
-    }
+    if (removed.isEmpty) return;
+    // Defer disposal past the current microtask turn so a setup completion
+    // that publishes the new-key state before emitting sessionRekeys can
+    // migrate terminals out of the provisional key first.
+    Timer.run(() {
+      if (disposed) return;
+      for (final keyValue in removed) {
+        if (!trackedKeys.contains(keyValue)) {
+          registry.disposeSessionByKeyValue(keyValue);
+        }
+      }
+    });
   });
   ref.onDispose(() {
+    disposed = true;
     unawaited(rekeySub.cancel());
     unawaited(stateSub.cancel());
     registry.dispose();

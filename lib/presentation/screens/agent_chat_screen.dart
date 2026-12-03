@@ -846,12 +846,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   }
 
   Future<void> _pasteClipboardIntoFocusedInlineTerminal() async {
-    final terminal = _focusedInlineTerminal?.terminal;
-    if (terminal == null) return;
+    final focusController =
+        widget.composerFocusController ?? _ownComposerFocusController;
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     final text = data?.text;
     if (text == null || text.isEmpty || !mounted) return;
-    terminal.paste(text);
+    if (focusController.hasInlineTerminalFocus) {
+      focusController.pasteText(text);
+    } else {
+      _focusedInlineTerminal?.terminal.paste(text);
+    }
   }
 
   List<ui.AcpTimelineEntry> _mergeEntriesWithInlineTerminals(
@@ -2266,9 +2270,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                             KeyboardToolbar(
                               controller: _inlineTerminalToolbar,
                               terminal: focusedInlineTerminal.terminal,
+                              onKeyPressed: _ownComposerFocusController
+                                  .notifyInlineTerminalKeyPressed,
                               onPasteRequested: () => unawaited(
                                 _pasteClipboardIntoFocusedInlineTerminal(),
                               ),
+                              terminalFocusNode: _ownComposerFocusController
+                                  .activeInlineTerminalFocusNode,
                             ),
                         ],
                       );

@@ -667,6 +667,10 @@ final class _InlineTerminalInputBridge implements AcpInlineTerminalInputTarget {
 
   @override
   void sendSpecialKey(TerminalKey key) => _state._sendSpecialKey(key);
+
+  @override
+  void onExternalToolbarKeyPressed() =>
+      _state._inputController.clearImeBuffer();
 }
 
 class _FocusedBadge extends StatelessWidget {
