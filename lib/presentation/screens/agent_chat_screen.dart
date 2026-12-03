@@ -787,12 +787,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     final anchorId = resolveAcpInlineTerminalAnchorId(
       _lastBaseEntries ?? const <ui.AcpTimelineEntry>[],
     );
+    final starter = _buildInlineTerminalStarter(
+      sshService: ref.read(sshServiceProvider),
+      hostId: widget.hostId,
+      override: widget.inlineTerminalStarter,
+    );
     _inlineTerminals.launch(
       sessionKey: _key,
       command: trimmed,
       cwd: session?.cwd,
       anchorEntryId: anchorId,
-      start: _startInlineTerminalProcess,
+      start: starter,
     );
     if (mounted) {
       setState(() {
@@ -804,19 +809,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     return true;
   }
 
-  Future<AcpInlineTerminalProcess> _startInlineTerminalProcess({
-    required String command,
-    required int columns,
-    required int rows,
-    String? cwd,
-  }) async {
-    if (widget.inlineTerminalStarter case final starter?) {
-      return starter(command: command, cwd: cwd, columns: columns, rows: rows);
+  /// Builds a starter independent of widget [State] / `ref`, so a retained
+  /// terminal can still be restarted after window switches dispose this screen.
+  static AcpInlineTerminalProcessStarter _buildInlineTerminalStarter({
+    required SshService sshService,
+    required int hostId,
+    AcpInlineTerminalProcessStarter? override,
+  }) => ({required command, required columns, required rows, cwd}) async {
+    if (override != null) {
+      return override(command: command, cwd: cwd, columns: columns, rows: rows);
     }
-    final sshSession = ref
-        .read(sshServiceProvider)
-        .getSessionsForHost(widget.hostId)
-        .firstOrNull;
+    final sshSession = sshService.getSessionsForHost(hostId).firstOrNull;
     if (sshSession == null) {
       throw StateError('No active SSH session');
     }
@@ -827,7 +830,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       columns: columns,
       rows: rows,
     );
-  }
+  };
 
   void _handleFocusedInlineTerminalChanged(
     AcpInlineTerminalSession session, {
@@ -1980,7 +1983,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       inlineTerminals,
     );
     _search.updateEntries(entries);
-    final unread = _unread.evaluate(session, baseEntries);
+    final unread = _unread.evaluate(session, entries);
     final activity = acpSessionActivityDisplay(session);
     _queuePreviewPublish(session, entries, activity);
     final toolTitles = _toolTitles(session);

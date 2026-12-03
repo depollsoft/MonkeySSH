@@ -71,6 +71,13 @@ abstract interface class AcpInlineTerminalInputTarget {
   /// Whether this inline terminal currently owns focus.
   bool get hasFocus;
 
+  /// Backing xterm terminal so embedded extra-keys menus (Ctrl chords,
+  /// function keys, Shift+Tab) write directly to the focused inline terminal.
+  Terminal? get terminal;
+
+  /// Focus node owned by this inline terminal.
+  FocusNode get focusNode;
+
   /// Shows the soft keyboard for this terminal.
   void showKeyboard();
 
@@ -120,6 +127,15 @@ class AcpComposerFocusController {
 
   /// Whether an inline miniature terminal currently owns focus.
   bool get hasInlineTerminalFocus => _focusedInlineTerminal != null;
+
+  /// Backing [Terminal] of the currently focused inline terminal, or `null`
+  /// when no inline terminal has focus.
+  Terminal? get activeInlineTerminal => _focusedInlineTerminal?.terminal;
+
+  /// [FocusNode] of the currently focused inline terminal, or `null` when no
+  /// inline terminal has focus.
+  FocusNode? get activeInlineTerminalFocusNode =>
+      _focusedInlineTerminal?.focusNode;
 
   /// Registers [target] as the active inline terminal when it gains focus.
   void attachInlineTerminal(AcpInlineTerminalInputTarget target) {

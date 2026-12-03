@@ -15,12 +15,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:xterm/xterm.dart';
 
 import '../../domain/models/acp_session_keys.dart';
+import '../../domain/models/acp_session_state.dart';
+import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/monkeymux_acp_bridge_service.dart'
     show buildMonkeyMuxAcpPosixShellCommand;
 import '../../domain/services/remote_file_service.dart'
     show sftpPathToWindowsShellPath;
 import '../../domain/services/shell_quoting.dart';
+import '../../domain/services/ssh_exec_queue.dart' show closeAbandonedSshExec;
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/windows_remote_powershell.dart';
 import '../models/acp_timeline.dart';
@@ -91,10 +94,16 @@ String buildAcpInlineTerminalCommand(
   final cwd = workingDirectory?.trim();
   final hasCwd = cwd != null && cwd.isNotEmpty;
   if (isWindows) {
+    final setLocationLine = hasCwd
+        ? 'try { Set-Location -LiteralPath '
+              '${powerShellSingleQuote(sftpPathToWindowsShellPath(cwd))} '
+              '-ErrorAction Stop } catch { '
+              r'[Console]::Error.WriteLine($_.Exception.Message); exit 1 }'
+        : null;
     final script = <String>[
       powerShellProfilePathPreamble,
-      if (hasCwd)
-        'Set-Location -LiteralPath ${powerShellSingleQuote(sftpPathToWindowsShellPath(cwd))} -ErrorAction SilentlyContinue;',
+      r"$ErrorActionPreference='Continue';",
+      ?setLocationLine,
       command,
       r'if($null -ne $LASTEXITCODE){exit $LASTEXITCODE}',
     ].join('\n');
@@ -107,7 +116,7 @@ String buildAcpInlineTerminalCommand(
     inner
       ..write('cd -- ')
       ..write(shellEscapePosixPath(cwd))
-      ..write(' 2>/dev/null; ');
+      ..write(r' || exit $?; ');
   }
   inner
     ..write('\n')
@@ -150,7 +159,10 @@ final class _SshInlineTerminalProcess implements AcpInlineTerminalProcess {
     var openStreams = 2;
     void finish() {
       openStreams -= 1;
-      if (openStreams == 0 && !_output.isClosed) unawaited(_output.close());
+      if (openStreams == 0) {
+        if (!_output.isClosed) unawaited(_output.close());
+        if (!_streamsDone.isCompleted) _streamsDone.complete();
+      }
     }
 
     _subscriptions
@@ -162,16 +174,22 @@ final class _SshInlineTerminalProcess implements AcpInlineTerminalProcess {
   // Single-subscription so early bytes that arrive before the terminal listens
   // are buffered instead of dropped.
   final _output = StreamController<List<int>>();
+  final _streamsDone = Completer<void>();
   final _subscriptions = <StreamSubscription<Uint8List>>[];
+  var _closed = false;
 
   @override
   Stream<List<int>> get output => _output.stream;
 
   @override
-  Future<int?> get exitStatus => _channel.done.then<int?>(
-    (_) => _channel.exitCode,
-    onError: (Object _) => null,
-  );
+  Future<int?> get exitStatus async {
+    try {
+      await Future.wait<void>([_channel.done, _streamsDone.future]);
+      return _channel.exitCode;
+    } on Object {
+      return null;
+    }
+  }
 
   @override
   void write(List<int> bytes) {
@@ -197,23 +215,31 @@ final class _SshInlineTerminalProcess implements AcpInlineTerminalProcess {
     try {
       _channel.kill(SSHSignal.TERM);
     } on Object {
-      // Server may not support signal requests; closing the channel follows.
+      // Server may not support signal requests; channel teardown follows.
     }
-    close();
+    _teardown(destroyImmediately: false);
   }
 
   @override
-  void close() {
+  void close() => _teardown(destroyImmediately: true);
+
+  void _teardown({required bool destroyImmediately}) {
+    if (_closed) return;
+    _closed = true;
     for (final subscription in _subscriptions) {
       unawaited(subscription.cancel());
     }
     _subscriptions.clear();
-    try {
-      _channel.close();
-    } on Object {
-      // Already closed.
-    }
     if (!_output.isClosed) unawaited(_output.close());
+    if (!_streamsDone.isCompleted) _streamsDone.complete();
+    unawaited(
+      closeAbandonedSshExec(
+        _channel,
+        grace: destroyImmediately
+            ? Duration.zero
+            : const Duration(milliseconds: 250),
+      ).catchError((Object _) {}),
+    );
   }
 }
 
@@ -327,15 +353,17 @@ class AcpInlineTerminalSession extends ChangeNotifier {
     await _run();
   }
 
-  /// Clears the terminal screen and runs the command again.
+  /// Resets terminal modes/parser state, clears the buffer, and runs the
+  /// command again.
   Future<void> restart() async {
     if (_disposed) return;
     _started = true;
     _fallbackStartTimer?.cancel();
     _fallbackStartTimer = null;
     terminal
-      ..write('\x1b[2J\x1b[3J\x1b[H')
-      ..buffer.clear();
+      ..resetForNextProgram()
+      ..buffer.clear()
+      ..write('\x1b[2J\x1b[3J\x1b[H');
     await _run();
   }
 
@@ -456,8 +484,15 @@ class AcpInlineTerminalSession extends ChangeNotifier {
     _process = process;
     _decodeSink = const Utf8Decoder(allowMalformed: true)
         .startChunkedConversion(_TerminalStringSink(_onDecodedOutput));
+    final outputDrained = Completer<void>();
     _outputSubscription = process.output.listen(
       (bytes) => _decodeSink?.addSlice(bytes, 0, bytes.length, false),
+      onDone: () {
+        if (!outputDrained.isCompleted) outputDrained.complete();
+      },
+      onError: (Object _) {
+        if (!outputDrained.isCompleted) outputDrained.complete();
+      },
     );
     _phase = AcpInlineTerminalPhase.running;
     DiagnosticsLogService.instance.info('acp.inline_terminal', 'started');
@@ -467,6 +502,13 @@ class AcpInlineTerminalSession extends ChangeNotifier {
     process.resize(_columns, _rows);
 
     final status = await process.exitStatus;
+    if (_disposed || attempt != _attempt) return;
+    // Wait for buffered stdout/stderr chunks to drain into the terminal before
+    // detaching the stream subscription.
+    await outputDrained.future.timeout(
+      const Duration(milliseconds: 250),
+      onTimeout: () {},
+    );
     if (_disposed || attempt != _attempt) return;
     _decodeSink?.close();
     _decodeSink = null;
@@ -616,8 +658,12 @@ class AcpInlineTerminalRegistry extends ChangeNotifier {
   }
 
   /// Disposes all inline terminals associated with [sessionKey].
-  void disposeSession(AcpSessionKey sessionKey) {
-    final removed = _bySession.remove(sessionKey.value);
+  void disposeSession(AcpSessionKey sessionKey) =>
+      disposeSessionByKeyValue(sessionKey.value);
+
+  /// Disposes all inline terminals associated with [sessionKeyValue].
+  void disposeSessionByKeyValue(String sessionKeyValue) {
+    final removed = _bySession.remove(sessionKeyValue);
     if (removed == null || removed.isEmpty) return;
     for (final session in removed) {
       session.dispose();
@@ -638,9 +684,44 @@ class AcpInlineTerminalRegistry extends ChangeNotifier {
 }
 
 /// Riverpod provider holding in-memory inline `!` terminals per native chat.
+///
+/// Follows [AcpSessionManager.sessionRekeys] independently of screen lifetime
+/// and disposes retained terminals when a session is permanently removed from
+/// manager state (while preserving them across navigation and detaches).
 final acpInlineTerminalsProvider = Provider<AcpInlineTerminalRegistry>((ref) {
+  final manager = ref.watch(acpSessionManagerProvider);
   final registry = AcpInlineTerminalRegistry();
-  ref.onDispose(registry.dispose);
+  final trackedKeys = <String>{
+    for (final session in manager.state.sessions)
+      if (session.status != AcpConnectionStatus.closed) session.key.value,
+  };
+  final rekeySub = manager.sessionRekeys.listen((rekey) {
+    registry.rekey(rekey.from, rekey.to);
+    if (trackedKeys.remove(rekey.from.value)) {
+      trackedKeys.add(rekey.to.value);
+    }
+  });
+  final stateSub = manager.states.listen((state) {
+    final activeKeys = <String>{
+      for (final session in state.sessions)
+        if (session.status != AcpConnectionStatus.closed) session.key.value,
+    };
+    final removed = <String>[
+      for (final previous in trackedKeys)
+        if (!activeKeys.contains(previous)) previous,
+    ];
+    trackedKeys
+      ..clear()
+      ..addAll(activeKeys);
+    for (final keyValue in removed) {
+      registry.disposeSessionByKeyValue(keyValue);
+    }
+  });
+  ref.onDispose(() {
+    unawaited(rekeySub.cancel());
+    unawaited(stateSub.cancel());
+    registry.dispose();
+  });
   return registry;
 });
 

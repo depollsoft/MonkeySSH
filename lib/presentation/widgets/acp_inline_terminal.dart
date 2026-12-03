@@ -22,6 +22,7 @@ import 'acp_tool_chrome.dart' show AcpToolSurfaces;
 import 'cursor_block.dart';
 import 'keyboard_toolbar.dart' show KeyboardToolbarController;
 import 'monkey_terminal_view.dart';
+import 'terminal_key_input.dart' show sendTerminalEnterInput;
 import 'terminal_text_input_handler.dart';
 import 'terminal_text_style.dart';
 
@@ -284,12 +285,19 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
     final session = _attachedSession;
     if (session == null || !session.isInteractive) return;
     final toolbar = _toolbarController;
-    session.terminal.keyInput(
-      key,
-      ctrl: toolbar?.isCtrlActive ?? false,
-      alt: toolbar?.isAltActive ?? false,
-      shift: toolbar?.isShiftActive ?? false,
-    );
+    final ctrl = toolbar?.isCtrlActive ?? false;
+    final alt = toolbar?.isAltActive ?? false;
+    final shift = toolbar?.isShiftActive ?? false;
+    if (key == TerminalKey.enter) {
+      sendTerminalEnterInput(
+        session.terminal,
+        shiftActive: shift,
+        altActive: alt,
+        ctrlActive: ctrl,
+      );
+    } else {
+      session.terminal.keyInput(key, ctrl: ctrl, alt: alt, shift: shift);
+    }
     toolbar?.consumeOneShot();
     _inputController.clearImeBuffer();
   }
@@ -450,9 +458,9 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
               ColoredBox(
                 color: surfaces.header,
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(10, 0, 4, 0),
+                  padding: const EdgeInsets.fromLTRB(10, 0, 2, 0),
                   child: ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 38),
+                    constraints: const BoxConstraints(minHeight: 44),
                     child: Row(
                       children: [
                         Expanded(
@@ -638,6 +646,12 @@ final class _InlineTerminalInputBridge implements AcpInlineTerminalInputTarget {
   bool get hasFocus => _state.mounted && _state._focusNode.hasFocus;
 
   @override
+  Terminal? get terminal => _state._attachedSession?.terminal;
+
+  @override
+  FocusNode get focusNode => _state._focusNode;
+
+  @override
   void showKeyboard() => _state._focusTerminal();
 
   @override
@@ -752,8 +766,8 @@ class _HeaderActionButton extends StatelessWidget {
       onTap: onTap,
       borderRadius: BorderRadius.circular(6),
       child: SizedBox(
-        width: 32,
-        height: 36,
+        width: 44,
+        height: 44,
         child: Center(
           child: Icon(icon, size: 15, color: color, semanticLabel: tooltip),
         ),

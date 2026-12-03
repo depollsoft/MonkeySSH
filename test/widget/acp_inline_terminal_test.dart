@@ -28,6 +28,7 @@ import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_inline_terminal.dart';
 import 'package:monkeyssh/presentation/widgets/keyboard_toolbar.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
+import 'package:xterm/xterm.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
@@ -326,12 +327,22 @@ void main() {
       await tester.pump();
       expect(processes.first.writtenText, contains('hi'));
 
-      // Toolbar input & Ctrl+C via focusController delegate to the focused
-      // inline terminal.
+      // Toolbar input, Alt+Enter (ESC CR), & Ctrl+C via focusController
+      // delegate to the focused inline terminal, and activeInlineTerminal
+      // exposes the focused terminal for embedded toolbar menus.
+      expect(focusController.activeInlineTerminal, same(session.terminal));
+      toolbarController.toggleAlt();
+      focusController.sendSpecialKey(TerminalKey.enter);
+      await tester.pump();
+      expect(processes.first.writtenText, contains('\x1b\r'));
+
       toolbarController.toggleCtrl();
       focusController.insertText('c');
       await tester.pump();
       expect(processes.first.writtenText, contains('\x03'));
+
+      // Header action buttons meet the 44x44 minimum touch target.
+      expect(tester.getSize(findTooltip('Stop command')), const Size(44, 44));
 
       // Expand / compact height toggle works.
       final animatedBefore = tester.widget<AnimatedContainer>(
@@ -367,6 +378,7 @@ void main() {
 
       // Exiting with status 0 displays exit 0 badge.
       processes[1].exit.complete(0);
+      await processes[1].outputController.close();
       await tester.pump();
       expect(find.text('exit 0'), findsOneWidget);
     });
@@ -484,6 +496,7 @@ void main() {
         expect(processes.first.writtenText, contains('a'));
 
         processes.first.exit.complete(0);
+        await processes.first.outputController.close();
         await tester.pump();
         expect(find.text('exit 0'), findsOneWidget);
       },

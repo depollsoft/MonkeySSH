@@ -5,13 +5,18 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/presentation/controllers/acp_inline_terminal_controller.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 
+import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
+import '../../support/fake_acp_session_manager.dart';
 
 final class _FakeInlineProcess implements AcpInlineTerminalProcess {
   final outputController = StreamController<List<int>>.broadcast();
@@ -95,66 +100,84 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
             bytes[i] | (bytes[i + 1] << 8),
         ];
         final script = String.fromCharCodes(units);
+        expect(script, contains(r"$ErrorActionPreference='Continue';"));
         expect(script, contains('Set-Location -LiteralPath'));
+        expect(script, contains('-ErrorAction Stop'));
+        expect(script, isNot(contains('-ErrorAction SilentlyContinue')));
         expect(script, contains(r'C:\Users\dev\repo'));
         expect(script, contains('git status'));
         expect(script, contains(r'$LASTEXITCODE'));
       },
     );
 
-    test(
-      'startAcpInlineTerminalOverSsh buffers early bytes and forwards control',
-      () async {
-        registerFallbackValue(const SSHPtyConfig());
-        registerFallbackValue(Uint8List(0));
-        registerFallbackValue(SSHSignal.TERM);
-        final session = MockSshSession();
-        final channel = MockSSHSession();
-        final stdout = StreamController<Uint8List>()
-          ..add(Uint8List.fromList(utf8.encode('hello from pty\r\n')));
-        final done = Completer<void>();
+    test('startAcpInlineTerminalOverSsh waits for buffered output and destroys abandoned channels', () async {
+      registerFallbackValue(const SSHPtyConfig());
+      registerFallbackValue(Uint8List(0));
+      registerFallbackValue(SSHSignal.TERM);
+      final session = MockSshSession();
+      final channel = MockSSHSession();
+      final sshChannel = MockUnderlyingSshChannel();
+      final stdout = StreamController<Uint8List>()
+        ..add(Uint8List.fromList(utf8.encode('hello from pty\r\n')));
+      final done = Completer<void>();
 
-        when(() => session.remoteIsWindows).thenReturn(false);
-        when(() => channel.stdout).thenAnswer((_) => stdout.stream);
-        when(() => channel.stderr).thenAnswer((_) => const Stream.empty());
-        when(() => channel.done).thenAnswer((_) => done.future);
-        when(() => channel.exitCode).thenReturn(0);
-        when(() => channel.write(any())).thenAnswer((_) {});
-        when(() => channel.resizeTerminal(any(), any())).thenAnswer((_) {});
-        when(() => channel.kill(any())).thenAnswer((_) {});
-        when(channel.close).thenAnswer((_) {});
-        when(() => session.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async => channel);
+      when(() => session.remoteIsWindows).thenReturn(false);
+      when(() => channel.stdout).thenAnswer((_) => stdout.stream);
+      when(() => channel.stderr).thenAnswer((_) => const Stream.empty());
+      when(() => channel.done).thenAnswer((_) => done.future);
+      when(() => channel.exitCode).thenReturn(0);
+      when(() => channel.channel).thenReturn(sshChannel);
+      when(() => channel.write(any())).thenAnswer((_) {});
+      when(() => channel.resizeTerminal(any(), any())).thenAnswer((_) {});
+      when(() => channel.kill(any())).thenAnswer((_) {});
+      when(channel.close).thenAnswer((_) {});
+      when(sshChannel.destroy).thenAnswer((_) {});
+      when(() => session.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async => channel);
 
-        final process = await startAcpInlineTerminalOverSsh(
-          session,
-          command: 'echo hi',
-          cwd: '/repo',
-          columns: 72,
-          rows: 12,
-        );
-        await pumpEventQueue();
-        final received = <int>[];
-        final sub = process.output.listen(received.addAll);
-        await pumpEventQueue();
-        expect(utf8.decode(received), 'hello from pty\r\n');
+      final process = await startAcpInlineTerminalOverSsh(
+        session,
+        command: 'echo hi',
+        cwd: '/repo',
+        columns: 72,
+        rows: 12,
+      );
+      await pumpEventQueue();
+      final received = <int>[];
+      final sub = process.output.listen(received.addAll);
+      await pumpEventQueue();
+      expect(utf8.decode(received), 'hello from pty\r\n');
 
-        process
-          ..write(utf8.encode('y\n'))
-          ..resize(90, 20);
-        verify(() => channel.write(any())).called(1);
-        verify(() => channel.resizeTerminal(90, 20)).called(1);
+      // Completing channel.done before stdout finishes does not resolve
+      // exitStatus prematurely; trailing bytes still arrive first.
+      var exitResolved = false;
+      final exitFuture = process.exitStatus.then((code) {
+        exitResolved = true;
+        return code;
+      });
+      done.complete();
+      await pumpEventQueue();
+      expect(exitResolved, isFalse);
 
-        process.stop();
-        verify(() => channel.kill(SSHSignal.TERM)).called(1);
-        verify(channel.close).called(1);
+      stdout.add(Uint8List.fromList(utf8.encode('tail\r\n')));
+      await stdout.close();
+      expect(await exitFuture, 0);
+      expect(utf8.decode(received), 'hello from pty\r\ntail\r\n');
 
-        done.complete();
-        expect(await process.exitStatus, 0);
-        await sub.cancel();
-        await stdout.close();
-      },
-    );
+      process
+        ..write(utf8.encode('y\n'))
+        ..resize(90, 20);
+      verify(() => channel.write(any())).called(1);
+      verify(() => channel.resizeTerminal(90, 20)).called(1);
+
+      process.stop();
+      await pumpEventQueue();
+      verify(() => channel.kill(SSHSignal.TERM)).called(1);
+      verify(channel.close).called(1);
+      verify(sshChannel.destroy).called(1);
+
+      await sub.cancel();
+    });
 
     test(
       'session streams output, forwards typed input, tracks exit, and restarts',
@@ -187,17 +210,27 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
         expect(processes.first.writtenText, 'print(42)\r');
 
         processes.first.exit.complete(0);
+        await processes.first.outputController.close();
         await pumpEventQueue();
         expect(session.phase, AcpInlineTerminalPhase.exited);
         expect(session.exitCode, 0);
         expect(session.isInteractive, isFalse);
 
-        // Restart launches a fresh process.
+        // Enable Kitty keyboard mode and leave an unfinished OSC sequence;
+        // restart must reset terminal modes and parser state before running.
+        session.terminal.write('\x1b[>1u\x1b]0;unterminated');
+        expect(session.terminal.kittyKeyboardMode, isTrue);
+
+        // Restart launches a fresh process with clean terminal state.
         unawaited(session.restart());
         await pumpEventQueue();
         expect(processes, hasLength(2));
         expect(session.phase, AcpInlineTerminalPhase.running);
         expect(session.isInteractive, isTrue);
+        expect(session.terminal.kittyKeyboardMode, isFalse);
+        processes[1].emit('clean');
+        await pumpEventQueue();
+        expect(session.plainTextSnapshot(), 'clean');
 
         session.stop();
         expect(processes[1].stopped, isTrue);
@@ -270,6 +303,60 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
       registry.rekey(setupKey, namedKey);
       expect(registry.sessionsFor(setupKey), isEmpty);
       expect(registry.sessionsFor(namedKey), [second, third]);
+    });
+
+    test('acpInlineTerminalsProvider disposes entries when a session is removed '
+        'and keeps them while detached', () async {
+      final key = _sessionKey();
+      final now = DateTime(2026);
+      final ready = AcpSessionState(
+        key: key,
+        providerLabel: 'Copilot',
+        cwd: '/repo',
+        status: AcpConnectionStatus.ready,
+        createdAt: now,
+        lastActivityAt: now,
+      );
+      final manager = FakeAcpSessionManager(sessions: [ready]);
+      final container = ProviderContainer(
+        overrides: [acpSessionManagerProvider.overrideWithValue(manager)],
+      );
+      addTearDown(() {
+        container.dispose();
+        manager.dispose();
+      });
+
+      final registry = container.read(acpInlineTerminalsProvider);
+      final proc = _FakeInlineProcess();
+      final terminalSession = registry.launch(
+        sessionKey: key,
+        command: 'watch',
+        start: ({
+          required command,
+          required columns,
+          required rows,
+          cwd,
+        }) async => proc,
+      );
+      unawaited(terminalSession.ensureStarted());
+      await pumpEventQueue();
+      expect(registry.sessionsFor(key), hasLength(1));
+
+      // Detaching keeps the session in manager state and retains its terminals.
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [ready.copyWith(status: AcpConnectionStatus.detached)],
+        ),
+      );
+      await pumpEventQueue();
+      expect(registry.sessionsFor(key), hasLength(1));
+      expect(proc.closed, isFalse);
+
+      // Permanently removing the session disposes its terminals and closes PTYs.
+      manager.emit(AcpSessionManagerState());
+      await pumpEventQueue();
+      expect(registry.sessionsFor(key), isEmpty);
+      expect(proc.closed, isTrue);
     });
 
     test(

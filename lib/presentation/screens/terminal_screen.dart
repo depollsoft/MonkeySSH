@@ -12492,14 +12492,20 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         snippetFolders: _keyboardToolbarSnippetFolders,
       );
     }
+    final inlineTerminal = showsNativeAgent
+        ? _nativeComposerFocusController.activeInlineTerminal
+        : null;
+    final showsNativeComposer = showsNativeAgent && inlineTerminal == null;
     return KeyboardToolbar(
       controller: _toolbarController,
-      terminal: _terminal,
-      onKeyPressed: showsNativeAgent ? null : _handleKeyboardToolbarKeyPressed,
-      onTextInput: showsNativeAgent
+      terminal: inlineTerminal ?? _terminal,
+      onKeyPressed: showsNativeComposer
+          ? null
+          : _handleKeyboardToolbarKeyPressed,
+      onTextInput: showsNativeComposer
           ? _nativeComposerFocusController.insertText
           : null,
-      onSpecialKey: showsNativeAgent
+      onSpecialKey: showsNativeComposer
           ? _nativeComposerFocusController.sendSpecialKey
           : null,
       onPasteRequested: showsNativeAgent
@@ -12512,15 +12518,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               _nativeComposerFocusController.insertText,
             )
           : _pasteKeyboardToolbarSnippet,
-      onPasteMediaRequested: showsNativeAgent
+      onPasteMediaRequested: showsNativeComposer
           ? _nativeComposerFocusController.pickPhotos
-          : _pastePickedMedia,
-      onPasteFilesRequested: showsNativeAgent
+          : (showsNativeAgent ? null : _pastePickedMedia),
+      onPasteFilesRequested: showsNativeComposer
           ? _nativeComposerFocusController.pickFiles
-          : _pastePickedFiles,
+          : (showsNativeAgent ? null : _pastePickedFiles),
       snippets: _keyboardToolbarSnippets,
       snippetFolders: _keyboardToolbarSnippetFolders,
-      terminalFocusNode: showsNativeAgent ? null : _terminalFocusNode,
+      terminalFocusNode: showsNativeAgent
+          ? _nativeComposerFocusController.activeInlineTerminalFocusNode
+          : _terminalFocusNode,
     );
   }
 
