@@ -151,9 +151,10 @@ class AcpChatScrollState {
     required this.offset,
     required this.autoScroll,
     this.targetAtTop = false,
+    this.anchor,
   });
 
-  /// Logical scroll offset from the top of the transcript.
+  /// Logical scroll offset from the viewport's center anchor.
   final double offset;
 
   /// Whether new output should continue following the bottom.
@@ -163,6 +164,10 @@ class AcpChatScrollState {
   /// the unread divider, the first message) at its top, so a resize keeps
   /// the top rather than the newest lines.
   final bool targetAtTop;
+
+  /// Transcript child at scroll offset `0.0`, so restoring [offset] aligns
+  /// with the same origin across remounts.
+  final AcpThreadScrollAnchor? anchor;
 }
 
 /// Receives retained scroll state together with its originating session.
@@ -301,6 +306,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   late bool _autoScroll;
   late bool _showJumpToLatest;
   late bool _targetAtTop = widget.initialScrollState?.targetAtTop ?? false;
+  late AcpThreadScrollAnchor? _scrollAnchor = widget.initialScrollState?.anchor;
   var _initialScrollSettled = false;
   var _initialScrollScheduled = false;
   Timer? _initialScrollSettleTimer;
@@ -1159,6 +1165,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         offset: _scroll.offset,
         autoScroll: _autoScroll,
         targetAtTop: _targetAtTop,
+        anchor: _scrollAnchor,
       ),
     );
   }
@@ -1743,6 +1750,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   void _handleTargetAtTopChanged(bool value) {
     _targetAtTop = value;
+    _publishScrollState();
+  }
+
+  void _handleScrollAnchorChanged(AcpThreadScrollAnchor? anchor) {
+    _scrollAnchor = anchor;
     _publishScrollState();
   }
 
@@ -2557,6 +2569,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               onOpenSubagent: _openSubagentFromThread,
               initialTargetAtTop: _targetAtTop,
               onTargetAtTopChanged: _handleTargetAtTopChanged,
+              initialScrollAnchor: _scrollAnchor,
+              onScrollAnchorChanged: _handleScrollAnchorChanged,
               onLastVisibleEntryChanged: _handleLastVisibleEntryChanged,
               unreadDivider: unread?.dividerEntryIndex == null
                   ? null

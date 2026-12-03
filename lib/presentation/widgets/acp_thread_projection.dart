@@ -172,6 +172,26 @@ final class AcpThreadChild {
   bool get isEntryContinuation =>
       (markdownPartIndex ?? 0) > 0 || (userPartIndex ?? 0) > 0;
 
+  /// Whether this child is the first row emitted for [entry].
+  bool get isFirstChildOfEntry =>
+      !isEntryContinuation &&
+      !(entry is AcpStatusEntry && markdownPartIndex != null);
+
+  /// Whether this child is the last row emitted for [entry] under
+  /// [expandedActivities].
+  bool isLastChildOfEntry(Set<String> expandedActivities) {
+    if (userPartIndex != null && userPartCount != null) {
+      return userPartIndex == userPartCount! - 1;
+    }
+    if (markdownPartIndex != null && markdownPartCount != null) {
+      return markdownPartIndex == markdownPartCount! - 1;
+    }
+    if (entry is AcpStatusEntry && (entry as AcpStatusEntry).body != null) {
+      return !expandedActivities.contains(entry.id);
+    }
+    return true;
+  }
+
   bool get isToolGroup => (toolGroupEntries?.length ?? 0) >= 2;
 
   AcpTimelineEntry get lastEntry => toolGroupEntries?.last ?? entry;
@@ -240,6 +260,79 @@ List<AcpThreadChild> buildAcpThreadChildren(
     entryIndex += 1;
   }
   return children;
+}
+
+/// Estimates how many [AcpThreadChild] rows entries in
+/// `[startEntryIndex, endEntryIndex)` will produce without splitting Markdown
+/// or text payloads.
+int estimateAcpThreadChildCount(
+  List<AcpTimelineEntry> entries, {
+  required int startEntryIndex,
+  int? endEntryIndex,
+  int? splitBeforeEntryIndex,
+  Set<String>? expandedActivities = const {},
+}) {
+  final end = endEntryIndex ?? entries.length;
+  var count = 0;
+  var entryIndex = startEntryIndex;
+  while (entryIndex < end) {
+    final entry = entries[entryIndex];
+    if (entry is AcpToolCallEntry && isGroupableAcpToolCall(entry)) {
+      entryIndex += 1;
+      while (entryIndex < end &&
+          (splitBeforeEntryIndex == null ||
+              entryIndex != splitBeforeEntryIndex)) {
+        final next = entries[entryIndex];
+        if (next is! AcpToolCallEntry || !isGroupableAcpToolCall(next)) {
+          break;
+        }
+        entryIndex += 1;
+      }
+      count += 1;
+      continue;
+    }
+    count += _estimateEntryChildCount(entry, expandedActivities);
+    entryIndex += 1;
+  }
+  return count;
+}
+
+int _estimateEntryChildCount(
+  AcpTimelineEntry entry,
+  Set<String>? expandedActivities,
+) {
+  if (entry case AcpUserPromptEntry(:final parts)
+      when parts.any(
+        (part) =>
+            part is AcpTextPart && part.text.length > kAcpTextVirtualChunkChars,
+      )) {
+    var segments = 0;
+    for (final part in parts) {
+      if (part case AcpTextPart(:final text)
+          when text.length > kAcpTextVirtualChunkChars) {
+        segments += (text.length / kAcpTextVirtualChunkChars).ceil();
+      } else {
+        segments += 1;
+      }
+    }
+    return segments;
+  }
+  final activity = entry is AcpStatusEntry && entry.body != null;
+  if (activity) {
+    if (expandedActivities != null && !expandedActivities.contains(entry.id)) {
+      return 1;
+    }
+    final markdown = entry.body!.markdown;
+    final bodyChunks = markdown.length > kAcpMarkdownVirtualChunkChars
+        ? (markdown.length / kAcpMarkdownVirtualChunkChars).ceil()
+        : 1;
+    return 1 + bodyChunks;
+  }
+  final markdown = acpThreadMarkdown(entry);
+  if (markdown != null && markdown.length > kAcpMarkdownVirtualChunkChars) {
+    return (markdown.length / kAcpMarkdownVirtualChunkChars).ceil();
+  }
+  return 1;
 }
 
 void _addEntryChildren(

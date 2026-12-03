@@ -357,4 +357,71 @@ void main() {
     await gesture.up();
     await tester.pumpAndSettle();
   });
+
+  testWidgets(
+    'a box growing below the viewport in a reverse sliver keeps the visible rows',
+    (tester) async {
+      final centerKey = GlobalKey();
+      final reverseRows = List.generate(30, (_) => _Row(100));
+      late StateSetter setReverseRows;
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: 300,
+              height: 400,
+              child: StatefulBuilder(
+                builder: (context, setState) {
+                  setReverseRows = setState;
+                  return CustomScrollView(
+                    controller: controller,
+                    center: centerKey,
+                    slivers: [
+                      ScrollAnchoringSliverList(
+                        delegate: SliverChildBuilderDelegate(
+                          (context, index) => Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Text('Earlier $index'),
+                              ScrollAnchoredBox(
+                                child: SizedBox(
+                                  width: 100,
+                                  height: reverseRows[index].height,
+                                ),
+                              ),
+                            ],
+                          ),
+                          childCount: reverseRows.length,
+                        ),
+                      ),
+                      SliverList(
+                        key: centerKey,
+                        delegate: SliverChildListDelegate(const [
+                          SizedBox(height: 500, child: Text('Tail')),
+                        ]),
+                      ),
+                    ],
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      // Scroll up into the reverse sliver so Earlier 2 lies below the viewport
+      // (in the reverse cache area) while Earlier 5 is visible.
+      controller.jumpTo(-850);
+      await tester.pump();
+      final before = topOf(tester, 'Earlier 5');
+
+      setReverseRows(() => reverseRows[2].height = 260);
+      await tester.pump();
+
+      expect(topOf(tester, 'Earlier 5'), before);
+      expect(controller.offset, -850 - 160);
+    },
+  );
 }
