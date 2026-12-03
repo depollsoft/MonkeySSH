@@ -690,6 +690,39 @@ void registerRemoteFileServiceIoTests() {
           verify(() => remoteFile.close()).called(1);
         },
       );
+
+      test('bounds write draining and cleanup when onProgress cancels while a sibling write stalls', () async {
+        const fastCancelService = RemoteFileService(
+          cancelDrainTimeout: Duration(milliseconds: 30),
+        );
+        final stalledWrite = Completer<void>();
+        when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
+            .thenAnswer((invocation) async {
+              if (invocation.namedArguments[#offset] != 0) {
+                await stalledWrite.future;
+              }
+            });
+
+        await expectLater(
+          fastCancelService
+              .uploadStream(
+                sftp: sftp,
+                remotePath: '/remote/file',
+                stream: Stream.fromIterable([
+                  [1, 2],
+                  [3, 4],
+                ]),
+                onProgress: (_) => throw StateError('cancelled by user'),
+              )
+              .timeout(const Duration(seconds: 2)),
+          throwsStateError,
+        );
+        verify(() => remoteFile.close()).called(1);
+
+        // Late failure on the abandoned sibling write must not surface unhandled.
+        stalledWrite.completeError(StateError('late abandoned write failure'));
+        await pumpEventQueue();
+      });
     });
 
     group('replaceFileBytes', () {

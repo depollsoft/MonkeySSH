@@ -575,9 +575,12 @@ class RemoteFileService {
   const RemoteFileService({
     @visibleForTesting
     int maxInFlightUploadBytes = _defaultMaxInFlightUploadBytes,
-  }) : _maxInFlightUploadBytes = maxInFlightUploadBytes;
+    @visibleForTesting Duration cancelDrainTimeout = _defaultCancelDrainTimeout,
+  }) : _maxInFlightUploadBytes = maxInFlightUploadBytes,
+       _cancelDrainTimeout = cancelDrainTimeout;
 
   final int _maxInFlightUploadBytes;
+  final Duration _cancelDrainTimeout;
 
   /// Resolves the remote home directory for an SFTP session.
   Future<String> resolveInitialDirectory(SftpClient sftp) => sftp.absolute('.');
@@ -703,6 +706,10 @@ class RemoteFileService {
   /// Maximum concurrent chunk write requests kept in flight.
   static const _maxInFlightUploadChunks = 32;
 
+  /// Maximum grace period to wait for sibling in-flight writes and close to
+  /// settle after an upload fails or is cancelled.
+  static const _defaultCancelDrainTimeout = Duration(seconds: 1);
+
   /// Uploads a stream into a remote file path.
   ///
   /// Keeps up to 2 MiB of SFTP writes continuously pipelined across stream
@@ -737,7 +744,11 @@ class RemoteFileService {
       await _writePipelined(remoteFile, stream, onProgress);
     } on Object catch (error, stackTrace) {
       try {
-        await remoteFile.close();
+        final closeFuture = remoteFile.close();
+        unawaited(
+          closeFuture.then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+        );
+        await closeFuture.timeout(_cancelDrainTimeout);
       } on Object catch (closeError) {
         // Preserve the transfer failure for the caller if cleanup also fails.
         DiagnosticsLogService.instance.warning(
@@ -771,10 +782,12 @@ class RemoteFileService {
     var stopped = false;
     var subscriptionPaused = false;
     var finalizing = false;
+    var drainTimedOut = false;
     Object? firstError;
     StackTrace? firstStackTrace;
     var progressChain = Future<void>.value();
     Future<void>? cancelFuture;
+    Timer? drainTimer;
     late final StreamSubscription<Uint8List> subscription;
 
     void syncSubscription() {
@@ -795,8 +808,10 @@ class RemoteFileService {
     void maybeFinish() {
       if (finalizing || done.isCompleted) return;
       if (!stopped && (!streamDone || pendingSlices.isNotEmpty)) return;
-      if (inFlightWrites > 0) return;
+      if (inFlightWrites > 0 && !drainTimedOut) return;
       finalizing = true;
+      drainTimer?.cancel();
+      drainTimer = null;
       unawaited(
         Future<void>(() async {
           await progressChain;
@@ -828,6 +843,13 @@ class RemoteFileService {
             firstStackTrace ??= cancelStackTrace;
           },
         );
+        if (inFlightWrites > 0) {
+          drainTimer ??= Timer(_cancelDrainTimeout, () {
+            drainTimer = null;
+            drainTimedOut = true;
+            maybeFinish();
+          });
+        }
       }
       maybeFinish();
     }

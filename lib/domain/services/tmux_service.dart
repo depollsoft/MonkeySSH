@@ -2163,13 +2163,13 @@ class TmuxService implements RemoteMultiplexerService {
       var finished = false;
       try {
         execSession.stderr.drain<void>().ignore();
-        final output = await _readStdoutUntilClose(
+        final result = await _readStdoutUntilClose(
           execSession,
           connectionId: session.connectionId,
           commandKind: 'tool_detection',
         );
-        finished = true;
-        return output;
+        finished = !result.timedOut;
+        return result.output;
       } finally {
         if (finished) {
           execSession.close();
@@ -2344,7 +2344,7 @@ class TmuxService implements RemoteMultiplexerService {
     );
   }
 
-  Future<String> _readStdoutUntilClose(
+  Future<({String output, bool timedOut})> _readStdoutUntilClose(
     SSHSession execSession, {
     required int connectionId,
     required String commandKind,
@@ -2377,9 +2377,9 @@ class TmuxService implements RemoteMultiplexerService {
           'outputChars': output.length,
         },
       );
-      return output.toString();
+      return (output: output.toString(), timedOut: true);
     }
-    return output.toString();
+    return (output: output.toString(), timedOut: false);
   }
 
   /// Fire-and-forget: sends a tmux command without waiting for output.
