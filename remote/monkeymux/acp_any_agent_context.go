@@ -70,8 +70,11 @@ type anyItem struct {
 	// message is the message id of a user message's chunks.
 	message string
 	text    strings.Builder
-	// A tool call's command or title, state, output and files.
+	// A tool call's command or title, state, output and files. stream is
+	// output that arrived piece by piece, and exit the command's exit code.
 	title, status, output string
+	stream                strings.Builder
+	exit                  *int
 	paths                 []string
 	// via is the running agent that received or wrote the item, which
 	// therefore need not be told it again.
@@ -104,7 +107,18 @@ type anyToolUpdate struct {
 	Locations []struct {
 		Path string `json:"path"`
 	} `json:"locations"`
-	RawInput json.RawMessage `json:"rawInput"`
+	RawInput  json.RawMessage `json:"rawInput"`
+	RawOutput json.RawMessage `json:"rawOutput"`
+	// Agents that run commands in their own terminal report the output and
+	// the exit code here, as Claude's and Codex's adapters do.
+	Meta struct {
+		Output *struct {
+			Data string `json:"data"`
+		} `json:"terminal_output"`
+		Exit *struct {
+			Code *int `json:"exit_code"`
+		} `json:"terminal_exit"`
+	} `json:"_meta"`
 }
 
 // add takes one session/update notification of session.
@@ -269,6 +283,28 @@ func (t *anyItems) addTool(update anyToolUpdate, via *anyBackend, at int) {
 	if len(output) > 0 {
 		item.output = strings.Join(output, "\n")
 	}
+	if update.Meta.Output != nil {
+		item.stream.WriteString(update.Meta.Output.Data)
+	}
+	if update.Meta.Exit != nil && update.Meta.Exit.Code != nil {
+		item.exit = update.Meta.Exit.Code
+	}
+	var raw struct {
+		Stdout    string `json:"stdout"`
+		Output    string `json:"output"`
+		Formatted string `json:"formatted_output"`
+		Stderr    string `json:"stderr"`
+		ExitCode  *int   `json:"exit_code"`
+		ExitCode2 *int   `json:"exitCode"`
+	}
+	if len(output) == 0 && json.Unmarshal(update.RawOutput, &raw) == nil {
+		if text := cmp.Or(raw.Stdout, raw.Output, raw.Formatted); text != "" || raw.Stderr != "" {
+			item.output = strings.TrimSpace(text + "\n" + raw.Stderr)
+		}
+		if code := cmp.Or(raw.ExitCode, raw.ExitCode2); code != nil {
+			item.exit = code
+		}
+	}
 }
 
 // who names the item's author and what kind of thing it is.
@@ -293,8 +329,11 @@ func (i *anyItem) body(output int) string {
 	switch i.kind {
 	case anyItemCommand:
 		lines := []string{"Command: " + cmp.Or(i.title, "(not reported)"), "Status: " + cmp.Or(i.status, "unknown")}
-		if i.output != "" {
-			lines = append(lines, anyClip(strings.TrimSpace(i.output), output))
+		if i.exit != nil {
+			lines = append(lines, fmt.Sprintf("Exit code: %d", *i.exit))
+		}
+		if text := strings.TrimSpace(cmp.Or(i.output, i.stream.String())); text != "" {
+			lines = append(lines, anyClip(text, output))
 		}
 		return strings.Join(lines, "\n")
 	case anyItemFiles:
@@ -425,7 +464,7 @@ func anyContextNote(missed []anyNumbered, label string, joined bool, budget int,
 	clipped := false
 	for index, entry := range missed {
 		entries[index] = fmt.Sprintf("#%d · %s:\n%s", entry.number, entry.item.who(), entry.item.body(anyToolOutputBytes))
-		clipped = clipped || len(entry.item.output) > anyToolOutputBytes
+		clipped = clipped || max(len(entry.item.output), entry.item.stream.Len()) > anyToolOutputBytes
 	}
 	// The line that lists what was left out is reserved at its longest.
 	left := budget - opening.Len() - len(closing) - len(anyOmittedLine(missed, nil, transcript))

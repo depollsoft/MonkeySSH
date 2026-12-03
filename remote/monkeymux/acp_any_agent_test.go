@@ -609,6 +609,12 @@ func TestAnyAgentTellsWhatOtherAgentsDid(t *testing.T) {
 		`{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Run tests","kind":"execute","status":"in_progress","rawInput":{"command":"go test ./..."}}`,
 		`{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"ok  example 0.2s"}}]}`,
 		`{"sessionUpdate":"tool_call","toolCallId":"t2","title":"Read main.go","kind":"read","status":"completed"}`,
+		// Output and exit code the way agents with a terminal of their own report them.
+		`{"sessionUpdate":"tool_call","toolCallId":"t4","title":"make","kind":"execute","status":"pending","content":[{"type":"terminal","terminalId":"t4"}]}`,
+		`{"sessionUpdate":"tool_call_update","toolCallId":"t4","_meta":{"terminal_output":{"terminal_id":"t4","data":"building\n"}}}`,
+		`{"sessionUpdate":"tool_call_update","toolCallId":"t4","_meta":{"terminal_output":{"terminal_id":"t4","data":"make: *** failed"}}}`,
+		`{"sessionUpdate":"tool_call_update","toolCallId":"t4","status":"failed","_meta":{"terminal_exit":{"terminal_id":"t4","exit_code":2,"signal":null}}}`,
+		`{"sessionUpdate":"tool_call","toolCallId":"t5","title":"ls","kind":"execute","status":"completed","rawOutput":{"stdout":"a.go\n","stderr":"","exit_code":0}}`,
 		`{"sessionUpdate":"tool_call","toolCallId":"t3","title":"Edit main.go","kind":"edit","status":"completed","locations":[{"path":"/w/main.go"}],"content":[{"type":"diff","path":"/w/main.go","oldText":"a","newText":"b"},{"type":"diff","path":"/w/util.go","oldText":"","newText":"c"}]}`,
 		`{"sessionUpdate":"plan","entries":[{"content":"Run the tests","status":"completed"},{"content":"Fix them","status":"completed"}]}`,
 	}}
@@ -623,8 +629,10 @@ func TestAnyAgentTellsWhatOtherAgentsDid(t *testing.T) {
 		"#1 · User:\nfix the tests",
 		"#2 · Alpha · A One's plan:\n- [completed] Run the tests\n- [completed] Fix them",
 		"#3 · Alpha · A One ran a command:\nCommand: go test ./...\nStatus: completed\nok  example 0.2s",
-		"#4 · Alpha · A One changed files:\n/w/main.go, /w/util.go",
-		"#5 · Alpha · A One:\nalpha answer 1")
+		"#4 · Alpha · A One ran a command:\nCommand: make\nStatus: failed\nExit code: 2\nbuilding\nmake: *** failed",
+		"#5 · Alpha · A One ran a command:\nCommand: ls\nStatus: completed\nExit code: 0\na.go",
+		"#6 · Alpha · A One changed files:\n/w/main.go, /w/util.go",
+		"#7 · Alpha · A One:\nalpha answer 1")
 	if strings.Contains(got, "Read main.go") {
 		t.Fatalf("the agent was told what another one only read:\n%s", got)
 	}

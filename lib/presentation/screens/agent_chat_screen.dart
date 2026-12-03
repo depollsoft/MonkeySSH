@@ -377,6 +377,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       initialSession: manager.state.byKeyValue(_key.value),
     );
     _syncClientCommands();
+    _syncSwitchAgents(manager.state.byKeyValue(_key.value));
     _draftPersistence = AcpComposerDraftPersistence(
       controller: _composer,
       store: ref.read(acpComposerDraftStoreProvider),
