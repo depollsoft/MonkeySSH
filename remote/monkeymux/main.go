@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.279"
+	monkeyMuxVersion                  = "0.1.280"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -1000,6 +1000,7 @@ type muxWindow struct {
 	piTitleScan               piSessionTitleScan
 	piNativeSessionBridgeID   string
 	piNativeSessionPath       string
+	piNativeSessionTitle      string
 	piNativeSessionCheckedAt  time.Time
 	// antigravityTitle labels a terminal window's bound Antigravity
 	// conversation. piTitleMu guards it too.

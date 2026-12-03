@@ -11965,6 +11965,165 @@ void registerTerminalScreenTests({required int partIndex}) {
         },
       );
 
+      testWidgets(
+        'reconnect automatically restores the active custom Any agent native chat',
+        (tester) async {
+          final tmuxService = _MockTmuxService();
+          final monkeyMuxService = _MockMonkeyMuxService();
+          const bridgeId = '8e4de425a13e587e2d1e806f510bf54d';
+          const customProviderId = 'any-agent';
+          const sessionId = 'any-agent-session-1';
+          final key = fakeAcpKey(
+            hostId: host.id,
+            providerId: customProviderId,
+            bridgeId: bridgeId,
+            acpSessionId: sessionId,
+          );
+          final remoteBridge = MonkeyMuxAcpBridgeMetadata(
+            id: bridgeId,
+            providerId: customProviderId,
+            sessionId: sessionId,
+            sessionTitle: 'Fix UI Alignment And Reconnect State',
+            cwd: '/work/MonkeySSH',
+            provider: 'Any agent',
+            commandHash: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+            state: MonkeyMuxAcpProviderState.running,
+            clientCount: 0,
+            pendingRequestCount: 0,
+            inFlightTurnCount: 0,
+            lastActivity: DateTime(2026),
+            startedAt: DateTime(2026),
+            nextSequence: 1,
+          );
+          final restoredSession = fakeAcpSession(
+            key: key,
+            providerLabel: 'Any agent',
+            title: 'Fix UI Alignment And Reconnect State',
+            cwd: '/work/MonkeySSH',
+          );
+          final acpManager = FakeAcpSessionManager()
+            ..remoteBridges = [remoteBridge]
+            ..reconnectSessionState = restoredSession
+            ..reconnectSessionResult = AcpSessionLaunchStarted(key);
+          addTearDown(acpManager.dispose);
+
+          final reconnectClient = _MockSshClient();
+          final reconnectShell = _MockShellChannel();
+          final reconnectDone = Completer<void>();
+          final reconnectStdout = StreamController<Uint8List>.broadcast();
+          addTearDown(reconnectStdout.close);
+          _stubTrueColorLoginShell(reconnectClient, reconnectShell);
+          when(() => reconnectShell.stdout)
+              .thenAnswer((_) => reconnectStdout.stream);
+          when(() => reconnectShell.stderr)
+              .thenAnswer((_) => const Stream<Uint8List>.empty());
+          when(() => reconnectShell.done)
+              .thenAnswer((_) => reconnectDone.future);
+          when(() => reconnectShell.write(any())).thenAnswer((_) {});
+          when(reconnectShell.close).thenAnswer((_) {});
+          final reconnectSession = SshSession(
+            connectionId: session.connectionId + 1,
+            hostId: host.id,
+            client: reconnectClient,
+            config: session.config,
+          );
+
+          final activeSessions = _TestActiveSessionsNotifier(
+            session,
+            reconnectSession: reconnectSession,
+          )..disconnectedConnectionIds.add(reconnectSession.connectionId);
+
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          const windows = [
+            TmuxWindow(
+              index: 0,
+              id: '@1',
+              name: 'Any agent',
+              isActive: true,
+              nativeAcpBridgeId: bridgeId,
+              nativeAcpProviderId: customProviderId,
+              agentSessionTitle: 'Fix UI Alignment And Reconnect State',
+              currentPath: '/work/MonkeySSH',
+            ),
+          ];
+          for (final testSession in <SshSession>[session, reconnectSession]) {
+            when(
+              () => monkeyMuxService.hasForegroundClientOrThrow(
+                testSession,
+                'work',
+              ),
+            ).thenAnswer((_) async => true);
+            when(() => monkeyMuxService.listWindows(testSession, 'work'))
+                .thenAnswer((_) async => windows);
+            when(() => monkeyMuxService.watchWindowChanges(testSession, 'work'))
+                .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+            when(
+              () => monkeyMuxService.selectWindow(
+                testSession,
+                'work',
+                any(),
+                windowId: any(named: 'windowId'),
+                extraFlags: any(named: 'extraFlags'),
+                clientImageSignatures: any(named: 'clientImageSignatures'),
+              ),
+            ).thenAnswer((_) async {});
+            when(() => tmuxService.prefetchInstalledAgentTools(testSession))
+                .thenAnswer((_) async {});
+          }
+
+          await pumpScreen(
+            tester,
+            activeSessions: activeSessions,
+            tmuxService: tmuxService,
+            monkeyMuxService: monkeyMuxService,
+            acpSessionManager: acpManager,
+          );
+          await _settle(tester);
+
+          expect(find.byType(AgentChatScreen), findsOneWidget);
+          expect(acpManager.reconnects, hasLength(1));
+          expect(acpManager.reconnects.single.bridgeId, bridgeId);
+
+          // Disconnect the first SSH connection and mark the tracked ACP
+          // session detached (as AcpLifecycleService does on connectionLost).
+          acpManager.emit(
+            AcpSessionManagerState(
+              sessions: [
+                restoredSession.copyWith(
+                  status: AcpConnectionStatus.detached,
+                  attached: false,
+                  detachReason: AcpDetachReason.connectionLost,
+                ),
+              ],
+            ),
+          );
+          await activeSessions.disconnect(session.connectionId);
+          await _settle(tester);
+          expect(find.text('Reconnect'), findsOneWidget);
+
+          // Reconnect must reset _autoOpenedNativeAcpBridgeId and reopen the
+          // active custom Any agent chat automatically on the new connection.
+          await tester.tap(find.text('Reconnect'));
+          await _settle(tester);
+
+          expect(find.byType(AgentChatScreen), findsOneWidget);
+          final restoredChat = tester.widget<AgentChatScreen>(
+            find.byType(AgentChatScreen),
+          );
+          expect(restoredChat.bridgeId, bridgeId);
+          expect(restoredChat.providerId, customProviderId);
+          expect(restoredChat.acpSessionId, sessionId);
+          expect(acpManager.reconnects, hasLength(2));
+          expect(acpManager.reconnects.last.bridgeId, bridgeId);
+          expect(acpManager.reconnects.last.providerId, customProviderId);
+          expect(acpManager.reconnects.last.acpSessionId, sessionId);
+        },
+      );
+
       // A native chat over a shell window hides the terminal, which drops
       // output instead of parsing it, including the replay of a window created
       // from the chat. Returning must not leave the screen from before it.

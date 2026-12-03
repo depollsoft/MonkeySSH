@@ -488,6 +488,116 @@ void registerTmuxWindowNavigatorTests() {
         },
       );
 
+      test('unattached custom native windows prefer server title, then fallbackTitle, then window name', () {
+        const bridgeId = '97034497e032d18a92e4b0c22d91c423';
+        const windowWithoutServerTitle = TmuxWindow(
+          index: 2,
+          name: 'Any agent',
+          isActive: false,
+          nativeAcpBridgeId: bridgeId,
+          nativeAcpProviderId: 'any-agent',
+        );
+        final windowWithServerTitle = windowWithoutServerTitle.copyWith(
+          agentSessionTitle: 'Server bridge title',
+        );
+
+        expect(
+          MuxWindowPresentation.window(
+            windowWithoutServerTitle,
+            isActive: false,
+            fallbackTitle: 'Cached recent title',
+          ).title,
+          'Cached recent title',
+        );
+        expect(
+          MuxWindowPresentation.window(
+            windowWithServerTitle,
+            isActive: false,
+            fallbackTitle: 'Cached recent title',
+          ).title,
+          'Server bridge title',
+        );
+        expect(
+          MuxWindowPresentation.window(
+            windowWithoutServerTitle,
+            isActive: false,
+            fallbackTitle: '   ',
+          ).title,
+          'Any agent',
+        );
+      });
+
+      test('loadRecentNativeWindowTitles maps unambiguous bridge titles and omits shared bridges', () async {
+        final manager = FakeAcpSessionManager()
+          ..recents = [
+            AcpRecentSessionRef(
+              hostId: 2,
+              providerId: 'builtin:any-agent',
+              bridgeId: 'bridge-single',
+              acpSessionId: 'session-only',
+              title: 'Unambiguous title',
+              cwd: '/repo',
+              createdAt: DateTime(2026),
+              lastActivityAt: DateTime(2026, 1, 2),
+            ),
+            AcpRecentSessionRef(
+              hostId: 2,
+              providerId: 'builtin:any-agent',
+              bridgeId: 'bridge-shared-titled',
+              acpSessionId: 'session-new',
+              title: 'Newest title',
+              cwd: '/repo',
+              createdAt: DateTime(2026),
+              lastActivityAt: DateTime(2026, 1, 2),
+            ),
+            AcpRecentSessionRef(
+              hostId: 2,
+              providerId: 'builtin:any-agent',
+              bridgeId: 'bridge-shared-titled',
+              acpSessionId: 'session-old',
+              title: 'Older title',
+              cwd: '/repo',
+              createdAt: DateTime(2026),
+              lastActivityAt: DateTime(2026),
+            ),
+            AcpRecentSessionRef(
+              hostId: 2,
+              providerId: 'builtin:any-agent',
+              bridgeId: 'bridge-shared-untitled',
+              acpSessionId: 'session-fork',
+              cwd: '/repo',
+              createdAt: DateTime(2026),
+              lastActivityAt: DateTime(2026, 1, 3),
+            ),
+            AcpRecentSessionRef(
+              hostId: 2,
+              providerId: 'builtin:any-agent',
+              bridgeId: 'bridge-shared-untitled',
+              acpSessionId: 'session-parent',
+              title: 'Parent title',
+              cwd: '/repo',
+              createdAt: DateTime(2026),
+              lastActivityAt: DateTime(2026, 1, 2),
+            ),
+            AcpRecentSessionRef(
+              hostId: 99,
+              providerId: 'builtin:any-agent',
+              bridgeId: 'bridge-other-host',
+              acpSessionId: 'session-other',
+              title: 'Other host title',
+              cwd: '/repo',
+              createdAt: DateTime(2026),
+              lastActivityAt: DateTime(2026),
+            ),
+          ];
+        addTearDown(manager.dispose);
+
+        final titles = await loadRecentNativeWindowTitles(manager, 2);
+        expect(titles, {
+          ('bridge-single', 'builtin:any-agent'): 'Unambiguous title',
+        });
+      });
+
       for (final inBar in [false, true]) {
         for (final identity in [
           'terminal',

@@ -917,3 +917,44 @@ func TestAnyConnCallReturnsBufferedReplyOnImmediateEOF(t *testing.T) {
 		break
 	}
 }
+
+func TestAnyAgentLoadReplaysStoredSessionTitle(t *testing.T) {
+	dir := t.TempDir()
+	store, err := newAnyStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionID := "11111111-1111-4111-8111-111111111111"
+	store.saveMeta(sessionID, anySessionMeta{
+		Cwd:       "/work/MonkeySSH",
+		Title:     "Fix UI Alignment And Reconnect State",
+		Agent:     "alpha",
+		Model:     "a1",
+		UpdatedAt: time.Now().UTC(),
+	})
+
+	alpha := &anyTestAgent{id: "alpha", setup: anyTestAlphaSetup}
+	rig := newAnyTestRig(t, dir, alpha)
+	_, updates := rig.request("session/load", fmt.Sprintf(`{"sessionId":%q,"cwd":"/work/MonkeySSH","mcpServers":[]}`, sessionID))
+	anyTestContains(t, strings.Join(updates, "\n"),
+		`"sessionUpdate":"session_info_update"`,
+		`"title":"Fix UI Alignment And Reconnect State"`)
+}
+
+func TestAnyAgentAdoptReplaysSessionTitle(t *testing.T) {
+	dir := t.TempDir()
+	alpha := &anyTestAgent{
+		id:    "alpha",
+		caps:  `"loadSession":true`,
+		setup: anyTestAlphaSetup,
+		history: []string{
+			`{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Fix the reconnect bug"}}`,
+			`{"sessionUpdate":"session_info_update","title":"Adopted Conversation Title"}`,
+		},
+	}
+	rig := newAnyTestRig(t, dir, alpha)
+	_, updates := rig.request("session/load", `{"sessionId":"alpha~native-123","cwd":"/work/MonkeySSH","mcpServers":[]}`)
+	anyTestContains(t, strings.Join(updates, "\n"),
+		`"sessionUpdate":"session_info_update"`,
+		`"title":"Adopted Conversation Title"`)
+}

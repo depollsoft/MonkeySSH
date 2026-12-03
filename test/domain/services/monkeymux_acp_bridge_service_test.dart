@@ -1435,6 +1435,46 @@ touch "$HOME/installed"
     expect(commands.first, contains("'/home/demo/project with spaces'"));
   });
 
+  test('parses optional sessionTitle from bridge metadata', () async {
+    final emojiTitle = List.filled(130, '😀').join();
+    final client = MockSshClient();
+    when(() => client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((_) async {
+          final channel = _TestChannel();
+          scheduleMicrotask(() async {
+            channel.addText(
+              _frame({
+                'version': 1,
+                'type': 'list',
+                'bridges': [
+                  {
+                    ..._metadata(),
+                    'providerId': 'any-agent',
+                    'provider': 'Any agent',
+                    'sessionTitle': 'Fix UI Alignment And Reconnect State',
+                  },
+                  {
+                    ..._metadata(id: 'abcdef0123456789abcdef0123456789'),
+                    'sessionTitle': '   ',
+                  },
+                  {
+                    ..._metadata(id: '11111111111111111111111111111111'),
+                    'sessionTitle': emojiTitle,
+                  },
+                ],
+              }),
+            );
+            await channel.remoteClose();
+          });
+          return channel.session;
+        });
+    final bridges = await _bridgeService().list(_sshSession(client));
+    expect(bridges, hasLength(3));
+    expect(bridges[0].sessionTitle, 'Fix UI Alignment And Reconnect State');
+    expect(bridges[1].sessionTitle, isNull);
+    expect(bridges[2].sessionTitle, emojiTitle);
+  });
+
   test('reads request kinds only from bridges that track them', () async {
     final client = MockSshClient();
     Map<String, Object?> bridge(String id, Map<String, Object?> extra) => {

@@ -2418,3 +2418,113 @@ func TestAcpTrimReplayLeavesSnapshotIntactWhileAttachDrains(t *testing.T) {
 		})
 	}
 }
+
+func TestAcpBridgeTracksSessionTitleAcrossUpdatesAndRenames(t *testing.T) {
+	t.Parallel()
+	bridge := newTestAcpBridge()
+
+	// Session setup binds the active session id.
+	setupReq := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{}}`))
+	bridge.trackClientRequest(setupReq)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"sessionId":"sess-1"}}`), "", nil)
+
+	// session_info_update sets the title (sanitizing control characters/whitespace).
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"session_info_update","title":"Fix\n\tAny Agent   Title"}}}`), "", nil)
+	bridge.mu.Lock()
+	got := bridge.snapshotLocked().SessionTitle
+	bridge.mu.Unlock()
+	if got != "Fix Any Agent Title" {
+		t.Fatalf("SessionTitle after session_info_update = %q, want %q", got, "Fix Any Agent Title")
+	}
+
+	// A patch omitting title preserves the previous title.
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"session_info_update","updatedAt":"2026-12-03T19:50:00Z"}}}`), "", nil)
+	bridge.mu.Lock()
+	got = bridge.snapshotLocked().SessionTitle
+	bridge.mu.Unlock()
+	if got != "Fix Any Agent Title" {
+		t.Fatalf("SessionTitle after partial patch = %q, want preserved title", got)
+	}
+
+	// session/set_title updates the title from the provider's normalized result.
+	renameReq := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":2,"method":"session/set_title","params":{"sessionId":"sess-1","title":"Requested"}}`))
+	bridge.trackClientRequest(renameReq)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":2,"result":{"title":"Normalized Title"}}`), "", nil)
+	bridge.mu.Lock()
+	got = bridge.snapshotLocked().SessionTitle
+	bridge.mu.Unlock()
+	if got != "Normalized Title" {
+		t.Fatalf("SessionTitle after session/set_title = %q, want %q", got, "Normalized Title")
+	}
+
+	// A failed session/set_title keeps the previous title.
+	badRename := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":3,"method":"session/set_title","params":{"sessionId":"sess-1","title":"Should Not Apply"}}`))
+	bridge.trackClientRequest(badRename)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"unsupported"}}`), "", nil)
+	bridge.mu.Lock()
+	got = bridge.snapshotLocked().SessionTitle
+	bridge.mu.Unlock()
+	if got != "Normalized Title" {
+		t.Fatalf("SessionTitle after failed rename = %q, want %q", got, "Normalized Title")
+	}
+
+	// Switching to another session whose title arrived during load shows that session's title.
+	loadReq := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":4,"method":"session/load","params":{"sessionId":"sess-2"}}`))
+	bridge.trackClientRequest(loadReq)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-2","update":{"sessionUpdate":"session_info_update","title":"Loaded Session"}}}`), "", nil)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":4,"result":{}}`), "", nil)
+	bridge.mu.Lock()
+	got = bridge.snapshotLocked().SessionTitle
+	bridge.mu.Unlock()
+	if got != "Loaded Session" {
+		t.Fatalf("SessionTitle after session/load = %q, want %q", got, "Loaded Session")
+	}
+
+	// Explicit null title clears the active session's title.
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-2","update":{"sessionUpdate":"session_info_update","title":null}}}`), "", nil)
+	bridge.mu.Lock()
+	got = bridge.snapshotLocked().SessionTitle
+	bridge.mu.Unlock()
+	if got != "" {
+		t.Fatalf("SessionTitle after null patch = %q, want empty", got)
+	}
+
+	// A title patch emitted during a session/load that fails must not overwrite
+	// or clear the existing title.
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-2","update":{"sessionUpdate":"session_info_update","title":"Stable Title"}}}`), "", nil)
+	failedLoad := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":5,"method":"session/load","params":{"sessionId":"sess-2"}}`))
+	bridge.trackClientRequest(failedLoad)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-2","update":{"sessionUpdate":"session_info_update","title":null}}}`), "", nil)
+	bridge.mu.Lock()
+	duringLoad := bridge.snapshotLocked().SessionTitle
+	bridge.mu.Unlock()
+	if duringLoad != "Stable Title" {
+		t.Fatalf("SessionTitle during in-flight load = %q, want %q", duringLoad, "Stable Title")
+	}
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":5,"error":{"code":-32000,"message":"load failed"}}`), "", nil)
+	bridge.mu.Lock()
+	afterFailedLoad := bridge.snapshotLocked().SessionTitle
+	bridge.mu.Unlock()
+	if afterFailedLoad != "Stable Title" {
+		t.Fatalf("SessionTitle after failed load = %q, want %q", afterFailedLoad, "Stable Title")
+	}
+
+	// When two overlapping loads of the same session finish out of order, the
+	// older load finishing later must not overwrite the newer load's title.
+	olderLoad := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":6,"method":"session/load","params":{"sessionId":"sess-2"}}`))
+	bridge.trackClientRequest(olderLoad)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-2","update":{"sessionUpdate":"session_info_update","title":"Older Reload Title"}}}`), "", nil)
+	newerLoad := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":7,"method":"session/load","params":{"sessionId":"sess-2"}}`))
+	bridge.trackClientRequest(newerLoad)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-2","update":{"sessionUpdate":"session_info_update","title":"Newer Reload Title"}}}`), "", nil)
+	// Newer load succeeds first.
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":7,"result":{}}`), "", nil)
+	// Older load succeeds second and must not clobber the newer title.
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":6,"result":{}}`), "", nil)
+	bridge.mu.Lock()
+	afterReversedLoads := bridge.snapshotLocked().SessionTitle
+	bridge.mu.Unlock()
+	if afterReversedLoads != "Newer Reload Title" {
+		t.Fatalf("SessionTitle after reversed overlapping loads = %q, want %q", afterReversedLoads, "Newer Reload Title")
+	}
+}

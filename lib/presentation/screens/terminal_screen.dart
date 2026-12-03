@@ -53,6 +53,7 @@ import '../../domain/models/terminal_themes.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_launch_profile_service.dart';
 import '../../domain/services/acp_notification_target.dart';
+import '../../domain/services/acp_provider_service.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_launch_preset_service.dart';
 import '../../domain/services/agent_management_service.dart';
@@ -7245,6 +7246,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _isTmuxActive = false;
     _tmuxOwnershipConfirmed = false;
     _tmuxSessionName = null;
+    _autoOpenedNativeAcpBridgeId = null;
     _monkeyMuxAttachEstablished = false;
     _pendingMonkeyMuxServerReplacement = null;
     _monkeyMuxForegroundFalseProbeCount = 0;
@@ -9067,15 +9069,23 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
+  String? _acpProviderLabel(String providerId) {
+    final appDefined = acpAppDefinedProviderLabel(providerId);
+    if (appDefined != null) return appDefined;
+    if (!ref.read(acpProvidersProvider.exists)) return null;
+    return ref
+        .read(acpProvidersProvider)
+        .asData
+        ?.value
+        .where((candidate) => candidate.id == providerId)
+        .firstOrNull
+        ?.label;
+  }
+
   String? _nativeProfileDisplayLabel(
     String providerId,
     AcpLaunchProfile? profile,
-  ) {
-    final provider = acpBuiltinProviders
-        .where((candidate) => candidate.id == providerId)
-        .firstOrNull;
-    return formatAcpProfileProviderLabel(provider?.label, profile);
-  }
+  ) => formatAcpProfileProviderLabel(_acpProviderLabel(providerId), profile);
 
   void _beginNativeAcpLaunch(SshSession session, _NativeAcpLaunchState launch) {
     session.setTerminalParsingPaused(paused: true);
@@ -9154,13 +9164,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
     }
     if (_nativeAcpLaunchState != null) return;
+    final providerLabel = _acpProviderLabel(providerId);
     final generation = ++_nativeAcpLaunchGeneration;
     _beginNativeAcpLaunch(
       session,
       _NativeAcpLaunchState(
         generation: generation,
         providerId: providerId,
-        providerLabel: acpAppDefinedProviderLabel(providerId) ?? 'Native agent',
+        providerLabel: providerLabel ?? 'Native agent',
         phase: _NativeAcpLaunchPhase.resolvingAdapter,
         resuming: resumeSessionId != null,
         startedAt: DateTime.now(),
@@ -9540,13 +9551,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _openingNativeAcpWindow = completer.future;
     _nativeAcpWindowCancellation = cancellation;
     _autoOpenedNativeAcpBridgeId = bridgeId;
+    final providerLabel = _acpProviderLabel(providerId);
     final generation = ++_nativeAcpLaunchGeneration;
     _beginNativeAcpLaunch(
       sshSession,
       _NativeAcpLaunchState(
         generation: generation,
         providerId: providerId,
-        providerLabel: acpAppDefinedProviderLabel(providerId) ?? 'Native agent',
+        providerLabel: providerLabel ?? 'Native agent',
         phase: _NativeAcpLaunchPhase.startingSession,
         resuming: true,
         startedAt: DateTime.now(),
@@ -11276,6 +11288,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (_isConnecting) {
       return;
     }
+    _pendingInitialNativeAcpSessionKey ??= _activeNativeAcpSessionKey;
+    _nativeAcpWindowRequestGeneration++;
+    _cancelNativeAcpWindowOpen();
     _rememberMonkeyMuxReconnectTarget(_observedSession ?? _activeSession());
     final activeNativeKey = _activeNativeAcpSessionKey;
     if (_pendingInitialNativeAcpSessionKey == null &&

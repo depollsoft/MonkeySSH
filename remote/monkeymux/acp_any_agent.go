@@ -602,9 +602,19 @@ func (a *anyAgentRouter) loadSession(frame anyFrame) {
 		_ = a.client.writeRaw(stored)
 	}
 	a.mu.Lock()
+	title := session.title
 	options := a.configOptionsLocked(session)
 	session.announced = true
 	a.mu.Unlock()
+	if title != "" {
+		a.client.notify("session/update", map[string]any{
+			"sessionId": id,
+			"update": map[string]any{
+				"sessionUpdate": "session_info_update",
+				"title":         title,
+			},
+		})
+	}
 	a.client.respond(frame.ID, map[string]any{"configOptions": options}, nil)
 	session.emit.Unlock()
 	a.emitCommands(session)
@@ -652,9 +662,19 @@ func (a *anyAgentRouter) adoptSession(frame anyFrame, id string, agent string, n
 	a.saveMeta(session)
 	session.emit.Lock()
 	a.mu.Lock()
+	title := session.title
 	options := a.configOptionsLocked(session)
 	session.announced = true
 	a.mu.Unlock()
+	if title != "" {
+		a.client.notify("session/update", map[string]any{
+			"sessionId": id,
+			"update": map[string]any{
+				"sessionUpdate": "session_info_update",
+				"title":         title,
+			},
+		})
+	}
 	a.client.respond(frame.ID, map[string]any{"configOptions": options}, nil)
 	session.emit.Unlock()
 	a.emitCommands(session)

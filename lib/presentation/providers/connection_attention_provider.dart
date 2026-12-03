@@ -584,6 +584,7 @@ List<WaitingOnYouItem> buildWaitingOnYouItems({
       final session = tracked[key.value];
       // A live session shows its own requests; it found none waiting.
       if (session != null && session.isLive) continue;
+      final bridgeTitle = bridge.sessionTitle?.trim();
       final label = bridge.provider.trim().isEmpty
           ? 'Native agent'
           : bridge.provider.trim();
@@ -592,7 +593,9 @@ List<WaitingOnYouItem> buildWaitingOnYouItems({
           reason: reason,
           key: key,
           hostLabel: hostLabel(hostId),
-          title: session == null ? label : acpSessionDisplayTitle(session),
+          title: session == null
+              ? ((bridgeTitle?.isNotEmpty ?? false) ? bridgeTitle! : label)
+              : acpSessionDisplayTitle(session, windowTitle: bridgeTitle),
           providerLabel: session?.providerLabel ?? label,
           cwdSummary: switch (session?.cwd ?? bridge.cwd) {
             final cwd? => acpCwdSummary(cwd),

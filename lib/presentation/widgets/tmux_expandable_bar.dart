@@ -279,6 +279,8 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   StreamSubscription<TmuxWindowChangeEvent>? _windowChangeSubscription;
   StreamSubscription<AcpSessionManagerState>? _acpSessionSubscription;
   List<AcpSessionState> _nativeAcpSessions = const <AcpSessionState>[];
+  Map<(String, String), String> _recentNativeWindowTitles =
+      const <(String, String), String>{};
   late AnimationController _bounceController;
   late Animation<double> _bounceAnimation;
   int _windowEventGeneration = 0;
@@ -411,6 +413,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     }
     if (oldWidget.session.hostId != widget.session.hostId) {
       _watchHostNotificationPrefs();
+      unawaited(_loadRecentNativeWindowTitles());
     }
     if (oldWidget.activeNativeAcpSessionKey !=
         widget.activeNativeAcpSessionKey) {
@@ -557,6 +560,8 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       if (mounted) {
         setState(() {
           _nativeAcpSessions = const <AcpSessionState>[];
+          _recentNativeWindowTitles = const <(String, String), String>{};
+          _hiddenWindowList = null;
         });
       }
       return;
@@ -581,9 +586,43 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       if (_sameNativeWindowPresentation(_nativeAcpSessions, nextSessions)) {
         return;
       }
-      setState(() => _nativeAcpSessions = nextSessions);
+      setState(() {
+        _nativeAcpSessions = nextSessions;
+        _hiddenWindowList = null;
+      });
+    });
+    unawaited(_loadRecentNativeWindowTitles());
+  }
+
+  Future<void> _loadRecentNativeWindowTitles() async {
+    if (widget.activeMuxBackend != RemoteMuxBackend.monkeyMux) {
+      if (mounted && _recentNativeWindowTitles.isNotEmpty) {
+        setState(() {
+          _recentNativeWindowTitles = const <(String, String), String>{};
+          _hiddenWindowList = null;
+        });
+      }
+      return;
+    }
+    final hostId = widget.session.hostId;
+    final titles = await loadRecentNativeWindowTitles(
+      widget.ref.read(acpSessionManagerProvider),
+      hostId,
+    );
+    if (!mounted || widget.session.hostId != hostId) return;
+    if (mapEquals(_recentNativeWindowTitles, titles)) return;
+    setState(() {
+      _recentNativeWindowTitles = titles;
+      _hiddenWindowList = null;
     });
   }
+
+  String? _recentNativeWindowTitle(TmuxWindow window) => window.isNativeAcp
+      ? _recentNativeWindowTitles[(
+          window.nativeAcpBridgeId!,
+          window.nativeAcpProviderId!,
+        )]
+      : null;
 
   Future<void> _loadPreferredLaunchTool() async {
     final hostId = widget.session.hostId;
@@ -2056,7 +2095,9 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     final title = _redactStoreScreenshotIdentities
         ? _storeScreenshotWindowTitle(window)
         : nativeSession == null
-        ? window.displayTitle
+        ? (window.agentSessionDisplayTitle ??
+              _recentNativeWindowTitle(window) ??
+              window.displayTitle)
         : acpSessionDisplayTitle(
             nativeSession,
             windowTitle: window.agentSessionDisplayTitle,
@@ -2470,6 +2511,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         displayTitle: _redactStoreScreenshotIdentities
             ? _storeScreenshotWindowTitle(window)
             : null,
+        fallbackTitle: _recentNativeWindowTitle(window),
       ),
       onClose: () => unawaited(_confirmCloseWindow(window)),
       onTap: isActive

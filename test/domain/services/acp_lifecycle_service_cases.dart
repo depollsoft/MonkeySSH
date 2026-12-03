@@ -254,6 +254,62 @@ void registerDomainServicesAcpLifecycleServiceTests() {
           expect(connector.stoppedBridges, isEmpty);
         },
       );
+
+      test('marks transport-failed sessions without a setup failure as detached for connectionLost', () async {
+        final droppedKey = fakeAcpKey(
+          providerId: 'any-agent',
+          bridgeId: 'bridge-dropped',
+          acpSessionId: 'session-dropped',
+        );
+        final setupFailedKey = fakeAcpKey(
+          providerId: 'any-agent',
+          bridgeId: 'bridge-setup-failed',
+          acpSessionId: 'session-setup-failed',
+        );
+        final fakeManager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              key: droppedKey,
+              providerLabel: 'Any agent',
+              status: AcpConnectionStatus.failed,
+              error: const AcpSessionError(
+                kind: AcpSessionErrorKind.transport,
+                message: 'The agent connection failed.',
+              ),
+            ).copyWith(attached: false),
+            fakeAcpSession(
+              key: setupFailedKey,
+              providerLabel: 'Any agent',
+              status: AcpConnectionStatus.failed,
+              error: const AcpSessionError(
+                kind: AcpSessionErrorKind.transport,
+                message: 'The agent connection failed.',
+              ),
+            ).copyWith(attached: false),
+          ],
+        );
+        fakeManager.setupFailures[setupFailedKey.value] = const AcpSetupFailure(
+          error: AcpSessionError(
+            kind: AcpSessionErrorKind.transport,
+            message: 'The agent connection failed.',
+          ),
+          providerLabel: 'Any agent',
+        );
+        final notifications = _RecordingAcpNotificationService();
+        final testLifecycle = AcpLifecycleService(
+          sessionManager: fakeManager,
+          hasActiveSshSession: (_) => false,
+          notificationService: notifications,
+          diagnostics: const NoopDiagnosticsLogger(),
+        )..start();
+        addTearDown(testLifecycle.dispose);
+        addTearDown(fakeManager.dispose);
+        addTearDown(notifications.dispose);
+
+        await testLifecycle.handleSshConnectivityChanged();
+
+        expect(fakeManager.detached, [droppedKey.value]);
+      });
     });
 
     test(
