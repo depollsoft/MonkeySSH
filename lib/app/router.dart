@@ -5,10 +5,12 @@ import 'package:material_ui/material_ui.dart';
 
 import '../domain/models/acp_session_keys.dart';
 import '../domain/models/monetization.dart';
+import '../domain/models/monkeymux_acp_bridge.dart';
 import '../domain/models/port_forward_type.dart';
 import '../domain/services/auth_service.dart';
 import '../domain/services/local_notification_service.dart';
 import '../domain/services/port_forward_browser_service.dart';
+import '../domain/services/push/push_event.dart';
 import '../domain/services/telemetry_service.dart';
 import '../presentation/screens/agent_chat_screen.dart';
 import '../presentation/screens/app_review_demo_screen.dart';
@@ -117,6 +119,8 @@ final routerProvider = Provider<GoRouter>((ref) {
               state.uri.queryParameters[acpAgentChatBridgeQueryKey];
           final sessionId =
               state.uri.queryParameters[acpAgentChatSessionQueryKey];
+          final rawSessionRef =
+              state.uri.queryParameters[acpAgentChatSessionRefQueryKey];
           final initialNativeAcpSessionKey =
               providerId != null &&
                   providerId.isNotEmpty &&
@@ -131,6 +135,18 @@ final routerProvider = Provider<GoRouter>((ref) {
                   acpSessionId: sessionId,
                 )
               : null;
+          final initialNativeAcpBridgeId =
+              initialNativeAcpSessionKey == null &&
+                  bridgeId != null &&
+                  isValidMonkeyMuxAcpBridgeId(bridgeId)
+              ? bridgeId
+              : null;
+          final initialNativeAcpSessionRef =
+              initialNativeAcpBridgeId != null &&
+                  rawSessionRef != null &&
+                  isValidPushSessionRef(rawSessionRef)
+              ? rawSessionRef
+              : null;
           return _buildTerminalPage(
             state: state,
             child: TerminalScreen(
@@ -142,6 +158,8 @@ final routerProvider = Provider<GoRouter>((ref) {
                   initialTmuxWindowIndex,
                   initialTmuxWindowId,
                   initialNativeAcpSessionKey,
+                  initialNativeAcpBridgeId,
+                  initialNativeAcpSessionRef,
                   state.uri.queryParameters['notificationTap'],
                   linkTap,
                   startPresetAgent,
@@ -153,6 +171,8 @@ final routerProvider = Provider<GoRouter>((ref) {
               hostId: hostId,
               connectionId: connectionId,
               initialNativeAcpSessionKey: initialNativeAcpSessionKey,
+              initialNativeAcpBridgeId: initialNativeAcpBridgeId,
+              initialNativeAcpSessionRef: initialNativeAcpSessionRef,
               initialTmuxSessionName: initialTmuxSessionName,
               initialTmuxWindowIndex: initialTmuxWindowIndex,
               initialTmuxWindowId: initialTmuxWindowId,

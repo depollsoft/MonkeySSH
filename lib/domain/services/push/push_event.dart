@@ -167,6 +167,9 @@ class PushEvent {
 
 final _sessionRefPattern = RegExp(r'^[a-f0-9]{64}$');
 
+/// Whether [value] is a well-formed SHA-256 ACP session reference.
+bool isValidPushSessionRef(String value) => _sessionRefPattern.hasMatch(value);
+
 final _agentPattern = RegExp(r'^[a-z0-9-]{1,32}$');
 
 /// Runs of whitespace and control characters, which a notification shows as

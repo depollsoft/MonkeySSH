@@ -5,6 +5,7 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_notification_target.dart';
+import 'package:monkeyssh/domain/services/push/push_event.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/mocks.dart';
@@ -182,5 +183,43 @@ void registerAcpNotificationTargetTests() {
         );
       },
     );
+
+    test('resolveAcpBridgeConnection finds owning workspace and prefers matching session ref', () async {
+      final forkA = AcpSessionKey.of(
+        hostId: 7,
+        providerId: 'builtin:antigravity-acp',
+        bridgeId: '0123456789abcdef0123456789abcdef',
+        acpSessionId: 'fork-a',
+      );
+      final forkB = AcpSessionKey.of(
+        hostId: 7,
+        providerId: 'builtin:antigravity-acp',
+        bridgeId: '0123456789abcdef0123456789abcdef',
+        acpSessionId: 'fork-b',
+      );
+      final bridgeWindow = TmuxWindow(
+        index: 1,
+        id: '@2',
+        name: 'Antigravity',
+        isActive: false,
+        nativeAcpBridgeId: forkA.bridgeId,
+        nativeAcpProviderId: forkA.providerId,
+      );
+      final refB = pushNativeChat(
+        forkB.bridgeId,
+        forkB.acpSessionId,
+      )!.sessionRef;
+      final result = await resolveAcpBridgeConnection(
+        hostId: 7,
+        bridgeId: forkB.bridgeId,
+        acpSessionRef: refB,
+        sessions: [
+          connection(1)..activeNativeAcpSessionKey = forkA,
+          connection(2)..activeNativeAcpSessionKey = forkB,
+        ],
+        listWindows: (_, _) async => [bridgeWindow],
+      );
+      expect(result, 2);
+    });
   });
 }

@@ -22,9 +22,10 @@ final _terminalPathPattern = RegExp(r'^/terminal/(\d+)$');
 /// Builds the terminal location a push notification tap opens.
 ///
 /// A target that names a window opens that MonkeyMux session and selects the
-/// window, which shows a native agent window as its chat. The URL carries the
-/// host and connection ids, the MonkeyMux session name and the window id; it
-/// stays inside the app's router and is never logged.
+/// window, which shows a native agent window as its chat. Native agent pushes
+/// also carry the opaque bridge id (and session reference when known) so the
+/// terminal opens the exact native chat directly. The URL stays inside the
+/// app's router and is never logged.
 String buildPushNotificationTerminalLocation(
   PushNavigationTarget target, {
   required String notificationTapId,
@@ -38,6 +39,11 @@ String buildPushNotificationTerminalLocation(
       // The id selects the window; the route still requires an index.
       'tmuxWindow': '0',
       'tmuxWindowId': target.windowId!,
+    },
+    if (target.bridgeId case final String bridgeId) ...<String, String>{
+      acpAgentChatBridgeQueryKey: bridgeId,
+      if (target.acpSessionRef case final String sessionRef)
+        acpAgentChatSessionRefQueryKey: sessionRef,
     },
     'notificationTap': notificationTapId,
   },
