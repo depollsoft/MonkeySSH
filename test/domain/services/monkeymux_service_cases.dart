@@ -2682,6 +2682,116 @@ void registerDomainServicesMonkeymuxServiceTests() {
         expect(version, isNull);
       });
     });
+
+    group('control observer UTF-8 and closed-client resilience', () {
+      setUpAll(() {
+        registerFallbackValue(Uint8List(0));
+        registerFallbackValue(SshExecPriority.normal);
+      });
+
+      test('survives invalid UTF-8 bytes on the control stream and keeps receiving events', () async {
+        final client = MockSshClient();
+        when(() => client.isClosed).thenReturn(false);
+        final session = _buildSession(client, connectionId: 88901);
+        final installer = _MockMonkeyMuxInstaller();
+        when(
+          () => installer.ensureInstalled(
+            session,
+            priority: any(named: 'priority'),
+          ),
+        ).thenAnswer((_) async => _fakeInstallation);
+
+        final stdoutController = StreamController<Uint8List>();
+        addTearDown(stdoutController.close);
+        final control = _buildRespondingControlSession(
+          stdoutController,
+          window: _fakeWindowJson,
+        );
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => control);
+
+        final service = MonkeyMuxService(installer: installer);
+        addTearDown(() => service.clearCache(88901));
+
+        final events = <TmuxWindowChangeEvent>[];
+        final sub = service
+            .watchWindowChanges(session, 'work')
+            .listen(events.add);
+        addTearDown(sub.cancel);
+
+        stdoutController
+          ..add(
+            Uint8List.fromList(
+              utf8.encode(
+                '${jsonEncode({'type': 'hello', 'status': 'ok', 'version': '0.1.240'})}\n',
+              ),
+            ),
+          )
+          // Inject invalid UTF-8 bytes before a valid window_list event.
+          ..add(Uint8List.fromList([0xFF, 0xFE, 0x0A]))
+          ..add(
+            Uint8List.fromList(
+              utf8.encode(
+                '${jsonEncode({
+                  'type': 'window_list',
+                  'status': 'ok',
+                  'windows': [_fakeWindowJson],
+                })}\n',
+              ),
+            ),
+          );
+        await pumpEventQueue();
+
+        expect(events, isNotEmpty);
+        expect((events.last as TmuxWindowListEvent).windows.single.id, '@1');
+      });
+
+      test(
+        'does not schedule a reconnect timer once the SSH client is closed',
+        () async {
+          final client = MockSshClient();
+          var closed = false;
+          when(() => client.isClosed).thenAnswer((_) => closed);
+          final session = _buildSession(client, connectionId: 88902);
+          final installer = _MockMonkeyMuxInstaller();
+          when(
+            () => installer.ensureInstalled(
+              session,
+              priority: any(named: 'priority'),
+            ),
+          ).thenAnswer((_) async => _fakeInstallation);
+
+          final stdoutController = StreamController<Uint8List>();
+          final done = Completer<void>();
+          final control = _buildSilentControlSession(stdoutController);
+          when(() => control.done).thenAnswer((_) => done.future);
+          var executeCalls = 0;
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((_) async {
+                executeCalls++;
+                return control;
+              });
+
+          final service = MonkeyMuxService(installer: installer);
+          addTearDown(() => service.clearCache(88902));
+
+          final sub = service
+              .watchWindowChanges(session, 'work')
+              .listen((_) {});
+          addTearDown(sub.cancel);
+          await pumpEventQueue();
+          expect(executeCalls, 1);
+
+          // Simulate SSH transport dying before control session finishes.
+          closed = true;
+          await stdoutController.close();
+          done.complete();
+          await Future<void>.delayed(const Duration(milliseconds: 400));
+
+          expect(executeCalls, 1);
+        },
+      );
+    });
   });
 }
 

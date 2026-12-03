@@ -269,6 +269,7 @@ type acpBridge struct {
 	leaseEverHeld         bool
 	now                   func() time.Time
 	leaseLinger           time.Duration
+	clientWriteTimeout    time.Duration
 	pendingRequests       map[string]struct{}
 	// claimedRequests holds provider requests whose answer is being written
 	// to the provider, and whether the provider cancelled one meanwhile.
@@ -1122,9 +1123,10 @@ const acpMaxChildrenPerRoot = 256
 // fields, so a client that reconnects sees which children still work and
 // which it can stop.
 type acpChildAssociation struct {
-	root   string
-	Parent string `json:"sessionId"`
-	Update struct {
+	root             string
+	discoveredInLoad string
+	Parent           string `json:"sessionId"`
+	Update           struct {
 		Kind         string          `json:"sessionUpdate"`
 		Child        string          `json:"sessionId"`
 		Cwd          json.RawMessage `json:"cwd,omitempty"`
@@ -1202,23 +1204,52 @@ func classifySessionUpdate(envelope acpEnvelope) (child *acpChildAssociation, tr
 
 // A load replays child announcements for the root and its descendants. Their
 // workspace fields belong to history, even if a later attachment replays them.
-func (b *acpBridge) childInLoadLocked(parent string) bool {
+func (b *acpBridge) childLoadIDLocked(parent string) string {
 	if len(b.loadingSessions) == 0 {
-		return false
+		return ""
 	}
 	for depth := 0; depth <= len(b.childAssociations); depth++ {
-		for _, root := range b.loadingSessions {
-			if parent == root {
-				return true
+		bestID := ""
+		var bestOrder uint64
+		for id, root := range b.loadingSessions {
+			if parent != root {
+				continue
 			}
+			var order uint64
+			if load := b.transcript.loads[id]; load != nil {
+				order = load.order
+			}
+			if bestID == "" || order > bestOrder || (order == bestOrder && id > bestID) {
+				bestID = id
+				bestOrder = order
+			}
+		}
+		if bestID != "" {
+			return bestID
 		}
 		index, ok := b.childIndex[parent]
 		if !ok {
-			return false
+			return ""
 		}
 		parent = b.childAssociations[index].Parent
 	}
-	return false
+	return ""
+}
+
+func (b *acpBridge) childInLoadLocked(parent string) bool {
+	return b.childLoadIDLocked(parent) != ""
+}
+
+func (b *acpBridge) finishLoadingSessionLocked(id string) {
+	if _, ok := b.loadingSessions[id]; !ok {
+		return
+	}
+	delete(b.loadingSessions, id)
+	for index := range b.childAssociations {
+		if b.childAssociations[index].discoveredInLoad == id {
+			b.childAssociations[index].discoveredInLoad = ""
+		}
+	}
 }
 
 func (b *acpBridge) confirmChildRootLocked(root string) {
@@ -1251,6 +1282,9 @@ func (b *acpBridge) retainChildLocked(child *acpChildAssociation) bool {
 		known := &b.childAssociations[index]
 		if known.Parent != child.Parent {
 			return false
+		}
+		if child.discoveredInLoad == "" {
+			known.discoveredInLoad = ""
 		}
 		if child.Update.Cwd != nil {
 			known.Update.Cwd = child.Update.Cwd
@@ -1425,7 +1459,7 @@ func (b *acpBridge) untrackClientRequest(id string) {
 	b.mu.Lock()
 	delete(b.inFlightTurns, id)
 	delete(b.sessionSetupRequests, id)
-	delete(b.loadingSessions, id)
+	b.finishLoadingSessionLocked(id)
 	b.forgetTranscriptRequestLocked(id)
 	delete(b.initializeRequestIDs, id)
 	b.push.forgetClientRequestLocked(id)
@@ -1654,16 +1688,22 @@ func (b *acpBridge) publish(
 	child, transcriptKind, transcriptSession := classifySessionUpdate(envelope)
 	messageBytes := len(data) + acpReplayEventOverheadBytes
 	b.mu.Lock()
-	historicalChild := child != nil && b.childInLoadLocked(child.Parent)
+	loadID := ""
+	if child != nil {
+		loadID = b.childLoadIDLocked(child.Parent)
+	}
+	historicalChild := loadID != ""
 	if historicalChild {
+		child.discoveredInLoad = loadID
 		child.Update.Cwd = nil
 		child.Update.Directories = nil
 		// A replayed state or capability describes a past run.
 		child.Update.Capabilities = nil
 		child.Update.State = nil
-		// A known child keeps its current title and description: a load that
-		// fails must not leave its history's labels behind.
-		if _, known := b.childIndex[child.Update.Child]; known {
+		// A known child keeps its retained title and description across a
+		// later load, so a failed load cannot overwrite them. Only the load
+		// that first discovered the child may apply follow-up label patches.
+		if index, known := b.childIndex[child.Update.Child]; known && b.childAssociations[index].discoveredInLoad != loadID {
 			child.Update.Title = nil
 			child.Update.Description = nil
 		}
@@ -1703,7 +1743,7 @@ func (b *acpBridge) publish(
 	if providerResponseID != "" {
 		delete(b.inFlightTurns, providerResponseID)
 		b.finishTranscriptRequestLocked(providerResponseID, envelope)
-		delete(b.loadingSessions, providerResponseID)
+		b.finishLoadingSessionLocked(providerResponseID)
 		b.push.observeProviderResponseLocked(providerResponseID, func(sessionID string) bool {
 			return b.subagentsBusyLocked(sessionID, now)
 		})
@@ -2310,8 +2350,60 @@ func replayHasGap(replay []acpReplayEvent, after uint64, highWater uint64) bool 
 	return expected != highWater+1
 }
 
+// acpDeadlineWriter applies a per-chunk write deadline to each socket write
+// and clears it once the write returns, so a stalled peer cannot block a
+// bridge writer goroutine indefinitely while an idle connection has no active
+// deadline.
+type acpDeadlineWriter struct {
+	conn    net.Conn
+	timeout time.Duration
+}
+
+func (w acpDeadlineWriter) Write(p []byte) (int, error) {
+	total := 0
+	for len(p) > 0 {
+		chunk := p
+		if len(chunk) > attachWriteChunkBytes {
+			chunk = p[:attachWriteChunkBytes]
+		}
+		if w.timeout > 0 {
+			_ = w.conn.SetWriteDeadline(time.Now().Add(w.timeout))
+		}
+		n, err := w.conn.Write(chunk)
+		total += n
+		if err != nil {
+			if w.timeout > 0 {
+				_ = w.conn.SetWriteDeadline(time.Time{})
+			}
+			return total, err
+		}
+		if n <= 0 {
+			if w.timeout > 0 {
+				_ = w.conn.SetWriteDeadline(time.Time{})
+			}
+			return total, io.ErrUnexpectedEOF
+		}
+		p = p[n:]
+	}
+	if w.timeout > 0 {
+		_ = w.conn.SetWriteDeadline(time.Time{})
+	}
+	return total, nil
+}
+
+func (b *acpBridge) clientWriteTimeoutDuration() time.Duration {
+	if b.clientWriteTimeout > 0 {
+		return b.clientWriteTimeout
+	}
+	return socketTimeout
+}
+
 func (b *acpBridge) writeClient(client *acpBridgeClient) {
-	if !b.writeClientReplay(client) {
+	bw := bufio.NewWriterSize(
+		acpDeadlineWriter{conn: client.conn, timeout: b.clientWriteTimeoutDuration()},
+		32*1024,
+	)
+	if !b.writeClientReplay(client, bw) {
 		return
 	}
 	for {
@@ -2335,8 +2427,48 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 			return
 		case message = <-client.send:
 		}
-		if err := writeAcpWireFrame(client.conn, message); err != nil {
+		if err := writeAcpWireFrame(bw, message); err != nil {
 			b.detachClient(client.id)
+			return
+		}
+		// Coalesce immediately available streaming frames for non-lease clients;
+		// lease-aware writers flush per frame so a takeover immediately preempts
+		// queued frames instead of delivering frames already buffered in bw.
+		displaced := false
+		if !client.leaseAware {
+			for bw.Buffered() < 32*1024 {
+				select {
+				case <-client.done:
+					return
+				case <-client.displaced:
+					displaced = true
+				default:
+				}
+				if displaced {
+					break
+				}
+				select {
+				case <-client.done:
+					return
+				case <-client.displaced:
+					displaced = true
+				case next := <-client.send:
+					if err := writeAcpWireFrame(bw, next); err != nil {
+						b.detachClient(client.id)
+						return
+					}
+					continue
+				default:
+				}
+				break
+			}
+		}
+		if err := bw.Flush(); err != nil {
+			b.detachClient(client.id)
+			return
+		}
+		if displaced {
+			writeLeaseNotice(client)
 			return
 		}
 	}
@@ -2345,7 +2477,7 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 // writeClientReplay writes the attach's primed messages and the retained
 // replay snapshot, releasing the snapshot's hold on the event array when done.
 // It reports false once the client is cancelled or its connection failed.
-func (b *acpBridge) writeClientReplay(client *acpBridgeClient) bool {
+func (b *acpBridge) writeClientReplay(client *acpBridgeClient, bw *bufio.Writer) bool {
 	replay := client.replay
 	client.replay = nil
 	if replay != nil {
@@ -2355,7 +2487,6 @@ func (b *acpBridge) writeClientReplay(client *acpBridgeClient) bool {
 			b.mu.Unlock()
 		}()
 	}
-	bw := bufio.NewWriterSize(client.conn, 32*1024)
 	write := func(message acpWireMessage) bool {
 		select {
 		case <-client.done:

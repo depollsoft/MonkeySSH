@@ -5,6 +5,7 @@ import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/misc.dart' show ProviderListenable;
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -477,23 +478,28 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       });
     });
 
-    final mediaQuery = MediaQuery.of(context);
+    final size = MediaQuery.sizeOf(context);
+    final displayFeatures = MediaQuery.displayFeaturesOf(context);
+    final foldMediaQuery = MediaQueryData(
+      size: size,
+      displayFeatures: displayFeatures,
+    );
     final verticalBar = SystemVerticalBarScope.maybeOf(context);
     if (verticalBar != null) {
       final layout = _buildVerticalBarLayout(
         verticalBar,
-        _resolveSpreadFold(mediaQuery),
+        _resolveSpreadFold(foldMediaQuery),
+        foldMediaQuery,
       );
       if (layout != null) return layout;
     }
-    final fold = resolveDisplayFold(mediaQuery);
+    final fold = resolveDisplayFold(foldMediaQuery);
     if (fold != null && fold.isVertical) {
       return _buildBookLayout(fold);
     }
     // Beside a vertical bar too short for the tabs, they run across the
     // bottom instead.
-    final isWide =
-        verticalBar == null && mediaQuery.size.width >= _mobileBreakpoint;
+    final isWide = verticalBar == null && size.width >= _mobileBreakpoint;
 
     return isWide ? _buildDesktopLayout() : _buildMobileLayout();
   }
@@ -527,7 +533,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   /// Null when the bar is too short for even the tabs without labels; home
   /// then lays out as it does without a vertical bar, with the tabs across
   /// the bottom.
-  Widget? _buildVerticalBarLayout(SystemVerticalBar bar, DisplayFold? fold) {
+  Widget? _buildVerticalBarLayout(
+    SystemVerticalBar bar,
+    DisplayFold? fold,
+    MediaQueryData foldMediaQuery,
+  ) {
     final (:indexes, :selected) = _visibleTabs(
       showsConnectionsTab: fold == null,
     );
@@ -535,7 +545,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     // A tab bar stays put under the keyboard, as on any iPhone.
     final column = resolveVerticalBarColumn(
       bar,
-      MediaQuery.of(context),
+      foldMediaQuery,
       avoidsKeyboard: false,
     );
     // A short bar, as beside a Live Activity in landscape, gives way in
@@ -1421,6 +1431,53 @@ Future<void> _exportEncryptedFile(
   }
 }
 
+/// Watches [provider] while its enclosing route is current.
+///
+/// The terminal route is non-opaque so predictive back can reveal Home, which
+/// otherwise keeps Home's preview rows subscribed and repainting on every live
+/// terminal update. While covered, this widget retains the last snapshot
+/// without watching [provider], then re-subscribes immediately when Home
+/// becomes current again.
+class _RouteVisibleValue<T> extends ConsumerStatefulWidget {
+  const _RouteVisibleValue({required this.provider, required this.builder});
+
+  final ProviderListenable<T> provider;
+  final Widget Function(BuildContext context, WidgetRef ref, T value) builder;
+
+  @override
+  ConsumerState<_RouteVisibleValue<T>> createState() =>
+      _RouteVisibleValueState<T>();
+}
+
+class _RouteVisibleValueState<T> extends ConsumerState<_RouteVisibleValue<T>> {
+  ProviderListenable<T>? _cachedProvider;
+  T? _cachedValue;
+  bool _hasCachedValue = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final isVisible = ModalRoute.isCurrentOf(context) ?? true;
+    final T value;
+    if (isVisible) {
+      value = ref.watch(widget.provider);
+      _cachedProvider = widget.provider;
+      _cachedValue = value;
+      _hasCachedValue = true;
+    } else if (_hasCachedValue && _cachedProvider == widget.provider) {
+      value = _cachedValue as T;
+    } else {
+      value = ref.read(widget.provider);
+      _cachedProvider = widget.provider;
+      _cachedValue = value;
+      _hasCachedValue = true;
+    }
+    return TickerMode(
+      enabled: isVisible,
+      child: widget.builder(context, ref, value),
+    );
+  }
+}
+
 class _HostRow extends ConsumerWidget {
   const _HostRow({required this.host, required this.reorderHandle, super.key});
 
@@ -1430,18 +1487,28 @@ class _HostRow extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
 
-    // Single per-host watch: only rebuilds when THIS host's data changes.
-    final rowData = ref.watch(
-      hostRowDataProvider((
+    // Single per-host watch, paused while another route covers Home.
+    return _RouteVisibleValue<HostRowData>(
+      provider: hostRowDataProvider((
         hostId: host.id,
         lightThemeId: host.terminalThemeLightId,
         darkThemeId: host.terminalThemeDarkId,
         isDark: isDark,
       )),
+      builder: (context, ref, rowData) =>
+          _buildRow(context, ref, theme, rowData),
     );
+  }
+
+  Widget _buildRow(
+    BuildContext context,
+    WidgetRef ref,
+    ThemeData theme,
+    HostRowData rowData,
+  ) {
+    final colorScheme = theme.colorScheme;
     final isConnected = rowData.isConnected;
     final isConnectionStarting = rowData.isConnectionStarting;
     final connectionAttemptMessage = rowData.connectionAttemptMessage;
@@ -2083,14 +2150,12 @@ class _ConnectionRow extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final previewEntry = ref.watch(
-      connectionPreviewProvider((
-        connectionId: connectionId,
-        lightThemeId: host?.terminalThemeLightId,
-        darkThemeId: host?.terminalThemeDarkId,
-        isDark: theme.brightness == Brightness.dark,
-      )),
-    );
+    final previewProvider = connectionPreviewProvider((
+      connectionId: connectionId,
+      lightThemeId: host?.terminalThemeLightId,
+      darkThemeId: host?.terminalThemeDarkId,
+      isDark: theme.brightness == Brightness.dark,
+    ));
     ref.watch(
       activeConnectionProvider(connectionId).select(
         (connection) => (
@@ -2154,9 +2219,12 @@ class _ConnectionRow extends ConsumerWidget {
               _connectionTileHorizontalPadding,
               8,
             ),
-            child: ConnectionPreviewStack(
-              entries: [previewEntry],
-              onTap: openConnection,
+            child: _RouteVisibleValue<ConnectionPreviewStackEntry>(
+              provider: previewProvider,
+              builder: (context, _, previewEntry) => ConnectionPreviewStack(
+                entries: [previewEntry],
+                onTap: openConnection,
+              ),
             ),
           ),
         ),

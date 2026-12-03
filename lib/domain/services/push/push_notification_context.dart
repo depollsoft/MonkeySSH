@@ -178,9 +178,5 @@ final pushNotificationContextStoreProvider =
 
 /// Saved host labels by host id, read when the context is refreshed.
 final pushHostLabelsProvider = Provider<Future<Map<int, String>> Function()>(
-  (ref) =>
-      () async => {
-        for (final host in await ref.read(hostRepositoryProvider).getAll())
-          host.id: host.label,
-      },
+  (ref) => ref.read(hostRepositoryProvider).getHostLabels,
 );

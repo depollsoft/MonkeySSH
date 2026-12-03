@@ -96,7 +96,7 @@ class TerminalPasteUploadStrip extends StatelessWidget {
     final colorScheme = Theme.of(context).colorScheme;
     final fraction = progress.fraction;
     final disableAnimations =
-        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+        MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final percentage = fraction == null ? null : (fraction * 100).round();
 
     return Semantics(

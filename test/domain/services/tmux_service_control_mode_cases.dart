@@ -14,6 +14,8 @@ import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 
+import '../../helpers/mock_ssh_exec_session.dart';
+
 String _tmuxSendKeysHex(String value) => value.codeUnits
     .map((codeUnit) => codeUnit.toRadixString(16).padLeft(2, '0'))
     .join(' ');
@@ -888,6 +890,32 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           verify(execSession.close).called(1);
         },
       );
+
+      test('detectInstalledAgentTools destroys hung Windows exec channel on timeout', () async {
+        final client = _MockSshClient();
+        when(() => client.remoteVersion)
+            .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+        final session = _buildSession(client, connectionId: 68);
+        const service = TmuxService(
+          execOutputTimeout: Duration(milliseconds: 1),
+        );
+        final execSession = MockSessionWithChannel();
+        when(() => execSession.stdout).thenAnswer((_) => _openUtf8Stream(''));
+        when(() => execSession.stderr).thenAnswer((_) => _openUtf8Stream(''));
+        when(() => execSession.done)
+            .thenAnswer((_) => Completer<void>().future);
+        when(execSession.close).thenAnswer(_ignoreInvocation);
+        when(execSession.channel.destroy).thenAnswer(_ignoreInvocation);
+
+        _stubExec(client, (_) async => execSession);
+
+        final result = await service.detectInstalledAgentTools(session);
+        await pumpEventQueue();
+
+        expect(result, isEmpty);
+        verify(execSession.channel.destroy).called(1);
+        verifyNever(execSession.close);
+      });
 
       test('foregroundSessionNameOrThrow ignores unrelated tmux clients', () async {
         final client = _MockSshClient();
@@ -3396,6 +3424,63 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           await service.clearCache(65);
         },
       );
+
+      test('matches control-mode %begin/%end by block id, keeps %-prefixed lines, and survives invalid UTF-8', () async {
+        final client = _MockSshClient();
+        final session = _buildSession(client, connectionId: 66);
+        const service = TmuxService();
+        final stdoutController = StreamController<Uint8List>();
+        addTearDown(stdoutController.close);
+
+        final written = <String>[];
+        final controlExec = _buildInteractiveExecSession(
+          stdoutController: stdoutController,
+          onWrite: (cmd) {
+            written.add(cmd.trim());
+            if (cmd.contains('refresh-client -B')) {
+              stdoutController.add(
+                _utf8Bytes('%begin 1700 1 1\n%end 1700 1 1\n'),
+              );
+            } else if (cmd.contains('list-windows')) {
+              // Emit invalid UTF-8 in a notification, then a command block
+              // whose payload includes spoofed %end/%error lines and %0 text.
+              stdoutController
+                ..add(Uint8List.fromList([0xFF, 0xFE, 0x0A]))
+                ..add(
+                  _utf8Bytes(
+                    '%begin 1700 2 1\n'
+                    '${_tmuxWindowLine(id: '@1', panePid: 100, title: '%end 9999 99 1')}\n'
+                    '%begin 9999 99 0\n'
+                    '%begin 9999 99 1\n'
+                    '%end 9999 99 1\n'
+                    '%error 9999 99 1\n'
+                    '%0 literal percent line\n'
+                    '${_tmuxWindowLine(id: '@2', panePid: 200, title: '%begin 8888 88 0')}\n'
+                    '%end 1700 2 1\n',
+                  ),
+                );
+            }
+          },
+        );
+        _stubExec(client, (command) {
+          if (command.contains('-CC attach-session')) {
+            return controlExec;
+          }
+          return _buildOpenExecSession(stdout: _doneMarker());
+        });
+
+        final sub = service.watchWindowChanges(session, 'main').listen((_) {});
+        addTearDown(sub.cancel);
+        await pumpEventQueue();
+
+        final windows = await service.listWindows(session, 'main');
+        expect(windows.map((w) => w.id).toList(), ['@1', '@2']);
+        expect(windows.first.paneTitle, '%end 9999 99 1');
+        expect(windows.last.paneTitle, '%begin 8888 88 0');
+
+        await sub.cancel();
+        await service.clearCache(66);
+      });
     });
   });
 }

@@ -219,6 +219,14 @@ func isVisibilityReportsMode(mode string) bool {
 	return strings.TrimLeft(mode, "0") == visibilityReportsMode
 }
 
+func isVisibilityReportsModeBytes(mode []byte) bool {
+	i := 0
+	for i < len(mode) && mode[i] == '0' {
+		i++
+	}
+	return string(mode[i:]) == visibilityReportsMode
+}
+
 // visibilityCsiReplacement returns what the attached terminal gets in place of
 // sequence, a complete CSI in 7-bit or C1 form: nothing for the query and the
 // DECRQM, and a mode change without 2033 (nothing when 2033 was its only
@@ -234,7 +242,29 @@ func visibilityCsiReplacement(sequence []byte) (replacement []byte, ok bool) {
 		return nil, false
 	}
 	final := sequence[len(sequence)-1]
-	params := string(sequence[bodyStart : len(sequence)-1])
+	rawParams := sequence[bodyStart : len(sequence)-1]
+	switch final {
+	case 'n', 'p':
+		if len(rawParams) == 0 || rawParams[0] != '?' {
+			return nil, false
+		}
+	case 'h', 'l':
+		if len(rawParams) == 0 || rawParams[0] != '?' {
+			return nil, false
+		}
+		matched := false
+		forEachCsiModeParamBytes(rawParams[1:], func(mode []byte) {
+			if isVisibilityReportsModeBytes(mode) {
+				matched = true
+			}
+		})
+		if !matched {
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+	params := string(rawParams)
 	switch visibilityCsiKind(params, final) {
 	case visibilityCsiQuery, visibilityCsiModeQuery:
 		return nil, true

@@ -659,7 +659,8 @@ final class _DigestCounter {
           AcpThoughtEntry() ||
           AcpPlanEntry() ||
           AcpUsageEntry() ||
-          AcpStatusEntry():
+          AcpStatusEntry() ||
+          AcpInlineTerminalEntry():
         return _visitNested(entry);
     }
   }

@@ -125,7 +125,7 @@ final pushLocalBridgesProvider = Provider<List<String> Function(int)>((ref) {
 /// Lists the saved host ids, used to resolve host references.
 final pushHostIdsProvider = Provider<Future<List<int>> Function()>((ref) {
   final repository = ref.watch(hostRepositoryProvider);
-  return () async => [for (final host in await repository.getAll()) host.id];
+  return repository.getHostIds;
 });
 
 /// A saved host's configured MonkeyMux session (null when it has none) and
@@ -136,16 +136,7 @@ typedef PushHostSettings = ({String? sessionName, HostNotificationPrefs prefs});
 final pushHostSettingsProvider =
     Provider<Future<Map<int, PushHostSettings>> Function()>((ref) {
       final repository = ref.watch(hostRepositoryProvider);
-      return () async => {
-        for (final host in await repository.getAll())
-          host.id: (
-            sessionName: switch (host.tmuxSessionName?.trim()) {
-              final String name when name.isNotEmpty => name,
-              _ => null,
-            },
-            prefs: HostNotificationPrefs.fromHost(host),
-          ),
-      };
+      return repository.getHostNotificationSettings;
     });
 
 /// Saves whether a host may push while MonkeySSH is closed.
@@ -164,7 +155,7 @@ final pushHostPushWriterProvider =
 /// preferences.
 final pushHostChangesProvider = Provider<Stream<void> Function()>((ref) {
   final repository = ref.watch(hostRepositoryProvider);
-  return () => repository.watchAll().map((_) {});
+  return repository.watchHostChanges;
 });
 
 /// Whether the app shows notifications that remote programs post, the

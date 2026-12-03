@@ -202,6 +202,69 @@ void registerDomainServicesSynchronizedOutputHoldTests() {
       });
     });
 
+    group('SynchronizedOutputHoldBuffer', () {
+      test('matches splitSynchronizedOutputHold across chunked streams', () {
+        final inputs = [
+          'before$_eraseComposer$_drawComposer${_begin}next${_end}after',
+          'x\x1b[?9002h$_eraseComposer$_drawComposer\x1b[?9002ldone',
+          'prefix$_codexFrame$_codexFrame',
+          'a\x1b[?25;2026h\x1b[2Jb\x1b[?2026;25lc',
+          'text\x1b[?25hnormal',
+        ];
+        for (final full in inputs) {
+          for (final chunkSize in [1, 2, 3, 7, 19]) {
+            final buffer = SynchronizedOutputHoldBuffer();
+            final emitted = StringBuffer();
+            for (var i = 0; i < full.length; i += chunkSize) {
+              final end = (i + chunkSize < full.length)
+                  ? i + chunkSize
+                  : full.length;
+              emitted.write(buffer.add(full.substring(i, end)));
+            }
+            final expected = splitSynchronizedOutputHold(full);
+            expect(
+              emitted.toString(),
+              expected.apply,
+              reason: 'apply mismatch for chunkSize=$chunkSize',
+            );
+            expect(
+              buffer.takeAll(),
+              expected.hold,
+              reason: 'hold mismatch for chunkSize=$chunkSize',
+            );
+            expect(buffer.isEmpty, isTrue);
+          }
+        }
+      });
+
+      test('flushes held data when incremental adds exceed the size cap', () {
+        final buffer = SynchronizedOutputHoldBuffer();
+        expect(buffer.add('lead$_begin'), 'lead');
+        expect(buffer.isNotEmpty, isTrue);
+
+        final chunk = 'x' * 4096;
+        final applied = StringBuffer();
+        while (buffer.isNotEmpty) {
+          applied.write(buffer.add(chunk));
+        }
+
+        expect(applied.length, greaterThan(maxSynchronizedOutputHoldChars));
+        expect(applied.toString(), startsWith(_begin));
+        // After cap overflow, subsequent plain text passes straight through.
+        expect(buffer.add('after'), 'after');
+        expect(buffer.isEmpty, isTrue);
+      });
+
+      test('clear discards held text and resets open mode state', () {
+        final buffer = SynchronizedOutputHoldBuffer();
+        expect(buffer.add('a${_begin}body'), 'a');
+        expect(buffer.isNotEmpty, isTrue);
+        buffer.clear();
+        expect(buffer.isEmpty, isTrue);
+        expect(buffer.add('plain'), 'plain');
+      });
+    });
+
     group('session runtime synchronized output', () {
       late MockSshClient client;
       late MockSessionWithChannel shell;

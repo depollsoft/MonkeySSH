@@ -359,5 +359,76 @@ void registerAcpSubagentPresentationTests() {
       expect(inner.id, isNot(owner.id));
       expect(acpSubagentEntryTarget(entries, 'missing'), isNull);
     });
+
+    test('trimmed subagents keep their names in orphans, switcher, messages '
+        'and session links', () {
+      final builder =
+          AcpTimelineBuilder(limits: const AcpTimelineLimits(maxEntries: 3))
+            ..apply(
+              AcpActivityUpdate({
+                'sessionUpdate': 'subagent_update',
+                'sessionId': 'trimmed',
+                'title': 'Audit auth',
+                'description': 'Explore',
+              }),
+            )
+            ..apply(
+              AcpSessionUpdate.fromJson({
+                'sessionUpdate': 'agent_message_chunk',
+                'messageId': 'child-msg',
+                'content': {'type': 'text', 'text': 'Checked routes'},
+              }),
+              childSessionId: 'trimmed',
+            )
+            ..apply(
+              AcpActivityUpdate({
+                'sessionUpdate': 'session_message',
+                'messageId': 'handoff',
+                'senderSessionId': 'root',
+                'recipientSessionId': 'trimmed',
+                'content': [
+                  {'type': 'text', 'text': 'Check auth'},
+                ],
+              }),
+            )
+            ..apply(
+              AcpToolCallUpdate.fromJson({
+                'sessionUpdate': 'tool_call',
+                'toolCallId': 'wait',
+                'title': 'Wait',
+                'status': 'completed',
+                'content': [
+                  {'type': 'session', 'sessionId': 'trimmed'},
+                ],
+              }),
+            );
+      // Launch record was evicted; state.childStates has only a state-only
+      // entry without title/description.
+      final state = _session(
+        builder.snapshot(),
+        children: {'trimmed': _live('idle', canCancel: false)},
+      );
+      final mapped = mapAcpSessionTimeline(state);
+      final orphan = mapped.whereType<p.AcpSubagentTranscriptEntry>().single;
+      expect(orphan.title, 'Audit auth');
+      expect((orphan.owner! as p.AcpStatusEntry).detail, 'Idle · Explore');
+      final message = mapped.whereType<p.AcpStatusEntry>().single;
+      expect(message.message, 'Main agent → Audit auth');
+      final tool = mapped.whereType<p.AcpToolCallEntry>().single.toolCall;
+      expect(tool.sessionLinks.single.title, 'Audit auth');
+      expect(tool.sessionLinks.single.role, 'Explore');
+
+      // When every child entry is trimmed too, acpSessionSubagents still uses
+      // the remembered label from timeline.childLabels.
+      final emptyEntriesState = _session(
+        AcpTimeline(childLabels: builder.snapshot().childLabels),
+        children: {'trimmed': _live('idle', canCancel: false)},
+      );
+      final retained = acpSessionSubagents(
+        emptyEntriesState,
+        mapAcpSessionTimeline(emptyEntriesState),
+      );
+      expect(retained.single.title, 'Audit auth');
+    });
   });
 }

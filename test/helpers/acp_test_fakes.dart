@@ -5,6 +5,7 @@ import 'package:monkeyssh/domain/models/acp_writer_lease.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
+import 'package:monkeyssh/domain/services/acp_history_load_worker.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
@@ -298,6 +299,9 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
   /// Optional prompt delivery resolver forwarded to [AcpBridgeSession].
   final AcpInputDelivery Function(String sessionId)? promptDelivery;
 
+  /// Optional history-load worker starter forwarded to [AcpBridgeSession].
+  AcpHistoryLoadStarter? beginHistoryLoad;
+
   /// Whether [listBridges] emits entries for [availableBridges].
   final bool listAvailableBridges;
 
@@ -433,6 +437,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
       transportStates: states.stream,
       transportErrors: errors.stream,
       promptDelivery: promptDelivery,
+      beginHistoryLoad: beginHistoryLoad,
       onClose: () async {
         final gate = closeGates[bridgeId];
         if (gate != null) await gate.future;

@@ -604,6 +604,49 @@ void registerMonkeyTerminalViewResizeTests() {
       expect(resizeEvents, hasLength(initialCount + 1));
     });
 
+    testWidgets(
+      'rapid continuous viewport resizes coalesce onto a trailing resize',
+      (tester) async {
+        final terminal = Terminal();
+        final resizeEvents =
+            <({int width, int height, int pixelWidth, int pixelHeight})>[];
+        terminal.onResize = (width, height, pixelWidth, pixelHeight) {
+          resizeEvents.add((
+            width: width,
+            height: height,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+          ));
+        };
+
+        await tester.pumpWidget(
+          buildTerminal(terminal: terminal, size: const Size(320, 240)),
+        );
+        resizeEvents.clear();
+
+        // First post-mount resize applies immediately (leading edge).
+        await tester.pumpWidget(
+          buildTerminal(terminal: terminal, size: const Size(360, 240)),
+        );
+        expect(resizeEvents, hasLength(1));
+        expect(resizeEvents.single.pixelWidth, 360);
+
+        // Subsequent rapid drag frames within the throttle window coalesce.
+        for (final width in [400.0, 440.0, 480.0, 520.0]) {
+          await tester.pump(const Duration(milliseconds: 16));
+          await tester.pumpWidget(
+            buildTerminal(terminal: terminal, size: Size(width, 240)),
+          );
+        }
+        expect(resizeEvents, hasLength(1));
+
+        // Trailing edge flushes the final viewport dimensions once.
+        await tester.pump(terminalViewportResizeThrottleDuration);
+        expect(resizeEvents, hasLength(2));
+        expect(resizeEvents.last.pixelWidth, 520);
+      },
+    );
+
     testWidgets('emits focus reports when focus reporting mode is enabled', (
       tester,
     ) async {

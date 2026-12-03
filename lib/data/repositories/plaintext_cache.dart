@@ -7,6 +7,7 @@ class PlaintextCache {
 
   final SecretEncryptionService _encryption;
   final _entries = <String, String>{};
+  final _inFlight = <String, Future<String?>>{};
 
   /// Changes whenever plaintext is cleared.
   int get generation => _generation;
@@ -19,10 +20,14 @@ class PlaintextCache {
   void clear() {
     _generation++;
     _entries.clear();
+    _inFlight.clear();
   }
 
   /// Removes a stored ciphertext, if present.
-  void remove(String? ciphertext) => _entries.remove(ciphertext);
+  void remove(String? ciphertext) {
+    _entries.remove(ciphertext);
+    _inFlight.remove(ciphertext);
+  }
 
   /// Looks up plaintext and marks a cache hit as most recently used.
   String? lookup(String ciphertext) {
@@ -34,9 +39,30 @@ class PlaintextCache {
   }
 
   /// Decrypts a value, retaining it only while the operation is still current.
-  Future<String?> decrypt(String ciphertext, int generation) async {
+  ///
+  /// Concurrent reads of the same ciphertext in the current generation share a
+  /// single in-flight decryption.
+  Future<String?> decrypt(String ciphertext, int generation) {
     final hit = lookup(ciphertext);
-    if (hit != null) return hit;
+    if (hit != null) return Future<String?>.value(hit);
+    if (generation != _generation) {
+      return _encryption.decryptNullable(ciphertext);
+    }
+    final existing = _inFlight[ciphertext];
+    if (existing != null) {
+      return existing;
+    }
+    late final Future<String?> future;
+    future = _decryptAndRemember(ciphertext, generation).whenComplete(() {
+      if (identical(_inFlight[ciphertext], future)) {
+        _inFlight.remove(ciphertext);
+      }
+    });
+    _inFlight[ciphertext] = future;
+    return future;
+  }
+
+  Future<String?> _decryptAndRemember(String ciphertext, int generation) async {
     final plaintext = await _encryption.decryptNullable(ciphertext);
     remember(ciphertext, plaintext, generation);
     return plaintext;

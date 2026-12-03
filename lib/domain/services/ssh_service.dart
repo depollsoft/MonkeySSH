@@ -174,6 +174,206 @@ splitSynchronizedOutputHold(
   );
 }
 
+/// Incremental O(N) buffer for withholding unfinished synchronized-output
+/// transactions (DEC 2026 / MonkeyMux 9002) across arbitrary stream slices.
+///
+/// Unlike concatenating `hold + slice` on every chunk (which is O(N²) when a
+/// large frame streams in many small slices), this keeps the held body in a
+/// [StringBuffer] and only scans `(trailingIncompletePrefix + slice)`.
+class SynchronizedOutputHoldBuffer {
+  final _held = StringBuffer();
+  String _trailingPrefix = '';
+  bool _synchronizedOpen = false;
+  bool _monkeyMuxOpen = false;
+
+  /// Whether any bytes are currently withheld.
+  bool get isNotEmpty => _held.isNotEmpty || _trailingPrefix.isNotEmpty;
+
+  /// Whether no bytes are currently withheld.
+  bool get isEmpty => !isNotEmpty;
+
+  /// Total withheld characters (body + trailing incomplete escape prefix).
+  int get length => _held.length + _trailingPrefix.length;
+
+  /// Clears all withheld bytes and resets open mode state.
+  void clear() {
+    _held.clear();
+    _trailingPrefix = '';
+    _synchronizedOpen = false;
+    _monkeyMuxOpen = false;
+  }
+
+  /// Drains and returns all withheld bytes, resetting the buffer to empty.
+  String takeAll() {
+    if (isEmpty) return '';
+    if (_trailingPrefix.isNotEmpty) {
+      _held.write(_trailingPrefix);
+      _trailingPrefix = '';
+    }
+    final text = _held.toString();
+    _held.clear();
+    _synchronizedOpen = false;
+    _monkeyMuxOpen = false;
+    return text;
+  }
+
+  /// Feeds [slice] and returns any complete prefix that is safe to parse now.
+  /// Any unfinished transaction (or trailing incomplete begin-marker prefix)
+  /// remains buffered until closed, capped at [maxSynchronizedOutputHoldChars],
+  /// or drained via [takeAll].
+  String add(String slice) {
+    if (slice.isEmpty) return '';
+    final wasHolding = isNotEmpty;
+    if (!wasHolding) {
+      final split = splitSynchronizedOutputHold(slice);
+      if (split.hold.isEmpty) {
+        return split.apply;
+      }
+      _storeHold(split.hold, split.resume);
+      return split.apply;
+    }
+
+    final scanInput = _trailingPrefix.isEmpty ? slice : _trailingPrefix + slice;
+    _trailingPrefix = '';
+
+    var synchronizedOpen = _synchronizedOpen;
+    var monkeyMuxOpen = _monkeyMuxOpen;
+    // When holding, every byte before the current scan belongs to the hold
+    // (either an open transaction or a trailing incomplete begin marker that
+    // started in `_trailingPrefix`). Track where a new hold begins inside
+    // `scanInput`: `-1` means the transaction closed and nothing in `scanInput`
+    // is currently held.
+    var holdFrom = 0;
+    var index = 0;
+    var incompleteStart = -1;
+
+    while (index < scanInput.length) {
+      final escape = scanInput.indexOf('\x1b', index);
+      if (escape < 0) {
+        break;
+      }
+      final sequence = _parsePrivateModeSequence(scanInput, escape);
+      if (sequence == null) {
+        // If we were only holding a partial begin-marker prefix (neither mode
+        // open) and it turned out NOT to open a transaction, release it now.
+        if (!synchronizedOpen && !monkeyMuxOpen && holdFrom == 0) {
+          holdFrom = -1;
+        }
+        index = escape + 1;
+        continue;
+      }
+      if (sequence.end < 0) {
+        incompleteStart = escape;
+        if (holdFrom < 0 && sequence.couldOpenTransaction) {
+          holdFrom = escape;
+        } else if (!synchronizedOpen &&
+            !monkeyMuxOpen &&
+            holdFrom == 0 &&
+            !sequence.couldOpenTransaction) {
+          holdFrom = -1;
+        }
+        break;
+      }
+      if (sequence.enabled != null) {
+        for (final mode in sequence.modes) {
+          if (mode == _synchronizedOutputMode) {
+            synchronizedOpen = sequence.enabled!;
+          } else if (mode == _monkeyMuxSynchronizedOutputMode) {
+            monkeyMuxOpen = sequence.enabled!;
+          }
+        }
+        final open = synchronizedOpen || monkeyMuxOpen;
+        if (open && holdFrom < 0) {
+          holdFrom = escape;
+        } else if (!open) {
+          holdFrom = -1;
+        }
+      } else if (!synchronizedOpen && !monkeyMuxOpen && holdFrom == 0) {
+        holdFrom = -1;
+      }
+      index = sequence.end;
+    }
+
+    // If neither mode was open and there was no ESC in `scanInput` at all,
+    // a previously held partial prefix cannot have been a begin marker.
+    if (!synchronizedOpen &&
+        !monkeyMuxOpen &&
+        holdFrom == 0 &&
+        incompleteStart < 0) {
+      holdFrom = -1;
+    }
+
+    if (holdFrom < 0) {
+      // Hold closed completely: emit `_held` + entire `scanInput`.
+      final apply = _held.isEmpty ? scanInput : '$_held$scanInput';
+      _held.clear();
+      _synchronizedOpen = false;
+      _monkeyMuxOpen = false;
+      return apply;
+    }
+
+    if (holdFrom == 0) {
+      // Still holding from the previous buffer; check size cap.
+      final totalHeld = _held.length + scanInput.length;
+      if (totalHeld > maxSynchronizedOutputHoldChars) {
+        final apply = '$_held$scanInput';
+        clear();
+        return apply;
+      }
+      if (incompleteStart >= 0) {
+        if (incompleteStart > 0) {
+          _held.write(scanInput.substring(0, incompleteStart));
+        }
+        _trailingPrefix = scanInput.substring(incompleteStart);
+      } else {
+        _held.write(scanInput);
+      }
+      _synchronizedOpen = synchronizedOpen;
+      _monkeyMuxOpen = monkeyMuxOpen;
+      return '';
+    }
+
+    // The previous hold closed earlier in `scanInput`, and a NEW hold opened
+    // at `holdFrom`.
+    final newHoldLength = scanInput.length - holdFrom;
+    if (newHoldLength > maxSynchronizedOutputHoldChars) {
+      final apply = _held.isEmpty ? scanInput : '$_held$scanInput';
+      clear();
+      return apply;
+    }
+    final prefix = scanInput.substring(0, holdFrom);
+    final apply = _held.isEmpty ? prefix : '$_held$prefix';
+    _held.clear();
+    if (incompleteStart >= holdFrom) {
+      if (incompleteStart > holdFrom) {
+        _held.write(scanInput.substring(holdFrom, incompleteStart));
+      }
+      _trailingPrefix = scanInput.substring(incompleteStart);
+    } else {
+      _held.write(scanInput.substring(holdFrom));
+    }
+    _synchronizedOpen = synchronizedOpen;
+    _monkeyMuxOpen = monkeyMuxOpen;
+    return apply;
+  }
+
+  void _storeHold(String hold, SynchronizedOutputScanState? resume) {
+    _held.clear();
+    _trailingPrefix = '';
+    final resumeIndex = resume?.index ?? hold.length;
+    if (resumeIndex < hold.length) {
+      if (resumeIndex > 0) {
+        _held.write(hold.substring(0, resumeIndex));
+      }
+      _trailingPrefix = hold.substring(resumeIndex);
+    } else {
+      _held.write(hold);
+    }
+    _synchronizedOpen = resume?.synchronizedOpen ?? false;
+    _monkeyMuxOpen = resume?.monkeyMuxOpen ?? false;
+  }
+}
+
 /// Where [splitSynchronizedOutputHold] stopped scanning its returned hold:
 /// the offset into the hold to resume at and the modes open at that point.
 typedef SynchronizedOutputScanState = ({
@@ -1125,18 +1325,37 @@ class SshConnectionResult {
   Future<void> closeAll() => _closeSshClients(client, dependentClients);
 }
 
+/// Maximum time to wait for graceful `SSHClient.close()` before forcing socket
+/// destruction so a half-open or dead peer cannot hang session teardown.
+const _sshClientCloseTimeout = Duration(seconds: 1);
+
 Future<void> _closeSshClients(
   SSHClient? client,
   List<SSHClient> dependentClients,
 ) async {
   Future<void> closeClient(SSHClient client) async {
     try {
-      await client.close();
+      final closing = client.close();
+      await closing.timeout(
+        _sshClientCloseTimeout,
+        onTimeout: () {
+          // Consume any late error on the abandoned close future, then tear
+          // down the socket immediately so teardown never hangs on a dead peer.
+          closing.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+          SSHClient.destroySocket(client);
+        },
+      );
     } on SSHStateError catch (error, stackTrace) {
       if (!isExpectedSshChannelTeardownError(error, stackTrace)) rethrow;
       DiagnosticsLogService.instance.debug(
         'ssh.session',
         'client_already_disconnected',
+        fields: {'errorType': error.runtimeType},
+      );
+    } on SocketException catch (error) {
+      DiagnosticsLogService.instance.debug(
+        'ssh.session',
+        'client_close_socket_error',
         fields: {'errorType': error.runtimeType},
       );
     }
@@ -2144,8 +2363,36 @@ class SshService {
       authGate = gate;
       final authHandlers = _buildInteractiveAuthHandlers(config, gate);
 
-      final identities =
-          parsedIdentities ?? await guard(_parseIdentities(config));
+      final identitiesFuture = parsedIdentities != null
+          ? Future<List<SSHKeyPair>?>.value(parsedIdentities)
+          : _parseIdentities(config);
+      // Observe errors on the in-flight identity parse so a cancellation or
+      // socket failure before authentication does not leak an unhandled error.
+      unawaited(
+        identitiesFuture.then<void>(
+          (_) {},
+          onError: (Object _, StackTrace _) {},
+        ),
+      );
+      final knownHosts = knownHostsRepository!;
+      final trustedHostFuture = knownHosts.getByHost(
+        config.hostname,
+        config.port,
+      );
+      unawaited(
+        trustedHostFuture.then<void>(
+          (_) {},
+          onError: (Object _, StackTrace _) {},
+        ),
+      );
+      // An explicitly selected single key must be verified before opening any
+      // network socket so a missing/incorrect passphrase fails locally. It
+      // still overlaps with the known-hosts database lookup above.
+      if (parsedIdentities == null &&
+          config.privateKey != null &&
+          (config.identityKeys?.isEmpty ?? true)) {
+        await guard(identitiesFuture);
+      }
       cancellationToken?.throwIfCancelled();
 
       /// A [timeout] shorter than the connection timeout also bounds opening
@@ -2246,6 +2493,7 @@ class SshService {
         SSHHostkeyVerifyHandler verify,
       ) async {
         unownedSocket = socket;
+        final identities = await guard(identitiesFuture);
         report(
           SshConnectionState.authenticating,
           isJumpHost ? 'Authenticating with jump host…' : 'Authenticating…',
@@ -2361,16 +2609,17 @@ class SshService {
       final jumpHost = config.jumpHost;
       if (jumpHost != null) {
         report(SshConnectionState.connecting, 'Connecting to jump host…');
+        final sharesJumpIdentities =
+            identical(jumpHost.identityKeys, config.identityKeys) &&
+            jumpHost.privateKey == config.privateKey &&
+            jumpHost.passphrase == config.passphrase;
         final jumpResult = await _connect(
           jumpHost,
           onProgress: onProgress,
           isJumpHost: true,
           cancellationToken: cancellationToken,
-          parsedIdentities:
-              identical(jumpHost.identityKeys, config.identityKeys) &&
-                  jumpHost.privateKey == config.privateKey &&
-                  jumpHost.passphrase == config.passphrase
-              ? identities
+          parsedIdentities: sharesJumpIdentities
+              ? await guard(identitiesFuture)
               : null,
         );
         if (!jumpResult.success || jumpResult.client == null) {
@@ -2388,10 +2637,7 @@ class SshService {
         jumpClient = jumpResult.client;
       }
 
-      final knownHosts = knownHostsRepository!;
-      final trustedHost = await guard(
-        knownHosts.getByHost(config.hostname, config.port),
-      );
+      final trustedHost = await guard(trustedHostFuture);
 
       PendingHostTrustUpdate? pendingHostTrustUpdate;
       if (trustedHost == null) {
@@ -3059,6 +3305,7 @@ class SshService {
     onUserInfoRequest: onUserInfoRequest,
     identities: identities,
     keepAliveInterval: keepAliveInterval,
+    pipelineChannelRequests: true,
   );
 
   /// Connects a TCP socket with OS-level keepalive enabled so the connection
@@ -3110,7 +3357,27 @@ class SshService {
         ..setRawOption(RawSocketOption.fromInt(ipprotoTcp, 5, keepAliveSeconds))
         // TCP_KEEPCNT
         ..setRawOption(RawSocketOption.fromInt(ipprotoTcp, 6, 3));
+    } else if (Platform.isWindows) {
+      socket
+        // SOL_SOCKET / SO_KEEPALIVE
+        ..setRawOption(RawSocketOption.fromBool(0xFFFF, 0x0008, true))
+        // TCP_KEEPIDLE (Windows 10 1709+)
+        ..setRawOption(RawSocketOption.fromInt(ipprotoTcp, 3, keepAliveSeconds))
+        // TCP_KEEPINTVL
+        ..setRawOption(
+          RawSocketOption.fromInt(ipprotoTcp, 17, keepAliveSeconds),
+        )
+        // TCP_KEEPCNT
+        ..setRawOption(RawSocketOption.fromInt(ipprotoTcp, 16, 3));
     }
+  }
+}
+
+void _enableTcpNoDelayBestEffort(Socket socket) {
+  try {
+    socket.setOption(SocketOption.tcpNoDelay, true);
+  } on SocketException {
+    // Ignore on platforms/sockets that do not support TCP_NODELAY.
   }
 }
 
@@ -3174,10 +3441,25 @@ Future<void> relayPortForward(
   void Function(SSHForwardChannel)? destroyChannel,
   Duration closeGrace = _forwardRelayCloseGrace,
 }) async {
+  _enableTcpNoDelayBestEffort(socket);
   SSHForwardChannel? forward;
-  StreamIterator<Uint8List>? incoming;
   StreamIterator<Uint8List>? outgoing;
-  Future<void>? socketFlush;
+  // ignore: cancel_subscriptions, cancelled in stopDownstream() / onCancel.
+  StreamSubscription<Uint8List>? incomingSubscription;
+  StreamController<Uint8List>? downstreamController;
+  Future<void>? socketAddStream;
+  void stopDownstream() {
+    final subscription = incomingSubscription;
+    incomingSubscription = null;
+    if (subscription != null) {
+      unawaited(subscription.cancel().catchError((Object _) {}));
+    }
+    final controller = downstreamController;
+    if (controller != null && !controller.isClosed) {
+      unawaited(controller.close().catchError((Object _) {}));
+    }
+  }
+
   var finished = false;
   var graceful = false;
   var stopRequested = false;
@@ -3291,14 +3573,43 @@ Future<void> relayPortForward(
       graceful = !stopRequested;
       return;
     }
-    incoming = StreamIterator(channel.stream);
-    final response = incoming;
     final forwardToSocket = () async {
-      while (await response.moveNext()) {
-        if (finished || socketClosed) return;
-        socket.add(response.current);
-        await (socketFlush = socket.flush());
+      final controller = StreamController<Uint8List>();
+      downstreamController = controller;
+      controller
+        ..onListen = () {
+          incomingSubscription = channel.stream.listen(
+            controller.add,
+            onError: controller.addError,
+            onDone: () {
+              incomingSubscription = null;
+              if (!controller.isClosed) {
+                unawaited(controller.close().catchError((Object _) {}));
+              }
+            },
+          );
+        }
+        ..onPause = () {
+          incomingSubscription?.pause();
+        }
+        ..onResume = () {
+          incomingSubscription?.resume();
+        }
+        ..onCancel = () {
+          final subscription = incomingSubscription;
+          incomingSubscription = null;
+          return subscription?.cancel();
+        };
+      final adding = socket.addStream(controller.stream);
+      socketAddStream = adding;
+      try {
+        await adding;
+      } finally {
+        if (identical(socketAddStream, adding)) {
+          socketAddStream = null;
+        }
       }
+      if (finished || socketClosed) return;
       closingSocket = true;
       await socket.close();
     }();
@@ -3312,24 +3623,26 @@ Future<void> relayPortForward(
     graceful = !stopRequested;
   } finally {
     finished = true;
+    stopDownstream();
     if (!graceful) {
-      // Destroy first: a pending flush or close waits on a client that may
+      // Destroy first: a pending addStream or close waits on a client that may
       // never read again. The pumps' pending futures are already observed.
       socket.destroy();
       if (forward != null) destroy(forward!);
     }
     // Waits for [future] unless the grace expires or the tunnel stops.
     Future<bool> settled(Future<void> future) => Future.any<bool>([
-      future.then((_) => true),
+      future.then((_) => true, onError: (Object _, StackTrace _) => false),
       if (stopped != null) stopped.then((_) => false),
     ]).timeout(closeGrace, onTimeout: () => false);
     try {
       try {
         if (graceful) {
-          // A remote close can win while the response is still flushing.
-          // Wait for that flush before closing the write side.
-          final flush = socketFlush;
-          if (flush != null && !await settled(flush)) {
+          // A remote close can win while addStream is still draining to the
+          // socket. Wait for addStream to settle before closing the write side;
+          // if the client stopped reading, destroy it instead of hanging.
+          final adding = socketAddStream;
+          if (adding != null && !await settled(adding)) {
             socket.destroy();
           } else if (!closingSocket) {
             closingSocket = true;
@@ -3337,10 +3650,9 @@ Future<void> relayPortForward(
           }
         }
       } finally {
-        await Future.wait([
-          if (incoming != null) incoming.cancel(),
-          if (outgoing != null) outgoing.cancel(),
-        ]);
+        if (outgoing != null) {
+          await outgoing.cancel();
+        }
       }
     } on SocketException {
       socket.destroy();
@@ -6027,16 +6339,37 @@ class SshSession {
           execute(command),
           _automaticPortDiscoveryTimeout,
         );
+        var finished = false;
         try {
           execSession.stderr.drain<void>().ignore();
-          return await _readAutomaticPortDiscoveryOutput(
+          final result = await _readAutomaticPortDiscoveryOutput(
             execSession.stdout
                 .cast<List<int>>()
-                .transform(utf8.decoder)
+                .transform(const Utf8Decoder(allowMalformed: true))
                 .timeout(_automaticPortDiscoveryTimeout),
           );
+          finished = true;
+          return result;
         } finally {
-          execSession.close();
+          if (finished) {
+            execSession.close();
+          } else {
+            unawaited(
+              closeAbandonedSshExec(
+                execSession,
+                grace: Duration.zero,
+              ).then<void>(
+                (_) {},
+                onError: (Object _, StackTrace _) {
+                  try {
+                    execSession.close();
+                  } on Object {
+                    // Best-effort teardown on synthetic mocks or closed peers.
+                  }
+                },
+              ),
+            );
+          }
         }
       }, priority: SshExecPriority.low);
     }
@@ -6264,18 +6597,36 @@ while($true){
   }
 
   /// Start an SFTP session, sharing the same future while an open is pending.
+  /// Probes whether the underlying SSH transport responds within [timeout].
+  ///
+  /// App Review demo sessions are always considered alive. On a real session,
+  /// timing out with no inbound traffic tears down the transport so disconnect
+  /// handling engages promptly.
+  Future<bool> checkLiveness({
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    if (_isClosing || client.isClosed) return false;
+    if (isAppReviewDemoSession(this)) return true;
+    return client.checkLiveness(timeout: timeout);
+  }
+
+  /// Returns a shared SFTP client for this session, reopening it if needed.
   Future<SftpClient> sftp() {
     if (_isClosing) {
       return Future<SftpClient>.error(SSHStateError('SSH session is closing'));
     }
     final cachedSftp = _sftpClient;
     if (cachedSftp != null) {
-      DiagnosticsLogService.instance.debug(
-        'ssh.sftp',
-        'reuse_client',
-        fields: {'connectionId': connectionId, 'hostId': hostId},
-      );
-      return Future.value(cachedSftp);
+      if (cachedSftp.isClosed) {
+        _sftpClient = null;
+      } else {
+        DiagnosticsLogService.instance.debug(
+          'ssh.sftp',
+          'reuse_client',
+          fields: {'connectionId': connectionId, 'hostId': hostId},
+        );
+        return Future.value(cachedSftp);
+      }
     }
 
     final inFlight = _sftpClientFuture;
@@ -6962,7 +7313,11 @@ while($true){
   }) async {
     Socket? socket;
     try {
-      final connecting = Socket.connect(localHost, localPort);
+      final connecting = Socket.connect(
+        localHost,
+        localPort,
+        timeout: portForwardStartTimeout,
+      );
       socket = await Future.any<Socket?>([
         connecting,
         tunnel.stopped.future.then((_) => null),
@@ -7554,6 +7909,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       {};
   final Set<int> _automaticForwardHeldHostIds = {};
   Timer? _previewStateRefreshTimer;
+  Future<void>? _resumeLivenessProbeFuture;
   final _backgroundStatusSyncQueue = SerialTaskQueue();
 
   @override
@@ -9013,6 +9369,77 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     int connectionId, {
     required String message,
   }) => _disconnect(connectionId, message: message);
+
+  /// Probes every currently connected SSH session after returning to the
+  /// foreground and disconnects any session whose transport no longer answers
+  /// within [timeout].
+  ///
+  /// Concurrent resume triggers share the in-flight probe pass so rapid
+  /// lifecycle transitions do not flood servers with duplicate keepalives.
+  Future<void> probeActiveSessionsOnResume({
+    Duration timeout = const Duration(seconds: 5),
+  }) {
+    final inFlight = _resumeLivenessProbeFuture;
+    if (inFlight != null) {
+      return inFlight;
+    }
+    late final Future<void> probe;
+    probe = _probeActiveSessionsOnResume(timeout: timeout).whenComplete(() {
+      if (identical(_resumeLivenessProbeFuture, probe)) {
+        _resumeLivenessProbeFuture = null;
+      }
+    });
+    _resumeLivenessProbeFuture = probe;
+    return probe;
+  }
+
+  Future<void> _probeActiveSessionsOnResume({required Duration timeout}) async {
+    if (!ref.mounted) return;
+    final targets = <SshSession>[];
+    for (final entry in state.entries) {
+      if (entry.value != SshConnectionState.connected) continue;
+      final session = _sshService.getSession(entry.key);
+      if (session == null ||
+          session._isClosing ||
+          isAppReviewDemoSession(session)) {
+        continue;
+      }
+      targets.add(session);
+    }
+    if (targets.isEmpty) return;
+
+    DiagnosticsLogService.instance.debug(
+      'ssh.active',
+      'resume_liveness_probe_start',
+      fields: {
+        'sessionCount': targets.length,
+        'timeoutMs': timeout.inMilliseconds,
+      },
+    );
+
+    await Future.wait(
+      targets.map((session) async {
+        final alive = await session.checkLiveness(timeout: timeout);
+        if (!alive &&
+            ref.mounted &&
+            state[session.connectionId] == SshConnectionState.connected &&
+            identical(_sshService.getSession(session.connectionId), session)) {
+          DiagnosticsLogService.instance.warning(
+            'ssh.active',
+            'resume_liveness_probe_failed',
+            fields: {
+              'connectionId': session.connectionId,
+              'hostId': session.hostId,
+            },
+          );
+          await handleUnexpectedDisconnect(
+            session.connectionId,
+            message: 'Connection became unresponsive. Reconnect to continue.',
+          );
+        }
+      }),
+    );
+  }
 
   /// Update the session-specific terminal theme for an active connection.
   void updateSessionTheme(

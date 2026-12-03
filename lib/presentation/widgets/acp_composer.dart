@@ -11,14 +11,17 @@ import 'package:xterm/xterm.dart';
 import '../../app/theme.dart';
 import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_updates.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/services/diagnostics_log_service.dart';
 import '../controllers/acp_composer_controller.dart';
 import '../controllers/system_keyboard_visibility_controller.dart';
 import 'acp_attachment_strip.dart';
+import 'acp_chat_typography.dart';
 import 'acp_message_thread.dart' show kAcpMessageThreadPadding;
 import 'acp_restored_draft_banner.dart';
 import 'acp_slash_command_picker.dart';
 import 'acp_turn_recovery_banner.dart';
+import 'keyboard_toolbar.dart' show KeyboardToolbarController;
 import 'terminal_menu_style.dart';
 
 /// Opens an attachment picker and returns the selected candidates.
@@ -62,9 +65,48 @@ class AcpComposerAttachmentActions {
       pickRemoteFiles != null;
 }
 
-/// Controls the native composer focus from the persistent terminal shell.
+/// An interactive inline terminal inside a native chat that can receive input
+/// from the terminal shell's persistent extra-keys toolbar while focused.
+abstract interface class AcpInlineTerminalInputTarget {
+  /// Whether this inline terminal currently owns focus.
+  bool get hasFocus;
+
+  /// Backing xterm terminal so embedded extra-keys menus (Ctrl chords,
+  /// function keys, Shift+Tab) write directly to the focused inline terminal.
+  Terminal? get terminal;
+
+  /// Focus node owned by this inline terminal.
+  FocusNode get focusNode;
+
+  /// Shows the soft keyboard for this terminal.
+  void showKeyboard();
+
+  /// Unfocuses this terminal and hides the soft keyboard.
+  void dismissKeyboard();
+
+  /// Sends typed or snippet text to this terminal.
+  void insertText(String text);
+
+  /// Pastes clipboard text into this terminal.
+  void pasteText(String text);
+
+  /// Sends one special toolbar key (arrows, Tab, Esc, Enter, etc.).
+  void sendSpecialKey(TerminalKey key);
+
+  /// Clears transient mobile IME state after an external toolbar key writes
+  /// directly to [terminal].
+  void onExternalToolbarKeyPressed();
+}
+
+/// Controls the native composer (and any focused inline miniature terminal)
+/// from the persistent terminal shell.
 class AcpComposerFocusController {
   _AcpComposerState? _state;
+  AcpInlineTerminalInputTarget? _inlineTerminal;
+
+  /// Optional extra-keys toolbar controller owned by the embedding terminal
+  /// shell, so inline miniature terminals can read Ctrl/Alt/Shift modifiers.
+  KeyboardToolbarController? keyboardToolbarController;
 
   /// Reports whether the shell's on-screen Ctrl modifier is armed.
   ///
@@ -77,12 +119,45 @@ class AcpComposerFocusController {
   /// The toolbar consumes it itself after its own Enter key.
   VoidCallback? consumeSendModifier;
 
-  /// Called after the composer gains or loses focus, so an owner that shows
-  /// keyboard state (the terminal shell's keyboard button) can rebuild.
+  /// Called after the composer or an inline terminal gains or loses focus, so
+  /// an owner that shows keyboard state (the terminal shell's keyboard button)
+  /// can rebuild.
   VoidCallback? onFocusChanged;
 
-  /// Whether the composer currently owns text focus.
-  bool get hasFocus => _state?._focusNode.hasFocus ?? false;
+  AcpInlineTerminalInputTarget? get _focusedInlineTerminal {
+    final target = _inlineTerminal;
+    return target != null && target.hasFocus ? target : null;
+  }
+
+  /// Whether an inline miniature terminal currently owns focus.
+  bool get hasInlineTerminalFocus => _focusedInlineTerminal != null;
+
+  /// Backing [Terminal] of the currently focused inline terminal, or `null`
+  /// when no inline terminal has focus.
+  Terminal? get activeInlineTerminal => _focusedInlineTerminal?.terminal;
+
+  /// [FocusNode] of the currently focused inline terminal, or `null` when no
+  /// inline terminal has focus.
+  FocusNode? get activeInlineTerminalFocusNode =>
+      _focusedInlineTerminal?.focusNode;
+
+  /// Registers [target] as the active inline terminal when it gains focus.
+  void attachInlineTerminal(AcpInlineTerminalInputTarget target) {
+    if (identical(_inlineTerminal, target)) return;
+    _inlineTerminal = target;
+    onFocusChanged?.call();
+  }
+
+  /// Unregisters [target] when it loses focus or disposes.
+  void detachInlineTerminal(AcpInlineTerminalInputTarget target) {
+    if (!identical(_inlineTerminal, target)) return;
+    _inlineTerminal = null;
+    onFocusChanged?.call();
+  }
+
+  /// Whether the composer or an inline miniature terminal currently owns focus.
+  bool get hasFocus =>
+      hasInlineTerminalFocus || (_state?._focusNode.hasFocus ?? false);
 
   /// Whether a composer is built and attached to this controller.
   bool get isAttached => _state != null;
@@ -90,28 +165,63 @@ class AcpComposerFocusController {
   /// Focuses the composer and opens the platform keyboard.
   void requestFocus() => _state?._focusNode.requestFocus();
 
-  /// Focuses the composer and opens the platform keyboard, also when the
-  /// composer kept focus after the keyboard closed (Android's Back, for one),
-  /// where [requestFocus] alone changes nothing.
-  void showKeyboard() => _state?._showKeyboard();
+  /// Focuses the active input surface (a focused inline terminal or the
+  /// composer) and opens the platform keyboard, also when focus stayed after
+  /// the keyboard closed (Android's Back, for one).
+  void showKeyboard() {
+    if (_focusedInlineTerminal case final terminal?) {
+      terminal.showKeyboard();
+      return;
+    }
+    _state?._showKeyboard();
+  }
 
-  /// Dismisses the platform keyboard and takes focus from the composer,
-  /// which folds it down on a phone, without discarding the draft.
-  void dismissKeyboard() => _state?._focusNode.unfocus();
+  /// Dismisses the platform keyboard and takes focus from the active input
+  /// surface without discarding the draft.
+  void dismissKeyboard() {
+    if (_focusedInlineTerminal case final terminal?) {
+      terminal.dismissKeyboard();
+      return;
+    }
+    _state?._focusNode.unfocus();
+  }
 
-  /// Inserts typed/snippet text at the current composer selection.
-  void insertText(String text) => _state?._insertExternalText(text);
+  /// Inserts typed/snippet text into the focused inline terminal or composer.
+  void insertText(String text) {
+    if (_focusedInlineTerminal case final terminal?) {
+      terminal.insertText(text);
+      return;
+    }
+    _state?._insertExternalText(text);
+  }
 
-  /// Pastes clipboard text, collapsing large payloads into a removable chip.
-  void pasteText(String text) =>
-      _state?._insertExternalText(text, collapseLargePaste: true);
+  /// Pastes clipboard text into the focused inline terminal or composer.
+  void pasteText(String text) {
+    if (_focusedInlineTerminal case final terminal?) {
+      terminal.pasteText(text);
+      return;
+    }
+    _state?._insertExternalText(text, collapseLargePaste: true);
+  }
 
   /// Adds clipboard image bytes without opening a picker.
   void pasteImage(Uint8List bytes, {String mimeType = 'image/png'}) =>
       _state?._addPastedImage(bytes, mimeType: mimeType);
 
-  /// Applies one special toolbar key to the composer selection.
-  void sendSpecialKey(TerminalKey key) => _state?._handleExternalKey(key);
+  /// Applies one special toolbar key to the focused inline terminal or
+  /// composer.
+  void sendSpecialKey(TerminalKey key) {
+    if (_focusedInlineTerminal case final terminal?) {
+      terminal.sendSpecialKey(key);
+      return;
+    }
+    _state?._handleExternalKey(key);
+  }
+
+  /// Notifies the focused inline terminal that an external extra-keys toolbar
+  /// button wrote directly to its terminal, so its mobile IME buffer resets.
+  void notifyInlineTerminalKeyPressed() =>
+      _focusedInlineTerminal?.onExternalToolbarKeyPressed();
 
   /// Opens the composer's photo/media picker.
   Future<void> pickPhotos() async =>
@@ -470,7 +580,11 @@ class _AcpComposerState extends State<AcpComposer>
     final previous = _controller.text;
     final next = _text.text;
     final selection = _text.selection;
-    final insertion = _largePastedInsertion(previous, next);
+    final isShellDraft =
+        _controller.supportsShellCommands && next.startsWith('!');
+    final insertion = isShellDraft
+        ? null
+        : _largePastedInsertion(previous, next);
     // A paste that cannot become a chip (count or size limit) stays in the
     // field as ordinary text next to the error banner.
     if (insertion != null && _controller.addPastedText(insertion.text)) {
@@ -651,12 +765,6 @@ class _AcpComposerState extends State<AcpComposer>
     if (!_controller.isEditable || text.isEmpty) {
       return;
     }
-    if (collapseLargePaste &&
-        shouldCollapseAcpComposerPaste(text) &&
-        _controller.addPastedText(text)) {
-      _focusNode.requestFocus();
-      return;
-    }
     final selection = _text.selection;
     final start = selection.isValid
         ? selection.start.clamp(0, _text.text.length)
@@ -665,6 +773,15 @@ class _AcpComposerState extends State<AcpComposer>
         ? selection.end.clamp(start, _text.text.length)
         : start;
     final next = _text.text.replaceRange(start, end, text);
+    final isShellDraft =
+        _controller.supportsShellCommands && next.startsWith('!');
+    if (collapseLargePaste &&
+        !isShellDraft &&
+        shouldCollapseAcpComposerPaste(text) &&
+        _controller.addPastedText(text)) {
+      _focusNode.requestFocus();
+      return;
+    }
     _controller.setText(next, caret: start + text.length);
     _focusNode.requestFocus();
   }
@@ -812,12 +929,21 @@ class _AcpComposerState extends State<AcpComposer>
     ThemeData theme, {
     required bool singleLine,
     required EdgeInsets contentPadding,
+    required bool shellMode,
   }) {
     final scheme = theme.colorScheme;
-    final textStyle = theme.textTheme.bodyMedium?.copyWith(
+    final baseStyle = theme.textTheme.bodyMedium?.copyWith(
       fontSize: _composerFontSize,
       height: _composerLineHeight,
     );
+    final textStyle = shellMode
+        ? AcpChatTypography.monoStyleOf(context).copyWith(
+            fontSize: _composerFontSize - 1,
+            height:
+                (_composerFontSize * _composerLineHeight) /
+                (_composerFontSize - 1),
+          )
+        : baseStyle;
     return TextField(
       key: const ValueKey('acp-composer-field'),
       controller: _text,
@@ -830,8 +956,11 @@ class _AcpComposerState extends State<AcpComposer>
       maxLines: singleLine ? 1 : null,
       keyboardType: TextInputType.multiline,
       textInputAction: TextInputAction.newline,
-      textCapitalization: TextCapitalization.sentences,
+      textCapitalization: shellMode
+          ? TextCapitalization.none
+          : TextCapitalization.sentences,
       textAlignVertical: TextAlignVertical.top,
+      cursorColor: shellMode ? scheme.tertiary : null,
       contentInsertionConfiguration: ContentInsertionConfiguration(
         onContentInserted: _handleInsertedContent,
       ),
@@ -846,7 +975,7 @@ class _AcpComposerState extends State<AcpComposer>
         contentPadding: contentPadding,
         hintText: 'Message the agent',
         hintMaxLines: 1,
-        hintStyle: textStyle?.copyWith(color: scheme.onSurfaceVariant),
+        hintStyle: baseStyle?.copyWith(color: scheme.onSurfaceVariant),
       ),
     );
   }
@@ -889,7 +1018,20 @@ class _AcpComposerState extends State<AcpComposer>
       builder: (context, _) {
         _clampHighlight();
         final busy = _controller.activity != AcpComposerActivity.idle;
-        final queueing = busy && _controller.canSend;
+        final shellMode = _controller.isShellCommandMode;
+        final queueing = busy && (_controller.canSend || shellMode);
+        final isDark = theme.brightness == Brightness.dark;
+        final composerSurface = shellMode
+            ? Color.lerp(
+                scheme.surfaceContainerHigh,
+                scheme.tertiary,
+                isDark ? 0.06 : 0.08,
+              )!
+            : scheme.surfaceContainerHigh;
+        final unfocusedBorderColor = shellMode
+            ? Color.lerp(scheme.outlineVariant, scheme.tertiary, 0.45)!
+            : scheme.outlineVariant;
+        final focusedBorderColor = shellMode ? scheme.tertiary : scheme.primary;
         final expansion = _expansionCurve.value;
         final folded = 1 - expansion;
         // The rest of a long draft unrolls once the first line has mostly
@@ -1004,12 +1146,12 @@ class _AcpComposerState extends State<AcpComposer>
                       child: DecoratedBox(
                         key: const ValueKey('acp-composer-surface'),
                         decoration: BoxDecoration(
-                          color: scheme.surfaceContainerHigh,
+                          color: composerSurface,
                           borderRadius: BorderRadius.circular(radius),
                           border: Border.all(
                             color: Color.lerp(
-                              scheme.outlineVariant,
-                              scheme.primary,
+                              unfocusedBorderColor,
+                              focusedBorderColor,
                               emphasis,
                             )!,
                             width: borderWidth,
@@ -1109,6 +1251,7 @@ class _AcpComposerState extends State<AcpComposer>
                                                 _expandedFieldPadding,
                                                 expansion,
                                               )!,
+                                              shellMode: shellMode,
                                             ),
                                           ),
                                         ),
@@ -1135,9 +1278,8 @@ class _AcpComposerState extends State<AcpComposer>
                                               AlignmentDirectional.centerStart,
                                           end: AlignmentDirectional.centerEnd,
                                           colors: [
-                                            scheme.surfaceContainerHigh
-                                                .withAlpha(0),
-                                            scheme.surfaceContainerHigh,
+                                            composerSurface.withAlpha(0),
+                                            composerSurface,
                                           ],
                                         ),
                                       ),
@@ -1157,8 +1299,9 @@ class _AcpComposerState extends State<AcpComposer>
                                 child: IgnorePointer(
                                   child: DecoratedBox(
                                     decoration: BoxDecoration(
-                                      color: scheme.surfaceContainerHigh
-                                          .withValues(alpha: expansion),
+                                      color: composerSurface.withValues(
+                                        alpha: expansion,
+                                      ),
                                       borderRadius: BorderRadius.vertical(
                                         bottom: Radius.circular(
                                           math.max(
@@ -1188,6 +1331,7 @@ class _AcpComposerState extends State<AcpComposer>
                                       _AddButton(
                                         actions: widget.attachmentActions,
                                         enabled:
+                                            !shellMode &&
                                             _controller.isEditable &&
                                             widget.attachmentActions.hasAnyFor(
                                               audioSupported: _controller
@@ -1208,7 +1352,8 @@ class _AcpComposerState extends State<AcpComposer>
                                             ? (1 - expansion / 0.4).clamp(0, 1)
                                             : 0,
                                       ),
-                                      if (widget.controls != null) ...[
+                                      if (widget.controls != null ||
+                                          shellMode) ...[
                                         const SizedBox(width: 2),
                                         Expanded(
                                           // Kept mounted while folded, so a menu
@@ -1222,7 +1367,26 @@ class _AcpComposerState extends State<AcpComposer>
                                                 ignoring: !_expanded,
                                                 child: Opacity(
                                                   opacity: expansion,
-                                                  child: widget.controls,
+                                                  child: Stack(
+                                                    alignment:
+                                                        AlignmentDirectional
+                                                            .centerStart,
+                                                    children: [
+                                                      if (widget.controls !=
+                                                          null)
+                                                        Visibility(
+                                                          visible: !shellMode,
+                                                          maintainState: true,
+                                                          child:
+                                                              widget.controls!,
+                                                        ),
+                                                      if (shellMode)
+                                                        _ShellModeIndicator(
+                                                          surface:
+                                                              composerSurface,
+                                                        ),
+                                                    ],
+                                                  ),
                                                 ),
                                               ),
                                             ),
@@ -1243,6 +1407,7 @@ class _AcpComposerState extends State<AcpComposer>
                                         canCancel: _controller.canCancel,
                                         queuesUntilReady:
                                             _controller.queuesUntilReady,
+                                        shellMode: shellMode,
                                         onSend: _handlePrimaryAction,
                                         onStop: _stopActiveTurn,
                                       ),
@@ -1686,12 +1851,69 @@ class _RenderComposerReveal extends RenderProxyBox {
   }
 }
 
+class _ShellModeIndicator extends StatelessWidget {
+  const _ShellModeIndicator({required this.surface});
+
+  final Color surface;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final pillBackground = Color.lerp(
+      surface,
+      scheme.tertiary,
+      isDark ? 0.14 : 0.16,
+    )!;
+    final accent = legibleColor(scheme.tertiary, background: pillBackground);
+    final mono = AcpChatTypography.monoStyleOf(context);
+    return Padding(
+      padding: const EdgeInsetsDirectional.only(start: 4),
+      child: DecoratedBox(
+        key: const ValueKey('acp-shell-mode-indicator'),
+        decoration: BoxDecoration(
+          color: pillBackground,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: scheme.tertiary.withValues(alpha: isDark ? 0.32 : 0.4),
+          ),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.terminal, size: 14, color: accent),
+              const SizedBox(width: 5),
+              Flexible(
+                child: Text(
+                  'Terminal',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: mono.copyWith(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: accent,
+                    height: 1.1,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _PrimaryActionButton extends StatelessWidget {
   const _PrimaryActionButton({
     required this.activity,
     required this.canSend,
     required this.canCancel,
     required this.queuesUntilReady,
+    required this.shellMode,
     required this.onSend,
     required this.onStop,
   });
@@ -1702,6 +1924,9 @@ class _PrimaryActionButton extends StatelessWidget {
 
   /// Whether a message sent now waits for the agent to finish starting.
   final bool queuesUntilReady;
+
+  /// Whether the draft starts with `!` to run directly in an inline terminal.
+  final bool shellMode;
   final VoidCallback onSend;
   final VoidCallback onStop;
 
@@ -1709,12 +1934,24 @@ class _PrimaryActionButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final busy = activity != AcpComposerActivity.idle;
-    final queueing = busy && canSend;
+    final queueing = busy && (canSend || shellMode);
     final stopping = busy && !queueing;
     final enabled = stopping ? canCancel : canSend;
-    final label = stopping
+    final label = shellMode
+        ? 'Run command'
+        : stopping
         ? 'Stop active turn'
         : (queueing || queuesUntilReady ? 'Queue message' : 'Send');
+    final backgroundColor = shellMode
+        ? scheme.tertiary
+        : (stopping ? scheme.onSurface : scheme.primary);
+    final foregroundColor = shellMode
+        ? scheme.onTertiary
+        : (stopping ? scheme.surface : scheme.onPrimary);
+    final icon = shellMode
+        ? Icons.play_arrow_rounded
+        : (stopping ? Icons.stop_rounded : Icons.arrow_upward_rounded);
+    final iconSize = shellMode ? 21.0 : (stopping ? 17.0 : 20.0);
     return Semantics(
       button: true,
       enabled: enabled,
@@ -1734,16 +1971,13 @@ class _PrimaryActionButton extends StatelessWidget {
               minimumSize: const Size.square(_composerControlVisualDimension),
               maximumSize: const Size.square(_composerControlVisualDimension),
               padding: EdgeInsets.zero,
-              backgroundColor: stopping ? scheme.onSurface : scheme.primary,
-              foregroundColor: stopping ? scheme.surface : scheme.onPrimary,
+              backgroundColor: backgroundColor,
+              foregroundColor: foregroundColor,
               disabledBackgroundColor: scheme.surfaceContainerHighest,
               disabledForegroundColor: scheme.onSurfaceVariant.withAlpha(110),
             ),
             onPressed: enabled ? (stopping ? onStop : onSend) : null,
-            icon: Icon(
-              stopping ? Icons.stop_rounded : Icons.arrow_upward_rounded,
-              size: stopping ? 17 : 20,
-            ),
+            icon: Icon(icon, size: iconSize),
           ),
         ),
       ),

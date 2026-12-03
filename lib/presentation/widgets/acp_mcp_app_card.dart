@@ -313,8 +313,7 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
     final webViewSupported = _webViewSupported;
     final showInlineSurface =
         webViewSupported && _inlineExpanded && !_isExternalUrlOnly;
-    final reduceMotion =
-        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final cardBg = scheme.surfaceContainerHighest;
     final legibleAccent = legibleColor(scheme.primary, background: cardBg);
     final iconAccent = legibleColor(

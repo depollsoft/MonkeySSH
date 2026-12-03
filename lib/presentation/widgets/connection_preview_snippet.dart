@@ -16,6 +16,14 @@ import 'monkey_terminal_view.dart';
 @visibleForTesting
 VoidCallback? debugOnStyledPreviewFontFit;
 
+/// Called when a styled preview allocates a [MonkeyTerminalPainter].
+@visibleForTesting
+VoidCallback? debugOnStyledPreviewPainterCreated;
+
+/// Called when a styled preview disposes its [MonkeyTerminalPainter].
+@visibleForTesting
+VoidCallback? debugOnStyledPreviewPainterDisposed;
+
 typedef _StyledPreviewMeasurement = ({double fontSize, Size cellSize});
 typedef _StackCardLayout = ({
   double height,
@@ -501,77 +509,78 @@ class _ConnectionPreviewStackCard extends StatelessWidget {
     final textColor =
         previewTheme?.foreground.withAlpha(230) ?? colorScheme.onSurfaceVariant;
 
-    final card = Opacity(
-      opacity: opacity.clamp(0.7, 1).toDouble(),
-      child: Container(
-        height: height,
-        padding: const EdgeInsets.fromLTRB(10, 7, 10, 7),
-        decoration: BoxDecoration(
-          color: backgroundColor,
-          border: Border.all(color: borderColor),
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
+    final effectiveOpacity = opacity.clamp(0.7, 1).toDouble();
+    final container = Container(
+      height: height,
+      padding: const EdgeInsets.fromLTRB(10, 7, 10, 7),
+      decoration: BoxDecoration(
+        color: backgroundColor,
+        border: Border.all(color: borderColor),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            entry.title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: textColor,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 3),
+          if (entry.metadata != null) ...[
             Text(
-              entry.title,
+              entry.metadata!,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: theme.textTheme.labelSmall?.copyWith(
-                color: textColor,
-                fontWeight: FontWeight.w700,
+                color: textColor.withAlpha(190),
               ),
             ),
             const SizedBox(height: 3),
-            if (entry.metadata != null) ...[
-              Text(
-                entry.metadata!,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: textColor.withAlpha(190),
-                ),
-              ),
-              const SizedBox(height: 3),
-            ],
-            Expanded(
-              child: ClipRect(
-                child: Padding(
-                  padding: const EdgeInsets.only(
-                    top: _stackPreviewTextTopInset,
-                  ),
-                  child: entry.nativeAcpPreviewSnapshot == null
-                      ? _AdaptiveTerminalPreviewText(
-                          text: entry.body,
-                          styledMeasurement: styledMeasurement,
-                          previewSnapshot: entry.previewSnapshot,
-                          terminalTheme: entry.terminalTheme,
-                          color: textColor,
-                          maxLines: _previewMaxLines,
-                        )
-                      : _NativeAcpConnectionPreview(
-                          snapshot: entry.nativeAcpPreviewSnapshot!,
-                        ),
-                ),
+          ],
+          Expanded(
+            child: ClipRect(
+              child: Padding(
+                padding: const EdgeInsets.only(top: _stackPreviewTextTopInset),
+                child: entry.nativeAcpPreviewSnapshot == null
+                    ? _AdaptiveTerminalPreviewText(
+                        text: entry.body,
+                        styledMeasurement: styledMeasurement,
+                        previewSnapshot: entry.previewSnapshot,
+                        terminalTheme: entry.terminalTheme,
+                        color: textColor,
+                        maxLines: _previewMaxLines,
+                      )
+                    : _NativeAcpConnectionPreview(
+                        snapshot: entry.nativeAcpPreviewSnapshot!,
+                      ),
               ),
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
+    final card = effectiveOpacity < 1
+        ? Opacity(opacity: effectiveOpacity, child: container)
+        : container;
 
     final handleTap = onTap;
     if (handleTap == null) {
-      return card;
+      return RepaintBoundary(child: card);
     }
 
-    return Material(
-      type: MaterialType.transparency,
-      child: InkWell(
-        onTap: handleTap,
-        borderRadius: BorderRadius.circular(12),
-        child: card,
+    return RepaintBoundary(
+      child: Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          onTap: handleTap,
+          borderRadius: BorderRadius.circular(12),
+          child: card,
+        ),
       ),
     );
   }
@@ -788,7 +797,9 @@ double _singleLineTextHeight({
     textScaler: textScaler,
     maxLines: 1,
   )..layout();
-  return painter.height;
+  final height = painter.height;
+  painter.dispose();
+  return height;
 }
 
 class _AdaptiveTerminalPreviewText extends StatelessWidget {
@@ -853,7 +864,7 @@ class _AdaptiveTerminalPreviewText extends StatelessWidget {
   );
 }
 
-class _StyledTerminalPreviewText extends StatelessWidget {
+class _StyledTerminalPreviewText extends StatefulWidget {
   const _StyledTerminalPreviewText({
     required this.preview,
     required this.measurement,
@@ -871,29 +882,99 @@ class _StyledTerminalPreviewText extends StatelessWidget {
   final double maxHeight;
 
   @override
+  State<_StyledTerminalPreviewText> createState() =>
+      _StyledTerminalPreviewTextState();
+}
+
+class _StyledTerminalPreviewTextState
+    extends State<_StyledTerminalPreviewText> {
+  MonkeyTerminalPainter? _painter;
+  TerminalThemeData? _painterTheme;
+  double? _painterFontSize;
+  TextScaler? _painterTextScaler;
+  int _painterGeneration = 0;
+
+  MonkeyTerminalPainter _resolvePainter(TextScaler textScaler) {
+    final existing = _painter;
+    final theme = widget.terminalTheme;
+    final fontSize = widget.measurement.fontSize;
+    if (existing == null) {
+      final created = _buildStyledPreviewPainter(
+        terminalTheme: theme,
+        fontSize: fontSize,
+        textScaler: textScaler,
+      );
+      _painter = created;
+      _painterTheme = theme;
+      _painterFontSize = fontSize;
+      _painterTextScaler = textScaler;
+      _painterGeneration++;
+      debugOnStyledPreviewPainterCreated?.call();
+      return created;
+    }
+
+    var changed = false;
+    if (_painterTheme != theme) {
+      existing.theme = theme.toXtermTheme();
+      _painterTheme = theme;
+      changed = true;
+    }
+    if (_painterFontSize != fontSize) {
+      existing.textStyle = TerminalStyle.fromTextStyle(
+        FluttyTheme.monoStyle.copyWith(
+          fontSize: fontSize,
+          height: _previewLineHeight,
+        ),
+      );
+      _painterFontSize = fontSize;
+      changed = true;
+    }
+    if (_painterTextScaler != textScaler) {
+      existing.textScaler = textScaler;
+      _painterTextScaler = textScaler;
+      changed = true;
+    }
+    if (changed) {
+      _painterGeneration++;
+    }
+    return existing;
+  }
+
+  @override
+  void dispose() {
+    final painter = _painter;
+    if (painter != null) {
+      _painter = null;
+      painter.dispose();
+      debugOnStyledPreviewPainterDisposed?.call();
+    }
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final textScaler = MediaQuery.textScalerOf(context);
-    final lineCount = math.max(1, math.min(preview.lines.length, maxLines));
-    final painter = _buildStyledPreviewPainter(
-      terminalTheme: terminalTheme,
-      fontSize: measurement.fontSize,
-      textScaler: textScaler,
+    final lineCount = math.max(
+      1,
+      math.min(widget.preview.lines.length, widget.maxLines),
     );
-    final naturalHeight = measurement.cellSize.height * lineCount;
-    final height = maxHeight.isFinite
-        ? math.min(maxHeight, naturalHeight)
+    final painter = _resolvePainter(textScaler);
+    final naturalHeight = widget.measurement.cellSize.height * lineCount;
+    final height = widget.maxHeight.isFinite
+        ? math.min(widget.maxHeight, naturalHeight)
         : naturalHeight;
     final paint = CustomPaint(
       painter: _TerminalPreviewPainter(
-        preview: preview,
-        maxLines: maxLines,
+        preview: widget.preview,
+        maxLines: widget.maxLines,
         painter: painter,
+        painterGeneration: _painterGeneration,
       ),
     );
 
     return ClipRect(
-      child: maxWidth.isFinite
-          ? SizedBox(width: maxWidth, height: height, child: paint)
+      child: widget.maxWidth.isFinite
+          ? SizedBox(width: widget.maxWidth, height: height, child: paint)
           : SizedBox(height: height, child: paint),
     );
   }
@@ -1010,11 +1091,13 @@ class _TerminalPreviewPainter extends CustomPainter {
     required this.preview,
     required this.maxLines,
     required this.painter,
+    required this.painterGeneration,
   });
 
   final TerminalPreviewSnapshot preview;
   final int maxLines;
   final MonkeyTerminalPainter painter;
+  final int painterGeneration;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1153,9 +1236,7 @@ class _TerminalPreviewPainter extends CustomPainter {
   bool shouldRepaint(covariant _TerminalPreviewPainter oldDelegate) =>
       oldDelegate.preview != preview ||
       oldDelegate.maxLines != maxLines ||
-      oldDelegate.painter.theme != painter.theme ||
-      oldDelegate.painter.textStyle != painter.textStyle ||
-      oldDelegate.painter.textScaler != painter.textScaler;
+      oldDelegate.painterGeneration != painterGeneration;
 }
 
 double _fitPreviewFontSize({
@@ -1190,5 +1271,7 @@ double _previewTextHeight({
     textScaler: textScaler,
     maxLines: 1,
   )..layout();
-  return linePainter.height * lineCount;
+  final height = linePainter.height * lineCount;
+  linePainter.dispose();
+  return height;
 }

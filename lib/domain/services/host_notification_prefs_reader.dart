@@ -16,12 +16,12 @@ final hostNotificationPrefsReaderProvider =
       final lastRead = <int, HostNotificationPrefs>{};
       return (hostId) async {
         try {
-          final host = await repository.getById(hostId);
-          if (host == null) {
+          final prefs = await repository.getNotificationPrefs(hostId);
+          if (prefs == null) {
             lastRead.remove(hostId);
             return const HostNotificationPrefs();
           }
-          return lastRead[hostId] = HostNotificationPrefs.fromHost(host);
+          return lastRead[hostId] = prefs;
         } on Object {
           return lastRead[hostId] ?? const HostNotificationPrefs();
         }
@@ -31,15 +31,10 @@ final hostNotificationPrefsReaderProvider =
 /// A saved host's notification preferences as they change, for code that
 /// must decide synchronously, such as the window bar keeping its alerts in
 /// order with their close requests. A host that is gone allows everything.
-final hostNotificationPrefsProvider =
-    StreamProvider.family<HostNotificationPrefs, int>((ref, hostId) {
+final hostNotificationPrefsProvider = StreamProvider.autoDispose
+    .family<HostNotificationPrefs, int>((ref, hostId) {
       final repository = ref.watch(hostRepositoryProvider);
-      return repository.watchAll().map((hosts) {
-        for (final host in hosts) {
-          if (host.id == hostId) return HostNotificationPrefs.fromHost(host);
-        }
-        return const HostNotificationPrefs();
-      });
+      return repository.watchNotificationPrefs(hostId);
     });
 
 /// Whether a host's preferences allow a push of [kind]. An `alert` from a

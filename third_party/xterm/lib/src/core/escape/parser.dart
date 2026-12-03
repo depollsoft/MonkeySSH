@@ -24,6 +24,40 @@ class EscapeParser {
 
   final _queue = ByteConsumer();
 
+  /// Hard caps on buffered string-sequence sizes so a malformed or unterminated
+  /// OSC, DCS, or APC stream cannot grow unboundedly in memory. Once exceeded,
+  /// the parser discards bytes incrementally until the sequence terminates or
+  /// aborts.
+  static const int _maxOscLength = 4 * 1024 * 1024;
+  static const int _maxOscParams = 1024;
+  static const int _maxDcsLength = 64 * 1024;
+  static const int _maxApcArgsLength = 64 * 1024;
+  // One byte past `maxTerminalGraphicsPayloadBytes` (16 MiB) so an oversized
+  // Kitty graphics payload stops allocating immediately while still letting
+  // `Terminal.graphicsDataChunk` detect `> 16 MiB` and reply `EFBIG`.
+  static const int _maxApcPayloadBytes = 16 * 1024 * 1024 + 1;
+
+  _StringSeqState _stringState = _StringSeqState.none;
+  bool _stringOverflowed = false;
+  int _stringLength = 0;
+
+  // Incremental OSC buffers.
+  final _osc = <String>[];
+  final _oscParam = StringBuffer();
+
+  // Incremental DCS buffers.
+  int _dcsKind = 0;
+  final _dcsBody = StringBuffer();
+
+  // Incremental Kitty graphics APC buffers.
+  Map<String, String> _apcArgs = <String, String>{};
+  final _apcKey = StringBuffer();
+  final _apcValue = StringBuffer();
+  bool _apcInKey = true;
+  List<int> _apcPayload = <int>[];
+  int _apcB64Acc = 0;
+  int _apcB64Bits = 0;
+
   void write(String chunk) {
     _queue.unrefConsumedBlocks();
     _queue.add(chunk);
@@ -34,11 +68,35 @@ class EscapeParser {
   /// [write] starts in the ground state.
   void reset() {
     _queue.reset();
+    _resetStringState();
+  }
+
+  void _resetStringState() {
+    _stringState = _StringSeqState.none;
+    _stringOverflowed = false;
+    _stringLength = 0;
+    _osc.clear();
+    _oscParam.clear();
+    _dcsKind = 0;
+    _dcsBody.clear();
+    _apcArgs = <String, String>{};
+    _apcKey.clear();
+    _apcValue.clear();
+    _apcInKey = true;
+    _apcPayload = <int>[];
+    _apcB64Acc = 0;
+    _apcB64Bits = 0;
   }
 
   void _process() {
     final bulkHandler = _bulkAsciiHandler;
     while (_queue.isNotEmpty) {
+      if (_stringState != _StringSeqState.none) {
+        if (!_continueStringSequence()) {
+          return;
+        }
+        continue;
+      }
       if (bulkHandler != null &&
           _queue.consumeAsciiRun(bulkHandler.writeAsciiRun)) {
         continue;
@@ -1341,21 +1399,20 @@ class EscapeParser {
     }
   }
 
-  /// Parse a OSC sequence from the queue. Returns true if a sequence was
-  /// found and handled.
+  /// Enters incremental OSC parsing (`ESC ] ... BEL/ST`). Returning true keeps
+  /// already-consumed bytes out of rollback so split OSCs parse in O(N) time.
   bool _escHandleOSC() {
-    final result = _consumeOsc();
-    if (result == _SeqParse.incomplete) {
-      return false;
-    }
-    // An ESC cut the OSC short, so its parameters are truncated (a hyperlink
-    // URL, a title, ...). Discard them rather than acting on a partial payload.
-    if (result == _SeqParse.aborted) {
-      return true;
-    }
+    _stringState = _StringSeqState.osc;
+    _stringOverflowed = false;
+    _stringLength = 0;
+    _osc.clear();
+    _oscParam.clear();
+    return true;
+  }
 
-    if (_osc.isEmpty) {
-      return true;
+  void _dispatchOsc() {
+    if (_stringOverflowed || _osc.isEmpty) {
+      return;
     }
 
     // Common OSCs
@@ -1367,155 +1424,72 @@ class EscapeParser {
         case '0':
           handler.setTitle(pt);
           handler.setIconName(pt);
-          return true;
+          return;
         case '1':
           handler.setIconName(pt);
-          return true;
+          return;
         case '2':
           handler.setTitle(pt);
-          return true;
+          return;
       }
     }
 
     // Private extensions
     handler.unknownOSC(_osc[0], _osc.sublist(1));
-
-    return true;
-  }
-
-  final _osc = <String>[];
-
-  _SeqParse _consumeOsc() {
-    _osc.clear();
-    final param = StringBuffer();
-
-    while (true) {
-      if (_queue.isEmpty) {
-        return _SeqParse.incomplete;
-      }
-
-      final char = _queue.consume();
-
-      // CAN and SUB cancel the string; like xterm, a cancelled OSC runs
-      // nothing.
-      if (char == Ascii.CAN || char == Ascii.SUB) {
-        return _SeqParse.aborted;
-      }
-
-      // OSC terminates with BEL
-      if (char == Ascii.BEL) {
-        _osc.add(param.toString());
-        return _SeqParse.complete;
-      }
-
-      /// OSC terminates with ST
-      if (char == Ascii.ESC) {
-        final terminator = _consumeStringTerminator();
-        if (terminator == _SeqParse.complete) {
-          _osc.add(param.toString());
-        }
-        return terminator;
-      }
-
-      /// Parse next parameter
-      if (char == Ascii.semicolon) {
-        _osc.add(param.toString());
-        param.clear();
-        continue;
-      }
-
-      param.writeCharCode(char);
-    }
   }
 
   /// `ESC P ... ST` Device Control String (DCS).
   ///
-  /// XTGETTCAP (`ESC P + q <hex> ; <hex> ... ST`, a terminfo/termcap capability
-  /// query) and DECRQSS (`ESC P $ q <Pt> ST`, request the current setting of a
-  /// control function) are understood; any other DCS string (Sixel `q`, ...) is
-  /// consumed and ignored so its payload is not rendered as text. Returns false
-  /// when the sequence is incomplete so the caller can wait for more data.
-  ///
-  /// https://invisible-island.net/xterm/ctlseqs/ctlseqs.html
+  /// XTGETTCAP (`ESC P + q <hex> ; <hex> ... ST`) and DECRQSS
+  /// (`ESC P $ q <Pt> ST`) are parsed incrementally up to [_maxDcsLength]; any
+  /// other DCS string (Sixel `q`, ...) is skipped in O(1) memory.
   bool _escHandleDCS() {
-    // Only XTGETTCAP (`+ q <hexcap> [ ; <hexcap> ]...`) and DECRQSS
-    // (`$ q <Pt>`, where <Pt> is the intermediate/final of the control
-    // function being queried, for example `r` for DECSTBM or ` q` for
-    // DECSCUSR) are answered. Any other DCS, Sixel included, is skipped
-    // without buffering its payload.
-    if (_queue.isEmpty) return false;
-    final kind = _queue.peek();
-    if (kind != '+'.charCode && kind != r'$'.charCode) {
-      return _skipToStringTerminator();
-    }
-    _queue.consume();
-    if (_queue.isEmpty) return false;
-    if (_queue.peek() != 'q'.charCode) return _skipToStringTerminator();
-    _queue.consume();
-
-    final body = StringBuffer();
-
-    while (true) {
-      if (_queue.isEmpty) return false;
-      final char = _queue.consume();
-
-      // DCS terminates with ST (`ESC \`).
-      if (char == Ascii.ESC) {
-        final terminator = _consumeStringTerminator();
-        if (terminator == _SeqParse.complete) break;
-        // Incomplete: wait for more data. Aborted: the ESC starts a new
-        // sequence and this DCS is discarded without reporting.
-        return terminator != _SeqParse.incomplete;
-      }
-      // BEL is tolerated as a terminator for robustness.
-      if (char == Ascii.BEL) break;
-
-      body.writeCharCode(char);
-    }
-
-    final payload = body.toString();
-    if (kind == '+'.charCode) {
-      handler.sendTermcapReport(payload.split(';'));
-    } else {
-      handler.sendStatusStringReport(payload);
-    }
+    _stringState = _StringSeqState.dcsKind;
+    _stringOverflowed = false;
+    _stringLength = 0;
+    _dcsKind = 0;
+    _dcsBody.clear();
     return true;
   }
 
   /// `ESC _ ... ST` Application Program Command (APC).
   ///
   /// Only the Kitty graphics protocol (`ESC _ G <args> ; <payload> ST`) is
-  /// understood; any other APC string is consumed and ignored so its payload is
-  /// not rendered as text. Returns false when the sequence is incomplete so the
-  /// caller can wait for more data.
+  /// understood; any other APC string is skipped in O(1) memory. Parsed
+  /// incrementally so split transmissions never re-decode earlier chunks.
   bool _escHandleAPC() {
-    if (_queue.isEmpty) return false;
+    _stringState = _StringSeqState.apcKind;
+    _stringOverflowed = false;
+    _stringLength = 0;
+    _apcArgs = <String, String>{};
+    _apcKey.clear();
+    _apcValue.clear();
+    _apcInKey = true;
+    _apcPayload = <int>[];
+    _apcB64Acc = 0;
+    _apcB64Bits = 0;
+    return true;
+  }
 
-    if (_queue.peek() != 'G'.charCode) {
-      return _skipToStringTerminator();
+  void _flushApcArg() {
+    if (!_stringOverflowed && _apcKey.isNotEmpty) {
+      _apcArgs[_apcKey.toString()] = _apcValue.toString();
     }
-    _queue.consume(); // consume 'G'
+    _apcKey.clear();
+    _apcValue.clear();
+    _apcInKey = true;
+  }
 
-    final args = <String, String>{};
-    final argsResult = _parseGraphicsArgs(args);
-    if (argsResult == _ApcParse.incomplete) return false;
-    if (argsResult == _ApcParse.aborted) {
+  void _dispatchApc() {
+    if (_stringOverflowed) {
       handler.graphicsCommandAbort();
-      return true;
+      return;
     }
+    final args = _apcArgs;
+    final payload = _apcPayload;
+    _apcArgs = <String, String>{};
+    _apcPayload = <int>[];
 
-    final payload = <int>[];
-    if (argsResult == _ApcParse.payloadFollows) {
-      final payloadResult = _parseGraphicsPayload(payload);
-      if (payloadResult == _SeqParse.incomplete) return false;
-      if (payloadResult == _SeqParse.aborted) {
-        handler.graphicsCommandAbort();
-        return true;
-      }
-    }
-
-    // The full command is buffered before dispatching so an incomplete payload
-    // that rolls back never double-delivers a command.
     handler.graphicsCommandStart(args);
     if (payload.isNotEmpty) {
       handler.graphicsDataChunk(payload);
@@ -1523,90 +1497,310 @@ class EscapeParser {
     if (args['m'] != '1') {
       handler.graphicsCommandEnd();
     }
-    return true;
   }
 
-  /// Parses `key=value` pairs (comma separated) up to the `;` that begins the
-  /// payload or the terminating ST.
-  _ApcParse _parseGraphicsArgs(Map<String, String> args) {
-    final key = StringBuffer();
-    final value = StringBuffer();
-    var inKey = true;
-
-    void flush() {
-      if (key.isNotEmpty) {
-        args[key.toString()] = value.toString();
-      }
-      key.clear();
-      value.clear();
-      inKey = true;
+  /// Continues an active incremental string sequence (OSC, DCS, APC, SOS, PM).
+  ///
+  /// Returns `true` when the sequence completed or aborted back to ground
+  /// state, and `false` when more bytes are needed from the next [write].
+  bool _continueStringSequence() {
+    switch (_stringState) {
+      case _StringSeqState.none:
+        return true;
+      case _StringSeqState.osc:
+        return _continueOsc();
+      case _StringSeqState.dcsKind:
+        return _continueDcsKind();
+      case _StringSeqState.dcsSecond:
+        return _continueDcsSecond();
+      case _StringSeqState.dcsBody:
+        return _continueDcsBody();
+      case _StringSeqState.apcKind:
+        return _continueApcKind();
+      case _StringSeqState.apcArgs:
+        return _continueApcArgs();
+      case _StringSeqState.apcPayload:
+        return _continueApcPayload();
+      case _StringSeqState.skipBellOrSt:
+        return _continueSkip(bellTerminates: true);
+      case _StringSeqState.skipStOnly:
+        return _continueSkip(bellTerminates: false);
     }
+  }
 
-    while (true) {
-      if (_queue.isEmpty) return _ApcParse.incomplete;
+  bool _continueOsc() {
+    while (_queue.isNotEmpty) {
       final char = _queue.consume();
 
-      if (_cancelsGraphicsCommand(char)) return _ApcParse.aborted;
+      // CAN and SUB cancel the string; like xterm, a cancelled OSC runs
+      // nothing.
+      if (char == Ascii.CAN || char == Ascii.SUB) {
+        _resetStringState();
+        return true;
+      }
+
+      // OSC terminates with BEL
+      if (char == Ascii.BEL) {
+        if (!_stringOverflowed) {
+          _osc.add(_oscParam.toString());
+        }
+        _dispatchOsc();
+        _resetStringState();
+        return true;
+      }
+
+      // OSC terminates with ST (`ESC \`) or aborts on `ESC <other>`.
+      if (char == Ascii.ESC) {
+        final terminator = _consumeStringTerminator();
+        if (terminator == _SeqParse.incomplete) {
+          // Only roll back the trailing ESC (1 byte); everything already
+          // buffered stays consumed.
+          _queue.rollback(1);
+          return false;
+        }
+        if (terminator == _SeqParse.complete) {
+          if (!_stringOverflowed) {
+            _osc.add(_oscParam.toString());
+          }
+          _dispatchOsc();
+        }
+        _resetStringState();
+        return true;
+      }
+
+      if (_stringOverflowed) {
+        continue;
+      }
+
       if (char == Ascii.semicolon) {
-        flush();
-        return _ApcParse.payloadFollows;
+        if (_osc.length >= _maxOscParams) {
+          _stringOverflowed = true;
+          _osc.clear();
+          _oscParam.clear();
+          continue;
+        }
+        _osc.add(_oscParam.toString());
+        _oscParam.clear();
+        _stringLength++;
+        continue;
+      }
+
+      if (_stringLength >= _maxOscLength) {
+        _stringOverflowed = true;
+        _osc.clear();
+        _oscParam.clear();
+        continue;
+      }
+      _oscParam.writeCharCode(char);
+      _stringLength++;
+    }
+    return false;
+  }
+
+  bool _continueDcsKind() {
+    if (_queue.isEmpty) return false;
+    final kind = _queue.peek();
+    if (kind != '+'.charCode && kind != r'$'.charCode) {
+      _stringState = _StringSeqState.skipBellOrSt;
+      return _continueSkip(bellTerminates: true);
+    }
+    _queue.consume();
+    _dcsKind = kind;
+    _stringState = _StringSeqState.dcsSecond;
+    return _continueDcsSecond();
+  }
+
+  bool _continueDcsSecond() {
+    if (_queue.isEmpty) return false;
+    if (_queue.peek() != 'q'.charCode) {
+      _stringState = _StringSeqState.skipBellOrSt;
+      return _continueSkip(bellTerminates: true);
+    }
+    _queue.consume();
+    _stringState = _StringSeqState.dcsBody;
+    return _continueDcsBody();
+  }
+
+  bool _continueDcsBody() {
+    while (_queue.isNotEmpty) {
+      final char = _queue.consume();
+
+      if (char == Ascii.CAN || char == Ascii.SUB) {
+        _resetStringState();
+        return true;
+      }
+
+      // DCS terminates with ST (`ESC \`) or aborts on `ESC <other>`.
+      if (char == Ascii.ESC) {
+        final terminator = _consumeStringTerminator();
+        if (terminator == _SeqParse.incomplete) {
+          _queue.rollback(1);
+          return false;
+        }
+        if (terminator == _SeqParse.complete && !_stringOverflowed) {
+          final kind = _dcsKind;
+          final payload = _dcsBody.toString();
+          _resetStringState();
+          if (kind == '+'.charCode) {
+            handler.sendTermcapReport(payload.split(';'));
+          } else {
+            handler.sendStatusStringReport(payload);
+          }
+          return true;
+        }
+        _resetStringState();
+        return true;
+      }
+
+      // BEL is tolerated as a terminator for robustness.
+      if (char == Ascii.BEL) {
+        if (!_stringOverflowed) {
+          final kind = _dcsKind;
+          final payload = _dcsBody.toString();
+          _resetStringState();
+          if (kind == '+'.charCode) {
+            handler.sendTermcapReport(payload.split(';'));
+          } else {
+            handler.sendStatusStringReport(payload);
+          }
+          return true;
+        }
+        _resetStringState();
+        return true;
+      }
+
+      if (_stringOverflowed) {
+        continue;
+      }
+      if (_stringLength >= _maxDcsLength) {
+        _stringOverflowed = true;
+        _dcsBody.clear();
+        continue;
+      }
+      _dcsBody.writeCharCode(char);
+      _stringLength++;
+    }
+    return false;
+  }
+
+  bool _continueApcKind() {
+    if (_queue.isEmpty) return false;
+    if (_queue.peek() != 'G'.charCode) {
+      _stringState = _StringSeqState.skipBellOrSt;
+      return _continueSkip(bellTerminates: true);
+    }
+    _queue.consume(); // consume 'G'
+    _stringState = _StringSeqState.apcArgs;
+    return _continueApcArgs();
+  }
+
+  bool _continueApcArgs() {
+    while (_queue.isNotEmpty) {
+      final char = _queue.consume();
+
+      if (_cancelsGraphicsCommand(char)) {
+        _resetStringState();
+        handler.graphicsCommandAbort();
+        return true;
+      }
+      if (char == Ascii.semicolon) {
+        _flushApcArg();
+        _stringState = _StringSeqState.apcPayload;
+        return _continueApcPayload();
       }
       if (char == Ascii.ESC) {
         final terminator = _consumeStringTerminator();
-        if (terminator == _SeqParse.complete) {
-          flush();
-          return _ApcParse.terminated;
+        if (terminator == _SeqParse.incomplete) {
+          _queue.rollback(1);
+          return false;
         }
-        return terminator == _SeqParse.aborted
-            ? _ApcParse.aborted
-            : _ApcParse.incomplete;
+        if (terminator == _SeqParse.complete) {
+          _flushApcArg();
+          _dispatchApc();
+        } else {
+          handler.graphicsCommandAbort();
+        }
+        _resetStringState();
+        return true;
       }
       if (char == Ascii.BEL) {
-        flush();
-        return _ApcParse.terminated;
+        _flushApcArg();
+        _dispatchApc();
+        _resetStringState();
+        return true;
       }
       if (char == 0x2c) {
         // ,
-        flush();
+        _flushApcArg();
         continue;
       }
       if (char == 0x3d) {
         // =
-        inKey = false;
+        _apcInKey = false;
         continue;
       }
-      (inKey ? key : value).writeCharCode(char);
+      if (_stringOverflowed) {
+        continue;
+      }
+      if (_stringLength >= _maxApcArgsLength) {
+        _stringOverflowed = true;
+        _apcArgs.clear();
+        _apcKey.clear();
+        _apcValue.clear();
+        continue;
+      }
+      (_apcInKey ? _apcKey : _apcValue).writeCharCode(char);
+      _stringLength++;
     }
+    return false;
   }
 
-  /// Reads the base64 payload up to ST and decodes it into [out]. Returns false
-  /// if the sequence is incomplete.
-  ///
-  /// The payload is decoded inline as it is consumed: each base64 character is
-  /// translated through [_base64DecodeTable] and the accumulated 6-bit groups
-  /// are emitted as bytes directly into [out]. This avoids buffering the entire
-  /// payload as a String and the extra full passes that a
-  /// `StringBuffer` + whitespace `RegExp` strip + `base64.decode` would cost.
-  /// A window switch can replay several megabytes of Kitty image transmissions
-  /// on the parse critical path (ahead of the visible redraw), so the cheaper
-  /// the payload decode, the sooner the screen repaints. Non-base64 bytes
-  /// (whitespace, stray padding) are skipped, matching the previous lenient
-  /// decoder.
-  _SeqParse _parseGraphicsPayload(List<int> out) {
-    var accumulator = 0;
-    var bits = 0;
+  bool _continueApcPayload() {
+    final out = _apcPayload;
+    var accumulator = _apcB64Acc;
+    var bits = _apcB64Bits;
+    var overflowed = _stringOverflowed;
 
-    while (true) {
-      if (_queue.isEmpty) return _SeqParse.incomplete;
+    while (_queue.isNotEmpty) {
       final char = _queue.consume();
 
       if (char == Ascii.ESC) {
         final terminator = _consumeStringTerminator();
-        if (terminator == _SeqParse.complete) break;
-        return terminator;
+        if (terminator == _SeqParse.incomplete) {
+          _apcB64Acc = accumulator;
+          _apcB64Bits = bits;
+          _stringOverflowed = overflowed;
+          _queue.rollback(1);
+          return false;
+        }
+        _apcB64Acc = accumulator;
+        _apcB64Bits = bits;
+        _stringOverflowed = overflowed;
+        if (terminator == _SeqParse.complete) {
+          _dispatchApc();
+        } else {
+          handler.graphicsCommandAbort();
+        }
+        _resetStringState();
+        return true;
       }
-      if (char == Ascii.BEL) break;
-      if (_cancelsGraphicsCommand(char)) return _SeqParse.aborted;
+      if (char == Ascii.BEL) {
+        _apcB64Acc = accumulator;
+        _apcB64Bits = bits;
+        _stringOverflowed = overflowed;
+        _dispatchApc();
+        _resetStringState();
+        return true;
+      }
+      if (_cancelsGraphicsCommand(char)) {
+        _resetStringState();
+        handler.graphicsCommandAbort();
+        return true;
+      }
+
+      if (overflowed || out.length >= _maxApcPayloadBytes) {
+        continue;
+      }
 
       final value = char >= 0 && char < 128 ? _base64DecodeTable[char] : -1;
       if (value < 0) continue; // whitespace, padding or non-base64 byte
@@ -1619,7 +1813,35 @@ class EscapeParser {
       }
     }
 
-    return _SeqParse.complete;
+    _apcB64Acc = accumulator;
+    _apcB64Bits = bits;
+    _stringOverflowed = overflowed;
+    return false;
+  }
+
+  bool _continueSkip({required bool bellTerminates}) {
+    while (_queue.isNotEmpty) {
+      final char = _queue.consume();
+      if (char == Ascii.CAN || char == Ascii.SUB) {
+        _resetStringState();
+        return true;
+      }
+      if (char == Ascii.ESC) {
+        final terminator = _consumeStringTerminator();
+        if (terminator == _SeqParse.incomplete) {
+          _queue.rollback(1);
+          return false;
+        }
+        // Aborted counts as handled: the rolled-back ESC starts a new sequence.
+        _resetStringState();
+        return true;
+      }
+      if (char == Ascii.BEL && bellTerminates) {
+        _resetStringState();
+        return true;
+      }
+    }
+    return false;
   }
 
   /// Whether [char] cuts a Kitty graphics APC short. CAN and SUB cancel it and
@@ -1628,26 +1850,27 @@ class EscapeParser {
   static bool _cancelsGraphicsCommand(int char) =>
       char == Ascii.CAN || char == Ascii.SUB || (char >= 0x80 && char <= 0x9f);
 
-  /// Skips an unrecognized string sequence up to ST, or to a CAN or SUB that
-  /// cancels it. Returns false when the terminator has not arrived yet.
-  bool _skipToStringTerminator({bool bellTerminates = true}) {
-    while (true) {
-      if (_queue.isEmpty) return false;
-      final char = _queue.consume();
-      if (char == Ascii.CAN || char == Ascii.SUB) return true;
-      if (char == Ascii.ESC) {
-        final terminator = _consumeStringTerminator();
-        // Aborted counts as handled: the rolled-back ESC starts a new sequence.
-        return terminator != _SeqParse.incomplete;
-      }
-      if (char == Ascii.BEL && bellTerminates) return true;
-    }
-  }
-
   /// Skips an SOS or PM string. BEL doesn't end these in xterm, which keeps
   /// it for OSC, so the payload stays hidden up to ST as in the MonkeyMux
   /// screen model.
-  bool _skipPrivacyString() => _skipToStringTerminator(bellTerminates: false);
+  bool _skipPrivacyString() {
+    _stringState = _StringSeqState.skipStOnly;
+    return true;
+  }
+}
+
+/// Active incremental string-sequence state of [EscapeParser].
+enum _StringSeqState {
+  none,
+  osc,
+  dcsKind,
+  dcsSecond,
+  dcsBody,
+  apcKind,
+  apcArgs,
+  apcPayload,
+  skipBellOrSt,
+  skipStOnly,
 }
 
 /// Maps an ASCII byte to its 6-bit base64 value, or -1 when the byte is not a
@@ -1665,9 +1888,6 @@ List<int> _buildBase64DecodeTable() {
   }
   return table;
 }
-
-/// Result of parsing the key/value header of an APC graphics command.
-enum _ApcParse { incomplete, payloadFollows, terminated, aborted }
 
 /// Outcome of parsing a sequence whose end is only known once its terminator
 /// arrives.

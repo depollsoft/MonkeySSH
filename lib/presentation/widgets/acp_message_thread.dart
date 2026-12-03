@@ -11,6 +11,7 @@ import '../models/acp_timeline.dart';
 import 'acp_audio_player.dart';
 import 'acp_entry_actions.dart';
 import 'acp_inline_image.dart';
+import 'acp_inline_terminal.dart';
 import 'acp_markdown.dart';
 import 'acp_markdown_paths.dart';
 import 'acp_mcp_app_actions.dart';
@@ -1348,8 +1349,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     if (_awaitingInitialTailJump) {
       setState(() => _awaitingInitialTailJump = false);
     }
-    final reduceMotion =
-        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     if (!_hasEarlierChildren) {
       final destination = _controller.position.minScrollExtent;
       if (reduceMotion) {
@@ -1672,8 +1672,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     // have no built element yet. Seek until its SliverList materializes it,
     // then animate to its exact scroll offset.
     if (!mounted) return;
-    final reduceMotion =
-        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     for (var attempt = 0; attempt < 16; attempt++) {
       if (superseded()) return;
       final position = _controller.position;
@@ -1934,6 +1933,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             onTap: () => _toggleActivity(entry.id),
           ),
         );
+      case AcpInlineTerminalEntry():
+        return AcpInlineTerminalCard(entry: entry);
     }
   }
 
@@ -2399,8 +2400,7 @@ class _UserPromptNavigation extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final reduceMotion =
-        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     return AnimatedOpacity(
       key: const ValueKey('acp-user-prompt-navigation'),
       opacity: visible ? 1 : 0,
@@ -2713,19 +2713,20 @@ class _AssistantMessage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final streaming = entry.status == AcpStreamStatus.streaming;
-    final markdownView = AcpMarkdown(
-      data: markdown ?? entry.markdown,
-      onTapLink: onTapLink,
-      imageResolver: imageResolver,
-      onTapImage: onTapImage,
-      onCopyCode: onCopyCode,
-    );
     final part = partIndex;
     final count = partCount;
     final partDescription = part != null && count != null
         ? ', part ${part + 1} of $count'
         : '';
     final isFinalPart = part == null || count == null || part == count - 1;
+    final markdownView = AcpMarkdown(
+      data: markdown ?? entry.markdown,
+      onTapLink: onTapLink,
+      imageResolver: imageResolver,
+      onTapImage: onTapImage,
+      onCopyCode: onCopyCode,
+      isStreaming: streaming && isFinalPart,
+    );
     // Audio clips and MCP App cards follow the message text, on its final
     // virtual segment only, so players and cards are built only once that
     // segment is laid out and disposed with it when scrolled away.

@@ -122,7 +122,7 @@ class _RowHits {
   final int rowIndex;
   final matchIndices = <int>[];
   List<TerminalSearchHitSpan>? spans;
-  int spansStamp = -1;
+  int spansRevision = -1;
   int spansCurrent = -1;
 }
 
@@ -162,7 +162,8 @@ class TerminalScrollbackSearchController extends ChangeNotifier
     this.sliceBudget = kTerminalTextSliceBudget,
   }) : _terminal = terminal,
        _wasUsingAltBuffer = terminal.isUsingAltBuffer,
-       _searchesAlternateScreen = terminal.isUsingAltBuffer {
+       _searchesAlternateScreen = terminal.isUsingAltBuffer,
+       _lastBufferRevision = terminal.bufferRevision {
     _terminal.addListener(_handleTerminalChanged);
   }
 
@@ -213,7 +214,7 @@ class TerminalScrollbackSearchController extends ChangeNotifier
   bool _capped = false;
   int _currentIndex = -1;
   HashMap<BufferLine, _RowHits> _rowHits = HashMap.identity();
-  int _terminalChangeStamp = 0;
+  int _lastBufferRevision;
   int _revealRequest = 0;
   int _userUpdateCount = 0;
 
@@ -237,6 +238,7 @@ class TerminalScrollbackSearchController extends ChangeNotifier
     _terminal = value;
     _wasUsingAltBuffer = value.isUsingAltBuffer;
     _searchesAlternateScreen = value.isUsingAltBuffer;
+    _lastBufferRevision = value.bufferRevision;
     value.addListener(_handleTerminalChanged);
     _restartForNewBuffer();
   }
@@ -252,7 +254,7 @@ class TerminalScrollbackSearchController extends ChangeNotifier
     _paused = value;
     if (!value && _changedWhilePaused) {
       _changedWhilePaused = false;
-      _handleTerminalChanged();
+      _handleTerminalChanged(force: true);
     }
   }
 
@@ -262,7 +264,7 @@ class TerminalScrollbackSearchController extends ChangeNotifier
   /// next output: the count stays while the highlights vanish, and stepping
   /// reveals the wrong row. [Terminal.onResize] fires before the reflow; the
   /// refresh waits [refreshDelay], so it reads the reflowed rows.
-  void terminalResized() => _handleTerminalChanged();
+  void terminalResized() => _handleTerminalChanged(force: true);
 
   /// Bumped by [requestFocus], so the bar can move focus to its field.
   int get focusRequest => _focusRequest;
@@ -389,15 +391,16 @@ class TerminalScrollbackSearchController extends ChangeNotifier
       return const <TerminalSearchHitSpan>[];
     }
     final cached = entry.spans;
+    final revision = row.revision;
     if (cached != null &&
-        entry.spansStamp == _terminalChangeStamp &&
+        entry.spansRevision == revision &&
         entry.spansCurrent == _currentIndex) {
       return cached;
     }
     final spans = _computeSpans(row, entry);
     entry
       ..spans = spans
-      ..spansStamp = _terminalChangeStamp
+      ..spansRevision = revision
       ..spansCurrent = _currentIndex;
     return spans;
   }
@@ -430,13 +433,19 @@ class TerminalScrollbackSearchController extends ChangeNotifier
     return spans;
   }
 
-  void _handleTerminalChanged() {
-    _terminalChangeStamp++;
+  void _handleTerminalChanged({bool force = false}) {
+    final bufferRevision = _terminal.bufferRevision;
+    final usingAltBuffer = _terminal.isUsingAltBuffer;
+    if (!force &&
+        bufferRevision == _lastBufferRevision &&
+        usingAltBuffer == _wasUsingAltBuffer) {
+      return;
+    }
+    _lastBufferRevision = bufferRevision;
     if (_paused) {
       _changedWhilePaused = true;
       return;
     }
-    final usingAltBuffer = _terminal.isUsingAltBuffer;
     if (usingAltBuffer != _wasUsingAltBuffer) {
       _wasUsingAltBuffer = usingAltBuffer;
       _searchesAlternateScreen = usingAltBuffer;
