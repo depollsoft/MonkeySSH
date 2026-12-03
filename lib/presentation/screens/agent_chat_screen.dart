@@ -146,9 +146,10 @@ class AcpChatScrollState {
     required this.offset,
     required this.autoScroll,
     this.targetAtTop = false,
+    this.anchor,
   });
 
-  /// Logical scroll offset from the top of the transcript.
+  /// Logical scroll offset from the viewport's center anchor.
   final double offset;
 
   /// Whether new output should continue following the bottom.
@@ -158,6 +159,10 @@ class AcpChatScrollState {
   /// the unread divider, the first message) at its top, so a resize keeps
   /// the top rather than the newest lines.
   final bool targetAtTop;
+
+  /// Transcript child at scroll offset `0.0`, so restoring [offset] aligns
+  /// with the same origin across remounts.
+  final AcpThreadScrollAnchor? anchor;
 }
 
 /// Receives retained scroll state together with its originating session.
@@ -287,6 +292,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   late bool _autoScroll;
   late bool _showJumpToLatest;
   late bool _targetAtTop = widget.initialScrollState?.targetAtTop ?? false;
+  late AcpThreadScrollAnchor? _scrollAnchor = widget.initialScrollState?.anchor;
   var _initialScrollSettled = false;
   var _initialScrollScheduled = false;
   Timer? _initialScrollSettleTimer;
@@ -1033,6 +1039,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         offset: _scroll.offset,
         autoScroll: _autoScroll,
         targetAtTop: _targetAtTop,
+        anchor: _scrollAnchor,
       ),
     );
   }
@@ -2319,6 +2326,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               initialTargetAtTop: _targetAtTop,
               onTargetAtTopChanged: (value) {
                 _targetAtTop = value;
+                _publishScrollState();
+              },
+              initialScrollAnchor: _scrollAnchor,
+              onScrollAnchorChanged: (anchor) {
+                _scrollAnchor = anchor;
                 _publishScrollState();
               },
               onLastVisibleEntryChanged: (index, rowId) {

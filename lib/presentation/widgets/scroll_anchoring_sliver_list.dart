@@ -22,17 +22,48 @@ import 'package:flutter/widgets.dart';
 /// below the edge moves the content after it as before, since the reader sees
 /// it.
 ///
-/// Only a vertical list that grows down anchors. Size changes caused by new
-/// constraints, such as a width change, are left to the scroll physics.
+/// Vertical lists that grow either down or up anchor along their growth
+/// direction. Size changes caused by new constraints, such as a width change,
+/// are left to the scroll physics.
 class ScrollAnchoringSliverList extends SliverList {
   /// Creates a sliver list that anchors the scroll offset.
-  const ScrollAnchoringSliverList({required super.delegate, super.key});
+  ///
+  /// When [deferOffscreenReverseLayout] is true on a reverse-growing list,
+  /// building its initial child is skipped until the list enters the viewport's
+  /// cache extent (or [deferLayout] becomes false), returning an estimated
+  /// extent instead.
+  const ScrollAnchoringSliverList({
+    required super.delegate,
+    this.deferOffscreenReverseLayout = false,
+    this.deferLayout = false,
+    super.key,
+  });
+
+  /// Whether a reverse-growing list skips building its initial child while
+  /// completely outside the viewport and cache extent.
+  final bool deferOffscreenReverseLayout;
+
+  /// Whether a reverse-growing list defers building its initial child until
+  /// the surrounding scroll position finishes its initial jump.
+  final bool deferLayout;
 
   @override
   RenderSliverList createRenderObject(BuildContext context) =>
       _RenderScrollAnchoringSliverList(
         childManager: context as SliverMultiBoxAdaptorElement,
+        deferOffscreenReverseLayout: deferOffscreenReverseLayout,
+        deferLayout: deferLayout,
       );
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant RenderSliverList renderObject,
+  ) {
+    (renderObject as _RenderScrollAnchoringSliverList)
+      ..deferOffscreenReverseLayout = deferOffscreenReverseLayout
+      ..deferLayout = deferLayout;
+  }
 }
 
 /// Reports changes in its size that its own content causes to the nearest
@@ -82,7 +113,7 @@ class _RenderScrollAnchoredBox extends RenderProxyBox {
     // A width change alone can move what follows: boxes that share a line
     // may now fit on one, or no longer do.
     if (previous == null || !sameConstraints || previous == size) return;
-    _RenderScrollAnchoringSliverList._report(this);
+    _RenderScrollAnchoringSliverList._report(this, previous);
   }
 }
 
@@ -92,7 +123,7 @@ final class _Anchor {
     required this.box,
     required this.item,
     required this.itemOffset,
-    required this.top,
+    required this.edge,
   });
 
   final RenderBox box;
@@ -103,12 +134,35 @@ final class _Anchor {
   /// The scroll offset of [item].
   final double itemOffset;
 
-  /// The scroll offset of the top of [box].
-  final double top;
+  /// The scroll offset of [box]'s leading edge in sliver coordinates.
+  final double edge;
 }
 
 class _RenderScrollAnchoringSliverList extends RenderSliverList {
-  _RenderScrollAnchoringSliverList({required super.childManager});
+  _RenderScrollAnchoringSliverList({
+    required super.childManager,
+    bool deferOffscreenReverseLayout = false,
+    bool deferLayout = false,
+  }) : _deferOffscreenReverseLayout = deferOffscreenReverseLayout,
+       _deferLayout = deferLayout;
+
+  static const double _defaultOffscreenChildExtent = 80;
+
+  bool _deferOffscreenReverseLayout;
+  bool get deferOffscreenReverseLayout => _deferOffscreenReverseLayout;
+  set deferOffscreenReverseLayout(bool value) {
+    if (_deferOffscreenReverseLayout == value) return;
+    _deferOffscreenReverseLayout = value;
+    markNeedsLayout();
+  }
+
+  bool _deferLayout;
+  bool get deferLayout => _deferLayout;
+  set deferLayout(bool value) {
+    if (_deferLayout == value) return;
+    _deferLayout = value;
+    markNeedsLayout();
+  }
 
   /// Attached [ScrollAnchoredBox]es under this list. Without any, a layout
   /// skips picking an anchor.
@@ -146,18 +200,22 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
   /// It runs in the box's own layout, before the box's ancestors place it
   /// again, so the offsets read here are where the box was: what the reader
   /// saw, not where centring in a line or other changes move it now.
-  static void _report(RenderBox box) {
+  static void _report(RenderBox box, Size previousSize) {
     final enclosing = _enclosing(box);
     if (enclosing == null) return;
-    enclosing.list._noteResize(box, enclosing.item);
+    enclosing.list._noteResize(box, enclosing.item, previousSize);
   }
 
-  void _noteResize(RenderBox box, RenderObject item) {
+  void _noteResize(RenderBox box, RenderObject item, Size previousSize) {
     if (!_layingOut || _resizedAboveEdge || item is! RenderBox) return;
+    if (!item.hasSize) return;
     final itemOffset = childScrollOffset(item);
     final inItem = _offsetWithin(box, item);
     if (itemOffset == null || inItem == null) return;
-    if (itemOffset + inItem < constraints.scrollOffset) {
+    final leadingEdge = _isReverse
+        ? itemOffset + item.size.height - (inItem + previousSize.height)
+        : itemOffset + inItem;
+    if (leadingEdge < constraints.scrollOffset) {
       _resizedAboveEdge = true;
     }
   }
@@ -186,13 +244,32 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
     return dy;
   }
 
+  bool get _isReverse => constraints.growthDirection == GrowthDirection.reverse;
+
   bool get _anchors =>
       constraints.scrollOffset > precisionErrorTolerance &&
       constraints.axisDirection == AxisDirection.down &&
-      constraints.growthDirection == GrowthDirection.forward;
+      (constraints.growthDirection == GrowthDirection.forward ||
+          constraints.growthDirection == GrowthDirection.reverse);
 
   @override
   void performLayout() {
+    if (_isReverse &&
+        firstChild == null &&
+        constraints.remainingPaintExtent <= 0.0 &&
+        constraints.scrollOffset <= 0.0 &&
+        (_deferLayout ||
+            (_deferOffscreenReverseLayout &&
+                constraints.remainingCacheExtent <= 0.0))) {
+      childManager
+        ..didStartLayout()
+        ..setDidUnderflow(false);
+      final count = childManager.estimatedChildCount ?? 0;
+      final extent = count * _defaultOffscreenChildExtent;
+      geometry = SliverGeometry(scrollExtent: extent, maxPaintExtent: extent);
+      childManager.didFinishLayout();
+      return;
+    }
     _anchor = null;
     _anchorShift = null;
     _resizedAboveEdge = false;
@@ -233,8 +310,8 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
     super.collectGarbage(leadingGarbage, trailingGarbage);
   }
 
-  /// The first block that starts at or below the leading edge of the
-  /// viewport, in the layout the list has before this one.
+  /// The first block that starts at or past the leading edge of the viewport
+  /// along the growth direction, in the layout the list has before this one.
   _Anchor? _findAnchor() {
     final edge = constraints.scrollOffset;
     _Anchor? holder;
@@ -245,26 +322,45 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
         return _anchorAt(item, item, offset);
       }
       if (offset + paintExtentOf(item) > edge) {
-        final inner = _blockAt(item, Matrix4.identity(), edge - offset);
-        if (inner != null && inner.below) {
-          return _anchorAt(inner.box, item, offset + inner.top);
+        if (_isReverse) {
+          final localEdge = item.size.height - (edge - offset);
+          final inner = _blockAtReverse(item, Matrix4.identity(), localEdge);
+          if (inner != null && inner.inside) {
+            return _anchorAt(
+              inner.box,
+              item,
+              offset + item.size.height - inner.bottom,
+            );
+          }
+          holder ??= inner == null
+              ? _anchorAt(item, item, offset)
+              : _anchorAt(
+                  inner.box,
+                  item,
+                  offset + item.size.height - inner.bottom,
+                );
+        } else {
+          final inner = _blockAt(item, Matrix4.identity(), edge - offset);
+          if (inner != null && inner.below) {
+            return _anchorAt(inner.box, item, offset + inner.top);
+          }
+          holder ??= inner == null
+              ? _anchorAt(item, item, offset)
+              : _anchorAt(inner.box, item, offset + inner.top);
         }
-        holder ??= inner == null
-            ? _anchorAt(item, item, offset)
-            : _anchorAt(inner.box, item, offset + inner.top);
       }
     }
-    // Nothing starts below the edge, as when it falls in the last paragraph
+    // Nothing starts past the edge, as when it falls in the last paragraph
     // of the list: keep the innermost block that holds it, which moves with
-    // whatever changes above it.
+    // whatever changes before it.
     return holder;
   }
 
-  _Anchor _anchorAt(RenderBox box, RenderBox item, double top) => _Anchor(
+  _Anchor _anchorAt(RenderBox box, RenderBox item, double edge) => _Anchor(
     box: box,
     item: item,
     itemOffset: childScrollOffset(item)!,
-    top: top,
+    edge: edge,
   );
 
   /// The first descendant block of [node] whose top, relative to the list
@@ -326,6 +422,62 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
     return null;
   }
 
+  /// Reverse-growth mirror of [_blockAt]: the lowest descendant block of [node]
+  /// whose bottom, relative to the list child's top, is at or above [localEdge]
+  /// (`inside` set), or the innermost block holding [localEdge] (`inside`
+  /// unset).
+  static ({RenderBox box, double bottom, bool inside})? _blockAtReverse(
+    RenderBox node,
+    Matrix4 toItem,
+    double localEdge, {
+    int depth = 0,
+  }) {
+    if (depth > 64 || node is RenderAbstractViewport) return null;
+    final children = <(RenderBox, Matrix4, double, double)>[];
+    var sharesLine = false;
+    var previousBottom = double.negativeInfinity;
+    node.visitChildren((child) {
+      if (sharesLine || child is! RenderBox || !child.hasSize) return;
+      if (child.parentData case StackParentData(isPositioned: true)) return;
+      final childToItem = toItem.clone();
+      node.applyPaintTransform(child, childToItem);
+      final top = MatrixUtils.transformPoint(childToItem, Offset.zero).dy;
+      if (!top.isFinite) return;
+      if (top < previousBottom - precisionErrorTolerance) {
+        sharesLine = true;
+        return;
+      }
+      final bottom = top + child.size.height;
+      previousBottom = bottom;
+      children.add((child, childToItem, top, bottom));
+    });
+    if (sharesLine) return null;
+    for (var index = children.length - 1; index >= 0; index--) {
+      final (child, childToItem, _, bottom) = children[index];
+      if (bottom <= localEdge + precisionErrorTolerance) {
+        return (box: child, bottom: bottom, inside: true);
+      }
+      final holdsEdge =
+          index == 0 ||
+          children[index - 1].$4 <= localEdge + precisionErrorTolerance;
+      if (holdsEdge) {
+        final inner = _blockAtReverse(
+          child,
+          childToItem,
+          localEdge,
+          depth: depth + 1,
+        );
+        if (inner != null && (inner.inside || index == 0)) {
+          return inner;
+        }
+        if (index == 0) {
+          return (box: child, bottom: bottom, inside: false);
+        }
+      }
+    }
+    return null;
+  }
+
   /// How far [anchor] moved in this layout.
   ///
   /// The last [trailingGarbage] children lie past the cache area, which a
@@ -340,8 +492,8 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
     for (var child = firstChild; child != null; child = childAfter(child)) {
       if (index < reached) {
         if (identical(child, anchor.item)) {
-          final top = _topOf(anchor.box, anchor.item);
-          return top == null ? null : top - anchor.top;
+          final edge = _leadingEdgeOf(anchor.box, anchor.item);
+          return edge == null ? null : edge - anchor.edge;
         }
         final offset = childScrollOffset(child);
         if (offset == null) return null;
@@ -358,9 +510,9 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
     return null;
   }
 
-  /// The scroll offset of the top of [box], which [item] holds, when [item]
-  /// is still laid out in this list and still holds it.
-  double? _topOf(RenderBox box, RenderBox item) {
+  /// The scroll offset of [box]'s leading edge in sliver coordinates, when
+  /// [item] is still laid out in this list and still holds it.
+  double? _leadingEdgeOf(RenderBox box, RenderBox item) {
     final parentData = item.parentData;
     if (item.parent != this ||
         parentData is! SliverMultiBoxAdaptorParentData ||
@@ -379,6 +531,10 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
       box.getTransformTo(item),
       Offset.zero,
     ).dy;
-    return top.isFinite ? itemOffset + top : null;
+    if (!top.isFinite) return null;
+    if (_isReverse) {
+      return itemOffset + item.size.height - (top + box.size.height);
+    }
+    return itemOffset + top;
   }
 }

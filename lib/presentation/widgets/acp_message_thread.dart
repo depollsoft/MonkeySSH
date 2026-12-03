@@ -33,7 +33,28 @@ import 'viewport_end_anchored_scroll_physics.dart';
 
 export 'acp_thread_projection.dart' show acpUserPromptSummary;
 
-const int _earlierTranscriptPageChildren = 8;
+/// Identifies the transcript child at the viewport's scroll origin (`0.0`) so a
+/// remounted thread can restore the same scroll offset without jumping.
+@immutable
+final class AcpThreadScrollAnchor {
+  /// Creates an anchor pointing to [childKey] within [entryId].
+  const AcpThreadScrollAnchor({required this.entryId, required this.childKey});
+
+  /// Stable identifier of the top-level entry owning [childKey].
+  final String entryId;
+
+  /// Key of the first child placed in the forward sliver.
+  final String childKey;
+
+  @override
+  bool operator ==(Object other) =>
+      other is AcpThreadScrollAnchor &&
+      other.entryId == entryId &&
+      other.childKey == childKey;
+
+  @override
+  int get hashCode => Object.hash(entryId, childKey);
+}
 
 /// Tracks explicit user scrolling independently of layout and programmatic jumps.
 class AcpTranscriptScrollTracker {
@@ -226,6 +247,8 @@ class AcpMessageThread extends StatefulWidget {
     this.onOpenSubagent,
     this.initialTargetAtTop = false,
     this.onTargetAtTopChanged,
+    this.initialScrollAnchor,
+    this.onScrollAnchorChanged,
     this.entryActions,
   });
 
@@ -299,8 +322,8 @@ class AcpMessageThread extends StatefulWidget {
   /// Called when a tool-call file location is opened.
   final ValueChanged<AcpToolLocation>? onOpenLocation;
 
-  /// Keeps only a bounded tail mounted while the conversation follows live
-  /// output. Older children are revealed in pages when the user scrolls up.
+  /// Anchors initial layout at the tail so long conversations open directly at
+  /// the newest output while earlier history scrolls in continuously upward.
   final bool followTail;
 
   /// The active transcript search match, revealed and highlighted.
@@ -330,6 +353,14 @@ class AcpMessageThread extends StatefulWidget {
   /// [initialTargetAtTop]. It can be called during a build.
   final ValueChanged<bool>? onTargetAtTopChanged;
 
+  /// Center anchor from an earlier thread for this conversation, so restoring
+  /// a retained scroll offset aligns with the same origin.
+  final AcpThreadScrollAnchor? initialScrollAnchor;
+
+  /// Reports the current center anchor whenever it changes. It can be called
+  /// during a build.
+  final ValueChanged<AcpThreadScrollAnchor?>? onScrollAnchorChanged;
+
   /// The actions menu under top-level entries: copy, time and fork points.
   final AcpEntryActions? entryActions;
 
@@ -338,20 +369,33 @@ class AcpMessageThread extends StatefulWidget {
 }
 
 class _AcpMessageThreadState extends State<AcpMessageThread> {
-  final GlobalKey _sliverListKey = GlobalKey();
+  final GlobalKey _centerKey = GlobalKey();
+  final GlobalKey _earlierSliverKey = GlobalKey();
+  final GlobalKey _forwardSliverKey = GlobalKey();
   ScrollController? _ownedController;
   List<AcpTimelineEntry>? _threadEntries;
   int? _splitBeforeEntryIndex;
-  List<AcpThreadChild> _threadChildren = const [];
   final _expandedActivities = <String>{};
-  int _loadedStartEntryIndex = 0;
-  int _initialVisibleChildCount = 1;
-  Map<int, int> _firstChildIndexByEntry = const {};
-  int _queueStartChildIndex = 0;
-  Map<String, int> _childIndexByKey = const {};
-  int _renderStartChildIndex = 0;
-  bool _earlierTranscriptLoadScheduled = false;
-  int _earlierTranscriptAnchorGeneration = 0;
+  bool _hasInitializedAnchor = false;
+  AcpThreadScrollAnchor? _scrollAnchor;
+  int _anchorRunStartEntryIndex = 0;
+  List<AcpThreadChild> _forwardChildren = const [];
+  Map<int, int> _forwardFirstChildIndexByEntry = const {};
+  Map<String, int> _forwardChildIndexByKey = const {};
+
+  /// Materialized children before the center anchor, in reverse chronological
+  /// order (index 0 sits immediately above [_forwardChildren].first).
+  final List<AcpThreadChild> _earlierChildren = [];
+  final Map<int, int> _earlierFirstChildIndexByEntry = {};
+  final Map<String, int> _earlierChildIndexByKey = {};
+
+  /// Next unmaterialized entry index counting down toward 0. Zero once every
+  /// earlier entry has been materialized into [_earlierChildren].
+  int _earlierNextEntryIndex = 0;
+  int _estimatedUnmaterializedEarlierChildren = 0;
+
+  int _firstQueuedEntryIndex = 0;
+  bool _historyBeforeQueueEndsWithUsage = false;
   int? _stickyPromptIndex;
 
   /// The entry whose corner shows its actions; at most one at a time.
@@ -363,6 +407,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   bool _stickyUpdateScheduled = false;
   bool _tailAnchorScheduled = false;
   bool _userOwnsScrollPosition = false;
+  late bool _awaitingInitialTailJump = widget.followTail;
 
   /// Whether the thread last scrolled a target to the top of the viewport
   /// (a search match, a prompt, the unread divider, the first message). A
@@ -404,6 +449,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     if (!oldWidget.followTail && widget.followTail) {
       _userOwnsScrollPosition = false;
       _setTargetAtViewportTop(false);
+    } else if (oldWidget.followTail &&
+        !widget.followTail &&
+        _awaitingInitialTailJump) {
+      _awaitingInitialTailJump = false;
     }
     if (oldWidget.controller != widget.controller) {
       (oldWidget.controller ?? _ownedController)?.removeListener(
@@ -435,8 +484,6 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
     final generation = ++_searchRevealGeneration;
     _userOwnsScrollPosition = true;
-    _earlierTranscriptAnchorGeneration += 1;
-    _earlierTranscriptLoadScheduled = false;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || widget.searchFocus?.serial != focus.serial) return;
       if (focus.entryIndex < 0 || focus.entryIndex >= widget.entries.length) {
@@ -527,75 +574,265 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         !identical(_threadEntries, widget.entries) ||
         _splitBeforeEntryIndex != nextSplit;
     if (!entriesChanged) return;
-    final initialProjection = _threadEntries == null;
-    final firstLoadedEntryId = _threadEntries
-        ?.elementAtOrNull(_loadedStartEntryIndex)
-        ?.id;
+    final previousEntries = _threadEntries;
+    final previousSplit = _splitBeforeEntryIndex;
+    final previousAnchor = _scrollAnchor;
+    final previousRunStart = _anchorRunStartEntryIndex;
+    final lowestMaterializedEntryId = _earlierChildren.isEmpty
+        ? null
+        : _earlierChildren.last.entry.id;
     _threadEntries = widget.entries;
     _splitBeforeEntryIndex = nextSplit;
+    _updateQueueMarkers();
+
+    if (widget.entries.isEmpty) {
+      _hasInitializedAnchor = false;
+      _anchorRunStartEntryIndex = 0;
+      _forwardChildren = const [];
+      _earlierChildren.clear();
+      _earlierNextEntryIndex = 0;
+      _estimatedUnmaterializedEarlierChildren = 0;
+      _rebuildForwardIndexes();
+      _rebuildEarlierIndexes();
+      _reportScrollAnchor();
+      return;
+    }
+
+    if (widget.shrinkWrap) {
+      _hasInitializedAnchor = true;
+      _anchorRunStartEntryIndex = 0;
+      _forwardChildren = buildAcpThreadChildren(
+        widget.entries,
+        startEntryIndex: 0,
+        splitBeforeEntryIndex: nextSplit,
+        expandedActivities: _expandedActivities,
+      );
+      _earlierChildren.clear();
+      _earlierNextEntryIndex = 0;
+      _estimatedUnmaterializedEarlierChildren = 0;
+      _rebuildForwardIndexes();
+      _rebuildEarlierIndexes();
+      _reportScrollAnchor();
+      return;
+    }
+
+    if (previousAnchor != null) {
+      final retainedEntry = widget.entries.indexWhere(
+        (entry) => entry.id == previousAnchor.entryId,
+      );
+      if (retainedEntry >= 0) {
+        final runStart = acpToolRunStart(
+          widget.entries,
+          retainedEntry,
+          splitBeforeEntryIndex: nextSplit,
+        );
+        final tailChildren = buildAcpThreadChildren(
+          widget.entries,
+          startEntryIndex: runStart,
+          splitBeforeEntryIndex: nextSplit,
+          expandedActivities: _expandedActivities,
+        );
+        final splitAt = _resolveAnchorSplit(
+          tailChildren,
+          childKey: previousAnchor.childKey,
+          entryIndex: retainedEntry,
+        );
+        _anchorRunStartEntryIndex = runStart;
+        _forwardChildren = tailChildren.sublist(splitAt);
+        final preAnchorFromRun = tailChildren.sublist(0, splitAt);
+        final canReuseEarlier =
+            previousEntries != null &&
+            previousSplit == nextSplit &&
+            previousRunStart == runStart &&
+            _entriesPrefixUnchanged(
+              previousEntries,
+              widget.entries,
+              runStart,
+            ) &&
+            _earlierLeadingMatches(preAnchorFromRun);
+        if (!canReuseEarlier) {
+          _resetEarlierHistory(
+            preAnchorFromRun: preAnchorFromRun,
+            nextEntryIndex: runStart,
+            materializeThroughEntryId: lowestMaterializedEntryId,
+          );
+        }
+        _rebuildForwardIndexes();
+        _reportScrollAnchor();
+        return;
+      }
+    }
+
+    _initializeAnchor(nextSplit);
+  }
+
+  void _initializeAnchor(int? nextSplit) {
+    final initialAnchor = _hasInitializedAnchor
+        ? null
+        : widget.initialScrollAnchor;
+    _hasInitializedAnchor = true;
+    if (initialAnchor != null) {
+      final entryIndex = widget.entries.indexWhere(
+        (entry) => entry.id == initialAnchor.entryId,
+      );
+      if (entryIndex >= 0) {
+        final runStart = acpToolRunStart(
+          widget.entries,
+          entryIndex,
+          splitBeforeEntryIndex: nextSplit,
+        );
+        final tailChildren = buildAcpThreadChildren(
+          widget.entries,
+          startEntryIndex: runStart,
+          splitBeforeEntryIndex: nextSplit,
+          expandedActivities: _expandedActivities,
+        );
+        final splitAt = _resolveAnchorSplit(
+          tailChildren,
+          childKey: initialAnchor.childKey,
+          entryIndex: entryIndex,
+        );
+        _anchorRunStartEntryIndex = runStart;
+        _forwardChildren = tailChildren.sublist(splitAt);
+        _resetEarlierHistory(
+          preAnchorFromRun: tailChildren.sublist(0, splitAt),
+          nextEntryIndex: runStart,
+        );
+        _rebuildForwardIndexes();
+        _reportScrollAnchor();
+        return;
+      }
+    }
+
     if (widget.followTail) {
       final tail = projectAcpThreadWindow(
         widget.entries,
         splitBeforeEntryIndex: nextSplit,
         expandedActivities: _expandedActivities,
       );
-      _loadedStartEntryIndex = tail.startEntryIndex;
-      _initialVisibleChildCount = tail.initialVisibleChildren;
-      _threadChildren = tail.children;
-    } else if (initialProjection || firstLoadedEntryId == null) {
-      _loadedStartEntryIndex = 0;
-      _threadChildren = buildAcpThreadChildren(
+      final splitAt = (tail.children.length - tail.initialVisibleChildren)
+          .clamp(0, tail.children.length);
+      _anchorRunStartEntryIndex = tail.startEntryIndex;
+      _forwardChildren = tail.children.sublist(splitAt);
+      _resetEarlierHistory(
+        preAnchorFromRun: tail.children.sublist(0, splitAt),
+        nextEntryIndex: tail.startEntryIndex,
+      );
+      if (_hasEarlierChildren) {
+        _awaitingInitialTailJump = true;
+      }
+    } else {
+      _anchorRunStartEntryIndex = 0;
+      _forwardChildren = buildAcpThreadChildren(
         widget.entries,
         startEntryIndex: 0,
         splitBeforeEntryIndex: nextSplit,
         expandedActivities: _expandedActivities,
       );
-    } else {
-      final retainedStart = widget.entries.indexWhere(
-        (entry) => entry.id == firstLoadedEntryId,
-      );
-      _loadedStartEntryIndex = retainedStart < 0
-          ? _loadedStartEntryIndex.clamp(0, widget.entries.length)
-          : acpToolRunStart(
-              widget.entries,
-              retainedStart,
-              splitBeforeEntryIndex: nextSplit,
-            );
-      _threadChildren = buildAcpThreadChildren(
-        widget.entries,
-        startEntryIndex: _loadedStartEntryIndex,
-        splitBeforeEntryIndex: nextSplit,
-        expandedActivities: _expandedActivities,
-      );
+      _resetEarlierHistory(preAnchorFromRun: const [], nextEntryIndex: 0);
     }
-    _rebuildThreadChildIndexes();
-    if (widget.followTail) {
-      _renderStartChildIndex =
-          (_threadChildren.length - _initialVisibleChildCount).clamp(
-            0,
-            _threadChildren.length,
+    _rebuildForwardIndexes();
+    _reportScrollAnchor();
+  }
+
+  int _resolveAnchorSplit(
+    List<AcpThreadChild> tailChildren, {
+    required String childKey,
+    required int entryIndex,
+  }) {
+    final byKey = tailChildren.indexWhere(
+      (child) => child.keyValue == childKey,
+    );
+    if (byKey >= 0) return byKey;
+    final byEntry = tailChildren.indexWhere(
+      (child) => child.entryIndex >= entryIndex,
+    );
+    return byEntry >= 0 ? byEntry : 0;
+  }
+
+  bool _entriesPrefixUnchanged(
+    List<AcpTimelineEntry> previous,
+    List<AcpTimelineEntry> next,
+    int count,
+  ) {
+    if (previous.length < count || next.length < count) return false;
+    for (var i = 0; i < count; i++) {
+      if (!identical(previous[i], next[i])) return false;
+    }
+    return true;
+  }
+
+  bool _earlierLeadingMatches(List<AcpThreadChild> preAnchorFromRun) {
+    if (_earlierChildren.length < preAnchorFromRun.length) return false;
+    for (var i = 0; i < preAnchorFromRun.length; i++) {
+      final expected = preAnchorFromRun[preAnchorFromRun.length - 1 - i];
+      final existing = _earlierChildren[i];
+      if (existing.keyValue != expected.keyValue ||
+          !identical(existing.entry, expected.entry) ||
+          existing.markdown != expected.markdown) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void _resetEarlierHistory({
+    required List<AcpThreadChild> preAnchorFromRun,
+    required int nextEntryIndex,
+    String? materializeThroughEntryId,
+  }) {
+    _earlierChildren
+      ..clear()
+      ..addAll(preAnchorFromRun.reversed);
+    _earlierNextEntryIndex = nextEntryIndex;
+    _estimatedUnmaterializedEarlierChildren = nextEntryIndex == 0
+        ? 0
+        : estimateAcpThreadChildCount(
+            widget.entries,
+            startEntryIndex: 0,
+            endEntryIndex: nextEntryIndex,
+            splitBeforeEntryIndex: _splitBeforeEntryIndex,
+            expandedActivities: _expandedActivities,
           );
-    } else {
-      final maxStart = _threadChildren.isEmpty ? 0 : _threadChildren.length - 1;
-      _renderStartChildIndex = _renderStartChildIndex.clamp(0, maxStart);
+    _rebuildEarlierIndexes();
+    if (materializeThroughEntryId != null && _earlierNextEntryIndex > 0) {
+      final targetIndex = widget.entries.indexWhere(
+        (entry) => entry.id == materializeThroughEntryId,
+      );
+      if (targetIndex >= 0 && targetIndex < _earlierNextEntryIndex) {
+        _materializeEarlierThroughEntry(targetIndex);
+      }
     }
   }
 
   void _refreshTranscriptDisclosure() {
-    // Keep the current history window, including pages the reader opened.
-    final firstKey = _threadChildren
-        .elementAtOrNull(_renderStartChildIndex)
-        ?.keyValue;
-    _earlierTranscriptAnchorGeneration++;
-    _earlierTranscriptLoadScheduled = false;
-    _threadChildren = buildAcpThreadChildren(
+    if (widget.entries.isEmpty) return;
+    final anchor = _scrollAnchor;
+    final lowestMaterializedEntryIndex = _earlierNextEntryIndex;
+    final runStart = _anchorRunStartEntryIndex.clamp(0, widget.entries.length);
+    final tailChildren = buildAcpThreadChildren(
       widget.entries,
-      startEntryIndex: _loadedStartEntryIndex,
+      startEntryIndex: runStart,
       splitBeforeEntryIndex: _splitBeforeEntryIndex,
       expandedActivities: _expandedActivities,
     );
-    _rebuildThreadChildIndexes();
-    _renderStartChildIndex = _childIndexByKey[firstKey] ?? 0;
+    final splitAt = anchor == null
+        ? 0
+        : _resolveAnchorSplit(
+            tailChildren,
+            childKey: anchor.childKey,
+            entryIndex: runStart,
+          );
+    _forwardChildren = tailChildren.sublist(splitAt);
+    _resetEarlierHistory(
+      preAnchorFromRun: tailChildren.sublist(0, splitAt),
+      nextEntryIndex: runStart,
+    );
+    if (lowestMaterializedEntryIndex < _earlierNextEntryIndex) {
+      _materializeEarlierThroughEntry(lowestMaterializedEntryIndex);
+    }
+    _rebuildForwardIndexes();
+    _reportScrollAnchor();
   }
 
   void _toggleActivity(String id) {
@@ -608,11 +845,26 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _scheduleStickyUpdate();
   }
 
-  void _rebuildThreadChildIndexes() {
+  void _updateQueueMarkers() {
+    final firstQueuedEntry =
+        widget.entries.lastIndexWhere(
+          (entry) => entry is! AcpUserPromptEntry || !entry.queued,
+        ) +
+        1;
+    _firstQueuedEntryIndex = firstQueuedEntry;
+    _historyBeforeQueueEndsWithUsage =
+        firstQueuedEntry > 0 &&
+        switch (widget.entries[firstQueuedEntry - 1]) {
+          AcpUsageEntry(:final usage) => usage.hasData,
+          _ => false,
+        };
+  }
+
+  void _rebuildForwardIndexes() {
     final firstChildIndexByEntry = <int, int>{};
     final childIndexByKey = <String, int>{};
-    for (var index = 0; index < _threadChildren.length; index++) {
-      final child = _threadChildren[index];
+    for (var index = 0; index < _forwardChildren.length; index++) {
+      final child = _forwardChildren[index];
       if (child.toolGroupEntryIndices case final groupIndices?) {
         for (final entryIndex in groupIndices) {
           firstChildIndexByEntry.putIfAbsent(entryIndex, () => index);
@@ -627,18 +879,103 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         }
       }
     }
-    _firstChildIndexByEntry = firstChildIndexByEntry;
-    _childIndexByKey = childIndexByKey;
-    final firstQueuedEntry =
-        widget.entries.lastIndexWhere(
-          (entry) => entry is! AcpUserPromptEntry || !entry.queued,
-        ) +
-        1;
-    // A tail window can start in the middle of the queue. Its first loaded
-    // prompt gets the cursor only when it is also the first waiting prompt.
-    _queueStartChildIndex = firstQueuedEntry == widget.entries.length
-        ? _threadChildren.length
-        : firstChildIndexByEntry[firstQueuedEntry] ?? -1;
+    _forwardFirstChildIndexByEntry = firstChildIndexByEntry;
+    _forwardChildIndexByKey = childIndexByKey;
+  }
+
+  void _rebuildEarlierIndexes() {
+    _earlierFirstChildIndexByEntry.clear();
+    _earlierChildIndexByKey.clear();
+    for (var index = 0; index < _earlierChildren.length; index++) {
+      _indexEarlierChild(_earlierChildren[index], index);
+    }
+  }
+
+  void _indexEarlierChild(AcpThreadChild child, int reverseIndex) {
+    if (child.toolGroupEntryIndices case final groupIndices?) {
+      for (final entryIndex in groupIndices) {
+        _earlierFirstChildIndexByEntry[entryIndex] = reverseIndex;
+      }
+    } else {
+      // Earlier children are added bottom-to-top, so overwriting keeps the
+      // largest reverseIndex (the visually topmost child of that entry).
+      _earlierFirstChildIndexByEntry[child.entryIndex] = reverseIndex;
+    }
+    _earlierChildIndexByKey[child.keyValue] = reverseIndex;
+    if (child.toolGroupEntries case final groupEntries?) {
+      for (final groupEntry in groupEntries) {
+        _earlierChildIndexByKey[groupEntry.id] = reverseIndex;
+      }
+    }
+  }
+
+  void _reportScrollAnchor() {
+    final first = _forwardChildren.firstOrNull;
+    final next = first == null
+        ? null
+        : AcpThreadScrollAnchor(
+            entryId: first.entry.id,
+            childKey: first.keyValue,
+          );
+    if (_scrollAnchor == next) return;
+    _scrollAnchor = next;
+    widget.onScrollAnchorChanged?.call(next);
+  }
+
+  bool get _hasEarlierChildren =>
+      _earlierChildren.isNotEmpty || _earlierNextEntryIndex > 0;
+
+  int get _estimatedEarlierChildCount => _earlierNextEntryIndex == 0
+      ? _earlierChildren.length
+      : _earlierChildren.length +
+            math.max(1, _estimatedUnmaterializedEarlierChildren);
+
+  void _materializeNextEarlierRun() {
+    if (_earlierNextEntryIndex <= 0) return;
+    final previousEnd = _earlierNextEntryIndex;
+    final runStart = acpToolRunStart(
+      widget.entries,
+      previousEnd - 1,
+      splitBeforeEntryIndex: _splitBeforeEntryIndex,
+    );
+    final estimated = estimateAcpThreadChildCount(
+      widget.entries,
+      startEntryIndex: runStart,
+      endEntryIndex: previousEnd,
+      splitBeforeEntryIndex: _splitBeforeEntryIndex,
+      expandedActivities: _expandedActivities,
+    );
+    final built = buildAcpThreadChildren(
+      widget.entries,
+      startEntryIndex: runStart,
+      endEntryIndex: previousEnd,
+      splitBeforeEntryIndex: _splitBeforeEntryIndex,
+      expandedActivities: _expandedActivities,
+    );
+    _earlierNextEntryIndex = runStart;
+    _estimatedUnmaterializedEarlierChildren = runStart == 0
+        ? 0
+        : math.max(0, _estimatedUnmaterializedEarlierChildren - estimated);
+    for (var i = built.length - 1; i >= 0; i--) {
+      final child = built[i];
+      final reverseIndex = _earlierChildren.length;
+      _earlierChildren.add(child);
+      _indexEarlierChild(child, reverseIndex);
+    }
+  }
+
+  void _ensureEarlierChild(int reverseIndex) {
+    while (_earlierChildren.length <= reverseIndex &&
+        _earlierNextEntryIndex > 0) {
+      _materializeNextEarlierRun();
+    }
+  }
+
+  void _materializeEarlierThroughEntry(int targetEntryIndex) {
+    while (_earlierNextEntryIndex > targetEntryIndex &&
+        _earlierNextEntryIndex > 0) {
+      _materializeNextEarlierRun();
+    }
   }
 
   void _scheduleTailAnchor({bool reset = false}) {
@@ -662,6 +999,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       final target = position.maxScrollExtent;
       if ((position.pixels - target).abs() > 0.5) {
         position.jumpTo(target);
+      }
+      if (_awaitingInitialTailJump && (target > 0.5 || !_hasEarlierChildren)) {
+        setState(() => _awaitingInitialTailJump = false);
       }
       final priorExtent = _lastTailMaxExtent;
       final stable = priorExtent != null && (priorExtent - target).abs() <= 0.5;
@@ -694,11 +1034,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   }
 
   void _updateStickyPrompt() {
-    final renderObject = _sliverListKey.currentContext?.findRenderObject();
     if (!_controller.hasClients ||
-        renderObject is! RenderSliverMultiBoxAdaptor ||
-        renderObject.firstChild == null ||
-        _threadChildren.isEmpty) {
+        (_forwardChildren.isEmpty && !_hasEarlierChildren)) {
       _setViewportContext(
         stickyPromptIndex: null,
         firstEntryIndex: null,
@@ -707,21 +1044,17 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       return;
     }
 
-    final viewportTop = renderObject.constraints.scrollOffset;
-    var child = renderObject.firstChild;
-    int? firstVisibleChildIndex;
-    while (child != null) {
-      final childTop = renderObject.childScrollOffset(child) ?? 0;
-      final childBottom = childTop + child.size.height;
-      if (childBottom > viewportTop + 0.5) {
-        firstVisibleChildIndex = renderObject.indexOf(child);
-        break;
-      }
-      child = renderObject.childAfter(child);
+    final topVisible = _findTopmostVisibleChild();
+    if (topVisible == null) {
+      _setViewportContext(
+        stickyPromptIndex: null,
+        firstEntryIndex: null,
+        awayFromTop: false,
+      );
+      return;
     }
-    firstVisibleChildIndex ??= renderObject.indexOf(renderObject.lastChild!);
-    final threadChildIndex = _absoluteChildIndex(firstVisibleChildIndex);
-    final entryIndex = _threadChildren[threadChildIndex].entryIndex;
+    final (threadChild, firstVisibleIsTranscript) = topVisible;
+    final entryIndex = threadChild.entryIndex;
 
     int? promptIndex;
     for (var index = entryIndex; index >= 0; index--) {
@@ -730,15 +1063,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         break;
       }
     }
-    final firstVisibleIsTranscript =
-        firstVisibleChildIndex >= _leadingWindowChildCount &&
-        firstVisibleChildIndex <
-            _leadingWindowChildCount +
-                (_threadChildren.length - _renderStartChildIndex);
     final promptIsVisible =
         firstVisibleIsTranscript &&
         promptIndex == entryIndex &&
-        _threadChildren[threadChildIndex].entry is AcpUserPromptEntry;
+        threadChild.entry is AcpUserPromptEntry;
     _setViewportContext(
       stickyPromptIndex: promptIsVisible ? null : promptIndex,
       firstEntryIndex: entryIndex,
@@ -746,37 +1074,124 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           _controller.position.pixels >
           _controller.position.minScrollExtent + 1,
     );
-    _reportLastVisibleEntry(renderObject);
+    _reportLastVisibleEntry();
+  }
+
+  (AcpThreadChild, bool)? _findTopmostVisibleChild() {
+    final earlierSliver = _earlierSliverKey.currentContext?.findRenderObject();
+    if (earlierSliver is RenderSliverMultiBoxAdaptor &&
+        earlierSliver.firstChild != null &&
+        (earlierSliver.geometry?.paintExtent ?? 0) > 0.5) {
+      final visibleTop =
+          earlierSliver.constraints.scrollOffset +
+          earlierSliver.constraints.remainingPaintExtent;
+      var child = earlierSliver.lastChild;
+      while (child != null) {
+        final childBottom = earlierSliver.childScrollOffset(child) ?? 0;
+        if (childBottom < visibleTop - 0.5) {
+          final reverseIndex = earlierSliver.indexOf(child);
+          if (reverseIndex >= 0 && reverseIndex < _earlierChildren.length) {
+            return (_earlierChildren[reverseIndex], true);
+          }
+          break;
+        }
+        child = earlierSliver.childBefore(child);
+      }
+    }
+
+    final forwardSliver = _forwardSliverKey.currentContext?.findRenderObject();
+    if (forwardSliver is! RenderSliverMultiBoxAdaptor ||
+        forwardSliver.firstChild == null ||
+        _forwardChildren.isEmpty) {
+      return null;
+    }
+    final viewportTop = forwardSliver.constraints.scrollOffset;
+    var child = forwardSliver.firstChild;
+    int? firstVisibleChildIndex;
+    while (child != null) {
+      final childTop = forwardSliver.childScrollOffset(child) ?? 0;
+      final childBottom = childTop + child.size.height;
+      if (childBottom > viewportTop + 0.5) {
+        firstVisibleChildIndex = forwardSliver.indexOf(child);
+        break;
+      }
+      child = forwardSliver.childAfter(child);
+    }
+    firstVisibleChildIndex ??= forwardSliver.indexOf(forwardSliver.lastChild!);
+    final isTranscript =
+        firstVisibleChildIndex >= 0 &&
+        firstVisibleChildIndex < _forwardChildren.length;
+    final clamped = firstVisibleChildIndex.clamp(
+      0,
+      _forwardChildren.length - 1,
+    );
+    return (_forwardChildren[clamped], isTranscript);
   }
 
   /// Tells the owner which row is the last one on screen.
-  void _reportLastVisibleEntry(RenderSliverMultiBoxAdaptor sliver) {
+  void _reportLastVisibleEntry() {
     final report = widget.onLastVisibleEntryChanged;
     if (report == null) return;
-    final viewportBottom =
-        sliver.constraints.scrollOffset +
-        sliver.constraints.remainingPaintExtent;
     (int, String)? lastVisible;
-    for (
-      var child = sliver.firstChild;
-      child != null;
-      child = sliver.childAfter(child)
-    ) {
-      final top = sliver.childScrollOffset(child) ?? 0;
-      if (top >= viewportBottom) break;
-      final index = sliver.indexOf(child);
-      final absolute =
-          index - _leadingWindowChildCount + _renderStartChildIndex;
-      if (absolute >= 0 && absolute < _threadChildren.length) {
-        final row = _threadChildren[absolute];
-        lastVisible = _lastVisibleEntryForRow(
-          row,
-          rowBox: child,
-          rowTop: top,
-          viewportBottom: viewportBottom,
-        );
+
+    final forwardSliver = _forwardSliverKey.currentContext?.findRenderObject();
+    if (forwardSliver is RenderSliverMultiBoxAdaptor &&
+        forwardSliver.firstChild != null &&
+        (forwardSliver.geometry?.paintExtent ?? 0) > 0.5) {
+      final viewportBottom =
+          forwardSliver.constraints.scrollOffset +
+          forwardSliver.constraints.remainingPaintExtent;
+      for (
+        var child = forwardSliver.firstChild;
+        child != null;
+        child = forwardSliver.childAfter(child)
+      ) {
+        final top = forwardSliver.childScrollOffset(child) ?? 0;
+        if (top >= viewportBottom) break;
+        final index = forwardSliver.indexOf(child);
+        if (index >= 0 && index < _forwardChildren.length) {
+          final row = _forwardChildren[index];
+          lastVisible = _lastVisibleEntryForRow(
+            row,
+            rowBox: child,
+            rowTop: top,
+            viewportBottom: viewportBottom,
+          );
+        }
       }
     }
+
+    if (lastVisible == null) {
+      final earlierSliver = _earlierSliverKey.currentContext
+          ?.findRenderObject();
+      if (earlierSliver is RenderSliverMultiBoxAdaptor &&
+          earlierSliver.firstChild != null &&
+          (earlierSliver.geometry?.paintExtent ?? 0) > 0.5) {
+        final viewportBottom = earlierSliver.constraints.scrollOffset;
+        for (
+          var child = earlierSliver.firstChild;
+          child != null;
+          child = earlierSliver.childAfter(child)
+        ) {
+          final bottom = earlierSliver.childScrollOffset(child) ?? 0;
+          final top = bottom + child.size.height;
+          if (top > viewportBottom + 0.5) {
+            final index = earlierSliver.indexOf(child);
+            if (index >= 0 && index < _earlierChildren.length) {
+              final row = _earlierChildren[index];
+              lastVisible = _lastVisibleEntryForRow(
+                row,
+                rowBox: child,
+                rowTop: 0,
+                viewportBottom: top - viewportBottom,
+              );
+            }
+            break;
+          }
+        }
+      }
+    }
+
     if (lastVisible == null || lastVisible == _reportedLastVisibleRow) {
       return;
     }
@@ -831,147 +1246,46 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     return null;
   }
 
-  bool get _hasEarlierTranscript =>
-      _loadedStartEntryIndex > 0 || _renderStartChildIndex > 0;
-
-  int get _leadingWindowChildCount => _hasEarlierTranscript ? 1 : 0;
-
-  int _absoluteChildIndex(int sliverChildIndex) =>
-      (sliverChildIndex - _leadingWindowChildCount + _renderStartChildIndex)
-          .clamp(_renderStartChildIndex, _threadChildren.length - 1);
-
-  void _revealEarlierTranscriptPage({
-    int pageChildren = _earlierTranscriptPageChildren,
-  }) {
-    final currentVisible = _threadChildren.length - _renderStartChildIndex;
-    final desiredVisible = currentVisible + pageChildren;
-    final prefix = <AcpThreadChild>[];
-    while (_loadedStartEntryIndex > 0 &&
-        _threadChildren.length + prefix.length < desiredVisible) {
-      final previousEnd = _loadedStartEntryIndex;
-      final runStart = acpToolRunStart(
-        widget.entries,
-        previousEnd - 1,
-        splitBeforeEntryIndex: _splitBeforeEntryIndex,
-      );
-      _loadedStartEntryIndex = runStart;
-      prefix.insertAll(
-        0,
-        buildAcpThreadChildren(
-          widget.entries,
-          startEntryIndex: runStart,
-          endEntryIndex: previousEnd,
-          splitBeforeEntryIndex: _splitBeforeEntryIndex,
-          expandedActivities: _expandedActivities,
-        ),
-      );
-    }
-    if (prefix.isNotEmpty) {
-      _threadChildren = <AcpThreadChild>[...prefix, ..._threadChildren];
-      _rebuildThreadChildIndexes();
-    }
-    _renderStartChildIndex = (_threadChildren.length - desiredVisible).clamp(
-      0,
-      _threadChildren.length,
-    );
-  }
-
   void _fillUnderfilledTranscript(ScrollPosition position) {
     if (widget.shrinkWrap ||
-        !_hasEarlierTranscript ||
-        _earlierTranscriptLoadScheduled ||
+        !_hasEarlierChildren ||
         !position.hasContentDimensions ||
-        position.maxScrollExtent > position.minScrollExtent + 1) {
+        position.maxScrollExtent > 0.5 ||
+        position.isScrollingNotifier.value) {
       return;
     }
-    // A short final segment or collapsed tool can leave no room to drag.
-    // Lay out one more row per frame until the restored thread can scroll.
-    setState(() => _revealEarlierTranscriptPage(pageChildren: 1));
+    // A short final segment or collapsed thought leaves the forward sliver
+    // shorter than the viewport, which would expose blank space at offset 0.
+    // Promote one row at a time from the reverse sliver into the forward
+    // sliver until the tail fills the viewport (or all earlier rows move over).
+    _ensureEarlierChild(0);
+    if (_earlierChildren.isEmpty) return;
+    double? promotedHeight;
+    final earlierSliver = _earlierSliverKey.currentContext?.findRenderObject();
+    if (earlierSliver is RenderSliverMultiBoxAdaptor) {
+      final first = earlierSliver.firstChild;
+      if (first != null && earlierSliver.indexOf(first) == 0) {
+        promotedHeight = first.size.height;
+      }
+    }
+    setState(() {
+      final promoted = _earlierChildren.removeAt(0);
+      _forwardChildren = <AcpThreadChild>[promoted, ..._forwardChildren];
+      if (promoted.entryIndex < _anchorRunStartEntryIndex) {
+        _anchorRunStartEntryIndex = promoted.entryIndex;
+      }
+      _rebuildForwardIndexes();
+      _rebuildEarlierIndexes();
+      _reportScrollAnchor();
+    });
+    if (promotedHeight != null &&
+        promotedHeight > 0 &&
+        (!widget.followTail || _userOwnsScrollPosition) &&
+        position.pixels < -0.5) {
+      position.correctPixels(position.pixels + promotedHeight);
+    }
     _scheduleStickyUpdate();
     _scheduleTailAnchor(reset: true);
-  }
-
-  void _revealEarlierMessagesFromButton() {
-    if (!_hasEarlierTranscript) return;
-    widget.onStickyPromptTap?.call();
-    _setTargetAtViewportTop(true);
-    // A button promises navigation, not an invisible anchor-preserving prepend.
-    // Cancel any pending automatic page and expose the newly materialized
-    // history at the top of the viewport immediately.
-    _earlierTranscriptAnchorGeneration += 1;
-    _earlierTranscriptLoadScheduled = false;
-    setState(_revealEarlierTranscriptPage);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_controller.hasClients) return;
-      _controller.jumpTo(_controller.position.minScrollExtent);
-      _scheduleStickyUpdate();
-    });
-  }
-
-  void _scheduleEarlierTranscriptPage({
-    bool force = false,
-    int pageChildren = _earlierTranscriptPageChildren,
-  }) {
-    if (!_hasEarlierTranscript ||
-        _earlierTranscriptLoadScheduled ||
-        (widget.followTail && !force)) {
-      return;
-    }
-    _earlierTranscriptLoadScheduled = true;
-    final generation = ++_earlierTranscriptAnchorGeneration;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (generation != _earlierTranscriptAnchorGeneration) return;
-      if (!mounted || !_controller.hasClients || !_hasEarlierTranscript) {
-        _earlierTranscriptLoadScheduled = false;
-        return;
-      }
-      final position = _controller.position;
-      final distanceFromBottom = position.maxScrollExtent - position.pixels;
-      setState(() => _revealEarlierTranscriptPage(pageChildren: pageChildren));
-      _settleEarlierTranscriptAnchor(
-        generation: generation,
-        distanceFromBottom: distanceFromBottom,
-      );
-    });
-  }
-
-  void _settleEarlierTranscriptAnchor({
-    required int generation,
-    required double distanceFromBottom,
-    double? priorMaxExtent,
-    int stableFrames = 0,
-    int attempt = 0,
-  }) {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted ||
-          generation != _earlierTranscriptAnchorGeneration ||
-          !_controller.hasClients) {
-        _earlierTranscriptLoadScheduled = false;
-        return;
-      }
-      final position = _controller.position;
-      final maxExtent = position.maxScrollExtent;
-      final target = (maxExtent - distanceFromBottom).clamp(
-        position.minScrollExtent,
-        maxExtent,
-      );
-      if ((position.pixels - target).abs() > 0.5) position.jumpTo(target);
-      final extentStable =
-          priorMaxExtent != null && (priorMaxExtent - maxExtent).abs() <= 0.5;
-      final nextStableFrames = extentStable ? stableFrames + 1 : 0;
-      if (nextStableFrames >= 2 || attempt >= 23) {
-        _earlierTranscriptLoadScheduled = false;
-        _scheduleStickyUpdate();
-        return;
-      }
-      _settleEarlierTranscriptAnchor(
-        generation: generation,
-        distanceFromBottom: distanceFromBottom,
-        priorMaxExtent: maxExtent,
-        stableFrames: nextStableFrames,
-        attempt: attempt + 1,
-      );
-    });
   }
 
   void _showPromptNavigation() {
@@ -1009,14 +1323,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _searchRevealGeneration++;
       _searchRevealSeeking = false;
       _userOwnsScrollPosition = true;
-      _setTargetAtViewportTop(false);
-      _earlierTranscriptAnchorGeneration += 1;
-      _earlierTranscriptLoadScheduled = false;
-      _showPromptNavigation();
-      if (notification.metrics.pixels <=
-          notification.metrics.minScrollExtent + 64) {
-        _scheduleEarlierTranscriptPage(force: true);
+      if (_awaitingInitialTailJump) {
+        setState(() => _awaitingInitialTailJump = false);
       }
+      _setTargetAtViewportTop(false);
+      _showPromptNavigation();
     }
     return false;
   }
@@ -1032,30 +1343,74 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _showPromptNavigation();
     widget.onStickyPromptTap?.call();
     _setTargetAtViewportTop(true);
-    if (_hasEarlierTranscript) {
-      setState(_revealEarlierTranscriptPage);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _scrollToTop();
-      });
+    final generation = ++_searchRevealGeneration;
+    _userOwnsScrollPosition = true;
+    if (_awaitingInitialTailJump) {
+      setState(() => _awaitingInitialTailJump = false);
+    }
+    final reduceMotion =
+        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    if (!_hasEarlierChildren) {
+      final destination = _controller.position.minScrollExtent;
+      if (reduceMotion) {
+        _controller.jumpTo(destination);
+      } else {
+        unawaited(
+          _controller.animateTo(
+            destination,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+          ),
+        );
+      }
       return;
     }
-    final position = _controller.position;
-    final destination = position.minScrollExtent;
-    if (MediaQuery.maybeOf(context)?.disableAnimations ?? false) {
-      _controller.jumpTo(destination);
-      return;
-    }
+    _materializeEarlierThroughEntry(0);
     unawaited(
-      _controller.animateTo(
-        destination,
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOutCubic,
+      _seekToTopOfEarlierHistory(
+        reduceMotion: reduceMotion,
+        isCurrent: () => generation == _searchRevealGeneration,
       ),
     );
   }
 
-  RenderBox? _findMaterializedSliverChild(int targetChildIndex) {
-    final sliver = _sliverListKey.currentContext?.findRenderObject();
+  Future<void> _seekToTopOfEarlierHistory({
+    required bool reduceMotion,
+    required bool Function() isCurrent,
+  }) async {
+    final topReverseIndex = _earlierChildren.length - 1;
+    for (var attempt = 0; attempt < 16; attempt++) {
+      if (!mounted || !_controller.hasClients || !isCurrent()) return;
+      final position = _controller.position;
+      final destination = position.minScrollExtent;
+      final topMaterialized =
+          topReverseIndex < 0 ||
+          _findMaterializedSliverChild(_earlierSliverKey, topReverseIndex) !=
+              null;
+      if (topMaterialized && (position.pixels - destination).abs() <= 0.5) {
+        return;
+      }
+      if (reduceMotion) {
+        _controller.jumpTo(destination);
+      } else {
+        final screens =
+            ((destination - position.pixels).abs() / position.viewportDimension)
+                .clamp(0, 6);
+        await _controller.animateTo(
+          destination,
+          duration: Duration(milliseconds: 140 + (screens * 20).round()),
+          curve: Curves.easeOutCubic,
+        );
+      }
+      await WidgetsBinding.instance.endOfFrame;
+    }
+  }
+
+  RenderBox? _findMaterializedSliverChild(
+    GlobalKey sliverKey,
+    int targetChildIndex,
+  ) {
+    final sliver = sliverKey.currentContext?.findRenderObject();
     if (sliver is! RenderSliverMultiBoxAdaptor) return null;
     var child = sliver.firstChild;
     while (child != null) {
@@ -1068,8 +1423,6 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   }
 
   Element? _findGroupElement(String groupKeyValue) {
-    final sliverElement = _sliverListKey.currentContext;
-    if (sliverElement == null) return null;
     final groupKey = ValueKey<String>(groupKeyValue);
     Element? groupElement;
 
@@ -1085,8 +1438,13 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       element.visitChildren((child) => findGroupElement(child, depth + 1));
     }
 
-    sliverElement.visitChildElements((child) => findGroupElement(child, 0));
-    return groupElement;
+    for (final sliverKey in [_forwardSliverKey, _earlierSliverKey]) {
+      final sliverElement = sliverKey.currentContext;
+      if (sliverElement == null) continue;
+      sliverElement.visitChildElements((child) => findGroupElement(child, 0));
+      if (groupElement != null) return groupElement;
+    }
+    return null;
   }
 
   (int, String) _lastVisibleEntryForRow(
@@ -1162,6 +1520,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   }
 
   Future<void> _revealGroupedToolTarget({
+    required GlobalKey sliverKey,
     required int targetChildIndex,
     required String groupKeyValue,
     required String entryId,
@@ -1169,13 +1528,13 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     required bool reduceMotion,
     required bool Function() superseded,
   }) async {
-    var groupBox = _findMaterializedSliverChild(targetChildIndex);
+    var groupBox = _findMaterializedSliverChild(sliverKey, targetChildIndex);
     var targetBox = _findGroupedToolRenderBox(groupKeyValue, entryId);
     if (reduceMotion) {
       if (targetBox == null) {
         await WidgetsBinding.instance.endOfFrame;
         if (superseded()) return;
-        groupBox = _findMaterializedSliverChild(targetChildIndex);
+        groupBox = _findMaterializedSliverChild(sliverKey, targetChildIndex);
         targetBox = _findGroupedToolRenderBox(groupKeyValue, entryId);
       }
     } else {
@@ -1185,7 +1544,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       var stableFrames = 0;
       for (var frame = 0; frame < 48; frame++) {
         if (superseded()) return;
-        groupBox = _findMaterializedSliverChild(targetChildIndex);
+        groupBox = _findMaterializedSliverChild(sliverKey, targetChildIndex);
         targetBox = _findGroupedToolRenderBox(groupKeyValue, entryId);
         final currentTarget = targetBox;
         if (groupBox != null &&
@@ -1213,7 +1572,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         await WidgetsBinding.instance.endOfFrame;
       }
       if (superseded()) return;
-      groupBox = _findMaterializedSliverChild(targetChildIndex);
+      groupBox = _findMaterializedSliverChild(sliverKey, targetChildIndex);
       targetBox = _findGroupedToolRenderBox(groupKeyValue, entryId);
     }
 
@@ -1253,37 +1612,27 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     bool superseded() =>
         !mounted || !_controller.hasClients || !(isCurrent?.call() ?? true);
     if (!_controller.hasClients) return;
-    int? resolveTarget() =>
-        (childKey == null ? null : _childIndexByKey[childKey]) ??
-        _firstChildIndexByEntry[entryIndex];
-    var absoluteTargetChildIndex = resolveTarget();
-    if (absoluteTargetChildIndex == null &&
-        entryIndex < _loadedStartEntryIndex) {
-      final runStart = acpToolRunStart(
-        widget.entries,
-        entryIndex,
-        splitBeforeEntryIndex: _splitBeforeEntryIndex,
-      );
-      setState(() {
-        final prefix = buildAcpThreadChildren(
-          widget.entries,
-          startEntryIndex: runStart,
-          endEntryIndex: _loadedStartEntryIndex,
-          splitBeforeEntryIndex: _splitBeforeEntryIndex,
-          expandedActivities: _expandedActivities,
-        );
-        _threadChildren = <AcpThreadChild>[...prefix, ..._threadChildren];
-        _loadedStartEntryIndex = runStart;
-        _renderStartChildIndex = 0;
-        _rebuildThreadChildIndexes();
-      });
+    var isEarlier = false;
+    var targetChildIndex =
+        (childKey == null ? null : _forwardChildIndexByKey[childKey]) ??
+        _forwardFirstChildIndexByEntry[entryIndex];
+    if (targetChildIndex == null) {
+      _materializeEarlierThroughEntry(entryIndex);
+      targetChildIndex =
+          (childKey == null ? null : _earlierChildIndexByKey[childKey]) ??
+          _earlierFirstChildIndexByEntry[entryIndex];
+      isEarlier = targetChildIndex != null;
+    }
+    if (targetChildIndex == null) return;
+    if (_awaitingInitialTailJump) {
+      setState(() => _awaitingInitialTailJump = false);
       await WidgetsBinding.instance.endOfFrame;
       if (superseded()) return;
-      absoluteTargetChildIndex = resolveTarget();
     }
-    final absoluteTarget = absoluteTargetChildIndex;
-    if (absoluteTarget == null) return;
-    final targetRow = _threadChildren[absoluteTarget];
+    final targetRow = isEarlier
+        ? _earlierChildren[targetChildIndex]
+        : _forwardChildren[targetChildIndex];
+    final targetSliverKey = isEarlier ? _earlierSliverKey : _forwardSliverKey;
     String? targetGroupEntryId;
     if (targetRow.toolGroupEntries case final groupEntries?) {
       for (final groupEntry in groupEntries) {
@@ -1296,89 +1645,66 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
     widget.onStickyPromptTap?.call();
     _setTargetAtViewportTop(true);
-    if (absoluteTarget < _renderStartChildIndex) {
-      setState(() => _renderStartChildIndex = absoluteTarget);
-      await WidgetsBinding.instance.endOfFrame;
-      if (superseded()) return;
-    }
-    final targetChildIndex =
-        absoluteTarget - _renderStartChildIndex + _leadingWindowChildCount;
-    // A sticky prompt can be many screens above the viewport and therefore no
-    // longer have a built element. Seek until SliverList materializes it, then
-    // animate to its exact scroll offset. RenderObject.showOnScreen is not
-    // reliable here because a cached off-screen child may be considered
-    // revealed without moving the outer CustomScrollView to its beginning.
+    // A sticky prompt or search match can be many screens away and therefore
+    // have no built element yet. Seek until its SliverList materializes it,
+    // then animate to its exact scroll offset.
     if (!mounted) return;
     final reduceMotion =
         MediaQuery.maybeOf(context)?.disableAnimations ?? false;
-    for (var attempt = 0; attempt < 12; attempt++) {
+    for (var attempt = 0; attempt < 16; attempt++) {
       if (superseded()) return;
-      final sliver = _sliverListKey.currentContext?.findRenderObject();
-      if (sliver is! RenderSliverMultiBoxAdaptor ||
-          sliver.firstChild == null ||
-          sliver.lastChild == null) {
-        return;
-      }
       final position = _controller.position;
-      final sliverOrigin = position.pixels - sliver.constraints.scrollOffset;
-      var child = sliver.firstChild;
-      while (child != null) {
-        if (sliver.indexOf(child) == targetChildIndex) {
-          if (targetGroupEntryId != null) {
-            await _revealGroupedToolTarget(
-              targetChildIndex: targetChildIndex,
-              groupKeyValue: targetRow.keyValue,
-              entryId: targetGroupEntryId,
-              topInset: topInset,
-              reduceMotion: reduceMotion,
-              superseded: superseded,
+      final targetSliver = targetSliverKey.currentContext?.findRenderObject();
+      if (targetSliver is RenderSliverMultiBoxAdaptor) {
+        var child = targetSliver.firstChild;
+        while (child != null) {
+          if (targetSliver.indexOf(child) == targetChildIndex) {
+            if (targetGroupEntryId != null) {
+              await _revealGroupedToolTarget(
+                sliverKey: targetSliverKey,
+                targetChildIndex: targetChildIndex,
+                groupKeyValue: targetRow.keyValue,
+                entryId: targetGroupEntryId,
+                topInset: topInset,
+                reduceMotion: reduceMotion,
+                superseded: superseded,
+              );
+              return;
+            }
+            final viewport = RenderAbstractViewport.of(child);
+            final reveal =
+                viewport.getOffsetToReveal(child, 0).offset - topInset;
+            final destination = reveal.clamp(
+              position.minScrollExtent,
+              position.maxScrollExtent,
             );
+            // A target too near the end to reach the top leaves the view at
+            // the end, where a resize keeps the newest lines.
+            if (reveal > position.maxScrollExtent + 0.5) {
+              _setTargetAtViewportTop(false);
+            }
+            if (reduceMotion) {
+              _controller.jumpTo(destination);
+            } else {
+              await _controller.animateTo(
+                destination,
+                duration: const Duration(milliseconds: 200),
+                curve: Curves.easeOutCubic,
+              );
+            }
             return;
           }
-          final viewport = RenderAbstractViewport.of(child);
-          final reveal = viewport.getOffsetToReveal(child, 0).offset - topInset;
-          final destination = reveal.clamp(
-            position.minScrollExtent,
-            position.maxScrollExtent,
-          );
-          // A target too near the end to reach the top leaves the view at
-          // the end, where a resize keeps the newest lines.
-          if (reveal > position.maxScrollExtent + 0.5) {
-            _setTargetAtViewportTop(false);
-          }
-          if (reduceMotion) {
-            _controller.jumpTo(destination);
-          } else {
-            await _controller.animateTo(
-              destination,
-              duration: const Duration(milliseconds: 200),
-              curve: Curves.easeOutCubic,
-            );
-          }
-          return;
+          child = targetSliver.childAfter(child);
         }
-        child = sliver.childAfter(child);
       }
 
-      final first = sliver.firstChild!;
-      final last = sliver.lastChild!;
-      final firstIndex = sliver.indexOf(first);
-      final lastIndex = sliver.indexOf(last);
-      final firstOffset = sliver.childScrollOffset(first) ?? 0;
-      final lastOffset = sliver.childScrollOffset(last) ?? firstOffset;
-      final visibleSpan = (lastOffset + last.size.height - firstOffset).abs();
-      final averageExtent = (visibleSpan / (lastIndex - firstIndex + 1)).clamp(
-        44.0,
-        position.viewportDimension * 24,
+      final estimate = _estimateOffsetForChild(
+        position: position,
+        isEarlier: isEarlier,
+        targetChildIndex: targetChildIndex,
+        topInset: topInset,
       );
-      final estimate = targetChildIndex < firstIndex
-          ? sliverOrigin +
-                firstOffset -
-                (firstIndex - targetChildIndex) * averageExtent
-          : sliverOrigin +
-                lastOffset +
-                last.size.height +
-                (targetChildIndex - lastIndex - 1) * averageExtent;
+      if (estimate == null) return;
       final destination = estimate.clamp(
         position.minScrollExtent,
         position.maxScrollExtent,
@@ -1398,6 +1724,83 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       }
       await WidgetsBinding.instance.endOfFrame;
     }
+  }
+
+  double? _estimateOffsetForChild({
+    required ScrollPosition position,
+    required bool isEarlier,
+    required int targetChildIndex,
+    required double topInset,
+  }) {
+    double averageExtentOf(RenderSliverMultiBoxAdaptor sliver) {
+      final first = sliver.firstChild!;
+      final last = sliver.lastChild!;
+      final firstIndex = sliver.indexOf(first);
+      final lastIndex = sliver.indexOf(last);
+      final firstOffset = sliver.childScrollOffset(first) ?? 0;
+      final lastOffset = sliver.childScrollOffset(last) ?? firstOffset;
+      final visibleSpan = (lastOffset + last.size.height - firstOffset).abs();
+      return (visibleSpan / (lastIndex - firstIndex + 1)).clamp(
+        44.0,
+        position.viewportDimension * 24,
+      );
+    }
+
+    final earlier = _earlierSliverKey.currentContext?.findRenderObject();
+    final forward = _forwardSliverKey.currentContext?.findRenderObject();
+    final earlierSliver =
+        earlier is RenderSliverMultiBoxAdaptor && earlier.firstChild != null
+        ? earlier
+        : null;
+    final forwardSliver =
+        forward is RenderSliverMultiBoxAdaptor && forward.firstChild != null
+        ? forward
+        : null;
+
+    if (isEarlier) {
+      if (earlierSliver != null) {
+        final first = earlierSliver.firstChild!;
+        final last = earlierSliver.lastChild!;
+        final firstIndex = earlierSliver.indexOf(first);
+        final lastIndex = earlierSliver.indexOf(last);
+        final firstOffset = earlierSliver.childScrollOffset(first) ?? 0;
+        final lastOffset = earlierSliver.childScrollOffset(last) ?? firstOffset;
+        final averageExtent = averageExtentOf(earlierSliver);
+        final distanceUp = targetChildIndex > lastIndex
+            ? lastOffset +
+                  last.size.height +
+                  (targetChildIndex - lastIndex) * averageExtent
+            : firstOffset - (firstIndex - targetChildIndex - 1) * averageExtent;
+        return -distanceUp - topInset;
+      }
+      final averageExtent = forwardSliver == null
+          ? 80.0
+          : averageExtentOf(forwardSliver);
+      return -((targetChildIndex + 1) * averageExtent) - topInset;
+    }
+
+    if (forwardSliver != null) {
+      final sliverOrigin =
+          position.pixels - forwardSliver.constraints.scrollOffset;
+      final first = forwardSliver.firstChild!;
+      final last = forwardSliver.lastChild!;
+      final firstIndex = forwardSliver.indexOf(first);
+      final lastIndex = forwardSliver.indexOf(last);
+      final firstOffset = forwardSliver.childScrollOffset(first) ?? 0;
+      final lastOffset = forwardSliver.childScrollOffset(last) ?? firstOffset;
+      final averageExtent = averageExtentOf(forwardSliver);
+      return targetChildIndex < firstIndex
+          ? sliverOrigin +
+                firstOffset -
+                (firstIndex - targetChildIndex) * averageExtent
+          : sliverOrigin +
+                lastOffset +
+                last.size.height +
+                (targetChildIndex - lastIndex - 1) * averageExtent;
+    }
+    if (earlierSliver == null) return null;
+    final averageExtent = averageExtentOf(earlierSliver);
+    return targetChildIndex * averageExtent - topInset;
   }
 
   /// The active search focus's serial when [entry] holds the match, so a
@@ -1504,42 +1907,27 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
   }
 
-  bool get _historyEndsWithUsage =>
-      _queueStartChildIndex > 0 &&
-      switch (_threadChildren[_queueStartChildIndex - 1]) {
-        AcpThreadChild(entry: AcpUsageEntry(:final usage)) => usage.hasData,
-        _ => false,
-      };
+  Widget? _buildEarlierListChild(BuildContext context, int reverseIndex) {
+    _ensureEarlierChild(reverseIndex);
+    if (reverseIndex >= _earlierChildren.length) return null;
+    return _buildThreadRow(context, _earlierChildren[reverseIndex]);
+  }
 
-  Widget _buildListChild(BuildContext context, int index) {
-    if (_hasEarlierTranscript && index == 0) {
-      final stickyInset = _stickyPromptIndex == null ? 0.0 : 44.0;
-      return SizedBox(
-        key: const ValueKey('acp-earlier-transcript'),
-        height: 44 + stickyInset,
-        child: Align(
-          alignment: Alignment.bottomCenter,
-          child: TextButton.icon(
-            onPressed: _revealEarlierMessagesFromButton,
-            icon: const Icon(Icons.expand_less_rounded, size: 18),
-            label: const Text('Earlier messages'),
-          ),
-        ),
-      );
-    }
-    final absoluteIndex =
-        index - _leadingWindowChildCount + _renderStartChildIndex;
-    if (absoluteIndex == _threadChildren.length) {
+  Widget _buildForwardListChild(BuildContext context, int forwardIndex) {
+    if (forwardIndex == _forwardChildren.length) {
       return Padding(
         key: const ValueKey('acp-message-thread-footer'),
         padding: const EdgeInsets.only(top: FluttyTheme.spacingSm),
         child: Align(alignment: Alignment.centerLeft, child: widget.footer),
       );
     }
-    final threadChild = _threadChildren[absoluteIndex];
+    return _buildThreadRow(context, _forwardChildren[forwardIndex]);
+  }
+
+  Widget _buildThreadRow(BuildContext context, AcpThreadChild threadChild) {
     final entry = threadChild.entry;
     final focus = widget.searchFocus;
-    final corner = _entryCorner(absoluteIndex, threadChild);
+    final corner = _entryCorner(threadChild);
     Widget content;
     if (threadChild.isToolGroup) {
       final groupEntries = threadChild.toolGroupEntries!;
@@ -1621,7 +2009,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         context,
         entry,
         usageTrailing:
-            absoluteIndex == _queueStartChildIndex - 1 && _historyEndsWithUsage
+            threadChild.entryIndex == _firstQueuedEntryIndex - 1 &&
+                _historyBeforeQueueEndsWithUsage
             ? widget.footer
             : null,
         corner: corner,
@@ -1651,30 +2040,26 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                 ) ??
                 false));
     content = _SearchMatchHighlight(active: highlightActive, child: content);
-    final gap = absoluteIndex == 0 || threadChild.isEntryContinuation
+    final isFirstInTranscript =
+        threadChild.entryIndex == 0 && threadChild.isFirstChildOfEntry;
+    final gap = isFirstInTranscript || threadChild.isEntryContinuation
         ? 0.0
         : FluttyTheme.spacingSm;
     return Padding(
       key: ValueKey(threadChild.keyValue),
       padding: EdgeInsets.only(top: gap),
-      child: _withUnreadDivider(absoluteIndex, content),
+      child: _withUnreadDivider(threadChild, content),
     );
   }
 
   /// The time, or marker, for the corner of a top-level entry's last row,
   /// and the actions it shows while open; null when there is nothing to show.
-  ({Widget toggle, Widget? icons})? _entryCorner(
-    int absoluteIndex,
-    AcpThreadChild row,
-  ) {
+  ({Widget toggle, Widget? icons})? _entryCorner(AcpThreadChild row) {
     final entryActions = widget.entryActions;
     if (entryActions == null || row.entry is AcpSubagentTranscriptEntry) {
       return null;
     }
-    final next = absoluteIndex + 1 < _threadChildren.length
-        ? _threadChildren[absoluteIndex + 1]
-        : null;
-    if (next != null && next.entryIndex <= row.lastEntryIndex) return null;
+    if (!row.isLastChildOfEntry(_expandedActivities)) return null;
     final corner = entryActions.cornerFor(row.toolGroupEntries ?? [row.entry]);
     if (corner.isEmpty) return null;
     final id = row.entry.id;
@@ -1709,18 +2094,22 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   /// Puts the unread divider above the first row of its entry. Every row
   /// keeps the same wrapper, so the divider coming or going never resets a
   /// row's state, such as an expanded tool call.
-  Widget _withUnreadDivider(int absoluteIndex, Widget child) {
+  Widget _withUnreadDivider(AcpThreadChild threadChild, Widget child) {
     final divider = widget.unreadDivider;
     final here =
         divider != null &&
-        _firstChildIndexByEntry[divider.entryIndex] == absoluteIndex;
+        threadChild.entryIndex == divider.entryIndex &&
+        threadChild.isFirstChildOfEntry;
+    final showQueuedFooter =
+        widget.footer != null &&
+        threadChild.entryIndex == _firstQueuedEntryIndex &&
+        threadChild.isFirstChildOfEntry &&
+        !_historyBeforeQueueEndsWithUsage;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (widget.footer != null &&
-            absoluteIndex == _queueStartChildIndex &&
-            !_historyEndsWithUsage)
+        if (showQueuedFooter)
           Padding(
             padding: const EdgeInsets.only(bottom: FluttyTheme.spacingSm),
             child: Align(alignment: Alignment.centerLeft, child: widget.footer),
@@ -1750,16 +2139,16 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     final userPromptCount = widget.entries
         .whereType<AcpUserPromptEntry>()
         .length;
-    final visibleTranscriptChildCount =
-        _threadChildren.length - _renderStartChildIndex;
+    final hasEarlierSliver = !widget.shrinkWrap && _hasEarlierChildren;
     final hasFooterRow =
         widget.footer != null &&
-        _queueStartChildIndex == _threadChildren.length &&
-        !_historyEndsWithUsage;
-    final childCount =
-        visibleTranscriptChildCount +
-        _leadingWindowChildCount +
-        (hasFooterRow ? 1 : 0);
+        _firstQueuedEntryIndex == widget.entries.length &&
+        !_historyBeforeQueueEndsWithUsage;
+    final forwardChildCount = _forwardChildren.length + (hasFooterRow ? 1 : 0);
+    final semanticChildCount =
+        _forwardChildren.length +
+        (hasEarlierSliver ? _estimatedEarlierChildCount : 0);
+    final direction = Directionality.of(context);
     final threadContent = AcpImageActions(
       resolver: widget.imageResolver,
       onTap: widget.onTapImage,
@@ -1777,67 +2166,91 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
               // reruns only when that changes; a sliver one would rerun on
               // every scroll frame and rebuild every visible row with it.
               child: LayoutBuilder(
-                builder: (context, constraints) => CustomScrollView(
-                  controller: _controller,
-                  shrinkWrap: widget.shrinkWrap,
-                  // The keyboard or a panel opening below the thread pushes
-                  // its newest lines up instead of covering them. A
-                  // shrink-wrapped thread's viewport grows with its content,
-                  // so it keeps the plain physics.
-                  physics: widget.shrinkWrap
-                      ? widget.physics
-                      : ViewportEndAnchoredScrollPhysics(
-                          parent: widget.physics,
-                          anchorsEnd: _anchorsViewportEnd,
-                          // The keyboard closing pulled the view back to the
-                          // content's end, moving the target down from the
-                          // top: the end is what to keep from then on.
-                          onStartDisplaced: () =>
-                              _setTargetAtViewportTop(false),
+                builder: (context, constraints) {
+                  final gutter = _gutter(constraints.maxWidth);
+                  final resolvedPadding = widget.padding.resolve(direction);
+                  final forwardPadding = hasEarlierSliver
+                      ? EdgeInsets.fromLTRB(
+                          resolvedPadding.left + gutter,
+                          0,
+                          resolvedPadding.right + gutter,
+                          resolvedPadding.bottom,
+                        )
+                      : widget.padding.add(
+                          EdgeInsets.symmetric(horizontal: gutter),
+                        );
+                  return CustomScrollView(
+                    controller: _controller,
+                    shrinkWrap: widget.shrinkWrap,
+                    center: widget.shrinkWrap ? null : _centerKey,
+                    // The keyboard or a panel opening below the thread pushes
+                    // its newest lines up instead of covering them. A
+                    // shrink-wrapped thread's viewport grows with its content,
+                    // so it keeps the plain physics.
+                    physics: widget.shrinkWrap
+                        ? widget.physics
+                        : ViewportEndAnchoredScrollPhysics(
+                            parent: widget.physics,
+                            anchorsEnd: _anchorsViewportEnd,
+                            // The keyboard closing pulled the view back to the
+                            // content's end, moving the target down from the
+                            // top: the end is what to keep from then on.
+                            onStartDisplaced: () =>
+                                _setTargetAtViewportTop(false),
+                          ),
+                    semanticChildCount: semanticChildCount,
+                    slivers: [
+                      if (hasEarlierSliver)
+                        SliverPadding(
+                          padding: EdgeInsets.fromLTRB(
+                            resolvedPadding.left + gutter,
+                            resolvedPadding.top,
+                            resolvedPadding.right + gutter,
+                            0,
+                          ),
+                          sliver: ScrollAnchoringSliverList(
+                            key: _earlierSliverKey,
+                            deferOffscreenReverseLayout: true,
+                            deferLayout: _awaitingInitialTailJump,
+                            delegate: _LazyEarlierSliverChildDelegate(
+                              _buildEarlierListChild,
+                              estimateChildCount: () =>
+                                  _estimatedEarlierChildCount,
+                              findChildIndexCallback: (key) =>
+                                  key is ValueKey<String>
+                                  ? _earlierChildIndexByKey[key.value]
+                                  : null,
+                            ),
+                          ),
                         ),
-                  semanticChildCount: visibleTranscriptChildCount,
-                  slivers: [
-                    SliverPadding(
-                      padding: widget.padding.add(
-                        EdgeInsets.symmetric(
-                          horizontal: _gutter(constraints.maxWidth),
+                      SliverPadding(
+                        key: widget.shrinkWrap ? null : _centerKey,
+                        padding: forwardPadding,
+                        // An image that loads above the viewport keeps the
+                        // reader's place instead of pushing the lines down.
+                        sliver: ScrollAnchoringSliverList(
+                          key: _forwardSliverKey,
+                          delegate: SliverChildBuilderDelegate(
+                            _buildForwardListChild,
+                            childCount: forwardChildCount,
+                            findChildIndexCallback: (key) {
+                              if (key ==
+                                  const ValueKey<String>(
+                                    'acp-message-thread-footer',
+                                  )) {
+                                return hasFooterRow
+                                    ? forwardChildCount - 1
+                                    : null;
+                              }
+                              if (key is! ValueKey<String>) return null;
+                              return _forwardChildIndexByKey[key.value];
+                            },
+                          ),
                         ),
                       ),
-                      // An image that loads above the viewport keeps the
-                      // reader's place instead of pushing the lines down.
-                      sliver: ScrollAnchoringSliverList(
-                        key: _sliverListKey,
-                        delegate: SliverChildBuilderDelegate(
-                          _buildListChild,
-                          childCount: childCount,
-                          findChildIndexCallback: (key) {
-                            if (key ==
-                                const ValueKey<String>(
-                                  'acp-earlier-transcript',
-                                )) {
-                              return _hasEarlierTranscript ? 0 : null;
-                            }
-                            if (key ==
-                                const ValueKey<String>(
-                                  'acp-message-thread-footer',
-                                )) {
-                              return hasFooterRow ? childCount - 1 : null;
-                            }
-                            if (key is! ValueKey<String>) return null;
-                            final absoluteIndex = _childIndexByKey[key.value];
-                            if (absoluteIndex == null ||
-                                absoluteIndex < _renderStartChildIndex) {
-                              return null;
-                            }
-                            return absoluteIndex -
-                                _renderStartChildIndex +
-                                _leadingWindowChildCount;
-                          },
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+                    ],
+                  );
+                },
               ),
             ),
           ),
@@ -1900,6 +2313,22 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     maxContentWidth: widget.maxContentWidth,
     padding: widget.padding,
   );
+}
+
+/// A [SliverChildBuilderDelegate] whose builder lazily materializes children
+/// and reports a live finite [estimatedChildCount] without cutting off fast
+/// scrolls at an earlier estimate.
+class _LazyEarlierSliverChildDelegate extends SliverChildBuilderDelegate {
+  _LazyEarlierSliverChildDelegate(
+    super.builder, {
+    required this.estimateChildCount,
+    super.findChildIndexCallback,
+  }) : super(childCount: null);
+
+  final int Function() estimateChildCount;
+
+  @override
+  int? get estimatedChildCount => estimateChildCount();
 }
 
 class _UserPromptNavigation extends StatelessWidget {

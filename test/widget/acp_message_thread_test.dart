@@ -565,81 +565,76 @@ void main() {
     controller.dispose();
   });
 
-  testWidgets('windows live-follow transcripts to the recent tail', (
-    tester,
-  ) async {
-    final controller = ScrollController();
-    addTearDown(controller.dispose);
-    await tester.pumpWidget(
-      wrap(
-        SizedBox(
-          height: 200,
-          child: AcpMessageThread(
-            controller: controller,
-            followTail: true,
-            entries: [
-              for (var index = 0; index < 200; index++)
-                AcpStatusEntry(
-                  id: 'tail-status-$index',
-                  message: 'status $index',
-                ),
-            ],
+  testWidgets(
+    'anchors live-follow transcripts at the tail and scrolls earlier history continuously',
+    (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(
+        wrap(
+          SizedBox(
+            height: 200,
+            child: AcpMessageThread(
+              controller: controller,
+              followTail: true,
+              entries: [
+                for (var index = 0; index < 200; index++)
+                  AcpStatusEntry(
+                    id: 'tail-status-$index',
+                    message: 'status $index',
+                  ),
+              ],
+            ),
           ),
         ),
-      ),
-    );
-    await tester.pump();
-    await tester.pump();
-    await tester.pump();
+      );
+      await tester.pump();
+      await tester.pump();
+      await tester.pump();
 
-    expect(controller.position.pixels, controller.position.maxScrollExtent);
-    expect(find.byKey(const ValueKey('tail-status-199')), findsOneWidget);
-    expect(
-      tester
-          .widget<CustomScrollView>(find.byType(CustomScrollView))
-          .semanticChildCount,
-      48,
-    );
-    expect(find.byKey(const ValueKey('tail-status-0')), findsNothing);
+      expect(controller.position.pixels, controller.position.maxScrollExtent);
+      expect(find.byKey(const ValueKey('tail-status-199')), findsOneWidget);
+      expect(find.byKey(const ValueKey('tail-status-0')), findsNothing);
+      expect(find.text('Earlier messages'), findsNothing);
+      expect(controller.position.minScrollExtent, lessThan(0));
 
-    controller.jumpTo(controller.position.minScrollExtent);
-    await tester.pump();
-    expect(
-      find.byKey(const ValueKey('acp-earlier-transcript')),
-      findsOneWidget,
-    );
+      // Continuous upward drags cross past the initial 48-row tail window into
+      // earlier history without hitting a wall or tapping a load button.
+      for (var step = 0; step < 30; step++) {
+        if (find
+            .byKey(const ValueKey('tail-status-145'))
+            .evaluate()
+            .isNotEmpty) {
+          break;
+        }
+        await tester.drag(find.byType(CustomScrollView), const Offset(0, 120));
+        await tester.pump();
+      }
+      expect(controller.offset, lessThan(0));
+      expect(find.byKey(const ValueKey('tail-status-145')), findsOneWidget);
+      expect(find.text('Earlier messages'), findsNothing);
 
-    await tester.tap(find.text('Earlier messages'));
-    await tester.pump();
-    await tester.pump();
-
-    expect(
-      tester
-          .widget<CustomScrollView>(find.byType(CustomScrollView))
-          .semanticChildCount,
-      56,
-    );
-
-    await tester.pumpWidget(
-      wrap(
-        SizedBox(
-          height: 200,
-          child: AcpMessageThread(
-            entries: [
-              for (var index = 0; index < 10; index++)
-                AcpStatusEntry(
-                  id: 'short-status-$index',
-                  message: 'short $index',
-                ),
-            ],
+      await tester.pumpWidget(
+        wrap(
+          SizedBox(
+            height: 200,
+            child: AcpMessageThread(
+              entries: [
+                for (var index = 0; index < 10; index++)
+                  AcpStatusEntry(
+                    id: 'short-status-$index',
+                    message: 'short $index',
+                  ),
+              ],
+            ),
           ),
         ),
-      ),
-    );
-    await tester.pump();
-    await tester.pump();
-    expect(tester.takeException(), isNull);
-  });
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('a resize keeps the end of the viewport, new content the start', (
     tester,
@@ -1214,7 +1209,7 @@ void main() {
       tester
           .widget<CustomScrollView>(find.byType(CustomScrollView))
           .semanticChildCount,
-      48,
+      201,
     );
     expect(find.byKey(const ValueKey('resume-new')), findsOneWidget);
     expect(find.byKey(const ValueKey('resume-0')), findsNothing);
@@ -1260,7 +1255,7 @@ void main() {
     expect(find.byKey(const ValueKey('large-118')), findsNothing);
   });
 
-  testWidgets('Earlier messages reveals oversized history immediately', (
+  testWidgets('continuous scrolling reveals oversized history without pausing', (
     tester,
   ) async {
     final controller = ScrollController();
@@ -1292,39 +1287,103 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(find.byKey(finalChunkKey), findsOneWidget);
-    controller.jumpTo(controller.position.minScrollExtent);
-    await tester.pump();
-
     expect(find.byKey(const ValueKey('paged-large')), findsNothing);
     expect(find.byKey(const ValueKey('paged-older')), findsNothing);
-    final childCountBefore = tester
-        .widget<CustomScrollView>(find.byType(CustomScrollView))
-        .semanticChildCount!;
+    expect(find.text('Earlier messages'), findsNothing);
 
-    await tester.tap(find.text('Earlier messages'));
-    await tester.pumpAndSettle();
-
-    expect(controller.offset, controller.position.minScrollExtent);
-    expect(
-      tester
-          .widget<CustomScrollView>(find.byType(CustomScrollView))
-          .semanticChildCount,
-      greaterThan(childCountBefore),
-      reason: 'a button tap must visibly expose a new history page',
-    );
-
-    for (var page = 0; page < 8; page++) {
+    // Scroll continuously upward to the very start without tapping any button.
+    for (var step = 0; step < 24; step++) {
       controller.jumpTo(controller.position.minScrollExtent);
       await tester.pump();
       if (find.byKey(const ValueKey('paged-older')).evaluate().isNotEmpty) {
         break;
       }
-      await tester.tap(find.text('Earlier messages'));
-      await tester.pumpAndSettle();
     }
     expect(find.byKey(const ValueKey('paged-older')), findsOneWidget);
     expect(find.byKey(const ValueKey('paged-large')), findsOneWidget);
+    expect(find.text('Earlier messages'), findsNothing);
   });
+
+  testWidgets(
+    'continuous upward drag crosses the center seam smoothly with sticky prompt, last-visible tracking, and prompt navigation',
+    (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      (int, String)? lastVisible;
+      final entries = <AcpTimelineEntry>[
+        for (var i = 0; i < 80; i++)
+          if (i % 10 == 0)
+            AcpUserPromptEntry(
+              id: 'seam-prompt-$i',
+              parts: [AcpTextPart('Prompt number $i')],
+            )
+          else
+            AcpAssistantMessageEntry(
+              id: 'seam-msg-$i',
+              markdown: 'Message body $i with a bit of prose to fill rows.',
+            ),
+      ];
+      await tester.pumpWidget(
+        wrap(
+          SizedBox(
+            height: 240,
+            child: AcpMessageThread(
+              controller: controller,
+              followTail: true,
+              entries: entries,
+              onLastVisibleEntryChanged: (index, id) =>
+                  lastVisible = (index, id),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('seam-msg-79')), findsOneWidget);
+      expect(lastVisible?.$1, 79);
+
+      // Drag steadily upward across offset 0.0 into the reverse sliver; each
+      // move must shift visible rows by the exact drag delta without jumping.
+      final gesture = await tester.startGesture(
+        tester.getCenter(find.byType(CustomScrollView)),
+      );
+      await gesture.moveBy(const Offset(0, 30));
+      await tester.pump();
+      var crossedZero = false;
+      for (var step = 0; step < 80; step++) {
+        final beforeOffset = controller.offset;
+        await gesture.moveBy(const Offset(0, 40));
+        await tester.pump();
+        expect(
+          controller.offset,
+          lessThan(beforeOffset),
+          reason: 'step $step should keep moving upward without stalling',
+        );
+        if (controller.offset < -400) {
+          crossedZero = true;
+          break;
+        }
+      }
+      await gesture.up();
+      await tester.pumpAndSettle();
+
+      expect(crossedZero, isTrue);
+      expect(lastVisible, isNotNull);
+      expect(lastVisible!.$1, lessThan(40));
+      expect(
+        find.byKey(const ValueKey('acp-sticky-user-prompt')),
+        findsOneWidget,
+      );
+
+      // Scroll-to-top reaches entry 0 cleanly across the reverse sliver.
+      await tester.tap(find.byKey(const ValueKey('acp-scroll-to-top')));
+      await tester.pumpAndSettle();
+      expect(
+        controller.offset,
+        closeTo(controller.position.minScrollExtent, 1),
+      );
+      expect(find.byKey(const ValueKey('seam-prompt-0')), findsOneWidget);
+    },
+  );
 
   testWidgets('keeps long transcripts lazy', (tester) async {
     await tester.pumpWidget(
@@ -2118,45 +2177,49 @@ void main() {
     }
   });
 
-  testWidgets('shows the cursor only when the first queued prompt is loaded', (
-    tester,
-  ) async {
-    final controller = ScrollController();
-    addTearDown(controller.dispose);
-    const cursor = ValueKey('live cursor');
-    await tester.pumpWidget(
-      wrap(
-        AcpMessageThread(
-          controller: controller,
-          followTail: true,
-          entries: [
-            for (var i = 0; i < 12; i++)
-              AcpUserPromptEntry(
-                id: 'queued-$i',
-                queued: true,
-                parts: [AcpTextPart('x' * 2048)],
-              ),
-          ],
-          footer: const SizedBox(key: cursor, height: 12),
+  testWidgets(
+    'shows the cursor only when the first queued prompt is scrolled into view',
+    (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      const cursor = ValueKey('live cursor');
+      await tester.pumpWidget(
+        wrap(
+          AcpMessageThread(
+            controller: controller,
+            followTail: true,
+            entries: [
+              for (var i = 0; i < 12; i++)
+                AcpUserPromptEntry(
+                  id: 'queued-$i',
+                  queued: true,
+                  parts: [AcpTextPart('x' * 2048)],
+                ),
+            ],
+            footer: const SizedBox(key: cursor, height: 12),
+          ),
         ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    controller.jumpTo(controller.position.minScrollExtent);
-    await tester.pump();
-    expect(find.byKey(const ValueKey('queued-4')), findsOneWidget);
-    expect(find.byKey(const ValueKey('queued-0')), findsNothing);
-    expect(find.byKey(cursor), findsNothing);
-    await tester.tap(find.text('Earlier messages'));
-    await tester.pumpAndSettle();
-    expect(find.byKey(cursor), findsOneWidget);
-    expect(
-      tester.getRect(find.byKey(cursor)).bottom,
-      lessThanOrEqualTo(
-        tester.getRect(find.byType(AcpUserPromptView).first).top,
-      ),
-    );
-  });
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('queued-11')), findsOneWidget);
+      expect(find.byKey(const ValueKey('queued-0')), findsNothing);
+      expect(find.byKey(cursor), findsNothing);
+
+      for (var step = 0; step < 12; step++) {
+        controller.jumpTo(controller.position.minScrollExtent);
+        await tester.pump();
+        if (find.byKey(const ValueKey('queued-0')).evaluate().isNotEmpty) break;
+      }
+      expect(find.byKey(const ValueKey('queued-0')), findsOneWidget);
+      expect(find.byKey(cursor), findsOneWidget);
+      expect(
+        tester.getRect(find.byKey(cursor)).bottom,
+        lessThanOrEqualTo(
+          tester.getRect(find.byType(AcpUserPromptView).first).top,
+        ),
+      );
+    },
+  );
 
   testWidgets('Steer now targets only the selected queued message', (
     tester,

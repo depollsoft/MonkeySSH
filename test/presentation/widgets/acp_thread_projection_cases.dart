@@ -397,5 +397,68 @@ void registerPresentationWidgetsAcpThreadProjectionTests() {
       expect(split.children[1].keyValue, 'tool-group-c');
       expect(split.initialVisibleChildren, 2);
     });
+
+    test(
+      'estimateAcpThreadChildCount and child boundary helpers match projection',
+      () {
+        final longMarkdown = List.filled(
+          1200,
+          'A paragraph of response.\n\n',
+        ).join();
+        final entries = <AcpTimelineEntry>[
+          toolEntry('t0'),
+          toolEntry('t1'),
+          AcpAssistantMessageEntry(id: 'long', markdown: longMarkdown),
+          AcpStatusEntry(
+            id: 'compact',
+            message: 'Context compacted',
+            body: AcpAssistantMessageEntry(id: 'body', markdown: longMarkdown),
+          ),
+        ];
+        expect(
+          estimateAcpThreadChildCount(
+            entries,
+            startEntryIndex: 0,
+            endEntryIndex: entries.length,
+          ),
+          greaterThanOrEqualTo(4),
+        );
+        expect(
+          estimateAcpThreadChildCount(
+            entries,
+            startEntryIndex: 0,
+            endEntryIndex: 2,
+          ),
+          1,
+        );
+        expect(
+          estimateAcpThreadChildCount(
+            entries,
+            startEntryIndex: 0,
+            endEntryIndex: 2,
+            splitBeforeEntryIndex: 1,
+          ),
+          2,
+        );
+
+        final collapsed = buildAcpThreadChildren(entries, startEntryIndex: 3);
+        expect(collapsed, hasLength(1));
+        expect(collapsed.single.isFirstChildOfEntry, isTrue);
+        expect(collapsed.single.isLastChildOfEntry(const {}), isTrue);
+
+        final expanded = buildAcpThreadChildren(
+          entries,
+          startEntryIndex: 3,
+          expandedActivities: const {'compact'},
+        );
+        expect(expanded.length, greaterThan(2));
+        expect(expanded.first.isFirstChildOfEntry, isTrue);
+        expect(expanded.first.isLastChildOfEntry(const {'compact'}), isFalse);
+        expect(expanded[1].isFirstChildOfEntry, isFalse);
+        expect(expanded[1].isLastChildOfEntry(const {'compact'}), isFalse);
+        expect(expanded.last.isFirstChildOfEntry, isFalse);
+        expect(expanded.last.isLastChildOfEntry(const {'compact'}), isTrue);
+      },
+    );
   });
 }
