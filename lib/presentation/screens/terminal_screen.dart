@@ -1018,6 +1018,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   AcpSessionKey? _pendingInitialNativeAcpSessionKey;
   String? _pendingInitialNativeAcpBridgeId;
   String? _pendingInitialNativeAcpSessionRef;
+  bool _activatingInitialTmuxWindow = false;
   bool _showTmuxBar = true;
   bool _isTmuxBarExpanded = false;
   // Whether a fold layout keeps the mux navigator open on its own page.
@@ -8054,15 +8055,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     final bridgeId = _pendingInitialNativeAcpBridgeId;
     if (bridgeId != null) {
-      final byBridge = windows
+      return windows
           .where(
             (window) =>
                 window.nativeAcpBridgeId == bridgeId && window.isNativeAcp,
           )
           .firstOrNull;
-      if (byBridge != null) {
-        return byBridge;
-      }
     }
     if (target == null) {
       return null;
@@ -8138,9 +8136,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
       return;
     }
-    _clearPendingInitialMuxWindowTargets();
     if (_activeMuxBackend == RemoteMuxBackend.monkeyMux &&
         targetWindow.isNativeAcp) {
+      _clearPendingInitialMuxWindowTargets();
       try {
         await _openServerOwnedNativeAcpWindow(
           session,
@@ -8166,6 +8164,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
       return;
     }
+    if (_activatingInitialTmuxWindow) {
+      return;
+    }
+    _activatingInitialTmuxWindow = true;
     try {
       await _switchTmuxWindow(
         session,
@@ -8185,7 +8187,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (error is! Exception && !isExpectedSshOperationError(error)) {
         rethrow;
       }
-      _showTmuxActionFailure(error, TmuxSwitchWindowAction(targetWindow.index));
+      if (mounted) {
+        _showTmuxActionFailure(
+          error,
+          TmuxSwitchWindowAction(targetWindow.index),
+        );
+      }
+    } finally {
+      _activatingInitialTmuxWindow = false;
+      if (identical(_pendingInitialTmuxWindowTarget, target) &&
+          _pendingInitialNativeAcpBridgeId == pendingBridgeId) {
+        _clearPendingInitialMuxWindowTargets();
+      }
     }
   }
 

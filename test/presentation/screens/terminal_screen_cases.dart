@@ -11577,6 +11577,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         'fork_ref',
         'unmatched_fork_ref',
         'other_native_active',
+        'recycled_window_id',
         'missing_push',
       ]) {
         testWidgets(
@@ -11670,7 +11671,16 @@ void registerTerminalScreenTests({required int partIndex}) {
                 nativeAcpBridgeId: otherBridgeId,
                 nativeAcpProviderId: AcpBuiltinProviderIds.pi,
               ),
-              if (scenario != 'missing_push')
+              if (scenario == 'recycled_window_id')
+                const TmuxWindow(
+                  index: 2,
+                  id: '@2',
+                  name: 'Pi',
+                  isActive: false,
+                  nativeAcpBridgeId: otherBridgeId,
+                  nativeAcpProviderId: AcpBuiltinProviderIds.pi,
+                )
+              else if (scenario != 'missing_push')
                 const TmuxWindow(
                   index: 2,
                   id: '@2',
@@ -11735,7 +11745,8 @@ void registerTerminalScreenTests({required int partIndex}) {
             );
             await _settle(tester);
 
-            if (scenario == 'missing_push') {
+            if (scenario == 'missing_push' ||
+                scenario == 'recycled_window_id') {
               expect(find.byType(AgentChatScreen), findsNothing);
               expect(
                 find.text('The native agent window is no longer available.'),
@@ -11773,6 +11784,9 @@ void registerTerminalScreenTests({required int partIndex}) {
         (tester) async {
           final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
+          final windowEvents = StreamController<TmuxWindowChangeEvent>();
+          final selectCompleter = Completer<void>();
+          addTearDown(windowEvents.close);
           const bridgeId = '3f9053e1b503a9a6f0ac832fe461346f';
           final activeNativeKey = AcpSessionKey.of(
             hostId: host.id,
@@ -11815,7 +11829,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           when(() => monkeyMuxService.listWindows(session, 'work'))
               .thenAnswer((_) async => windows);
           when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
-              .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+              .thenAnswer((_) => windowEvents.stream);
           when(
             () => monkeyMuxService.selectWindow(
               session,
@@ -11827,6 +11841,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               suppressReplay: any(named: 'suppressReplay'),
             ),
           ).thenAnswer((invocation) async {
+            await selectCompleter.future;
             final index = invocation.positionalArguments[2] as int;
             windows = windows
                 .map(
@@ -11847,6 +11862,37 @@ void registerTerminalScreenTests({required int partIndex}) {
             initialTmuxWindowId: '@1',
             initialTmuxWindowRequiresVisibleSession: true,
           );
+          await _settle(tester);
+
+          // Deliver an intervening snapshot with the previously active native
+          // window still active while selectWindow is still in flight.
+          verify(
+            () => monkeyMuxService.selectWindow(
+              session,
+              'work',
+              0,
+              windowId: '@1',
+              extraFlags: any(named: 'extraFlags'),
+              clientImageSignatures: any(named: 'clientImageSignatures'),
+              suppressReplay: any(named: 'suppressReplay'),
+            ),
+          ).called(1);
+          windowEvents.add(
+            const TmuxWindowSnapshotEvent(
+              TmuxWindow(
+                index: 1,
+                id: '@2',
+                name: 'Antigravity (updated)',
+                isActive: true,
+                nativeAcpBridgeId: bridgeId,
+                nativeAcpProviderId: AcpBuiltinProviderIds.antigravity,
+              ),
+            ),
+          );
+          await _settle(tester);
+          expect(find.byType(AgentChatScreen), findsNothing);
+
+          selectCompleter.complete();
           await _settle(tester);
 
           expect(find.byType(AgentChatScreen), findsNothing);
