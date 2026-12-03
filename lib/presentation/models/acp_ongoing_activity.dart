@@ -273,9 +273,10 @@ List<AcpOngoingItem> acpOngoingActivity(
   AcpSubagentLabel labelFor(String child) {
     final live = session.childStates[child];
     final fields = announced[child];
+    final remembered = session.timeline.childLabels[child];
     return acpSubagentLabel(
-      live?.title ?? fields?['title'],
-      live?.description ?? fields?['description'],
+      live?.title ?? fields?['title'] ?? remembered?.title,
+      live?.description ?? fields?['description'] ?? remembered?.description,
     );
   }
 

@@ -686,6 +686,25 @@ String? acpChildSessionId(String? group) =>
 String acpScopedToolId(String? child, String id) =>
     child == null ? id : 'tool\u0000${child.length}:$child$id';
 
+/// Remembered `title` and `description` from a child session's
+/// `subagent_update` patches.
+typedef AcpChildLabel = ({String? title, String? description});
+
+/// Maximum number of child-session labels retained across timeline trimming.
+const int _kMaxRetainedChildLabels = 256;
+
+/// Maximum UTF-16 code units kept for one remembered child label string.
+const int _kMaxRetainedChildLabelChars = 256;
+
+String? _normalizeChildLabel(Object? value) {
+  if (value is! String) return null;
+  final trimmed = value.trim();
+  if (trimmed.isEmpty) return null;
+  return trimmed.length > _kMaxRetainedChildLabelChars
+      ? '${trimmed.substring(0, _kMaxRetainedChildLabelChars - 1)}…'
+      : trimmed;
+}
+
 /// Immutable snapshot of a session's normalized in-memory timeline.
 @immutable
 final class AcpTimeline {
@@ -697,8 +716,10 @@ final class AcpTimeline {
     this.overflowed = false,
     this.source,
     this.cursors = const AcpSessionCursors.empty(),
+    Map<String, AcpChildLabel> childLabels = const {},
   }) : entries = List<AcpTimelineEntry>.unmodifiable(entries),
-       queuedPrompts = List.unmodifiable(queuedPrompts);
+       queuedPrompts = List.unmodifiable(queuedPrompts),
+       childLabels = Map<String, AcpChildLabel>.unmodifiable(childLabels);
 
   /// Creates the shared empty timeline.
   const AcpTimeline.empty()
@@ -706,7 +727,8 @@ final class AcpTimeline {
       queuedPrompts = const [],
       overflowed = false,
       source = null,
-      cursors = const AcpSessionCursors.empty();
+      cursors = const AcpSessionCursors.empty(),
+      childLabels = const <String, AcpChildLabel>{};
 
   /// Conversation history in delivery order.
   final List<AcpTimelineEntry> entries;
@@ -730,6 +752,10 @@ final class AcpTimeline {
   /// rebuilds the timeline rebuilds them too.
   final AcpSessionCursors cursors;
 
+  /// Latest `title` and `description` seen for each child session announced in
+  /// this timeline, retained even after its launch record is trimmed.
+  final Map<String, AcpChildLabel> childLabels;
+
   /// Whether the timeline currently holds no entries.
   bool get isEmpty => entries.isEmpty && queuedPrompts.isEmpty;
 
@@ -749,6 +775,10 @@ final class AcpTimeline {
           const ListEquality<AcpMessageEntry>().equals(
             queuedPrompts,
             other.queuedPrompts,
+          ) &&
+          const MapEquality<String, AcpChildLabel>().equals(
+            childLabels,
+            other.childLabels,
           );
 
   @override
@@ -757,6 +787,7 @@ final class AcpTimeline {
     cursors,
     const ListEquality<AcpTimelineEntry>().hash(entries),
     const ListEquality<AcpMessageEntry>().hash(queuedPrompts),
+    const MapEquality<String, AcpChildLabel>().hash(childLabels),
   );
 }
 
@@ -1096,6 +1127,11 @@ class AcpTimelineBuilder {
   bool _suppressingUserEcho = false;
   String? _suppressedUserEchoMessageId;
   final _cursors = AcpSessionCursorTracker();
+  final _childLabels = <String, AcpChildLabel>{};
+  final _evictedChildren = <String>{};
+
+  /// Latest `title` and `description` seen for each announced child session.
+  Map<String, AcpChildLabel> get childLabels => Map.unmodifiable(_childLabels);
 
   /// Whether any transcript entries have been collected.
   bool get isEmpty => _entries.isEmpty;
@@ -1419,6 +1455,7 @@ class AcpTimelineBuilder {
     overflowed: _overflowed,
     source: _source,
     cursors: _cursors.snapshot(),
+    childLabels: _childLabels,
   );
 
   /// Carries unsent local prompts into a replacement history after a reload.
@@ -1604,9 +1641,11 @@ class AcpTimelineBuilder {
       _ => ('message', AcpJson.identifier(wire, 'messageId')),
     };
     if (id == null || id.isEmpty) return;
-    if (kind == 'child' &&
-        AcpJson.objectField(wire, 'state')?['state'] == 'idle') {
-      _openMessages.remove(id);
+    if (kind == 'child') {
+      if (AcpJson.objectField(wire, 'state')?['state'] == 'idle') {
+        _openMessages.remove(id);
+      }
+      _rememberChildLabel(id, wire);
     }
     final index = _entries.indexWhere(
       (entry) =>
@@ -1616,6 +1655,12 @@ class AcpTimelineBuilder {
           entry.id == id,
     );
     final previous = index < 0 ? null : _entries[index] as AcpActivityRecord;
+    if (kind == 'child' && previous == null && _evictedChildren.contains(id)) {
+      // A follow-up patch (such as end-of-load or current-state status) for a
+      // child whose launch record was already trimmed updates `_childLabels`
+      // without appending a nameless duplicate row at the end of the chat.
+      return;
+    }
     if (update.kind == 'plan_removed') {
       if (index >= 0) {
         _totalBytes -= approximateTimelineEntryBytes(_entries.removeAt(index));
@@ -2213,6 +2258,8 @@ class AcpTimelineBuilder {
       final dropped = _entries.removeAt(0);
       if (dropped is AcpMessageEntry) {
         if (dropped.messageId case final id?) forgetSteerEcho(id);
+      } else if (dropped is AcpActivityRecord && dropped.kind == 'child') {
+        _markChildEvicted(dropped.id);
       }
       _totalBytes -= approximateTimelineEntryBytes(dropped);
       _overflowed = true;
@@ -2221,6 +2268,28 @@ class AcpTimelineBuilder {
     if (droppedThisCall) {
       _rebuildIndexes();
     }
+  }
+
+  void _rememberChildLabel(String id, Map<String, Object?> wire) {
+    final previous = _childLabels.remove(id);
+    final title = wire.containsKey('title')
+        ? _normalizeChildLabel(wire['title'])
+        : previous?.title;
+    final description = wire.containsKey('description')
+        ? _normalizeChildLabel(wire['description'])
+        : previous?.description;
+    if (_childLabels.length >= _kMaxRetainedChildLabels) {
+      _childLabels.remove(_childLabels.keys.first);
+    }
+    _childLabels[id] = (title: title, description: description);
+  }
+
+  void _markChildEvicted(String id) {
+    _evictedChildren.remove(id);
+    if (_evictedChildren.length >= _kMaxRetainedChildLabels) {
+      _evictedChildren.remove(_evictedChildren.first);
+    }
+    _evictedChildren.add(id);
   }
 
   void _rebuildIndexes() {

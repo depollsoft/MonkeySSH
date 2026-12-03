@@ -1295,9 +1295,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         .where((record) => record.kind == 'child' && record.id == id)
         .firstOrNull;
     final live = session.childStates[id];
+    final remembered = session.timeline.childLabels[id];
     final label = acpSubagentLabel(
-      live?.title ?? child?.fields['title'],
-      live?.description ?? child?.fields['description'],
+      live?.title ?? child?.fields['title'] ?? remembered?.title,
+      live?.description ??
+          child?.fields['description'] ??
+          remembered?.description,
     );
     return acpPermissionTitleText(label.name) ?? 'Subagent';
   }
@@ -2549,7 +2552,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         .state
         .byKeyValue(_key.value);
     final live = session?.childStates[child];
-    final label = acpSubagentLabel(live?.title, live?.description);
+    final remembered = session?.timeline.childLabels[child];
+    final label = acpSubagentLabel(
+      live?.title ?? remembered?.title,
+      live?.description ?? remembered?.description,
+    );
     _selectActivity(
       AcpActivityDetailsTarget(
         label.name,
