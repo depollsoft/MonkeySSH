@@ -4,9 +4,12 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:dartssh2/src/message/msg_channel.dart';
+import 'package:dartssh2/src/sftp/sftp_packet.dart';
 import 'package:dartssh2/src/ssh_channel.dart';
 import 'package:dartssh2/src/ssh_client.dart' show clientTestHooks;
 import 'package:dartssh2/src/ssh_keepalive.dart';
+import 'package:dartssh2/src/ssh_message.dart';
 import 'package:dartssh2/src/ssh_transport.dart' show transportTestHooks;
 import 'package:dartssh2/src/utils/fast_aes_gcm.dart';
 import 'package:dartssh2/src/utils/openssh_chacha20_poly1305.dart';
@@ -84,7 +87,7 @@ void registerDomainServicesSshTransportPerfTests() {
     group('FastAesGcm correctness', () {
       test('matches PointyCastle GCMBlockCipher bit-for-bit across lengths and keys', () {
         final rng = Random(42);
-        for (final keyLen in [16, 32]) {
+        for (final keyLen in [16, 24, 32]) {
           final key = Uint8List.fromList(
             List.generate(keyLen, (_) => rng.nextInt(256)),
           );
@@ -473,6 +476,122 @@ void registerDomainServicesSshTransportPerfTests() {
         await expectLater(sftp.stat('/'), throwsA(same(failure)));
       });
 
+      test('SftpClient.listdirWithPageTimeout closes handle on stalled readdir and late opendir reply', () async {
+        final sentPayloads = <Uint8List>[];
+        late final SSHChannelController controller;
+
+        void sendSftpPacket(SftpPacket packet) {
+          final payload = packet.encode();
+          final writer = SSHMessageWriter()
+            ..writeUint32(payload.length)
+            ..writeBytes(payload);
+          controller.handleMessage(
+            SSH_Message_Channel_Data(
+              recipientChannel: 1,
+              data: writer.takeBytes(),
+            ),
+          );
+        }
+
+        final closedHandles = <List<int>>[];
+        int? stalledOpendirRequestId;
+        var opendirCount = 0;
+
+        controller = SSHChannelController(
+          localId: 1,
+          localMaximumPacketSize: 32768,
+          localInitialWindowSize: 1 << 20,
+          remoteId: 2,
+          remoteInitialWindowSize: 1 << 20,
+          remoteMaximumPacketSize: 32768,
+          sendMessage: (message) {
+            if (message is! SSH_Message_Channel_Data) return;
+            final reader = SSHMessageReader(message.data);
+            while (!reader.isDone) {
+              final len = reader.readUint32();
+              final payload = reader.readBytes(len);
+              sentPayloads.add(payload);
+              switch (payload[0]) {
+                case SftpInitPacket.packetType:
+                  sendSftpPacket(SftpVersionPacket(3));
+                case SftpOpenDirPacket.packetType:
+                  final req = SftpOpenDirPacket.decode(payload);
+                  opendirCount += 1;
+                  if (opendirCount == 1) {
+                    sendSftpPacket(
+                      SftpHandlePacket(
+                        req.requestId,
+                        Uint8List.fromList([1, 2, 3, 4]),
+                      ),
+                    );
+                  } else {
+                    // Stall the second opendir so it times out first.
+                    stalledOpendirRequestId = req.requestId;
+                  }
+                case SftpReadDirPacket.packetType:
+                  // Intentionally stall readdir without replying.
+                  break;
+                case SftpClosePacket.packetType:
+                  final req = SftpClosePacket.decode(payload);
+                  closedHandles.add(req.handle.toList());
+                  sendSftpPacket(
+                    SftpStatusPacket(
+                      requestId: req.requestId,
+                      code: SftpStatusCode.ok,
+                      message: 'ok',
+                    ),
+                  );
+              }
+            }
+          },
+        );
+
+        final sftp = SftpClient(controller.channel);
+        addTearDown(() async {
+          controller.destroy();
+          await sftp.close();
+        });
+
+        // 1) Stalled readdir: throws TimeoutException and immediately sends
+        // SSH_FXP_CLOSE for the opened directory handle.
+        await expectLater(
+          SftpClient.listdirWithPageTimeout(
+            sftp,
+            '/slow',
+            pageTimeout: const Duration(milliseconds: 30),
+          ),
+          throwsA(isA<TimeoutException>()),
+        );
+        await pumpEventQueue();
+        expect(closedHandles, [
+          [1, 2, 3, 4],
+        ]);
+
+        // 2) Stalled opendir: throws TimeoutException, and if the server
+        // later delivers a handle for that cancelled request, the client
+        // automatically closes the orphaned handle.
+        await expectLater(
+          SftpClient.listdirWithPageTimeout(
+            sftp,
+            '/stalled-open',
+            pageTimeout: const Duration(milliseconds: 30),
+          ),
+          throwsA(isA<TimeoutException>()),
+        );
+        expect(stalledOpendirRequestId, isNotNull);
+        sendSftpPacket(
+          SftpHandlePacket(
+            stalledOpendirRequestId!,
+            Uint8List.fromList([9, 8, 7]),
+          ),
+        );
+        await pumpEventQueue();
+        expect(closedHandles, [
+          [1, 2, 3, 4],
+          [9, 8, 7],
+        ]);
+      });
+
       test(
         'SSHClient.destroySocket destroys underlying socket immediately',
         () {
@@ -539,6 +658,93 @@ void registerDomainServicesSshTransportPerfTests() {
           expect(value, 42);
         },
       );
+
+      test('SSHTransport._processPackets yields to the event loop during large receive bursts', () async {
+        final socket = _SilentSshSocket();
+        final client = SSHClient(
+          socket,
+          username: 'tester',
+          keepAliveInterval: null,
+        );
+        client.authenticated.ignore();
+        client.done.ignore();
+        addTearDown(() => SSHClient.destroySocket(client));
+
+        final tHooks = transportTestHooks(clientTestHooks(client).transport);
+        // Build a 32 KiB SSH_MSG_IGNORE packet (payload = 32768 bytes, padding = 7).
+        const ignoreDataLen = 32763;
+        const payloadLen = 5 + ignoreDataLen; // 32768
+        const paddingLen = 11; // 4 + 1 + 32768 + 11 = 32784 (multiple of 8)
+        const packetLen = 1 + payloadLen + paddingLen;
+        final frame = Uint8List(4 + packetLen);
+        ByteData.sublistView(frame)
+          ..setUint32(0, packetLen)
+          ..setUint32(6, ignoreDataLen);
+        frame[4] = paddingLen;
+        frame[5] = 2; // SSH_MSG_IGNORE
+
+        // Queue 6 packets (~192 KiB > 128 KiB drain budget).
+        for (var i = 0; i < 6; i++) {
+          tHooks.buffer.add(frame);
+        }
+
+        int? packetsWhenTimerRan;
+        Timer.run(() {
+          packetsWhenTimerRan = clientTestHooks(client)
+              .transport
+              .inboundPacketCount;
+        });
+        await tHooks.processPackets();
+        expect(tHooks.buffer.length, 0);
+        expect(clientTestHooks(client).transport.inboundPacketCount, 6);
+        expect(packetsWhenTimerRan, isNotNull);
+        expect(packetsWhenTimerRan, greaterThan(0));
+        expect(packetsWhenTimerRan, lessThan(6));
+      });
+
+      test('SSHTransport defers socket EOF close until a yielded receive burst finishes draining', () async {
+        final socket = _SilentSshSocket();
+        final client = SSHClient(
+          socket,
+          username: 'tester',
+          keepAliveInterval: null,
+        );
+        client.authenticated.ignore();
+        client.done.ignore();
+        addTearDown(() => SSHClient.destroySocket(client));
+
+        final tHooks = transportTestHooks(clientTestHooks(client).transport);
+        const ignoreDataLen = 32763;
+        const payloadLen = 5 + ignoreDataLen;
+        const paddingLen = 11;
+        const packetLen = 1 + payloadLen + paddingLen;
+        final frame = Uint8List(4 + packetLen);
+        ByteData.sublistView(frame)
+          ..setUint32(0, packetLen)
+          ..setUint32(6, ignoreDataLen);
+        frame[4] = paddingLen;
+        frame[5] = 2; // SSH_MSG_IGNORE
+
+        // Complete the version banner first (so _processVersionExchange sees
+        // a normal-sized banner), then deliver 6 packets (~192 KiB > 128 KiB
+        // drain budget) and close the socket stream immediately so EOF
+        // arrives while _processPackets is yielded mid-burst.
+        socket._stream.add(
+          Uint8List.fromList(latin1.encode('SSH-2.0-Test\r\n')),
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        final burst = BytesBuilder(copy: false);
+        for (var i = 0; i < 6; i++) {
+          burst.add(frame);
+        }
+        socket._stream.add(burst.takeBytes());
+        await socket._stream.close();
+
+        await client.done.timeout(const Duration(seconds: 2));
+        expect(tHooks.buffer.length, 0);
+        expect(clientTestHooks(client).transport.inboundPacketCount, 6);
+      });
     });
   });
 }

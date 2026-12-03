@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -245,5 +247,146 @@ void registerDomainServicesSshSessionRuntimeTests() {
         verifyNever(() => lateShell.stdout);
       },
     );
+
+    test(
+      'drains backpressure-paused stdout before emitting shellDoneStream',
+      () async {
+        final client = MockSshClient();
+        final shell = MockSessionWithChannel();
+        final stdoutController = StreamController<Uint8List>();
+        final stderrController = StreamController<Uint8List>();
+        final shellDone = Completer<void>();
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => shell);
+        when(() => shell.stdout).thenAnswer((_) => stdoutController.stream);
+        when(() => shell.stderr).thenAnswer((_) => stderrController.stream);
+        when(() => shell.done).thenAnswer((_) => shellDone.future);
+
+        final session = SshSession(
+          connectionId: 88010,
+          hostId: 1,
+          client: client,
+          config: const SshConnectionConfig(
+            hostname: 'example.com',
+            port: 22,
+            username: 'tester',
+          ),
+        );
+        addTearDown(() async {
+          if (!stdoutController.isClosed) await stdoutController.close();
+          if (!stderrController.isClosed) await stderrController.close();
+          await session.closeShell(waitForStreams: false);
+        });
+
+        await session.getShell();
+        final terminal = session.getOrCreateTerminal();
+        var doneEmitted = false;
+        final doneSub = session.shellDoneStream.listen((_) {
+          doneEmitted = true;
+        });
+        addTearDown(doneSub.cancel);
+
+        // Exceed the 256 KiB backpressure high watermark so stdout pauses.
+        stdoutController.add(
+          Uint8List.fromList(utf8.encode('a' * (512 * 1024))),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(stdoutController.isPaused, isTrue);
+
+        // Queue final output while paused, then signal shell exit before EOF.
+        stdoutController.add(
+          Uint8List.fromList(utf8.encode('\nFINAL-EXIT-MARKER\n')),
+        );
+        shellDone.complete();
+        await pumpEventQueue();
+
+        // Must wait for stdout/stderr EOF rather than emitting done early.
+        expect(doneEmitted, isFalse);
+
+        await stdoutController.close();
+        await stderrController.close();
+        await pumpEventQueue();
+
+        expect(doneEmitted, isTrue);
+        expect(terminal.buffer.getText(), contains('FINAL-EXIT-MARKER'));
+      },
+    );
+
+    test('drains backpressure-paused stdout before replacing command with login shell', () async {
+      final client = MockSshClient();
+      final commandShell = MockSessionWithChannel();
+      final loginShell = MockSessionWithChannel();
+      final stdoutController = StreamController<Uint8List>();
+      final stderrController = StreamController<Uint8List>();
+      final commandDone = Completer<void>();
+      final loginOpen = Completer<SSHSession>();
+
+      var executeCalls = 0;
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((_) {
+        executeCalls += 1;
+        return executeCalls == 1
+            ? Future<SSHSession>.value(commandShell)
+            : loginOpen.future;
+      });
+      when(() => commandShell.stdout)
+          .thenAnswer((_) => stdoutController.stream);
+      when(() => commandShell.stderr)
+          .thenAnswer((_) => stderrController.stream);
+      when(() => commandShell.done).thenAnswer((_) => commandDone.future);
+      when(() => loginShell.stdout).thenAnswer((_) => const Stream.empty());
+      when(() => loginShell.stderr).thenAnswer((_) => const Stream.empty());
+      when(() => loginShell.done).thenAnswer((_) => Completer<void>().future);
+
+      final session = SshSession(
+        connectionId: 88011,
+        hostId: 1,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'example.com',
+          port: 22,
+          username: 'tester',
+        ),
+      );
+      addTearDown(() async {
+        if (!stdoutController.isClosed) await stdoutController.close();
+        if (!stderrController.isClosed) await stderrController.close();
+        if (!loginOpen.isCompleted) loginOpen.complete(loginShell);
+        await session.closeShell(waitForStreams: false);
+      });
+
+      await session.getShell(command: 'echo hi', returnToLoginShell: true);
+      final terminal = session.getOrCreateTerminal();
+      var commandCompleted = false;
+      final completedSub = session.shellCommandCompletedStream.listen((_) {
+        commandCompleted = true;
+      });
+      addTearDown(completedSub.cancel);
+
+      // Trigger backpressure pause.
+      stdoutController.add(Uint8List.fromList(utf8.encode('b' * (512 * 1024))));
+      await Future<void>.delayed(Duration.zero);
+      expect(stdoutController.isPaused, isTrue);
+
+      // Queue final output while paused and signal command exit. Even though
+      // the done-handler flush clears the active pause flag, replacement must
+      // still wait for stdout/stderr EOF before cancelling subscriptions.
+      stdoutController.add(
+        Uint8List.fromList(utf8.encode('\nFINAL-REPLACE-MARKER\n')),
+      );
+      commandDone.complete();
+      await pumpEventQueue();
+
+      expect(commandCompleted, isFalse);
+
+      await stdoutController.close();
+      await stderrController.close();
+      await pumpEventQueue();
+
+      expect(commandCompleted, isTrue);
+      expect(terminal.buffer.getText(), contains('FINAL-REPLACE-MARKER'));
+
+      loginOpen.complete(loginShell);
+      expect(await session.getShell(), same(loginShell));
+    });
   });
 }

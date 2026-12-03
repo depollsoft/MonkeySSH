@@ -29,6 +29,13 @@ abstract interface class MonkeyMuxAcpStream {
   void close();
 }
 
+/// A bridge stream that can accept already-encoded UTF-16 JSON frame text
+/// directly, avoiding a `utf8.encode` -> `utf8.decode` round-trip.
+abstract interface class MonkeyMuxAcpTextInput {
+  /// Sends whole bridge input frames already formatted as UTF-16 text.
+  void writeText(String text);
+}
+
 /// A bridge stream that can hand its output over undecoded, for a reader
 /// that decodes it away from the UI isolate.
 abstract interface class MonkeyMuxAcpRawOutput {
@@ -154,7 +161,10 @@ final class _UnconsumedAcpOutput {
 }
 
 final class _MonkeyMuxAcpControlStream
-    implements MonkeyMuxAcpStream, MonkeyMuxAcpRawOutput {
+    implements
+        MonkeyMuxAcpStream,
+        MonkeyMuxAcpRawOutput,
+        MonkeyMuxAcpTextInput {
   _MonkeyMuxAcpControlStream(this._observer, this.id) {
     _output = StreamController<Uint8List>(onCancel: close);
   }
@@ -278,7 +288,14 @@ final class _MonkeyMuxAcpControlStream
     }
     // Frames come from jsonEncode, so they are valid UTF-8. Decoding
     // leniently keeps a malformed one from failing every reconnect.
-    final text = utf8.decode(bytes, allowMalformed: true);
+    writeText(utf8.decode(bytes, allowMalformed: true));
+  }
+
+  @override
+  void writeText(String text) {
+    if (!_isLive) {
+      throw const MonkeyMuxInstallException('MonkeyMux ACP stream closed.');
+    }
     var start = 0;
     while (start < text.length) {
       var end = start + _acpStreamWriteChunkCodeUnits;

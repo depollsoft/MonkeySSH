@@ -102,6 +102,40 @@ String? acpThreadMarkdown(AcpTimelineEntry entry) => switch (entry) {
 final Expando<List<String>> _assistantMarkdownChunks = Expando<List<String>>(
   'ACP virtual Markdown segments',
 );
+
+// Bounded LRU of incremental Markdown split states keyed by entry ID so
+// streaming assistant updates reuse finalized prefix segments instead of
+// rescanning the full reply on every published delta.
+const int _maxMarkdownSplitStates = 32;
+final Map<String, AcpMarkdownVirtualSplitState> _markdownSplitStatesByEntryId =
+    <String, AcpMarkdownVirtualSplitState>{};
+
+List<String> _resolveAssistantMarkdownChunks(
+  AcpTimelineEntry entry,
+  String markdown,
+) {
+  final cached = _assistantMarkdownChunks[entry];
+  if (cached != null) return cached;
+  if (markdown.length <= kAcpMarkdownVirtualChunkChars) {
+    final single = <String>[markdown];
+    _assistantMarkdownChunks[entry] = single;
+    return single;
+  }
+  final previous = _markdownSplitStatesByEntryId.remove(entry.id);
+  final next = splitAcpMarkdownForVirtualizationIncremental(
+    markdown,
+    previous: previous,
+  );
+  _markdownSplitStatesByEntryId[entry.id] = next;
+  while (_markdownSplitStatesByEntryId.length > _maxMarkdownSplitStates) {
+    _markdownSplitStatesByEntryId.remove(
+      _markdownSplitStatesByEntryId.keys.first,
+    );
+  }
+  _assistantMarkdownChunks[entry] = next.chunks;
+  return next.chunks;
+}
+
 final Expando<List<List<AcpPromptPart>>> _userPromptSegments =
     Expando<List<List<AcpPromptPart>>>('ACP virtual user prompt segments');
 
@@ -378,10 +412,7 @@ void _addEntryChildren(
   final markdown = acpThreadMarkdown(entry);
   if (markdown != null &&
       (activity || markdown.length > kAcpMarkdownVirtualChunkChars)) {
-    final chunks = _assistantMarkdownChunks[entry] ??=
-        markdown.length > kAcpMarkdownVirtualChunkChars
-        ? splitAcpMarkdownForVirtualization(markdown)
-        : [markdown];
+    final chunks = _resolveAssistantMarkdownChunks(entry, markdown);
     for (var partIndex = 0; partIndex < chunks.length; partIndex++) {
       children.add(
         AcpThreadChild(

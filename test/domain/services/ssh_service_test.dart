@@ -4324,6 +4324,19 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       );
       expect(SshSession.buildTerminalPreview(terminal, maxChars: 0), '…');
     });
+
+    test('bounds backward lookback on sparse blank scrollback', () {
+      final terminal = Terminal(maxLines: 600)..write('ancient-line');
+      for (var i = 0; i < 400; i++) {
+        terminal.write('\r\n');
+      }
+
+      expect(SshSession.buildTerminalPreview(terminal), isNull);
+      expect(
+        SshSession.buildTerminalPreview(terminal, maxScanLines: 500),
+        'ancient-line',
+      );
+    });
   });
 
   group('SshSession terminal output batching', () {

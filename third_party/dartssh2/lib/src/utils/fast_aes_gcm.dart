@@ -1,15 +1,16 @@
 import 'dart:typed_data';
 
 import 'package:dartssh2/src/utils/int.dart';
-import 'package:dartssh2/src/utils/list.dart';
-import 'package:pointycastle/export.dart';
+import 'package:pointycastle/api.dart' show InvalidCipherTextException;
 
 /// Fast, reusable AES-GCM (96-bit nonce, 128-bit tag) implementation tailored
 /// to SSH's `aes128-gcm@openssh.com` and `aes256-gcm@openssh.com`.
 ///
 /// Unlike PointyCastle's [GCMBlockCipher], this class:
-/// - Expands the AES key schedule and derives the GHASH subkey `H` once per
-///   rekey instead of on every SSH packet.
+/// - Expands the AES key schedule into a flat `Uint32List` and derives the
+///   GHASH subkey `H` once per rekey instead of on every SSH packet.
+/// - Runs a pure-Dart T-table AES-CTR encryption core directly over 32-bit
+///   words with zero per-block `ByteData.view` or dynamic-dispatch overhead.
 /// - Uses an 8-bit Shoup GHASH multiplication table (`4 KiB`) with a 256-entry
 ///   reduction table instead of a 128-iteration bit-by-bit loop.
 /// - Reuses scratch buffers across packets for zero per-block heap allocations.
@@ -23,6 +24,14 @@ class FastAesGcm {
   /// `x^128 + x^7 + x^2 + x + 1` (represented as `0xE1000000` in bit-reflected
   /// GCM order).
   static final Uint32List _ghashReduction = _buildReductionTable();
+
+  /// AES forward S-box and 32-bit encryption T-tables derived from GF(2^8).
+  static final _AesTables _aesTables = _AesTables();
+  static final Uint8List _sbox = _aesTables.sbox;
+  static final Uint32List _te0 = _aesTables.te0;
+  static final Uint32List _te1 = _aesTables.te1;
+  static final Uint32List _te2 = _aesTables.te2;
+  static final Uint32List _te3 = _aesTables.te3;
 
   static Uint32List _buildReductionTable() {
     final table = Uint32List(256);
@@ -38,17 +47,31 @@ class FastAesGcm {
     return table;
   }
 
-  final AESEngine _aes;
+  final Uint32List _roundKeys;
+  final int _rounds;
   final Uint32List _ghashTable;
   final Uint8List _baseIv;
 
   // Reusable per-instance scratch buffers (single-threaded per transport).
-  final Uint8List _counter = Uint8List(16);
-  final Uint8List _j0Mask = Uint8List(16);
-  final Uint8List _keystream = Uint8List(16);
   final Uint8List _partialBlock = Uint8List(16);
   final Uint8List _nonceBuf = Uint8List(12);
   late final ByteData _nonceView = ByteData.sublistView(_nonceBuf);
+
+  // Counter block words (big-endian) and precomputed E_K(J0) words.
+  int _c0 = 0;
+  int _c1 = 0;
+  int _c2 = 0;
+  int _c3 = 0;
+  int _j0_0 = 0;
+  int _j0_1 = 0;
+  int _j0_2 = 0;
+  int _j0_3 = 0;
+
+  // Last encrypted AES block words (keystream).
+  int _k0 = 0;
+  int _k1 = 0;
+  int _k2 = 0;
+  int _k3 = 0;
 
   // GHASH accumulator (four unsigned 32-bit big-endian words).
   int _s0 = 0;
@@ -57,7 +80,8 @@ class FastAesGcm {
   int _s3 = 0;
 
   FastAesGcm(Uint8List key, Uint8List baseIv)
-      : _aes = AESEngine()..init(true, KeyParameter(key)),
+      : _rounds = _roundsForKeyLength(key.length),
+        _roundKeys = _expandEncryptionKey(key),
         _ghashTable = Uint32List(256 * 4),
         _baseIv = Uint8List.fromList(baseIv) {
     if (baseIv.length != nonceSize) {
@@ -69,13 +93,12 @@ class FastAesGcm {
     }
 
     // Compute GHASH subkey H = AES_K(0^128).
-    final hBytes = Uint8List(16);
-    _aes.processBlock(hBytes, 0, hBytes, 0);
+    _encryptWords(0, 0, 0, 0);
 
-    var w0 = _readUint32BE(hBytes, 0);
-    var w1 = _readUint32BE(hBytes, 4);
-    var w2 = _readUint32BE(hBytes, 8);
-    var w3 = _readUint32BE(hBytes, 12);
+    var w0 = _k0;
+    var w1 = _k1;
+    var w2 = _k2;
+    var w3 = _k3;
 
     // M[0x80] = H, then M[0x40] = H*x, ..., M[0x01] = H*x^7.
     final table = _ghashTable;
@@ -117,6 +140,50 @@ class FastAesGcm {
     }
   }
 
+  static int _roundsForKeyLength(int keyLength) => switch (keyLength) {
+        16 => 10,
+        24 => 12,
+        32 => 14,
+        _ => throw ArgumentError.value(
+            keyLength,
+            'key.length',
+            'AES key length must be 16, 24, or 32 bytes',
+          ),
+      };
+
+  static Uint32List _expandEncryptionKey(Uint8List key) {
+    final rounds = _roundsForKeyLength(key.length);
+    final nk = key.length >>> 2;
+    final totalWords = (rounds + 1) * 4;
+    final rk = Uint32List(totalWords);
+    final sbox = _aesTables.sbox;
+
+    for (var i = 0; i < nk; i++) {
+      rk[i] = _readUint32BE(key, i << 2);
+    }
+
+    var rcon = 1;
+    for (var i = nk; i < totalWords; i++) {
+      var temp = rk[i - 1];
+      if (i % nk == 0) {
+        temp = ((sbox[(temp >>> 16) & 0xff] << 24) |
+                (sbox[(temp >>> 8) & 0xff] << 16) |
+                (sbox[temp & 0xff] << 8) |
+                sbox[(temp >>> 24) & 0xff]) ^
+            (rcon << 24);
+        rcon = ((rcon << 1) ^ ((rcon & 0x80) != 0 ? 0x1b : 0)) & 0xff;
+      } else if (nk > 6 && i % nk == 4) {
+        temp = (sbox[(temp >>> 24) & 0xff] << 24) |
+            (sbox[(temp >>> 16) & 0xff] << 16) |
+            (sbox[(temp >>> 8) & 0xff] << 8) |
+            sbox[temp & 0xff];
+      }
+      rk[i] = (rk[i - nk] ^ temp) & 0xffffffff;
+    }
+
+    return rk;
+  }
+
   /// Derives the 12-byte RFC 5647 nonce into [_nonceBuf] without allocating.
   Uint8List _prepareNonce(int sequence) {
     for (var i = 0; i < 12; i++) {
@@ -154,28 +221,77 @@ class FastAesGcm {
     _ghashUpdate(aad, aadOffset, aadLength);
 
     // AES-CTR encrypt + incremental GHASH over produced ciphertext.
+    final rk = _roundKeys;
+    final te0 = _te0;
+    final te1 = _te1;
+    final te2 = _te2;
+    final te3 = _te3;
+    final sbox = _sbox;
+    final pairEnd = (_rounds - 1) << 2;
+    final c0 = _c0;
+    final c1 = _c1;
+    final c2 = _c2;
+    var c3 = _c3;
+
     final fullEnd = plaintextLength & ~15;
     var off = 0;
     while (off < fullEnd) {
-      _incrementCounter();
-      _aes.processBlock(_counter, 0, _keystream, 0);
+      c3 = (c3 + 1) & 0xffffffff;
+      _encryptWordsWithTables(
+        c0,
+        c1,
+        c2,
+        c3,
+        rk,
+        pairEnd,
+        te0,
+        te1,
+        te2,
+        te3,
+        sbox,
+      );
       final src = plaintextOffset + off;
       final dst = outputOffset + off;
-      for (var i = 0; i < 16; i++) {
-        output[dst + i] = plaintext[src + i] ^ _keystream[i];
-      }
-      _ghashBlock(output, dst);
+      final x0 = _readUint32BE(plaintext, src) ^ _k0;
+      final x1 = _readUint32BE(plaintext, src + 4) ^ _k1;
+      final x2 = _readUint32BE(plaintext, src + 8) ^ _k2;
+      final x3 = _readUint32BE(plaintext, src + 12) ^ _k3;
+      _writeUint32BE(output, dst, x0);
+      _writeUint32BE(output, dst + 4, x1);
+      _writeUint32BE(output, dst + 8, x2);
+      _writeUint32BE(output, dst + 12, x3);
+      _s0 ^= x0;
+      _s1 ^= x1;
+      _s2 ^= x2;
+      _s3 ^= x3;
+      _ghashMultiply();
       off += 16;
     }
 
     final rem = plaintextLength - fullEnd;
     if (rem > 0) {
-      _incrementCounter();
-      _aes.processBlock(_counter, 0, _keystream, 0);
+      c3 = (c3 + 1) & 0xffffffff;
+      _encryptWordsWithTables(
+        c0,
+        c1,
+        c2,
+        c3,
+        rk,
+        pairEnd,
+        te0,
+        te1,
+        te2,
+        te3,
+        sbox,
+      );
+      _writeUint32BE(_partialBlock, 0, _k0);
+      _writeUint32BE(_partialBlock, 4, _k1);
+      _writeUint32BE(_partialBlock, 8, _k2);
+      _writeUint32BE(_partialBlock, 12, _k3);
       final src = plaintextOffset + fullEnd;
       final dst = outputOffset + fullEnd;
       for (var i = 0; i < rem; i++) {
-        final c = plaintext[src + i] ^ _keystream[i];
+        final c = plaintext[src + i] ^ _partialBlock[i];
         output[dst + i] = c;
         _partialBlock[i] = c;
       }
@@ -184,6 +300,7 @@ class FastAesGcm {
       }
       _ghashBlock(_partialBlock, 0);
     }
+    _c3 = c3;
 
     _ghashLengths(aadLength, plaintextLength);
     _writeTag(output, outputOffset + plaintextLength);
@@ -220,71 +337,234 @@ class FastAesGcm {
     _ghashUpdate(ciphertextAndTag, ciphertextOffset, ctLength);
     _ghashLengths(aadLength, ctLength);
 
-    // Compute expected tag into _partialBlock and compare in constant time.
-    _writeTag(_partialBlock, 0);
-    final actualTag = Uint8List.sublistView(
-      ciphertextAndTag,
-      ciphertextOffset + ctLength,
-      ciphertextOffset + ciphertextAndTagLength,
-    );
-    if (!constantTimeEquals(_partialBlock, actualTag)) {
+    // Compare expected tag words in constant time without allocating a view.
+    final tagOffset = ciphertextOffset + ctLength;
+    final diff = ((_s0 ^ _j0_0) ^ _readUint32BE(ciphertextAndTag, tagOffset)) |
+        ((_s1 ^ _j0_1) ^ _readUint32BE(ciphertextAndTag, tagOffset + 4)) |
+        ((_s2 ^ _j0_2) ^ _readUint32BE(ciphertextAndTag, tagOffset + 8)) |
+        ((_s3 ^ _j0_3) ^ _readUint32BE(ciphertextAndTag, tagOffset + 12));
+    if (diff != 0) {
       throw InvalidCipherTextException('mac check in GCM failed');
     }
 
     // Tag is valid: decrypt ciphertext with AES-CTR.
+    final rk = _roundKeys;
+    final te0 = _te0;
+    final te1 = _te1;
+    final te2 = _te2;
+    final te3 = _te3;
+    final sbox = _sbox;
+    final pairEnd = (_rounds - 1) << 2;
+    final c0 = _c0;
+    final c1 = _c1;
+    final c2 = _c2;
+    var c3 = _c3;
+
     final plaintext = Uint8List(ctLength);
     final fullEnd = ctLength & ~15;
     var off = 0;
     while (off < fullEnd) {
-      _incrementCounter();
-      _aes.processBlock(_counter, 0, _keystream, 0);
+      c3 = (c3 + 1) & 0xffffffff;
+      _encryptWordsWithTables(
+        c0,
+        c1,
+        c2,
+        c3,
+        rk,
+        pairEnd,
+        te0,
+        te1,
+        te2,
+        te3,
+        sbox,
+      );
       final src = ciphertextOffset + off;
-      for (var i = 0; i < 16; i++) {
-        plaintext[off + i] = ciphertextAndTag[src + i] ^ _keystream[i];
-      }
+      _writeUint32BE(
+          plaintext, off, _readUint32BE(ciphertextAndTag, src) ^ _k0);
+      _writeUint32BE(
+          plaintext, off + 4, _readUint32BE(ciphertextAndTag, src + 4) ^ _k1);
+      _writeUint32BE(
+          plaintext, off + 8, _readUint32BE(ciphertextAndTag, src + 8) ^ _k2);
+      _writeUint32BE(
+          plaintext, off + 12, _readUint32BE(ciphertextAndTag, src + 12) ^ _k3);
       off += 16;
     }
 
     final rem = ctLength - fullEnd;
     if (rem > 0) {
-      _incrementCounter();
-      _aes.processBlock(_counter, 0, _keystream, 0);
+      c3 = (c3 + 1) & 0xffffffff;
+      _encryptWordsWithTables(
+        c0,
+        c1,
+        c2,
+        c3,
+        rk,
+        pairEnd,
+        te0,
+        te1,
+        te2,
+        te3,
+        sbox,
+      );
+      _writeUint32BE(_partialBlock, 0, _k0);
+      _writeUint32BE(_partialBlock, 4, _k1);
+      _writeUint32BE(_partialBlock, 8, _k2);
+      _writeUint32BE(_partialBlock, 12, _k3);
       final src = ciphertextOffset + fullEnd;
       for (var i = 0; i < rem; i++) {
-        plaintext[fullEnd + i] = ciphertextAndTag[src + i] ^ _keystream[i];
+        plaintext[fullEnd + i] = ciphertextAndTag[src + i] ^ _partialBlock[i];
       }
     }
+    _c3 = c3;
 
     return plaintext;
   }
 
   @pragma('vm:prefer-inline')
   void _initCounterAndJ0(Uint8List nonce) {
-    final c = _counter;
-    for (var i = 0; i < 12; i++) {
-      c[i] = nonce[i];
-    }
-    c[12] = 0;
-    c[13] = 0;
-    c[14] = 0;
-    c[15] = 1;
+    _c0 = _readUint32BE(nonce, 0);
+    _c1 = _readUint32BE(nonce, 4);
+    _c2 = _readUint32BE(nonce, 8);
+    _c3 = 1;
     // Precompute AES_K(J0) for final tag XOR while counter == J0.
-    _aes.processBlock(c, 0, _j0Mask, 0);
+    _encryptWords(_c0, _c1, _c2, 1);
+    _j0_0 = _k0;
+    _j0_1 = _k1;
+    _j0_2 = _k2;
+    _j0_3 = _k3;
   }
 
   @pragma('vm:prefer-inline')
-  void _incrementCounter() {
-    final c = _counter;
-    final b3 = (c[15] + 1) & 0xff;
-    c[15] = b3;
-    if (b3 != 0) return;
-    final b2 = (c[14] + 1) & 0xff;
-    c[14] = b2;
-    if (b2 != 0) return;
-    final b1 = (c[13] + 1) & 0xff;
-    c[13] = b1;
-    if (b1 != 0) return;
-    c[12] = (c[12] + 1) & 0xff;
+  void _encryptWords(int b0, int b1, int b2, int b3) {
+    _encryptWordsWithTables(
+      b0,
+      b1,
+      b2,
+      b3,
+      _roundKeys,
+      (_rounds - 1) << 2,
+      _te0,
+      _te1,
+      _te2,
+      _te3,
+      _sbox,
+    );
+  }
+
+  /// Encrypts a single 128-bit block given as four big-endian 32-bit words,
+  /// storing the result in `(_k0, _k1, _k2, _k3)` with zero allocations.
+  @pragma('vm:prefer-inline')
+  void _encryptWordsWithTables(
+    int b0,
+    int b1,
+    int b2,
+    int b3,
+    Uint32List rk,
+    int pairEnd,
+    Uint32List te0,
+    Uint32List te1,
+    Uint32List te2,
+    Uint32List te3,
+    Uint8List sbox,
+  ) {
+    var s0 = b0 ^ rk[0];
+    var s1 = b1 ^ rk[1];
+    var s2 = b2 ^ rk[2];
+    var s3 = b3 ^ rk[3];
+
+    // AES-128 (10 rounds), AES-192 (12 rounds), and AES-256 (14 rounds) all
+    // have an even number of rounds, so rounds 1..Nr-2 always come in pairs,
+    // followed by one regular round (Nr-1) and the final S-box round (Nr).
+    var k = 4;
+    while (k < pairEnd) {
+      final t0 = te0[(s0 >>> 24) & 0xff] ^
+          te1[(s1 >>> 16) & 0xff] ^
+          te2[(s2 >>> 8) & 0xff] ^
+          te3[s3 & 0xff] ^
+          rk[k];
+      final t1 = te0[(s1 >>> 24) & 0xff] ^
+          te1[(s2 >>> 16) & 0xff] ^
+          te2[(s3 >>> 8) & 0xff] ^
+          te3[s0 & 0xff] ^
+          rk[k + 1];
+      final t2 = te0[(s2 >>> 24) & 0xff] ^
+          te1[(s3 >>> 16) & 0xff] ^
+          te2[(s0 >>> 8) & 0xff] ^
+          te3[s1 & 0xff] ^
+          rk[k + 2];
+      final t3 = te0[(s3 >>> 24) & 0xff] ^
+          te1[(s0 >>> 16) & 0xff] ^
+          te2[(s1 >>> 8) & 0xff] ^
+          te3[s2 & 0xff] ^
+          rk[k + 3];
+
+      s0 = te0[(t0 >>> 24) & 0xff] ^
+          te1[(t1 >>> 16) & 0xff] ^
+          te2[(t2 >>> 8) & 0xff] ^
+          te3[t3 & 0xff] ^
+          rk[k + 4];
+      s1 = te0[(t1 >>> 24) & 0xff] ^
+          te1[(t2 >>> 16) & 0xff] ^
+          te2[(t3 >>> 8) & 0xff] ^
+          te3[t0 & 0xff] ^
+          rk[k + 5];
+      s2 = te0[(t2 >>> 24) & 0xff] ^
+          te1[(t3 >>> 16) & 0xff] ^
+          te2[(t0 >>> 8) & 0xff] ^
+          te3[t1 & 0xff] ^
+          rk[k + 6];
+      s3 = te0[(t3 >>> 24) & 0xff] ^
+          te1[(t0 >>> 16) & 0xff] ^
+          te2[(t1 >>> 8) & 0xff] ^
+          te3[t2 & 0xff] ^
+          rk[k + 7];
+      k += 8;
+    }
+
+    // Round Nr - 1.
+    final t0 = te0[(s0 >>> 24) & 0xff] ^
+        te1[(s1 >>> 16) & 0xff] ^
+        te2[(s2 >>> 8) & 0xff] ^
+        te3[s3 & 0xff] ^
+        rk[k];
+    final t1 = te0[(s1 >>> 24) & 0xff] ^
+        te1[(s2 >>> 16) & 0xff] ^
+        te2[(s3 >>> 8) & 0xff] ^
+        te3[s0 & 0xff] ^
+        rk[k + 1];
+    final t2 = te0[(s2 >>> 24) & 0xff] ^
+        te1[(s3 >>> 16) & 0xff] ^
+        te2[(s0 >>> 8) & 0xff] ^
+        te3[s1 & 0xff] ^
+        rk[k + 2];
+    final t3 = te0[(s3 >>> 24) & 0xff] ^
+        te1[(s0 >>> 16) & 0xff] ^
+        te2[(s1 >>> 8) & 0xff] ^
+        te3[s2 & 0xff] ^
+        rk[k + 3];
+    k += 4;
+
+    // Final round Nr (SubBytes + ShiftRows + AddRoundKey).
+    _k0 = ((sbox[(t0 >>> 24) & 0xff] << 24) |
+            (sbox[(t1 >>> 16) & 0xff] << 16) |
+            (sbox[(t2 >>> 8) & 0xff] << 8) |
+            sbox[t3 & 0xff]) ^
+        rk[k];
+    _k1 = ((sbox[(t1 >>> 24) & 0xff] << 24) |
+            (sbox[(t2 >>> 16) & 0xff] << 16) |
+            (sbox[(t3 >>> 8) & 0xff] << 8) |
+            sbox[t0 & 0xff]) ^
+        rk[k + 1];
+    _k2 = ((sbox[(t2 >>> 24) & 0xff] << 24) |
+            (sbox[(t3 >>> 16) & 0xff] << 16) |
+            (sbox[(t0 >>> 8) & 0xff] << 8) |
+            sbox[t1 & 0xff]) ^
+        rk[k + 2];
+    _k3 = ((sbox[(t3 >>> 24) & 0xff] << 24) |
+            (sbox[(t0 >>> 16) & 0xff] << 16) |
+            (sbox[(t1 >>> 8) & 0xff] << 8) |
+            sbox[t2 & 0xff]) ^
+        rk[k + 3];
   }
 
   void _ghashUpdate(Uint8List data, int offset, int length) {
@@ -410,15 +690,10 @@ class FastAesGcm {
   }
 
   void _writeTag(Uint8List output, int offset) {
-    final m = _j0Mask;
-    final t0 = _s0 ^ _readUint32BE(m, 0);
-    final t1 = _s1 ^ _readUint32BE(m, 4);
-    final t2 = _s2 ^ _readUint32BE(m, 8);
-    final t3 = _s3 ^ _readUint32BE(m, 12);
-    _writeUint32BE(output, offset, t0);
-    _writeUint32BE(output, offset + 4, t1);
-    _writeUint32BE(output, offset + 8, t2);
-    _writeUint32BE(output, offset + 12, t3);
+    _writeUint32BE(output, offset, _s0 ^ _j0_0);
+    _writeUint32BE(output, offset + 4, _s1 ^ _j0_1);
+    _writeUint32BE(output, offset + 8, _s2 ^ _j0_2);
+    _writeUint32BE(output, offset + 12, _s3 ^ _j0_3);
   }
 
   @pragma('vm:prefer-inline')
@@ -435,4 +710,49 @@ class FastAesGcm {
     b[offset + 2] = (value >>> 8) & 0xff;
     b[offset + 3] = value & 0xff;
   }
+}
+
+/// Lazily generated AES forward S-box and 32-bit encryption T-tables derived
+/// algebraically in GF(2^8) with polynomial `x^8 + x^4 + x^3 + x + 1`.
+final class _AesTables {
+  final Uint8List sbox = Uint8List(256);
+  final Uint32List te0 = Uint32List(256);
+  final Uint32List te1 = Uint32List(256);
+  final Uint32List te2 = Uint32List(256);
+  final Uint32List te3 = Uint32List(256);
+
+  _AesTables() {
+    final exp = Uint8List(256);
+    final log = Uint8List(256);
+    var g = 1;
+    for (var i = 0; i < 255; i++) {
+      exp[i] = g;
+      log[g] = i;
+      g = (g ^ _xtime(g)) & 0xff;
+    }
+    exp[255] = 1;
+
+    for (var x = 0; x < 256; x++) {
+      final inv = x == 0 ? 0 : exp[255 - log[x]];
+      final s = (inv ^
+              _rotl8(inv, 1) ^
+              _rotl8(inv, 2) ^
+              _rotl8(inv, 3) ^
+              _rotl8(inv, 4) ^
+              0x63) &
+          0xff;
+      sbox[x] = s;
+      final s2 = _xtime(s);
+      final s3 = s2 ^ s;
+      te0[x] = (s2 << 24) | (s << 16) | (s << 8) | s3;
+      te1[x] = (s3 << 24) | (s2 << 16) | (s << 8) | s;
+      te2[x] = (s << 24) | (s3 << 16) | (s2 << 8) | s;
+      te3[x] = (s << 24) | (s << 16) | (s3 << 8) | s2;
+    }
+  }
+
+  static int _xtime(int v) => ((v << 1) ^ ((v & 0x80) != 0 ? 0x1b : 0)) & 0xff;
+
+  static int _rotl8(int v, int shift) =>
+      ((v << shift) | (v >>> (8 - shift))) & 0xff;
 }

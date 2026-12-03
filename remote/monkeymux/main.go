@@ -89,6 +89,8 @@ const (
 	agentSessionStartTolerance        = 2 * time.Second
 	oscBufferLimitBytes               = 4096
 	processMetadataInterval           = 500 * time.Millisecond
+	processCommandRecheckInterval     = 5 * time.Second
+	detachedProcessMetadataInterval   = 5 * time.Second
 	agentSessionTitleRefreshInterval  = 2 * time.Second
 	runCommandOutputMaxBytes          = 8 * 1024 * 1024
 	runCommandTimeout                 = 20 * time.Second
@@ -1021,11 +1023,12 @@ type muxWindow struct {
 	lastInPlaceRedrawPgrpCheck time.Time
 	// foregroundCommandPid is the process group foregroundCommand was read
 	// for.
-	foregroundCommandPid int
-	foregroundCommand    string
-	paneTitle            string
-	pty                  muxPty
-	ptyResizeMu          sync.Mutex
+	foregroundCommandPid         int
+	foregroundCommand            string
+	lastForegroundCommandRefresh time.Time
+	paneTitle                    string
+	pty                          muxPty
+	ptyResizeMu                  sync.Mutex
 	// closedPty is the handle closePty already closed; guarded by ptyResizeMu.
 	closedPty muxPty
 	ptyWidth  int
@@ -7690,9 +7693,13 @@ func outputHasTerminalQuery(data []byte, leadingUtf8Prefix int) bool {
 // the window's process identity before committing what it found.
 func (s *muxServer) scheduleProcessMetadataRefresh(window *muxWindow) {
 	s.mu.Lock()
+	minInterval := processMetadataInterval
+	if len(s.attachClients) == 0 && len(s.controls) == 0 {
+		minInterval = detachedProcessMetadataInterval
+	}
 	if s.closed || window.closed || window.pty == nil || window.metadataRefreshInFlight ||
 		(!window.lastProcessMetadataRefresh.IsZero() &&
-			time.Since(window.lastProcessMetadataRefresh) < processMetadataInterval) {
+			time.Since(window.lastProcessMetadataRefresh) < minInterval) {
 		s.mu.Unlock()
 		return
 	}
@@ -18825,6 +18832,7 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 		s.mu.Unlock()
 		return
 	}
+	wasInitialRefresh := w.lastProcessMetadataRefresh.IsZero()
 	defer s.refreshAgentSessionBinding(windowID)
 	w.lastProcessMetadataRefresh = now
 	pgrp := w.foregroundProcessGroupLocked()
@@ -18837,9 +18845,21 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 	boundSessionID := sessionID
 	sessionPath := w.agentSessionPath
 	bridgeID := w.nativeAcpBridgeID
+	// Skip exec'ing `ps` when the foreground process group is unchanged and we
+	// already know its command, rechecking periodically for exec-in-place.
+	needCommandLookup := wasInitialRefresh ||
+		pgrp <= 0 ||
+		pgrp != w.foregroundCommandPid ||
+		w.foregroundCommand == "" ||
+		w.lastForegroundCommandRefresh.IsZero() ||
+		now.Sub(w.lastForegroundCommandRefresh) >= processCommandRecheckInterval
+	existingCommand := w.foregroundCommand
 	s.mu.Unlock()
 
-	command := commandNameForProcessGroup(pgrp)
+	command := existingCommand
+	if needCommandLookup {
+		command = commandNameForProcessGroup(pgrp)
+	}
 	tool := identity.agentTool
 	if command != "" {
 		tool = firstNonEmptyString(agentToolFromCommandName(command), fallbackTool)
@@ -18863,6 +18883,9 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 		return
 	}
 	if command != "" {
+		if needCommandLookup {
+			w.lastForegroundCommandRefresh = now
+		}
 		w.noteForegroundCommandLocked(pgrp, command)
 		w.resetWheelGovernorIfInactiveLocked()
 	}

@@ -11,6 +11,7 @@
 library;
 
 import 'dart:convert';
+import 'dart:typed_data';
 
 import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_background_work.dart' as d;
@@ -54,6 +55,8 @@ final Expando<_CachedMappedEntry> _sharedBackgroundEntryMappings =
 // snapshots (status updates, appended chunks), so expensive per-object work
 // is memoised by identity rather than redone for every new entry object.
 final Expando<String> _sharedUnifiedDiffs = Expando<String>('ACP unified diff');
+final Expando<({int added, int removed})> _sharedDiffLineCounts =
+    Expando<({int added, int removed})>('ACP diff line counts');
 final Expando<AcpImageContent> _sharedMappedImages = Expando<AcpImageContent>(
   'ACP presentation image',
 );
@@ -893,13 +896,19 @@ AcpToolCallEntry _mapToolCall(
     switch (content) {
       case d.AcpToolDiff():
         diffs.add(
-          AcpDiff(
+          AcpDiff.lazy(
             path: content.path,
-            unifiedDiff: _sharedUnifiedDiffs[content] ??= _buildUnifiedDiff(
-              path: content.path,
-              oldText: content.oldText,
-              newText: content.newText,
-            ),
+            computeUnifiedDiff: () =>
+                _sharedUnifiedDiffs[content] ??= _buildUnifiedDiff(
+                  path: content.path,
+                  oldText: content.oldText,
+                  newText: content.newText,
+                ),
+            computeLineCounts: () =>
+                _sharedDiffLineCounts[content] ??= countAcpUnifiedDiffLines(
+                  oldText: content.oldText,
+                  newText: content.newText,
+                ),
             oldText: content.oldText,
             newText: content.newText,
           ),
@@ -1647,6 +1656,172 @@ final class _YamlLikeToolPayloadWriter {
   }
 }
 
+/// Counts added and removed lines for an edit without constructing unified diff
+/// hunks or backtracking the Myers edit script.
+({int added, int removed}) countAcpUnifiedDiffLines({
+  required String newText,
+  String? oldText,
+}) {
+  final oldSource = _bound(oldText ?? '', kAcpMapperMaxDiffSourceChars);
+  final newSource = _bound(newText, kAcpMapperMaxDiffSourceChars);
+  if (oldSource == newSource) return (added: 0, removed: 0);
+  if (oldSource.isEmpty) {
+    return (added: _countSplitLines(newSource), removed: 0);
+  }
+  if (newSource.isEmpty) {
+    return (added: 0, removed: _countSplitLines(oldSource));
+  }
+  final trimmed = _trimCommonLineAffixes(oldSource, newSource);
+  final oldMiddle = trimmed.oldMiddle;
+  final newMiddle = trimmed.newMiddle;
+  if (oldMiddle == null && newMiddle == null) {
+    return (added: 0, removed: 0);
+  }
+  if (oldMiddle == null) {
+    return (added: _countSplitLines(newMiddle!), removed: 0);
+  }
+  if (newMiddle == null) {
+    return (added: 0, removed: _countSplitLines(oldMiddle));
+  }
+  final oldLines = oldMiddle.split('\n');
+  final newLines = newMiddle.split('\n');
+  final distance = _myersEditDistance(oldLines, newLines);
+  if (distance == null) {
+    return (added: newLines.length, removed: oldLines.length);
+  }
+  final added = (distance + newLines.length - oldLines.length) ~/ 2;
+  final removed = (distance + oldLines.length - newLines.length) ~/ 2;
+  return (added: added, removed: removed);
+}
+
+int _countSplitLines(String source) {
+  var count = 1;
+  var pos = 0;
+  while (true) {
+    final nl = source.indexOf('\n', pos);
+    if (nl < 0) return count;
+    count++;
+    pos = nl + 1;
+  }
+}
+
+/// Trims identical leading and trailing whole lines between non-empty
+/// [oldSource] and [newSource] before allocating line arrays for diffing.
+///
+/// A `null` middle means zero remaining lines on that side; an empty string
+/// `''` means one remaining empty line (matching `''.split('\n')`).
+({String? oldMiddle, String? newMiddle}) _trimCommonLineAffixes(
+  String oldSource,
+  String newSource,
+) {
+  final minLen = oldSource.length < newSource.length
+      ? oldSource.length
+      : newSource.length;
+  var firstDiff = 0;
+  var lastPrefixNewline = -1;
+  while (firstDiff < minLen &&
+      oldSource.codeUnitAt(firstDiff) == newSource.codeUnitAt(firstDiff)) {
+    if (oldSource.codeUnitAt(firstDiff) == 0x0A) {
+      lastPrefixNewline = firstDiff;
+    }
+    firstDiff++;
+  }
+
+  int oldStart;
+  int newStart;
+  if (firstDiff == minLen) {
+    if (oldSource.length == newSource.length) {
+      return (oldMiddle: null, newMiddle: null);
+    }
+    if (oldSource.length > minLen && oldSource.codeUnitAt(minLen) == 0x0A) {
+      return (oldMiddle: oldSource.substring(minLen + 1), newMiddle: null);
+    }
+    if (newSource.length > minLen && newSource.codeUnitAt(minLen) == 0x0A) {
+      return (oldMiddle: null, newMiddle: newSource.substring(minLen + 1));
+    }
+    oldStart = lastPrefixNewline + 1;
+    newStart = lastPrefixNewline + 1;
+  } else {
+    oldStart = lastPrefixNewline + 1;
+    newStart = lastPrefixNewline + 1;
+  }
+
+  var oldEnd = oldSource.length;
+  var newEnd = newSource.length;
+  var firstSuffixNewlineOld = oldEnd;
+  var firstSuffixNewlineNew = newEnd;
+  while (oldEnd > oldStart &&
+      newEnd > newStart &&
+      oldSource.codeUnitAt(oldEnd - 1) == newSource.codeUnitAt(newEnd - 1)) {
+    oldEnd--;
+    newEnd--;
+    if (oldSource.codeUnitAt(oldEnd) == 0x0A) {
+      firstSuffixNewlineOld = oldEnd;
+      firstSuffixNewlineNew = newEnd;
+    }
+  }
+
+  if (oldEnd == oldStart &&
+      newEnd > newStart &&
+      newSource.codeUnitAt(newEnd - 1) == 0x0A) {
+    return (
+      oldMiddle: null,
+      newMiddle: newSource.substring(newStart, newEnd - 1),
+    );
+  }
+  if (newEnd == newStart &&
+      oldEnd > oldStart &&
+      oldSource.codeUnitAt(oldEnd - 1) == 0x0A) {
+    return (
+      oldMiddle: oldSource.substring(oldStart, oldEnd - 1),
+      newMiddle: null,
+    );
+  }
+
+  return (
+    oldMiddle: oldSource.substring(oldStart, firstSuffixNewlineOld),
+    newMiddle: newSource.substring(newStart, firstSuffixNewlineNew),
+  );
+}
+
+int? _myersEditDistance(List<String> oldLines, List<String> newLines) {
+  final oldLen = oldLines.length;
+  final newLen = newLines.length;
+  final maximumDistance = oldLen + newLen;
+  final distanceLimit = maximumDistance < _maxMyersEditDistance
+      ? maximumDistance
+      : _maxMyersEditDistance;
+  final offset = distanceLimit + 1;
+  final frontier = Int32List(2 * distanceLimit + 3)
+    ..fillRange(0, 2 * distanceLimit + 3, -1);
+  frontier[offset + 1] = 0;
+
+  for (var distance = 0; distance <= distanceLimit; distance++) {
+    for (var diagonal = -distance; diagonal <= distance; diagonal += 2) {
+      final fromDeletion = frontier[offset + diagonal - 1];
+      final fromAddition = frontier[offset + diagonal + 1];
+      var oldIndex =
+          diagonal == -distance ||
+              (diagonal != distance && fromDeletion < fromAddition)
+          ? fromAddition
+          : fromDeletion + 1;
+      if (oldIndex < 0) oldIndex = 0;
+      var newIndex = oldIndex - diagonal;
+      while (oldIndex < oldLen &&
+          newIndex < newLen &&
+          oldLines[oldIndex] == newLines[newIndex]) {
+        oldIndex++;
+        newIndex++;
+      }
+      frontier[offset + diagonal] = oldIndex;
+      if (oldIndex >= oldLen && newIndex >= newLen) {
+        return distance;
+      }
+    }
+  }
+  return null;
+}
+
 String _buildUnifiedDiff({
   required String path,
   required String newText,
@@ -1770,14 +1945,23 @@ List<_DiffLine>? _buildMyersDiff(List<String> oldLines, List<String> newLines) {
   final distanceLimit = maximumDistance < _maxMyersEditDistance
       ? maximumDistance
       : _maxMyersEditDistance;
-  final frontier = <int, int>{1: 0};
-  final trace = <Map<int, int>>[];
+  final offset = distanceLimit + 1;
+  final frontier = Int32List(2 * distanceLimit + 3)
+    ..fillRange(0, 2 * distanceLimit + 3, -1);
+  frontier[offset + 1] = 0;
+  final trace = <Int32List>[];
 
   for (var distance = 0; distance <= distanceLimit; distance++) {
-    trace.add(Map<int, int>.of(frontier));
+    final sliceStart = offset - distance - 1;
+    final sliceLen = 2 * distance + 3;
+    trace.add(
+      Int32List.fromList(
+        Int32List.sublistView(frontier, sliceStart, sliceStart + sliceLen),
+      ),
+    );
     for (var diagonal = -distance; diagonal <= distance; diagonal += 2) {
-      final fromDeletion = frontier[diagonal - 1] ?? -1;
-      final fromAddition = frontier[diagonal + 1] ?? -1;
+      final fromDeletion = frontier[offset + diagonal - 1];
+      final fromAddition = frontier[offset + diagonal + 1];
       var oldIndex =
           diagonal == -distance ||
               (diagonal != distance && fromDeletion < fromAddition)
@@ -1793,7 +1977,7 @@ List<_DiffLine>? _buildMyersDiff(List<String> oldLines, List<String> newLines) {
         oldIndex++;
         newIndex++;
       }
-      frontier[diagonal] = oldIndex;
+      frontier[offset + diagonal] = oldIndex;
       if (oldIndex >= oldLines.length && newIndex >= newLines.length) {
         return _backtrackMyersDiff(trace, oldLines, newLines);
       }
@@ -1803,7 +1987,7 @@ List<_DiffLine>? _buildMyersDiff(List<String> oldLines, List<String> newLines) {
 }
 
 List<_DiffLine> _backtrackMyersDiff(
-  List<Map<int, int>> trace,
+  List<Int32List> trace,
   List<String> oldLines,
   List<String> newLines,
 ) {
@@ -1813,15 +1997,17 @@ List<_DiffLine> _backtrackMyersDiff(
 
   for (var distance = trace.length - 1; distance >= 0; distance--) {
     final frontier = trace[distance];
+    final stepOffset = distance + 1;
     final diagonal = oldIndex - newIndex;
-    final fromDeletion = frontier[diagonal - 1] ?? -1;
-    final fromAddition = frontier[diagonal + 1] ?? -1;
+    final fromDeletion = frontier[stepOffset + diagonal - 1];
+    final fromAddition = frontier[stepOffset + diagonal + 1];
     final previousDiagonal =
         diagonal == -distance ||
             (diagonal != distance && fromDeletion < fromAddition)
         ? diagonal + 1
         : diagonal - 1;
-    final previousOldIndex = frontier[previousDiagonal] ?? 0;
+    final rawPrevious = frontier[stepOffset + previousDiagonal];
+    final previousOldIndex = rawPrevious < 0 ? 0 : rawPrevious;
     final previousNewIndex = previousOldIndex - previousDiagonal;
 
     while (oldIndex > previousOldIndex && newIndex > previousNewIndex) {

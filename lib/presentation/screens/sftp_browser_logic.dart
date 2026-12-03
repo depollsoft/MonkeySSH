@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:dartssh2/dartssh2.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as path;
@@ -33,6 +34,16 @@ Future<T> withSftpOperationTimeout<T>(
     throw TimeoutException('SFTP operation timed out', timeout);
   },
 );
+
+/// Lists [remotePath] using a per-page progress timeout so large directories
+/// over high-RTT links keep making progress instead of hitting a single total
+/// deadline, while genuinely stalled channels still time out, drop the stalled
+/// waiter, and close their remote directory handle.
+Future<List<SftpName>> listSftpDirectoryWithProgressTimeout(
+  SftpClient sftp,
+  String remotePath, {
+  Duration timeout = _sftpOperationTimeout,
+}) => SftpClient.listdirWithPageTimeout(sftp, remotePath, pageTimeout: timeout);
 
 /// User-facing timeout message for SFTP operations.
 String sftpTimeoutMessage(String action) =>

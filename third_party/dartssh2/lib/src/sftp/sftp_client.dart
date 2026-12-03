@@ -38,6 +38,28 @@ const _kMaxPacketLength = 256 * 1024;
 class SftpClient {
   static final _liveStates = Expando<TerminalState>('SftpClient.terminalState');
 
+  /// Returns whether [client] is a real [SftpClient] backed by an [SSHChannel]
+  /// (as opposed to a mock/fake test implementation).
+  static bool isRealClient(SftpClient client) => _liveStates[client] != null;
+
+  /// Lists [path] with a per-request [pageTimeout] so large directories over
+  /// high-RTT links keep making progress while stalled requests cancel their
+  /// reply waiter and close any opened directory handle promptly.
+  static Future<List<SftpName>> listdirWithPageTimeout(
+    SftpClient client,
+    String path, {
+    required Duration pageTimeout,
+  }) {
+    if (!isRealClient(client)) {
+      return client.listdir(path).timeout(
+            pageTimeout,
+            onTimeout: () =>
+                throw TimeoutException('SFTP operation timed out', pageTimeout),
+          );
+    }
+    return client._listdirWithPageTimeout(path, pageTimeout: pageTimeout);
+  }
+
   /// Returns whether [client] is a real [SftpClient] whose underlying channel
   /// or session has terminated. Returns `false` for mock/fake implementations.
   static bool isClientClosed(SftpClient client) =>
@@ -144,12 +166,15 @@ class SftpClient {
   /// of items.
   Stream<List<SftpName>> readdir(String path) async* {
     final dir = await _opendir(path);
-    while (true) {
-      final names = await _readdir(dir);
-      if (names == null) break;
-      yield names;
+    try {
+      while (true) {
+        final names = await _readdir(dir);
+        if (names == null) break;
+        yield names;
+      }
+    } finally {
+      await _close(dir);
     }
-    await _close(dir);
   }
 
   /// List the items of a directory. This is a convenience method wrapping
@@ -160,6 +185,24 @@ class SftpClient {
       result.addAll(names);
     }
     return result;
+  }
+
+  Future<List<SftpName>> _listdirWithPageTimeout(
+    String path, {
+    required Duration pageTimeout,
+  }) async {
+    final dir = await _opendir(path, timeout: pageTimeout);
+    final result = <SftpName>[];
+    try {
+      while (true) {
+        final names = await _readdir(dir, timeout: pageTimeout);
+        if (names == null) break;
+        result.addAll(names);
+      }
+      return result;
+    } finally {
+      _close(dir, timeout: pageTimeout).ignore();
+    }
   }
 
   /// Remove a file whose name is [filename]. This can only be used to remove
@@ -296,8 +339,8 @@ class SftpClient {
   }
 
   /// Open a directory and return the handle.
-  Future<Uint8List> _opendir(String path) async {
-    final reply = await _sendOpenDir(path);
+  Future<Uint8List> _opendir(String path, {Duration? timeout}) async {
+    final reply = await _sendOpenDir(path, timeout: timeout);
     if (reply is SftpHandlePacket) return reply.handle;
     if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
     throw SftpStatusError.fromStatus(reply);
@@ -305,16 +348,19 @@ class SftpClient {
 
   /// Reads the next bunch of entries from the directory. Returns `null` when
   /// there are no more entries.
-  Future<List<SftpName>?> _readdir(Uint8List handle) async {
-    final reply = await _sendReadDir(handle);
+  Future<List<SftpName>?> _readdir(
+    Uint8List handle, {
+    Duration? timeout,
+  }) async {
+    final reply = await _sendReadDir(handle, timeout: timeout);
     if (reply is SftpNamePacket) return reply.names;
     if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
     SftpStatusError.check(reply);
     return null;
   }
 
-  Future<void> _close(Uint8List handle) async {
-    final reply = await _sendClose(handle);
+  Future<void> _close(Uint8List handle, {Duration? timeout}) async {
+    final reply = await _sendClose(handle, timeout: timeout);
     if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
     SftpStatusError.check(reply);
   }
@@ -338,8 +384,19 @@ class SftpClient {
     _channel.addData(writer.takeBytes());
   }
 
-  Future<SftpResponsePacket> _sendRequest(SftpRequestPacket request) async {
-    await handshake;
+  Future<SftpResponsePacket> _sendRequest(
+    SftpRequestPacket request, {
+    Duration? timeout,
+  }) async {
+    if (timeout == null) {
+      await handshake;
+    } else {
+      await handshake.timeout(
+        timeout,
+        onTimeout: () =>
+            throw TimeoutException('SFTP operation timed out', timeout),
+      );
+    }
     final reply = _waitReply(request.requestId);
     try {
       _sendPacket(request);
@@ -347,7 +404,16 @@ class SftpClient {
       _replyWaiters.fail(request.requestId, error, stackTrace);
       _closeError(error, stackTrace);
     }
-    return await reply;
+    if (timeout == null) {
+      return await reply;
+    }
+    return await reply.timeout(
+      timeout,
+      onTimeout: () {
+        _replyWaiters.cancel(request.requestId);
+        throw TimeoutException('SFTP operation timed out', timeout);
+      },
+    );
   }
 
   Future<SftpResponsePacket> _sendOpen(
@@ -359,9 +425,12 @@ class SftpClient {
     return await _sendRequest(request);
   }
 
-  Future<SftpResponsePacket> _sendClose(Uint8List handle) async {
+  Future<SftpResponsePacket> _sendClose(
+    Uint8List handle, {
+    Duration? timeout,
+  }) async {
     final request = SftpClosePacket(_requestId.next, handle);
-    return await _sendRequest(request);
+    return await _sendRequest(request, timeout: timeout);
   }
 
   Future<SftpResponsePacket> _sendRead(
@@ -418,14 +487,20 @@ class SftpClient {
     return await _sendRequest(request);
   }
 
-  Future<SftpResponsePacket> _sendOpenDir(String path) async {
+  Future<SftpResponsePacket> _sendOpenDir(
+    String path, {
+    Duration? timeout,
+  }) async {
     final request = SftpOpenDirPacket(_requestId.next, path);
-    return await _sendRequest(request);
+    return await _sendRequest(request, timeout: timeout);
   }
 
-  Future<SftpResponsePacket> _sendReadDir(Uint8List handle) async {
+  Future<SftpResponsePacket> _sendReadDir(
+    Uint8List handle, {
+    Duration? timeout,
+  }) async {
     final request = SftpReadDirPacket(_requestId.next, handle);
-    return await _sendRequest(request);
+    return await _sendRequest(request, timeout: timeout);
   }
 
   Future<SftpResponsePacket> _sendRemove(String filename) async {
@@ -482,8 +557,8 @@ class SftpClient {
     return await _sendRequest(request);
   }
 
-  void _dispatchReply(SftpResponsePacket packet) {
-    _replyWaiters.complete(packet.requestId, packet);
+  bool _dispatchReply(SftpResponsePacket packet) {
+    return _replyWaiters.complete(packet.requestId, packet);
   }
 
   Future<SftpResponsePacket> _waitReply(int requestId) {
@@ -580,7 +655,9 @@ class SftpClient {
   void _handleHandlePacket(Uint8List payload) {
     final packet = SftpHandlePacket.decode(payload);
     printTrace?.call('<- $_channel: $packet');
-    _dispatchReply(packet);
+    if (!_dispatchReply(packet) && !_terminalState.isTerminated) {
+      _close(packet.handle, timeout: const Duration(seconds: 5)).ignore();
+    }
   }
 
   void _handleNamePacket(Uint8List payload) {

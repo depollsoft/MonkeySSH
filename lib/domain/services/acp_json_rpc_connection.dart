@@ -679,11 +679,28 @@ final class AcpJsonRpcConnection {
     _PendingResponse? pending,
   }) async {
     _ensureOpen();
-    final bytes = utf8.encode('${jsonEncode(message)}\n');
-    if (bytes.length - 1 > maxFrameSize) {
-      throw AcpProtocolException(
-        'ACP frame exceeds maximum size of $maxFrameSize bytes',
+    final decodedOutput = _transport is AcpDecodedOutputTransport
+        ? _transport
+        : null;
+    Object? preparedMessage;
+    Uint8List? bytes;
+    if (decodedOutput != null) {
+      preparedMessage = decodedOutput.prepareMessage(
+        message,
+        maxPayloadBytes: maxFrameSize,
       );
+      if (preparedMessage == null) {
+        throw AcpProtocolException(
+          'ACP frame exceeds maximum size of $maxFrameSize bytes',
+        );
+      }
+    } else {
+      bytes = utf8.encode('${jsonEncode(message)}\n');
+      if (bytes.length - 1 > maxFrameSize) {
+        throw AcpProtocolException(
+          'ACP frame exceeds maximum size of $maxFrameSize bytes',
+        );
+      }
     }
     final operation = _writeTail.then<void>((_) async {
       _ensureOpen();
@@ -694,7 +711,11 @@ final class AcpJsonRpcConnection {
         pending.writeStarted = true;
       }
       try {
-        await _transport.write(bytes);
+        if (decodedOutput != null) {
+          await decodedOutput.writePreparedMessage(preparedMessage!);
+        } else {
+          await _transport.write(bytes!);
+        }
       } on AcpTransportClosedException {
         // The transport closed before this frame, so none of it went out.
         rethrow;

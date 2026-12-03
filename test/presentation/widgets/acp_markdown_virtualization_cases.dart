@@ -147,5 +147,85 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
         expect(chunk.runes.toList(), isNotEmpty);
       }
     });
+
+    test('incremental splitting matches full splitting across streaming appends and fences', () {
+      const budget = 160;
+      final parts = <String>[
+        'Intro paragraph line one.\nLine two of prose.\n\n',
+        '```dart\n',
+        for (var i = 0; i < 12; i++) 'final value$i = $i * 42;\n',
+        '```\n\nTrailing prose without newline yet',
+        ' continued on the same line.\n',
+        'Another paragraph after the fence.\n' * 6,
+        '~~~\n',
+        for (var i = 0; i < 8; i++) 'tilde block row $i\n',
+        '~~~\nDone.',
+      ];
+
+      final buffer = StringBuffer();
+      AcpMarkdownVirtualSplitState? state;
+      for (final delta in parts) {
+        buffer.write(delta);
+        final source = buffer.toString();
+        state = splitAcpMarkdownForVirtualizationIncremental(
+          source,
+          previous: state,
+          targetChars: budget,
+        );
+        final expectedStarts = <int>[];
+        final expectedChunks = splitAcpMarkdownForVirtualization(
+          source,
+          targetChars: budget,
+          sourceStarts: expectedStarts,
+        );
+        expect(state.chunks, equals(expectedChunks));
+        expect(state.sourceStarts, equals(expectedStarts));
+      }
+
+      // Non-append edit must cleanly fall back to full splitting.
+      final replaced = 'Edited prefix\n$buffer';
+      final fallback = splitAcpMarkdownForVirtualizationIncremental(
+        replaced,
+        previous: state,
+        targetChars: budget,
+      );
+      final expectedFallbackStarts = <int>[];
+      final expectedFallbackChunks = splitAcpMarkdownForVirtualization(
+        replaced,
+        targetChars: budget,
+        sourceStarts: expectedFallbackStarts,
+      );
+      expect(fallback.chunks, equals(expectedFallbackChunks));
+      expect(fallback.sourceStarts, equals(expectedFallbackStarts));
+    });
+
+    test(
+      'incremental splitting detects a data:image/ marker split across updates',
+      () {
+        const budget = 160;
+        final prefix = '${'Line of prose before image.\n' * 12}![img](data:ima';
+        final full = '${prefix}ge/png;base64,QUJD\nRA==)\nAfter image.\n';
+
+        final first = splitAcpMarkdownForVirtualizationIncremental(
+          prefix,
+          targetChars: budget,
+        );
+        expect(first.safeChunkCount, greaterThan(0));
+
+        final second = splitAcpMarkdownForVirtualizationIncremental(
+          full,
+          previous: first,
+          targetChars: budget,
+        );
+        final expectedStarts = <int>[];
+        final expectedChunks = splitAcpMarkdownForVirtualization(
+          full,
+          targetChars: budget,
+          sourceStarts: expectedStarts,
+        );
+        expect(second.chunks, equals(expectedChunks));
+        expect(second.sourceStarts, equals(expectedStarts));
+      },
+    );
   });
 }
