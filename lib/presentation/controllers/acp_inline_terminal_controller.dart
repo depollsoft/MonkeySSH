@@ -7,6 +7,7 @@
 library;
 
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:dartssh2/dartssh2.dart';
@@ -172,11 +173,27 @@ final class _SshInlineTerminalProcess implements AcpInlineTerminalProcess {
 
   final SSHSession _channel;
   // Single-subscription so early bytes that arrive before the terminal listens
-  // are buffered instead of dropped.
-  final _output = StreamController<List<int>>();
+  // are buffered instead of dropped. Pause/resume propagates to the underlying
+  // SSH channel so heavy command output applies receive-window backpressure.
+  late final StreamController<List<int>> _output = StreamController<List<int>>(
+    onPause: _pauseChannelStreams,
+    onResume: _resumeChannelStreams,
+  );
   final _streamsDone = Completer<void>();
   final _subscriptions = <StreamSubscription<Uint8List>>[];
   var _closed = false;
+
+  void _pauseChannelStreams() {
+    for (final subscription in _subscriptions) {
+      subscription.pause();
+    }
+  }
+
+  void _resumeChannelStreams() {
+    for (final subscription in _subscriptions) {
+      subscription.resume();
+    }
+  }
 
   @override
   Stream<List<int>> get output => _output.stream;
@@ -311,9 +328,19 @@ class AcpInlineTerminalSession extends ChangeNotifier {
   int _rows = kAcpInlineTerminalDefaultRows;
 
   Timer? _fallbackStartTimer;
+  Timer? _parsePumpTimer;
   AcpInlineTerminalProcess? _process;
   ByteConversionSink? _decodeSink;
   StreamSubscription<List<int>>? _outputSubscription;
+  final Queue<String> _parseBacklog = Queue<String>();
+  int _parseBacklogChars = 0;
+  int _parseBacklogOffset = 0;
+  bool _outputPausedForBackpressure = false;
+
+  static const int _parseSliceMaxChars = 16 * 1024;
+  static const int _parseFrameBudgetMicros = 4000;
+  static const int _backpressureHighWaterChars = 128 * 1024;
+  static const int _backpressureLowWaterChars = 32 * 1024;
 
   /// Current execution phase.
   AcpInlineTerminalPhase get phase => _phase;
@@ -512,6 +539,7 @@ class AcpInlineTerminalSession extends ChangeNotifier {
     if (_disposed || attempt != _attempt) return;
     _decodeSink?.close();
     _decodeSink = null;
+    _drainParseBacklogSync();
     _detachProcessStreams();
     _process = null;
     _exitCode = status;
@@ -526,10 +554,91 @@ class AcpInlineTerminalSession extends ChangeNotifier {
 
   void _onDecodedOutput(String text) {
     if (_disposed || text.isEmpty) return;
-    terminal.write(text);
+    _parseBacklog.add(text);
+    _parseBacklogChars += text.length;
+    _syncOutputBackpressure();
+    if (_parsePumpTimer == null) {
+      _pumpParseBacklog();
+    }
+  }
+
+  void _pumpParseBacklog() {
+    _parsePumpTimer?.cancel();
+    _parsePumpTimer = null;
+    if (_disposed) {
+      _clearParseBacklog();
+      return;
+    }
+    final stopwatch = Stopwatch()..start();
+    while (_parseBacklog.isNotEmpty) {
+      final slice = _takeParseSlice();
+      if (slice.isNotEmpty) {
+        terminal.write(slice);
+      }
+      if (stopwatch.elapsedMicroseconds >= _parseFrameBudgetMicros) {
+        break;
+      }
+    }
+    _syncOutputBackpressure();
+    if (_parseBacklog.isNotEmpty && !_disposed) {
+      _parsePumpTimer = Timer(Duration.zero, _pumpParseBacklog);
+    }
+  }
+
+  String _takeParseSlice() {
+    final first = _parseBacklog.first;
+    final available = first.length - _parseBacklogOffset;
+    if (available <= _parseSliceMaxChars) {
+      _parseBacklog.removeFirst();
+      final slice = _parseBacklogOffset == 0
+          ? first
+          : first.substring(_parseBacklogOffset);
+      _parseBacklogOffset = 0;
+      _parseBacklogChars -= slice.length;
+      return slice;
+    }
+    final end = _parseBacklogOffset + _parseSliceMaxChars;
+    final slice = first.substring(_parseBacklogOffset, end);
+    _parseBacklogOffset = end;
+    _parseBacklogChars -= slice.length;
+    return slice;
+  }
+
+  void _drainParseBacklogSync() {
+    _parsePumpTimer?.cancel();
+    _parsePumpTimer = null;
+    while (_parseBacklog.isNotEmpty && !_disposed) {
+      final slice = _takeParseSlice();
+      if (slice.isNotEmpty) {
+        terminal.write(slice);
+      }
+    }
+    _syncOutputBackpressure();
+  }
+
+  void _clearParseBacklog() {
+    _parsePumpTimer?.cancel();
+    _parsePumpTimer = null;
+    _parseBacklog.clear();
+    _parseBacklogChars = 0;
+    _parseBacklogOffset = 0;
+    _outputPausedForBackpressure = false;
+  }
+
+  void _syncOutputBackpressure() {
+    if (!_outputPausedForBackpressure &&
+        _parseBacklogChars >= _backpressureHighWaterChars) {
+      _outputPausedForBackpressure = true;
+      _outputSubscription?.pause();
+    } else if (_outputPausedForBackpressure &&
+        _parseBacklogChars <= _backpressureLowWaterChars) {
+      _outputPausedForBackpressure = false;
+      _outputSubscription?.resume();
+    }
   }
 
   void _detachProcessStreams() {
+    _clearParseBacklog();
     unawaited(_outputSubscription?.cancel());
     _outputSubscription = null;
     _decodeSink?.close();

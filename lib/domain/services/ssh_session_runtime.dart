@@ -62,6 +62,11 @@ class _SshSessionRuntime {
   final _terminalParseBacklog = Queue<String>();
   int _terminalParsePendingChars = 0;
   int _terminalParseOffset = 0;
+  bool _shellStreamsPausedForBackpressure = false;
+  int? _lastPreviewBufferRevision;
+  Terminal? _lastPreviewTerminal;
+  static const int _terminalBackpressureHighWaterChars = 256 * 1024;
+  static const int _terminalBackpressureLowWaterChars = 64 * 1024;
   // Wall-clock time of the last repaint notification emitted while draining the
   // parse backlog. Null when the backlog is idle, so the first slice of a new
   // burst repaints immediately; while a multi-frame drain is in progress,
@@ -635,6 +640,7 @@ if(!$__flResolved){$__flResolved='cmd'}
     _shellStdoutSubscription = null;
     _shellStderrSubscription = null;
     _shellDoneSubscription = null;
+    _shellStreamsPausedForBackpressure = false;
 
     if (waitForStreams) {
       await _shellStdoutController?.close();
@@ -918,6 +924,7 @@ if(!$__flResolved){$__flResolved='cmd'}
     _shellStdoutSubscription = null;
     _shellStderrSubscription = null;
     _shellDoneSubscription = null;
+    _shellStreamsPausedForBackpressure = false;
     await stdoutSubscription?.cancel();
     await stderrSubscription?.cancel();
 
@@ -1113,6 +1120,7 @@ if(!$__flResolved){$__flResolved='cmd'}
     _pendingTerminalWriteChars += terminalData.length;
     _pendingShellOutputShell = shell;
     _pendingShellOutputTerminal = terminal;
+    _syncShellOutputBackpressure();
 
     if (_trackMonkeyMuxActiveWindowReplay(terminalData) ||
         _isCoalescingMonkeyMuxReplay) {
@@ -1342,6 +1350,7 @@ if(!$__flResolved){$__flResolved='cmd'}
       _terminalParsePendingChars = 0;
       _terminalParseOffset = 0;
       _discardSynchronizedOutputHold();
+      _syncShellOutputBackpressure();
       return false;
     }
     final droppedOutput = _terminalOutputDroppedWhilePaused;
@@ -1422,6 +1431,7 @@ if(!$__flResolved){$__flResolved='cmd'}
       _terminalParsePendingChars = 0;
       _terminalParseOffset = 0;
     }
+    _syncShellOutputBackpressure();
     _updateSynchronizedOutputWatchdog(terminal);
     if (appliedAny) {
       // A slice withheld in full (an open synchronized frame) changed nothing,
@@ -1804,13 +1814,39 @@ if(!$__flResolved){$__flResolved='cmd'}
     });
   }
 
+  void _syncShellOutputBackpressure() {
+    final pendingTotal =
+        _pendingTerminalWriteChars + _terminalParsePendingChars;
+    if (!_shellStreamsPausedForBackpressure &&
+        !_terminalParsingPaused &&
+        pendingTotal >= _terminalBackpressureHighWaterChars) {
+      _shellStreamsPausedForBackpressure = true;
+      _shellStdoutSubscription?.pause();
+      _shellStderrSubscription?.pause();
+    } else if (_shellStreamsPausedForBackpressure &&
+        (_terminalParsingPaused ||
+            pendingTotal <= _terminalBackpressureLowWaterChars)) {
+      _shellStreamsPausedForBackpressure = false;
+      _shellStdoutSubscription?.resume();
+      _shellStderrSubscription?.resume();
+    }
+  }
+
   void _refreshTerminalPreview() {
-    final nextPreview = _terminal == null
+    final terminal = _terminal;
+    if (terminal != null &&
+        identical(terminal, _lastPreviewTerminal) &&
+        terminal.bufferRevision == _lastPreviewBufferRevision) {
+      return;
+    }
+    final nextPreview = terminal == null
         ? null
-        : SshSession.buildTerminalPreview(_terminal!);
-    final nextPreviewSnapshot = _terminal == null
+        : SshSession.buildTerminalPreview(terminal);
+    final nextPreviewSnapshot = terminal == null
         ? null
-        : SshSession.buildTerminalPreviewSnapshot(_terminal!);
+        : SshSession.buildTerminalPreviewSnapshot(terminal);
+    _lastPreviewTerminal = terminal;
+    _lastPreviewBufferRevision = terminal?.bufferRevision;
     if (nextPreview == _session._terminalPreview &&
         nextPreviewSnapshot == _session._terminalPreviewSnapshot) {
       return;

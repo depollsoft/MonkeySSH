@@ -38,6 +38,10 @@ const _kMaxPacketLength = 256 * 1024;
 class SftpClient {
   static final _liveStates = Expando<TerminalState>('SftpClient.terminalState');
 
+  /// Returns whether [client] is a real [SftpClient] backed by an [SSHChannel]
+  /// (as opposed to a mock/fake test implementation).
+  static bool isRealClient(SftpClient client) => _liveStates[client] != null;
+
   /// Returns whether [client] is a real [SftpClient] whose underlying channel
   /// or session has terminated. Returns `false` for mock/fake implementations.
   static bool isClientClosed(SftpClient client) =>
@@ -144,12 +148,15 @@ class SftpClient {
   /// of items.
   Stream<List<SftpName>> readdir(String path) async* {
     final dir = await _opendir(path);
-    while (true) {
-      final names = await _readdir(dir);
-      if (names == null) break;
-      yield names;
+    try {
+      while (true) {
+        final names = await _readdir(dir);
+        if (names == null) break;
+        yield names;
+      }
+    } finally {
+      await _close(dir);
     }
-    await _close(dir);
   }
 
   /// List the items of a directory. This is a convenience method wrapping

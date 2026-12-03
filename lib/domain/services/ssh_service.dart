@@ -5477,19 +5477,26 @@ class SshSession {
     );
   }
 
+  /// Maximum trailing terminal rows scanned when searching for non-empty
+  /// preview lines, preventing O(scrollback) stalls on sparse histories.
+  static const int _previewMaxScanLines = 256;
+
   /// Builds a plain-text preview from the latest terminal display rows.
   static String? buildTerminalPreview(
     Terminal terminal, {
     int maxLines = _previewLineCount,
     int maxChars = _previewMaxChars,
+    int maxScanLines = _previewMaxScanLines,
   }) {
     final effectiveMaxLines = maxLines < 1 ? 1 : maxLines;
     final effectiveMaxChars = maxChars < 1 ? 1 : maxChars;
+    final effectiveMaxScan = math.max(effectiveMaxLines, maxScanLines);
     final previewLines = <String>[];
+    final minIndex = math.max(0, terminal.lines.length - effectiveMaxScan);
 
     for (
       var index = terminal.lines.length - 1;
-      index >= 0 && previewLines.length < effectiveMaxLines;
+      index >= minIndex && previewLines.length < effectiveMaxLines;
       index--
     ) {
       final rawLine = terminal.lines[index].getText();
