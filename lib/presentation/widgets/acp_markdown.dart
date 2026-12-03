@@ -52,6 +52,7 @@ class AcpMarkdown extends StatefulWidget {
     this.onTapImage,
     this.onCopyCode,
     this.machineContent = false,
+    this.isStreaming = false,
   });
 
   /// The Markdown source to render.
@@ -75,6 +76,9 @@ class AcpMarkdown extends StatefulWidget {
   /// code, headings, paths, and explicitly machine-authored content stay mono.
   final bool machineContent;
 
+  /// Whether this Markdown content is actively streaming tokens.
+  final bool isStreaming;
+
   @override
   State<AcpMarkdown> createState() => _AcpMarkdownState();
 }
@@ -82,6 +86,13 @@ class AcpMarkdown extends StatefulWidget {
 class _AcpMarkdownState extends State<AcpMarkdown> {
   late String _normalizedData;
   late Widget _body;
+  ({
+    ThemeData theme,
+    TextStyle monoStyle,
+    bool machineContent,
+    MarkdownStyleSheet sheet,
+  })?
+  _cachedStyleSheet;
 
   @override
   void initState() {
@@ -113,9 +124,17 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
     }
   }
 
-  Widget _buildMarkdownBody(BuildContext context) {
+  MarkdownStyleSheet _resolveStyleSheet(BuildContext context) {
     final machineContent = widget.machineContent;
     final theme = Theme.of(context);
+    final baseMono = AcpChatTypography.monoStyleOf(context);
+    final cached = _cachedStyleSheet;
+    if (cached != null &&
+        cached.theme == theme &&
+        cached.monoStyle == baseMono &&
+        cached.machineContent == machineContent) {
+      return cached.sheet;
+    }
     final scheme = theme.colorScheme;
     final base = MarkdownStyleSheet.fromTheme(theme);
     TextStyle mono({
@@ -124,7 +143,7 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
       Color? color,
       FontStyle? fontStyle,
       TextDecoration? decoration,
-    }) => AcpChatTypography.monoStyleOf(context).copyWith(
+    }) => baseMono.copyWith(
       fontSize: fontSize,
       fontWeight: fontWeight,
       color: color ?? scheme.onSurface,
@@ -204,6 +223,17 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
         border: Border(top: BorderSide(color: scheme.outline)),
       ),
     );
+    _cachedStyleSheet = (
+      theme: theme,
+      monoStyle: baseMono,
+      machineContent: machineContent,
+      sheet: styleSheet,
+    );
+    return styleSheet;
+  }
+
+  Widget _buildMarkdownBody(BuildContext context) {
+    final styleSheet = _resolveStyleSheet(context);
 
     return MarkdownBody(
       data: _normalizedData,
@@ -229,7 +259,8 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
   }
 
   @override
-  Widget build(BuildContext context) => _body;
+  Widget build(BuildContext context) =>
+      _AcpMarkdownStreamingScope(isStreaming: widget.isStreaming, child: _body);
 
   void _onTapLink(String text, String? href, String title) {
     final onTapLink = widget.onTapLink;
@@ -256,6 +287,48 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
       resolver: widget.imageResolver == null ? null : _resolveImage,
       onTap: widget.onTapImage == null ? null : _tapImage,
     ),
+  );
+}
+
+class _AcpMarkdownStreamingScope extends InheritedWidget {
+  const _AcpMarkdownStreamingScope({
+    required this.isStreaming,
+    required super.child,
+  });
+
+  final bool isStreaming;
+
+  static bool of(BuildContext context) =>
+      context
+          .dependOnInheritedWidgetOfExactType<_AcpMarkdownStreamingScope>()
+          ?.isStreaming ??
+      false;
+
+  @override
+  bool updateShouldNotify(_AcpMarkdownStreamingScope oldWidget) =>
+      oldWidget.isStreaming != isStreaming;
+}
+
+class _AcpStreamingCodeBlock extends StatelessWidget {
+  const _AcpStreamingCodeBlock({
+    required this.code,
+    required this.onCopy,
+    this.language,
+    this.onTapPath,
+  });
+
+  final String code;
+  final String? language;
+  final ValueChanged<String> onCopy;
+  final ValueChanged<String>? onTapPath;
+
+  @override
+  Widget build(BuildContext context) => AcpCodeBlock(
+    code: code,
+    language: language,
+    onCopy: onCopy,
+    onTapPath: onTapPath,
+    isStreaming: _AcpMarkdownStreamingScope.of(context),
   );
 }
 
@@ -292,7 +365,7 @@ class _AcpCodeBlockBuilder extends MarkdownElementBuilder {
     }
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: FluttyTheme.spacingSm),
-      child: AcpCodeBlock(
+      child: _AcpStreamingCodeBlock(
         code: code,
         language: language,
         onCopy: onCopy,

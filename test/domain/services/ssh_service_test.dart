@@ -950,6 +950,10 @@ class _PipeSocket extends Stream<Uint8List> implements Socket {
   Completer<void>? flushGate;
   int pulledBytes = 0;
   int flushes = 0;
+  int addStreamCalls = 0;
+  int writtenChunks = 0;
+  final List<int> writtenBytes = <int>[];
+  bool? tcpNoDelay;
   bool destroyed = false;
 
   @override
@@ -971,7 +975,30 @@ class _PipeSocket extends Stream<Uint8List> implements Socket {
       );
 
   @override
-  void add(List<int> data) {}
+  bool setOption(SocketOption option, bool enabled) {
+    if (option == SocketOption.tcpNoDelay) {
+      tcpNoDelay = enabled;
+    }
+    return true;
+  }
+
+  @override
+  void add(List<int> data) {
+    writtenChunks++;
+    writtenBytes.addAll(data);
+  }
+
+  @override
+  Future<void> addStream(Stream<List<int>> stream) async {
+    addStreamCalls++;
+    await for (final chunk in stream) {
+      writtenChunks++;
+      writtenBytes.addAll(chunk);
+      if (flushGate != null) {
+        await flushGate!.future;
+      }
+    }
+  }
 
   @override
   Future<void> flush() {
@@ -7234,7 +7261,14 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       expect(forward.destroyCalls, 0);
       forward._streamController.add(Uint8List.fromList([7, 8, 9]));
       await pumpEventQueue();
-      expect(socket.flushes, 1, reason: 'the response reached the socket');
+      expect(socket.writtenBytes, [
+        7,
+        8,
+        9,
+      ], reason: 'the response reached the socket');
+      expect(socket.addStreamCalls, 1);
+      expect(socket.flushes, 0);
+      expect(socket.tcpNoDelay, isTrue);
 
       await forward.closeIncoming();
       await relay.timeout(const Duration(seconds: 1));
@@ -7256,7 +7290,8 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
           );
           forward._streamController.add(Uint8List(16));
           await pumpEventQueue();
-          expect(socket.flushes, 1);
+          expect(socket.writtenChunks, 1);
+          expect(socket.flushes, 0);
 
           if (ending == 'stop') {
             stopped.complete();
@@ -7616,6 +7651,50 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
         expect(container.read(activeSessionsProvider), isEmpty);
       },
     );
+
+    test('probeActiveSessionsOnResume disconnects unresponsive sessions, keeps live ones, and coalesces concurrent calls', () async {
+      final notifier = container.read(activeSessionsProvider.notifier);
+      final liveResult = await notifier.connect(41, forceNew: true);
+      final deadResult = await notifier.connect(42, forceNew: true);
+      final liveId = liveResult.connectionId!;
+      final deadId = deadResult.connectionId!;
+
+      final liveClient =
+          fakeSshService.getSession(liveId)!.client as MockSshClient;
+      final deadClient =
+          fakeSshService.getSession(deadId)!.client as MockSshClient;
+      when(() => liveClient.isClosed).thenReturn(false);
+      when(() => deadClient.isClosed).thenReturn(false);
+
+      final livePing = Completer<void>();
+      var livePings = 0;
+      var deadPings = 0;
+      when(liveClient.ping).thenAnswer((_) {
+        livePings++;
+        return livePing.future;
+      });
+      when(deadClient.ping).thenAnswer((_) {
+        deadPings++;
+        return Completer<void>().future;
+      });
+
+      final probe1 = notifier.probeActiveSessionsOnResume(
+        timeout: const Duration(milliseconds: 30),
+      );
+      final probe2 = notifier.probeActiveSessionsOnResume(
+        timeout: const Duration(milliseconds: 30),
+      );
+      livePing.complete();
+      await Future.wait([probe1, probe2]);
+
+      expect(livePings, 1);
+      expect(deadPings, 1);
+      expect(container.read(activeSessionsProvider), {
+        liveId: SshConnectionState.connected,
+      });
+      expect(fakeSshService.getSession(liveId), isNotNull);
+      expect(fakeSshService.getSession(deadId), isNull);
+    });
   });
 
   group('SshService', () {
@@ -11430,6 +11509,46 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
         await result;
 
         verify(client.sftp).called(1);
+      },
+    );
+
+    test(
+      'evicts cached SFTP client once closed and opens a replacement',
+      () async {
+        final controller = SSHChannelController(
+          localId: 10,
+          localMaximumPacketSize: 32768,
+          localInitialWindowSize: 1 << 20,
+          remoteId: 11,
+          remoteInitialWindowSize: 1 << 20,
+          remoteMaximumPacketSize: 32768,
+          sendMessage: (_) {},
+        );
+        final realSftp = SftpClient(controller.channel);
+        var opens = 0;
+        when(client.sftp)
+            .thenAnswer((_) async => opens++ == 0 ? realSftp : replacement);
+
+        expect(await session.sftp(), same(realSftp));
+        expect(await session.sftp(), same(realSftp));
+        verify(client.sftp).called(1);
+
+        realSftp.close().ignore();
+        controller.channel.destroy();
+        await pumpEventQueue();
+        expect(realSftp.isClosed, isTrue);
+
+        expect(await session.sftp(), same(replacement));
+        verify(client.sftp).called(1);
+      },
+    );
+
+    test(
+      'session close does not hang indefinitely when SSHClient.close stalls',
+      () async {
+        when(client.close).thenAnswer((_) => Completer<void>().future);
+        await session.close().timeout(const Duration(seconds: 3));
+        verify(client.close).called(1);
       },
     );
   });

@@ -2160,15 +2160,22 @@ class TmuxService implements RemoteMultiplexerService {
         session,
         buildWindowsPowerShellCommand(script),
       );
+      var finished = false;
       try {
         execSession.stderr.drain<void>().ignore();
-        return await _readStdoutUntilClose(
+        final result = await _readStdoutUntilClose(
           execSession,
           connectionId: session.connectionId,
           commandKind: 'tool_detection',
         );
+        finished = !result.timedOut;
+        return result.output;
       } finally {
-        execSession.close();
+        if (finished) {
+          execSession.close();
+        } else {
+          unawaited(_closeAbandonedTmuxExec(execSession));
+        }
       }
     }, priority: priority);
   }
@@ -2243,6 +2250,7 @@ class TmuxService implements RemoteMultiplexerService {
       session,
       _markCommandDone(wrappedCommand),
     );
+    var finished = false;
     try {
       execSession.stderr.drain<void>().ignore();
       final output = await _readStdoutUntilDoneMarker(
@@ -2250,6 +2258,7 @@ class TmuxService implements RemoteMultiplexerService {
         connectionId: session.connectionId,
         commandKind: _diagnosticTmuxCommandKind(command),
       );
+      finished = true;
       DiagnosticsLogService.instance.debug(
         'tmux.exec',
         'complete',
@@ -2274,7 +2283,11 @@ class TmuxService implements RemoteMultiplexerService {
       );
       rethrow;
     } finally {
-      execSession.close();
+      if (finished) {
+        execSession.close();
+      } else {
+        unawaited(_closeAbandonedTmuxExec(execSession));
+      }
     }
   }
 
@@ -2293,7 +2306,7 @@ class TmuxService implements RemoteMultiplexerService {
       result = await readCommandOutputUntilMarker(
         execSession.stdout
             .cast<List<int>>()
-            .transform(utf8.decoder)
+            .transform(const Utf8Decoder(allowMalformed: true))
             .timeout(_execOutputTimeout),
         _execDoneMarker,
         // Observe chunks without wrapping stdout in another stream whose
@@ -2331,7 +2344,7 @@ class TmuxService implements RemoteMultiplexerService {
     );
   }
 
-  Future<String> _readStdoutUntilClose(
+  Future<({String output, bool timedOut})> _readStdoutUntilClose(
     SSHSession execSession, {
     required int connectionId,
     required String commandKind,
@@ -2341,7 +2354,7 @@ class TmuxService implements RemoteMultiplexerService {
       await for (final chunk
           in execSession.stdout
               .cast<List<int>>()
-              .transform(utf8.decoder)
+              .transform(const Utf8Decoder(allowMalformed: true))
               .timeout(_execOutputTimeout)) {
         DiagnosticsLogService.instance.debug(
           'tmux.exec',
@@ -2364,9 +2377,9 @@ class TmuxService implements RemoteMultiplexerService {
           'outputChars': output.length,
         },
       );
-      return output.toString();
+      return (output: output.toString(), timedOut: true);
     }
-    return output.toString();
+    return (output: output.toString(), timedOut: false);
   }
 
   /// Fire-and-forget: sends a tmux command without waiting for output.
@@ -2539,11 +2552,11 @@ Future<TerminalClientCommandResult> runSshClientCommand(
     final stderr = StringBuffer();
     final stdoutFuture = exec.stdout
         .cast<List<int>>()
-        .transform(utf8.decoder)
+        .transform(const Utf8Decoder(allowMalformed: true))
         .forEach(stdout.write);
     final stderrFuture = exec.stderr
         .cast<List<int>>()
-        .transform(utf8.decoder)
+        .transform(const Utf8Decoder(allowMalformed: true))
         .forEach(stderr.write);
     await Future.wait<void>([stdoutFuture, stderrFuture, exec.done])
         .timeout(_clientCommandResponseTimeout);
@@ -3533,6 +3546,36 @@ class _TmuxControlCommandUnavailable implements Exception {
   const _TmuxControlCommandUnavailable();
 }
 
+String? _parseTmuxControlBlockId(String line) {
+  final fields = line.split(' ');
+  if (fields.length >= 3) {
+    return '${fields[1]} ${fields[2]}';
+  }
+  return fields.length == 2 ? fields[1] : null;
+}
+
+bool _matchesTmuxControlBlockEnd(String line, String? expectedBlockId) {
+  if (expectedBlockId == null) return true;
+  return _parseTmuxControlBlockId(line) == expectedBlockId;
+}
+
+Future<void> _closeAbandonedTmuxExec(
+  SSHSession execSession, {
+  Duration grace = Duration.zero,
+}) async {
+  try {
+    await closeAbandonedSshExec(execSession, grace: grace);
+  } on Object {
+    if (grace <= Duration.zero) {
+      try {
+        execSession.close();
+      } on Object {
+        // Best-effort teardown on synthetic mocks or already-closed transports.
+      }
+    }
+  }
+}
+
 class _TmuxControlCommandRequest {
   _TmuxControlCommandRequest({
     required this.command,
@@ -3547,6 +3590,7 @@ class _TmuxControlCommandRequest {
   final _completer = Completer<String>();
   Timer? _timeoutTimer;
   bool started = false;
+  String? blockId;
 
   Future<String> get future => _completer.future;
 
@@ -3620,6 +3664,7 @@ class _TmuxWindowChangeObserver {
   _TmuxControlCommandRequest? _activeControlCommand;
   bool _disposed = false;
   bool _inForeignControlBlock = false;
+  String? _foreignControlBlockId;
   bool _preserveScheduledReloadThroughSnapshots = false;
   int _restartAttempts = 0;
   DateTime? _lastControlActivity;
@@ -3767,12 +3812,12 @@ class _TmuxWindowChangeObserver {
       _controlSession = execSession;
       _stdoutSubscription = execSession.stdout
           .cast<List<int>>()
-          .transform(utf8.decoder)
+          .transform(const Utf8Decoder(allowMalformed: true))
           .transform(const LineSplitter())
           .listen(_handleStdoutLine, onError: _handleControlFailure);
       _stderrSubscription = execSession.stderr
           .cast<List<int>>()
-          .transform(utf8.decoder)
+          .transform(const Utf8Decoder(allowMalformed: true))
           .transform(const LineSplitter())
           .listen(_handleStderrLine, onError: _handleControlFailure);
       _doneSubscription = execSession.done.asStream().listen(
@@ -3884,43 +3929,48 @@ class _TmuxWindowChangeObserver {
 
   bool _handleControlCommandLine(String trimmed) {
     if (_inForeignControlBlock) {
-      if (trimmed.startsWith('%end ') || trimmed.startsWith('%error ')) {
+      if ((trimmed.startsWith('%end ') || trimmed.startsWith('%error ')) &&
+          _matchesTmuxControlBlockEnd(trimmed, _foreignControlBlockId)) {
         _inForeignControlBlock = false;
+        _foreignControlBlockId = null;
       }
       return true;
     }
     final request = _activeControlCommand;
+    if (request != null && request.started) {
+      if (trimmed.startsWith('%end ') &&
+          _matchesTmuxControlBlockEnd(trimmed, request.blockId)) {
+        _completeActiveControlCommand();
+        return true;
+      }
+      if (trimmed.startsWith('%error ') &&
+          _matchesTmuxControlBlockEnd(trimmed, request.blockId)) {
+        _failActiveControlCommand(
+          const TmuxCommandException('tmux control command failed'),
+          StackTrace.current,
+        );
+        return true;
+      }
+      request.output.writeln(trimmed);
+      return true;
+    }
     if (trimmed.startsWith('%begin ')) {
       // `%begin <time> <number> <flags>`: tmux sets the flags bit only for
       // commands this client wrote. The attach command itself (and anything
       // another client runs) opens a flags=0 block, which must not be taken
       // for the reply to whatever request is active.
+      final blockId = _parseTmuxControlBlockId(trimmed);
       if (request == null || !isTmuxControlBlockFromClient(trimmed)) {
         _inForeignControlBlock = true;
+        _foreignControlBlockId = blockId;
         return true;
       }
-      request.started = true;
+      request
+        ..started = true
+        ..blockId = blockId;
       return true;
     }
-    if (request == null || !request.started) {
-      return false;
-    }
-    if (trimmed.startsWith('%end ')) {
-      _completeActiveControlCommand();
-      return true;
-    }
-    if (trimmed.startsWith('%error ')) {
-      _failActiveControlCommand(
-        const TmuxCommandException('tmux control command failed'),
-        StackTrace.current,
-      );
-      return true;
-    }
-    if (trimmed.startsWith('%')) {
-      return false;
-    }
-    request.output.writeln(trimmed);
-    return true;
+    return false;
   }
 
   void _completeActiveControlCommand() {
@@ -4156,6 +4206,7 @@ class _TmuxWindowChangeObserver {
     final controlSession = _controlSession;
     _controlSession = null;
     _inForeignControlBlock = false;
+    _foreignControlBlockId = null;
     _lastControlActivity = null;
     return Future.wait([
       if (stdoutSubscription != null) stdoutSubscription.cancel(),
@@ -4189,7 +4240,10 @@ class _TmuxWindowChangeObserver {
         }
       }
     } finally {
-      controlSession.close();
+      await _closeAbandonedTmuxExec(
+        controlSession,
+        grace: _tmuxControlModeShutdownTimeout,
+      );
     }
   }
 

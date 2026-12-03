@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' show max, min;
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show compute;
 import 'package:xterm/src/base/observable.dart';
 import 'package:xterm/src/core/buffer/buffer.dart';
 import 'package:xterm/src/core/buffer/cell_offset.dart';
@@ -40,6 +41,13 @@ typedef _GraphicsDeletePosition = ({
   int cursorRow,
   int scrollBack,
 });
+
+/// Threshold above which Kitty `o=z` zlib inflation is offloaded to a worker
+/// isolate so large compressed images do not stall the UI thread.
+const _syncGraphicsInflateThresholdBytes = 64 * 1024;
+
+Uint8List? _inflateZlibInIsolate(({Uint8List data, int maxBytes}) args) =>
+    inflateZlibData(args.data, maxBytes: args.maxBytes);
 
 // MonkeySSH-private DEC mode used to make MonkeyMux redraws paint atomically.
 const _monkeyMuxSynchronizedOutputMode = 9002;
@@ -117,9 +125,19 @@ class Terminal
   bool Function()? canResizeFromHost;
 
   int _hostResizeGeneration = 0;
+  int _bufferRevision = 0;
+  bool _notifyingInputOnly = false;
   bool _monkeyMuxSynchronizedOutput = false;
   bool _synchronizedOutput = false;
   bool _kittyPasteEvents = false;
+
+  /// Monotonically incremented whenever terminal buffer content, modes,
+  /// geometry, or graphics state change (including explicit external
+  /// [notifyListeners] calls), but NOT for pure user-input notifications from
+  /// [keyInput], [textInput], or [paste]. Listeners that only care about
+  /// rendered terminal state can compare this value to skip redundant repaints
+  /// and cache invalidations on keystrokes before the host echoes back.
+  int get bufferRevision => _bufferRevision;
 
   /// Whether the application has DEC mode 5522 (kitty clipboard paste events)
   /// set, so a paste should be announced with its MIME types.
@@ -522,6 +540,7 @@ class Terminal
   /// updates the states of the terminal and emits events such as [onBell] or
   /// [onTitleChange] when the escape sequences in [data] request it.
   void write(String data) {
+    _bufferRevision++;
     _parser.write(data);
     notifyListeners();
   }
@@ -548,6 +567,7 @@ class Terminal
   /// never paints. The single settled repaint is emitted by the caller's own
   /// progress notification once the closing marker has been parsed.
   void writeSilently(String data) {
+    _bufferRevision++;
     _parser.write(data);
   }
 
@@ -560,7 +580,20 @@ class Terminal
     if (_monkeyMuxSynchronizedOutput) {
       return;
     }
+    if (!_notifyingInputOnly) {
+      _bufferRevision++;
+    }
     super.notifyListeners();
+  }
+
+  void _notifyInputListeners() {
+    final previous = _notifyingInputOnly;
+    _notifyingInputOnly = true;
+    try {
+      notifyListeners();
+    } finally {
+      _notifyingInputOnly = previous;
+    }
   }
 
   /// Sends a key event to the underlying program.
@@ -594,7 +627,7 @@ class Terminal
     );
     if (kittyOutput != null) {
       onOutput?.call(kittyOutput);
-      notifyListeners();
+      _notifyInputListeners();
       return true;
     }
 
@@ -611,7 +644,7 @@ class Terminal
 
     if (output != null) {
       onOutput?.call(output);
-      notifyListeners();
+      _notifyInputListeners();
       return true;
     }
 
@@ -637,11 +670,11 @@ class Terminal
     final kittyOutput = encodeKittyTextInput(text, _kittyKeyboardState.flags);
     if (kittyOutput != null) {
       onOutput?.call(kittyOutput);
-      notifyListeners();
+      _notifyInputListeners();
       return;
     }
     onOutput?.call(text);
-    notifyListeners();
+    _notifyInputListeners();
   }
 
   /// Similar to [textInput], except that when the program tells the terminal
@@ -672,7 +705,7 @@ class Terminal
 
     if (_bracketedPasteMode) {
       onOutput?.call(_emitter.bracketedPaste(text));
-      notifyListeners();
+      _notifyInputListeners();
     } else {
       textInput(text);
     }
@@ -763,6 +796,7 @@ class Terminal
 
     _viewWidth = newWidth;
     _viewHeight = newHeight;
+    _bufferRevision++;
     _altBuffer.graphics.setViewportColumns(newWidth);
     _mainBuffer.graphics.setViewportColumns(newWidth);
 
@@ -2710,62 +2744,18 @@ class Terminal
       _respondToGraphics(args, error, imageId: imageId);
     }
 
-    // Inflate zlib-compressed payloads (o=z) before decoding. This runs
-    // synchronously on the UI thread, so time it separately from the decode.
-    var payload = data;
-    var inflateMicros = 0;
-    if (compressed) {
-      final Uint8List? inflated;
-      if (preinflation != null) {
-        inflated = preinflation.payload;
-        inflateMicros = preinflation.micros;
-      } else {
-        final inflateStopwatch =
-            observer == null ? null : (Stopwatch()..start());
-        inflated = inflateZlibData(data, maxBytes: _graphicsInflateLimit(args));
-        inflateMicros = inflateStopwatch?.elapsedMicroseconds ?? 0;
-      }
-      if (inflated == null) {
-        observer?.call(
-          payloadBytes: data.length,
-          inflateMicros: inflateMicros,
-          decodeMicros: 0,
-          compressed: true,
-          success: false,
-          imageId: args['i'],
-          action: args['a'],
-        );
-        fail('EINVAL: invalid compressed data');
-        return null;
-      }
-      payload = inflated;
-      final rawError =
-          format == kittyGraphicsFormatRgb || format == kittyGraphicsFormatRgba
-              ? kittyGraphicsPayloadError(
-                  format,
-                  payload,
-                  width: width,
-                  height: height,
-                )
-              : null;
-      if (rawError != null) {
-        fail(rawError);
-        return null;
-      }
-    }
-
-    // Dedup: if this id is already decoded from identical bytes, reuse it and
-    // skip the expensive decode. A window switch replays the active window's
-    // cached images, so flipping back to a window re-sends images the client
-    // still holds; decoding them again wastes engine threads, memory and raster
-    // compositing. The signature guards against an app that updates an id with
-    // new content (different bytes -> miss -> decode).
+    // Dedup BEFORE inflation: signature hashes the pre-inflate payload bytes,
+    // so if this id is already decoded from identical bytes, reuse it directly
+    // without wasting CPU inflating or decoding. A window switch replays the
+    // active window's cached images, so flipping back to a window re-sends
+    // images the client still holds; skipping both inflate and decode keeps
+    // window switching fast.
     if (imageId != null && manager.hasImageWithSignature(imageId, signature)) {
       replaceOldImage(keepData: true);
       manager.imageById(imageId); // keep retained and bump LRU access
       observer?.call(
-        payloadBytes: payload.length,
-        inflateMicros: inflateMicros,
+        payloadBytes: data.length,
+        inflateMicros: preinflation?.micros ?? 0,
         decodeMicros: 0,
         compressed: compressed,
         success: true,
@@ -2792,57 +2782,14 @@ class Terminal
       return null;
     }
 
-    // Defer decoding of images that are not being placed right now (store-only
-    // `a=t`, a virtual `a=T,U=1` placeholder backing, or an `a=T` placed
-    // relative to a parent). A MonkeyMux window switch replays every retained
-    // image up front, but the foreground app only re-displays the few currently
-    // on screen, so decoding them all eagerly burns CPU, memory and raster
-    // bandwidth on images the user never sees. Keep the encoded payload and
-    // decode on first paint reference instead. Compressed (`o=z`) and
-    // immediately-placed (`a=T`) images keep the eager path: the former to
-    // avoid deferring the inflate/signature handling, the latter because they
-    // must appear at the anchored cell straight away.
-    if (anchor == null && imageId != null && !compressed) {
-      if (imageNumberReservation != null ||
-          !manager.hasPendingWithSignature(imageId, signature)) {
-        // The decode comes later, so only a structural check can tell the
-        // client its data is bad; skip it when no answer could be sent.
-        final payloadError = _graphicsResponseSuppressed(args, success: false)
-            ? null
-            : kittyGraphicsPayloadError(
-                format,
-                payload,
-                width: width,
-                height: height,
-              );
-        if (payloadError != null) {
-          fail(payloadError);
-          return null;
-        }
-        replaceOldImage(keepData: false);
-        final sourceDimensions = _graphicsPayloadDimensions(args, payload);
-        manager.storePendingImage(
-          imageId,
-          payload: payload,
-          format: format,
-          width: width,
-          height: height,
-          sourceWidth: sourceDimensions?.width ?? 0,
-          sourceHeight: sourceDimensions?.height ?? 0,
-          sourceSignature: signature,
-          transient: _graphicsTransientHint(args),
-          imageNumber: imageNumberReservation?.number,
-          mappedImageId: imageNumberReservation?.imageId,
-          previousImageId: imageNumberReservation?.previousImageId,
-        );
-      } else {
-        replaceOldImage(keepData: true);
-      }
+    // Store-only / virtual dedup BEFORE inflation as well: if the identical
+    // pre-inflate signature is already pending, skip re-inflating it.
+    if (anchor == null &&
+        imageId != null &&
+        imageNumberReservation == null &&
+        manager.hasPendingWithSignature(imageId, signature)) {
+      replaceOldImage(keepData: true);
       if (!manager.hasPendingImage(imageId)) {
-        _rollbackGraphicsImageNumberReservation(
-          manager,
-          imageNumberReservation,
-        );
         _respondToGraphics(
           args,
           'ENOSPC: pending image memory limit exceeded',
@@ -2863,24 +2810,157 @@ class Terminal
       return null;
     }
 
-    return _decodeAndPlaceGraphics(
-      args,
-      payload,
-      anchor,
-      manager,
-      generation,
-      clears: clears,
-      format: format,
-      width: width,
-      height: height,
-      imageId: imageId,
-      signature: signature,
-      compressed: compressed,
-      inflateMicros: inflateMicros,
-      imageNumberReservation: imageNumberReservation,
-      fail: fail,
-      replaceOldImage: () => replaceOldImage(keepData: false),
-    );
+    FutureOr<void> continueWithPayload(Uint8List payload, int inflateMicros) {
+      if (compressed) {
+        final rawError = format == kittyGraphicsFormatRgb ||
+                format == kittyGraphicsFormatRgba
+            ? kittyGraphicsPayloadError(
+                format,
+                payload,
+                width: width,
+                height: height,
+              )
+            : null;
+        if (rawError != null) {
+          fail(rawError);
+          return null;
+        }
+      }
+
+      // Defer decoding of images that are not being placed right now
+      // (store-only `a=t`, a virtual `a=T,U=1` placeholder backing, or an `a=T`
+      // placed relative to a parent). Keep the (inflated) encoded payload and
+      // decode on first paint reference instead of burning CPU/GPU memory on
+      // off-screen images replayed during a window switch.
+      if (anchor == null && imageId != null) {
+        if (imageNumberReservation != null ||
+            !manager.hasPendingWithSignature(imageId, signature)) {
+          // The decode comes later, so only a structural check can tell the
+          // client its data is bad; skip it when no answer could be sent.
+          final payloadError = _graphicsResponseSuppressed(args, success: false)
+              ? null
+              : kittyGraphicsPayloadError(
+                  format,
+                  payload,
+                  width: width,
+                  height: height,
+                );
+          if (payloadError != null) {
+            fail(payloadError);
+            return null;
+          }
+          replaceOldImage(keepData: false);
+          final sourceDimensions = _graphicsPayloadDimensions(args, payload);
+          manager.storePendingImage(
+            imageId,
+            payload: payload,
+            format: format,
+            width: width,
+            height: height,
+            sourceWidth: sourceDimensions?.width ?? 0,
+            sourceHeight: sourceDimensions?.height ?? 0,
+            sourceSignature: signature,
+            transient: _graphicsTransientHint(args),
+            imageNumber: imageNumberReservation?.number,
+            mappedImageId: imageNumberReservation?.imageId,
+            previousImageId: imageNumberReservation?.previousImageId,
+          );
+        } else {
+          replaceOldImage(keepData: true);
+        }
+        if (!manager.hasPendingImage(imageId)) {
+          _rollbackGraphicsImageNumberReservation(
+            manager,
+            imageNumberReservation,
+          );
+          _respondToGraphics(
+            args,
+            'ENOSPC: pending image memory limit exceeded',
+            imageId: imageId,
+          );
+          return null;
+        }
+        final error = _placeStoredImageId(
+          manager,
+          imageId,
+          null,
+          args,
+          null,
+          clears: clears,
+        );
+        notifyListeners();
+        _respondToGraphics(args, error, imageId: imageId);
+        return null;
+      }
+
+      return _decodeAndPlaceGraphics(
+        args,
+        payload,
+        anchor,
+        manager,
+        generation,
+        clears: clears,
+        format: format,
+        width: width,
+        height: height,
+        imageId: imageId,
+        signature: signature,
+        compressed: compressed,
+        inflateMicros: inflateMicros,
+        imageNumberReservation: imageNumberReservation,
+        fail: fail,
+        replaceOldImage: () => replaceOldImage(keepData: false),
+      );
+    }
+
+    if (!compressed) {
+      return continueWithPayload(data, 0);
+    }
+
+    FutureOr<void> finishInflated(Uint8List? inflated, int inflateMicros) {
+      if (inflated == null) {
+        observer?.call(
+          payloadBytes: data.length,
+          inflateMicros: inflateMicros,
+          decodeMicros: 0,
+          compressed: true,
+          success: false,
+          imageId: args['i'],
+          action: args['a'],
+        );
+        fail('EINVAL: invalid compressed data');
+        return null;
+      }
+      return continueWithPayload(inflated, inflateMicros);
+    }
+
+    if (preinflation != null) {
+      return finishInflated(preinflation.payload, preinflation.micros);
+    }
+
+    final maxBytes = _graphicsInflateLimit(args);
+    if (maxBytes <= _syncGraphicsInflateThresholdBytes) {
+      final inflateStopwatch = observer == null ? null : (Stopwatch()..start());
+      final inflated = inflateZlibData(data, maxBytes: maxBytes);
+      return finishInflated(
+        inflated,
+        inflateStopwatch?.elapsedMicroseconds ?? 0,
+      );
+    }
+
+    // Offload larger zlib inflations to a worker isolate so multi-MB compressed
+    // Kitty images do not block the UI thread.
+    return () async {
+      final inflateStopwatch = observer == null ? null : (Stopwatch()..start());
+      final inflated = await compute(
+        _inflateZlibInIsolate,
+        (data: data, maxBytes: maxBytes),
+      );
+      await finishInflated(
+        inflated,
+        inflateStopwatch?.elapsedMicroseconds ?? 0,
+      );
+    }();
   }
 
   Future<void> _decodeAndPlaceGraphics(

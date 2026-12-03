@@ -3654,4 +3654,55 @@ void main() {
       );
     });
   });
+
+  testWidgets('o=z dedup skips re-inflating identical payload', (tester) async {
+    await tester.runAsync(() async {
+      final pngBytes = base64.decode(await _buildPngBase64(4, 4));
+      final compressed = base64.encode(ZLibEncoder().encode(pngBytes));
+      final terminal = Terminal();
+      final observed = <({bool compressed, bool? reused})>[];
+      final previousObserver = terminalGraphicsDecodeObserver;
+      terminalGraphicsDecodeObserver = ({
+        required int payloadBytes,
+        required int inflateMicros,
+        required int decodeMicros,
+        required bool compressed,
+        required bool success,
+        String? imageId,
+        String? action,
+        bool? reused,
+      }) {
+        observed.add((compressed: compressed, reused: reused));
+      };
+      addTearDown(() => terminalGraphicsDecodeObserver = previousObserver);
+
+      terminal.write('\x1b_Ga=T,i=301,f=100,o=z;$compressed\x1b\\');
+      await _awaitImage(terminal, 301);
+      final firstImage = terminal.graphics.imageById(301);
+      expect(firstImage, isNotNull);
+
+      terminal.write('\x1b_Ga=T,i=301,f=100,o=z;$compressed\x1b\\');
+      expect(identical(terminal.graphics.imageById(301), firstImage), isTrue);
+      expect(observed.last.reused, isTrue);
+    });
+  });
+
+  testWidgets('store-only o=z image inflates off-thread and defers decode', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      final pngBytes = base64.decode(await _buildPngBase64(4, 4));
+      final compressed = base64.encode(ZLibEncoder().encode(pngBytes));
+      final terminal = Terminal();
+
+      terminal.write('\x1b_Ga=t,i=302,f=100,o=z;$compressed\x1b\\');
+      var waited = 0;
+      while (!terminal.graphics.hasPendingImage(302) && waited < 2000) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        waited += 20;
+      }
+      expect(terminal.graphics.hasPendingImage(302), isTrue);
+      expect(terminal.graphics.imageById(302), isNull);
+    });
+  });
 }

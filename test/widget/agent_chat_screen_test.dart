@@ -3621,9 +3621,71 @@ void main() {
       of: find.byType(AcpMessageThread),
       matching: find.byType(CustomScrollView),
     );
-    expect(tester.widget<CustomScrollView>(transcript).semanticChildCount, 48);
+    expect(find.text('Long conversation response 199'), findsOneWidget);
     expect(find.text('Long conversation response 0'), findsNothing);
+    expect(find.text('Earlier messages'), findsNothing);
+    expect(tester.widget<CustomScrollView>(transcript).semanticChildCount, 200);
   });
+
+  testWidgets(
+    'embedded long conversation restores negative scroll position after remount',
+    (tester) async {
+      final entries = <AcpTimelineEntry>[
+        for (var index = 0; index < 200; index++)
+          AcpMessageEntry(
+            order: index,
+            role: AcpMessageRole.agent,
+            messageId: 'long-retained-$index',
+            content: [AcpTextContent('Long retained response $index ' * 4)],
+          ),
+      ];
+      final manager = FakeAcpSessionManager(
+        sessions: [fakeAcpSession(timeline: AcpTimeline(entries: entries))],
+      );
+      AcpChatScrollState? retained;
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          embedded: true,
+          onScrollChanged: (_, state) => retained = state,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      for (var step = 0; step < 25; step++) {
+        await tester.drag(find.byType(AcpMessageThread), const Offset(0, 420));
+        await tester.pump();
+        if ((retained?.offset ?? 0) < -200) break;
+      }
+      expect(retained?.autoScroll, isFalse);
+      expect(retained?.offset, lessThan(-200));
+      expect(retained?.anchor, isNotNull);
+      final expectedOffset = retained!.offset;
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          embedded: true,
+          initialScrollState: retained,
+          onScrollChanged: (_, state) => retained = state,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      final restoredScrollable = find.descendant(
+        of: find.byType(AcpMessageThread),
+        matching: find.byType(Scrollable),
+      );
+      final restoredPosition = tester
+          .state<ScrollableState>(restoredScrollable.first)
+          .position;
+      expect(restoredPosition.pixels, closeTo(expectedOffset, 1));
+    },
+  );
 
   testWidgets('embedded native chat restores scroll position after remount', (
     tester,

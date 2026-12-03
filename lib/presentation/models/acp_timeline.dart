@@ -426,6 +426,30 @@ final class AcpStatusEntry extends AcpTimelineEntry {
   ];
 }
 
+/// An inline interactive miniature terminal launched directly from the
+/// composer with a leading `!` command.
+final class AcpInlineTerminalEntry extends AcpTimelineEntry {
+  /// Creates an inline terminal entry.
+  const AcpInlineTerminalEntry({
+    required super.id,
+    required this.command,
+    this.cwd,
+    this.startedAt,
+  });
+
+  /// The shell command launched in this terminal (never logged).
+  final String command;
+
+  /// Optional working directory where the command was launched (never logged).
+  final String? cwd;
+
+  /// When the user launched the command.
+  final DateTime? startedAt;
+
+  @override
+  List<Object?> get props => [id, command, cwd, startedAt];
+}
+
 /// A single, ordered part of a user prompt.
 @immutable
 sealed class AcpPromptPart extends Equatable {

@@ -926,6 +926,7 @@ type muxServer struct {
 	metadataRefreshMu      sync.Mutex
 	metadataRefreshRunning bool
 	metadataRefreshPending bool
+	themeWork              serverThemeWorkQueue
 
 	// restoreRedrawPending tracks windows recreated from a restore snapshot
 	// whose freshly-launched foreground process (an agent that was just
@@ -973,6 +974,7 @@ type muxWindow struct {
 	agentSessionWatch         *agentSessionWatch
 	inputMu                   sync.Mutex
 	replies                   windowReplyQueue
+	injectInput               windowInjectInputQueue
 	wheelGovernor             wheelGovernor       // guarded by s.mu; draining also requires inputMu
 	processWheelProfile       processWheelProfile // guards itself, so resolution can finish off s.mu
 	nativePaste               nativeConsolePasteFilter
@@ -1014,7 +1016,8 @@ type muxWindow struct {
 	directProcess bool
 	// inPlaceRedrawPid is the foreground process group that last moved the
 	// cursor back up to redraw what it had drawn.
-	inPlaceRedrawPid int
+	inPlaceRedrawPid           int
+	lastInPlaceRedrawPgrpCheck time.Time
 	// foregroundCommandPid is the process group foregroundCommand was read
 	// for.
 	foregroundCommandPid int
@@ -1147,6 +1150,9 @@ type muxWindow struct {
 	redrawForwardingQueryBuffer          []byte
 	redrawForwardingPrimaryConn          net.Conn
 	redrawForwardingPrimaryNeedsFailover bool
+	redrawForwardingOverflowed           bool
+	redrawForwardingReplacesScreen       bool
+	redrawForwardingHasVisible           bool
 	// redrawForwardingAnsweredCursor records that MonkeyMux answered a cursor
 	// position query from the screen model during the current pause.
 	redrawForwardingAnsweredCursor bool
@@ -7362,6 +7368,172 @@ func (q *windowReplyQueue) take() [][]byte {
 	return replies
 }
 
+// windowInjectInputQueue serializes control-plane inject_input writes per
+// window off the handleControl read loop, so a pane whose child stops reading
+// stdin cannot stall ping, window switching, resize, or multiplexed ACP
+// streams on the same control connection.
+type windowInjectedInput struct {
+	data           []byte
+	bracketedPaste bool
+	onDone         func(error)
+}
+
+type windowInjectInputQueue struct {
+	mu           sync.Mutex
+	pending      []windowInjectedInput
+	pendingBytes int
+	drainRunning bool
+	closed       bool
+}
+
+var (
+	windowInjectInputQueueLimit = attachWriteQueueLimitBytes
+	errWindowInputQueueFull     = errors.New("window input queue is full")
+	errThemeWorkQueueFull       = errors.New("theme update queue is full")
+)
+
+const serverThemeWorkQueueLimit = 256
+
+// serverThemeWorkQueue serializes focus_changed and theme_changed theme-hint
+// deliveries off the handleControl read loop so back-to-back light/dark
+// transitions preserve FIFO order without stalling control-plane traffic.
+type serverThemeWorkQueue struct {
+	mu      sync.Mutex
+	queue   []func()
+	running bool
+	closed  bool
+}
+
+func (q *serverThemeWorkQueue) enqueue(fn func()) error {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return os.ErrClosed
+	}
+	if len(q.queue) >= serverThemeWorkQueueLimit {
+		q.mu.Unlock()
+		return errThemeWorkQueueFull
+	}
+	q.queue = append(q.queue, fn)
+	if q.running {
+		q.mu.Unlock()
+		return nil
+	}
+	q.running = true
+	q.mu.Unlock()
+	go q.drain()
+	return nil
+}
+
+func (q *serverThemeWorkQueue) drain() {
+	for {
+		q.mu.Lock()
+		if q.closed || len(q.queue) == 0 {
+			q.queue = nil
+			q.running = false
+			q.mu.Unlock()
+			return
+		}
+		fn := q.queue[0]
+		q.queue[0] = nil
+		q.queue = q.queue[1:]
+		if len(q.queue) == 0 {
+			q.queue = nil
+		}
+		q.mu.Unlock()
+		fn()
+	}
+}
+
+func (q *serverThemeWorkQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.queue = nil
+	q.mu.Unlock()
+}
+
+func (q *windowInjectInputQueue) close(err error) {
+	q.mu.Lock()
+	q.closed = true
+	pending := q.pending
+	q.pending = nil
+	q.pendingBytes = 0
+	q.mu.Unlock()
+	for _, item := range pending {
+		if item.onDone != nil {
+			item.onDone(err)
+		}
+	}
+}
+
+func (s *muxServer) enqueueWindowInjectedInput(
+	windowID string,
+	data []byte,
+	bracketedPaste bool,
+	onDone func(error),
+) error {
+	s.mu.Lock()
+	window := s.windowByIDLocked(windowID)
+	if window == nil || window.closed {
+		s.mu.Unlock()
+		return fmt.Errorf("window %q not found", windowID)
+	}
+	s.mu.Unlock()
+
+	limit := windowInjectInputQueueLimit
+	if limit <= 0 {
+		limit = attachWriteQueueLimitBytes
+	}
+	q := &window.injectInput
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return fmt.Errorf("window %q not found", windowID)
+	}
+	if len(data) > limit || q.pendingBytes+len(data) > limit {
+		q.mu.Unlock()
+		return errWindowInputQueueFull
+	}
+	copied := append([]byte(nil), data...)
+	q.pending = append(q.pending, windowInjectedInput{
+		data:           copied,
+		bracketedPaste: bracketedPaste,
+		onDone:         onDone,
+	})
+	q.pendingBytes += len(copied)
+	startDrain := !q.drainRunning
+	q.drainRunning = true
+	q.mu.Unlock()
+	if startDrain {
+		go s.drainWindowInjectedInput(window)
+	}
+	return nil
+}
+
+func (s *muxServer) drainWindowInjectedInput(window *muxWindow) {
+	q := &window.injectInput
+	for {
+		q.mu.Lock()
+		if len(q.pending) == 0 {
+			q.drainRunning = false
+			q.mu.Unlock()
+			return
+		}
+		item := q.pending[0]
+		q.pending[0] = windowInjectedInput{}
+		q.pending = q.pending[1:]
+		if len(q.pending) == 0 {
+			q.pending = nil
+		}
+		q.pendingBytes -= len(item.data)
+		q.mu.Unlock()
+		err := s.writeWindowInput(window.id, item.data, item.bracketedPaste)
+		if item.onDone != nil {
+			item.onDone(err)
+		}
+	}
+}
+
 func (s *muxServer) readWindow(window *muxWindow) {
 	buf := make([]byte, 32*1024)
 	for {
@@ -7696,8 +7868,15 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 		withoutByteRanges(chunk, cursorQueries),
 		themeHint,
 	)
-	// What is left after every local answer goes to the terminal.
-	window.leftQueryToTerminal = outputHasTerminalQuery(forwarded, chunkUtf8Prefix)
+	// When shouldWrite is true and no carry is pending, secondaryAttachOutputForLocked
+	// scans forwarded with the same query detector below and reports whether a
+	// query remains, avoiding a duplicate byte-by-byte pass over every chunk.
+	computedLeftQuery := false
+	if !shouldWrite || len(window.secondaryQueryCarry) > 0 || len(window.pendingTerminalQueryCarry) > 0 {
+		// What is left after every local answer goes to the terminal.
+		window.leftQueryToTerminal = outputHasTerminalQuery(forwarded, chunkUtf8Prefix)
+		computedLeftQuery = true
+	}
 	programStatusReplies := window.takeProgramStatusRepliesLocked()
 	visibilityReplies := window.takeVisibilityRepliesLocked()
 	kittyClipboardReplies, clipboardDelivery :=
@@ -7753,7 +7932,10 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 	}
 	if shouldWrite {
 		hadQueryCarry := len(window.secondaryQueryCarry) > 0
-		queryCarry := append([]byte(nil), window.secondaryQueryCarry...)
+		var queryCarry []byte
+		if hadQueryCarry {
+			queryCarry = append([]byte(nil), window.secondaryQueryCarry...)
+		}
 		queryPrimaryMissing := false
 		if hadQueryCarry && window.secondaryQueryPrimary != nil {
 			if s.isAttachConnectionLocked(window.secondaryQueryPrimary) {
@@ -7762,11 +7944,18 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 				queryPrimaryMissing = true
 			}
 		}
-		secondaryForwarded = window.secondaryAttachOutputLocked(forwarded)
-		terminalQueries = append(
-			terminalQueries,
-			window.lastForwardedTerminalQueries...,
-		)
+		buildSecondary := s.attachCountLocked() > 1 || window.redrawForwardingPaused
+		var hasQuery bool
+		secondaryForwarded, hasQuery = window.secondaryAttachOutputForLocked(forwarded, buildSecondary)
+		if !computedLeftQuery {
+			window.leftQueryToTerminal = hasQuery
+		}
+		if len(window.lastForwardedTerminalQueries) > 0 {
+			terminalQueries = append(
+				terminalQueries,
+				window.lastForwardedTerminalQueries...,
+			)
+		}
 		failoverForwarded = forwarded
 		if hadQueryCarry {
 			failoverForwarded = append(queryCarry, forwarded...)
@@ -7808,10 +7997,14 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 				window.redrawForwardingSecondaryBuffer,
 				secondaryForwarded...,
 			)
-			window.redrawForwardingQueryBuffer = append(
-				window.redrawForwardingQueryBuffer,
-				terminalQueries...,
-			)
+			if len(terminalQueries) > 0 &&
+				len(window.redrawForwardingQueryBuffer)+len(terminalQueries) <= pendingTerminalQueryLimitBytes {
+				window.redrawForwardingQueryBuffer = append(
+					window.redrawForwardingQueryBuffer,
+					terminalQueries...,
+				)
+			}
+			window.capRedrawForwardingBuffersLocked()
 			shouldWrite = false
 			forwarded = nil
 			secondaryForwarded = nil
@@ -8034,6 +8227,7 @@ func wrapSynchronizedTerminalOutputBeforeIncompleteApc(
 func (s *muxServer) retireWindowLocked(window *muxWindow) {
 	window.closed = true
 	window.replies.take()
+	window.injectInput.close(fmt.Errorf("window %q not found", window.id))
 	window.wheelGovernor.reset(nil)
 	window.alert = false
 	window.releaseRedrawForwardingStateLocked()
@@ -10414,13 +10608,20 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 	case "ping":
 		client.send(controlResponse{ID: request.ID, Type: "pong", Status: "ok"})
 	case "list_windows":
-		client.send(controlResponse{
-			ID:      request.ID,
-			Type:    "window_list",
-			Status:  "ok",
-			Session: s.session,
-			Windows: s.snapshots(),
-		})
+		respond := func() {
+			client.send(controlResponse{
+				ID:      request.ID,
+				Type:    "window_list",
+				Status:  "ok",
+				Session: s.session,
+				Windows: s.snapshots(),
+			})
+		}
+		if client != nil && client.conn != nil {
+			go respond()
+		} else {
+			respond()
+		}
 	case "upgrade_snapshot":
 		client.send(controlResponse{
 			ID:      request.ID,
@@ -10591,25 +10792,32 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			FocusChanged: result.primaryChanged,
 		})
 	case "query_active_context":
-		s.refreshProcessMetadata("")
-		s.mu.Lock()
-		window := s.windowByIDLocked(s.activeID)
-		if window == nil || window.closed {
+		respond := func() {
+			s.refreshProcessMetadata("")
+			s.mu.Lock()
+			window := s.windowByIDLocked(s.activeID)
+			if window == nil || window.closed {
+				s.mu.Unlock()
+				client.sendError(request, errors.New("no active window"))
+				return
+			}
+			currentPath := window.cwd
+			currentCommand := window.currentCommandLocked()
 			s.mu.Unlock()
-			client.sendError(request, errors.New("no active window"))
-			return
+			client.send(controlResponse{
+				ID:             request.ID,
+				Type:           "active_context",
+				Status:         "ok",
+				Session:        s.session,
+				CurrentPath:    currentPath,
+				CurrentCommand: currentCommand,
+			})
 		}
-		currentPath := window.cwd
-		currentCommand := window.currentCommandLocked()
-		s.mu.Unlock()
-		client.send(controlResponse{
-			ID:             request.ID,
-			Type:           "active_context",
-			Status:         "ok",
-			Session:        s.session,
-			CurrentPath:    currentPath,
-			CurrentCommand: currentCommand,
-		})
+		if client != nil && client.conn != nil {
+			go respond()
+		} else {
+			respond()
+		}
 	case "query_attach_state":
 		// The MonkeySSH mux bar may only appear for the SSH connection whose
 		// own attach client owns the session, so this answer is always scoped
@@ -10646,11 +10854,34 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		if id == "" {
 			id = s.activeWindowID()
 		}
-		if err := s.writeWindowInput(
+		if client != nil && client.conn != nil {
+			if err := s.enqueueWindowInjectedInput(
+				id,
+				[]byte(request.Data),
+				request.BracketedPaste,
+				func(err error) {
+					if err != nil {
+						client.sendError(request, err)
+						return
+					}
+					client.send(controlResponse{ID: request.ID, Type: "input_injected", Status: "ok"})
+				},
+			); err != nil {
+				client.sendError(request, err)
+			}
+			return
+		}
+		done := make(chan error, 1)
+		if err := s.enqueueWindowInjectedInput(
 			id,
 			[]byte(request.Data),
 			request.BracketedPaste,
+			func(err error) { done <- err },
 		); err != nil {
+			client.sendError(request, err)
+			return
+		}
+		if err := <-done; err != nil {
 			client.sendError(request, err)
 			return
 		}
@@ -10666,19 +10897,37 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		client.send(controlResponse{ID: request.ID, Type: "client_visibility", Status: "ok"})
 	case "focus_changed":
 		s.focusAttachClientByID(request.ClientID, request.Width, request.Height, false)
-		s.sendThemeHint(request.Data)
-		client.send(controlResponse{ID: request.ID, Type: "focus_hint_sent", Status: "ok"})
-	case "theme_changed":
-		themeWindowID, _ := s.sendThemeHintToActiveWindow(request.Data)
-		if request.Redraw {
-			// A theme switch changes colors without changing the PTY size, and
-			// a same-size SIGWINCH alone will not make a TUI re-emit its
-			// explicitly-colored regions (e.g. Copilot CLI's header/footer
-			// bars), so force a full repaint of the window that received the
-			// hint after it has been delivered.
-			s.forceForegroundRedraw(themeWindowID)
+		respond := func() {
+			s.sendThemeHint(request.Data)
+			client.send(controlResponse{ID: request.ID, Type: "focus_hint_sent", Status: "ok"})
 		}
-		client.send(controlResponse{ID: request.ID, Type: "theme_hint_ack", Status: "ok"})
+		if client != nil && client.conn != nil {
+			if err := s.themeWork.enqueue(respond); err != nil {
+				client.sendError(request, err)
+			}
+		} else {
+			respond()
+		}
+	case "theme_changed":
+		respond := func() {
+			themeWindowID, _ := s.sendThemeHintToActiveWindow(request.Data)
+			if request.Redraw {
+				// A theme switch changes colors without changing the PTY size, and
+				// a same-size SIGWINCH alone will not make a TUI re-emit its
+				// explicitly-colored regions (e.g. Copilot CLI's header/footer
+				// bars), so force a full repaint of the window that received the
+				// hint after it has been delivered.
+				s.forceForegroundRedraw(themeWindowID)
+			}
+			client.send(controlResponse{ID: request.ID, Type: "theme_hint_ack", Status: "ok"})
+		}
+		if client != nil && client.conn != nil {
+			if err := s.themeWork.enqueue(respond); err != nil {
+				client.sendError(request, err)
+			}
+		} else {
+			respond()
+		}
 	case "shutdown":
 		client.send(controlResponse{ID: request.ID, Type: "shutdown", Status: "ok"})
 		go s.close()
@@ -12115,6 +12364,9 @@ func (s *muxServer) pauseAttachForwardingForRedrawLocked(
 	window.redrawForwardingPrimaryNeedsFailover =
 		len(preservedQueries) > 0 &&
 			!s.isAttachConnectionLocked(preservedPrimary)
+	window.redrawForwardingOverflowed = false
+	window.redrawForwardingReplacesScreen = false
+	window.redrawForwardingHasVisible = false
 	// Snapshot the pre-resize screen for every redraw pause, not just
 	// deferred window-switch replays: restore and theme redraws start the
 	// same transaction directly and hit the same coalesced-SIGWINCH failure.
@@ -12232,12 +12484,14 @@ func (s *muxServer) resumePausedAttachForwarding(
 		primaryNeedsFailover || window.redrawForwardingPrimaryNeedsFailover
 	// Inspect the complete redraw before bounding it: its initial clear may
 	// be outside the retained tail of a long transcript repaint.
-	replacesScreen := terminalOutputReplacesScreen(secondaryBuffered, window.redrawForwardingStartParser)
+	replacesScreen := window.redrawForwardingReplacesScreen ||
+		terminalOutputReplacesScreen(secondaryBuffered, window.redrawForwardingStartParser)
 	// A long normal-buffer agent such as Pi can repaint its entire transcript
 	// on SIGWINCH. The reset replay already establishes a clean terminal frame,
 	// so retain only a parser-safe tail of that redraw instead of sending many
 	// megabytes to a mobile client. Preserve terminal-query prefixes verbatim.
-	visibleRedraw := terminalOutputHasVisibleContent(secondaryBuffered)
+	visibleRedraw := window.redrawForwardingHasVisible ||
+		terminalOutputHasVisibleContent(secondaryBuffered)
 	endedAtGround := window.terminalOutputIsGroundLocked()
 	startUtf8Remaining := window.redrawForwardingStartParser.utf8Remaining
 	uploadedKittyDuringPause := false
@@ -12266,7 +12520,8 @@ func (s *muxServer) resumePausedAttachForwarding(
 		// orphaned and the image never displays. Keep the upload intact while
 		// the combined replay and redraw stay safely within the client queue.
 		oversized := !pendingKitty &&
-			(len(buffered) > foregroundRedrawBufferLimitBytes ||
+			(window.redrawForwardingOverflowed ||
+				len(buffered) > foregroundRedrawBufferLimitBytes ||
 				len(failoverBuffered) > foregroundRedrawBufferLimitBytes ||
 				len(secondaryBuffered) > foregroundRedrawBufferLimitBytes)
 		// Only elide images from a shared fallback frame using the selecting
@@ -12876,6 +13131,46 @@ func (w *muxWindow) releaseRedrawForwardingStateLocked() {
 	w.redrawForwardingClipboard = kittyClipboardDelivery{}
 	w.redrawForwardingPrimaryConn = nil
 	w.redrawForwardingPrimaryNeedsFailover = false
+	w.redrawForwardingOverflowed = false
+	w.redrawForwardingReplacesScreen = false
+	w.redrawForwardingHasVisible = false
+}
+
+const foregroundRedrawPauseHardLimitBytes = 2 * foregroundRedrawBufferLimitBytes
+
+// capRedrawForwardingBuffersLocked bounds memory retained during a redraw
+// pause when a pane floods output without an in-flight chunked Kitty upload.
+// Before trimming, it preserves screen-replacement and visibility signals and
+// marks redrawForwardingOverflowed so resumePausedAttachForwarding still falls
+// back to the screen model.
+func (w *muxWindow) capRedrawForwardingBuffersLocked() {
+	if len(w.kittyGraphicsPending) > 0 {
+		maxAllowed := attachWriteQueueLimitBytes - foregroundRedrawBufferLimitBytes - len(w.redrawForwardingReplay)
+		if maxAllowed > foregroundRedrawPauseHardLimitBytes &&
+			len(w.redrawForwardingBuffer) <= maxAllowed &&
+			len(w.redrawForwardingFailoverBuffer) <= maxAllowed &&
+			len(w.redrawForwardingSecondaryBuffer) <= maxAllowed {
+			return
+		}
+	}
+	if len(w.redrawForwardingBuffer) <= foregroundRedrawPauseHardLimitBytes &&
+		len(w.redrawForwardingFailoverBuffer) <= foregroundRedrawPauseHardLimitBytes &&
+		len(w.redrawForwardingSecondaryBuffer) <= foregroundRedrawPauseHardLimitBytes {
+		return
+	}
+	if !w.redrawForwardingReplacesScreen &&
+		terminalOutputReplacesScreen(w.redrawForwardingSecondaryBuffer, w.redrawForwardingStartParser) {
+		w.redrawForwardingReplacesScreen = true
+	}
+	if !w.redrawForwardingHasVisible &&
+		terminalOutputHasVisibleContent(w.redrawForwardingSecondaryBuffer) {
+		w.redrawForwardingHasVisible = true
+	}
+	w.redrawForwardingOverflowed = true
+	w.redrawForwardingBuffer = trimForegroundRedrawBuffer(w.redrawForwardingBuffer, w.redrawForwardingQueryBuffer)
+	w.redrawForwardingFailoverBuffer = trimForegroundRedrawBuffer(w.redrawForwardingFailoverBuffer, w.redrawForwardingQueryBuffer)
+	w.redrawForwardingSecondaryBuffer = trimForegroundRedrawBuffer(w.redrawForwardingSecondaryBuffer, nil)
+	w.redrawForwardingStartParser = terminalOutputParserSnapshot{}
 }
 
 // foregroundHistoryFallbackReplayForClientLocked renders screen, the snapshot
@@ -13062,6 +13357,7 @@ func (w *muxWindow) noteForegroundCommandLocked(pgrp int, command string) {
 	if pgrp > 0 && pgrp == w.foregroundCommandPid && pgrp == w.inPlaceRedrawPid &&
 		shellProcessName(command) != shellProcessName(w.foregroundCommand) {
 		w.inPlaceRedrawPid = 0
+		w.lastInPlaceRedrawPgrpCheck = time.Time{}
 	}
 	w.foregroundCommand = command
 	w.foregroundCommandPid = pgrp
@@ -14906,14 +15202,20 @@ func (w *muxWindow) appendHistoryReportingCursorLocked(
 	}
 	screen.Write(chunk[written:])
 	if screen.TakeRedrewInPlace() {
-		// Ask for the foreground group now: the cached one lags a program
-		// that just started by up to the metadata refresh interval.
-		pgrp := w.foregroundProcessGroupLocked()
-		if pgrp <= 0 {
-			pgrp = w.foregroundPid
-		}
-		if pgrp > 0 {
-			w.inPlaceRedrawPid = pgrp
+		// Ask for the foreground group now when we don't have a recent reading:
+		// the cached one lags a program that just started by up to the metadata
+		// refresh interval, but steady-state TUI redraws at 60 FPS should not
+		// issue a TIOCGPGRP ioctl under s.mu on every frame.
+		if w.inPlaceRedrawPid <= 0 || w.lastInPlaceRedrawPgrpCheck.IsZero() ||
+			time.Since(w.lastInPlaceRedrawPgrpCheck) >= processMetadataInterval {
+			pgrp := w.foregroundProcessGroupLocked()
+			if pgrp <= 0 {
+				pgrp = w.foregroundPid
+			}
+			if pgrp > 0 {
+				w.inPlaceRedrawPid = pgrp
+				w.lastInPlaceRedrawPgrpCheck = time.Now()
+			}
 		}
 	}
 	limit := w.historyLimitLocked()
@@ -16193,9 +16495,18 @@ func withoutByteRanges(data []byte, ranges [][2]int) []byte {
 }
 
 func (w *muxWindow) secondaryAttachOutputLocked(chunk []byte) []byte {
-	w.lastForwardedTerminalQueries = nil
+	out, _ := w.secondaryAttachOutputForLocked(chunk, true)
+	return out
+}
+
+// secondaryAttachOutputForLocked extracts forwarded terminal queries and
+// tracks split query carry/UTF-8 state. When buildSecondary is true, it also
+// returns chunk with terminal queries and Kitty clipboard OSCs removed,
+// allocating an output buffer lazily only when bytes are actually stripped.
+func (w *muxWindow) secondaryAttachOutputForLocked(chunk []byte, buildSecondary bool) ([]byte, bool) {
+	w.lastForwardedTerminalQueries = w.lastForwardedTerminalQueries[:0]
 	if len(chunk) == 0 && len(w.secondaryQueryCarry) == 0 {
-		return chunk
+		return chunk, false
 	}
 	data := chunk
 	previousUtf8Remaining := w.queryUtf8Remaining
@@ -16213,8 +16524,9 @@ func (w *muxWindow) secondaryAttachOutputLocked(chunk []byte) []byte {
 		leadingUtf8Prefix = 0
 	}
 
-	output := make([]byte, 0, len(data))
+	var output []byte
 	copyStart := 0
+	hasQuery := false
 	for i := 0; i < len(data); {
 		sequenceEnd, isQuery, incomplete, recognized :=
 			terminalQuerySequenceAtWithUtf8Prefix(
@@ -16224,17 +16536,31 @@ func (w *muxWindow) secondaryAttachOutputLocked(chunk []byte) []byte {
 			)
 		if incomplete {
 			w.queryUtf8Remaining = 0
-			output = append(output, data[copyStart:i]...)
 			if !w.storeSecondaryQueryCarryLocked(data[i:]) {
-				output = append(output, data[i:]...)
+				if !buildSecondary {
+					return nil, hasQuery
+				}
+				if output == nil {
+					return data, hasQuery
+				}
+				output = append(output, data[copyStart:]...)
+				return output, hasQuery
 			}
-			return output
+			if !buildSecondary {
+				return nil, hasQuery
+			}
+			if output == nil {
+				return data[:i], hasQuery
+			}
+			output = append(output, data[copyStart:i]...)
+			return output, hasQuery
 		}
 		if !recognized {
 			i++
 			continue
 		}
 		if isQuery {
+			hasQuery = true
 			if len(w.lastForwardedTerminalQueries)+sequenceEnd-i <=
 				pendingTerminalQueryLimitBytes {
 				w.lastForwardedTerminalQueries = append(
@@ -16242,23 +16568,37 @@ func (w *muxWindow) secondaryAttachOutputLocked(chunk []byte) []byte {
 					data[i:sequenceEnd]...,
 				)
 			}
-			output = append(output, data[copyStart:i]...)
-			copyStart = sequenceEnd
-		} else if isKittyClipboardOscSequence(data[i:sequenceEnd]) {
+			if buildSecondary {
+				if output == nil {
+					output = make([]byte, 0, len(data)-(sequenceEnd-i))
+				}
+				output = append(output, data[copyStart:i]...)
+				copyStart = sequenceEnd
+			}
+		} else if buildSecondary && isKittyClipboardOscSequence(data[i:sequenceEnd]) {
 			// Clipboard requests go to the primary client alone, which
 			// answers them.
+			if output == nil {
+				output = make([]byte, 0, len(data)-(sequenceEnd-i))
+			}
 			output = append(output, data[copyStart:i]...)
 			copyStart = sequenceEnd
 		}
 		i = sequenceEnd
 	}
-	output = append(output, data[copyStart:]...)
 	w.queryUtf8Remaining = nextQueryUtf8Remaining(
 		data,
 		previousUtf8Remaining,
 		leadingUtf8Prefix,
 	)
-	return output
+	if !buildSecondary {
+		return nil, hasQuery
+	}
+	if output == nil {
+		return data, hasQuery
+	}
+	output = append(output, data[copyStart:]...)
+	return output, hasQuery
 }
 
 func (w *muxWindow) storeSecondaryQueryCarryLocked(data []byte) bool {
@@ -16604,6 +16944,13 @@ func (w *muxWindow) applyKittyGraphicsEventsLocked(
 	events []kittyGraphicsEvent,
 	data []byte,
 ) bool {
+	if len(events) == 0 && len(w.kittyPlacements) == 0 {
+		w.kittyTracking.modeCarry = nil
+		w.kittyScreenMode1047 = w.privateModes["1047"]
+		w.kittyScreenMode1049 = w.privateModes["1049"]
+		w.kittyPlacementsAlt = w.alternateScreenModeActiveLocked()
+		return false
+	}
 	changed := false
 	screen := w.newKittyScreenTrackerLocked(data)
 	defer screen.finish()
@@ -17752,6 +18099,11 @@ func isReplayUnsafeCsiQuery(sequence []byte) bool {
 		return false
 	}
 	final := sequence[len(sequence)-1]
+	switch final {
+	case 'c', 'n', 'q', 'p', 't', 'u':
+	default:
+		return false
+	}
 	params := normalizedCsiQueryParams(string(sequence[bodyStart : len(sequence)-1]))
 	// The terminal answers by the prefix and the first parameter, ignoring
 	// further parameters, sub-parameters and intermediates.
@@ -18968,48 +19320,50 @@ func (w *muxWindow) observeTerminalModesLocked(chunk []byte) {
 			return
 		}
 		final := data[end]
-		params := string(data[paramsStart:end])
+		rawParams := data[paramsStart:end]
 		index = end
 		switch final {
 		case 'n', 'p':
-			w.observeVisibilityCsiLocked(params, final)
-		}
-		if eightBit {
-			// A terminal that decodes UTF-8 does not read a raw 0x9b as CSI,
-			// so it changes none of the attached terminal's modes. The
-			// visibility mode is MonkeyMux's own, and its parsers do.
-			if (final == 'h' || final == 'l') && strings.HasPrefix(params, "?") {
-				for _, mode := range csiModeParams(params[1:]) {
-					if isVisibilityReportsMode(mode) {
-						w.setVisibilityReportsLocked(final == 'h')
-					}
-				}
-			}
-			continue
-		}
-		switch final {
-		case 'u':
-			w.observeKittyKeyboardLocked(params)
-		case 'm':
-			w.observeModifyOtherKeysLocked(params)
-		case 'p':
-			if params == "!" {
+			if len(rawParams) > 0 && rawParams[0] == '?' {
+				w.observeVisibilityCsiLocked(string(rawParams), final)
+			} else if !eightBit && final == 'p' && len(rawParams) == 1 && rawParams[0] == '!' {
 				w.resetTerminalModesLocked(false)
 			}
-		}
-		if final == 'h' || final == 'l' {
-			enabled := final == 'h'
-			if privateParams, ok := strings.CutPrefix(params, "?"); ok {
-				for _, mode := range csiModeParams(privateParams) {
-					w.setPrivateModeLocked(mode, enabled)
+		case 'h', 'l':
+			if eightBit {
+				// A terminal that decodes UTF-8 does not read a raw 0x9b as CSI,
+				// so it changes none of the attached terminal's modes. The
+				// visibility mode is MonkeyMux's own, and its parsers do.
+				if len(rawParams) > 0 && rawParams[0] == '?' {
+					forEachCsiModeParamBytes(rawParams[1:], func(mode []byte) {
+						if isVisibilityReportsModeBytes(mode) {
+							w.setVisibilityReportsLocked(final == 'h')
+						}
+					})
 				}
-			} else {
-				for _, mode := range csiModeParams(params) {
-					if mode == "4" {
+				continue
+			}
+			enabled := final == 'h'
+			if len(rawParams) > 0 && rawParams[0] == '?' {
+				forEachCsiModeParamBytes(rawParams[1:], func(mode []byte) {
+					w.setPrivateModeBytesLocked(mode, enabled)
+				})
+			} else if len(rawParams) > 0 {
+				forEachCsiModeParamBytes(rawParams, func(mode []byte) {
+					if len(mode) == 1 && mode[0] == '4' {
 						w.insertModeEnabled = enabled
 						w.insertModeKnown = true
 					}
-				}
+				})
+			}
+		case 'u':
+			if !eightBit && len(rawParams) > 0 &&
+				(rawParams[0] == '>' || rawParams[0] == '<' || rawParams[0] == '=') {
+				w.observeKittyKeyboardLocked(string(rawParams))
+			}
+		case 'm':
+			if !eightBit && len(rawParams) > 0 && rawParams[0] == '>' {
+				w.observeModifyOtherKeysLocked(string(rawParams))
 			}
 		}
 	}
@@ -19250,6 +19604,53 @@ func (w *muxWindow) setPrivateModeLocked(mode string, enabled bool) {
 			w.mouseTrackingProcessID = 0
 		}
 		w.resetWheelGovernorIfInactiveLocked()
+	}
+}
+
+func (w *muxWindow) setPrivateModeBytesLocked(mode []byte, enabled bool) {
+	if isVisibilityReportsModeBytes(mode) {
+		w.setVisibilityReportsLocked(enabled)
+		return
+	}
+	if string(mode) == "25" {
+		w.cursorVisible = enabled
+		w.cursorVisibilityKnown = true
+		return
+	}
+	if string(mode) == "9001" {
+		w.win32InputMode = enabled
+		return
+	}
+	if string(mode) == "1004" || string(mode) == "2031" {
+		w.setPrivateModeLocked(string(mode), enabled)
+		return
+	}
+	if _, ok := trackedPrivateModes[string(mode)]; !ok {
+		return
+	}
+	w.setPrivateModeLocked(string(mode), enabled)
+}
+
+func forEachCsiModeParamBytes(params []byte, fn func(mode []byte)) {
+	for len(params) > 0 {
+		sep := bytes.IndexByte(params, ';')
+		var part []byte
+		if sep < 0 {
+			part = params
+			params = nil
+		} else {
+			part = params[:sep]
+			params = params[sep+1:]
+		}
+		if len(part) == 0 {
+			continue
+		}
+		if colon := bytes.IndexByte(part, ':'); colon >= 0 {
+			part = part[:colon]
+		}
+		if len(part) > 0 {
+			fn(part)
+		}
 	}
 }
 
@@ -19846,6 +20247,7 @@ func (s *muxServer) beginIdleShutdownLocked() func() {
 // because its last window did.
 func (s *muxServer) beginShutdownLocked(flushAttach bool) func() {
 	s.closed = true
+	s.themeWork.close()
 	s.closeDone = make(chan struct{})
 	closeDone := s.closeDone
 	// Pushes still on their way go out beside the teardown, and a later
@@ -19879,6 +20281,7 @@ func (s *muxServer) beginShutdownLocked(flushAttach bool) func() {
 		codexWindows[window] = !window.closed && window.agentToolLocked() == "codex" && window.nativeAcpBridgeID == ""
 		window.closed = true
 		window.replies.take()
+		window.injectInput.close(fmt.Errorf("window %q not found", window.id))
 		window.wheelGovernor.reset(nil)
 		window.releaseRedrawForwardingStateLocked()
 		window.clearKittyGraphicsPendingLocked()

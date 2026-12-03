@@ -932,10 +932,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   bool _isNativeSelectionMode = false;
   bool _shellCompletionsEnabled = false;
   int? _connectionId;
+  double? _pinchBaseFontSize;
   double? _pinchFontSize;
   double? _lastPinchScale;
   double? _sessionFontSizeOverride;
   bool _isPinchZooming = false;
+  final _pinchPreviewNotifier =
+      ValueNotifier<({double scale, double fontSize})?>(null);
   bool _shouldFollowLiveOutput = true;
   bool _didPasteDemoImage = false;
 
@@ -1010,7 +1013,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   // Whether the keyboard leaves a propped fold's navigator page too short
   // for a window row.
   bool _proppedNavigatorCovered = false;
-  double _tmuxSidebarDragOffset = 0;
+  final _tmuxSidebarDragOffset = ValueNotifier<double>(0);
   AcpSessionKey? _activeNativeAcpSessionKey;
   String? _autoOpenedNativeAcpBridgeId;
   NativeAcpWindowPreloader? _nativeAcpWindowPreloader;
@@ -1044,9 +1047,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     workingDirectory: () => _workingDirectoryPath,
     activeSession: _activeSession,
     isMounted: () => mounted,
-    onCacheChanged: () => setState(() {
-      _shouldScheduleVisibleTerminalPathUnderlineRefreshFromBuild = true;
-    }),
+    onCacheChanged: () {
+      if (!mounted) {
+        return;
+      }
+      if (_isMobilePlatform) {
+        _queueVisibleTerminalPathUnderlineRefresh();
+      } else {
+        _lastHoveredTerminalPathOffset = null;
+        _lastHoveredTerminalPath = null;
+      }
+    },
     showMessage: _showTerminalLinkMessage,
   );
   String? _pendingTerminalTargetTap;
@@ -1075,6 +1086,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       const <
         ({String path, TerminalTextUnderline underline, Rect touchRect})
       >[];
+  final _inlineUnderlinesNotifier = ValueNotifier<List<TerminalTextUnderline>>(
+    const <TerminalTextUnderline>[],
+  );
+  final _liveOutputAutoScrollNotifier = ValueNotifier<bool>(true);
   bool _shouldScheduleVisibleTerminalPathUnderlineRefreshFromBuild = true;
   bool? _lastShowsTerminalPathUnderlines;
   CellOffset? _lastHoveredTerminalPathOffset;
@@ -1084,25 +1099,45 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   int _lastTerminalPathUnderlineRefreshMs = 0;
   int _terminalPathUnderlineRefreshLogAtMs = 0;
 
-  /// Monotonically-increasing counter; incremented whenever the terminal
-  /// buffer changes content. Used to invalidate per-row snapshot caches.
-  int _terminalContentGeneration = 0;
+  void _syncInlineUnderlinesNotifier({bool? showsUnderlinesOverride}) {
+    final showsUnderlines =
+        showsUnderlinesOverride ??
+        (ref.read(terminalPathLinksNotifierProvider) &&
+            ref.read(terminalPathLinkUnderlinesNotifierProvider));
+    final next = showsUnderlines
+        ? _isMobilePlatform
+              ? [
+                  for (final underline in _visibleTerminalPathUnderlines)
+                    underline.underline,
+                ]
+              : <TerminalTextUnderline>[?_hoveredTerminalPathUnderline]
+        : const <TerminalTextUnderline>[];
+    if (!listEquals(_inlineUnderlinesNotifier.value, next)) {
+      _inlineUnderlinesNotifier.value = next;
+    }
+  }
+
+  int _lastObservedTerminalBufferRevision = -1;
   int _terminalUserInputGeneration = 0;
 
   /// Cache of [_TerminalPathTapSnapshot] objects keyed by the canonical start
-  /// row of each wrapped-line group. Invalidated when
-  /// [_terminalContentGeneration] changes.
-  final Map<int, _TerminalPathTapSnapshot?> _terminalPathSnapshotCache = {};
+  /// row of each wrapped-line group and validated against per-row revisions.
+  final Map<
+    int,
+    ({
+      int startRow,
+      int endRow,
+      int rowSignature,
+      _TerminalPathTapSnapshot? snapshot,
+    })
+  >
+  _terminalPathSnapshotCache = {};
 
-  /// The terminal-content generation that [_terminalPathSnapshotCache] and
-  /// [_terminalPathAnalysisCache] were last populated for.
-  int _terminalPathSnapshotCacheGeneration = -1;
   (Buffer, int, int, int)? _terminalPathSnapshotCacheGeometry;
 
   /// Cache of [_TerminalPathSnapshotAnalysis] keyed by snapshot text. The
   /// regex-heavy analysis is deterministic on the snapshot text, so it can be
-  /// shared across rows that produce the same text content. Cleared together
-  /// with [_terminalPathSnapshotCache].
+  /// shared across rows and across updates that touch other rows.
   final Map<String, _TerminalPathSnapshotAnalysis> _terminalPathAnalysisCache =
       {};
 
@@ -1941,6 +1976,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // The extra-keys Ctrl turns Enter into send in the native composer, the
     // way Ctrl+Enter does on a hardware keyboard.
     _nativeComposerFocusController
+      ..keyboardToolbarController = _toolbarController
       ..isSendModifierArmed = (() => _toolbarController.isCtrlActive)
       ..consumeSendModifier = _toolbarController.consumeOneShot
       // The keyboard button follows the composer's focus, which a hardware
@@ -2052,6 +2088,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       ..addListener(_handleTerminalScroll);
     _isUsingAltBuffer = _terminal.isUsingAltBuffer;
     _terminalReportsMouseWheel = _terminal.mouseMode.reportScroll;
+    _lastObservedTerminalBufferRevision = _terminal.bufferRevision;
     _terminal.addListener(_onTerminalStateChanged);
     _terminalController.addListener(_onSelectionChanged);
     _terminalFocusNode = FocusNode();
@@ -2095,7 +2132,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!mounted) {
       return;
     }
-    _terminalContentGeneration++;
+    final bufferRevision = _terminal.bufferRevision;
+    if (bufferRevision == _lastObservedTerminalBufferRevision) {
+      return;
+    }
+    _lastObservedTerminalBufferRevision = bufferRevision;
     _syncShellCompletionOptimisticSnapshotWithTerminal();
     _refilterShellCompletionsForEditedLine();
 
@@ -3813,6 +3854,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _observeSessionMetadata(session);
       _isUsingAltBuffer = _terminal.isUsingAltBuffer;
       _terminalReportsMouseWheel = _terminal.mouseMode.reportScroll;
+      _lastObservedTerminalBufferRevision = _terminal.bufferRevision;
       _terminal.addListener(_onTerminalStateChanged);
       if (existingTerminal != null) {
         final shell = await session.getShell();
@@ -5118,18 +5160,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ),
         textScaler: mediaQuery.textScaler,
       );
-      final availableWidth =
-          layoutSize.width -
-          viewportPadding.horizontal -
-          _terminalViewportReservedWidth;
-      final availableHeight =
-          layoutSize.height -
-          viewportPadding.vertical -
-          _terminalViewportReservedBottomPadding;
-      final columns = availableWidth ~/ painter.cellSize.width;
-      final rows = availableHeight ~/ painter.cellSize.height;
-      if (columns > 0 && rows > 0) {
-        return (columns: columns, rows: rows);
+      try {
+        final availableWidth =
+            layoutSize.width -
+            viewportPadding.horizontal -
+            _terminalViewportReservedWidth;
+        final availableHeight =
+            layoutSize.height -
+            viewportPadding.vertical -
+            _terminalViewportReservedBottomPadding;
+        final columns = availableWidth ~/ painter.cellSize.width;
+        final rows = availableHeight ~/ painter.cellSize.height;
+        if (columns > 0 && rows > 0) {
+          return (columns: columns, rows: rows);
+        }
+      } finally {
+        painter.dispose();
       }
     }
     return (columns: _terminal.viewWidth, rows: _terminal.viewHeight);
@@ -7206,7 +7252,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _activeMuxBackend = RemoteMuxBackend.tmux;
     _tmuxStateConnectionId = null;
     _isTmuxBarExpanded = false;
-    _tmuxSidebarDragOffset = 0;
+    _tmuxSidebarDragOffset.value = 0;
     _autoOpenedNativeAcpBridgeId = null;
     _remoteMuxStartupTool = null;
     _tmuxLaunchWorkingDirectory = null;
@@ -7849,7 +7895,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _isTmuxActive = false;
     _tmuxOwnershipConfirmed = false;
     _isTmuxBarExpanded = false;
-    _tmuxSidebarDragOffset = 0;
+    _tmuxSidebarDragOffset.value = 0;
     _muxVersion = null;
   }
 
@@ -8055,7 +8101,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             expectedTmuxBarPlacement == TmuxBarPlacement.sidebar
             ? resolveTmuxSidebarWidth(
                 isExpanded: _isTmuxBarExpanded,
-                dragOffset: _tmuxSidebarDragOffset,
+                dragOffset: _tmuxSidebarDragOffset.value,
               )
             : 0.0;
         _terminalViewportReservedBottomPadding =
@@ -8078,6 +8124,26 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         final targetBottomPadding = showTmux
             ? _TmuxExpandableBar.handleHeight + tmuxBarSafeInsets.bottom
             : 0.0;
+        final terminalContent = Positioned.fill(
+          child: ColoredBox(
+            color: terminalTheme.background,
+            child: Column(
+              children: [
+                Expanded(
+                  child: _overlayUploadProgressStrip(
+                    _buildTerminalView(
+                      terminalTheme,
+                      isMobile,
+                      connectionState,
+                    ),
+                    applyBottomSafeArea: targetBottomPadding <= 0,
+                  ),
+                ),
+                SizedBox(height: targetBottomPadding),
+              ],
+            ),
+          ),
+        );
 
         return TweenAnimationBuilder<double>(
           tween: Tween<double>(end: targetBottomPadding),
@@ -8092,34 +8158,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             final barOpacity = resolveTmuxBarRevealOpacity(
               animatedBottomPadding,
             );
-            final reservedBottomPadding = showTmux
-                ? targetBottomPadding
-                : animatedBottomPadding;
 
             return Stack(
               children: [
                 // Reserve actual layout space for the collapsed handle so the
                 // terminal viewport ends exactly at the handle boundary.
-                Positioned.fill(
-                  child: ColoredBox(
-                    color: terminalTheme.background,
-                    child: Column(
-                      children: [
-                        Expanded(
-                          child: _overlayUploadProgressStrip(
-                            _buildTerminalView(
-                              terminalTheme,
-                              isMobile,
-                              connectionState,
-                            ),
-                            applyBottomSafeArea: reservedBottomPadding <= 0,
-                          ),
-                        ),
-                        SizedBox(height: reservedBottomPadding),
-                      ],
-                    ),
-                  ),
-                ),
+                terminalContent,
                 // Both layers are keyed: unkeyed, the dismiss region showing
                 // up took over the bar's slot, and the bar's GlobalKey moved
                 // its whole subtree under a new MediaQuery on every expand and
@@ -8172,47 +8216,48 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     SshConnectionState connectionState, {
     required double availableHeight,
     required EdgeInsets safeInsets,
-  }) {
-    final sidebarWidth = resolveTmuxSidebarWidth(
-      isExpanded: _isTmuxBarExpanded,
-      dragOffset: _tmuxSidebarDragOffset,
-    );
-
-    return ColoredBox(
-      color: terminalTheme.background,
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          SizedBox(width: safeInsets.left),
-          SizedBox(
-            width: sidebarWidth,
-            // The spacer clears the left inset and the right one belongs to
-            // the terminal, so the bar's rows must not pad for either.
-            child: Builder(
-              builder: (context) => MediaQuery.removePadding(
-                context: context,
-                removeLeft: true,
-                removeRight: true,
-                child: _buildTmuxExpandableBar(
-                  theme,
-                  availableHeight,
-                  placement: TmuxBarPlacement.sidebar,
-                ),
+  }) => ColoredBox(
+    color: terminalTheme.background,
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(width: safeInsets.left),
+        ValueListenableBuilder<double>(
+          valueListenable: _tmuxSidebarDragOffset,
+          // The spacer clears the left inset and the right one belongs to
+          // the terminal, so the bar's rows must not pad for either.
+          child: Builder(
+            builder: (context) => MediaQuery.removePadding(
+              context: context,
+              removeLeft: true,
+              removeRight: true,
+              child: _buildTmuxExpandableBar(
+                theme,
+                availableHeight,
+                placement: TmuxBarPlacement.sidebar,
               ),
             ),
           ),
-          Expanded(
-            child: _buildTerminalViewWithConsumedLeftSafeInset(
-              terminalTheme,
-              isMobile,
-              connectionState,
-              consumedLeftSafeInset: safeInsets.left,
-            ),
+          builder: (context, dragOffset, child) {
+            final sidebarWidth = resolveTmuxSidebarWidth(
+              isExpanded: _isTmuxBarExpanded,
+              dragOffset: dragOffset,
+            );
+            _terminalViewportReservedWidth = sidebarWidth;
+            return SizedBox(width: sidebarWidth, child: child);
+          },
+        ),
+        Expanded(
+          child: _buildTerminalViewWithConsumedLeftSafeInset(
+            terminalTheme,
+            isMobile,
+            connectionState,
+            consumedLeftSafeInset: safeInsets.left,
           ),
-        ],
-      ),
-    );
-  }
+        ),
+      ],
+    ),
+  );
 
   /// Overlays the upload progress line along the terminal's bottom edge.
   ///
@@ -8244,7 +8289,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               valueListenable: _creatingWorktree,
               builder: (context, creating, _) {
                 final disableAnimations =
-                    MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+                    MediaQuery.maybeDisableAnimationsOf(context) ?? false;
                 return AnimatedSwitcher(
                   duration: disableAnimations
                       ? Duration.zero
@@ -8271,7 +8316,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           builder: (context, _) {
             final strip = _currentUploadProgressStrip();
             final disableAnimations =
-                MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+                MediaQuery.maybeDisableAnimationsOf(context) ?? false;
             return AnimatedSwitcher(
               duration: disableAnimations
                   ? Duration.zero
@@ -8601,20 +8646,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!expanded) {
       _handleTmuxBarCollapsedForKeyboard();
     }
-    if (_isTmuxBarExpanded == expanded && _tmuxSidebarDragOffset == 0) {
+    if (_isTmuxBarExpanded == expanded && _tmuxSidebarDragOffset.value == 0) {
       return;
     }
-    setState(() {
-      _isTmuxBarExpanded = expanded;
-      _tmuxSidebarDragOffset = 0;
-    });
+    _tmuxSidebarDragOffset.value = 0;
+    if (_isTmuxBarExpanded != expanded) {
+      setState(() {
+        _isTmuxBarExpanded = expanded;
+      });
+    }
   }
 
   void _handleTmuxSidebarDragOffsetChanged(double dragOffset) {
-    if (!mounted || _tmuxSidebarDragOffset == dragOffset) {
+    if (!mounted || _tmuxSidebarDragOffset.value == dragOffset) {
       return;
     }
-    setState(() => _tmuxSidebarDragOffset = dragOffset);
+    _tmuxSidebarDragOffset.value = dragOffset;
   }
 
   bool _collapseTmuxBarIfExpanded() {
@@ -8623,9 +8670,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     final collapsed = _tmuxBarKey.currentState?.collapseIfExpanded() ?? false;
     if (!collapsed && mounted) {
+      _tmuxSidebarDragOffset.value = 0;
       setState(() {
         _isTmuxBarExpanded = false;
-        _tmuxSidebarDragOffset = 0;
       });
     }
     return true;
@@ -10102,6 +10149,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       chatActions: _nativeChatActions,
       preferredFontSize: fontSize,
       preferredFontFamily: fontFamily,
+      preferredTerminalTheme: _currentTheme,
       onFontSizeCommitted: _commitNativeAgentFontSize,
       onExitEmbedded: _showTerminalViewport,
       onSessionChanged: _openNativeAcpSession,
@@ -10949,6 +10997,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _terminalHyperlinkTracker = session.terminalHyperlinkTracker;
       _isUsingAltBuffer = _terminal.isUsingAltBuffer;
       _terminalReportsMouseWheel = _terminal.mouseMode.reportScroll;
+      _lastObservedTerminalBufferRevision = _terminal.bufferRevision;
       _terminal.addListener(_onTerminalStateChanged);
       removedTerminalListener = false;
       _shell = shell;
@@ -11312,6 +11361,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _terminalVisibility.dispose();
     _pasteUploadProgress.dispose();
     _creatingWorktree.dispose();
+    _tmuxSidebarDragOffset.dispose();
+    _pinchPreviewNotifier.dispose();
+    _inlineUnderlinesNotifier.dispose();
+    _liveOutputAutoScrollNotifier.dispose();
     // Provider notifications must wait until the widget tree finishes unmounting.
     // The owner check preserves any replacement terminal's override.
     scheduleMicrotask(_clearAppThemeOverride);
@@ -11997,7 +12050,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final isOpeningTmuxNavigator = _isExclusiveTerminalActionRunning(
       _TerminalExclusiveAction.tmuxNavigator,
     );
-    final displayFold = resolveDisplayFold(MediaQuery.of(context));
+    final displayFold = resolveDisplayFold(
+      MediaQueryData(
+        size: MediaQuery.sizeOf(context),
+        displayFeatures: MediaQuery.displayFeaturesOf(context),
+      ),
+    );
     final showsMuxNavigatorPage =
         _isTmuxActive &&
         _showTmuxBar &&
@@ -12088,15 +12146,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // and the screen keeps its regular app bar.
     final impliesBack = ModalRoute.of(context)?.impliesAppBarDismissal ?? false;
     final systemVerticalBar = SystemVerticalBarScope.maybeOf(context);
+    final verticalBarColumn = systemVerticalBar == null
+        ? null
+        : resolveVerticalBarColumn(
+            systemVerticalBar,
+            MediaQueryData(
+              size: MediaQuery.sizeOf(context),
+              viewInsets: MediaQuery.viewInsetsOf(context),
+            ),
+          );
     final verticalBar =
         systemVerticalBar != null &&
-            verticalBarItemCapacity(
-                  resolveVerticalBarColumn(
-                    systemVerticalBar,
-                    MediaQuery.of(context),
-                  ),
-                ) >=
-                1
+            verticalBarItemCapacity(verticalBarColumn!) >= 1
         ? systemVerticalBar
         : null;
     final keyControlsAvailable = {
@@ -12117,9 +12178,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final keyControls = verticalBar != null
         ? resolveTerminalVerticalBarControls(
             available: keyControlsAvailable,
-            capacity: verticalBarItemCapacity(
-              resolveVerticalBarColumn(verticalBar, MediaQuery.of(context)),
-            ),
+            capacity: verticalBarItemCapacity(verticalBarColumn!),
           )
         : showsProppedControls
         ? resolveTerminalVerticalBarControls(
@@ -12502,14 +12561,20 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         snippetFolders: _keyboardToolbarSnippetFolders,
       );
     }
+    final inlineTerminal = showsNativeAgent
+        ? _nativeComposerFocusController.activeInlineTerminal
+        : null;
+    final showsNativeComposer = showsNativeAgent && inlineTerminal == null;
     return KeyboardToolbar(
       controller: _toolbarController,
-      terminal: _terminal,
-      onKeyPressed: showsNativeAgent ? null : _handleKeyboardToolbarKeyPressed,
-      onTextInput: showsNativeAgent
+      terminal: inlineTerminal ?? _terminal,
+      onKeyPressed: inlineTerminal != null
+          ? _nativeComposerFocusController.notifyInlineTerminalKeyPressed
+          : (showsNativeComposer ? null : _handleKeyboardToolbarKeyPressed),
+      onTextInput: showsNativeComposer
           ? _nativeComposerFocusController.insertText
           : null,
-      onSpecialKey: showsNativeAgent
+      onSpecialKey: showsNativeComposer
           ? _nativeComposerFocusController.sendSpecialKey
           : null,
       onPasteRequested: showsNativeAgent
@@ -12522,15 +12587,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               _nativeComposerFocusController.insertText,
             )
           : _pasteKeyboardToolbarSnippet,
-      onPasteMediaRequested: showsNativeAgent
+      onPasteMediaRequested: showsNativeComposer
           ? _nativeComposerFocusController.pickPhotos
-          : _pastePickedMedia,
-      onPasteFilesRequested: showsNativeAgent
+          : (showsNativeAgent ? null : _pastePickedMedia),
+      onPasteFilesRequested: showsNativeComposer
           ? _nativeComposerFocusController.pickFiles
-          : _pastePickedFiles,
+          : (showsNativeAgent ? null : _pastePickedFiles),
       snippets: _keyboardToolbarSnippets,
       snippetFolders: _keyboardToolbarSnippetFolders,
-      terminalFocusNode: showsNativeAgent ? null : _terminalFocusNode,
+      terminalFocusNode: showsNativeAgent
+          ? _nativeComposerFocusController.activeInlineTerminalFocusNode
+          : _terminalFocusNode,
     );
   }
 
@@ -12916,12 +12983,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }
 
   void _handleTerminalScaleStart(double currentFontSize) {
+    _pinchBaseFontSize = currentFontSize;
     _pinchFontSize = currentFontSize;
     _lastPinchScale = 1;
     _isPinchZooming = false;
   }
 
   void _handleTerminalScaleUpdate(double scale, double currentFontSize) {
+    final baseFontSize = _pinchBaseFontSize ?? currentFontSize;
     final displayedFontSize = _pinchFontSize ?? currentFontSize;
     final previousScale = _lastPinchScale ?? 1;
     final nextFontSize = applyTerminalScaleDelta(
@@ -12933,11 +13002,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return;
     }
 
-    setState(() {
-      _isPinchZooming = true;
-      _pinchFontSize = nextFontSize;
-      _lastPinchScale = scale;
-    });
+    _isPinchZooming = true;
+    _pinchFontSize = nextFontSize;
+    _lastPinchScale = scale;
+    final previewScale = baseFontSize > 0
+        ? (nextFontSize / baseFontSize).clamp(0.4, 3.0)
+        : 1.0;
+    _pinchPreviewNotifier.value = (scale: previewScale, fontSize: nextFontSize);
   }
 
   void _handleTerminalScaleEnd() {
@@ -12945,14 +13016,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final connectionId = _connectionId;
     final shouldPersist =
         _isPinchZooming && nextFontSize != null && connectionId != null;
-    setState(() {
-      if (shouldPersist) {
+    _pinchPreviewNotifier.value = null;
+    _isPinchZooming = false;
+    _lastPinchScale = null;
+    _pinchFontSize = null;
+    _pinchBaseFontSize = null;
+    if (shouldPersist) {
+      setState(() {
         _sessionFontSizeOverride = nextFontSize;
-      }
-      _isPinchZooming = false;
-      _lastPinchScale = null;
-      _pinchFontSize = null;
-    });
+      });
+    }
 
     if (!shouldPersist) {
       return;
@@ -13467,12 +13540,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     // Use a session override when pinch-zoom has customized this connection.
+    // Active pinch gestures preview via a GPU Transform.scale and commit on
+    // scale end so pinch frames never rebuild font caches or reflow the PTY.
     final globalFontSize = ref.watch(fontSizeNotifierProvider);
     final storedFontSize = _sessionFontSizeOverride ?? globalFontSize;
     final fontSize = resolveTerminalFontSize(
       globalFontSize: globalFontSize,
       sessionFontSize: _sessionFontSizeOverride,
-      pinchFontSize: _pinchFontSize,
     );
 
     // Get font family from host (if set) or global settings
@@ -13493,14 +13567,23 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
     final showsTerminalPathUnderlines =
         terminalPathLinksEnabled && terminalPathLinkUnderlinesEnabled;
-    final inlineUnderlines = showsTerminalPathUnderlines
-        ? _isMobilePlatform
-              ? [
-                  for (final underline in _visibleTerminalPathUnderlines)
-                    underline.underline,
-                ]
-              : <TerminalTextUnderline>[?_hoveredTerminalPathUnderline]
-        : const <TerminalTextUnderline>[];
+    if (!showsTerminalPathUnderlines) {
+      _hoveredTerminalPathUnderline = null;
+      if (_isMobilePlatform && _visibleTerminalPathUnderlines.isNotEmpty) {
+        _visibleTerminalPathUnderlines =
+            const <
+              ({String path, TerminalTextUnderline underline, Rect touchRect})
+            >[];
+      }
+      if (_inlineUnderlinesNotifier.value.isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) {
+            return;
+          }
+          _syncInlineUnderlinesNotifier();
+        });
+      }
+    }
     final keyboardAppearance = resolveTerminalKeyboardAppearance(terminalTheme);
     final clipsMonkeyMuxSharedGrid =
         _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
@@ -13519,6 +13602,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       onLinkTap: _handleTerminalGestureLinkTap,
       suppressLongPressDragSelection: isMobile,
       liveOutputAutoScroll: _terminalLiveOutputAutoScrollEnabled,
+      liveOutputAutoScrollListenable: _liveOutputAutoScrollNotifier,
       useSystemSelection: isMobile || _isNativeSelectionMode,
       systemSelectionContextMenuBuilder: _buildTerminalSelectionContextMenu,
       onSystemSelectionChanged: _isNativeSelectionMode
@@ -13528,7 +13612,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       cursorFocusNode: isMobile ? _terminalFocusNode : null,
       theme: terminalTheme.toXtermTheme(),
       textStyle: terminalTextStyle,
-      inlineUnderlines: inlineUnderlines,
+      inlineUnderlinesListenable: showsTerminalPathUnderlines
+          ? _inlineUnderlinesNotifier
+          : null,
       searchHits: _scrollbackSearch,
       bottomScrollClearance: _scrollbackSearchClearance,
       keyboardAppearance: keyboardAppearance,
@@ -13547,7 +13633,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       ),
       touchScrollToTerminal: routeTouchScrollToTerminal,
       forceSgrTouchScroll: _forceSgrTouchScroll,
-      onInsertText: isMobile ? null : _confirmDesktopInsertedText,
+      onInsertText: isMobile
+          ? null
+          : (text) =>
+                text.length <= 1 ? true : _confirmDesktopInsertedText(text),
       onPasteText: _pasteClipboard,
       onUserInput: _handleTerminalUserInput,
       onPromptCursorMove:
@@ -13559,29 +13648,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _lastShowsTerminalPathUnderlines = showsTerminalPathUnderlines;
       _shouldScheduleVisibleTerminalPathUnderlineRefreshFromBuild =
           showsTerminalPathUnderlines;
-    }
-    if (!showsTerminalPathUnderlines && _hoveredTerminalPathUnderline != null) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || _hoveredTerminalPathUnderline == null) {
-          return;
-        }
-        setState(() => _hoveredTerminalPathUnderline = null);
-      });
-    }
-    if (!showsTerminalPathUnderlines &&
-        _isMobilePlatform &&
-        _visibleTerminalPathUnderlines.isNotEmpty) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || _visibleTerminalPathUnderlines.isEmpty) {
-          return;
-        }
-        setState(
-          () => _visibleTerminalPathUnderlines =
-              const <
-                ({String path, TerminalTextUnderline underline, Rect touchRect})
-              >[],
-        );
-      });
     }
     if (isMobile || terminalPathLinksEnabled) {
       terminalView = Listener(
@@ -13644,24 +13710,31 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             );
     }
 
-    var mobileTerminalView = terminalView;
-
-    if (_isPinchZooming) {
-      mobileTerminalView = Stack(
-        fit: StackFit.expand,
-        children: [
-          mobileTerminalView,
-          Positioned(
-            top: 12,
-            right: 12,
-            child: _buildTerminalTransientIndicator(
-              theme: theme,
-              label: '${fontSize.toStringAsFixed(0)} pt',
-            ),
+    final mobileTerminalView =
+        ValueListenableBuilder<({double scale, double fontSize})?>(
+          valueListenable: _pinchPreviewNotifier,
+          child: terminalView,
+          builder: (context, preview, child) => Stack(
+            fit: StackFit.expand,
+            children: [
+              ClipRect(
+                child: Transform.scale(
+                  scale: preview?.scale ?? 1.0,
+                  child: child,
+                ),
+              ),
+              if (preview != null)
+                Positioned(
+                  top: 12,
+                  right: 12,
+                  child: _buildTerminalTransientIndicator(
+                    theme: theme,
+                    label: '${preview.fontSize.toStringAsFixed(0)} pt',
+                  ),
+                ),
+            ],
           ),
-        ],
-      );
-    }
+        );
 
     Widget terminalViewWithInput = TerminalTextInputHandler(
       key: _terminalInputKey,
@@ -14853,7 +14926,7 @@ class _TerminalProgressBar extends StatelessWidget {
     final colorScheme = Theme.of(context).colorScheme;
     final percentage = progress.percentage;
     final disableAnimations =
-        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+        MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final hasPercentage = percentage != null;
     final indicatorValue = hasPercentage
         ? progress.fraction

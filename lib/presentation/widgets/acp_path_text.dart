@@ -16,6 +16,7 @@ class AcpPathText extends StatefulWidget {
     this.style,
     this.spans,
     this.onTapPath,
+    this.deferPathDetection = false,
   });
 
   /// Literal text to display and copy through text selection.
@@ -29,6 +30,10 @@ class AcpPathText extends StatefulWidget {
 
   /// Opens a detected remote path. Null leaves paths undecorated and inert.
   final ValueChanged<String>? onTapPath;
+
+  /// Skips path detection while content is actively streaming; detection runs
+  /// as soon as this flips back to `false`.
+  final bool deferPathDetection;
 
   @override
   State<AcpPathText> createState() => _AcpPathTextState();
@@ -47,8 +52,10 @@ class _AcpPathTextState extends State<AcpPathText> {
   @override
   void didUpdateWidget(AcpPathText oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.text != widget.text ||
-        (oldWidget.onTapPath == null) != (widget.onTapPath == null)) {
+    if (oldWidget.deferPathDetection != widget.deferPathDetection ||
+        (!widget.deferPathDetection &&
+            (oldWidget.text != widget.text ||
+                (oldWidget.onTapPath == null) != (widget.onTapPath == null)))) {
       _syncPaths();
     }
   }
@@ -62,7 +69,9 @@ class _AcpPathTextState extends State<AcpPathText> {
 
   void _syncPaths() {
     _disposeRecognizers();
-    _paths = widget.onTapPath == null ? [] : detectAcpFilePaths(widget.text);
+    _paths = widget.onTapPath == null || widget.deferPathDetection
+        ? const []
+        : detectAcpFilePaths(widget.text);
     for (final path in _paths) {
       _recognizers.add(
         TapGestureRecognizer()..onTap = () => widget.onTapPath?.call(path.path),

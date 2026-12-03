@@ -331,6 +331,47 @@ void main() {
       expect(fileExistenceChecks, [isFalse, isTrue]);
       expect((await databaseFileFuture).existsSync(), isTrue);
     });
+
+    test('skips documents directory lookup and pre-open policy on already-migrated DB', () async {
+      final rootDirectory = await createTestRootDirectory('steady-state');
+      final documentsDirectory = Directory(p.join(rootDirectory.path, 'docs'));
+      final supportDirectory = Directory(p.join(rootDirectory.path, 'support'));
+      await documentsDirectory.create(recursive: true);
+      await supportDirectory.create(recursive: true);
+      final supportFile = File(p.join(supportDirectory.path, 'flutty.db'));
+      await supportFile.writeAsString('existing-db');
+
+      var docsCalls = 0;
+      var policyCalls = 0;
+      Future<Directory> countDocs() async {
+        docsCalls++;
+        return documentsDirectory;
+      }
+
+      Future<void> countPolicy(Directory dir, File file) async {
+        policyCalls++;
+      }
+
+      // First call performs legacy cleanup and writes the cleanup marker.
+      await resolveDatabaseFile(
+        getSupportDirectory: () async => supportDirectory,
+        getDocumentsDirectory: countDocs,
+        applyFilePolicy: countPolicy,
+        applyFilePolicyOnExisting: false,
+      );
+      expect(docsCalls, 1);
+      expect(policyCalls, 0);
+
+      // Subsequent launch skips documents directory lookup completely.
+      await resolveDatabaseFile(
+        getSupportDirectory: () async => supportDirectory,
+        getDocumentsDirectory: countDocs,
+        applyFilePolicy: countPolicy,
+        applyFilePolicyOnExisting: false,
+      );
+      expect(docsCalls, 1);
+      expect(policyCalls, 0);
+    });
   });
 
   group('Schema integrity', () {
@@ -546,6 +587,28 @@ void main() {
       // Key type already correct — repair logic must leave it as-is.
       expect(await reopenAndGetKeyType(dbFile, id), 'ed25519');
     });
+
+    test(
+      'runs unknown-key repair once and skips rescanning on later opens',
+      () async {
+        final dbFile = await createTestDbFile('repair-once');
+        final db1 = AppDatabase.forTesting(NativeDatabase(dbFile));
+        await db1.select(db1.settings).get();
+        await db1.close();
+
+        // First reopen runs repair once and records the one-time marker.
+        final db2 = AppDatabase.forTesting(NativeDatabase(dbFile));
+        await db2.select(db2.settings).get();
+        final id = await insertUnknownKey(
+          db2,
+          publicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...',
+        );
+        await db2.close();
+
+        // Later opens skip the full ssh_keys scan because the marker is set.
+        expect(await reopenAndGetKeyType(dbFile, id), 'unknown');
+      },
+    );
   });
 
   group('Migration idempotency guards', () {

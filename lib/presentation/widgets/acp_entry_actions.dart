@@ -350,8 +350,7 @@ class AcpEntryCornerIcons extends StatelessWidget {
     final onCopy = actions.onCopy;
     final fork = corner.fork;
     final onFork = actions.onFork;
-    final reduceMotion =
-        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     return TapRegion(
       groupId: group,
       child: TweenAnimationBuilder<double>(

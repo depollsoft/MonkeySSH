@@ -1034,7 +1034,7 @@ extension _TerminalScreenTheme on _TerminalScreenState {
       ThemeMode.dark => Brightness.dark,
       ThemeMode.light => Brightness.light,
       ThemeMode.system =>
-        MediaQuery.maybeOf(context)?.platformBrightness ??
+        MediaQuery.maybePlatformBrightnessOf(context) ??
             WidgetsBinding.instance.platformDispatcher.platformBrightness,
     };
   }

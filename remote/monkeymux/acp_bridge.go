@@ -269,6 +269,7 @@ type acpBridge struct {
 	leaseEverHeld         bool
 	now                   func() time.Time
 	leaseLinger           time.Duration
+	clientWriteTimeout    time.Duration
 	pendingRequests       map[string]struct{}
 	// claimedRequests holds provider requests whose answer is being written
 	// to the provider, and whether the provider cancelled one meanwhile.
@@ -2473,8 +2474,60 @@ func replayHasGap(replay []acpReplayEvent, after uint64, highWater uint64) bool 
 	return expected != highWater+1
 }
 
+// acpDeadlineWriter applies a per-chunk write deadline to each socket write
+// and clears it once the write returns, so a stalled peer cannot block a
+// bridge writer goroutine indefinitely while an idle connection has no active
+// deadline.
+type acpDeadlineWriter struct {
+	conn    net.Conn
+	timeout time.Duration
+}
+
+func (w acpDeadlineWriter) Write(p []byte) (int, error) {
+	total := 0
+	for len(p) > 0 {
+		chunk := p
+		if len(chunk) > attachWriteChunkBytes {
+			chunk = p[:attachWriteChunkBytes]
+		}
+		if w.timeout > 0 {
+			_ = w.conn.SetWriteDeadline(time.Now().Add(w.timeout))
+		}
+		n, err := w.conn.Write(chunk)
+		total += n
+		if err != nil {
+			if w.timeout > 0 {
+				_ = w.conn.SetWriteDeadline(time.Time{})
+			}
+			return total, err
+		}
+		if n <= 0 {
+			if w.timeout > 0 {
+				_ = w.conn.SetWriteDeadline(time.Time{})
+			}
+			return total, io.ErrUnexpectedEOF
+		}
+		p = p[n:]
+	}
+	if w.timeout > 0 {
+		_ = w.conn.SetWriteDeadline(time.Time{})
+	}
+	return total, nil
+}
+
+func (b *acpBridge) clientWriteTimeoutDuration() time.Duration {
+	if b.clientWriteTimeout > 0 {
+		return b.clientWriteTimeout
+	}
+	return socketTimeout
+}
+
 func (b *acpBridge) writeClient(client *acpBridgeClient) {
-	if !b.writeClientReplay(client) {
+	bw := bufio.NewWriterSize(
+		acpDeadlineWriter{conn: client.conn, timeout: b.clientWriteTimeoutDuration()},
+		32*1024,
+	)
+	if !b.writeClientReplay(client, bw) {
 		return
 	}
 	for {
@@ -2498,8 +2551,48 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 			return
 		case message = <-client.send:
 		}
-		if err := writeAcpWireFrame(client.conn, message); err != nil {
+		if err := writeAcpWireFrame(bw, message); err != nil {
 			b.detachClient(client.id)
+			return
+		}
+		// Coalesce immediately available streaming frames for non-lease clients;
+		// lease-aware writers flush per frame so a takeover immediately preempts
+		// queued frames instead of delivering frames already buffered in bw.
+		displaced := false
+		if !client.leaseAware {
+			for bw.Buffered() < 32*1024 {
+				select {
+				case <-client.done:
+					return
+				case <-client.displaced:
+					displaced = true
+				default:
+				}
+				if displaced {
+					break
+				}
+				select {
+				case <-client.done:
+					return
+				case <-client.displaced:
+					displaced = true
+				case next := <-client.send:
+					if err := writeAcpWireFrame(bw, next); err != nil {
+						b.detachClient(client.id)
+						return
+					}
+					continue
+				default:
+				}
+				break
+			}
+		}
+		if err := bw.Flush(); err != nil {
+			b.detachClient(client.id)
+			return
+		}
+		if displaced {
+			writeLeaseNotice(client)
 			return
 		}
 	}
@@ -2508,7 +2601,7 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 // writeClientReplay writes the attach's primed messages and the retained
 // replay snapshot, releasing the snapshot's hold on the event array when done.
 // It reports false once the client is cancelled or its connection failed.
-func (b *acpBridge) writeClientReplay(client *acpBridgeClient) bool {
+func (b *acpBridge) writeClientReplay(client *acpBridgeClient, bw *bufio.Writer) bool {
 	replay := client.replay
 	client.replay = nil
 	if replay != nil {
@@ -2518,7 +2611,6 @@ func (b *acpBridge) writeClientReplay(client *acpBridgeClient) bool {
 			b.mu.Unlock()
 		}()
 	}
-	bw := bufio.NewWriterSize(client.conn, 32*1024)
 	write := func(message acpWireMessage) bool {
 		select {
 		case <-client.done:

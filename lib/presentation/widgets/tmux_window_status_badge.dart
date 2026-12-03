@@ -97,8 +97,8 @@ class _TmuxWindowStatusBadgeState extends State<TmuxWindowStatusBadge> {
   Timer? _idleRefreshTimer;
 
   @override
-  void initState() {
-    super.initState();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
     _updateIdleRefreshTimer();
   }
 
@@ -116,12 +116,13 @@ class _TmuxWindowStatusBadgeState extends State<TmuxWindowStatusBadge> {
   }
 
   void _updateIdleRefreshTimer() {
-    _idleRefreshTimer?.cancel();
-    if (!widget.window.needsLocalIdleRefresh) {
+    final tickersEnabled = TickerMode.valuesOf(context).enabled;
+    if (!widget.window.needsLocalIdleRefresh || !tickersEnabled) {
+      _idleRefreshTimer?.cancel();
       _idleRefreshTimer = null;
       return;
     }
-    _idleRefreshTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+    _idleRefreshTimer ??= Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       if (!widget.window.needsLocalIdleRefresh) {
         _idleRefreshTimer?.cancel();

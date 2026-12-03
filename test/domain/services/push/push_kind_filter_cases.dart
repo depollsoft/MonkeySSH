@@ -9,7 +9,6 @@ import 'package:monkeyssh/domain/services/host_notification_prefs_reader.dart';
 import 'package:monkeyssh/domain/services/push/push_event.dart';
 
 import '../../../helpers/mocks.dart';
-import '../../../helpers/terminal_session_fixture.dart';
 
 /// Registers tests from push_kind_filter_test.dart.
 void registerDomainServicesPushPushKindFilterTests() {
@@ -82,13 +81,13 @@ void registerDomainServicesPushPushKindFilterTests() {
       );
       addTearDown(container.dispose);
       final read = container.read(hostNotificationPrefsReaderProvider);
-      when(() => hosts.getById(1)).thenAnswer(
-        (_) async =>
-            buildSelectionTestHost(id: 1).copyWith(notifyAgentFinished: false),
+      when(() => hosts.getNotificationPrefs(1)).thenAnswer(
+        (_) async => const HostNotificationPrefs(agentFinished: false),
       );
       expect((await read(1)).agentFinished, isFalse);
 
-      when(() => hosts.getById(any())).thenThrow(StateError('database'));
+      when(() => hosts.getNotificationPrefs(any()))
+          .thenThrow(StateError('database'));
       expect((await read(1)).agentFinished, isFalse);
       // A host never read before still shows, rather than hiding an approval.
       expect((await read(2)).agentFinished, isTrue);

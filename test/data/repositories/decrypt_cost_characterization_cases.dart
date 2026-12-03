@@ -4,12 +4,15 @@ import 'dart:async';
 
 import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
+import 'package:monkeyssh/domain/models/host_notifications.dart';
+import 'package:monkeyssh/domain/services/host_notification_prefs_reader.dart';
 
 /// Inserts [count] SSH keys with encrypted private key + passphrase.
 Future<void> _insertKeysWithSecrets(KeyRepository repo, int count) async {
@@ -29,8 +32,8 @@ Future<void> _insertKeysWithSecrets(KeyRepository repo, int count) async {
 class _PausedEncryptionService extends SecretEncryptionService {
   _PausedEncryptionService() : super.forTesting();
 
-  final started = Completer<void>();
-  final resume = Completer<void>();
+  Completer<void> started = Completer<void>();
+  Completer<void> resume = Completer<void>();
   int validationCount = 0;
   int decryptCount = 0;
 
@@ -42,14 +45,31 @@ class _PausedEncryptionService extends SecretEncryptionService {
 
   bool pauseDecrypt = false;
   bool pauseEncrypt = false;
+  bool failNextDecrypt = false;
+
+  void resetPause() {
+    started = Completer<void>();
+    resume = Completer<void>();
+  }
 
   @override
   Future<String?> decryptNullable(String? value) async {
     decryptCount++;
+    final shouldFail = failNextDecrypt;
+    if (shouldFail) {
+      failNextDecrypt = false;
+    }
     if (pauseDecrypt) {
       pauseDecrypt = false;
-      started.complete();
-      await resume.future;
+      final currentStarted = started;
+      final currentResume = resume;
+      if (!currentStarted.isCompleted) {
+        currentStarted.complete();
+      }
+      await currentResume.future;
+    }
+    if (shouldFail) {
+      throw StateError('transient decrypt failure');
     }
     return super.decryptNullable(value);
   }
@@ -58,8 +78,12 @@ class _PausedEncryptionService extends SecretEncryptionService {
   Future<String?> encryptNullable(String? value) async {
     if (pauseEncrypt) {
       pauseEncrypt = false;
-      started.complete();
-      await resume.future;
+      final currentStarted = started;
+      final currentResume = resume;
+      if (!currentStarted.isCompleted) {
+        currentStarted.complete();
+      }
+      await currentResume.future;
     }
     return super.encryptNullable(value);
   }
@@ -430,6 +454,197 @@ void registerDataRepositoriesDecryptCostCharacterizationTests() {
           final keys = await repo.getAll();
           expect(keys.first.passphrase, isNull);
         }
+      });
+    });
+
+    group('In-flight coalescing & non-secret host queries', () {
+      test(
+        'concurrent reads of the same encrypted host coalesce into one decrypt',
+        () async {
+          final db = AppDatabase.forTesting(NativeDatabase.memory());
+          addTearDown(db.close);
+          final encryption = _PausedEncryptionService();
+          final repo = HostRepository(db, encryption);
+          final id = await repo.insert(
+            HostsCompanion.insert(
+              label: 'Host',
+              hostname: 'example.com',
+              username: 'user',
+              password: const Value('top-secret'),
+            ),
+          );
+
+          encryption
+            ..decryptCount = 0
+            ..pauseDecrypt = true;
+          final read1 = repo.getById(id);
+          await encryption.started.future;
+          final read2 = repo.getById(id);
+          final read3 = repo.getAll();
+          await pumpEventQueue();
+          encryption.resume.complete();
+
+          final results = await Future.wait([read1, read2]);
+          final all = await read3;
+          expect(results[0]!.password, 'top-secret');
+          expect(results[1]!.password, 'top-secret');
+          expect(all.single.password, 'top-secret');
+          expect(encryption.decryptCount, 1);
+        },
+      );
+
+      test('failing in-flight decrypt cleans up so a subsequent read retries and succeeds', () async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final encryption = _PausedEncryptionService();
+        final repo = HostRepository(db, encryption);
+        final id = await repo.insert(
+          HostsCompanion.insert(
+            label: 'Host',
+            hostname: 'example.com',
+            username: 'user',
+            password: const Value('top-secret'),
+          ),
+        );
+
+        encryption
+          ..decryptCount = 0
+          ..pauseDecrypt = true
+          ..failNextDecrypt = true;
+        final read1 = repo.getById(id);
+        await encryption.started.future;
+        final read2 = repo.getById(id);
+        final read1Expectation = expectLater(read1, throwsA(isA<StateError>()));
+        final read2Expectation = expectLater(read2, throwsA(isA<StateError>()));
+        await pumpEventQueue();
+        encryption.resume.complete();
+        await Future.wait([read1Expectation, read2Expectation]);
+
+        expect(encryption.decryptCount, 1);
+        expect(repo.debugDecryptionCacheSize, 0);
+
+        // Next read retries cleanly instead of sticking on the failed future.
+        final retried = await repo.getById(id);
+        expect(retried!.password, 'top-secret');
+        expect(encryption.decryptCount, 2);
+        expect(repo.debugDecryptionCacheSize, 1);
+      });
+
+      test('clear during an in-flight decrypt does not populate cache or clobber a newer concurrent read', () async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final encryption = _PausedEncryptionService();
+        final repo = HostRepository(db, encryption);
+        final id = await repo.insert(
+          HostsCompanion.insert(
+            label: 'Host',
+            hostname: 'example.com',
+            username: 'user',
+            password: const Value('top-secret'),
+          ),
+        );
+
+        // Start first decrypt and pause it.
+        encryption
+          ..decryptCount = 0
+          ..pauseDecrypt = true;
+        final firstResume = encryption.resume;
+        final staleRead = repo.getById(id);
+        await encryption.started.future;
+
+        // Clear cache while first decrypt is in flight, then start a second
+        // generation of concurrent reads paused on a fresh completer.
+        repo.clearDecryptionCache();
+        encryption
+          ..resetPause()
+          ..pauseDecrypt = true;
+        final secondResume = encryption.resume;
+        final freshRead1 = repo.getById(id);
+        await encryption.started.future;
+        final freshRead2 = repo.getById(id);
+        await pumpEventQueue();
+
+        // Complete the stale decrypt first: it must not populate the cache
+        // or remove the newer generation's in-flight entry.
+        firstResume.complete();
+        expect((await staleRead)!.password, 'top-secret');
+        expect(repo.debugDecryptionCacheSize, 0);
+
+        // Another read still coalesces onto the newer in-flight decrypt.
+        final freshRead3 = repo.getById(id);
+        await pumpEventQueue();
+        secondResume.complete();
+        final results = await Future.wait([freshRead1, freshRead2, freshRead3]);
+        for (final host in results) {
+          expect(host!.password, 'top-secret');
+        }
+        expect(encryption.decryptCount, 2);
+        expect(repo.debugDecryptionCacheSize, 1);
+      });
+
+      test('non-secret host metadata, push, and notification prefs queries never decrypt passwords', () async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final encryption = _PausedEncryptionService();
+        final repo = HostRepository(db, encryption);
+        final id = await repo.insert(
+          HostsCompanion.insert(
+            label: 'Prod',
+            hostname: 'prod.example.com',
+            username: 'ops',
+            password: const Value('super-secret'),
+            tmuxSessionName: const Value('work'),
+            notifyAgentFinished: const Value(false),
+          ),
+        );
+
+        encryption.decryptCount = 0;
+        expect(await repo.getHostIds(), [id]);
+        expect(await repo.getHostLabels(), {id: 'Prod'});
+        final settings = await repo.getHostNotificationSettings();
+        expect(settings[id]?.sessionName, 'work');
+        expect(settings[id]?.prefs.agentFinished, isFalse);
+        expect((await repo.getNotificationPrefs(id))?.agentFinished, isFalse);
+        final metadata = await repo.watchHostMetadata().first;
+        expect(metadata.single.label, 'Prod');
+        expect(metadata.single.password, isNull);
+        await repo.watchHostChanges().first;
+
+        final container = ProviderContainer(
+          overrides: [hostRepositoryProvider.overrideWithValue(repo)],
+        );
+        addTearDown(container.dispose);
+
+        final emitted = <HostNotificationPrefs>[];
+        final sub = container.listen(hostNotificationPrefsProvider(id), (
+          _,
+          next,
+        ) {
+          if (next.asData case final data?) {
+            emitted.add(data.value);
+          }
+        });
+        final initialPrefs = await container.read(
+          hostNotificationPrefsProvider(id).future,
+        );
+        expect(initialPrefs.agentFinished, isFalse);
+
+        // Unrelated host write does not emit duplicate notification prefs.
+        final countBefore = emitted.length;
+        await repo.updateLastConnected(id);
+        await pumpEventQueue();
+        expect(emitted.length, countBefore);
+
+        // Notification pref change emits the updated value.
+        await repo.updateFields(
+          id,
+          const HostsCompanion(notifyAgentFinished: Value(true)),
+        );
+        await pumpEventQueue();
+        expect(emitted.last.agentFinished, isTrue);
+
+        sub.close();
+        expect(encryption.decryptCount, 0);
       });
     });
   });

@@ -341,7 +341,10 @@ class Settings extends Table {
 )
 class AppDatabase extends _$AppDatabase {
   /// Creates a new database instance.
-  AppDatabase() : this.withDatabaseFile(resolveDatabaseFile());
+  AppDatabase()
+    : this.withDatabaseFile(
+        resolveDatabaseFile(applyFilePolicyOnExisting: false),
+      );
 
   /// Creates a new database instance backed by [databaseFileFuture].
   AppDatabase.withDatabaseFile(
@@ -474,41 +477,59 @@ class AppDatabase extends _$AppDatabase {
         );
       }
 
-      // Fix any keys with "unknown" type or malformed public keys
-      // by re-extracting from the private key
-      final unknownKeys = await (select(
-        sshKeys,
-      )..where((k) => k.keyType.equals('unknown'))).get();
-      for (final key in unknownKeys) {
-        // If public key looks malformed (debug toString format), try to fix it
-        if (key.publicKey.startsWith('SSH') && key.privateKey.isNotEmpty) {
-          // We can't easily fix this without dartssh2 in the database layer
-          // Just detect type from the malformed string
-          var detectedType = 'unknown';
-          if (key.publicKey.contains('Ed25519')) {
-            detectedType = 'ssh-ed25519';
-          } else if (key.publicKey.contains('Rsa')) {
-            detectedType = 'ssh-rsa';
-          } else if (key.publicKey.contains('Ecdsa')) {
-            detectedType = 'ecdsa-sha2-nistp256';
-          }
-          if (detectedType != 'unknown') {
-            await (update(sshKeys)..where((k) => k.id.equals(key.id))).write(
-              SshKeysCompanion(keyType: Value(detectedType)),
-            );
-          }
-        } else {
-          // Try standard detection from public key prefix
-          final detectedType = _detectKeyTypeFromPublicKey(key.publicKey);
-          if (detectedType != 'unknown') {
-            await (update(sshKeys)..where((k) => k.id.equals(key.id))).write(
-              SshKeysCompanion(keyType: Value(detectedType)),
-            );
-          }
+      if (!details.wasCreated) {
+        final alreadyRepaired = await customSelect(
+          'SELECT 1 FROM settings WHERE key = ? LIMIT 1',
+          variables: [Variable.withString(_sshKeyTypesRepairedSetting)],
+        ).get();
+        if (alreadyRepaired.isEmpty) {
+          await _repairUnknownKeyTypes();
+          await into(settings).insertOnConflictUpdate(
+            SettingsCompanion.insert(
+              key: _sshKeyTypesRepairedSetting,
+              value: 'true',
+            ),
+          );
         }
       }
     },
   );
+
+  Future<void> _repairUnknownKeyTypes() async {
+    // Fix any keys with "unknown" type or malformed public keys
+    // by re-extracting from the public key metadata.
+    final unknownKeys = await (select(
+      sshKeys,
+    )..where((k) => k.keyType.equals('unknown'))).get();
+    for (final key in unknownKeys) {
+      // If public key looks malformed (debug toString format), try to fix it
+      if (key.publicKey.startsWith('SSH') && key.privateKey.isNotEmpty) {
+        // We can't easily fix this without dartssh2 in the database layer
+        // Just detect type from the malformed string
+        var detectedType = 'unknown';
+        if (key.publicKey.contains('Ed25519')) {
+          detectedType = 'ssh-ed25519';
+        } else if (key.publicKey.contains('Rsa')) {
+          detectedType = 'ssh-rsa';
+        } else if (key.publicKey.contains('Ecdsa')) {
+          detectedType = 'ecdsa-sha2-nistp256';
+        }
+        if (detectedType != 'unknown') {
+          await (update(sshKeys)..where((k) => k.id.equals(key.id))).write(
+            SshKeysCompanion(keyType: Value(detectedType)),
+          );
+        }
+      } else {
+        // Try standard detection from public key prefix
+        final detectedType = _detectKeyTypeFromPublicKey(key.publicKey);
+        if (detectedType != 'unknown') {
+          await (update(sshKeys)..where((k) => k.id.equals(key.id))).write(
+            SshKeysCompanion(keyType: Value(detectedType)),
+          );
+        }
+      }
+    }
+  }
 
   /// Moves the per-host push opt-outs that Settings kept under
   /// `push_notifications_disabled_hosts` onto each host's `push_when_closed`.
@@ -584,6 +605,8 @@ class AppDatabase extends _$AppDatabase {
 
 const _databaseFileName = 'flutty.db';
 const _migrationMarkerSuffix = '.legacy-migration-incomplete';
+const _legacyCleanupDoneSuffix = '.legacy-cleanup-done';
+const _sshKeyTypesRepairedSetting = 'ssh_key_types_repaired_v1';
 const _databaseCompanionSuffixes = ['-journal', '-wal', '-shm'];
 const _appleDatabaseFileProtectionChannel = MethodChannel(
   'xyz.depollsoft.monkeyssh/apple_file_protection',
@@ -601,10 +624,15 @@ Future<void> _noOpAppleDatabaseFilePolicy(
 ) async {}
 
 /// Resolves the database file path and migrates legacy storage if needed.
+///
+/// When [applyFilePolicyOnExisting] is `false`, skips the pre-open policy call
+/// for an already-migrated database file because [AppDatabase]'s `beforeOpen`
+/// applies the policy to the directory, database file, and WAL companions.
 Future<File> resolveDatabaseFile({
   Future<Directory> Function()? getSupportDirectory,
   Future<Directory> Function()? getDocumentsDirectory,
   AppleDatabaseFilePolicyApplier? applyFilePolicy,
+  bool applyFilePolicyOnExisting = true,
 }) async {
   final supportDirectoryProvider =
       getSupportDirectory ?? getApplicationSupportDirectory;
@@ -618,29 +646,51 @@ Future<File> resolveDatabaseFile({
   final migrationMarker = File(
     p.join(supportDirectory.path, '$_databaseFileName$_migrationMarkerSuffix'),
   );
-  final documentsDirectory = await documentsDirectoryProvider();
-  final legacyFile = File(p.join(documentsDirectory.path, _databaseFileName));
+  final legacyCleanupDoneMarker = File(
+    p.join(
+      supportDirectory.path,
+      '$_databaseFileName$_legacyCleanupDoneSuffix',
+    ),
+  );
 
   if (supportFile.existsSync()) {
     if (migrationMarker.existsSync()) {
+      final documentsDirectory = await documentsDirectoryProvider();
+      final legacyFile = File(
+        p.join(documentsDirectory.path, _databaseFileName),
+      );
       if (legacyFile.existsSync()) {
         await _moveFileWithFallback(legacyFile, supportFile);
       }
       await _moveLegacyCompanionFiles(legacyFile, supportFile);
       await migrationMarker.delete();
-    } else {
-      await _deleteLegacyCompanionFiles(legacyFile);
+      await legacyCleanupDoneMarker.writeAsString('done');
+      await filePolicyApplier(supportDirectory, supportFile);
+      return supportFile;
     }
-    await filePolicyApplier(supportDirectory, supportFile);
+    if (!legacyCleanupDoneMarker.existsSync()) {
+      final documentsDirectory = await documentsDirectoryProvider();
+      final legacyFile = File(
+        p.join(documentsDirectory.path, _databaseFileName),
+      );
+      await _deleteLegacyCompanionFiles(legacyFile);
+      await legacyCleanupDoneMarker.writeAsString('done');
+    }
+    if (applyFilePolicyOnExisting) {
+      await filePolicyApplier(supportDirectory, supportFile);
+    }
     return supportFile;
   }
 
+  final documentsDirectory = await documentsDirectoryProvider();
+  final legacyFile = File(p.join(documentsDirectory.path, _databaseFileName));
   if (legacyFile.existsSync()) {
     await migrationMarker.writeAsString('pending');
     await _moveFileWithFallback(legacyFile, supportFile);
     await _moveLegacyCompanionFiles(legacyFile, supportFile);
     await migrationMarker.delete();
   }
+  await legacyCleanupDoneMarker.writeAsString('done');
 
   await filePolicyApplier(supportDirectory, supportFile);
   return supportFile;

@@ -54,7 +54,7 @@ func (p *unixPty) ResizePixels(cols int, rows int, widthPx int, heightPx int) er
 	if p.closed {
 		return os.ErrClosed
 	}
-	return pty.Setsize(p.file, ptyWinsize(cols, rows, widthPx, heightPx))
+	return setUnixPtySize(p.file, cols, rows, widthPx, heightPx)
 }
 
 // ptyWinsize builds a winsize with a pixel size, or none when either pixel
@@ -67,14 +67,75 @@ func ptyWinsize(cols int, rows int, widthPx int, heightPx int) *pty.Winsize {
 	return size
 }
 
+// setUnixPtySize applies TIOCSWINSZ through SyscallConn so the PTY master
+// stays registered with Go's non-blocking netpoller instead of falling back to
+// blocking mode via os.File.Fd.
+func setUnixPtySize(file *os.File, cols int, rows int, widthPx int, heightPx int) error {
+	size := ptyWinsize(cols, rows, widthPx, heightPx)
+	ws := &unix.Winsize{
+		Row:    size.Rows,
+		Col:    size.Cols,
+		Xpixel: size.X,
+		Ypixel: size.Y,
+	}
+	rawConn, err := file.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var ioctlErr error
+	if err := rawConn.Control(func(fd uintptr) {
+		ioctlErr = unix.IoctlSetWinsize(int(fd), unix.TIOCSWINSZ, ws)
+	}); err != nil {
+		return err
+	}
+	return ioctlErr
+}
+
+// openPollablePty re-wraps ptmx in a non-blocking, netpoller-registered *os.File
+// when the kernel supports polling PTY masters. creack/pty.Open invokes Fd()
+// during ptsname/unlockpt, which forces blocking mode; a pollable master lets
+// Close() interrupt a blocked Read() immediately and avoids pinning an OS
+// thread per open window.
+func openPollablePty(ptmx *os.File) *os.File {
+	ptmxFD := ptmx.Fd()
+	dupFD, err := unix.FcntlInt(ptmxFD, unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return ptmx
+	}
+	if err := unix.SetNonblock(dupFD, true); err != nil {
+		_ = unix.Close(dupFD)
+		return ptmx
+	}
+	pollable := os.NewFile(uintptr(dupFD), ptmx.Name())
+	if pollable == nil {
+		_ = unix.SetNonblock(dupFD, false)
+		_ = unix.Close(dupFD)
+		return ptmx
+	}
+	if err := pollable.SetReadDeadline(time.Time{}); err != nil {
+		_ = unix.SetNonblock(int(ptmxFD), false)
+		_ = pollable.Close()
+		return ptmx
+	}
+	_ = ptmx.Close()
+	return pollable
+}
+
 func (p *unixPty) foregroundProcessGroup() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
 		return 0
 	}
-	pgrp, err := unix.IoctlGetInt(int(p.file.Fd()), unix.TIOCGPGRP)
-	if err != nil || pgrp <= 0 {
+	rawConn, err := p.file.SyscallConn()
+	if err != nil {
+		return 0
+	}
+	var pgrp int
+	var ioctlErr error
+	if err := rawConn.Control(func(fd uintptr) {
+		pgrp, ioctlErr = unix.IoctlGetInt(int(fd), unix.TIOCGPGRP)
+	}); err != nil || ioctlErr != nil || pgrp <= 0 {
 		return 0
 	}
 	return pgrp
@@ -146,7 +207,8 @@ func startWindowSized(
 		return nil, nil, err
 	}
 	defer tty.Close()
-	if err := pty.Setsize(ptmx, ptyWinsize(cols, rows, widthPx, heightPx)); err != nil {
+	ptmx = openPollablePty(ptmx)
+	if err := setUnixPtySize(ptmx, cols, rows, widthPx, heightPx); err != nil {
 		_ = ptmx.Close()
 		return nil, nil, err
 	}

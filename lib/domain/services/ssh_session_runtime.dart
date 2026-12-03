@@ -34,8 +34,7 @@ class _SshSessionRuntime {
   // Bytes of an unfinished synchronized-output transaction (DEC 2026 from the
   // application, MonkeyMux's private 9002 around server redraws) withheld from
   // the parser until the end marker arrives. See _processTerminalParseSlice.
-  String _synchronizedOutputHold = '';
-  SynchronizedOutputScanState? _synchronizedOutputResume;
+  final _synchronizedOutputHold = SynchronizedOutputHoldBuffer();
   Timer? _synchronizedOutputWatchdog;
   bool _terminalParsingPaused = false;
   // Whether output was dropped since parsing was paused; reported on resume.
@@ -461,9 +460,14 @@ if(!$__flResolved){$__flResolved='cmd'}
 
   Future<SSHSession> _openWindowsCapabilityShell(SSHPtyConfig ptyConfig) async {
     try {
-      final shell = await _session.client.shell(
-        pty: ptyConfig,
-        environment: _terminalCapabilityEnvironment,
+      // Keep this probe unpipelined so OpenSSH refusing `AcceptEnv` still
+      // throws SSHChannelRequestError and falls back to the shell-prefixed path.
+      final shell = await SSHClient.withoutChannelRequestPipelining(
+        _session.client,
+        () => _session.client.shell(
+          pty: ptyConfig,
+          environment: _terminalCapabilityEnvironment,
+        ),
       );
       DiagnosticsLogService.instance.info(
         'ssh.shell',
@@ -1508,11 +1512,11 @@ if(!$__flResolved){$__flResolved='cmd'}
   }) {
     _synchronizedOutputWatchdog?.cancel();
     _synchronizedOutputWatchdog = null;
-    final held = _synchronizedOutputHold;
-    if (held.isEmpty && !terminal.isMonkeyMuxSynchronizedOutputOpen) {
+    if (_synchronizedOutputHold.isEmpty &&
+        !terminal.isMonkeyMuxSynchronizedOutputOpen) {
       return;
     }
-    _synchronizedOutputHold = '';
+    final held = _synchronizedOutputHold.takeAll();
     if (held.isNotEmpty) {
       _applyTerminalParseSlice(terminal, held);
     }
@@ -1536,7 +1540,7 @@ if(!$__flResolved){$__flResolved='cmd'}
   void _discardSynchronizedOutputHold() {
     _synchronizedOutputWatchdog?.cancel();
     _synchronizedOutputWatchdog = null;
-    _synchronizedOutputHold = '';
+    _synchronizedOutputHold.clear();
   }
 
   String _takeTerminalParseSlice() {
@@ -1573,18 +1577,11 @@ if(!$__flResolved){$__flResolved='cmd'}
   ///
   /// Returns whether any bytes reached the parser.
   bool _processTerminalParseSlice(Terminal terminal, String slice) {
-    final hold = _synchronizedOutputHold;
-    _synchronizedOutputHold = '';
-    final split = splitSynchronizedOutputHold(
-      hold.isEmpty ? slice : hold + slice,
-      resume: hold.isEmpty ? null : _synchronizedOutputResume,
-    );
-    _synchronizedOutputHold = split.hold;
-    _synchronizedOutputResume = split.resume;
-    if (split.apply.isEmpty) {
+    final apply = _synchronizedOutputHold.add(slice);
+    if (apply.isEmpty) {
       return false;
     }
-    _applyTerminalParseSlice(terminal, split.apply);
+    _applyTerminalParseSlice(terminal, apply);
     return true;
   }
 
@@ -1733,8 +1730,7 @@ if(!$__flResolved){$__flResolved='cmd'}
     _terminalParseOffset = 0;
     _synchronizedOutputWatchdog?.cancel();
     _synchronizedOutputWatchdog = null;
-    final held = _synchronizedOutputHold;
-    _synchronizedOutputHold = '';
+    final held = _synchronizedOutputHold.takeAll();
     if (held.isNotEmpty) {
       _applyTerminalParseSlice(terminal, held);
       terminal.endSynchronizedOutput();

@@ -44,7 +44,7 @@ Future<String?> showFontPickerDialog({
       title: Text(title),
       content: SizedBox(
         width: double.maxFinite,
-        height: MediaQuery.of(context).size.height * 0.6,
+        height: MediaQuery.sizeOf(context).height * 0.6,
         child: Column(
           children: [
             // Current selection preview

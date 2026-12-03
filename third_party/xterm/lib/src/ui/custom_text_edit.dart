@@ -202,6 +202,7 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
         );
 
   late var _currentEditingState = _initEditingState.copyWith();
+  bool _wasComposing = false;
 
   @override
   TextEditingValue? get currentTextEditingValue {
@@ -221,11 +222,15 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
     if (!_currentEditingState.composing.isCollapsed) {
       final text = _currentEditingState.text;
       final composingText = _currentEditingState.composing.textInside(text);
+      _wasComposing = true;
       widget.onComposing(composingText);
       return;
     }
 
-    widget.onComposing(null);
+    if (_wasComposing) {
+      _wasComposing = false;
+      widget.onComposing(null);
+    }
 
     if (_currentEditingState.text.length < _initEditingState.text.length) {
       widget.onDelete();

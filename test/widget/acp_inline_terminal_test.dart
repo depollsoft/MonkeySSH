@@ -1,0 +1,574 @@
+// ignore_for_file: public_member_api_docs
+
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/domain/models/acp_attachment.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_protocol.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart' as domain;
+import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
+import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
+import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
+import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
+import 'package:monkeyssh/presentation/controllers/acp_inline_terminal_controller.dart';
+import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
+import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
+import 'package:monkeyssh/presentation/widgets/acp_inline_terminal.dart';
+import 'package:monkeyssh/presentation/widgets/keyboard_toolbar.dart';
+import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
+import 'package:xterm/xterm.dart';
+
+import '../helpers/mocks.dart';
+import '../helpers/tooltip_finder.dart';
+import '../support/fake_acp_session_manager.dart';
+
+class _FakeConnector extends Fake implements AcpBridgeConnector {}
+
+class _FakeRecent extends Fake implements AcpRecentSessionsService {}
+
+class _RecordingManager extends AcpSessionManager {
+  _RecordingManager()
+    : super(
+        connector: _FakeConnector(),
+        recentSessions: _FakeRecent(),
+        isProUnlocked: () => true,
+      );
+
+  int promptCount = 0;
+
+  @override
+  Future<AcpPromptResult> prompt(
+    AcpSessionKey key,
+    List<AcpContentBlock> content,
+  ) async {
+    promptCount++;
+    return const AcpPromptResult(stopReason: AcpStopReason.endTurn);
+  }
+}
+
+final class _FakeInlineProcess implements AcpInlineTerminalProcess {
+  final outputController = StreamController<List<int>>.broadcast();
+  final exit = Completer<int?>();
+  final written = <List<int>>[];
+  final resizes = <(int, int)>[];
+  bool stopped = false;
+  bool closed = false;
+
+  @override
+  Stream<List<int>> get output => outputController.stream;
+
+  @override
+  Future<int?> get exitStatus => exit.future;
+
+  @override
+  void write(List<int> bytes) => written.add(bytes);
+
+  @override
+  void resize(int columns, int rows) => resizes.add((columns, rows));
+
+  @override
+  void stop() {
+    stopped = true;
+    close();
+  }
+
+  @override
+  void close() {
+    closed = true;
+    if (!exit.isCompleted) exit.complete(null);
+  }
+
+  void emit(String text) => outputController.add(utf8.encode(text));
+
+  String get writtenText =>
+      utf8.decode(written.expand((chunk) => chunk).toList());
+}
+
+AcpSessionKey _key() => AcpSessionKey.of(
+  hostId: 1,
+  providerId: 'copilot',
+  bridgeId: 'bridge',
+  acpSessionId: 'session',
+);
+
+AcpSessionState _session({
+  AcpPromptStatus promptStatus = AcpPromptStatus.idle,
+}) {
+  final now = DateTime(2026);
+  return AcpSessionState(
+    key: _key(),
+    providerLabel: 'Copilot',
+    cwd: '/repo',
+    status: AcpConnectionStatus.ready,
+    createdAt: now,
+    lastActivityAt: now,
+    promptStatus: promptStatus,
+  );
+}
+
+void main() {
+  group('composer leading ! shell mode', () {
+    testWidgets(
+      'subtly shifts composer UI while leading ! is present and runs directly',
+      (tester) async {
+        final manager = _RecordingManager();
+        final ranCommands = <String>[];
+        final controller = AcpComposerController(
+          manager: manager,
+          sessionKey: _key(),
+          initialSession: _session(),
+          onShellCommand: (command) {
+            ranCommands.add(command);
+            return true;
+          },
+        );
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: FluttyTheme.dark,
+            home: Scaffold(
+              body: Column(
+                children: [
+                  const Expanded(child: SizedBox.expand()),
+                  AcpComposer(
+                    controller: controller,
+                    collapsesWhenUnfocused: false,
+                    controls: const Text('Model picker'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+
+        final surfaceFinder = find.byKey(
+          const ValueKey('acp-composer-surface'),
+        );
+        final normalSurface = tester.widget<DecoratedBox>(surfaceFinder);
+        final normalColor = (normalSurface.decoration as BoxDecoration).color;
+        expect(
+          find.byKey(const ValueKey('acp-shell-mode-indicator')),
+          findsNothing,
+        );
+        expect(find.text('Model picker'), findsOneWidget);
+
+        // Typing `!` alone enters shell mode with a subtle visual shift and
+        // disables Run until a command follows.
+        await tester.enterText(find.byType(TextField), '!');
+        await tester.pump();
+        expect(controller.isShellCommandMode, isTrue);
+        expect(controller.canSend, isFalse);
+        expect(
+          find.byKey(const ValueKey('acp-shell-mode-indicator')),
+          findsOneWidget,
+        );
+        expect(find.text('Terminal'), findsOneWidget);
+        expect(findTooltip('Run command'), findsOneWidget);
+
+        final shellSurface = tester.widget<DecoratedBox>(surfaceFinder);
+        final shellDecoration = shellSurface.decoration as BoxDecoration;
+        expect(shellDecoration.color, isNot(normalColor));
+
+        // Typing a command after `!` enables Run command.
+        await tester.enterText(find.byType(TextField), '!git status');
+        await tester.pump();
+        expect(controller.canSend, isTrue);
+        expect(controller.shellCommandText, 'git status');
+
+        // Staged attachments stay untouched when running a `!` command.
+        controller.addAttachment(
+          AcpAttachmentCandidate.memory(
+            name: 'note.txt',
+            bytes: Uint8List.fromList(utf8.encode('hello')),
+            mimeType: 'text/plain',
+          ),
+        );
+        await tester.pump();
+
+        await tester.tap(find.bySemanticsLabel('Run command'));
+        await tester.pump();
+
+        expect(ranCommands, ['git status']);
+        expect(manager.promptCount, 0);
+        expect(controller.text, isEmpty);
+        expect(controller.isShellCommandMode, isFalse);
+        expect(controller.attachments, hasLength(1));
+        expect(
+          find.byKey(const ValueKey('acp-shell-mode-indicator')),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'can run ! command while agent turn is streaming without cancelling turn',
+      (tester) async {
+        final manager = _RecordingManager();
+        final ranCommands = <String>[];
+        final controller = AcpComposerController(
+          manager: manager,
+          sessionKey: _key(),
+          initialSession: _session(promptStatus: AcpPromptStatus.streaming),
+          onShellCommand: (command) {
+            ranCommands.add(command);
+            return true;
+          },
+        );
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: FluttyTheme.dark,
+            home: Scaffold(
+              body: Column(
+                children: [
+                  const Expanded(child: SizedBox.expand()),
+                  AcpComposer(
+                    controller: controller,
+                    collapsesWhenUnfocused: false,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+
+        await tester.enterText(find.byType(TextField), '!ls');
+        await tester.pump();
+
+        expect(findTooltip('Stop active turn'), findsOneWidget);
+        expect(findTooltip('Run command'), findsOneWidget);
+
+        await tester.tap(find.bySemanticsLabel('Run command'));
+        await tester.pump();
+
+        expect(ranCommands, ['ls']);
+        expect(manager.promptCount, 0);
+      },
+    );
+
+    testWidgets(
+      'keeps large pasted ! scripts and suffixes inline instead of collapsing to attachments',
+      (tester) async {
+        final manager = _RecordingManager();
+        final ranCommands = <String>[];
+        final controller = AcpComposerController(
+          manager: manager,
+          sessionKey: _key(),
+          initialSession: _session(),
+          onShellCommand: (command) {
+            ranCommands.add(command);
+            return true;
+          },
+        );
+        final focusController = AcpComposerFocusController();
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: FluttyTheme.dark,
+            home: Scaffold(
+              body: Column(
+                children: [
+                  const Expanded(child: SizedBox.expand()),
+                  AcpComposer(
+                    controller: controller,
+                    focusController: focusController,
+                    collapsesWhenUnfocused: false,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+
+        final longScript =
+            '!${List<String>.generate(25, (i) => 'echo line $i').join('\n')}';
+
+        // Direct field paste of a 25-line `!` script stays inline.
+        await tester.enterText(find.byType(TextField), longScript);
+        await tester.pump();
+        expect(controller.attachments, isEmpty);
+        expect(controller.isShellCommandMode, isTrue);
+        expect(controller.text, longScript);
+
+        // Toolbar paste of a 25-line `!` script into an empty field stays inline.
+        controller.setText('');
+        await tester.pump();
+        focusController.pasteText(longScript);
+        await tester.pump();
+        expect(controller.attachments, isEmpty);
+        expect(controller.isShellCommandMode, isTrue);
+        expect(controller.text, longScript);
+
+        // Pasting a 25-line suffix onto an existing `!` draft stays inline.
+        controller.setText('!cat <<EOF\n');
+        await tester.pump();
+        final longSuffix = List<String>.generate(
+          25,
+          (i) => 'row $i',
+        ).join('\n');
+        focusController.pasteText(longSuffix);
+        await tester.pump();
+        expect(controller.attachments, isEmpty);
+        expect(controller.isShellCommandMode, isTrue);
+        expect(controller.text, '!cat <<EOF\n$longSuffix');
+      },
+    );
+  });
+
+  group('AcpInlineTerminalCard', () {
+    testWidgets('displays live output, focuses on tap, forwards keyboard & toolbar input, '
+        'and supports stop/restart/expand', (tester) async {
+      final processes = <_FakeInlineProcess>[];
+      final session = AcpInlineTerminalSession(
+        id: 'inline-term-1',
+        command: 'python3',
+        cwd: '/repo',
+        fallbackStartDelay: Duration.zero,
+        start:
+            ({required command, required columns, required rows, cwd}) async {
+              final proc = _FakeInlineProcess();
+              processes.add(proc);
+              return proc;
+            },
+      );
+      addTearDown(session.dispose);
+
+      final focusController = AcpComposerFocusController();
+      final toolbarController = KeyboardToolbarController();
+      focusController.keyboardToolbarController = toolbarController;
+      addTearDown(toolbarController.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: FluttyTheme.dark,
+          home: Scaffold(
+            body: AcpInlineTerminalCard(
+              entry: session.toTimelineEntry(),
+              session: session,
+              focusController: focusController,
+              keyboardToolbarController: toolbarController,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(processes, hasLength(1));
+      expect(find.byType(MonkeyTerminalView), findsOneWidget);
+      expect(find.text('Tap to type'), findsOneWidget);
+      expect(focusController.hasInlineTerminalFocus, isFalse);
+
+      // Emit output from remote PTY.
+      processes.first.emit('ready> ');
+      await tester.pump();
+      expect(session.plainTextSnapshot(), 'ready>');
+
+      // Give the miniature terminal focus by tapping inside it.
+      await tester.tap(find.byType(MonkeyTerminalView));
+      await tester.pump();
+
+      expect(
+        find.byKey(const ValueKey('acp-inline-terminal-focused-badge')),
+        findsOneWidget,
+      );
+      expect(focusController.hasInlineTerminalFocus, isTrue);
+      expect(focusController.hasFocus, isTrue);
+
+      // Typing via hardware key events goes directly to the PTY process.
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyH);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyI);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      expect(processes.first.writtenText, contains('hi'));
+
+      // Toolbar input, Alt+Enter (ESC CR), & Ctrl+C via focusController
+      // delegate to the focused inline terminal, and activeInlineTerminal
+      // exposes the focused terminal for embedded toolbar menus.
+      expect(focusController.activeInlineTerminal, same(session.terminal));
+      toolbarController.toggleAlt();
+      focusController.sendSpecialKey(TerminalKey.enter);
+      await tester.pump();
+      expect(processes.first.writtenText, contains('\x1b\r'));
+
+      toolbarController.toggleCtrl();
+      focusController.insertText('c');
+      await tester.pump();
+      expect(processes.first.writtenText, contains('\x03'));
+
+      // Header action buttons meet the 44x44 minimum touch target.
+      expect(tester.getSize(findTooltip('Stop command')), const Size(44, 44));
+
+      // Expand / compact height toggle works.
+      final animatedBefore = tester.widget<AnimatedContainer>(
+        find.byType(AnimatedContainer),
+      );
+      expect(
+        animatedBefore.constraints?.minHeight,
+        kAcpInlineTerminalCompactHeight,
+      );
+      await tester.tap(findTooltip('Expand terminal'));
+      await tester.pumpAndSettle();
+      final animatedAfter = tester.widget<AnimatedContainer>(
+        find.byType(AnimatedContainer),
+      );
+      expect(
+        animatedAfter.constraints?.minHeight,
+        kAcpInlineTerminalExpandedHeight,
+      );
+
+      // Stop ends the command and shows stopped badge + Run again.
+      await tester.tap(findTooltip('Stop command'));
+      await tester.pump();
+      expect(processes.first.stopped, isTrue);
+      expect(find.text('stopped'), findsOneWidget);
+      expect(findTooltip('Run again'), findsOneWidget);
+      expect(focusController.hasInlineTerminalFocus, isFalse);
+
+      // Run again spawns a new interactive process.
+      await tester.tap(findTooltip('Run again'));
+      await tester.pump();
+      expect(processes, hasLength(2));
+      expect(session.isInteractive, isTrue);
+
+      // Exiting with status 0 displays exit 0 badge.
+      processes[1].exit.complete(0);
+      await processes[1].outputController.close();
+      await tester.pump();
+      expect(find.text('exit 0'), findsOneWidget);
+    });
+  });
+
+  group('AgentChatScreen inline ! terminal end-to-end', () {
+    testWidgets(
+      'runs !command inline in the chat transcript and accepts interactive typing',
+      (tester) async {
+        final key = fakeAcpKey();
+        final now = DateTime(2026);
+        final initial = AcpSessionState(
+          key: key,
+          providerLabel: 'Copilot',
+          cwd: '/repo/app',
+          status: AcpConnectionStatus.ready,
+          createdAt: now,
+          lastActivityAt: now,
+          timeline: domain.AcpTimeline(
+            entries: [
+              domain.AcpMessageEntry(
+                role: domain.AcpMessageRole.agent,
+                order: 0,
+                content: const [AcpTextContent('Hello from agent')],
+              ),
+            ],
+          ),
+        );
+        final manager = FakeAcpSessionManager(sessions: [initial]);
+        addTearDown(manager.dispose);
+
+        final ssh = MockSshService();
+        final launchPrefs = MockHostCliLaunchPreferencesService();
+        when(() => ssh.getSessionsForHost(any())).thenReturn(const []);
+        when(() => launchPrefs.getPreferencesForHost(any()))
+            .thenAnswer((_) async => const HostCliLaunchPreferences());
+
+        final launches = <({String command, String? cwd})>[];
+        final processes = <_FakeInlineProcess>[];
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              acpSessionManagerProvider.overrideWithValue(manager),
+              sshServiceProvider.overrideWithValue(ssh),
+              hostCliLaunchPreferencesServiceProvider.overrideWithValue(
+                launchPrefs,
+              ),
+            ],
+            child: MaterialApp(
+              theme: FluttyTheme.dark,
+              home: AgentChatScreen(
+                hostId: key.hostId,
+                providerId: key.providerId,
+                bridgeId: key.bridgeId,
+                acpSessionId: key.acpSessionId,
+                attachmentActionsBuilder: (_, _) =>
+                    const AcpComposerAttachmentActions(),
+                inlineTerminalStarter:
+                    ({
+                      required command,
+                      required columns,
+                      required rows,
+                      cwd,
+                    }) async {
+                      launches.add((command: command, cwd: cwd));
+                      final proc = _FakeInlineProcess();
+                      processes.add(proc);
+                      return proc;
+                    },
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        // Type `!read name` in the composer.
+        final field = find.byKey(const ValueKey('acp-composer-field'));
+        await tester.tap(field);
+        await tester.pumpAndSettle();
+        await tester.enterText(field, '!read name');
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey('acp-shell-mode-indicator')),
+          findsOneWidget,
+        );
+
+        // Run the command directly.
+        await tester.tap(find.bySemanticsLabel('Run command'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 150));
+
+        expect(manager.sentPrompts, isEmpty);
+        expect(launches, [(command: 'read name', cwd: '/repo/app')]);
+        expect(processes, hasLength(1));
+        expect(find.byType(AcpInlineTerminalCard), findsOneWidget);
+        expect(find.byType(MonkeyTerminalView), findsOneWidget);
+
+        // Stream output, tap to focus, and type interactively.
+        processes.first.emit('Name? ');
+        await tester.pump();
+
+        await tester.tap(find.byType(MonkeyTerminalView));
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('acp-inline-terminal-focused-badge')),
+          findsOneWidget,
+        );
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+        expect(processes.first.writtenText, contains('a'));
+
+        processes.first.exit.complete(0);
+        await processes.first.outputController.close();
+        await tester.pump();
+        expect(find.text('exit 0'), findsOneWidget);
+      },
+    );
+  });
+}

@@ -11,6 +11,7 @@ import 'dart:ui';
 import 'package:flutter/foundation.dart'
     show
         TargetPlatform,
+        ValueListenable,
         defaultTargetPlatform,
         kIsWeb,
         listEquals,
@@ -30,6 +31,7 @@ import 'package:xterm/src/core/buffer/cell_offset.dart';
 import 'package:xterm/src/core/buffer/cell_flags.dart';
 import 'package:xterm/src/core/buffer/line.dart';
 import 'package:xterm/src/core/buffer/range.dart';
+import 'package:xterm/src/core/buffer/range_block.dart';
 import 'package:xterm/src/core/buffer/range_line.dart';
 import 'package:xterm/src/core/buffer/segment.dart';
 import 'package:xterm/src/core/cell.dart';
@@ -458,6 +460,11 @@ double resolveTerminalHorizontalFillScale({
 @visibleForTesting
 const terminalKeyboardResizeDebounceDuration = Duration(milliseconds: 180);
 
+/// Minimum interval between consecutive non-keyboard viewport resizes before
+/// coalescing continuous drag/resize updates onto a trailing timer.
+@visibleForTesting
+const terminalViewportResizeThrottleDuration = Duration(milliseconds: 100);
+
 const _terminalFocusInReport = '\x1b[I';
 const _terminalFocusOutReport = '\x1b[O';
 const _terminalFocusTransitionDelay = Duration(milliseconds: 50);
@@ -515,7 +522,8 @@ class MonkeyTerminalView extends StatefulWidget {
     this.touchScrollToTerminal = false,
     this.forceSgrTouchScroll = false,
     this.scrollResetGeneration = 0,
-    this.liveOutputAutoScroll = true,
+    bool liveOutputAutoScroll = true,
+    this.liveOutputAutoScrollListenable,
     this.useSystemSelection = false,
     this.systemSelectionContextMenuBuilder,
     this.onSystemSelectionChanged,
@@ -523,10 +531,13 @@ class MonkeyTerminalView extends StatefulWidget {
     this.onPasteText,
     this.onUserInput,
     this.onPromptCursorMove,
-    this.inlineUnderlines = const <TerminalTextUnderline>[],
+    List<TerminalTextUnderline> inlineUnderlines =
+        const <TerminalTextUnderline>[],
+    this.inlineUnderlinesListenable,
     this.searchHits,
     this.bottomScrollClearance = 0,
-  });
+  }) : _liveOutputAutoScroll = liveOutputAutoScroll,
+       _inlineUnderlines = inlineUnderlines;
 
   /// The underlying terminal that this widget renders.
   final Terminal terminal;
@@ -643,7 +654,17 @@ class MonkeyTerminalView extends StatefulWidget {
 
   /// If true, the terminal keeps the viewport pinned to the newest output while
   /// it is already scrolled to the bottom.
-  final bool liveOutputAutoScroll;
+  ///
+  /// When [liveOutputAutoScrollListenable] is provided, returns its current
+  /// value so callers inspecting this property always see the active state.
+  bool get liveOutputAutoScroll =>
+      liveOutputAutoScrollListenable?.value ?? _liveOutputAutoScroll;
+  final bool _liveOutputAutoScroll;
+
+  /// Optional listenable source for [liveOutputAutoScroll]. When provided,
+  /// touch pause/resume updates the render object directly without rebuilding
+  /// the terminal screen.
+  final ValueListenable<bool>? liveOutputAutoScrollListenable;
 
   /// True when Flutter's [SelectableRegion] should own terminal selection
   /// gestures and handles.
@@ -656,7 +677,10 @@ class MonkeyTerminalView extends StatefulWidget {
   final ValueChanged<SelectedContent?>? onSystemSelectionChanged;
 
   /// Called before inserted text is sent to the terminal.
-  final Future<bool> Function(String text)? onInsertText;
+  ///
+  /// Returning a synchronous [bool] avoids an async microtask hop on the hot
+  /// single-character typing path.
+  final FutureOr<bool> Function(String text)? onInsertText;
 
   /// Called to handle paste shortcuts before xterm pastes clipboard text.
   final Future<void> Function()? onPasteText;
@@ -670,7 +694,18 @@ class MonkeyTerminalView extends StatefulWidget {
   final VoidCallback? onPromptCursorMove;
 
   /// Cell ranges that should be painted with inline text underlines.
-  final List<TerminalTextUnderline> inlineUnderlines;
+  ///
+  /// When [inlineUnderlinesListenable] is provided, returns its current value
+  /// so callers inspecting this property always see the active underlines.
+  List<TerminalTextUnderline> get inlineUnderlines =>
+      inlineUnderlinesListenable?.value ?? _inlineUnderlines;
+  final List<TerminalTextUnderline> _inlineUnderlines;
+
+  /// Optional listenable source of inline underlines. When provided, updates
+  /// trigger a render-object repaint directly without rebuilding the widget
+  /// subtree.
+  final ValueListenable<List<TerminalTextUnderline>>?
+  inlineUnderlinesListenable;
 
   /// Search hits to highlight, if a search is open.
   final TerminalSearchHitSource? searchHits;
@@ -739,6 +774,7 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
   bool? _lastLoggedGraphicsAnimationActive;
   int _graphicsAnimationFrameLogAtMs = 0;
   int _lastTerminalViewWidth = 0;
+  int _lastTerminalBufferRevision = -1;
   Timer? _pendingFocusInReportTimer;
 
   late TerminalController _controller;
@@ -797,6 +833,7 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
     _scrollController = widget.scrollController ?? ScrollController();
     _scrollController.addListener(_handleViewportScrolled);
     _lastTerminalViewWidth = widget.terminal.viewWidth;
+    _lastTerminalBufferRevision = widget.terminal.bufferRevision;
     _touchScrollIsAltBuffer = widget.terminal.isUsingAltBuffer;
     _touchScrollMouseMode = widget.terminal.mouseMode;
     _touchScrollMouseReportMode = widget.terminal.mouseReportMode;
@@ -865,6 +902,7 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
       oldWidget.terminal.removeListener(_handleTerminalMetricsChanged);
       _stopGraphicsAnimationTicker();
       _lastTerminalViewWidth = widget.terminal.viewWidth;
+      _lastTerminalBufferRevision = widget.terminal.bufferRevision;
       widget.terminal.addListener(_handleTerminalMetricsChanged);
       _touchScrollIsAltBuffer = widget.terminal.isUsingAltBuffer;
       _touchScrollMouseMode = widget.terminal.mouseMode;
@@ -994,6 +1032,11 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
   }
 
   void _handleTerminalMetricsChanged() {
+    final bufferRevision = widget.terminal.bufferRevision;
+    if (bufferRevision == _lastTerminalBufferRevision) {
+      return;
+    }
+    _lastTerminalBufferRevision = bufferRevision;
     final nextIsAltBuffer = widget.terminal.isUsingAltBuffer;
     final nextMouseMode = widget.terminal.mouseMode;
     final nextMouseReportMode = widget.terminal.mouseReportMode;
@@ -1255,11 +1298,13 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
           resizeTerminalToViewport: widget.resizeTerminalToViewport,
           notifyPixelSizeChanges: widget.notifyPixelSizeChanges,
           resizeBottomInset: mediaQuery.viewInsets.bottom,
-          liveOutputAutoScroll: widget.liveOutputAutoScroll,
+          liveOutputAutoScroll: widget._liveOutputAutoScroll,
+          liveOutputAutoScrollListenable: widget.liveOutputAutoScrollListenable,
           textStyle: widget.textStyle,
           textScaler: widget.textScaler ?? MediaQuery.textScalerOf(context),
           theme: widget.theme,
-          inlineUnderlines: widget.inlineUnderlines,
+          inlineUnderlines: widget._inlineUnderlines,
+          inlineUnderlinesListenable: widget.inlineUnderlinesListenable,
           searchHits: widget.searchHits,
           bottomScrollClearance: widget.bottomScrollClearance,
           focusNode: cursorFocusNode,
@@ -1864,17 +1909,33 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
   }
 
   void _onInsert(String text) {
-    unawaited(_handleInsert(text));
+    final onInsertText = widget.onInsertText;
+    if (onInsertText == null) {
+      _commitInsertedText(text);
+      return;
+    }
+    final shouldInsert = onInsertText(text);
+    if (shouldInsert is bool) {
+      if (shouldInsert) {
+        _commitInsertedText(text);
+      }
+      return;
+    }
+    unawaited(_awaitAndCommitInsert(shouldInsert, text));
   }
 
-  Future<void> _handleInsert(String text) async {
-    if (widget.onInsertText != null) {
-      final shouldInsert = await widget.onInsertText!(text);
-      if (!mounted || !shouldInsert) {
-        return;
-      }
+  Future<void> _awaitAndCommitInsert(
+    Future<bool> shouldInsertFuture,
+    String text,
+  ) async {
+    final shouldInsert = await shouldInsertFuture;
+    if (!mounted || !shouldInsert) {
+      return;
     }
+    _commitInsertedText(text);
+  }
 
+  void _commitInsertedText(String text) {
     final key = charToTerminalKey(text.trim());
     widget.onUserInput?.call();
 
@@ -1891,6 +1952,9 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
   }
 
   void _onComposing(String? text) {
+    if (_composingText == text) {
+      return;
+    }
     setState(() => _composingText = text);
   }
 
@@ -2048,11 +2112,13 @@ class _TerminalView extends LeafRenderObjectWidget {
     required this.notifyPixelSizeChanges,
     required this.resizeBottomInset,
     required this.liveOutputAutoScroll,
+    this.liveOutputAutoScrollListenable,
     required this.textStyle,
     required this.textScaler,
     required this.theme,
     required this.inlineUnderlines,
     required this.focusNode,
+    this.inlineUnderlinesListenable,
     this.searchHits,
     this.bottomScrollClearance = 0,
     this.onEditableRect,
@@ -2078,6 +2144,8 @@ class _TerminalView extends LeafRenderObjectWidget {
 
   final bool liveOutputAutoScroll;
 
+  final ValueListenable<bool>? liveOutputAutoScrollListenable;
+
   final TerminalStyle textStyle;
 
   final TextScaler textScaler;
@@ -2085,6 +2153,9 @@ class _TerminalView extends LeafRenderObjectWidget {
   final TerminalTheme theme;
 
   final List<TerminalTextUnderline> inlineUnderlines;
+
+  final ValueListenable<List<TerminalTextUnderline>>?
+  inlineUnderlinesListenable;
 
   final TerminalSearchHitSource? searchHits;
 
@@ -2110,10 +2181,12 @@ class _TerminalView extends LeafRenderObjectWidget {
       notifyPixelSizeChanges: notifyPixelSizeChanges,
       resizeBottomInset: resizeBottomInset,
       liveOutputAutoScroll: liveOutputAutoScroll,
+      liveOutputAutoScrollListenable: liveOutputAutoScrollListenable,
       textStyle: textStyle,
       textScaler: textScaler,
       theme: theme,
       inlineUnderlines: inlineUnderlines,
+      inlineUnderlinesListenable: inlineUnderlinesListenable,
       searchHits: searchHits,
       bottomScrollClearance: bottomScrollClearance,
       focusNode: focusNode,
@@ -2138,10 +2211,12 @@ class _TerminalView extends LeafRenderObjectWidget {
       ..notifyPixelSizeChanges = notifyPixelSizeChanges
       ..resizeBottomInset = resizeBottomInset
       ..liveOutputAutoScroll = liveOutputAutoScroll
+      ..liveOutputAutoScrollListenable = liveOutputAutoScrollListenable
       ..textStyle = textStyle
       ..textScaler = textScaler
       ..theme = theme
       ..inlineUnderlines = inlineUnderlines
+      ..inlineUnderlinesListenable = inlineUnderlinesListenable
       ..searchHits = searchHits
       ..bottomScrollClearance = bottomScrollClearance
       ..focusNode = focusNode
@@ -2159,15 +2234,97 @@ class MonkeyTerminalPainter extends TerminalPainter {
   });
 
   final _rectPaint = Paint();
+  final _underlinePaint = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeCap = StrokeCap.butt
+    ..isAntiAlias = true;
+  final _searchHitOutlinePaint = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 2;
   final _paragraphCache = ParagraphCache(10240);
   // Paragraphs for multi-cell foreground runs (see `_paintLineForegroundsInto`),
   // keyed by run text + resolved style. Kept separate from the per-cell
   // `_paragraphCache` so the two key spaces can never collide.
   final _runParagraphCache = ParagraphCache(4096);
+  static const _maxCachedRunLength = 64;
   final _inlineUnderlineParagraphCache = ParagraphCache(1024);
   final _cursorCellData = CellData.empty();
-  // Scratch cell for the per-row passes. They never nest, so one is enough.
+  // Scratch cell and code-unit buffer for the per-row passes. They never nest,
+  // so one of each is enough.
   final _scratchCellData = CellData.empty();
+  final _runCharCodes = <int>[];
+  final _runTextStyleCache =
+      <(Color, bool, bool, bool, bool, Color?), TextStyle>{};
+  static const _maxRunTextStyleCacheEntries = 512;
+
+  // Two-frame deferred `Picture.dispose()` queue shared across painter
+  // instances so evicted or cleared pictures are deterministically reclaimed
+  // once the in-flight frame finishes rasterizing (without risking a
+  // use-after-free in Skia/Impeller).
+  static final List<Picture> _pendingPictureDisposals = <Picture>[];
+  static final List<Picture> _deferredPictureDisposals = <Picture>[];
+  static bool _pictureDisposalScheduled = false;
+
+  static SchedulerBinding? _schedulerBindingOrNull() {
+    try {
+      return SchedulerBinding.instance;
+    } on Object {
+      return null;
+    }
+  }
+
+  static void _deferPictureDisposal(Picture picture) {
+    final binding = _schedulerBindingOrNull();
+    if (binding == null) {
+      return;
+    }
+    _pendingPictureDisposals.add(picture);
+    _ensurePictureDisposalScheduled(binding);
+  }
+
+  static void _deferPicturesDisposal(Iterable<Picture> pictures) {
+    final binding = _schedulerBindingOrNull();
+    if (binding == null) {
+      return;
+    }
+    var added = false;
+    for (final picture in pictures) {
+      _pendingPictureDisposals.add(picture);
+      added = true;
+    }
+    if (added) {
+      _ensurePictureDisposalScheduled(binding);
+    }
+  }
+
+  static void _ensurePictureDisposalScheduled(SchedulerBinding binding) {
+    if (_pictureDisposalScheduled) {
+      return;
+    }
+    _pictureDisposalScheduled = true;
+    binding.addPostFrameCallback(_drainDeferredPictureDisposals);
+  }
+
+  static void _drainDeferredPictureDisposals(Duration _) {
+    _pictureDisposalScheduled = false;
+    for (final picture in _deferredPictureDisposals) {
+      picture.dispose();
+    }
+    _deferredPictureDisposals.clear();
+    if (_pendingPictureDisposals.isNotEmpty) {
+      _deferredPictureDisposals.addAll(_pendingPictureDisposals);
+      _pendingPictureDisposals.clear();
+      final binding = _schedulerBindingOrNull();
+      if (binding != null) {
+        _ensurePictureDisposalScheduled(binding);
+      }
+    }
+  }
+
+  /// Number of pictures currently awaiting deferred disposal.
+  @visibleForTesting
+  static int get pendingDeferredPictureDisposalCount =>
+      _pendingPictureDisposals.length + _deferredPictureDisposals.length;
 
   // OpenType features that turn adjacent glyphs into a single ligature or a
   // context-dependent alternate. A batched run concatenates several cells into
@@ -2258,7 +2415,11 @@ class MonkeyTerminalPainter extends TerminalPainter {
     _paragraphCache.clear();
     _inlineUnderlineParagraphCache.clear();
     _runParagraphCache.clear();
-    _foregroundPictureCache.clear();
+    _runTextStyleCache.clear();
+    if (_foregroundPictureCache.isNotEmpty) {
+      _deferPicturesDisposal(_foregroundPictureCache.values);
+      _foregroundPictureCache.clear();
+    }
     _backgroundPaintColorCache.clear();
     _cellForegroundColorCache.clear();
   }
@@ -2392,10 +2553,7 @@ class MonkeyTerminalPainter extends TerminalPainter {
     if (isCurrent) {
       canvas.drawRect(
         rect.deflate(1),
-        Paint()
-          ..color = theme.searchHitForeground
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 2,
+        _searchHitOutlinePaint..color = theme.searchHitForeground,
       );
     }
   }
@@ -2406,21 +2564,78 @@ class MonkeyTerminalPainter extends TerminalPainter {
     BufferLine line,
     List<TerminalTextUnderline> inlineUnderlines,
   ) {
-    final cellData = _scratchCellData;
+    final lineLength = line.length;
+    if (lineLength == 0 || inlineUnderlines.isEmpty) {
+      return;
+    }
     final cellWidth = cellSize.width;
+    final cellHeight = cellSize.height;
+    if (!cellWidth.isFinite ||
+        !cellHeight.isFinite ||
+        !offset.dx.isFinite ||
+        !offset.dy.isFinite ||
+        cellWidth <= 0 ||
+        cellHeight <= 0) {
+      return;
+    }
 
-    for (var i = 0; i < line.length; i++) {
-      line.getCellData(i, cellData);
+    final thickness = (cellHeight * 0.07).clamp(1.0, 2.5);
+    final baseY = offset.dy + cellHeight - thickness;
+    final paint = _underlinePaint..strokeWidth = thickness;
+    final cellData = _scratchCellData;
 
-      final charWidth = cellData.content >> CellContent.widthShift;
-      final cellOffset = offset.translate(i * cellWidth, 0);
-      if (_shouldUnderlineCell(i, inlineUnderlines)) {
-        paintCellInlineUnderline(canvas, cellOffset, cellData);
+    for (final underline in inlineUnderlines) {
+      if (underline.endColumn < 0 || underline.startColumn >= lineLength) {
+        continue;
+      }
+      final start = underline.startColumn.clamp(0, lineLength - 1);
+      final end = underline.endColumn.clamp(0, lineLength - 1);
+      if (start > end) {
+        continue;
       }
 
-      if (charWidth == 2) {
-        i++;
+      var runStart = -1;
+      var runEnd = 0;
+      Color? runColor;
+
+      void flushRun() {
+        final color = runColor;
+        if (color == null || runStart < 0 || runEnd <= runStart) {
+          return;
+        }
+        paint.color = color;
+        canvas.drawLine(
+          Offset(offset.dx + runStart * cellWidth, baseY),
+          Offset(offset.dx + runEnd * cellWidth, baseY),
+          paint,
+        );
+        runStart = -1;
+        runColor = null;
       }
+
+      for (var i = start; i <= end; i++) {
+        line.getCellData(i, cellData);
+        final charWidth = cellData.content >> CellContent.widthShift;
+        final charCode = cellData.content & CellContent.codepointMask;
+        final widthScale = charWidth == 2 ? 2 : 1;
+        if (charCode == 0) {
+          flushRun();
+        } else {
+          final color = resolveMonkeyTerminalCellForegroundColor(cellData);
+          if (runColor == color && runEnd == i) {
+            runEnd = i + widthScale;
+          } else {
+            flushRun();
+            runStart = i;
+            runEnd = i + widthScale;
+            runColor = color;
+          }
+        }
+        if (charWidth == 2) {
+          i++;
+        }
+      }
+      flushRun();
     }
   }
 
@@ -2561,11 +2776,12 @@ class MonkeyTerminalPainter extends TerminalPainter {
       }
       _foregroundPictureCache[hash] = picture;
       if (_foregroundPictureCache.length > _maxForegroundPictureCacheEntries) {
-        // Drop the least-recently-used entry. The picture is not disposed: a
-        // still-in-flight frame may reference it, and a raster of a disposed
-        // picture crashes; dropping the reference lets the GC finalizer reclaim it
-        // once nothing can draw it.
-        _foregroundPictureCache.remove(_foregroundPictureCache.keys.first);
+        final evicted = _foregroundPictureCache.remove(
+          _foregroundPictureCache.keys.first,
+        );
+        if (evicted != null) {
+          _deferPictureDisposal(evicted);
+        }
       }
     }
     canvas
@@ -2598,7 +2814,7 @@ class MonkeyTerminalPainter extends TerminalPainter {
     // Accumulated style run: a maximal sequence of consecutive width-1 text
     // cells sharing one foreground style, starting at column [runStartColumn].
     var runStartColumn = -1;
-    final runCharCodes = <int>[];
+    final runCharCodes = _runCharCodes..clear();
     var runColor = const Color(0x00000000);
     var runBold = false;
     var runItalic = false;
@@ -2718,6 +2934,37 @@ class MonkeyTerminalPainter extends TerminalPainter {
     flushRun();
   }
 
+  TextStyle _resolveRunTextStyle({
+    required Color color,
+    required bool bold,
+    required bool italic,
+    required bool overline,
+    required bool strikethrough,
+    required Color? decorationColor,
+  }) {
+    final key = (color, bold, italic, overline, strikethrough, decorationColor);
+    final cached = _runTextStyleCache[key];
+    if (cached != null) {
+      return cached;
+    }
+    if (_runTextStyleCache.length >= _maxRunTextStyleCacheEntries) {
+      _runTextStyleCache.remove(_runTextStyleCache.keys.first);
+    }
+    final resolved = textStyle
+        .toTextStyle(
+          color: color,
+          bold: bold,
+          italic: italic,
+          // The underline is drawn manually in the underline pass so wavy/
+          // dotted/dashed/double styles render and connect across cells.
+          overline: overline,
+          strikethrough: strikethrough,
+          decorationColor: decorationColor,
+        )
+        .copyWith(fontFeatures: _ligatureDisablingFeatures);
+    return _runTextStyleCache[key] = resolved;
+  }
+
   /// Lays out (with caching) and draws one foreground style run: the glyphs in
   /// [charCodes] sharing the given style, at [offset]. Ligatures and contextual
   /// alternates are disabled so the run stays one glyph per cell, aligned to the
@@ -2737,6 +2984,28 @@ class MonkeyTerminalPainter extends TerminalPainter {
       return;
     }
     final text = String.fromCharCodes(charCodes);
+    // Long single-frame runs (e.g. unique 80-200 char log lines) rarely repeat
+    // verbatim; recording them into the per-line Picture and immediately
+    // disposing the ephemeral Paragraph avoids evicting hot short runs from
+    // `_runParagraphCache`.
+    if (charCodes.length > _maxCachedRunLength) {
+      final style = _resolveRunTextStyle(
+        color: color,
+        bold: bold,
+        italic: italic,
+        overline: overline,
+        strikethrough: strikethrough,
+        decorationColor: decorationColor,
+      );
+      final builder = ParagraphBuilder(style.getParagraphStyle());
+      builder.pushStyle(style.getTextStyle(textScaler: textScaler));
+      builder.addText(text);
+      final paragraph = builder.build()
+        ..layout(const ParagraphConstraints(width: double.infinity));
+      canvas.drawParagraph(paragraph, offset);
+      paragraph.dispose();
+      return;
+    }
     final cacheKey = (
       text,
       color,
@@ -2749,18 +3018,14 @@ class MonkeyTerminalPainter extends TerminalPainter {
     );
     var paragraph = _runParagraphCache.getLayoutFromCache(cacheKey);
     if (paragraph == null) {
-      final style = textStyle
-          .toTextStyle(
-            color: color,
-            bold: bold,
-            italic: italic,
-            // The underline is drawn manually in the underline pass so wavy/
-            // dotted/dashed/double styles render and connect across cells.
-            overline: overline,
-            strikethrough: strikethrough,
-            decorationColor: decorationColor,
-          )
-          .copyWith(fontFeatures: _ligatureDisablingFeatures);
+      final style = _resolveRunTextStyle(
+        color: color,
+        bold: bold,
+        italic: italic,
+        overline: overline,
+        strikethrough: strikethrough,
+        decorationColor: decorationColor,
+      );
       paragraph = _runParagraphCache.performAndCacheLayout(
         text,
         style,
@@ -2882,18 +3147,6 @@ class MonkeyTerminalPainter extends TerminalPainter {
     final widthScale = doubleWidth ? 2 : 1;
     final size = Size(cellSize.width * widthScale + 1, cellSize.height);
     canvas.drawRect(offset & size, paint);
-  }
-
-  bool _shouldUnderlineCell(
-    int column,
-    List<TerminalTextUnderline> inlineUnderlines,
-  ) {
-    for (final underline in inlineUnderlines) {
-      if (column >= underline.startColumn && column <= underline.endColumn) {
-        return true;
-      }
-    }
-    return false;
   }
 
   void paintCellInlineUnderline(
@@ -3310,17 +3563,20 @@ class MonkeyRenderTerminal extends RenderBox
     required bool notifyPixelSizeChanges,
     required double resizeBottomInset,
     required bool liveOutputAutoScroll,
+    ValueListenable<bool>? liveOutputAutoScrollListenable,
     required TerminalStyle textStyle,
     required TextScaler textScaler,
     required TerminalTheme theme,
     required List<TerminalTextUnderline> inlineUnderlines,
     required FocusNode focusNode,
+    ValueListenable<List<TerminalTextUnderline>>? inlineUnderlinesListenable,
     TerminalSearchHitSource? searchHits,
     double bottomScrollClearance = 0,
     EditableRectCallback? onEditableRect,
     String? composingText,
     SelectionRegistrar? selectionRegistrar,
   }) : _terminal = terminal,
+       _lastTerminalBufferRevision = terminal.bufferRevision,
        _controller = controller,
        _offset = offset,
        _alignToTrailingEdges = alignToTrailingEdges,
@@ -3329,7 +3585,9 @@ class MonkeyRenderTerminal extends RenderBox
        _notifyPixelSizeChanges = notifyPixelSizeChanges,
        _resizeBottomInset = resizeBottomInset,
        _liveOutputAutoScroll = liveOutputAutoScroll,
+       _liveOutputAutoScrollListenable = liveOutputAutoScrollListenable,
        _inlineUnderlines = inlineUnderlines,
+       _inlineUnderlinesListenable = inlineUnderlinesListenable,
        _searchHits = searchHits,
        _bottomScrollClearance = bottomScrollClearance,
        _focusNode = focusNode,
@@ -3345,13 +3603,17 @@ class MonkeyRenderTerminal extends RenderBox
          textScaler: textScaler,
        ) {
     registrar = selectionRegistrar;
+    _rebuildInlineUnderlinesByRow();
   }
 
   Terminal _terminal;
+  int _lastTerminalBufferRevision;
   set terminal(Terminal terminal) {
     if (_terminal == terminal) return;
     if (attached) _terminal.removeListener(_onTerminalChange);
     _terminal = terminal;
+    _lastTerminalBufferRevision = terminal.bufferRevision;
+    _invalidateKittyPlaceholderCache();
     if (attached) _terminal.addListener(_onTerminalChange);
     _syncSelectableSelectionFromController();
     _resizeTerminalIfNeeded();
@@ -3424,7 +3686,8 @@ class MonkeyRenderTerminal extends RenderBox
 
   /// Whether layout should keep the viewport pinned to the newest output while
   /// the user is already at the bottom.
-  bool get liveOutputAutoScroll => _liveOutputAutoScroll;
+  bool get liveOutputAutoScroll =>
+      _liveOutputAutoScrollListenable?.value ?? _liveOutputAutoScroll;
 
   bool _liveOutputAutoScroll;
   set liveOutputAutoScroll(bool value) {
@@ -3433,18 +3696,50 @@ class MonkeyRenderTerminal extends RenderBox
     }
 
     _liveOutputAutoScroll = value;
-    markNeedsLayout();
+    if (_liveOutputAutoScrollListenable == null) {
+      markNeedsLayout();
+    }
   }
+
+  ValueListenable<bool>? _liveOutputAutoScrollListenable;
+  set liveOutputAutoScrollListenable(ValueListenable<bool>? value) {
+    if (identical(value, _liveOutputAutoScrollListenable)) {
+      return;
+    }
+    final previous = liveOutputAutoScroll;
+    if (attached) {
+      _liveOutputAutoScrollListenable?.removeListener(
+        _onLiveOutputAutoScrollChanged,
+      );
+    }
+    _liveOutputAutoScrollListenable = value;
+    if (attached) {
+      _liveOutputAutoScrollListenable?.addListener(
+        _onLiveOutputAutoScrollChanged,
+      );
+    }
+    if (liveOutputAutoScroll != previous) {
+      markNeedsLayout();
+    }
+  }
+
+  void _onLiveOutputAutoScrollChanged() => markNeedsLayout();
+
+  bool _immediateResizeRequested = false;
 
   set textStyle(TerminalStyle value) {
     if (value == _painter.textStyle) return;
     _painter.textStyle = value;
+    _immediateResizeRequested = true;
+    _cancelViewportResizeThrottle();
     markNeedsLayout();
   }
 
   set textScaler(TextScaler value) {
     if (value == _painter.textScaler) return;
     _painter.textScaler = value;
+    _immediateResizeRequested = true;
+    _cancelViewportResizeThrottle();
     markNeedsLayout();
   }
 
@@ -3458,7 +3753,47 @@ class MonkeyRenderTerminal extends RenderBox
   set inlineUnderlines(List<TerminalTextUnderline> value) {
     if (listEquals(value, _inlineUnderlines)) return;
     _inlineUnderlines = value;
+    if (_inlineUnderlinesListenable == null) {
+      _rebuildInlineUnderlinesByRow();
+      markNeedsPaint();
+    }
+  }
+
+  ValueListenable<List<TerminalTextUnderline>>? _inlineUnderlinesListenable;
+  set inlineUnderlinesListenable(
+    ValueListenable<List<TerminalTextUnderline>>? value,
+  ) {
+    if (identical(value, _inlineUnderlinesListenable)) return;
+    if (attached) {
+      _inlineUnderlinesListenable?.removeListener(_onInlineUnderlinesChanged);
+    }
+    _inlineUnderlinesListenable = value;
+    if (attached) {
+      _inlineUnderlinesListenable?.addListener(_onInlineUnderlinesChanged);
+    }
+    _rebuildInlineUnderlinesByRow();
     markNeedsPaint();
+  }
+
+  Map<int, List<TerminalTextUnderline>> _inlineUnderlinesByRow =
+      const <int, List<TerminalTextUnderline>>{};
+
+  void _onInlineUnderlinesChanged() {
+    _rebuildInlineUnderlinesByRow();
+    markNeedsPaint();
+  }
+
+  void _rebuildInlineUnderlinesByRow() {
+    final underlines = _inlineUnderlinesListenable?.value ?? _inlineUnderlines;
+    if (underlines.isEmpty) {
+      _inlineUnderlinesByRow = const <int, List<TerminalTextUnderline>>{};
+      return;
+    }
+    final grouped = <int, List<TerminalTextUnderline>>{};
+    for (final underline in underlines) {
+      (grouped[underline.row] ??= <TerminalTextUnderline>[]).add(underline);
+    }
+    _inlineUnderlinesByRow = grouped;
   }
 
   TerminalSearchHitSource? _searchHits;
@@ -3529,6 +3864,9 @@ class MonkeyRenderTerminal extends RenderBox
 
   bool _isDebouncingKeyboardResize = false;
 
+  Timer? _viewportResizeThrottleTimer;
+  Duration? _lastViewportResizeFrameStamp;
+
   ({
     TerminalSize viewportSize,
     ({int width, int height}) pixelSize,
@@ -3583,6 +3921,11 @@ class MonkeyRenderTerminal extends RenderBox
   }
 
   void _onTerminalChange() {
+    final bufferRevision = _terminal.bufferRevision;
+    if (bufferRevision == _lastTerminalBufferRevision) {
+      return;
+    }
+    _lastTerminalBufferRevision = bufferRevision;
     _terminalChangeCount++;
     _syncSelectableSelectionFromController(deferNotification: true);
     final lineCount = _terminal.buffer.lines.length;
@@ -3611,7 +3954,7 @@ class MonkeyRenderTerminal extends RenderBox
     if (!_isApplyingSelectableSelection) {
       _syncSelectableSelectionFromController();
     }
-    markNeedsLayout();
+    markNeedsPaint();
   }
 
   @override
@@ -3641,6 +3984,8 @@ class MonkeyRenderTerminal extends RenderBox
   /// can be left showing the previous window. Re-running layout and paint from
   /// the current buffer guarantees the visible content matches the buffer.
   void forceFullRepaint() {
+    _lastTerminalBufferRevision = _terminal.bufferRevision;
+    _invalidateKittyPlaceholderCache();
     markNeedsLayout();
     markNeedsPaint();
   }
@@ -3652,6 +3997,10 @@ class MonkeyRenderTerminal extends RenderBox
     _terminal.addListener(_onTerminalChange);
     _controller.addListener(_onControllerUpdate);
     _focusNode.addListener(_onFocusChange);
+    _liveOutputAutoScrollListenable?.addListener(
+      _onLiveOutputAutoScrollChanged,
+    );
+    _inlineUnderlinesListenable?.addListener(_onInlineUnderlinesChanged);
     _searchHits?.addListener(_onSearchHitsChanged);
   }
 
@@ -3663,6 +4012,10 @@ class MonkeyRenderTerminal extends RenderBox
     _terminal.removeListener(_onTerminalChange);
     _controller.removeListener(_onControllerUpdate);
     _focusNode.removeListener(_onFocusChange);
+    _liveOutputAutoScrollListenable?.removeListener(
+      _onLiveOutputAutoScrollChanged,
+    );
+    _inlineUnderlinesListenable?.removeListener(_onInlineUnderlinesChanged);
     _searchHits?.removeListener(_onSearchHitsChanged);
   }
 
@@ -3718,7 +4071,7 @@ class MonkeyRenderTerminal extends RenderBox
     // spring back, which a later correction does not stop. Entering the
     // alternate screen shrinks the extent to nothing, and the screen would
     // otherwise spring down from the old scrollback offset.
-    if (_liveOutputAutoScroll && _stickToBottom && _offset.hasPixels) {
+    if (liveOutputAutoScroll && _stickToBottom && _offset.hasPixels) {
       _offset.correctBy(_maxScrollExtent - _scrollOffset);
     }
     _offset.applyContentDimensions(0, _maxScrollExtent);
@@ -4025,7 +4378,7 @@ class MonkeyRenderTerminal extends RenderBox
     final nextEnd = _textOffsetForCell(selection.end);
     if (_selectionStartOffset == nextStart && _selectionEndOffset == nextEnd) {
       if (deferNotification) {
-        _updateSelectionGeometry(deferNotification: true, forceNotify: true);
+        _updateSelectionGeometry(deferNotification: true);
       }
       return;
     }
@@ -4048,13 +4401,34 @@ class MonkeyRenderTerminal extends RenderBox
       Offset(0, _painter.cellSize.height);
 
   List<Rect> _selectionRectsForOffsets(int start, int end) {
-    if (start == end || _terminal.buffer.lines.length == 0) {
+    final lineCount = _terminal.buffer.lines.length;
+    if (start == end || lineCount == 0) {
       return const <Rect>[];
     }
     final begin = _cellForTextOffset(math.min(start, end));
     final finish = _cellForTextOffset(math.max(start, end));
+    var startRow = begin.y;
+    var endRow = finish.y;
+    final charHeight = _painter.cellSize.height;
+    if (hasSize && charHeight > 0) {
+      final firstLineOffset = _scrollOffset - _contentOrigin.dy;
+      final visibleFirst = ((firstLineOffset ~/ charHeight) - 1).clamp(
+        0,
+        lineCount - 1,
+      );
+      final visibleLast =
+          (((firstLineOffset + size.height) / charHeight).ceil() + 1).clamp(
+            visibleFirst,
+            lineCount - 1,
+          );
+      startRow = math.max(startRow, visibleFirst);
+      endRow = math.min(endRow, visibleLast);
+      if (startRow > endRow) {
+        return const <Rect>[];
+      }
+    }
     final rects = <Rect>[];
-    for (var row = begin.y; row <= finish.y; row++) {
+    for (var row = startRow; row <= endRow; row++) {
       final startColumn = row == begin.y ? begin.x : 0;
       final endColumn = row == finish.y ? finish.x : _terminal.viewWidth;
       if (endColumn <= startColumn) {
@@ -4066,7 +4440,7 @@ class MonkeyRenderTerminal extends RenderBox
           topLeft.dx,
           topLeft.dy,
           (endColumn - startColumn) * _painter.cellSize.width,
-          _painter.cellSize.height,
+          charHeight,
         ),
       );
     }
@@ -4513,27 +4887,37 @@ class MonkeyRenderTerminal extends RenderBox
     final viewportSizeChanged = _viewportSize != viewportSize;
     final pixelSizeChanged = _viewportPixelSize != pixelSize;
 
+    final immediateResize = _immediateResizeRequested;
+    _immediateResizeRequested = false;
+
     if (!_resizeTerminalToViewport) {
+      final hadViewportSize = hasCachedViewportSize;
       _viewportSize = viewportSize;
       _viewportPixelSize = pixelSize;
       // The host owns the shared grid. Passive layout reports the initial or a
       // genuinely changed local viewport, but does not repeatedly reassert a
       // persistent host mismatch or a suppressed pixel-only change. Explicit
       // refresh/reconciliation still uses notifyIfUnchanged.
-      if (!hasCachedViewportSize ||
+      if (!hadViewportSize ||
           viewportSizeChanged ||
           (_notifyPixelSizeChanges && pixelSizeChanged) ||
           notifyIfUnchanged) {
         _notifyTerminalResizeIfNeeded(
           viewportSize: viewportSize,
           pixelSize: pixelSize,
+          immediate: !hadViewportSize || notifyIfUnchanged || immediateResize,
         );
       }
       return;
     }
 
     if (terminalNeedsResize) {
-      _resizeTerminalIfNeeded(viewportSize: viewportSize, pixelSize: pixelSize);
+      _resizeTerminalIfNeeded(
+        viewportSize: viewportSize,
+        pixelSize: pixelSize,
+        immediate:
+            !hasCachedViewportSize || notifyIfUnchanged || immediateResize,
+      );
       return;
     }
 
@@ -4547,6 +4931,7 @@ class MonkeyRenderTerminal extends RenderBox
       _notifyTerminalResizeIfNeeded(
         viewportSize: viewportSize,
         pixelSize: pixelSize,
+        immediate: notifyIfUnchanged || immediateResize,
       );
     }
   }
@@ -4558,6 +4943,8 @@ class MonkeyRenderTerminal extends RenderBox
     }
     if (flushKeyboardResize) {
       _cancelPendingTerminalResize();
+    } else {
+      _cancelViewportResizeThrottle();
     }
     _updateViewportSize(notifyIfUnchanged: true);
     // A resize outside performLayout changes the buffer height, so the scroll
@@ -4566,6 +4953,8 @@ class MonkeyRenderTerminal extends RenderBox
   }
 
   void _refreshTerminalDisplay({bool revealLatestOutput = false}) {
+    _lastTerminalBufferRevision = _terminal.bufferRevision;
+    _invalidateKittyPlaceholderCache();
     if (revealLatestOutput) {
       _stickToBottom = true;
       _lastKnownLineCount = -1;
@@ -4575,14 +4964,74 @@ class MonkeyRenderTerminal extends RenderBox
       markNeedsLayout();
       return;
     }
+    _cancelViewportResizeThrottle();
     _updateViewportSize(notifyIfUnchanged: true);
     markNeedsLayout();
     markNeedsPaint();
   }
 
+  bool _shouldThrottleViewportResize() {
+    final now = SchedulerBinding.instance.currentSystemFrameTimeStamp;
+    final last = _lastViewportResizeFrameStamp;
+    if (_viewportResizeThrottleTimer != null) {
+      return true;
+    }
+    if (last != null) {
+      final elapsed = now - last;
+      if (elapsed >= Duration.zero &&
+          elapsed < terminalViewportResizeThrottleDuration) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void _scheduleViewportResizeThrottleFlush() {
+    if (_viewportResizeThrottleTimer != null) {
+      return;
+    }
+    _viewportResizeThrottleTimer = Timer(
+      terminalViewportResizeThrottleDuration,
+      () {
+        _viewportResizeThrottleTimer = null;
+        if (_isDebouncingKeyboardResize || !_autoResize) {
+          return;
+        }
+        final pendingResize = _pendingTerminalResize;
+        _pendingTerminalResize = null;
+        if (pendingResize == null) {
+          return;
+        }
+        _lastViewportResizeFrameStamp =
+            SchedulerBinding.instance.currentSystemFrameTimeStamp;
+        if (pendingResize.resizeTerminal) {
+          _applyTerminalResize(
+            pendingResize.viewportSize,
+            pendingResize.pixelSize,
+          );
+          markNeedsLayout();
+        } else {
+          _notifyTerminalResize(
+            pendingResize.viewportSize,
+            pendingResize.pixelSize,
+          );
+        }
+      },
+    );
+  }
+
+  void _cancelViewportResizeThrottle() {
+    _viewportResizeThrottleTimer?.cancel();
+    _viewportResizeThrottleTimer = null;
+    if (!_isDebouncingKeyboardResize) {
+      _pendingTerminalResize = null;
+    }
+  }
+
   void _resizeTerminalIfNeeded({
     TerminalSize? viewportSize,
     ({int width, int height})? pixelSize,
+    bool immediate = false,
   }) {
     if (!_autoResize) {
       return;
@@ -4603,12 +5052,27 @@ class MonkeyRenderTerminal extends RenderBox
       return;
     }
 
+    if (!immediate && _shouldThrottleViewportResize()) {
+      _pendingTerminalResize = (
+        viewportSize: nextViewportSize,
+        pixelSize: nextPixelSize,
+        resizeTerminal: true,
+      );
+      _scheduleViewportResizeThrottleFlush();
+      return;
+    }
+
+    if (!immediate) {
+      _lastViewportResizeFrameStamp =
+          SchedulerBinding.instance.currentSystemFrameTimeStamp;
+    }
     _applyTerminalResize(nextViewportSize, nextPixelSize);
   }
 
   void _notifyTerminalResizeIfNeeded({
     required TerminalSize viewportSize,
     required ({int width, int height}) pixelSize,
+    bool immediate = false,
   }) {
     if (!_autoResize) {
       return;
@@ -4627,6 +5091,23 @@ class MonkeyRenderTerminal extends RenderBox
       return;
     }
 
+    if (!immediate && _shouldThrottleViewportResize()) {
+      final pendingResize = _pendingTerminalResize;
+      if (pendingResize == null || !pendingResize.resizeTerminal) {
+        _pendingTerminalResize = (
+          viewportSize: viewportSize,
+          pixelSize: pixelSize,
+          resizeTerminal: false,
+        );
+      }
+      _scheduleViewportResizeThrottleFlush();
+      return;
+    }
+
+    if (!immediate) {
+      _lastViewportResizeFrameStamp =
+          SchedulerBinding.instance.currentSystemFrameTimeStamp;
+    }
     _notifyTerminalResize(viewportSize, pixelSize);
   }
 
@@ -4662,6 +5143,8 @@ class MonkeyRenderTerminal extends RenderBox
   }
 
   void _debounceKeyboardResize() {
+    _viewportResizeThrottleTimer?.cancel();
+    _viewportResizeThrottleTimer = null;
     _isDebouncingKeyboardResize = true;
     _keyboardResizeDebounceTimer?.cancel();
     _keyboardResizeDebounceTimer = Timer(
@@ -4674,6 +5157,8 @@ class MonkeyRenderTerminal extends RenderBox
         if (pendingResize == null || !_autoResize) {
           return;
         }
+        _lastViewportResizeFrameStamp =
+            SchedulerBinding.instance.currentSystemFrameTimeStamp;
         if (pendingResize.resizeTerminal) {
           _applyTerminalResize(
             pendingResize.viewportSize,
@@ -4693,6 +5178,8 @@ class MonkeyRenderTerminal extends RenderBox
   void _cancelPendingTerminalResize() {
     _keyboardResizeDebounceTimer?.cancel();
     _keyboardResizeDebounceTimer = null;
+    _viewportResizeThrottleTimer?.cancel();
+    _viewportResizeThrottleTimer = null;
     _isDebouncingKeyboardResize = false;
     _pendingTerminalResize = null;
   }
@@ -5168,6 +5655,111 @@ class MonkeyRenderTerminal extends RenderBox
     );
   }
 
+  // Cached Kitty Unicode-placeholder run resolution for steady-state frames so
+  // typing/cursor/text-only repaints skip rebuilding placeholder hash maps and
+  // sorting every placeholder cell on screen.
+  KittyPlaceholderRunResolution? _cachedKittyPlaceholderResolution;
+  Object? _cachedKittyPlaceholderBuffer;
+  int _cachedKittyPlaceholderFirstLine = -1;
+  int _cachedKittyPlaceholderLastLine = -1;
+  int _cachedKittyPlaceholderCount = -1;
+  int _cachedKittyPlaceholderImageCount = -1;
+  int _cachedKittyPlaceholderRowsHash = 0;
+  List<({int imageId, TerminalImage stored, int? vCols, int? vRows})>
+  _cachedKittyPlaceholderImageRefs = const [];
+
+  void _invalidateKittyPlaceholderCache() {
+    _cachedKittyPlaceholderResolution = null;
+    _cachedKittyPlaceholderBuffer = null;
+    _cachedKittyPlaceholderImageRefs = const [];
+  }
+
+  int _hashVisibleRowsForPlaceholders(int firstLine, int lastLine) {
+    const mask = 0x3FFFFFFFFFFFFFFF;
+    const prime = 0x100000001b3;
+    final lines = _terminal.buffer.lines;
+    var hash = (0xcbf29ce484222325 ^ (lastLine - firstLine + 1)) & mask;
+    for (var row = firstLine; row <= lastLine; row++) {
+      final line = lines[row];
+      hash = ((hash ^ identityHashCode(line)) * prime) & mask;
+      hash = ((hash ^ line.revision) * prime) & mask;
+    }
+    return hash;
+  }
+
+  KittyPlaceholderRunResolution _resolveCachedKittyPlaceholderRuns(
+    int firstLine,
+    int lastLine,
+  ) {
+    final graphics = _terminal.graphics;
+    if (!graphics.hasPlaceholders) {
+      _invalidateKittyPlaceholderCache();
+      return const KittyPlaceholderRunResolution();
+    }
+    final buffer = _terminal.buffer;
+    final placeholderCount = graphics.placeholderCount;
+    final imageCount = graphics.imageCount;
+    final rowsHash = _hashVisibleRowsForPlaceholders(firstLine, lastLine);
+    final cached = _cachedKittyPlaceholderResolution;
+    if (cached != null &&
+        identical(_cachedKittyPlaceholderBuffer, buffer) &&
+        _cachedKittyPlaceholderFirstLine == firstLine &&
+        _cachedKittyPlaceholderLastLine == lastLine &&
+        _cachedKittyPlaceholderCount == placeholderCount &&
+        _cachedKittyPlaceholderImageCount == imageCount &&
+        _cachedKittyPlaceholderRowsHash == rowsHash) {
+      var refsValid = true;
+      for (final ref in _cachedKittyPlaceholderImageRefs) {
+        if (!identical(graphics.imageForPlacement(ref.imageId), ref.stored)) {
+          refsValid = false;
+          break;
+        }
+        final vp = graphics.virtualPlacementById(ref.imageId);
+        if (vp?.cols != ref.vCols || vp?.rows != ref.vRows) {
+          refsValid = false;
+          break;
+        }
+      }
+      if (refsValid) {
+        return cached;
+      }
+    }
+
+    final resolution = resolveKittyPlaceholderRuns(
+      _terminal,
+      firstRow: firstLine,
+      lastRow: lastLine,
+    );
+    if (resolution.unresolved.isEmpty) {
+      final seenIds = <int>{};
+      final refs =
+          <({int imageId, TerminalImage stored, int? vCols, int? vRows})>[];
+      for (final run in resolution.runs) {
+        final imageId = run.stored.id;
+        if (seenIds.add(imageId)) {
+          final vp = graphics.virtualPlacementById(imageId);
+          refs.add((
+            imageId: imageId,
+            stored: run.stored,
+            vCols: vp?.cols,
+            vRows: vp?.rows,
+          ));
+        }
+      }
+      _cachedKittyPlaceholderResolution = resolution;
+      _cachedKittyPlaceholderBuffer = buffer;
+      _cachedKittyPlaceholderFirstLine = firstLine;
+      _cachedKittyPlaceholderLastLine = lastLine;
+      _cachedKittyPlaceholderCount = placeholderCount;
+      _cachedKittyPlaceholderImageCount = imageCount;
+      _cachedKittyPlaceholderRowsHash = rowsHash;
+      _cachedKittyPlaceholderImageRefs = refs;
+    } else {
+      _invalidateKittyPlaceholderCache();
+    }
+    return resolution;
+  }
+
   void _paintKittyPlaceholderGraphicsImpl(
     Canvas canvas,
     Offset offset,
@@ -5179,11 +5771,7 @@ class MonkeyRenderTerminal extends RenderBox
     // Instance grouping, density/recency filtering and run merging are shared
     // with the connection preview (see `resolveKittyPlaceholderRuns`), so both
     // elect the same "current" copy of an image.
-    final resolution = resolveKittyPlaceholderRuns(
-      _terminal,
-      firstRow: firstLine,
-      lastRow: lastLine,
-    );
+    final resolution = _resolveCachedKittyPlaceholderRuns(firstLine, lastLine);
     for (final miss in resolution.unresolved) {
       _kittyUnresolvedInstances++;
       if (_kittyFirstUnresolvedImageId == 0) {
@@ -5266,14 +5854,14 @@ class MonkeyRenderTerminal extends RenderBox
     int firstLine,
     int lastLine,
   ) {
-    if (_inlineUnderlines.isEmpty) {
+    if (_inlineUnderlinesByRow.isEmpty) {
       return;
     }
 
     final lines = _terminal.buffer.lines;
     for (var i = firstLine; i <= lastLine; i++) {
-      final lineUnderlines = _inlineUnderlinesForRow(i);
-      if (lineUnderlines.isEmpty) {
+      final lineUnderlines = _inlineUnderlinesByRow[i];
+      if (lineUnderlines == null || lineUnderlines.isEmpty) {
         continue;
       }
 
@@ -5316,35 +5904,6 @@ class MonkeyRenderTerminal extends RenderBox
         );
       }
     }
-  }
-
-  List<TerminalTextUnderline> _inlineUnderlinesForRow(int row) {
-    if (_inlineUnderlines.isEmpty) {
-      return const <TerminalTextUnderline>[];
-    }
-
-    final columnCount = _terminal.viewWidth;
-    if (columnCount <= 0) {
-      return const <TerminalTextUnderline>[];
-    }
-
-    final lineUnderlines = <TerminalTextUnderline>[];
-    for (final underline in _inlineUnderlines) {
-      if (underline.row != row) {
-        continue;
-      }
-
-      final startColumn = underline.startColumn.clamp(0, columnCount - 1);
-      final endColumn = underline.endColumn.clamp(0, columnCount - 1);
-      if (startColumn <= endColumn) {
-        lineUnderlines.add((
-          row: row,
-          startColumn: startColumn,
-          endColumn: endColumn,
-        ));
-      }
-    }
-    return lineUnderlines;
   }
 
   BufferRange? get _selectionRangeForPaint {
@@ -5413,8 +5972,39 @@ class MonkeyRenderTerminal extends RenderBox
     int firstLine,
     int lastLine,
   ) {
+    final lineCount = _terminal.buffer.lines.length;
+    if (lineCount == 0) {
+      return;
+    }
+    final clampedLastLine = math.min(lastLine, lineCount - 1);
+    final normalized = selection.normalized;
+    final startRow = math.max(normalized.begin.y, firstLine);
+    final endRow = math.min(normalized.end.y, clampedLastLine);
+    if (startRow > endRow) {
+      return;
+    }
+
+    final color = _painter.theme.selection;
+    if (normalized is BufferRangeLine) {
+      final viewWidth = _terminal.viewWidth;
+      for (var row = startRow; row <= endRow; row++) {
+        final start = row == normalized.begin.y ? normalized.begin.x : 0;
+        final end = row == normalized.end.y ? normalized.end.x : viewWidth;
+        _paintSelectionRowSpan(canvas, row, start, end, color);
+      }
+      return;
+    }
+    if (normalized is BufferRangeBlock) {
+      final start = math.min(normalized.begin.x, normalized.end.x);
+      final end = math.max(normalized.begin.x, normalized.end.x);
+      for (var row = startRow; row <= endRow; row++) {
+        _paintSelectionRowSpan(canvas, row, start, end, color);
+      }
+      return;
+    }
+
     for (final segment in selection.toSegments()) {
-      if (segment.line >= _terminal.buffer.lines.length) {
+      if (segment.line >= lineCount) {
         break;
       }
 
@@ -5422,22 +6012,35 @@ class MonkeyRenderTerminal extends RenderBox
         continue;
       }
 
-      if (segment.line > lastLine) {
+      if (segment.line > clampedLastLine) {
         break;
       }
 
-      _paintSegment(canvas, segment, _painter.theme.selection);
+      _paintSegment(canvas, segment, color);
     }
+  }
+
+  void _paintSelectionRowSpan(
+    Canvas canvas,
+    int row,
+    int start,
+    int end,
+    Color color,
+  ) {
+    if (end <= start) {
+      return;
+    }
+    final startOffset = Offset(
+      _paintOrigin.dx + (start * _painter.cellSize.width),
+      (row * _painter.cellSize.height) + _paintLineOffset,
+    );
+
+    _painter.paintHighlight(canvas, startOffset, end - start, color);
   }
 
   void _paintSegment(Canvas canvas, BufferSegment segment, Color color) {
     final start = segment.start ?? 0;
     final end = segment.end ?? _terminal.viewWidth;
-    final startOffset = Offset(
-      _paintOrigin.dx + (start * _painter.cellSize.width),
-      (segment.line * _painter.cellSize.height) + _paintLineOffset,
-    );
-
-    _painter.paintHighlight(canvas, startOffset, end - start, color);
+    _paintSelectionRowSpan(canvas, segment.line, start, end, color);
   }
 }

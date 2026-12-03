@@ -46,7 +46,7 @@ class AgentUsageSummary extends StatelessWidget {
       final time = localizations.formatTimeOfDay(
         TimeOfDay.fromDateTime(local),
         alwaysUse24HourFormat:
-            MediaQuery.maybeOf(context)?.alwaysUse24HourFormat ?? false,
+            MediaQuery.maybeAlwaysUse24HourFormatOf(context) ?? false,
       );
       final sameDay =
           local.year == localNow.year &&
