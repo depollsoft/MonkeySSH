@@ -431,8 +431,8 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
 
     return DecoratedBox(
       key: ValueKey('acp-inline-terminal-card-${widget.entry.id}'),
+      position: DecorationPosition.foreground,
       decoration: BoxDecoration(
-        color: surfaces.body,
         borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
         border: Border.all(
           color: focused ? scheme.tertiary : surfaces.border,
@@ -440,186 +440,189 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
         ),
       ),
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm - 1),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ColoredBox(
-              color: surfaces.header,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(10, 0, 4, 0),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 38),
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+        child: ColoredBox(
+          color: surfaces.body,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ColoredBox(
+                color: surfaces.header,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 0, 4, 0),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 38),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                            child: Text.rich(
+                              TextSpan(
+                                children: [
+                                  TextSpan(
+                                    text: '! ',
+                                    style: mono.copyWith(
+                                      fontSize: 11.5,
+                                      height: 1.3,
+                                      fontWeight: FontWeight.w700,
+                                      color: active || focused
+                                          ? accentOnHeader
+                                          : surfaces.mutedText,
+                                    ),
+                                  ),
+                                  TextSpan(
+                                    text: widget.entry.command,
+                                    style: mono.copyWith(
+                                      fontSize: 11.5,
+                                      height: 1.3,
+                                      fontWeight: FontWeight.w600,
+                                      color: scheme.onSurface,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        if (session?.phase ==
+                            AcpInlineTerminalPhase.starting) ...[
+                          CursorBlock(color: accentOnHeader, size: 10),
+                          const SizedBox(width: 4),
+                        ] else if (interactive) ...[
+                          if (focused)
+                            _FocusedBadge(
+                              surface: surfaces.header,
+                              accent: scheme.tertiary,
+                            )
+                          else
+                            GestureDetector(
+                              onTap: _focusTerminal,
+                              behavior: HitTestBehavior.opaque,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                  vertical: 6,
+                                ),
+                                child: Text(
+                                  'Tap to type',
+                                  style: mono.copyWith(
+                                    fontSize: 10.5,
+                                    color: surfaces.mutedText,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ] else if (exitBadge != null)
+                          _InlineExitPill(
+                            exit: exitBadge,
+                            color: exitColor,
+                            scheme: scheme,
+                          ),
+                        if (session != null && active)
+                          _HeaderActionButton(
+                            tooltip: 'Stop command',
+                            icon: Icons.stop_rounded,
+                            color: legibleDiffColor(
+                              scheme.error,
+                              background: surfaces.header,
+                              ink: scheme.onSurface,
+                            ),
+                            onTap: session.stop,
+                          )
+                        else if (session != null)
+                          _HeaderActionButton(
+                            tooltip: 'Run again',
+                            icon: Icons.replay_rounded,
+                            color: surfaces.mutedText,
+                            onTap: () => unawaited(session.restart()),
+                          ),
+                        _HeaderActionButton(
+                          tooltip: _copied ? 'Copied' : 'Copy output',
+                          icon: _copied
+                              ? Icons.check_rounded
+                              : Icons.copy_rounded,
+                          color: _copied
+                              ? legibleColor(
+                                  scheme.primary,
+                                  background: surfaces.header,
+                                )
+                              : surfaces.mutedText,
+                          onTap: () => unawaited(_copyOutput()),
+                        ),
+                        if (session != null && !showUnavailablePlaceholder)
+                          _HeaderActionButton(
+                            tooltip: session.expandedHeight
+                                ? 'Compact terminal'
+                                : 'Expand terminal',
+                            icon: session.expandedHeight
+                                ? Icons.unfold_less_rounded
+                                : Icons.unfold_more_rounded,
+                            color: surfaces.mutedText,
+                            onTap: session.toggleExpandedHeight,
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              Divider(height: 1, color: surfaces.divider),
+              if (showUnavailablePlaceholder)
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 12,
+                  ),
                   child: Row(
                     children: [
+                      Icon(
+                        Icons.error_outline,
+                        size: 16,
+                        color: legibleDiffColor(
+                          scheme.error,
+                          background: surfaces.body,
+                          ink: scheme.onSurface,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
                       Expanded(
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 8),
-                          child: Text.rich(
-                            TextSpan(
-                              children: [
-                                TextSpan(
-                                  text: '! ',
-                                  style: mono.copyWith(
-                                    fontSize: 11.5,
-                                    height: 1.3,
-                                    fontWeight: FontWeight.w700,
-                                    color: active || focused
-                                        ? accentOnHeader
-                                        : surfaces.mutedText,
-                                  ),
-                                ),
-                                TextSpan(
-                                  text: widget.entry.command,
-                                  style: mono.copyWith(
-                                    fontSize: 11.5,
-                                    height: 1.3,
-                                    fontWeight: FontWeight.w600,
-                                    color: scheme.onSurface,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                        child: Text(
+                          'Couldn’t open a terminal on this host.',
+                          style: mono.copyWith(
+                            fontSize: 11.5,
+                            color: surfaces.mutedText,
                           ),
                         ),
                       ),
-                      const SizedBox(width: 6),
-                      if (session?.phase ==
-                          AcpInlineTerminalPhase.starting) ...[
-                        CursorBlock(color: accentOnHeader, size: 10),
-                        const SizedBox(width: 4),
-                      ] else if (interactive) ...[
-                        if (focused)
-                          _FocusedBadge(
-                            surface: surfaces.header,
-                            accent: scheme.tertiary,
-                          )
-                        else
-                          GestureDetector(
-                            onTap: _focusTerminal,
-                            behavior: HitTestBehavior.opaque,
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 4,
-                                vertical: 6,
-                              ),
-                              child: Text(
-                                'Tap to type',
-                                style: mono.copyWith(
-                                  fontSize: 10.5,
-                                  color: surfaces.mutedText,
-                                ),
-                              ),
-                            ),
-                          ),
-                      ] else if (exitBadge != null)
-                        _InlineExitPill(
-                          exit: exitBadge,
-                          color: exitColor,
-                          scheme: scheme,
-                        ),
-                      if (session != null && active)
-                        _HeaderActionButton(
-                          tooltip: 'Stop command',
-                          icon: Icons.stop_rounded,
-                          color: legibleDiffColor(
-                            scheme.error,
-                            background: surfaces.header,
-                            ink: scheme.onSurface,
-                          ),
-                          onTap: session.stop,
-                        )
-                      else if (session != null)
-                        _HeaderActionButton(
-                          tooltip: 'Run again',
-                          icon: Icons.replay_rounded,
-                          color: surfaces.mutedText,
-                          onTap: () => unawaited(session.restart()),
-                        ),
-                      _HeaderActionButton(
-                        tooltip: _copied ? 'Copied' : 'Copy output',
-                        icon: _copied
-                            ? Icons.check_rounded
-                            : Icons.copy_rounded,
-                        color: _copied
-                            ? legibleColor(
-                                scheme.primary,
-                                background: surfaces.header,
-                              )
-                            : surfaces.mutedText,
-                        onTap: () => unawaited(_copyOutput()),
+                      TextButton(
+                        onPressed: () => unawaited(session.restart()),
+                        child: const Text('Run again'),
                       ),
-                      if (session != null && !showUnavailablePlaceholder)
-                        _HeaderActionButton(
-                          tooltip: session.expandedHeight
-                              ? 'Compact terminal'
-                              : 'Expand terminal',
-                          icon: session.expandedHeight
-                              ? Icons.unfold_less_rounded
-                              : Icons.unfold_more_rounded,
-                          color: surfaces.mutedText,
-                          onTap: session.toggleExpandedHeight,
-                        ),
                     ],
                   ),
-                ),
-              ),
-            ),
-            Divider(height: 1, color: surfaces.divider),
-            if (showUnavailablePlaceholder)
-              Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 12,
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.error_outline,
-                      size: 16,
-                      color: legibleDiffColor(
-                        scheme.error,
-                        background: surfaces.body,
-                        ink: scheme.onSurface,
-                      ),
+                )
+              else if (viewport != null)
+                viewport
+              else
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  child: Text(
+                    'Terminal session ended.',
+                    style: mono.copyWith(
+                      fontSize: 11.5,
+                      color: surfaces.mutedText,
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        'Couldn’t open a terminal on this host.',
-                        style: mono.copyWith(
-                          fontSize: 11.5,
-                          color: surfaces.mutedText,
-                        ),
-                      ),
-                    ),
-                    TextButton(
-                      onPressed: () => unawaited(session.restart()),
-                      child: const Text('Run again'),
-                    ),
-                  ],
-                ),
-              )
-            else if (viewport != null)
-              viewport
-            else
-              Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 10,
-                ),
-                child: Text(
-                  'Terminal session ended.',
-                  style: mono.copyWith(
-                    fontSize: 11.5,
-                    color: surfaces.mutedText,
                   ),
                 ),
-              ),
-          ],
+            ],
+          ),
         ),
       ),
     );

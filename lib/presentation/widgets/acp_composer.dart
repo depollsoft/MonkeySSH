@@ -928,6 +928,7 @@ class _AcpComposerState extends State<AcpComposer>
           ? TextCapitalization.none
           : TextCapitalization.sentences,
       textAlignVertical: TextAlignVertical.top,
+      cursorColor: shellMode ? scheme.tertiary : null,
       contentInsertionConfiguration: ContentInsertionConfiguration(
         onContentInserted: _handleInsertedContent,
       ),
