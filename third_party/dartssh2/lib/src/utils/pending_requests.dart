@@ -39,6 +39,10 @@ class PendingRequests<K, V> {
     return true;
   }
 
+  /// Removes the waiter for [key] without completing it. Returns false if
+  /// there is no waiter.
+  bool cancel(K key) => _completers.remove(key) != null;
+
   /// Terminates this collection and fails all current and future waiters.
   bool closeWithError(Object error, [StackTrace? stackTrace]) {
     final didTerminate = terminalState.terminate(error, stackTrace);

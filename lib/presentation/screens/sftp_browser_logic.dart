@@ -37,35 +37,13 @@ Future<T> withSftpOperationTimeout<T>(
 
 /// Lists [remotePath] using a per-page progress timeout so large directories
 /// over high-RTT links keep making progress instead of hitting a single total
-/// deadline, while genuinely stalled channels still time out and close their
-/// remote directory handle.
+/// deadline, while genuinely stalled channels still time out, drop the stalled
+/// waiter, and close their remote directory handle.
 Future<List<SftpName>> listSftpDirectoryWithProgressTimeout(
   SftpClient sftp,
   String remotePath, {
   Duration timeout = _sftpOperationTimeout,
-}) async {
-  if (!SftpClient.isRealClient(sftp)) {
-    return withSftpOperationTimeout(sftp.listdir(remotePath), timeout: timeout);
-  }
-  final iterator = StreamIterator<List<SftpName>>(sftp.readdir(remotePath));
-  final items = <SftpName>[];
-  try {
-    while (await withSftpOperationTimeout(
-      iterator.moveNext(),
-      timeout: timeout,
-    )) {
-      items.addAll(iterator.current);
-    }
-    return items;
-  } finally {
-    unawaited(
-      iterator.cancel().then<void>(
-        (_) {},
-        onError: (Object _, StackTrace _) {},
-      ),
-    );
-  }
-}
+}) => SftpClient.listdirWithPageTimeout(sftp, remotePath, pageTimeout: timeout);
 
 /// User-facing timeout message for SFTP operations.
 String sftpTimeoutMessage(String action) =>

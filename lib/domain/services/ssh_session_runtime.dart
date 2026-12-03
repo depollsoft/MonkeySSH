@@ -63,6 +63,7 @@ class _SshSessionRuntime {
   int _terminalParsePendingChars = 0;
   int _terminalParseOffset = 0;
   bool _shellStreamsPausedForBackpressure = false;
+  bool _shellHadBackpressurePause = false;
   bool _drainingCompletedShell = false;
   Completer<void>? _shellStdoutDone;
   Completer<void>? _shellStderrDone;
@@ -644,6 +645,7 @@ if(!$__flResolved){$__flResolved='cmd'}
     _shellStderrSubscription = null;
     _shellDoneSubscription = null;
     _shellStreamsPausedForBackpressure = false;
+    _shellHadBackpressurePause = false;
     _drainingCompletedShell = false;
     _completeShellStream(_shellStdoutDone);
     _completeShellStream(_shellStderrDone);
@@ -743,6 +745,7 @@ if(!$__flResolved){$__flResolved='cmd'}
   }
 
   void _attachShellStreamPipes(SSHSession shell, Terminal terminal) {
+    _shellHadBackpressurePause = false;
     _drainingCompletedShell = false;
     final stdoutDone = Completer<void>();
     final stderrDone = Completer<void>();
@@ -827,9 +830,9 @@ if(!$__flResolved){$__flResolved='cmd'}
         );
     _shellDoneSubscription = shell.done.asStream().listen(
       (_) {
-        final returnToLoginShell =
-            identical(_shell, shell) && _returnToLoginShell;
-        if (!returnToLoginShell && identical(_shell, shell)) {
+        final isCurrentShell = identical(_shell, shell);
+        final returnToLoginShell = isCurrentShell && _returnToLoginShell;
+        if (isCurrentShell) {
           _drainingCompletedShell = true;
           _syncShellOutputBackpressure();
         }
@@ -861,6 +864,13 @@ if(!$__flResolved){$__flResolved='cmd'}
             }),
           );
           return;
+        }
+        if (isCurrentShell && _hasPendingBackpressureStreamEof()) {
+          unawaited(_drainCompletedShellAndEmitDone(shell, _shellGeneration));
+          return;
+        }
+        if (isCurrentShell) {
+          _drainTerminalParseBacklogNow();
         }
         _emitShellDone(shell);
       },
@@ -927,23 +937,13 @@ if(!$__flResolved){$__flResolved='cmd'}
       'return_to_login_start',
       fields: {'connectionId': _session.connectionId},
     );
-    // If backpressure had paused stdout/stderr, resume them and wait briefly
-    // for stream EOF so output queued on the exiting SSH channel is not lost
-    // before replacing the shell.
-    final wasPausedForBackpressure = _shellStreamsPausedForBackpressure;
+    // If backpressure paused stdout/stderr at any point on this shell, resume
+    // them and wait briefly for stream EOF so buffered events still queued for
+    // asynchronous delivery are not lost before replacing the shell.
     _drainingCompletedShell = true;
     _syncShellOutputBackpressure();
-    if (wasPausedForBackpressure) {
-      final stdoutDone = _shellStdoutDone;
-      final stderrDone = _shellStderrDone;
-      if (stdoutDone != null || stderrDone != null) {
-        await Future.wait<void>(
-          [
-            if (stdoutDone != null) stdoutDone.future,
-            if (stderrDone != null) stderrDone.future,
-          ],
-        ).timeout(const Duration(milliseconds: 250), onTimeout: () => const []);
-      }
+    if (_hasPendingBackpressureStreamEof()) {
+      await _awaitShellStreamsEofAfterBackpressure();
       if (generation != _shellGeneration ||
           !identical(_shell, completedShell)) {
         return;
@@ -971,6 +971,7 @@ if(!$__flResolved){$__flResolved='cmd'}
     _shellStderrSubscription = null;
     _shellDoneSubscription = null;
     _shellStreamsPausedForBackpressure = false;
+    _shellHadBackpressurePause = false;
     _drainingCompletedShell = false;
     _completeShellStream(_shellStdoutDone);
     _completeShellStream(_shellStderrDone);
@@ -1871,6 +1872,41 @@ if(!$__flResolved){$__flResolved='cmd'}
     }
   }
 
+  bool _hasPendingBackpressureStreamEof() {
+    if (!_shellHadBackpressurePause) {
+      return false;
+    }
+    final stdoutDone = _shellStdoutDone;
+    final stderrDone = _shellStderrDone;
+    return (stdoutDone != null && !stdoutDone.isCompleted) ||
+        (stderrDone != null && !stderrDone.isCompleted);
+  }
+
+  Future<void> _awaitShellStreamsEofAfterBackpressure() async {
+    final stdoutDone = _shellStdoutDone;
+    final stderrDone = _shellStderrDone;
+    if (stdoutDone == null && stderrDone == null) {
+      return;
+    }
+    await Future.wait<void>([
+      if (stdoutDone != null) stdoutDone.future,
+      if (stderrDone != null) stderrDone.future,
+    ]).timeout(const Duration(milliseconds: 250), onTimeout: () => const []);
+  }
+
+  Future<void> _drainCompletedShellAndEmitDone(
+    SSHSession completedShell,
+    int generation,
+  ) async {
+    await _awaitShellStreamsEofAfterBackpressure();
+    if (generation != _shellGeneration || !identical(_shell, completedShell)) {
+      return;
+    }
+    _flushPendingShellOutput(drainAll: true);
+    _drainTerminalParseBacklogNow();
+    _emitShellDone(completedShell);
+  }
+
   void _syncShellOutputBackpressure() {
     final pendingTotal =
         _pendingTerminalWriteChars + _terminalParsePendingChars;
@@ -1879,6 +1915,7 @@ if(!$__flResolved){$__flResolved='cmd'}
         !_drainingCompletedShell &&
         pendingTotal >= _terminalBackpressureHighWaterChars) {
       _shellStreamsPausedForBackpressure = true;
+      _shellHadBackpressurePause = true;
       _shellStdoutSubscription?.pause();
       _shellStderrSubscription?.pause();
     } else if (_shellStreamsPausedForBackpressure &&
