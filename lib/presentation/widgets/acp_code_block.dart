@@ -186,6 +186,7 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
           _highlightedLanguage != widget.language) {
         _highlightNow(brightness);
       } else {
+        _spans = _highlightedSpans;
         _cacheCompletedSpans(brightness);
       }
       return;
@@ -283,6 +284,9 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
     _hasPendingStreamHighlight = false;
     if (_highlightedCode == widget.code &&
         _highlightedLanguage == widget.language) {
+      if (!identical(_spans, _highlightedSpans)) {
+        setState(() => _spans = _highlightedSpans);
+      }
       return;
     }
     setState(() => _highlightNow(_brightness!));

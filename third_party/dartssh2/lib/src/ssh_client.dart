@@ -450,9 +450,33 @@ class SSHClient {
 
   final _remoteForwards = <SSHRemoteForward>{};
 
+  Future<void>? _inFlightKeepAlivePing;
+
+  /// Returns the currently outstanding keepalive probe future, or starts a new
+  /// one via [ping] when none is in flight.
+  ///
+  /// Sharing a single outstanding probe across [SSHKeepAlive] and
+  /// [_checkLiveness] ensures a peer that ignores keepalive global requests
+  /// cannot accumulate leaked waiters in [_globalRequestReplyQueue].
+  Future<void> _sharedKeepAlivePing() {
+    final existing = _inFlightKeepAlivePing;
+    if (existing != null) return existing;
+    late final Future<void> probe;
+    probe = ping().whenComplete(() {
+      if (identical(_inFlightKeepAlivePing, probe)) {
+        _inFlightKeepAlivePing = null;
+      }
+    });
+    // Consume late errors so an abandoned timed-out probe cannot surface
+    // unhandled after callers stop awaiting it.
+    probe.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    _inFlightKeepAlivePing = probe;
+    return probe;
+  }
+
   late final _keepAlive = keepAliveInterval != null
       ? SSHKeepAlive(
-          ping: ping,
+          ping: _sharedKeepAlivePing,
           interval: keepAliveInterval!,
           timeout: keepAliveTimeout,
           maxMissed: keepAliveCountMax,
@@ -1075,6 +1099,7 @@ class SSHClient {
       );
     }
     _keepAlive?.stop();
+    _inFlightKeepAlivePing = null;
 
     final terminalError = error ?? SSHStateError('SSH connection closed');
     _terminatePendingOperations(terminalError, stackTrace);
@@ -1258,12 +1283,11 @@ class SSHClient {
   }) async {
     if (isClosed) return false;
     final packetsBefore = _transport.inboundPacketCount;
-    final pingFuture = ping();
+    final pingFuture = _sharedKeepAlivePing();
     try {
       await pingFuture.timeout(timeout);
       return !isClosed;
     } on TimeoutException catch (_, stackTrace) {
-      pingFuture.then<void>((_) {}, onError: (Object _, StackTrace __) {});
       if (isClosed) return false;
       if (_transport.inboundPacketCount != packetsBefore) {
         return true;

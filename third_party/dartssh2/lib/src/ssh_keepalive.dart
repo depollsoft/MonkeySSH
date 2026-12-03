@@ -24,13 +24,15 @@ class SSHKeepAlive {
 
   final void Function(Object error, StackTrace stackTrace)? onTimeout;
 
-  bool _isPinging = false;
+  bool _isChecking = false;
 
   bool _stopped = false;
 
   int _missedCount = 0;
 
   int? _lastObservedInboundPackets;
+
+  Future<dynamic>? _inFlightPing;
 
   SSHKeepAlive({
     required this.ping,
@@ -50,7 +52,7 @@ class SSHKeepAlive {
   }
 
   Future<void> _tick() async {
-    if (_stopped || _isPinging) return;
+    if (_stopped || _isChecking) return;
 
     final readPackets = readInboundPacketCount;
     if (readPackets != null) {
@@ -64,10 +66,31 @@ class SSHKeepAlive {
       _lastObservedInboundPackets = currentPackets;
     }
 
-    _isPinging = true;
+    _isChecking = true;
     final packetsBefore = readPackets?.call();
     try {
-      final pingFuture = ping();
+      var pingFuture = _inFlightPing;
+      if (pingFuture == null) {
+        final started = Future<dynamic>.sync(ping);
+        _inFlightPing = started;
+        // Keep at most one underlying probe outstanding until it actually
+        // settles, and consume late errors so a timed-out probe never escapes
+        // as an unhandled async exception.
+        started.then<void>(
+          (_) {
+            if (identical(_inFlightPing, started)) {
+              _inFlightPing = null;
+            }
+          },
+          onError: (Object _, StackTrace __) {
+            if (identical(_inFlightPing, started)) {
+              _inFlightPing = null;
+            }
+          },
+        );
+        pingFuture = started;
+      }
+
       final replyTimeout = timeout;
       if (replyTimeout == null) {
         await pingFuture;
@@ -75,9 +98,6 @@ class SSHKeepAlive {
         try {
           await pingFuture.timeout(replyTimeout);
         } on TimeoutException catch (error, stackTrace) {
-          // Consume any late completion/error on the abandoned ping future so
-          // it never escapes as an unhandled async error.
-          pingFuture.then<void>((_) {}, onError: (Object _, StackTrace __) {});
           if (_stopped) return;
           if (readPackets != null) {
             final currentPackets = readPackets();
@@ -102,7 +122,7 @@ class SSHKeepAlive {
     } catch (_) {
       // Ignore errors, the client transport will handle disconnection.
     } finally {
-      _isPinging = false;
+      _isChecking = false;
     }
   }
 

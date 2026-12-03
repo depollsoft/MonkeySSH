@@ -172,6 +172,51 @@ void main() {
         expect(parseCount, parsesBeforeCachedRemount);
       },
     );
+
+    testWidgets(
+      'restores highlighted spans when streaming ends with replacement text matching the last highlighted prefix',
+      (tester) async {
+        clearAcpHighlightSpanCache();
+        var parseCount = 0;
+        debugOnAcpCodeBlockHighlightParse = () => parseCount++;
+        addTearDown(() {
+          debugOnAcpCodeBlockHighlightParse = null;
+          clearAcpHighlightSpanCache();
+        });
+
+        Widget buildBlock(String code, {required bool streaming}) =>
+            MaterialApp(
+              home: Scaffold(
+                body: AcpCodeBlock(
+                  code: code,
+                  language: 'dart',
+                  isStreaming: streaming,
+                ),
+              ),
+            );
+
+        const initialCode = 'const a = 1;';
+        const throttledCode = 'const a = 1;\nconst b = 2;';
+
+        // 1. Highlight A on initial streaming frame.
+        await tester.pumpWidget(buildBlock(initialCode, streaming: true));
+        expect(parseCount, 1);
+        expect(find.text(initialCode, findRichText: true), findsOneWidget);
+
+        // 2. Receive AB during the 250ms throttle cooldown.
+        await tester.pumpWidget(buildBlock(throttledCode, streaming: true));
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(parseCount, 1);
+        expect(find.text(throttledCode, findRichText: true), findsOneWidget);
+
+        // 3. Finish streaming with replacement text A: must restore A's spans
+        //    without displaying stale AB and without re-parsing.
+        await tester.pumpWidget(buildBlock(initialCode, streaming: false));
+        expect(parseCount, 1);
+        expect(find.text(initialCode, findRichText: true), findsOneWidget);
+        expect(find.text(throttledCode, findRichText: true), findsNothing);
+      },
+    );
   });
 
   group('MediaQuery aspect isolation on keyboard viewInsets animation', () {
