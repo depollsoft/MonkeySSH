@@ -1612,16 +1612,39 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     bool superseded() =>
         !mounted || !_controller.hasClients || !(isCurrent?.call() ?? true);
     if (!_controller.hasClients) return;
-    var isEarlier = false;
-    var targetChildIndex =
-        (childKey == null ? null : _forwardChildIndexByKey[childKey]) ??
-        _forwardFirstChildIndexByEntry[entryIndex];
+    bool isEarlier;
+    int? targetChildIndex;
+    if (childKey != null) {
+      final forwardMatch = _forwardChildIndexByKey[childKey];
+      if (forwardMatch != null) {
+        isEarlier = false;
+        targetChildIndex = forwardMatch;
+      } else {
+        _materializeEarlierThroughEntry(entryIndex);
+        final earlierMatch = _earlierChildIndexByKey[childKey];
+        if (earlierMatch != null) {
+          isEarlier = true;
+          targetChildIndex = earlierMatch;
+        } else {
+          isEarlier = false;
+        }
+      }
+    } else {
+      isEarlier = false;
+    }
     if (targetChildIndex == null) {
+      // For entry-only jumps (or when a specific key is no longer present),
+      // prefer the chronologically first child of the entry: any child in the
+      // earlier sliver precedes children of the same entry in the forward one.
       _materializeEarlierThroughEntry(entryIndex);
-      targetChildIndex =
-          (childKey == null ? null : _earlierChildIndexByKey[childKey]) ??
-          _earlierFirstChildIndexByEntry[entryIndex];
-      isEarlier = targetChildIndex != null;
+      final earlierMatch = _earlierFirstChildIndexByEntry[entryIndex];
+      if (earlierMatch != null) {
+        isEarlier = true;
+        targetChildIndex = earlierMatch;
+      } else {
+        isEarlier = false;
+        targetChildIndex = _forwardFirstChildIndexByEntry[entryIndex];
+      }
     }
     if (targetChildIndex == null) return;
     if (_awaitingInitialTailJump) {
@@ -1780,23 +1803,30 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
 
     if (forwardSliver != null) {
-      final sliverOrigin =
-          position.pixels - forwardSliver.constraints.scrollOffset;
       final first = forwardSliver.firstChild!;
       final last = forwardSliver.lastChild!;
       final firstIndex = forwardSliver.indexOf(first);
       final lastIndex = forwardSliver.indexOf(last);
       final firstOffset = forwardSliver.childScrollOffset(first) ?? 0;
       final lastOffset = forwardSliver.childScrollOffset(last) ?? firstOffset;
+      // Derive the sliver's viewport origin from a materialized child's reveal
+      // offset rather than `position.pixels - constraints.scrollOffset`, which
+      // collapses to `position.pixels` when the reader is at a negative offset
+      // above the center and the forward sliver's scrollOffset is zero.
+      final viewport = RenderAbstractViewport.maybeOf(first);
+      final sliverOrigin = viewport != null
+          ? viewport.getOffsetToReveal(first, 0).offset - firstOffset
+          : 0.0;
       final averageExtent = averageExtentOf(forwardSliver);
-      return targetChildIndex < firstIndex
-          ? sliverOrigin +
-                firstOffset -
-                (firstIndex - targetChildIndex) * averageExtent
-          : sliverOrigin +
-                lastOffset +
-                last.size.height +
-                (targetChildIndex - lastIndex - 1) * averageExtent;
+      return (targetChildIndex < firstIndex
+              ? sliverOrigin +
+                    firstOffset -
+                    (firstIndex - targetChildIndex) * averageExtent
+              : sliverOrigin +
+                    lastOffset +
+                    last.size.height +
+                    (targetChildIndex - lastIndex - 1) * averageExtent) -
+          topInset;
     }
     if (earlierSliver == null) return null;
     final averageExtent = averageExtentOf(earlierSliver);
@@ -2145,9 +2175,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         _firstQueuedEntryIndex == widget.entries.length &&
         !_historyBeforeQueueEndsWithUsage;
     final forwardChildCount = _forwardChildren.length + (hasFooterRow ? 1 : 0);
-    final semanticChildCount =
-        _forwardChildren.length +
-        (hasEarlierSliver ? _estimatedEarlierChildCount : 0);
+    final earlierSemanticCount = hasEarlierSliver
+        ? _estimatedEarlierChildCount
+        : 0;
+    final semanticChildCount = earlierSemanticCount + _forwardChildren.length;
     final direction = Directionality.of(context);
     final threadContent = AcpImageActions(
       resolver: widget.imageResolver,
@@ -2220,6 +2251,15 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                                   key is ValueKey<String>
                                   ? _earlierChildIndexByKey[key.value]
                                   : null,
+                              semanticIndexCallback: (_, localIndex) {
+                                final chronological =
+                                    _estimatedEarlierChildCount -
+                                    1 -
+                                    localIndex;
+                                return chronological >= 0
+                                    ? chronological
+                                    : null;
+                              },
                             ),
                           ),
                         ),
@@ -2233,6 +2273,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                           delegate: SliverChildBuilderDelegate(
                             _buildForwardListChild,
                             childCount: forwardChildCount,
+                            semanticIndexOffset: earlierSemanticCount,
+                            semanticIndexCallback: (_, localIndex) =>
+                                localIndex < _forwardChildren.length
+                                ? localIndex
+                                : null,
                             findChildIndexCallback: (key) {
                               if (key ==
                                   const ValueKey<String>(
@@ -2323,6 +2368,7 @@ class _LazyEarlierSliverChildDelegate extends SliverChildBuilderDelegate {
     super.builder, {
     required this.estimateChildCount,
     super.findChildIndexCallback,
+    super.semanticIndexCallback,
   }) : super(childCount: null);
 
   final int Function() estimateChildCount;

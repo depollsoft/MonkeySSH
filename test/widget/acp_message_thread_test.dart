@@ -1385,6 +1385,187 @@ void main() {
     },
   );
 
+  testWidgets(
+    'reveals specific chunks and entry starts when the center splits a virtualized entry',
+    (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      final markdown = List.generate(
+        1600,
+        (index) => 'split paragraph $index with enough text to wrap cleanly',
+      ).join('\n\n');
+      final chunks = splitAcpMarkdownForVirtualization(markdown);
+      expect(chunks.length, greaterThanOrEqualTo(4));
+      final entries = <AcpTimelineEntry>[
+        const AcpStatusEntry(id: 'before-split', message: 'before'),
+        AcpAssistantMessageEntry(id: 'split-reply', markdown: markdown),
+      ];
+      Widget buildThread({
+        AcpThreadSearchFocus? searchFocus,
+        int unreadJumpSerial = 0,
+      }) => wrap(
+        SizedBox(
+          height: 240,
+          child: AcpMessageThread(
+            controller: controller,
+            followTail: true,
+            entries: entries,
+            searchFocus: searchFocus,
+            unreadDivider: const AcpThreadUnreadDivider(
+              entryIndex: 1,
+              earlierHistoryUnavailable: false,
+            ),
+            unreadJumpSerial: unreadJumpSerial,
+          ),
+        ),
+      );
+
+      await tester.pumpWidget(buildThread());
+      await tester.pumpAndSettle();
+      final finalChunkKey = ValueKey(
+        'split-reply-markdown-part-${chunks.length - 1}',
+      );
+      expect(find.byKey(finalChunkKey), findsOneWidget);
+
+      // Searching for an earlier chunk of the split entry must reveal that
+      // exact chunk in the reverse sliver rather than falling back to the
+      // forward sliver's final chunk.
+      await tester.pumpWidget(
+        buildThread(
+          searchFocus: const AcpThreadSearchFocus(
+            entryIndex: 1,
+            childKey: 'split-reply-markdown-part-1',
+            entryId: 'split-reply',
+            serial: 1,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('split-reply-markdown-part-1')),
+        findsOneWidget,
+      );
+
+      // An entry-only jump (unread divider) must land on the entry's first
+      // chunk in the reverse sliver rather than the forward chunk.
+      await tester.pumpWidget(buildThread(unreadJumpSerial: 1));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('split-reply')), findsOneWidget);
+      expect(find.byKey(const ValueKey('acp-unread-divider')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'seeks back into an unmounted forward target from a negative scroll offset',
+    (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      final entries = <AcpTimelineEntry>[
+        for (var i = 0; i < 120; i++)
+          AcpAssistantMessageEntry(
+            id: 'seek-msg-$i',
+            markdown: 'Entry $i\n\nFirst body line $i\n\nSecond body line $i',
+          ),
+      ];
+      Widget buildThread({AcpThreadSearchFocus? focus}) => wrap(
+        SizedBox(
+          height: 200,
+          child: AcpMessageThread(
+            controller: controller,
+            followTail: true,
+            entries: entries,
+            searchFocus: focus,
+          ),
+        ),
+      );
+
+      await tester.pumpWidget(buildThread());
+      await tester.pumpAndSettle();
+      // Scroll far into the reverse sliver so the forward target near the end
+      // is unmounted while forwardSliver.constraints.scrollOffset is 0.
+      controller.jumpTo(controller.position.minScrollExtent);
+      await tester.pumpAndSettle();
+      expect(controller.offset, lessThan(-500));
+      expect(find.byKey(const ValueKey('seek-msg-118')), findsNothing);
+
+      await tester.pumpWidget(
+        buildThread(
+          focus: const AcpThreadSearchFocus(
+            entryIndex: 118,
+            childKey: 'seek-msg-118',
+            entryId: 'seek-msg-118',
+            serial: 1,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('seek-msg-118')), findsOneWidget);
+      expect(controller.offset, greaterThan(0));
+    },
+  );
+
+  testWidgets(
+    'assigns chronological semantic indexes across earlier and forward slivers',
+    (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(
+        wrap(
+          SizedBox(
+            height: 240,
+            child: AcpMessageThread(
+              controller: controller,
+              followTail: true,
+              footer: const SizedBox(height: 12),
+              entries: [
+                for (var i = 0; i < 200; i++)
+                  AcpStatusEntry(id: 'sem-$i', message: 'status $i'),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      int semanticIndexOf(String key) {
+        final indexed = find
+            .ancestor(
+              of: find.byKey(ValueKey(key)),
+              matching: find.byType(IndexedSemantics),
+            )
+            .first;
+        return tester.widget<IndexedSemantics>(indexed).index;
+      }
+
+      // Forward sliver tail rows keep their chronological indexes (not 0..47)
+      // and the trailing footer is not indexed as a transcript row.
+      expect(semanticIndexOf('sem-199'), 199);
+      expect(
+        find.ancestor(
+          of: find.byKey(const ValueKey('acp-message-thread-footer')),
+          matching: find.byType(IndexedSemantics),
+        ),
+        findsNothing,
+      );
+
+      // Crossing the center seam yields contiguous chronological indexes:
+      // 151 in the earlier sliver immediately before 152 in the forward sliver.
+      controller.jumpTo(-80);
+      await tester.pumpAndSettle();
+      expect(semanticIndexOf('sem-151'), 151);
+      expect(semanticIndexOf('sem-152'), 152);
+
+      // The oldest row at the top of the reverse sliver has semantic index 0.
+      for (var step = 0; step < 8; step++) {
+        controller.jumpTo(controller.position.minScrollExtent);
+        await tester.pump();
+        if (find.byKey(const ValueKey('sem-0')).evaluate().isNotEmpty) break;
+      }
+      expect(find.byKey(const ValueKey('sem-0')), findsOneWidget);
+      expect(semanticIndexOf('sem-0'), 0);
+    },
+  );
+
   testWidgets('keeps long transcripts lazy', (tester) async {
     await tester.pumpWidget(
       wrap(
