@@ -479,3 +479,90 @@ func TestAcpBridgeLiveStreamingBufferedDelivery(t *testing.T) {
 		t.Fatal("writeClient did not exit after detach")
 	}
 }
+
+func TestAcpWireFrameDisablesHTMLEscaping(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	msg := acpWireMessage{
+		Version: acpBridgeProtocolVersion,
+		Type:    "output",
+		Data:    json.RawMessage(`{"text":"a < b && c > d"}`),
+	}
+	if err := writeAcpWireFrame(&buf, msg); err != nil {
+		t.Fatalf("writeAcpWireFrame failed: %v", err)
+	}
+	got := buf.String()
+	if strings.Contains(got, `\u003c`) || strings.Contains(got, `\u003e`) || strings.Contains(got, `\u0026`) {
+		t.Fatalf("writeAcpWireFrame HTML-escaped payload: %s", got)
+	}
+	if !strings.Contains(got, `a < b && c > d`) {
+		t.Fatalf("writeAcpWireFrame missing literal operators: %s", got)
+	}
+}
+
+func TestAcpBridgeRecordAckTrimsAcknowledgedReplay(t *testing.T) {
+	t.Parallel()
+	bridge := &acpBridge{
+		id:                   "ack-trim-test",
+		state:                "running",
+		startedAt:            time.Now(),
+		lastActivity:         time.Now(),
+		clients:              map[string]*acpBridgeClient{},
+		ackedReplayKeepBytes: 512,
+	}
+	client := &acpBridgeClient{
+		id:        "c1",
+		send:      make(chan acpWireMessage, 32),
+		done:      make(chan struct{}),
+		displaced: make(chan struct{}),
+	}
+	bridge.clients[client.id] = client
+
+	payload := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"pad":"` + strings.Repeat("x", 200) + `"}}`)
+	for i := 0; i < 10; i++ {
+		if !bridge.publish("output", payload, "", nil) {
+			t.Fatalf("publish %d failed", i)
+		}
+	}
+	beforeLen := len(bridge.replay)
+	beforeBytes := bridge.replayBytes
+	if beforeLen != 10 {
+		t.Fatalf("expected 10 replay events before ack, got %d", beforeLen)
+	}
+
+	bridge.recordAck(client.id, 8)
+	bridge.mu.Lock()
+	afterLen := len(bridge.replay)
+	afterBytes := bridge.replayBytes
+	firstSeq := bridge.replay[0].message.Sequence
+	bridge.mu.Unlock()
+
+	if afterLen >= beforeLen || afterBytes >= beforeBytes {
+		t.Fatalf("expected ack to trim replay: len %d->%d bytes %d->%d", beforeLen, afterLen, beforeBytes, afterBytes)
+	}
+	if firstSeq <= 1 || firstSeq > 9 {
+		t.Fatalf("unexpected oldest retained sequence after ack(8): %d", firstSeq)
+	}
+}
+
+func TestAgentSessionWatchPollIntervalBackoff(t *testing.T) {
+	t.Parallel()
+	watch := &agentSessionWatch{}
+	want := []time.Duration{
+		2 * time.Second,
+		2 * time.Second,
+		2 * time.Second,
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		16 * time.Second,
+		30 * time.Second,
+		30 * time.Second,
+	}
+	for polls, expected := range want {
+		watch.unresolvedPolls = polls
+		if got := watch.pollInterval(); got != expected {
+			t.Fatalf("unresolvedPolls=%d: pollInterval() = %v, want %v", polls, got, expected)
+		}
+	}
+}

@@ -584,13 +584,22 @@ class MonkeyMuxService implements RemoteMultiplexerService {
         _cacheWindowSnapshot(key, window);
         final windows = state.windows;
         if (windows != null) {
-          _scheduleAgentMetadataRefresh(
-            session,
-            sessionName,
-            key,
-            windows,
-            force: forceAgentMetadataRefresh,
-          );
+          final panePids = _monkeyMuxAgentPanePids(windows);
+          final alreadyProbedSamePanes =
+              !forceAgentMetadataRefresh &&
+              state.agentMetadataRefreshedAt != null &&
+              state.agentMetadataLastPanePids != null &&
+              panePids.isNotEmpty &&
+              panePids.every(state.agentMetadataLastPanePids!.contains);
+          if (!alreadyProbedSamePanes) {
+            _scheduleAgentMetadataRefresh(
+              session,
+              sessionName,
+              key,
+              windows,
+              force: forceAgentMetadataRefresh,
+            );
+          }
         }
       },
       onDispose: () {
@@ -1630,6 +1639,7 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     _MonkeyMuxWatchKey key,
     List<TmuxWindow> windows, {
     bool force = false,
+    bool bypassFreshTtl = false,
   }) {
     final observer = _states[key]?.observer;
     final panePids = _monkeyMuxAgentPanePids(windows);
@@ -1661,10 +1671,14 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     }
     final lastRefresh = state.agentMetadataRefreshedAt;
     if (!force &&
+        !bypassFreshTtl &&
         lastRefresh != null &&
         DateTime.now().difference(lastRefresh) <
             _agentSessionMetadataFreshTtl) {
       return;
+    }
+    if (force) {
+      state.agentMetadataUnchangedCount = 0;
     }
     state.agentMetadataRequestPanePids = panePids;
     late final Future<void> request;
@@ -1677,12 +1691,19 @@ class MonkeyMuxService implements RemoteMultiplexerService {
       if (metadataByPanePid == null) {
         return;
       }
+      state.agentMetadataLastPanePids = Set<int>.of(panePids);
       final previousWindows = state.windows ?? windows;
       final result = _applyMonkeyMuxAgentSessionMetadata(
         previousWindows,
         metadataByPanePid,
       );
-      if (!result.changed) return;
+      if (!result.changed) {
+        if (state.agentMetadataUnchangedCount < 3) {
+          state.agentMetadataUnchangedCount += 1;
+        }
+        return;
+      }
+      state.agentMetadataUnchangedCount = 0;
       _replaceCachedWindows(key, result.windows);
       state.observer?.emitWindowList(state.windows ?? result.windows);
     });
@@ -1726,40 +1747,54 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     if (state.agentMetadataPeriodicTimer != null) {
       return;
     }
-    state.agentMetadataPeriodicTimer = Timer(
-      _agentSessionMetadataPeriodicRefreshInterval,
-      () {
-        state.agentMetadataPeriodicTimer = null;
-        final refreshContext = state.agentMetadataPeriodicContext;
-        if (refreshContext == null) {
-          return;
-        }
-        final windows = state.windows;
-        if (state.observer == null ||
-            windows == null ||
-            _monkeyMuxAgentPanePids(windows).isEmpty) {
-          state.agentMetadataPeriodicContext = null;
-          return;
-        }
-        // Nobody sees the window bar while the app is backgrounded, so keep
-        // the host from running ps/lsof probes until it comes back.
-        if (_isAppBackgrounded()) {
-          _ensureAgentMetadataPeriodicRefresh(
-            refreshContext.session,
-            refreshContext.sessionName,
-            key,
-          );
-          return;
-        }
-        _scheduleAgentMetadataRefresh(
+    var delay = _agentSessionMetadataPeriodicRefreshInterval;
+    if (delay >= const Duration(seconds: 5) &&
+        state.agentMetadataUnchangedCount > 0) {
+      final multiplier = 1 << state.agentMetadataUnchangedCount;
+      const maxDelay = Duration(seconds: 60);
+      final backedOff = Duration(
+        milliseconds: delay.inMilliseconds * multiplier,
+      );
+      delay = backedOff > maxDelay ? maxDelay : backedOff;
+    }
+    state.agentMetadataPeriodicTimer = Timer(delay, () {
+      state.agentMetadataPeriodicTimer = null;
+      final refreshContext = state.agentMetadataPeriodicContext;
+      if (refreshContext == null) {
+        return;
+      }
+      final windows = state.windows;
+      if (state.observer == null ||
+          windows == null ||
+          _monkeyMuxAgentPanePids(windows).isEmpty) {
+        state.agentMetadataPeriodicContext = null;
+        return;
+      }
+      // Nobody sees the window bar while the app is backgrounded, so keep
+      // the host from running ps/lsof probes until it comes back.
+      if (_isAppBackgrounded()) {
+        _ensureAgentMetadataPeriodicRefresh(
           refreshContext.session,
           refreshContext.sessionName,
           key,
-          windows,
-          force: true,
         );
-      },
-    );
+        return;
+      }
+      _scheduleAgentMetadataRefresh(
+        refreshContext.session,
+        refreshContext.sessionName,
+        key,
+        windows,
+        bypassFreshTtl: true,
+      );
+      // Reschedule the periodic timer with the updated backoff if the probe
+      // was skipped or completed.
+      _ensureAgentMetadataPeriodicRefresh(
+        refreshContext.session,
+        refreshContext.sessionName,
+        key,
+      );
+    });
   }
 
   static void _cacheWindows(_MonkeyMuxWatchKey key, List<TmuxWindow> windows) {
@@ -1817,6 +1852,8 @@ class _MonkeyMuxSessionState {
   Future<List<TmuxWindow>>? windowListRequest;
   Future<void>? agentMetadataRequest;
   Set<int>? agentMetadataRequestPanePids;
+  Set<int>? agentMetadataLastPanePids;
+  int agentMetadataUnchangedCount = 0;
   List<TmuxWindow>? agentMetadataPendingWindows;
   bool agentMetadataPendingForced = false;
   DateTime? agentMetadataRefreshedAt;
@@ -1837,6 +1874,8 @@ class _MonkeyMuxSessionState {
     cancelAgentMetadataPeriodicRefresh();
     windowListRequest?.ignore();
     agentMetadataRequest?.ignore();
+    agentMetadataLastPanePids = null;
+    agentMetadataUnchangedCount = 0;
     windows = null;
     serverStatus = null;
     windowListRequest = null;

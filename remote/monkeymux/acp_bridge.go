@@ -32,6 +32,7 @@ const (
 	acpMaxFrameBytes            = 20 * 1024 * 1024
 	acpReplayEventOverheadBytes = 128
 	acpReplayMaxBytes           = 40 * 1024 * 1024
+	acpAckedReplayKeepBytes     = 4 * 1024 * 1024
 	acpAdaptiveReplayMaxBytes   = 1 * 1024 * 1024
 	// Tiny streaming deltas used to hit a 1,024-event cap long before the
 	// memory budget, making ordinary sessions unreplayable after an app restart.
@@ -211,6 +212,7 @@ type acpBridgeClient struct {
 	leaseAware     bool
 	lastSeen       time.Time
 	acceptedInputs uint64
+	ackedSequence  uint64
 	// inputRefused is set once the provider failed to take an input frame
 	// from this connection. Later frames are refused, so acceptedInputs
 	// stays the exact prefix of frames the provider took.
@@ -259,18 +261,20 @@ type acpBridge struct {
 	pendingReplayBytes   int
 	// pendingReplayMaxBytes overrides acpPendingReplayMaxBytes when positive (used by tests).
 	pendingReplayMaxBytes int
-	clients               map[string]*acpBridgeClient
-	writerClientID        string
-	writerLastInput       time.Time
-	acceptedByClient      map[string]acpAcceptedInputs
-	acceptedOrder         []string
-	lastWriterLabel       string
-	lastWriterToken       string
-	leaseEverHeld         bool
-	now                   func() time.Time
-	leaseLinger           time.Duration
-	clientWriteTimeout    time.Duration
-	pendingRequests       map[string]struct{}
+	// ackedReplayKeepBytes overrides acpAckedReplayKeepBytes when positive (used by tests).
+	ackedReplayKeepBytes int
+	clients              map[string]*acpBridgeClient
+	writerClientID       string
+	writerLastInput      time.Time
+	acceptedByClient     map[string]acpAcceptedInputs
+	acceptedOrder        []string
+	lastWriterLabel      string
+	lastWriterToken      string
+	leaseEverHeld        bool
+	now                  func() time.Time
+	leaseLinger          time.Duration
+	clientWriteTimeout   time.Duration
+	pendingRequests      map[string]struct{}
 	// claimedRequests holds provider requests whose answer is being written
 	// to the provider, and whether the provider cancelled one meanwhile.
 	claimedRequests      map[string]bool
@@ -2600,11 +2604,60 @@ func (b *acpBridge) refuseClientInput(client *acpBridgeClient) {
 	client.inputRefused = true
 }
 
+func (b *acpBridge) ackedReplayKeepLimit() int {
+	if b.ackedReplayKeepBytes > 0 {
+		return b.ackedReplayKeepBytes
+	}
+	return acpAckedReplayKeepBytes
+}
+
+// trimAckedReplayLocked evicts already-acknowledged leading replay events once
+// the buffer grows past the recent-resume keep window, so long chats do not
+// pin 40 MiB of host RAM while every connected client is caught up.
+func (b *acpBridge) trimAckedReplayLocked() {
+	keepBytes := b.ackedReplayKeepLimit()
+	if b.replayReaders > 0 || b.replayBytes <= keepBytes || len(b.replay) <= 1 || len(b.clients) == 0 {
+		return
+	}
+	var minAck uint64
+	for _, client := range b.clients {
+		if client.ackedSequence == 0 {
+			return
+		}
+		if minAck == 0 || client.ackedSequence < minAck {
+			minAck = client.ackedSequence
+		}
+	}
+	if minAck == 0 {
+		return
+	}
+	evicted := false
+	for b.replayBytes > keepBytes && len(b.replay) > 1 {
+		head := b.replay[0]
+		if head.pendingID != "" || head.message.Sequence == 0 || head.message.Sequence > minAck {
+			break
+		}
+		b.replayBytes -= head.bytes
+		b.replay[0] = acpReplayEvent{}
+		b.replay = b.replay[1:]
+		evicted = true
+	}
+	if evicted && cap(b.replay) > 64 && len(b.replay)*4 < cap(b.replay) {
+		compacted := make([]acpReplayEvent, len(b.replay))
+		copy(compacted, b.replay)
+		b.replay = compacted
+	}
+}
+
 func (b *acpBridge) recordAck(clientID string, sequence uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if _, ok := b.clients[clientID]; ok && sequence <= b.nextSequence {
+	if client, ok := b.clients[clientID]; ok && sequence <= b.nextSequence {
 		b.lastActivity = time.Now()
+		if sequence > client.ackedSequence {
+			client.ackedSequence = sequence
+			b.trimAckedReplayLocked()
+		}
 	}
 }
 
@@ -2914,27 +2967,40 @@ func readAcpWireFrame(reader *bufio.Reader) (acpWireMessage, error) {
 	return message, nil
 }
 
+// marshalAcpWireFrame encodes message as compact NDJSON without HTML-escaping
+// `<`, `>`, or `&`, matching the control-channel encoder and avoiding 6x bloat
+// on code, diffs, and markup streamed through the bridge.
+func marshalAcpWireFrame(message acpWireMessage) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(message); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 // acpWireFrameFits reports whether message stays within the wire limit once
-// written. Encoding compacts the opaque data but escapes <, > and & to six
-// bytes each (U+2028 and U+2029 to twice their size), so data under an eighth
-// of the limit always fits and only larger frames are encoded to check.
+// written. With HTML escaping disabled, only U+2028 and U+2029 double in size,
+// so data under a quarter of the limit always fits and only larger frames are
+// encoded to check.
 func acpWireFrameFits(message acpWireMessage) bool {
-	if len(message.Data) < acpMaxFrameBytes/8 {
+	if len(message.Data) < acpMaxFrameBytes/4 {
 		return true
 	}
-	data, err := json.Marshal(message)
-	return err == nil && len(data)+1 <= acpMaxFrameBytes
+	data, err := marshalAcpWireFrame(message)
+	return err == nil && len(data) <= acpMaxFrameBytes
 }
 
 func writeAcpWireFrame(writer io.Writer, message acpWireMessage) error {
-	data, err := json.Marshal(message)
+	data, err := marshalAcpWireFrame(message)
 	if err != nil {
 		return err
 	}
-	if len(data)+1 > acpMaxFrameBytes {
+	if len(data) > acpMaxFrameBytes {
 		return errors.New("ACP bridge frame exceeds limit")
 	}
-	_, err = writer.Write(append(data, '\n'))
+	_, err = writer.Write(data)
 	return err
 }
 

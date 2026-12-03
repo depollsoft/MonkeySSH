@@ -12,7 +12,10 @@ import (
 	"time"
 )
 
-const agentSessionStorePollInterval = 2 * time.Second
+const (
+	agentSessionStorePollInterval    = 2 * time.Second
+	agentSessionStoreMaxPollInterval = 30 * time.Second
+)
 
 // agentSessionStoreClock times store reads; tests replace it.
 var agentSessionStoreClock = time.Now
@@ -23,10 +26,23 @@ type agentSessionWatch struct {
 	tool, cwd                     string
 	pid, registryPID              int
 	started, pidStarted, lastPoll time.Time
+	unresolvedPolls               int
 	baseline                      map[string]bool
 	firstSeen                     map[string]time.Time
 	processPIDs, claudePIDs       map[int]bool
 	done, exited                  bool
+}
+
+func (w *agentSessionWatch) pollInterval() time.Duration {
+	if w.unresolvedPolls <= 3 {
+		return agentSessionStorePollInterval
+	}
+	shift := min(w.unresolvedPolls-3, 4)
+	interval := agentSessionStorePollInterval << shift
+	if interval > agentSessionStoreMaxPollInterval {
+		return agentSessionStoreMaxPollInterval
+	}
+	return interval
 }
 
 type agentSessionCandidate struct {
@@ -668,11 +684,14 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 		return
 	}
 	if watch != nil {
-		if !watch.lastPoll.IsZero() && now.Sub(watch.lastPoll) < agentSessionStorePollInterval {
+		if !watch.lastPoll.IsZero() && now.Sub(watch.lastPoll) < watch.pollInterval() {
 			s.mu.Unlock()
 			return
 		}
 		watch.lastPoll = now
+		if !exact {
+			watch.unresolvedPolls++
+		}
 	}
 	if exact && tool == "claude" {
 		if watch != nil && watch.exited {
