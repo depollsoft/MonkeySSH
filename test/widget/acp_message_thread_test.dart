@@ -1566,6 +1566,228 @@ void main() {
     },
   );
 
+  testWidgets(
+    'reindexes both slivers when lazy materialization refines the earlier child count',
+    (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      // Three 5,001-char lines total 15,005 chars (estimated as ceil(15005/8192)=2
+      // rows), while line-boundary splitting produces 3 separate chunks.
+      final line = '${'a' * 5000}\n';
+      final threeLineMarkdown = '$line$line$line';
+      expect(
+        splitAcpMarkdownForVirtualization(threeLineMarkdown),
+        hasLength(3),
+      );
+      await tester.pumpWidget(
+        wrap(
+          SizedBox(
+            height: 240,
+            child: AcpMessageThread(
+              controller: controller,
+              followTail: true,
+              entries: [
+                AcpAssistantMessageEntry(
+                  id: 'tricky-earlier',
+                  markdown: threeLineMarkdown,
+                ),
+                for (var i = 0; i < 60; i++)
+                  AcpStatusEntry(id: 'reindex-$i', message: 'status $i'),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Scroll up to materialize 'tricky-earlier' so the earlier count grows
+      // from its estimate (14) to its exact count (15), triggering a reindex.
+      for (var step = 0; step < 12; step++) {
+        controller.jumpTo(controller.position.minScrollExtent);
+        await tester.pump();
+        if (find
+            .byKey(const ValueKey('tricky-earlier'))
+            .evaluate()
+            .isNotEmpty) {
+          break;
+        }
+      }
+      await tester.pumpAndSettle();
+
+      expect(
+        tester
+            .widget<CustomScrollView>(find.byType(CustomScrollView))
+            .semanticChildCount,
+        63,
+      );
+      final firstIndexed = find
+          .ancestor(
+            of: find.byKey(const ValueKey('tricky-earlier')),
+            matching: find.byType(IndexedSemantics),
+          )
+          .first;
+      expect(tester.widget<IndexedSemantics>(firstIndexed).index, 0);
+
+      controller.jumpTo(controller.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      final lastIndexed = find
+          .ancestor(
+            of: find.byKey(const ValueKey('reindex-59')),
+            matching: find.byType(IndexedSemantics),
+          )
+          .first;
+      expect(tester.widget<IndexedSemantics>(lastIndexed).index, 62);
+    },
+  );
+
+  testWidgets(
+    'replacing a split center entry with a shorter one drops obsolete earlier chunks',
+    (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      final longMarkdown = List.generate(
+        1600,
+        (index) => 'shrinkable paragraph $index with text to wrap',
+      ).join('\n\n');
+      final entries = ValueNotifier<List<AcpTimelineEntry>>([
+        const AcpStatusEntry(id: 'before-shrink', message: 'before'),
+        AcpAssistantMessageEntry(id: 'shrink-entry', markdown: longMarkdown),
+      ]);
+      addTearDown(entries.dispose);
+
+      await tester.pumpWidget(
+        wrap(
+          SizedBox(
+            height: 240,
+            child: ValueListenableBuilder<List<AcpTimelineEntry>>(
+              valueListenable: entries,
+              builder: (_, current, _) => AcpMessageThread(
+                controller: controller,
+                followTail: true,
+                entries: current,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Replace the split entry with a single-chunk version.
+      entries.value = const [
+        AcpStatusEntry(id: 'before-shrink', message: 'before'),
+        AcpAssistantMessageEntry(id: 'shrink-entry', markdown: 'Short now'),
+      ];
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('shrink-entry')), findsOneWidget);
+      expect(find.text('Short now', findRichText: true), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('shrink-entry-markdown-part-1')),
+        findsNothing,
+      );
+      expect(
+        tester
+            .widget<CustomScrollView>(find.byType(CustomScrollView))
+            .semanticChildCount,
+        2,
+      );
+    },
+  );
+
+  testWidgets(
+    'live-follow remount ignores an old scroll anchor and uses the current tail',
+    (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      AcpThreadScrollAnchor? reportedAnchor;
+      await tester.pumpWidget(
+        wrap(
+          SizedBox(
+            height: 240,
+            child: AcpMessageThread(
+              controller: controller,
+              followTail: true,
+              initialScrollAnchor: const AcpThreadScrollAnchor(
+                entryId: 'remount-0',
+                childKey: 'remount-0',
+              ),
+              onScrollAnchorChanged: (anchor) => reportedAnchor = anchor,
+              entries: [
+                for (var i = 0; i < 120; i++)
+                  AcpStatusEntry(id: 'remount-$i', message: 'status $i'),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(reportedAnchor?.entryId, isNot('remount-0'));
+      expect(find.byKey(const ValueKey('remount-119')), findsOneWidget);
+      expect(find.byKey(const ValueKey('remount-0')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'growing the viewport far into negative offsets keeps visible history steady',
+    (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      final height = ValueNotifier<double>(240);
+      addTearDown(height.dispose);
+      final followTail = ValueNotifier<bool>(true);
+      addTearDown(followTail.dispose);
+      AcpThreadScrollAnchor? latestAnchor;
+      await tester.pumpWidget(
+        wrap(
+          ValueListenableBuilder<double>(
+            valueListenable: height,
+            builder: (_, currentHeight, _) => ValueListenableBuilder<bool>(
+              valueListenable: followTail,
+              builder: (_, following, _) => Align(
+                alignment: Alignment.topCenter,
+                child: SizedBox(
+                  height: currentHeight,
+                  child: AcpMessageThread(
+                    controller: controller,
+                    followTail: following,
+                    onScrollAnchorChanged: (anchor) => latestAnchor = anchor,
+                    entries: [
+                      for (var i = 0; i < 100; i++)
+                        AcpStatusEntry(id: 'neg-grow-$i', message: 'status $i'),
+                      AcpThoughtEntry(
+                        id: 'neg-thought',
+                        markdown: 'reasoning ' * 5000,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final anchorBefore = latestAnchor;
+
+      // Leave live-follow and scroll far into negative offsets so reverse
+      // child 0 is unmounted while the forward tail is ~268 px tall.
+      followTail.value = false;
+      await tester.pump();
+      controller.jumpTo(-1200);
+      await tester.pumpAndSettle();
+      expect(controller.offset, closeTo(-1200, 1));
+
+      // Grow the viewport taller than the forward sliver (as closing the
+      // keyboard does); promotion must defer while reverse child 0 is unmounted
+      // so the center anchor does not move without an offset correction.
+      height.value = 600;
+      await tester.pumpAndSettle();
+      expect(latestAnchor, anchorBefore);
+      expect(controller.offset, closeTo(-1200 - 360, 1));
+    },
+  );
+
   testWidgets('keeps long transcripts lazy', (tester) async {
     await tester.pumpWidget(
       wrap(

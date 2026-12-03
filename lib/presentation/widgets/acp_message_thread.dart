@@ -394,6 +394,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   /// earlier entry has been materialized into [_earlierChildren].
   int _earlierNextEntryIndex = 0;
   int _estimatedUnmaterializedEarlierChildren = 0;
+  int _preAnchorFromRunCount = 0;
+  int _builtEarlierSemanticCount = 0;
+  bool _semanticReindexScheduled = false;
 
   int _firstQueuedEntryIndex = 0;
   bool _historyBeforeQueueEndsWithUsage = false;
@@ -593,6 +596,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _earlierChildren.clear();
       _earlierNextEntryIndex = 0;
       _estimatedUnmaterializedEarlierChildren = 0;
+      _preAnchorFromRunCount = 0;
       _rebuildForwardIndexes();
       _rebuildEarlierIndexes();
       _reportScrollAnchor();
@@ -611,6 +615,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _earlierChildren.clear();
       _earlierNextEntryIndex = 0;
       _estimatedUnmaterializedEarlierChildren = 0;
+      _preAnchorFromRunCount = 0;
       _rebuildForwardIndexes();
       _rebuildEarlierIndexes();
       _reportScrollAnchor();
@@ -641,10 +646,15 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         _anchorRunStartEntryIndex = runStart;
         _forwardChildren = tailChildren.sublist(splitAt);
         final preAnchorFromRun = tailChildren.sublist(0, splitAt);
+        final exactAnchorSurvived =
+            _forwardChildren.isNotEmpty &&
+            _forwardChildren.first.keyValue == previousAnchor.childKey;
         final canReuseEarlier =
+            exactAnchorSurvived &&
             previousEntries != null &&
             previousSplit == nextSplit &&
             previousRunStart == runStart &&
+            _preAnchorFromRunCount == preAnchorFromRun.length &&
             _entriesPrefixUnchanged(
               previousEntries,
               widget.entries,
@@ -668,7 +678,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   }
 
   void _initializeAnchor(int? nextSplit) {
-    final initialAnchor = _hasInitializedAnchor
+    final initialAnchor = _hasInitializedAnchor || widget.followTail
         ? null
         : widget.initialScrollAnchor;
     _hasInitializedAnchor = true;
@@ -785,6 +795,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _earlierChildren
       ..clear()
       ..addAll(preAnchorFromRun.reversed);
+    _preAnchorFromRunCount = preAnchorFromRun.length;
     _earlierNextEntryIndex = nextEntryIndex;
     _estimatedUnmaterializedEarlierChildren = nextEntryIndex == 0
         ? 0
@@ -962,6 +973,17 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       final reverseIndex = _earlierChildren.length;
       _earlierChildren.add(child);
       _indexEarlierChild(child, reverseIndex);
+    }
+    if (_estimatedEarlierChildCount != _builtEarlierSemanticCount &&
+        !_semanticReindexScheduled) {
+      _semanticReindexScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _semanticReindexScheduled = false;
+        if (mounted &&
+            _estimatedEarlierChildCount != _builtEarlierSemanticCount) {
+          setState(() {});
+        }
+      });
     }
   }
 
@@ -1269,8 +1291,18 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         promotedHeight = first.size.height;
       }
     }
+    final needsOffsetCorrection =
+        (!widget.followTail || _userOwnsScrollPosition) &&
+        position.pixels < -0.5;
+    if (needsOffsetCorrection &&
+        (promotedHeight == null || promotedHeight <= 0)) {
+      return;
+    }
     setState(() {
       final promoted = _earlierChildren.removeAt(0);
+      if (_preAnchorFromRunCount > 0) {
+        _preAnchorFromRunCount -= 1;
+      }
       _forwardChildren = <AcpThreadChild>[promoted, ..._forwardChildren];
       if (promoted.entryIndex < _anchorRunStartEntryIndex) {
         _anchorRunStartEntryIndex = promoted.entryIndex;
@@ -1279,11 +1311,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _rebuildEarlierIndexes();
       _reportScrollAnchor();
     });
-    if (promotedHeight != null &&
-        promotedHeight > 0 &&
-        (!widget.followTail || _userOwnsScrollPosition) &&
-        position.pixels < -0.5) {
-      position.correctPixels(position.pixels + promotedHeight);
+    if (needsOffsetCorrection) {
+      position.correctPixels(position.pixels + promotedHeight!);
     }
     _scheduleStickyUpdate();
     _scheduleTailAnchor(reset: true);
@@ -2179,6 +2208,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     final earlierSemanticCount = hasEarlierSliver
         ? _estimatedEarlierChildCount
         : 0;
+    _builtEarlierSemanticCount = earlierSemanticCount;
     final semanticChildCount = earlierSemanticCount + _forwardChildren.length;
     final direction = Directionality.of(context);
     final threadContent = AcpImageActions(
