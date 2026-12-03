@@ -9883,17 +9883,21 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!mounted || requestGeneration != _nativeAcpWindowRequestGeneration) {
       return;
     }
+    final matchedRemoteSessionId =
+        remoteSessionId != null &&
+            remoteSessionId.isNotEmpty &&
+            matchesRequestedSession(remoteSessionId)
+        ? remoteSessionId
+        : null;
     final acpSessionId =
         requestedSessionId ??
         (requestedSessionRef != null
             ? (tracked?.key.acpSessionId ??
                   recent?.acpSessionId ??
-                  ((remoteSessionId?.isNotEmpty ?? false)
-                      ? remoteSessionId
-                      : null))
-            : ((remoteSessionId?.isNotEmpty ?? false)
-                  ? remoteSessionId!
-                  : tracked?.key.acpSessionId ?? recent?.acpSessionId));
+                  matchedRemoteSessionId)
+            : (matchedRemoteSessionId ??
+                  tracked?.key.acpSessionId ??
+                  recent?.acpSessionId));
     if (acpSessionId == null || acpSessionId.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(

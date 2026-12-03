@@ -11575,6 +11575,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         'push_bridge',
         'window_id_only',
         'fork_ref',
+        'unmatched_fork_ref',
         'other_native_active',
         'missing_push',
       ]) {
@@ -11612,10 +11613,11 @@ void registerTerminalScreenTests({required int partIndex}) {
                         key: primaryKey,
                         providerLabel: 'Antigravity',
                       ),
-                      fakeAcpSession(
-                        key: forkKey,
-                        providerLabel: 'Antigravity',
-                      ),
+                      if (scenario != 'unmatched_fork_ref')
+                        fakeAcpSession(
+                          key: forkKey,
+                          providerLabel: 'Antigravity',
+                        ),
                       fakeAcpSession(key: otherKey, providerLabel: 'Pi'),
                     ],
                   )
@@ -11623,7 +11625,24 @@ void registerTerminalScreenTests({required int partIndex}) {
                   ..reconnectSessionState = fakeAcpSession(
                     key: targetKey,
                     providerLabel: 'Antigravity',
-                  );
+                  )
+                  ..remoteBridges = [
+                    MonkeyMuxAcpBridgeMetadata(
+                      id: bridgeId,
+                      providerId: providerId,
+                      sessionId: primaryKey.acpSessionId,
+                      cwd: '/home/dev/project',
+                      provider: 'Antigravity',
+                      commandHash: 'hash',
+                      state: MonkeyMuxAcpProviderState.running,
+                      clientCount: 0,
+                      pendingRequestCount: 0,
+                      inFlightTurnCount: 0,
+                      lastActivity: DateTime(2026),
+                      startedAt: DateTime(2026),
+                      nextSequence: 1,
+                    ),
+                  ];
             addTearDown(acpManager.dispose);
             host = _buildHost(
               id: host.id,
@@ -11709,7 +11728,8 @@ void registerTerminalScreenTests({required int partIndex}) {
               initialNativeAcpBridgeId: scenario == 'window_id_only'
                   ? null
                   : bridgeId,
-              initialNativeAcpSessionRef: scenario == 'fork_ref'
+              initialNativeAcpSessionRef:
+                  scenario == 'fork_ref' || scenario == 'unmatched_fork_ref'
                   ? pushNativeChat(bridgeId, forkKey.acpSessionId)!.sessionRef
                   : null,
             );
@@ -11722,6 +11742,15 @@ void registerTerminalScreenTests({required int partIndex}) {
                 findsOneWidget,
               );
               expect(session.activeNativeAcpSessionKey, isNull);
+              return;
+            }
+            if (scenario == 'unmatched_fork_ref') {
+              expect(find.byType(AgentChatScreen), findsNothing);
+              expect(
+                find.text('The native agent window is no longer running.'),
+                findsOneWidget,
+              );
+              expect(acpManager.reconnects, isEmpty);
               return;
             }
 
