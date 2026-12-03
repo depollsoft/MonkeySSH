@@ -784,9 +784,24 @@ class SSHTransport {
     }
   }
 
+  /// Maximum decrypted payload bytes drained in one event-loop turn before
+  /// yielding to frame rendering and user input.
+  static const _packetDrainByteBudget = 128 * 1024;
+
+  /// Maximum elapsed time spent draining buffered SSH packets in one
+  /// event-loop turn before yielding.
+  static const _packetDrainTimeBudgetMicros = 4000;
+
   /// Process one or more SSH packets queued in [_buffer].
+  ///
+  /// Yields to the event loop between slices during large receive bursts so
+  /// decryption and message dispatch cannot starve UI frames or input handling,
+  /// while preserving strict packet ordering and rekey boundaries.
   Future<void> _processPackets() async {
     printDebug?.call('SSHTransport._processPackets');
+
+    final stopwatch = Stopwatch()..start();
+    var processedBytes = 0;
 
     while (_buffer.isNotEmpty && !isClosed) {
       final payload = _consumePacket();
@@ -794,6 +809,7 @@ class SSHTransport {
         break;
       }
       _inboundPacketCount += 1;
+      processedBytes += payload.length;
 
       // Note: no payload-specific length check here. RFC 4253 §6.1's 32768
       // byte figure is the payload size every implementation must *accept*,
@@ -812,6 +828,15 @@ class SSHTransport {
         _remotePacketSN.reset();
       } else {
         _remotePacketSN.increase();
+      }
+
+      if (_buffer.isNotEmpty &&
+          !isClosed &&
+          (processedBytes >= _packetDrainByteBudget ||
+              stopwatch.elapsedMicroseconds >= _packetDrainTimeBudgetMicros)) {
+        await Future<void>.delayed(Duration.zero);
+        processedBytes = 0;
+        stopwatch.reset();
       }
     }
   }

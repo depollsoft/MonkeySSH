@@ -84,7 +84,7 @@ void registerDomainServicesSshTransportPerfTests() {
     group('FastAesGcm correctness', () {
       test('matches PointyCastle GCMBlockCipher bit-for-bit across lengths and keys', () {
         final rng = Random(42);
-        for (final keyLen in [16, 32]) {
+        for (final keyLen in [16, 24, 32]) {
           final key = Uint8List.fromList(
             List.generate(keyLen, (_) => rng.nextInt(256)),
           );
@@ -539,6 +539,49 @@ void registerDomainServicesSshTransportPerfTests() {
           expect(value, 42);
         },
       );
+
+      test('SSHTransport._processPackets yields to the event loop during large receive bursts', () async {
+        final socket = _SilentSshSocket();
+        final client = SSHClient(
+          socket,
+          username: 'tester',
+          keepAliveInterval: null,
+        );
+        client.authenticated.ignore();
+        client.done.ignore();
+        addTearDown(() => SSHClient.destroySocket(client));
+
+        final tHooks = transportTestHooks(clientTestHooks(client).transport);
+        // Build a 32 KiB SSH_MSG_IGNORE packet (payload = 32768 bytes, padding = 7).
+        const ignoreDataLen = 32763;
+        const payloadLen = 5 + ignoreDataLen; // 32768
+        const paddingLen = 11; // 4 + 1 + 32768 + 11 = 32784 (multiple of 8)
+        const packetLen = 1 + payloadLen + paddingLen;
+        final frame = Uint8List(4 + packetLen);
+        ByteData.sublistView(frame)
+          ..setUint32(0, packetLen)
+          ..setUint32(6, ignoreDataLen);
+        frame[4] = paddingLen;
+        frame[5] = 2; // SSH_MSG_IGNORE
+
+        // Queue 6 packets (~192 KiB > 128 KiB drain budget).
+        for (var i = 0; i < 6; i++) {
+          tHooks.buffer.add(frame);
+        }
+
+        int? packetsWhenTimerRan;
+        Timer.run(() {
+          packetsWhenTimerRan = clientTestHooks(client)
+              .transport
+              .inboundPacketCount;
+        });
+        await tHooks.processPackets();
+        expect(tHooks.buffer.length, 0);
+        expect(clientTestHooks(client).transport.inboundPacketCount, 6);
+        expect(packetsWhenTimerRan, isNotNull);
+        expect(packetsWhenTimerRan, greaterThan(0));
+        expect(packetsWhenTimerRan, lessThan(6));
+      });
     });
   });
 }
