@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
-import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as path;
 
@@ -572,7 +572,12 @@ final remoteFileServiceProvider = Provider<RemoteFileService>(
 /// Shared helpers for remote file transfers over SFTP.
 class RemoteFileService {
   /// Creates a new [RemoteFileService].
-  const RemoteFileService();
+  const RemoteFileService({
+    @visibleForTesting
+    int maxInFlightUploadBytes = _defaultMaxInFlightUploadBytes,
+  }) : _maxInFlightUploadBytes = maxInFlightUploadBytes;
+
+  final int _maxInFlightUploadBytes;
 
   /// Resolves the remote home directory for an SFTP session.
   Future<String> resolveInitialDirectory(SftpClient sftp) => sftp.absolute('.');
@@ -693,7 +698,7 @@ class RemoteFileService {
 
   /// Maximum bytes kept simultaneously in flight across pipelined SFTP writes.
   /// Matches the 2 MiB SSH channel window (~64 × 32 KiB SFTP write packets).
-  static const _maxInFlightUploadBytes = 2 * 1024 * 1024;
+  static const _defaultMaxInFlightUploadBytes = 2 * 1024 * 1024;
 
   /// Maximum concurrent chunk write requests kept in flight.
   static const _maxInFlightUploadChunks = 32;
@@ -753,14 +758,15 @@ class RemoteFileService {
   ) async {
     final normalized = _normalizeByteStream(stream);
     final pendingSlices = <({int offset, Uint8List bytes})>[];
-    final completedBytesBySeq = <int, int>{};
+    final completedBySeq = <int, ({int endOffset, int byteCount})>{};
     final done = Completer<void>();
 
     var nextOffset = 0;
     var nextSeq = 0;
     var nextProgressSeq = 0;
-    var inFlightCount = 0;
-    var inFlightBytes = 0;
+    var inFlightWrites = 0;
+    var outstandingChunks = 0;
+    var outstandingBytes = 0;
     var streamDone = false;
     var stopped = false;
     var subscriptionPaused = false;
@@ -775,8 +781,8 @@ class RemoteFileService {
       final shouldPause =
           stopped ||
           pendingSlices.isNotEmpty ||
-          inFlightCount >= _maxInFlightUploadChunks ||
-          inFlightBytes >= _maxInFlightUploadBytes;
+          outstandingChunks >= _maxInFlightUploadChunks ||
+          outstandingBytes >= _maxInFlightUploadBytes;
       if (shouldPause == subscriptionPaused) return;
       subscriptionPaused = shouldPause;
       if (shouldPause) {
@@ -789,7 +795,7 @@ class RemoteFileService {
     void maybeFinish() {
       if (finalizing || done.isCompleted) return;
       if (!stopped && (!streamDone || pendingSlices.isNotEmpty)) return;
-      if (inFlightCount > 0) return;
+      if (inFlightWrites > 0) return;
       finalizing = true;
       unawaited(
         Future<void>(() async {
@@ -813,6 +819,7 @@ class RemoteFileService {
       if (!stopped) {
         stopped = true;
         pendingSlices.clear();
+        completedBySeq.clear();
         syncSubscription();
         cancelFuture ??= subscription.cancel().then<void>(
           (_) {},
@@ -825,57 +832,75 @@ class RemoteFileService {
       maybeFinish();
     }
 
+    late void Function() dispatchPending;
+
     void drainProgress() {
-      while (!stopped && completedBytesBySeq.containsKey(nextProgressSeq)) {
-        final acked = completedBytesBySeq.remove(nextProgressSeq++)!;
-        if (onProgress != null) {
+      var released = false;
+      while (!stopped && completedBySeq.containsKey(nextProgressSeq)) {
+        final entry = completedBySeq.remove(nextProgressSeq++)!;
+        if (onProgress == null) {
+          outstandingChunks -= 1;
+          outstandingBytes -= entry.byteCount;
+          released = true;
+        } else {
           progressChain = progressChain
               .then((_) async {
                 if (stopped) return;
-                await onProgress(acked);
+                await onProgress(entry.endOffset);
+                outstandingChunks -= 1;
+                outstandingBytes -= entry.byteCount;
+                if (!stopped) {
+                  dispatchPending();
+                }
               })
               .catchError(recordError);
         }
       }
+      if (released && !stopped) {
+        dispatchPending();
+      }
     }
 
-    void dispatchPending() {
+    dispatchPending = () {
       while (!stopped &&
           pendingSlices.isNotEmpty &&
-          inFlightCount < _maxInFlightUploadChunks &&
-          (inFlightCount == 0 || inFlightBytes < _maxInFlightUploadBytes)) {
+          outstandingChunks < _maxInFlightUploadChunks &&
+          (outstandingChunks == 0 ||
+              outstandingBytes + pendingSlices.first.bytes.length <=
+                  _maxInFlightUploadBytes)) {
         final slice = pendingSlices.removeAt(0);
         final seq = nextSeq++;
         final byteCount = slice.bytes.length;
         final endOffset = slice.offset + byteCount;
-        inFlightCount += 1;
-        inFlightBytes += byteCount;
+        inFlightWrites += 1;
+        outstandingChunks += 1;
+        outstandingBytes += byteCount;
         syncSubscription();
 
         Future<void>.sync(
           () => remoteFile.writeBytes(slice.bytes, offset: slice.offset),
         ).then<void>(
           (_) {
-            inFlightCount -= 1;
-            inFlightBytes -= byteCount;
+            inFlightWrites -= 1;
             if (!stopped) {
-              completedBytesBySeq[seq] = endOffset;
+              completedBySeq[seq] = (
+                endOffset: endOffset,
+                byteCount: byteCount,
+              );
               drainProgress();
-              dispatchPending();
             }
             syncSubscription();
             maybeFinish();
           },
           onError: (Object error, StackTrace stackTrace) {
-            inFlightCount -= 1;
-            inFlightBytes -= byteCount;
+            inFlightWrites -= 1;
             recordError(error, stackTrace);
           },
         );
       }
       syncSubscription();
       maybeFinish();
-    }
+    };
 
     subscription = normalized.listen(
       (chunk) {

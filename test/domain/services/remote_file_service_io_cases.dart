@@ -542,6 +542,154 @@ void registerRemoteFileServiceIoTests() {
         await expectLater(upload, throwsStateError);
         verify(() => remoteFile.close()).called(1);
       });
+
+      test('bounds outstanding window across >32 chunks when first write is delayed', () async {
+        final firstWrite = Completer<void>();
+        var writesStarted = 0;
+        when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
+            .thenAnswer((invocation) async {
+              writesStarted++;
+              if (invocation.namedArguments[#offset] == 0) {
+                await firstWrite.future;
+              }
+            });
+
+        final reported = <int>[];
+        final chunk = Uint8List(10);
+        final upload = service.uploadStream(
+          sftp: sftp,
+          remotePath: '/remote/file',
+          stream: Stream.fromIterable(List.filled(40, chunk)),
+          onProgress: reported.add,
+        );
+
+        await pumpEventQueue();
+        expect(writesStarted, 32);
+        expect(reported, isEmpty);
+
+        firstWrite.complete();
+        await upload;
+
+        expect(writesStarted, 40);
+        expect(reported, [for (var i = 1; i <= 40; i++) i * 10]);
+        verify(() => remoteFile.close()).called(1);
+      });
+
+      test('bounds outstanding window across >32 chunks when async onProgress is slow', () async {
+        var writesStarted = 0;
+        when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
+            .thenAnswer((_) async {
+              writesStarted++;
+            });
+
+        final firstProgress = Completer<void>();
+        final reported = <int>[];
+        final chunk = Uint8List(10);
+        final upload = service.uploadStream(
+          sftp: sftp,
+          remotePath: '/remote/file',
+          stream: Stream.fromIterable(List.filled(40, chunk)),
+          onProgress: (bytes) async {
+            if (bytes == 10) {
+              await firstProgress.future;
+            }
+            reported.add(bytes);
+          },
+        );
+
+        await pumpEventQueue();
+        expect(writesStarted, 32);
+        expect(reported, isEmpty);
+
+        firstProgress.complete();
+        await upload;
+
+        expect(writesStarted, 40);
+        expect(reported, [for (var i = 1; i <= 40; i++) i * 10]);
+        verify(() => remoteFile.close()).called(1);
+      });
+
+      test('waits before dispatching a 1 MiB slice when 1.5 MiB is already in flight', () async {
+        var inFlightBytes = 0;
+        var maxInFlightBytes = 0;
+        final gates = <Completer<void>>[];
+        when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
+            .thenAnswer((invocation) {
+              final data = invocation.positionalArguments.single as Uint8List;
+              inFlightBytes += data.length;
+              if (inFlightBytes > maxInFlightBytes) {
+                maxInFlightBytes = inFlightBytes;
+              }
+              final gate = Completer<void>();
+              gates.add(gate);
+              return gate.future.whenComplete(() {
+                inFlightBytes -= data.length;
+              });
+            });
+
+        final upload = service.uploadStream(
+          sftp: sftp,
+          remotePath: '/remote/file',
+          stream: Stream.fromIterable([
+            Uint8List(768 * 1024),
+            Uint8List(768 * 1024),
+            Uint8List(1024 * 1024),
+          ]),
+        );
+
+        await pumpEventQueue();
+        // First two 768 KiB chunks = 1.5 MiB; the 1 MiB chunk must wait so
+        // in-flight bytes never exceed the 2 MiB budget.
+        expect(gates.length, 2);
+        expect(inFlightBytes, 1536 * 1024);
+
+        gates[0].complete();
+        await pumpEventQueue();
+        // 768 KiB + 1 MiB = 1.75 MiB <= 2 MiB, so the 3rd chunk dispatches.
+        expect(gates.length, 3);
+        expect(maxInFlightBytes, lessThanOrEqualTo(2 * 1024 * 1024));
+
+        gates[1].complete();
+        gates[2].complete();
+        await upload;
+        verify(() => remoteFile.close()).called(1);
+      });
+
+      test(
+        'dispatches a single slice larger than the byte budget when idle',
+        () async {
+          const smallBudgetService = RemoteFileService(
+            maxInFlightUploadBytes: 512 * 1024,
+          );
+          final gates = <Completer<void>>[];
+          when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
+              .thenAnswer((_) {
+                final gate = Completer<void>();
+                gates.add(gate);
+                return gate.future;
+              });
+
+          final upload = smallBudgetService.uploadStream(
+            sftp: sftp,
+            remotePath: '/remote/file',
+            stream: Stream.fromIterable([
+              Uint8List(1024 * 1024),
+              Uint8List(1024 * 1024),
+            ]),
+          );
+
+          await pumpEventQueue();
+          expect(gates.length, 1);
+
+          gates[0].complete();
+          await pumpEventQueue();
+          expect(gates.length, 2);
+
+          gates[1].complete();
+          await upload;
+          verify(() => remoteFile.close()).called(1);
+        },
+      );
     });
 
     group('replaceFileBytes', () {
