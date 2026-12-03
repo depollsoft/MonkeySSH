@@ -47,7 +47,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
   final _searchController = TextEditingController();
   final _searchFocusNode = FocusNode();
-  final _narrowNavigatorKey = GlobalKey<NavigatorState>();
+  final _settingsNavigatorKey = GlobalKey<NavigatorState>();
   late SettingsCategory _selectedCategory;
   SettingsCategory? _narrowActiveCategory;
   var _searchQuery = '';
@@ -172,8 +172,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     required DisplayFold fold,
     required List<SettingsSearchEntry> searchEntries,
     required bool isSearching,
+    required NavigatorState? parentNavigator,
+    required bool canPopParent,
   }) {
     final colorScheme = Theme.of(context).colorScheme;
+    final leadingBackButton = canPopParent
+        ? BackButton(onPressed: () => parentNavigator?.maybePop())
+        : null;
 
     if (fold.isVertical) {
       return ColoredBox(
@@ -181,7 +186,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         child: DisplayFoldSpread(
           fold: fold,
           leading: Scaffold(
-            appBar: VerticalBarAppBar(AppBar(title: const Text('Settings'))),
+            appBar: VerticalBarAppBar(
+              AppBar(leading: leadingBackButton, title: const Text('Settings')),
+            ),
             body: SafeArea(
               top: false,
               bottom: false,
@@ -252,7 +259,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       child: DisplayFoldSpread(
         fold: fold,
         leading: Scaffold(
-          appBar: VerticalBarAppBar(AppBar(title: const Text('Settings'))),
+          appBar: VerticalBarAppBar(
+            AppBar(leading: leadingBackButton, title: const Text('Settings')),
+          ),
           body: SafeArea(
             top: false,
             bottom: false,
@@ -323,169 +332,189 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     );
     final isSearching = _searchQuery.trim().isNotEmpty;
     final fold = resolveDisplayFold(MediaQuery.of(context));
-
-    if (fold != null) {
-      return _buildFoldLayout(
-        context,
-        fold: fold,
-        searchEntries: searchEntries,
-        isSearching: isSearching,
-      );
-    }
+    final parentNavigator = Navigator.maybeOf(context);
+    final canPopParent = parentNavigator?.canPop() ?? false;
+    final hasBackDispatcher =
+        Router.maybeOf(context)?.backButtonDispatcher != null;
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final isWide = constraints.maxWidth >= _wideLayoutBreakpoint;
-        if (!isWide) {
-          final activeCategory = _narrowActiveCategory;
-          final parentNavigator = Navigator.maybeOf(context);
-          final canPopParent = parentNavigator?.canPop() ?? false;
-          final hasBackDispatcher =
-              Router.maybeOf(context)?.backButtonDispatcher != null;
-          final narrowNavigator = Navigator(
-            key: _narrowNavigatorKey,
-            onDidRemovePage: _handleNarrowPageRemoved,
-            pages: [
+        final isTwoPane =
+            fold != null || constraints.maxWidth >= _wideLayoutBreakpoint;
+        final activeCategory = _narrowActiveCategory;
+
+        Widget buildRootPage() {
+          if (fold != null) {
+            return _buildFoldLayout(
+              context,
+              fold: fold,
+              searchEntries: searchEntries,
+              isSearching: isSearching,
+              parentNavigator: parentNavigator,
+              canPopParent: canPopParent,
+            );
+          }
+
+          if (!isTwoPane) {
+            return Scaffold(
+              appBar: VerticalBarAppBar(
+                AppBar(
+                  leading: canPopParent
+                      ? BackButton(onPressed: () => parentNavigator?.maybePop())
+                      : null,
+                  title: const Text('Settings'),
+                ),
+              ),
+              body: SafeArea(
+                top: false,
+                bottom: false,
+                child: ListView(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+                  children: [
+                    _SettingsSearchField(
+                      controller: _searchController,
+                      focusNode: _searchFocusNode,
+                      query: _searchQuery,
+                      onChanged: (value) =>
+                          setState(() => _searchQuery = value),
+                      onClear: _clearSearch,
+                    ),
+                    if (isSearching)
+                      SettingsSearchResultsView(
+                        query: _searchQuery,
+                        entries: searchEntries,
+                        onSelectCategory: (category) =>
+                            _selectCategory(category, isTwoPane: false),
+                      )
+                    else ...[
+                      const SizedBox(height: 14),
+                      const _SubscriptionCard(),
+                      _HubCategories(
+                        isTwoPane: false,
+                        selectedCategory: _selectedCategory,
+                        onSelect: (category) =>
+                            _selectCategory(category, isTwoPane: false),
+                      ),
+                      const SizedBox(height: 8),
+                      const MessageOfTheDay(),
+                    ],
+                  ],
+                ),
+              ),
+            );
+          }
+
+          final colorScheme = Theme.of(context).colorScheme;
+          return Scaffold(
+            appBar: VerticalBarAppBar(
+              AppBar(
+                leading: canPopParent
+                    ? BackButton(onPressed: () => parentNavigator?.maybePop())
+                    : null,
+                title: const Text('Settings'),
+              ),
+            ),
+            body: SafeArea(
+              top: false,
+              bottom: false,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SizedBox(
+                    width: 312,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: colorScheme.surface,
+                        border: Border(
+                          right: BorderSide(color: colorScheme.outline),
+                        ),
+                      ),
+                      child: ListView(
+                        padding: const EdgeInsets.fromLTRB(14, 10, 14, 24),
+                        children: [
+                          _SettingsSearchField(
+                            controller: _searchController,
+                            focusNode: _searchFocusNode,
+                            query: _searchQuery,
+                            onChanged: (value) =>
+                                setState(() => _searchQuery = value),
+                            onClear: _clearSearch,
+                          ),
+                          const SizedBox(height: 12),
+                          const _SubscriptionCard(),
+                          _HubCategories(
+                            isTwoPane: true,
+                            selectedCategory: _selectedCategory,
+                            onSelect: (category) =>
+                                _selectCategory(category, isTwoPane: true),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: _buildDetailPane(
+                      context,
+                      isSearching: isSearching,
+                      searchEntries: searchEntries,
+                      showHeading: true,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+
+        // Keep one Navigator mounted across narrow, wide, and fold layouts so
+        // standalone screens pushed onto it (such as Custom agents and MCP
+        // servers) keep their state and UnsavedChangesGuard across resizes.
+        final navigator = Navigator(
+          key: _settingsNavigatorKey,
+          onDidRemovePage: _handleNarrowPageRemoved,
+          pages: [
+            MaterialPage<void>(
+              key: const ValueKey('settings-root'),
+              child: buildRootPage(),
+            ),
+            if (!isTwoPane && activeCategory != null)
               MaterialPage<void>(
-                key: const ValueKey('settings-narrow-hub'),
+                key: ValueKey('settings-narrow-${activeCategory.name}'),
                 child: Scaffold(
                   appBar: VerticalBarAppBar(
-                    AppBar(
-                      leading: canPopParent
-                          ? BackButton(
-                              onPressed: () => parentNavigator?.maybePop(),
-                            )
-                          : null,
-                      title: const Text('Settings'),
-                    ),
+                    AppBar(title: Text(activeCategory.title)),
                   ),
                   body: SafeArea(
                     top: false,
                     bottom: false,
-                    child: ListView(
-                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
-                      children: [
-                        _SettingsSearchField(
-                          controller: _searchController,
-                          focusNode: _searchFocusNode,
-                          query: _searchQuery,
-                          onChanged: (value) =>
-                              setState(() => _searchQuery = value),
-                          onClear: _clearSearch,
-                        ),
-                        if (isSearching)
-                          SettingsSearchResultsView(
-                            query: _searchQuery,
-                            entries: searchEntries,
-                            onSelectCategory: (category) =>
-                                _selectCategory(category, isTwoPane: false),
-                          )
-                        else ...[
-                          const SizedBox(height: 14),
-                          const _SubscriptionCard(),
-                          _HubCategories(
-                            isTwoPane: false,
-                            selectedCategory: _selectedCategory,
-                            onSelect: (category) =>
-                                _selectCategory(category, isTwoPane: false),
-                          ),
-                          const SizedBox(height: 8),
-                          const MessageOfTheDay(),
-                        ],
-                      ],
+                    child: Align(
+                      alignment: Alignment.topCenter,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 680),
+                        child: _buildCategoryBody(activeCategory),
+                      ),
                     ),
                   ),
                 ),
               ),
-              if (activeCategory != null)
-                MaterialPage<void>(
-                  key: ValueKey('settings-narrow-${activeCategory.name}'),
-                  child: Scaffold(
-                    appBar: VerticalBarAppBar(
-                      AppBar(title: Text(activeCategory.title)),
-                    ),
-                    body: SafeArea(
-                      top: false,
-                      bottom: false,
-                      child: Align(
-                        alignment: Alignment.topCenter,
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 680),
-                          child: _buildCategoryBody(activeCategory),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-            ],
-          );
-          if (!hasBackDispatcher) {
-            return narrowNavigator;
-          }
-          return BackButtonListener(
-            onBackButtonPressed: () async {
-              final navigator = _narrowNavigatorKey.currentState;
-              if (navigator != null && navigator.canPop()) {
-                return navigator.maybePop();
-              }
-              return false;
-            },
-            child: narrowNavigator,
-          );
-        }
+          ],
+        );
 
-        final colorScheme = Theme.of(context).colorScheme;
-        return Scaffold(
-          appBar: VerticalBarAppBar(AppBar(title: const Text('Settings'))),
-          body: SafeArea(
-            top: false,
-            bottom: false,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                SizedBox(
-                  width: 312,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: colorScheme.surface,
-                      border: Border(
-                        right: BorderSide(color: colorScheme.outline),
-                      ),
-                    ),
-                    child: ListView(
-                      padding: const EdgeInsets.fromLTRB(14, 10, 14, 24),
-                      children: [
-                        _SettingsSearchField(
-                          controller: _searchController,
-                          focusNode: _searchFocusNode,
-                          query: _searchQuery,
-                          onChanged: (value) =>
-                              setState(() => _searchQuery = value),
-                          onClear: _clearSearch,
-                        ),
-                        const SizedBox(height: 12),
-                        const _SubscriptionCard(),
-                        _HubCategories(
-                          isTwoPane: true,
-                          selectedCategory: _selectedCategory,
-                          onSelect: (category) =>
-                              _selectCategory(category, isTwoPane: true),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                Expanded(
-                  child: _buildDetailPane(
-                    context,
-                    isSearching: isSearching,
-                    searchEntries: searchEntries,
-                    showHeading: true,
-                  ),
-                ),
-              ],
-            ),
-          ),
+        if (!hasBackDispatcher) {
+          return navigator;
+        }
+        return BackButtonListener(
+          onBackButtonPressed: () async {
+            if (!(ModalRoute.of(context)?.isCurrent ?? true)) {
+              return false;
+            }
+            final nav = _settingsNavigatorKey.currentState;
+            if (nav != null && nav.canPop()) {
+              return nav.maybePop();
+            }
+            return false;
+          },
+          child: navigator,
         );
       },
     );

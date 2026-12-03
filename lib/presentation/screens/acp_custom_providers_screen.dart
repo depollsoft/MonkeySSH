@@ -20,9 +20,10 @@ import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/unsaved_changes_guard.dart';
 
-/// Opens the custom agent list on the nearest navigator.
+/// Opens the custom agent list on the root navigator so adaptive settings
+/// layout changes underneath do not dispose active editors.
 Future<void> openAcpCustomProvidersScreen(BuildContext context) =>
-    Navigator.of(context).push<void>(
+    Navigator.of(context, rootNavigator: true).push<void>(
       MaterialPageRoute<void>(builder: (_) => const AcpCustomProvidersScreen()),
     );
 

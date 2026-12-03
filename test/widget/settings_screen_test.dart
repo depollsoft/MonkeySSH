@@ -439,6 +439,91 @@ void main() {
       },
     );
 
+    testWidgets(
+      'standalone agent screens survive widening past 720 px without disposal',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+
+        await _pumpSettingsScreen(tester, db: db);
+        await _openCategory(tester, SettingsCategory.agents);
+        await tester.tap(find.text('Custom agents'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(find.text('Custom Agents'), findsOneWidget);
+
+        // Widen past 720 px while Custom Agents is open on top.
+        tester.view.physicalSize = const Size(960, 720);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+
+        expect(find.text('Custom Agents'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(Duration.zero);
+      },
+    );
+
+    testWidgets(
+      'system Back dismisses a covering dialog before popping narrow category',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final router = GoRouter(
+          routes: [
+            GoRoute(
+              path: '/',
+              builder: (context, state) => const SettingsScreen(),
+            ),
+          ],
+        );
+        addTearDown(router.dispose);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              databaseProvider.overrideWithValue(db),
+              authServiceProvider.overrideWithValue(FakeAuthService()),
+              authStateProvider.overrideWith(MockAuthStateNotifier.new),
+            ],
+            child: MaterialApp.router(routerConfig: router),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await _openCategory(tester, SettingsCategory.appearance);
+        await tester.scrollUntilVisible(
+          find.text('Font size'),
+          200,
+          scrollable: find.byType(Scrollable).last,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Font size'));
+        await tester.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsOneWidget);
+
+        // Simulate Android system Back: should dismiss the dialog, keeping
+        // Appearance open rather than popping the hidden category underneath.
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(find.text('Font size'), findsOneWidget);
+        expect(find.byKey(SettingsCategory.appearance.hubKey), findsNothing);
+
+        // A second system Back pops Appearance back to the Settings hub.
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(SettingsCategory.appearance.hubKey), findsOneWidget);
+      },
+    );
+
     testWidgets('splits hub and detail across a vertical display fold', (
       tester,
     ) async {
