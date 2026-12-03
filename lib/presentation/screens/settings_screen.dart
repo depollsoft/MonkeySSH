@@ -46,6 +46,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   static const double _wideLayoutBreakpoint = 720;
 
   final _searchController = TextEditingController();
+  final _searchFocusNode = FocusNode();
+  final _narrowNavigatorKey = GlobalKey<NavigatorState>();
   late SettingsCategory _selectedCategory;
   SettingsCategory? _narrowActiveCategory;
   var _searchQuery = '';
@@ -59,6 +61,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   @override
   void dispose() {
     _searchController.dispose();
+    _searchFocusNode.dispose();
     super.dispose();
   }
 
@@ -71,15 +74,20 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     if (_searchQuery.isNotEmpty) {
       _searchController.clear();
     }
+    _searchFocusNode.unfocus();
     setState(() {
       _searchQuery = '';
       _selectedCategory = category;
-      _narrowActiveCategory = isTwoPane ? null : category;
+      _narrowActiveCategory = category;
     });
   }
 
-  void _closeNarrowCategory() {
-    setState(() => _narrowActiveCategory = null);
+  void _handleNarrowPageRemoved(Page<Object?> page) {
+    final activeCategory = _narrowActiveCategory;
+    if (activeCategory != null &&
+        page.key == ValueKey('settings-narrow-${activeCategory.name}')) {
+      setState(() => _narrowActiveCategory = null);
+    }
   }
 
   Widget _buildCategoryBody(SettingsCategory category) => switch (category) {
@@ -193,6 +201,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   children: [
                     _SettingsSearchField(
                       controller: _searchController,
+                      focusNode: _searchFocusNode,
                       query: _searchQuery,
                       onChanged: (value) =>
                           setState(() => _searchQuery = value),
@@ -257,6 +266,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               children: [
                 _SettingsSearchField(
                   controller: _searchController,
+                  focusNode: _searchFocusNode,
                   query: _searchQuery,
                   onChanged: (value) => setState(() => _searchQuery = value),
                   onClear: _clearSearch,
@@ -328,72 +338,99 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         final isWide = constraints.maxWidth >= _wideLayoutBreakpoint;
         if (!isWide) {
           final activeCategory = _narrowActiveCategory;
-          if (activeCategory != null) {
-            return PopScope(
-              canPop: false,
-              onPopInvokedWithResult: (didPop, _) {
-                if (!didPop) {
-                  _closeNarrowCategory();
-                }
-              },
-              child: Scaffold(
-                appBar: VerticalBarAppBar(
-                  AppBar(
-                    leading: BackButton(onPressed: _closeNarrowCategory),
-                    title: Text(activeCategory.title),
+          final parentNavigator = Navigator.maybeOf(context);
+          final canPopParent = parentNavigator?.canPop() ?? false;
+          final hasBackDispatcher =
+              Router.maybeOf(context)?.backButtonDispatcher != null;
+          final narrowNavigator = Navigator(
+            key: _narrowNavigatorKey,
+            onDidRemovePage: _handleNarrowPageRemoved,
+            pages: [
+              MaterialPage<void>(
+                key: const ValueKey('settings-narrow-hub'),
+                child: Scaffold(
+                  appBar: VerticalBarAppBar(
+                    AppBar(
+                      leading: canPopParent
+                          ? BackButton(
+                              onPressed: () => parentNavigator?.maybePop(),
+                            )
+                          : null,
+                      title: const Text('Settings'),
+                    ),
                   ),
-                ),
-                body: SafeArea(
-                  top: false,
-                  bottom: false,
-                  child: Align(
-                    alignment: Alignment.topCenter,
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 680),
-                      child: _buildCategoryBody(activeCategory),
+                  body: SafeArea(
+                    top: false,
+                    bottom: false,
+                    child: ListView(
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+                      children: [
+                        _SettingsSearchField(
+                          controller: _searchController,
+                          focusNode: _searchFocusNode,
+                          query: _searchQuery,
+                          onChanged: (value) =>
+                              setState(() => _searchQuery = value),
+                          onClear: _clearSearch,
+                        ),
+                        if (isSearching)
+                          SettingsSearchResultsView(
+                            query: _searchQuery,
+                            entries: searchEntries,
+                            onSelectCategory: (category) =>
+                                _selectCategory(category, isTwoPane: false),
+                          )
+                        else ...[
+                          const SizedBox(height: 14),
+                          const _SubscriptionCard(),
+                          _HubCategories(
+                            isTwoPane: false,
+                            selectedCategory: _selectedCategory,
+                            onSelect: (category) =>
+                                _selectCategory(category, isTwoPane: false),
+                          ),
+                          const SizedBox(height: 8),
+                          const MessageOfTheDay(),
+                        ],
+                      ],
                     ),
                   ),
                 ),
               ),
-            );
+              if (activeCategory != null)
+                MaterialPage<void>(
+                  key: ValueKey('settings-narrow-${activeCategory.name}'),
+                  child: Scaffold(
+                    appBar: VerticalBarAppBar(
+                      AppBar(title: Text(activeCategory.title)),
+                    ),
+                    body: SafeArea(
+                      top: false,
+                      bottom: false,
+                      child: Align(
+                        alignment: Alignment.topCenter,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 680),
+                          child: _buildCategoryBody(activeCategory),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          );
+          if (!hasBackDispatcher) {
+            return narrowNavigator;
           }
-
-          return Scaffold(
-            appBar: VerticalBarAppBar(AppBar(title: const Text('Settings'))),
-            body: SafeArea(
-              top: false,
-              bottom: false,
-              child: ListView(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
-                children: [
-                  _SettingsSearchField(
-                    controller: _searchController,
-                    query: _searchQuery,
-                    onChanged: (value) => setState(() => _searchQuery = value),
-                    onClear: _clearSearch,
-                  ),
-                  if (isSearching)
-                    SettingsSearchResultsView(
-                      query: _searchQuery,
-                      entries: searchEntries,
-                      onSelectCategory: (category) =>
-                          _selectCategory(category, isTwoPane: false),
-                    )
-                  else ...[
-                    const SizedBox(height: 14),
-                    const _SubscriptionCard(),
-                    _HubCategories(
-                      isTwoPane: false,
-                      selectedCategory: _selectedCategory,
-                      onSelect: (category) =>
-                          _selectCategory(category, isTwoPane: false),
-                    ),
-                    const SizedBox(height: 8),
-                    const MessageOfTheDay(),
-                  ],
-                ],
-              ),
-            ),
+          return BackButtonListener(
+            onBackButtonPressed: () async {
+              final navigator = _narrowNavigatorKey.currentState;
+              if (navigator != null && navigator.canPop()) {
+                return navigator.maybePop();
+              }
+              return false;
+            },
+            child: narrowNavigator,
           );
         }
 
@@ -420,6 +457,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       children: [
                         _SettingsSearchField(
                           controller: _searchController,
+                          focusNode: _searchFocusNode,
                           query: _searchQuery,
                           onChanged: (value) =>
                               setState(() => _searchQuery = value),
@@ -457,12 +495,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 class _SettingsSearchField extends StatelessWidget {
   const _SettingsSearchField({
     required this.controller,
+    required this.focusNode,
     required this.query,
     required this.onChanged,
     required this.onClear,
   });
 
   final TextEditingController controller;
+  final FocusNode focusNode;
   final String query;
   final ValueChanged<String> onChanged;
   final VoidCallback onClear;
@@ -473,6 +513,7 @@ class _SettingsSearchField extends StatelessWidget {
     return TextField(
       key: const ValueKey('settings-search-field'),
       controller: controller,
+      focusNode: focusNode,
       onChanged: onChanged,
       textInputAction: TextInputAction.search,
       decoration: InputDecoration(

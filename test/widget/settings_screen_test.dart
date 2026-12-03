@@ -365,12 +365,77 @@ void main() {
         );
         expect(find.textContaining('agents'), findsWidgets);
 
-        // Narrow again and tap Back to return to the hub.
+        // Select a different category in two-pane mode, then narrow again:
+        // the newly selected category should remain open rather than resetting.
+        await tester.tap(find.byKey(SettingsCategory.terminal.hubKey));
+        await tester.pumpAndSettle();
         tester.view.physicalSize = const Size(390, 844);
         await tester.pumpAndSettle();
+        expect(find.text('Keep screen awake'), findsOneWidget);
+
+        // Tap Back to return from the category page to the hub.
         await tester.tap(find.byType(BackButton));
         await tester.pumpAndSettle();
         expect(find.byKey(SettingsCategory.appearance.hubKey), findsOneWidget);
+      },
+    );
+
+    testWidgets('selecting a search result unfocuses the search field', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      tester.view.displayFeatures = const [
+        DisplayFeature(
+          bounds: Rect.fromLTRB(0, 455.5, 669, 495.5),
+          type: DisplayFeatureType.fold,
+          state: DisplayFeatureState.postureHalfOpened,
+        ),
+      ];
+      addTearDown(tester.view.resetDisplayFeatures);
+
+      await _pumpSettingsScreen(tester, db: db, viewport: const Size(669, 951));
+
+      final searchField = find.byKey(const ValueKey('settings-search-field'));
+      await tester.tap(searchField);
+      await tester.enterText(searchField, 'osc');
+      await tester.pumpAndSettle();
+      expect(FocusManager.instance.primaryFocus, isNotNull);
+
+      await tester.tap(find.text('Desktop notifications'));
+      await tester.pumpAndSettle();
+
+      final fieldFocusNode = tester.widget<TextField>(searchField).focusNode!;
+      expect(fieldFocusNode.hasFocus, isFalse);
+      expect(find.text('Bell sound'), findsOneWidget);
+    });
+
+    testWidgets(
+      'appearance dialogs still commit after resizing across 720 px',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+
+        await _pumpSettingsScreen(tester, db: db);
+        await _openCategory(tester, SettingsCategory.appearance);
+        await tester.scrollUntilVisible(
+          find.text('Font size'),
+          200,
+          scrollable: find.byType(Scrollable).last,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Font size'));
+        await tester.pumpAndSettle();
+
+        // Resize across the wide breakpoint while the dialog is open.
+        tester.view.physicalSize = const Size(960, 720);
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.widgetWithText(FilledButton, 'Apply'));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.byType(AlertDialog), findsNothing);
       },
     );
 
@@ -467,7 +532,7 @@ void main() {
       expect(find.textContaining('no matching settings'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
-      // 2) About wordmark at 320 px, 300% text scaling.
+      // 2) Appearance Theme row and About wordmark at 320 px, 300% scaling.
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
       tester.view.physicalSize = const Size(320, 844);
@@ -489,6 +554,10 @@ void main() {
           ),
         ),
       );
+      await tester.pumpAndSettle();
+      await _openCategory(tester, SettingsCategory.appearance);
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.byType(BackButton));
       await tester.pumpAndSettle();
       await _openCategory(tester, SettingsCategory.about);
       expect(tester.takeException(), isNull);
@@ -1551,7 +1620,7 @@ void main() {
           final navigators = find.byType(Navigator);
           if (navigators.evaluate().isNotEmpty) {
             tester
-                .state<NavigatorState>(navigators)
+                .state<NavigatorState>(navigators.first)
                 .popUntil((route) => route.isFirst);
             await tester.pump();
             await tester.pump(const Duration(milliseconds: 300));

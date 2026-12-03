@@ -224,6 +224,7 @@ class TransferSettingsBody extends ConsumerWidget {
       return;
     }
 
+    final container = ProviderScope.containerOf(context, listen: false);
     try {
       final transferService = ref.read(secureTransferServiceProvider);
       final sessionsNotifier = ref.read(activeSessionsProvider.notifier);
@@ -257,7 +258,7 @@ class TransferSettingsBody extends ConsumerWidget {
       if (mode == MigrationImportMode.replace) {
         await sessionsNotifier.disconnectAll();
       }
-      invalidateSyncedDataProviders(ref.invalidate);
+      invalidateSyncedDataProviders(container.invalidate);
 
       if (!context.mounted) {
         return;

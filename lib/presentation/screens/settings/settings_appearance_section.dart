@@ -462,11 +462,15 @@ class _ThemeModeRow extends StatelessWidget {
                   style: theme.textTheme.bodyLarge?.copyWith(fontSize: 16),
                 ),
               ),
-              Text(
-                settingsThemeModeLabel(themeMode),
-                style: FluttyTheme.monoStyle.copyWith(
-                  fontSize: 12,
-                  color: settingsSecondaryColor(context),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  settingsThemeModeLabel(themeMode),
+                  textAlign: TextAlign.end,
+                  style: FluttyTheme.monoStyle.copyWith(
+                    fontSize: 12,
+                    color: settingsSecondaryColor(context),
+                  ),
                 ),
               ),
             ],
@@ -529,11 +533,15 @@ class _CursorStyleRow extends StatelessWidget {
                   style: theme.textTheme.bodyLarge?.copyWith(fontSize: 16),
                 ),
               ),
-              Text(
-                settingsCursorStyleLabel(cursorStyle),
-                style: FluttyTheme.monoStyle.copyWith(
-                  fontSize: 12,
-                  color: settingsSecondaryColor(context),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  settingsCursorStyleLabel(cursorStyle),
+                  textAlign: TextAlign.end,
+                  style: FluttyTheme.monoStyle.copyWith(
+                    fontSize: 12,
+                    color: settingsSecondaryColor(context),
+                  ),
                 ),
               ),
             ],
@@ -564,7 +572,10 @@ Future<void> showSettingsTerminalThemePicker(
   WidgetRef ref, {
   required bool isLight,
 }) async {
+  // Capture the notifier before awaiting the dialog so layout resizes that
+  // rebuild or dispose the originating body do not read a disposed WidgetRef.
   final settings = ref.read(terminalThemeSettingsProvider);
+  final notifier = ref.read(terminalThemeSettingsProvider.notifier);
   final currentId = isLight ? settings.lightThemeId : settings.darkThemeId;
 
   final theme = await showThemePickerDialog(
@@ -573,7 +584,6 @@ Future<void> showSettingsTerminalThemePicker(
   );
 
   if (theme != null) {
-    final notifier = ref.read(terminalThemeSettingsProvider.notifier);
     if (isLight) {
       await notifier.setLightTheme(theme.id);
     } else {
@@ -590,6 +600,7 @@ void showSettingsFontSizeDialog(
 ) {
   var tempValue = clampFontSize(current);
   final currentFont = ref.read(fontFamilyNotifierProvider);
+  final fontSizeNotifier = ref.read(fontSizeNotifierProvider.notifier);
   const previewText = 'AaBbCc 0123 {}[]';
 
   unawaited(
@@ -649,11 +660,7 @@ void showSettingsFontSizeDialog(
             ),
             FilledButton(
               onPressed: () {
-                unawaited(
-                  ref
-                      .read(fontSizeNotifierProvider.notifier)
-                      .setFontSize(tempValue),
-                );
+                unawaited(fontSizeNotifier.setFontSize(tempValue));
                 Navigator.pop(context);
               },
               child: const Text('Apply'),
@@ -671,14 +678,15 @@ Future<void> showSettingsFontFamilyDialog(
   WidgetRef ref,
   String current,
 ) async {
+  final notifier = ref.read(fontFamilyNotifierProvider.notifier);
   final selected = await showFontPickerDialog(
     context: context,
     currentFontFamily: current,
     title: 'Font family',
     previewFontSize: 16,
   );
-  if (selected != null && context.mounted) {
-    await ref.read(fontFamilyNotifierProvider.notifier).setFontFamily(selected);
+  if (selected != null) {
+    await notifier.setFontFamily(selected);
   }
 }
 
