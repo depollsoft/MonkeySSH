@@ -1122,3 +1122,84 @@ func TestCommandRepointsForwardedAgentExcludesHandoffServer(t *testing.T) {
 		t.Fatal("mcp-handoff must not repoint the forwarded SSH agent")
 	}
 }
+
+func TestHandoffAutoApproveIsSessionScopedAndDowngradesChildren(t *testing.T) {
+	child := newHandoffTestAgent(t, "Done.")
+	rig := newHandoffTestRig(t, "")
+	rig.parent.handoffLauncher = func(_ context.Context, _ *acpBridge, _ handoffAgent, _ string, autoApprove bool) (*acpBridge, error) {
+		child.bridge.mu.Lock()
+		child.bridge.hostAutoApprove = autoApprove
+		child.bridge.mu.Unlock()
+		return child.bridge, nil
+	}
+	// Configure fork-a with YOLO on and fork-b with YOLO off.
+	writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":"cfg-a","method":"`+handoffMethodConfigure+
+		`","params":{"enabled":true,"autoApprove":true,"sessionId":"parent-1","initialize":{},"agents":[{"id":"codex","label":"Codex","providerId":"builtin:codex-acp","command":"codex"}]}}`)
+	rig.frame(func(data string) bool { return strings.Contains(data, `"cfg-a"`) })
+	writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":"cfg-b","method":"`+handoffMethodConfigure+
+		`","params":{"enabled":true,"autoApprove":false,"sessionId":"parent-2","initialize":{},"agents":[{"id":"codex","label":"Codex","providerId":"builtin:codex-acp","command":"codex"}]}}`)
+	rig.frame(func(data string) bool { return strings.Contains(data, `"cfg-b"`) })
+
+	rig.parent.mu.Lock()
+	allowA := rig.parent.hostAutoApproveForSessionLocked("parent-1")
+	allowB := rig.parent.hostAutoApproveForSessionLocked("parent-2")
+	rig.parent.mu.Unlock()
+	if !allowA || allowB {
+		t.Fatalf("session autoApprove = (parent-1:%v, parent-2:%v), want (true, false)", allowA, allowB)
+	}
+
+	// Launch a child under parent-1 with YOLO enabled, then turn YOLO off for parent-1.
+	text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x","wait_seconds":30}`)
+	if isError || !strings.Contains(text, "Done.") {
+		t.Fatalf("delegate = %q (err=%v)", text, isError)
+	}
+	writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":"cfg-a-off","method":"`+handoffMethodConfigure+
+		`","params":{"enabled":true,"autoApprove":false,"sessionId":"parent-1","initialize":{},"agents":[{"id":"codex","label":"Codex","providerId":"builtin:codex-acp","command":"codex"}]}}`)
+	rig.frame(func(data string) bool { return strings.Contains(data, `"cfg-a-off"`) })
+
+	// Downgrading parent-1 must stop the YOLO-launched child so task_send cannot reuse it.
+	if child.bridge.hostRunning() {
+		t.Fatal("YOLO-launched child bridge stayed running after parent disabled auto-approve")
+	}
+	if reply, isErr := rig.call("task_send", `{"task_id":"t1","message":"more"}`); !isErr || !strings.Contains(reply, "has ended") {
+		t.Fatalf("task_send after downgrade = %q (err=%v)", reply, isErr)
+	}
+}
+
+func TestHandoffStopDuringPendingLaunchStopsChildImmediately(t *testing.T) {
+	child := newHandoffTestAgent(t, "Should never run.")
+	rig := newHandoffTestRig(t, handoffTestConfig)
+	launchStarted := make(chan struct{})
+	releaseLaunch := make(chan struct{})
+	rig.parent.handoffLauncher = func(_ context.Context, _ *acpBridge, _ handoffAgent, _ string, _ bool) (*acpBridge, error) {
+		close(launchStarted)
+		<-releaseLaunch
+		return child.bridge, nil
+	}
+	done := make(chan handoffCallOutcome, 1)
+	go func() {
+		done <- callHandoffBridge(context.Background(), rig.sockPath, handoffTestScope,
+			handoffCallRequest{CallID: "c1", Tool: "delegate_task", Arguments: json.RawMessage(`{"agent":"codex","task":"work"}`)})
+	}()
+	<-launchStarted
+	writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"parent-1"}}`)
+	// Give the bridge a moment to process session/cancel before releasing launch.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		rig.parent.handoff.mu.Lock()
+		gen := rig.parent.handoff.stopGen["parent-1"]
+		rig.parent.handoff.mu.Unlock()
+		if gen > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(releaseLaunch)
+	outcome := <-done
+	if !outcome.IsError {
+		t.Fatalf("expected cancelled launch outcome, got %+v", outcome)
+	}
+	if child.bridge.hostRunning() {
+		t.Fatal("child bridge launched across parent stop was not stopped")
+	}
+}

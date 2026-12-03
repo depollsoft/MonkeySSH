@@ -3600,12 +3600,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             replace: replace,
           );
     AcpSessionLaunchResult? result;
+    AcpSessionKey? startedKey;
     try {
       // This chat stays as it is until the other one has the conversation.
       // When no further chat may run, it gives up its place first.
       result = await launch(const <AcpSessionKey>[]);
       if (result is AcpSessionLaunchBlocked) result = await launch([previous]);
       if (result case AcpSessionLaunchStarted(:final key)) {
+        startedKey = key;
         // An empty model id is the agent's own default model.
         await manager.setConfigOption(
           key,
@@ -3614,7 +3616,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         );
       }
     } on Object {
-      result ??= AcpSessionLaunchFailed(
+      if (startedKey != null) {
+        unawaited(manager.stopSession(startedKey));
+      }
+      result = AcpSessionLaunchFailed(
         previous,
         AcpSessionError(
           kind: AcpSessionErrorKind.unknown,

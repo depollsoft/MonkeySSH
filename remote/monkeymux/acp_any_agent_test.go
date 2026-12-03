@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -850,5 +851,69 @@ func TestAnyAgentCannotTakeOverWhatTheAgentCannotLoad(t *testing.T) {
 		if strings.HasPrefix(entry.Name(), "adopted-") {
 			t.Fatalf("a chat that did not open left %s behind", entry.Name())
 		}
+	}
+}
+
+func TestAnyAgentToolIDsDoNotCollideAcrossAgentsOrClear(t *testing.T) {
+	toolFrame := func(title string) []byte {
+		return []byte(fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","kind":"execute","title":%q,"status":"completed"}}}`, title))
+	}
+	var items anyItems
+	items.add(anyNoticeFrame("s1", anyNoticeAnswering+"Alpha · A One"), "s1", nil)
+	items.add(toolFrame("echo alpha"), "s1", nil)
+	items.add(anyNoticeFrame("s1", anyNoticeHandedOff+"Alpha · A One → Beta · B One"), "s1", nil)
+	items.add(toolFrame("echo beta"), "s1", nil)
+	items.add(anyNoticeFrame("s1", anyNoticeFresh), "s1", nil)
+	items.add(toolFrame("echo fresh"), "s1", nil)
+
+	if len(items.items) != 3 {
+		t.Fatalf("expected 3 separate tool items, got %d", len(items.items))
+	}
+	if items.items[0].title != "echo alpha" || items.items[1].title != "echo beta" || items.items[2].title != "echo fresh" {
+		t.Fatalf("tool titles corrupted: %q, %q, %q", items.items[0].title, items.items[1].title, items.items[2].title)
+	}
+}
+
+func TestAnyContextNoteReturnsEmptyWhenBudgetSmallerThanScaffolding(t *testing.T) {
+	missed := []anyNumbered{{number: 1, item: &anyItem{kind: anyItemUser}}}
+	missed[0].item.text.WriteString("hello")
+	if note, refers := anyContextNote(missed, "Beta", false, 0, "/tmp/transcript.md"); note != "" || refers {
+		t.Fatalf("budget=0 produced non-empty note (%d bytes, refers=%v)", len(note), refers)
+	}
+	if note, refers := anyContextNote(missed, "Beta", false, 40, "/tmp/transcript.md"); note != "" || refers {
+		t.Fatalf("budget=40 produced non-empty note (%d bytes, refers=%v)", len(note), refers)
+	}
+}
+
+func TestAnyConnCallReturnsBufferedReplyOnImmediateEOF(t *testing.T) {
+	c := newAnyConn(io.Discard)
+	r, w := io.Pipe()
+	go c.read(r, func(anyFrame, []byte) {}, func(anyFrame, []byte) {}, func(anyFrame) {})
+	go func() {
+		// Wait until call registers pending id, then write reply and immediately close stdout.
+		for {
+			c.mu.Lock()
+			var id string
+			for pending := range c.pending {
+				id = pending
+			}
+			c.mu.Unlock()
+			if id != "" {
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%q,"result":{"ok":true}}`+"\n", id)
+				_ = w.Close()
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	for range 10 {
+		result, err := c.call(context.Background(), "ping", map[string]any{})
+		if err != nil {
+			t.Fatalf("expected buffered reply, got error: %+v", err)
+		}
+		if string(result) != `{"ok":true}` {
+			t.Fatalf("result = %s", result)
+		}
+		break
 	}
 }

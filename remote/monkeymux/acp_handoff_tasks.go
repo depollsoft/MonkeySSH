@@ -68,12 +68,13 @@ const (
 )
 
 type handoffTask struct {
-	id      string
-	session string
-	agent   handoffAgent
-	title   string
-	cwd     string
-	child   *acpBridge
+	id                  string
+	session             string
+	agent               handoffAgent
+	title               string
+	cwd                 string
+	child               *acpBridge
+	launchedAutoApprove bool
 
 	// shown is the session clients see the agent under.
 	shown string
@@ -167,9 +168,9 @@ func matchHandoffAgent(agents []handoffAgent, name string) *handoffAgent {
 	return found
 }
 
-// awaitConfig returns the client's configuration, waiting a little for the
-// first one.
-func (s *handoffBridgeState) awaitConfig(ctx context.Context) *handoffConfig {
+// awaitConfig returns the client's configuration for session (falling back
+// to the bridge default), waiting a little for the first one.
+func (s *handoffBridgeState) awaitConfig(ctx context.Context, session string) *handoffConfig {
 	timer := time.NewTimer(handoffConfigTimeout)
 	defer timer.Stop()
 	select {
@@ -179,6 +180,11 @@ func (s *handoffBridgeState) awaitConfig(ctx context.Context) *handoffConfig {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if session != "" {
+		if cfg := s.sessionConfigs[session]; cfg != nil {
+			return cfg
+		}
+	}
 	return s.config
 }
 
@@ -227,7 +233,12 @@ func (b *acpBridge) runHandoffTool(
 	request handoffCallRequest,
 ) handoffCallOutcome {
 	state := b.ensureHandoffState()
-	config := state.awaitConfig(ctx)
+	if scope.sessionID == "" {
+		b.mu.Lock()
+		scope.sessionID = b.sessionID
+		b.mu.Unlock()
+	}
+	config := state.awaitConfig(ctx, scope.sessionID)
 	if ctx.Err() != nil {
 		return handoffFailure("cancelled")
 	}
@@ -237,11 +248,6 @@ func (b *acpBridge) runHandoffTool(
 	}
 	if !config.Enabled {
 		return handoffFailure("Agent handoff is turned off in MonkeySSH.")
-	}
-	if scope.sessionID == "" {
-		b.mu.Lock()
-		scope.sessionID = b.sessionID
-		b.mu.Unlock()
 	}
 	var arguments struct {
 		Agent       string  `json:"agent"`
@@ -350,6 +356,10 @@ func (s *handoffBridgeState) delegate(
 
 	// Reserve the slot before the launch, which takes a while.
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return handoffFailure("The calling chat has ended.")
+	}
 	running := s.launching[scope.sessionID]
 	for _, task := range s.tasksOfLocked(scope.sessionID) {
 		if task.status == handoffTaskRunning {
@@ -361,28 +371,33 @@ func (s *handoffBridgeState) delegate(
 		return handoffFailure(fmt.Sprintf("This conversation already has %d tasks running. "+
 			"Wait for one to finish or cancel one.", handoffMaxRunningTasks))
 	}
-	s.launching[scope.sessionID]++
-	// An agent kept for a follow-up makes room for a new one, oldest first.
-	var evicted []*handoffTask
-	live := 0
+	// An agent kept for a follow-up makes room for a new one, oldest first,
+	// only when eviction can actually bring the live total within the limit.
+	live := 1
 	for _, launching := range s.launching {
 		live += launching
 	}
+	var evictable []*handoffTask
 	for _, task := range s.tasks {
 		if !task.closed {
 			live++
+			if task.status != handoffTaskRunning {
+				evictable = append(evictable, task)
+			}
 		}
 	}
-	for _, task := range s.tasks {
-		if live <= handoffMaxLiveAgents {
-			break
-		}
-		if !task.closed && task.status != handoffTaskRunning {
-			task.closed = true
-			evicted = append(evicted, task)
-			live--
-		}
+	need := max(0, live-handoffMaxLiveAgents)
+	if need > len(evictable) {
+		s.mu.Unlock()
+		return handoffFailure(fmt.Sprintf("Too many handed-off agents (%d) are running right now. "+
+			"Wait for one to finish or cancel one.", handoffMaxLiveAgents))
 	}
+	evicted := evictable[:need]
+	for _, task := range evicted {
+		task.closed = true
+	}
+	s.launching[scope.sessionID]++
+	stopGen := s.stopGen[scope.sessionID]
 	s.mu.Unlock()
 	s.syncBusy(b, scope.sessionID)
 	for _, task := range evicted {
@@ -401,19 +416,26 @@ func (s *handoffBridgeState) delegate(
 		s.syncBusy(b, scope.sessionID)
 		return handoffFailure(fmt.Sprintf("%s could not start: %s.", agent.Label, err.Error()))
 	}
+	if s.closed || s.stopGen[scope.sessionID] != stopGen {
+		s.mu.Unlock()
+		child.stop()
+		s.syncBusy(b, scope.sessionID)
+		return handoffFailure("Stopped before the task started.")
+	}
 	s.nextTask++
 	taskID := fmt.Sprintf("t%d", s.nextTask)
 	task := &handoffTask{
-		id:      taskID,
-		shown:   handoffShownSession(b.id, taskID),
-		session: scope.sessionID,
-		agent:   *agent,
-		title:   handoffTitle(title, instructions),
-		cwd:     cwd,
-		child:   child,
-		turn:    1,
-		relayed: map[string]handoffRelayedRequest{},
-		settled: make(chan struct{}),
+		id:                  taskID,
+		shown:               handoffShownSession(b.id, taskID),
+		session:             scope.sessionID,
+		agent:               *agent,
+		title:               handoffTitle(title, instructions),
+		cwd:                 cwd,
+		child:               child,
+		launchedAutoApprove: config.AutoApprove,
+		turn:                1,
+		relayed:             map[string]handoffRelayedRequest{},
+		settled:             make(chan struct{}),
 	}
 	s.tasks = append(s.tasks, task)
 	forgotten := s.trimTasksLocked()
@@ -540,6 +562,17 @@ func (s *handoffBridgeState) send(
 		return handoffFailure(fmt.Sprintf("Task %s has ended and takes no more messages. "+
 			"Start a new task with what it needs to know.", task.id))
 	}
+	running := s.launching[session]
+	for _, other := range s.tasksOfLocked(session) {
+		if other.status == handoffTaskRunning {
+			running++
+		}
+	}
+	if running >= handoffMaxRunningTasks {
+		s.mu.Unlock()
+		return handoffFailure(fmt.Sprintf("This conversation already has %d tasks running. "+
+			"Wait for one to finish or cancel one.", handoffMaxRunningTasks))
+	}
 	task.turn++
 	task.status = handoffTaskRunning
 	task.result = ""
@@ -606,6 +639,10 @@ func (s *handoffBridgeState) stopTask(b *acpBridge, task *handoffTask, quiet boo
 func (s *handoffBridgeState) parentStopped(b *acpBridge, session string) {
 	var running []*handoffTask
 	s.mu.Lock()
+	if s.stopGen == nil {
+		s.stopGen = map[string]uint64{}
+	}
+	s.stopGen[session]++
 	for _, task := range s.tasksOfLocked(session) {
 		if task.delivered {
 			continue
@@ -878,10 +915,17 @@ func (s *handoffBridgeState) wakeSession(b *acpBridge, session string) {
 			task.delivered = true
 			turns[index] = task.turn
 		}
+		stopGen := s.stopGen[session]
 		s.mu.Unlock()
-		if _, err := b.hostPrompt(s.ctx, session, text); err != nil {
-			// The agent did not take the message. The results stay
-			// readable through task_status, and nothing waits on them.
+		_, err = b.hostPromptWhen(s.ctx, session, text, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return !s.closed && s.stopGen[session] == stopGen
+		})
+		if err != nil {
+			// The agent did not take the message, or the user stopped the
+			// parent before it was sent. The results stay readable through
+			// task_status, and nothing waits on them.
 			s.mu.Lock()
 			for index, task := range sent {
 				if task.turn == turns[index] {

@@ -230,19 +230,69 @@ func (b *acpBridge) waitHostIdle(ctx context.Context, sessionID string) error {
 	}
 }
 
+var errAcpHostPromptAborted = errors.New("host prompt aborted before send")
+
+func (b *acpBridge) hostAutoApproveForSessionLocked(sessionID string) bool {
+	if sessionID != "" {
+		if index, child := b.childIndex[sessionID]; child && b.childAssociations[index].root != "" {
+			sessionID = b.childAssociations[index].root
+		}
+		if enabled, ok := b.hostAutoApproveBySession[sessionID]; ok {
+			return enabled
+		}
+	}
+	return b.hostAutoApprove
+}
+
 // hostPrompt sends text to sessionID as a prompt once the session is idle,
 // and waits for the turn to end. Attached clients are told about the prompt.
 func (b *acpBridge) hostPrompt(ctx context.Context, sessionID string, text string) (acpHostTurnResult, error) {
+	return b.hostPromptWhen(ctx, sessionID, text, nil)
+}
+
+// hostPromptWhen is hostPrompt with an optional gate run right after the
+// session settles idle and immediately before the prompt is sent.
+func (b *acpBridge) hostPromptWhen(
+	ctx context.Context,
+	sessionID string,
+	text string,
+	beforeSend func() bool,
+) (acpHostTurnResult, error) {
 	if err := b.waitHostIdle(ctx, sessionID); err != nil {
 		return acpHostTurnResult{}, err
 	}
+	if beforeSend != nil && !beforeSend() {
+		return acpHostTurnResult{}, errAcpHostPromptAborted
+	}
 	prompt := []map[string]string{{"type": "text", "text": text}}
+	notice, noticeErr := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  acpHostPromptMethod,
+		"params":  map[string]any{"sessionId": sessionID, "prompt": prompt},
+	})
 	turn := &acpHostTurn{}
 	b.mu.Lock()
+	if b.state != "running" {
+		b.mu.Unlock()
+		return acpHostTurnResult{}, errAcpHostProviderGone
+	}
+	b.hostNextID++
+	encodedID, _ := json.Marshal(fmt.Sprintf("monkeymux-host-%d", b.hostNextID))
+	rawID := json.RawMessage(encodedID)
+	key := acpRequestKey(rawID)
+	waiter := make(chan acpEnvelope, 1)
+	if b.hostWaiters == nil {
+		b.hostWaiters = map[string]chan acpEnvelope{}
+	}
+	b.hostWaiters[key] = waiter
 	if b.hostTurns == nil {
 		b.hostTurns = map[string]*acpHostTurn{}
 	}
 	b.hostTurns[sessionID] = turn
+	clients := make([]*acpBridgeClient, 0, len(b.clients))
+	for _, client := range b.clients {
+		clients = append(clients, client)
+	}
 	b.mu.Unlock()
 	defer func() {
 		b.mu.Lock()
@@ -251,19 +301,32 @@ func (b *acpBridge) hostPrompt(ctx context.Context, sessionID string, text strin
 		}
 		b.mu.Unlock()
 	}()
-	key, waiter, err := b.hostSend(acpPromptMethod, map[string]any{
-		"sessionId": sessionID,
-		"prompt":    prompt,
+	data, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      rawID,
+		"method":  acpPromptMethod,
+		"params": map[string]any{
+			"sessionId": sessionID,
+			"prompt":    prompt,
+		},
 	})
+	if err == nil && len(data) > acpMaxFrameBytes {
+		err = errors.New("request exceeds the bridge frame limit")
+	}
 	if err != nil {
+		b.hostForget(key)
 		return acpHostTurnResult{}, err
 	}
-	if notice, err := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"method":  acpHostPromptMethod,
-		"params":  map[string]any{"sessionId": sessionID, "prompt": prompt},
-	}); err == nil {
-		b.notifyClients(notice)
+	// Tell attached clients before writing to the provider, so a fast
+	// response chunk cannot reach them ahead of the prompt that caused it.
+	if noticeErr == nil {
+		for _, client := range clients {
+			b.enqueueDirectOutput(client, notice)
+		}
+	}
+	if err := b.forwardInput(data, parseAcpEnvelope(data)); err != nil {
+		b.hostForget(key)
+		return acpHostTurnResult{}, err
 	}
 	result, err := b.hostAwait(ctx, key, waiter)
 	b.mu.Lock()

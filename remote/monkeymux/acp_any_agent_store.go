@@ -276,17 +276,22 @@ func (s *anyStore) loadModels() anyModelCache {
 }
 
 // updateModels applies change to the stored cache. Chats run in separate
-// processes, so the file is read again first; the last writer of one agent's
-// entry wins, which is the newest list.
+// processes, so a cross-process file lock serializes the read-modify-write.
 func (s *anyStore) updateModels(change func(*anyModelCache)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return
 	}
+	path := filepath.Join(s.dir, "models.json")
+	unlock, err := lockPushState(path)
+	if err != nil {
+		return
+	}
+	defer unlock()
 	cache := s.loadModels()
 	change(&cache)
-	_ = s.writeFile(filepath.Join(s.dir, "models.json"), cache)
+	_ = s.writeFile(path, cache)
 }
 
 func (s *anyStore) close() {

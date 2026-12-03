@@ -200,6 +200,7 @@ func (t *anyItems) notice(line string, at int) {
 	line = strings.TrimSpace(line)
 	if line == anyNoticeFresh {
 		t.boundary = at
+		t.tools = nil
 		return
 	}
 	for _, prefix := range []string{anyNoticeAnswering, anyNoticeHandedOff, anyNoticeModel} {
@@ -207,7 +208,11 @@ func (t *anyItems) notice(line string, at int) {
 			if _, after, found := strings.Cut(who, anyNoticeArrow); found {
 				who = after
 			}
-			t.byline = strings.TrimSpace(who)
+			next := strings.TrimSpace(who)
+			if next != t.byline {
+				t.tools = nil
+				t.byline = next
+			}
 			return
 		}
 	}
@@ -216,7 +221,8 @@ func (t *anyItems) notice(line string, at int) {
 // addTool takes a tool call or a change to one. Only the calls that say what
 // an agent did to the machine are kept: commands and changes to files.
 func (t *anyItems) addTool(update anyToolUpdate, via *anyBackend, at int) {
-	item := t.tools[update.ID]
+	toolKey := t.byline + "\x00" + update.ID
+	item := t.tools[toolKey]
 	if item == nil {
 		var kind anyItemKind
 		switch update.Kind {
@@ -231,7 +237,7 @@ func (t *anyItems) addTool(update anyToolUpdate, via *anyBackend, at int) {
 		if t.tools == nil {
 			t.tools = map[string]*anyItem{}
 		}
-		t.tools[update.ID] = item
+		t.tools[toolKey] = item
 		t.items = append(t.items, item)
 	}
 	if update.Title != "" {
@@ -467,7 +473,17 @@ func anyContextNote(missed []anyNumbered, label string, joined bool, budget int,
 		clipped = clipped || max(len(entry.item.output), entry.item.stream.Len()) > anyToolOutputBytes
 	}
 	// The line that lists what was left out is reserved at its longest.
-	left := budget - opening.Len() - len(closing) - len(anyOmittedLine(missed, nil, transcript))
+	omittedReserve := anyOmittedLine(missed, nil, transcript)
+	if opening.Len()+len(closing)+len(omittedReserve) > budget {
+		// Try omitting the transcript path if that makes the scaffolding fit.
+		if transcript != "" && opening.Len()+len(closing)+len(anyOmittedLine(missed, nil, "")) <= budget {
+			transcript = ""
+			omittedReserve = anyOmittedLine(missed, nil, "")
+		} else {
+			return "", false
+		}
+	}
+	left := budget - opening.Len() - len(closing) - len(omittedReserve)
 	chosen := make([]bool, len(missed))
 	take := func(index int) {
 		if index < 0 || chosen[index] || len(entries[index])+2 > left {

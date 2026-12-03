@@ -1527,6 +1527,64 @@ void main() {
     expect(opened, [taken]);
   });
 
+  testWidgets(
+    'a handoff whose agent selection fails disposes the replacement and keeps the original chat',
+    (tester) async {
+      final key = fakeAcpKey();
+      final taken = fakeAcpKey(
+        providerId: kAcpAnyAgentProviderId,
+        bridgeId: 'bridge-any',
+        acpSessionId: 'copilot~session-1',
+      );
+      final manager =
+          _HandoffManager(
+              sessions: [
+                fakeAcpSession(
+                  key: key,
+                  capabilities: const AcpAgentCapabilities(loadSession: true),
+                  timeline: fakeAcpTimeline('hello'),
+                  configOptions: const [
+                    AcpSelectConfigOption(
+                      id: 'model',
+                      name: 'Model',
+                      currentValue: 'sonnet',
+                      category: 'model',
+                      options: [
+                        AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+                      ],
+                    ),
+                  ],
+                ),
+              ],
+            )
+            ..resumeResults.add(AcpSessionLaunchStarted(taken))
+            ..setConfigOptionError = Exception('model switch failed');
+      final opened = <AcpSessionKey>[];
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          routeKey: key,
+          embedded: true,
+          onSessionChanged: opened.add,
+          overrides: _handoffOverrides(manager, _handoffAgents),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await _openComposer(tester);
+      await tester.tap(findTooltip('Change model'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Codex'));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text('Couldn’t hand off to Codex. Try again.'),
+        findsOneWidget,
+      );
+      expect(manager.stopped, [taken.value]);
+      expect(opened, isEmpty);
+    },
+  );
+
   testWidgets('a chat offers no other agent while handoff is off or its agent '
       'cannot load a conversation', (tester) async {
     Future<void> expectNoOffer({

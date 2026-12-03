@@ -300,10 +300,11 @@ type acpBridge struct {
 	mcpUi                *mcpUiBridgeState
 	handoff              *handoffBridgeState
 	// Requests the bridge sent to the provider itself; see acp_bridge_host.go.
-	hostNextID      uint64
-	hostWaiters     map[string]chan acpEnvelope
-	hostTurns       map[string]*acpHostTurn
-	hostAutoApprove bool
+	hostNextID               uint64
+	hostWaiters              map[string]chan acpEnvelope
+	hostTurns                map[string]*acpHostTurn
+	hostAutoApprove          bool
+	hostAutoApproveBySession map[string]bool
 	// hostRelay, on a bridge another bridge drives, is given each frame its
 	// provider wrote once this bridge has handled it.
 	hostRelay func(acpHostRelayFrame)
@@ -1777,7 +1778,8 @@ func (b *acpBridge) publish(
 				b.push.attention[pendingID] = request
 			}
 		}
-		hostApprove = b.hostAutoApprove && envelope.method == acpPermissionRequestMethod
+		hostApprove = b.hostAutoApproveForSessionLocked(acpSessionID(envelope.Params)) &&
+			envelope.method == acpPermissionRequestMethod
 		// A reused id names a new request; only an older one was cancelled.
 		b.forgetCancelledRequestLocked(pendingID)
 	}

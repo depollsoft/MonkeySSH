@@ -1627,9 +1627,11 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 	own := fresh && !backend.offersLocked(name)
 	seen := backend.seen
 	var note, plain, transcript string
+	var missed []anyNumbered
 	refers := false
 	if !command {
-		if missed := session.items.missed(backend); len(missed) > 0 {
+		missed = session.items.missed(backend)
+		if len(missed) > 0 {
 			window, used := backend.usageLocked()
 			budget := anyContextBudget(window, used, len(params["prompt"]))
 			note, refers = anyContextNote(missed, backend.agent.Label, backend.joined, budget,
@@ -1665,7 +1667,10 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 	}
 	a.mu.Lock()
 	sentAt := session.items.frames
-	if !command {
+	// If missed context did not fit in the agent's remaining budget, do not
+	// advance seen so a later turn can still deliver it.
+	undeliveredContext := len(missed) > 0 && note == ""
+	if !command && !undeliveredContext {
 		backend.seen = sentAt
 	}
 	sent := anyUsableBlocks(blocks, backend)
@@ -1680,7 +1685,7 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 	a.mu.Lock()
 	if failure == nil || session.items.wroteSince(backend, sentAt) {
 		backend.joined = true
-		if !command {
+		if !command && !undeliveredContext {
 			// What the turn added is the agent's own, which a chat opened
 			// again cannot tell from the other agents' by who wrote it.
 			backend.seen = max(backend.seen, session.items.frames)

@@ -135,6 +135,16 @@ func (c *anyConn) callFirst(
 		}
 		return frame.Result, nil
 	case <-c.done:
+		// If the agent wrote its reply and immediately closed stdout, both
+		// channels can be ready; prefer the buffered reply over EOF.
+		select {
+		case frame := <-reply:
+			if frame.Error != nil {
+				return nil, frame.Error
+			}
+			return frame.Result, nil
+		default:
+		}
 		forget()
 		return nil, errAnyAgentStopped
 	case <-ctx.Done():

@@ -103,13 +103,17 @@ final class AcpHandoffConfig {
   final List<AcpHandoffAgent> agents;
 
   /// The wire form. [initialize] holds the params of the ACP `initialize`
-  /// request the bridge sends an agent it starts.
-  AcpJsonMap toJson({required AcpJsonMap initialize}) => <String, Object?>{
-    'enabled': enabled,
-    'autoApprove': autoApprove,
-    'initialize': initialize,
-    'agents': [for (final agent in agents) agent.toJson()],
-  };
+  /// request the bridge sends an agent it starts. When [sessionId] is set,
+  /// the bridge applies this policy and agent list to that session alone so
+  /// forks sharing a bridge keep independent permission settings.
+  AcpJsonMap toJson({required AcpJsonMap initialize, String? sessionId}) =>
+      <String, Object?>{
+        'enabled': enabled,
+        'autoApprove': autoApprove,
+        if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
+        'initialize': initialize,
+        'agents': [for (final agent in agents) agent.toJson()],
+      };
 }
 
 /// Says how a host's agents are started, for the bridges that hand tasks to

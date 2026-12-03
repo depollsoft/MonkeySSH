@@ -4389,6 +4389,7 @@ class _SessionController {
     try {
       await attachment.client.configureHandoff(
         config.toJson(
+          sessionId: _key.acpSessionId.isEmpty ? null : _key.acpSessionId,
           initialize: AcpClient.initializeParams(
             capabilities:
                 attachment.capabilityService?.unattendedCapabilities ??
@@ -7006,6 +7007,7 @@ class _SessionController {
       acpSessionId,
       enabled: _autoApprovePermissions,
     );
+    unawaited(_configureHandoff());
     _syncAllowedRoots();
     _applySetupResult(setupResult);
     _subscribeTransport();

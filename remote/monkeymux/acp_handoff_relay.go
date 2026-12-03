@@ -437,10 +437,37 @@ func (s *handoffBridgeState) closeTask(task *handoffTask) {
 // closeAll stops every agent this bridge started, when the bridge stops.
 func (s *handoffBridgeState) closeAll() {
 	s.mu.Lock()
+	s.closed = true
 	tasks := append([]*handoffTask(nil), s.tasks...)
 	s.mu.Unlock()
 	for _, task := range tasks {
 		s.closeTask(task)
+	}
+}
+
+// downgradeSessionPermissions clears auto-approval on existing child bridges
+// for session (or all sessions when session is empty) and stops any child
+// whose process was launched with permissive CLI flags so it cannot keep
+// approving actions or be reused by task_send.
+func (s *handoffBridgeState) downgradeSessionPermissions(b *acpBridge, session string) {
+	s.mu.Lock()
+	var affected []*handoffTask
+	for _, task := range s.tasks {
+		if task.closed || (session != "" && task.session != session) {
+			continue
+		}
+		affected = append(affected, task)
+	}
+	s.mu.Unlock()
+	for _, task := range affected {
+		task.child.mu.Lock()
+		task.child.hostAutoApprove = false
+		task.child.hostAutoApproveBySession = nil
+		task.child.mu.Unlock()
+		if task.launchedAutoApprove {
+			s.stopTask(b, task, true)
+			s.closeTask(task)
+		}
 	}
 }
 

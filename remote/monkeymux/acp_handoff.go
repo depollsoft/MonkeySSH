@@ -109,6 +109,9 @@ type handoffConfig struct {
 	// AutoApprove is whether the calling chat approves permission requests
 	// on its own. A handed-off chat gets the same and never more.
 	AutoApprove bool `json:"autoApprove"`
+	// SessionID scopes this policy and agent list to one session when forks
+	// share a bridge. Empty applies as the bridge default.
+	SessionID string `json:"sessionId,omitempty"`
 	// Initialize holds the params of the ACP initialize request the bridge
 	// sends a new agent, which describe the client that will attach.
 	Initialize json.RawMessage `json:"initialize"`
@@ -116,7 +119,7 @@ type handoffConfig struct {
 }
 
 func (c *handoffConfig) valid() bool {
-	if len(c.Agents) > handoffMaxAgents {
+	if len(c.Agents) > handoffMaxAgents || (c.SessionID != "" && !validAcpSessionID(c.SessionID)) {
 		return false
 	}
 	var initialize map[string]json.RawMessage
@@ -154,14 +157,20 @@ type handoffBridgeState struct {
 	mu     sync.Mutex
 	scopes []*handoffScope
 	// setups maps a session setup request in flight to the scope it carries.
-	setups map[string]string
-	config *handoffConfig
+	setups         map[string]string
+	config         *handoffConfig
+	sessionConfigs map[string]*handoffConfig
 	// configured closes once the client has sent its first configure.
 	configured chan struct{}
 	tasks      []*handoffTask
 	nextTask   int
 	// launching counts, per session, the agents being started for a task.
 	launching map[string]int
+	// stopGen increments whenever a session is stopped, cancelling launches
+	// and pending result wakes that started earlier.
+	stopGen map[string]uint64
+	// closed is set when the owning bridge shuts down.
+	closed bool
 	// wakers holds the sessions with a goroutine sending them results.
 	wakers map[string]bool
 	// ctx ends when the bridge stops, which calls stop.
@@ -181,12 +190,14 @@ func (b *acpBridge) ensureHandoffState() *handoffBridgeState {
 	if b.handoff == nil {
 		ctx, cancel := context.WithCancel(context.Background())
 		state := &handoffBridgeState{
-			setups:     map[string]string{},
-			configured: make(chan struct{}),
-			wakers:     map[string]bool{},
-			launching:  map[string]int{},
-			ctx:        ctx,
-			stop:       cancel,
+			setups:         map[string]string{},
+			sessionConfigs: map[string]*handoffConfig{},
+			configured:     make(chan struct{}),
+			wakers:         map[string]bool{},
+			launching:      map[string]int{},
+			stopGen:        map[string]uint64{},
+			ctx:            ctx,
+			stop:           cancel,
 		}
 		state.wake = func(session string) { state.wakeSession(b, session) }
 		b.handoff = state
@@ -449,24 +460,63 @@ func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json
 		json.Unmarshal(raw, &message) != nil || message.Method != handoffMethodConfigure {
 		return false
 	}
-	accepted := b.offersHandoff() && message.Params.valid()
-	if accepted {
+	valid := message.Params.valid()
+	offers := b.offersHandoff()
+	accepted := offers && valid
+	if !offers && valid && !message.Params.AutoApprove {
+		// A delegated bridge does not offer handoff tools, but still honors
+		// permission downgrades so turning YOLO off stops auto-approval.
+		b.mu.Lock()
+		if message.Params.SessionID != "" {
+			if b.hostAutoApproveBySession == nil {
+				b.hostAutoApproveBySession = map[string]bool{}
+			}
+			b.hostAutoApproveBySession[message.Params.SessionID] = false
+		} else {
+			b.hostAutoApprove = false
+			b.hostAutoApproveBySession = nil
+		}
+		b.mu.Unlock()
+		accepted = true
+	}
+	if offers && valid {
 		config := message.Params
+		autoApprove := config.Enabled && config.AutoApprove
 		state := b.ensureHandoffState()
 		b.mu.Lock()
 		// The client approves this chat's permission requests on its own
 		// when it is attached; the bridge does the same while it is away,
 		// so a result that arrives then does not strand the agent.
-		b.hostAutoApprove = config.Enabled && config.AutoApprove
+		if config.SessionID != "" {
+			if b.hostAutoApproveBySession == nil {
+				b.hostAutoApproveBySession = map[string]bool{}
+			}
+			b.hostAutoApproveBySession[config.SessionID] = autoApprove
+		} else {
+			b.hostAutoApprove = autoApprove
+		}
 		state.mu.Lock()
 		first := state.config == nil
-		state.config = &config
+		if config.SessionID != "" {
+			if state.sessionConfigs == nil {
+				state.sessionConfigs = map[string]*handoffConfig{}
+			}
+			state.sessionConfigs[config.SessionID] = &config
+			if first {
+				state.config = &config
+			}
+		} else {
+			state.config = &config
+		}
 		if first {
 			close(state.configured)
 		}
 		state.mu.Unlock()
 		anyAgent := b.providerID == anyAgentProviderID
 		b.mu.Unlock()
+		if !autoApprove {
+			state.downgradeSessionPermissions(b, config.SessionID)
+		}
 		if anyAgent && config.Enabled {
 			// An any-agent chat's provider starts the agents itself.
 			if frame, err := json.Marshal(map[string]any{
