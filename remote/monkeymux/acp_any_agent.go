@@ -11,9 +11,11 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"os/signal"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -207,7 +209,8 @@ func newAnyAgentRouter(out io.Writer, store *anyStore, launch anyBackendLauncher
 	}
 }
 
-// anyAgentCommand runs the router over stdio until the bridge closes it.
+// anyAgentCommand runs the router over stdio until the bridge closes it or
+// signals shutdown.
 func anyAgentCommand(_ []string) {
 	dir, err := defaultAnyStoreDir()
 	if err != nil {
@@ -218,11 +221,18 @@ func anyAgentCommand(_ []string) {
 		os.Exit(1)
 	}
 	router := newAnyAgentRouter(os.Stdout, store, launchAnyBackend)
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sig)
+	go func() {
+		<-sig
+		_ = os.Stdin.Close()
+	}()
 	router.serve(os.Stdin)
 }
 
-// launchAnyBackend starts an agent in the router's own process group, so
-// stopping the bridge's provider group stops every agent with it.
+// launchAnyBackend starts an agent in its own process group so stopping it
+// terminates any descendants it spawned.
 func launchAnyBackend(agent handoffAgent, cwd string) (*anyBackendProcess, error) {
 	cmd := newAnyBackendCommand(agent.Command)
 	cmd.Dir = cwd
@@ -243,7 +253,7 @@ func launchAnyBackend(agent handoffAgent, cwd string) (*anyBackendProcess, error
 		once.Do(func() {
 			_ = stdin.Close()
 			terminateAnyBackendCommand(cmd)
-			kill := time.AfterFunc(2*time.Second, func() { _ = cmd.Process.Kill() })
+			kill := time.AfterFunc(2*time.Second, func() { killCommandProcessGroup(cmd) })
 			_ = cmd.Wait()
 			kill.Stop()
 		})
@@ -364,6 +374,27 @@ func (a *anyAgentRouter) clientNotify(frame anyFrame, raw []byte) {
 		}
 		a.mu.Lock()
 		a.agents = config.Agents
+		byID := make(map[string]handoffAgent, len(config.Agents))
+		for _, agent := range config.Agents {
+			byID[agent.ID] = agent
+		}
+		// If an agent's launch command changed (for example turning YOLO off
+		// removed permissive flags), retire existing processes so the next
+		// turn restarts with the updated command while keeping resume state.
+		var retired []*anyBackend
+		for _, session := range a.sessions {
+			for id, backend := range session.backends {
+				updated, ok := byID[id]
+				if ok && updated.Command == backend.agent.Command && updated.Problem == "" {
+					continue
+				}
+				if backend.joined && backend.sessionID != "" && !backend.discard {
+					session.resume[id] = anyBackendMeta{SessionID: backend.sessionID, Seen: backend.seen}
+				}
+				delete(session.backends, id)
+				retired = append(retired, backend)
+			}
+		}
 		select {
 		case <-a.configured:
 		default:
@@ -371,6 +402,9 @@ func (a *anyAgentRouter) clientNotify(frame anyFrame, raw []byte) {
 		}
 		sessions := a.announcedSessionsLocked()
 		a.mu.Unlock()
+		for _, backend := range retired {
+			go a.stopBackend(backend)
+		}
 		for _, session := range sessions {
 			a.emitConfig(session)
 		}

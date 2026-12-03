@@ -7,15 +7,18 @@ import (
 	"syscall"
 )
 
-// newAnyBackendCommand runs an agent's command in the router's own process
-// group. The bridge stops its provider's group as a whole, so the agents end
-// with the router even when it is killed.
+// newAnyBackendCommand runs each backend in its own process group so idle
+// eviction, /clear, and permission downgrades terminate the backend's entire
+// process tree rather than only its immediate process.
 func newAnyBackendCommand(command string) *exec.Cmd {
-	cmd := newRunCommand(command)
-	cmd.SysProcAttr = nil
-	return cmd
+	return newRunCommand(command)
 }
 
 func terminateAnyBackendCommand(cmd *exec.Cmd) {
-	_ = cmd.Process.Signal(syscall.SIGTERM)
+	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
+		return
+	}
+	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM); err != nil {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+	}
 }

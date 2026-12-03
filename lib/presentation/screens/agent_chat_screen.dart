@@ -1829,6 +1829,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         null => null,
       },
     );
+    ref.listen<bool>(acpAgentHandoffNotifierProvider, (_, _) {
+      _syncSwitchAgents(ref.read(sessionProvider));
+    });
     ref.listen<AcpSessionState?>(sessionProvider, (previousSession, session) {
       if (session != null && session.key != _key) {
         _followSetupKey(session);
@@ -3537,7 +3540,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         final config = await ref
             .read(acpHandoffServiceProvider)
             .configFor(hostId, autoApprove: session.autoApprovePermissions);
-        if (!mounted || _key.providerId != providerId) return;
+        if (!mounted ||
+            _key.providerId != providerId ||
+            !ref.read(acpAgentHandoffNotifierProvider)) {
+          return;
+        }
         final own = config.agents
             .where(
               (agent) =>
@@ -3567,7 +3574,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     final own = _ownHandoffAgent;
     final manager = ref.read(acpSessionManagerProvider);
     final session = manager.state.byKeyValue(_key.value);
-    if (own == null || session == null || _handingOffTo != null) return;
+    if (own == null ||
+        session == null ||
+        _handingOffTo != null ||
+        !ref.read(acpAgentHandoffNotifierProvider)) {
+      return;
+    }
     if (session.promptStatus != AcpPromptStatus.idle ||
         session.timeline.queuedPrompts.isNotEmpty) {
       _showSnack('Stop the current turn before handing off.');

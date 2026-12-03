@@ -225,9 +225,17 @@ func (s *anyStore) appendUpdate(session string, frame []byte) {
 		if err != nil {
 			return
 		}
-		file, err = os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		file, err = os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
 		if err != nil {
 			return
+		}
+		// Terminate a crash-truncated trailing line so the next update is
+		// written on its own line rather than concatenated onto damaged JSON.
+		if info, err := file.Stat(); err == nil && info.Size() > 0 {
+			var tail [1]byte
+			if n, err := file.ReadAt(tail[:], info.Size()-1); err == nil && n == 1 && tail[0] != '\n' {
+				_, _ = file.Write([]byte{'\n'})
+			}
 		}
 		s.logs[session] = file
 	}

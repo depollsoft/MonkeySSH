@@ -422,6 +422,18 @@ func (s *handoffBridgeState) delegate(
 		s.syncBusy(b, scope.sessionID)
 		return handoffFailure("Stopped before the task started.")
 	}
+	if config.AutoApprove {
+		current := s.sessionConfigs[scope.sessionID]
+		if current == nil {
+			current = s.config
+		}
+		if current == nil || !current.Enabled || !current.AutoApprove {
+			s.mu.Unlock()
+			child.stop()
+			s.syncBusy(b, scope.sessionID)
+			return handoffFailure("Permission settings changed while the agent was starting.")
+		}
+	}
 	s.nextTask++
 	taskID := fmt.Sprintf("t%d", s.nextTask)
 	task := &handoffTask{
