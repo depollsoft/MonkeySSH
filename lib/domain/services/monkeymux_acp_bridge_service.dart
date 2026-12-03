@@ -3361,13 +3361,7 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
   final provider = map['provider'];
   final providerId = _readOptionalMetadataString(map['providerId'], 128);
   final sessionId = _readOptionalMetadataString(map['sessionId'], 4096);
-  final rawSessionTitle = _readOptionalMetadataString(
-    map['sessionTitle'],
-    256,
-  )?.trim();
-  final sessionTitle = (rawSessionTitle?.isNotEmpty ?? false)
-      ? rawSessionTitle
-      : null;
+  final sessionTitle = _readOptionalSessionTitle(map['sessionTitle']);
   final cwd = _readOptionalMetadataString(map['cwd'], 4096);
   final commandHash = map['commandHash'];
   final stateValue = map['state'];
@@ -3502,6 +3496,21 @@ String? _readOptionalWindowId(Object? value) {
     );
   }
   return value;
+}
+
+String? _readOptionalSessionTitle(Object? value) {
+  if (value is! String || value.contains('\u0000')) {
+    return null;
+  }
+  final trimmed = value.trim();
+  if (trimmed.isEmpty) {
+    return null;
+  }
+  final runes = trimmed.runes;
+  if (runes.length <= 256) {
+    return trimmed;
+  }
+  return String.fromCharCodes(runes.take(256)).trimRight();
 }
 
 String? _readOptionalMetadataString(Object? value, int maxLength) {

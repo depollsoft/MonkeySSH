@@ -283,6 +283,7 @@ type acpBridge struct {
 	transcript           acpTranscriptState
 	sessionSetupRequests map[string]string
 	setTitleRequests     map[string]acpSetTitleRequest
+	stagedLoadTitles     map[string]map[string]string
 	sessionTitles        map[string]string
 	sessionTitleOrder    []string
 	initializeRequestIDs map[string]struct{}
@@ -1587,6 +1588,7 @@ func (b *acpBridge) untrackClientRequest(id string) {
 	delete(b.inFlightTurns, id)
 	delete(b.sessionSetupRequests, id)
 	delete(b.setTitleRequests, id)
+	delete(b.stagedLoadTitles, id)
 	b.finishLoadingSessionLocked(id)
 	b.forgetTranscriptRequestLocked(id)
 	delete(b.initializeRequestIDs, id)
@@ -1908,6 +1910,14 @@ func (b *acpBridge) publish(
 			)
 			delete(b.sessionSetupRequests, providerResponseID)
 		}
+		if staged, ok := b.stagedLoadTitles[providerResponseID]; ok {
+			if len(envelope.Error) == 0 {
+				for sessionID, title := range staged {
+					b.setSessionTitleLocked(sessionID, title)
+				}
+			}
+			delete(b.stagedLoadTitles, providerResponseID)
+		}
 	}
 	b.nextSequence++
 	message := acpWireMessage{
@@ -1925,7 +1935,21 @@ func (b *acpBridge) publish(
 	if transcriptKind != "" {
 		if transcriptKind == "session_info_update" {
 			if hasTitle, title := parseAcpSessionInfoTitlePatch(envelope.Params); hasTitle {
-				b.setSessionTitleLocked(transcriptSession, title)
+				if loadID := b.childLoadIDLocked(transcriptSession); loadID != "" {
+					if b.stagedLoadTitles == nil {
+						b.stagedLoadTitles = make(map[string]map[string]string)
+					}
+					staged := b.stagedLoadTitles[loadID]
+					if staged == nil {
+						staged = make(map[string]string)
+						b.stagedLoadTitles[loadID] = staged
+					}
+					if _, exists := staged[transcriptSession]; exists || len(staged) < acpMaxTrackedSessionTitles {
+						staged[transcriptSession] = title
+					}
+				} else {
+					b.setSessionTitleLocked(transcriptSession, title)
+				}
 			}
 		}
 		b.appendTranscriptLocked(transcriptKind, transcriptSession, message.Sequence, data)

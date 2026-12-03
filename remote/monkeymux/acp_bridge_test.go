@@ -2487,4 +2487,24 @@ func TestAcpBridgeTracksSessionTitleAcrossUpdatesAndRenames(t *testing.T) {
 	if got != "" {
 		t.Fatalf("SessionTitle after null patch = %q, want empty", got)
 	}
+
+	// A title patch emitted during a session/load that fails must not overwrite
+	// or clear the existing title.
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-2","update":{"sessionUpdate":"session_info_update","title":"Stable Title"}}}`), "", nil)
+	failedLoad := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":5,"method":"session/load","params":{"sessionId":"sess-2"}}`))
+	bridge.trackClientRequest(failedLoad)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-2","update":{"sessionUpdate":"session_info_update","title":null}}}`), "", nil)
+	bridge.mu.Lock()
+	duringLoad := bridge.snapshotLocked().SessionTitle
+	bridge.mu.Unlock()
+	if duringLoad != "Stable Title" {
+		t.Fatalf("SessionTitle during in-flight load = %q, want %q", duringLoad, "Stable Title")
+	}
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":5,"error":{"code":-32000,"message":"load failed"}}`), "", nil)
+	bridge.mu.Lock()
+	afterFailedLoad := bridge.snapshotLocked().SessionTitle
+	bridge.mu.Unlock()
+	if afterFailedLoad != "Stable Title" {
+		t.Fatalf("SessionTitle after failed load = %q, want %q", afterFailedLoad, "Stable Title")
+	}
 }

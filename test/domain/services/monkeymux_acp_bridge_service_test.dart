@@ -1435,6 +1435,7 @@ touch "$HOME/installed"
   });
 
   test('parses optional sessionTitle from bridge metadata', () async {
+    final emojiTitle = List.filled(130, '😀').join();
     final client = MockSshClient();
     when(() => client.execute(any(), pty: any(named: 'pty')))
         .thenAnswer((_) async {
@@ -1455,6 +1456,10 @@ touch "$HOME/installed"
                     ..._metadata(id: 'abcdef0123456789abcdef0123456789'),
                     'sessionTitle': '   ',
                   },
+                  {
+                    ..._metadata(id: '11111111111111111111111111111111'),
+                    'sessionTitle': emojiTitle,
+                  },
                 ],
               }),
             );
@@ -1463,9 +1468,10 @@ touch "$HOME/installed"
           return channel.session;
         });
     final bridges = await _bridgeService().list(_sshSession(client));
-    expect(bridges, hasLength(2));
+    expect(bridges, hasLength(3));
     expect(bridges[0].sessionTitle, 'Fix UI Alignment And Reconnect State');
     expect(bridges[1].sessionTitle, isNull);
+    expect(bridges[2].sessionTitle, emojiTitle);
   });
 
   test('reads request kinds only from bridges that track them', () async {

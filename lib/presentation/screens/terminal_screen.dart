@@ -11284,6 +11284,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return;
     }
     _pendingInitialNativeAcpSessionKey ??= _activeNativeAcpSessionKey;
+    _nativeAcpWindowRequestGeneration++;
     _cancelNativeAcpWindowOpen();
     _rememberMonkeyMuxReconnectTarget(_observedSession ?? _activeSession());
     if (mounted) {
