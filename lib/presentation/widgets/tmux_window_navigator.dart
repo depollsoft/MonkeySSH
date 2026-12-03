@@ -2040,18 +2040,34 @@ class MuxWindowProjection {
 /// Loads persisted native session titles for [hostId], keyed by
 /// `(bridgeId, providerId)`, so unattached native windows keep their title
 /// even before preloading or when talking to an older helper.
+///
+/// Bridge/provider pairs with multiple distinct recent sessions (including
+/// untitled entries) are conservatively omitted so a shared bridge never
+/// mislabels an untitled fork or another conversation.
 Future<Map<(String, String), String>> loadRecentNativeWindowTitles(
   AcpSessionManager manager,
   int hostId,
 ) async {
   try {
     final recents = await manager.loadRecentSessions();
+    final sessionIdByBridge = <(String, String), String>{};
+    final ambiguousBridges = <(String, String)>{};
     final titles = <(String, String), String>{};
     for (final recent in recents) {
       if (recent.hostId != hostId) continue;
+      final key = (recent.bridgeId, recent.providerId);
+      final existingSessionId = sessionIdByBridge[key];
+      if (existingSessionId == null) {
+        sessionIdByBridge[key] = recent.acpSessionId;
+      } else if (existingSessionId != recent.acpSessionId) {
+        ambiguousBridges.add(key);
+        titles.remove(key);
+        continue;
+      }
+      if (ambiguousBridges.contains(key)) continue;
       final title = recent.title?.trim();
       if (title == null || title.isEmpty) continue;
-      titles.putIfAbsent((recent.bridgeId, recent.providerId), () => title);
+      titles.putIfAbsent(key, () => title);
     }
     return titles;
   } on Object {

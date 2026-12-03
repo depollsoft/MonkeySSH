@@ -527,13 +527,23 @@ void registerTmuxWindowNavigatorTests() {
         );
       });
 
-      test('loadRecentNativeWindowTitles maps newest non-empty title per bridge for host', () async {
+      test('loadRecentNativeWindowTitles maps unambiguous bridge titles and omits shared bridges', () async {
         final manager = FakeAcpSessionManager()
           ..recents = [
             AcpRecentSessionRef(
               hostId: 2,
-              providerId: 'any-agent',
-              bridgeId: 'bridge-1',
+              providerId: 'builtin:any-agent',
+              bridgeId: 'bridge-single',
+              acpSessionId: 'session-only',
+              title: 'Unambiguous title',
+              cwd: '/repo',
+              createdAt: DateTime(2026),
+              lastActivityAt: DateTime(2026, 1, 2),
+            ),
+            AcpRecentSessionRef(
+              hostId: 2,
+              providerId: 'builtin:any-agent',
+              bridgeId: 'bridge-shared-titled',
               acpSessionId: 'session-new',
               title: 'Newest title',
               cwd: '/repo',
@@ -542,8 +552,8 @@ void registerTmuxWindowNavigatorTests() {
             ),
             AcpRecentSessionRef(
               hostId: 2,
-              providerId: 'any-agent',
-              bridgeId: 'bridge-1',
+              providerId: 'builtin:any-agent',
+              bridgeId: 'bridge-shared-titled',
               acpSessionId: 'session-old',
               title: 'Older title',
               cwd: '/repo',
@@ -551,8 +561,27 @@ void registerTmuxWindowNavigatorTests() {
               lastActivityAt: DateTime(2026),
             ),
             AcpRecentSessionRef(
+              hostId: 2,
+              providerId: 'builtin:any-agent',
+              bridgeId: 'bridge-shared-untitled',
+              acpSessionId: 'session-fork',
+              cwd: '/repo',
+              createdAt: DateTime(2026),
+              lastActivityAt: DateTime(2026, 1, 3),
+            ),
+            AcpRecentSessionRef(
+              hostId: 2,
+              providerId: 'builtin:any-agent',
+              bridgeId: 'bridge-shared-untitled',
+              acpSessionId: 'session-parent',
+              title: 'Parent title',
+              cwd: '/repo',
+              createdAt: DateTime(2026),
+              lastActivityAt: DateTime(2026, 1, 2),
+            ),
+            AcpRecentSessionRef(
               hostId: 99,
-              providerId: 'any-agent',
+              providerId: 'builtin:any-agent',
               bridgeId: 'bridge-other-host',
               acpSessionId: 'session-other',
               title: 'Other host title',
@@ -564,7 +593,9 @@ void registerTmuxWindowNavigatorTests() {
         addTearDown(manager.dispose);
 
         final titles = await loadRecentNativeWindowTitles(manager, 2);
-        expect(titles, {('bridge-1', 'any-agent'): 'Newest title'});
+        expect(titles, {
+          ('bridge-single', 'builtin:any-agent'): 'Unambiguous title',
+        });
       });
 
       for (final inBar in [false, true]) {
