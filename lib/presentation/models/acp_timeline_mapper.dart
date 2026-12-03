@@ -215,12 +215,21 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
     for (final child in domainEntries.whereType<d.AcpActivityRecord>())
       if (child.kind == 'child') child.id: child.fields,
   };
+  final rememberedLabels = state.timeline.childLabels;
   final participants = {
     state.key.acpSessionId: 'Main agent',
-    for (final child in announced.entries)
-      child.key: acpSubagentLabel(
-        child.value['title'],
-        child.value['description'],
+    for (final id in {
+      ...rememberedLabels.keys,
+      ...announced.keys,
+      ...state.childStates.keys,
+    })
+      id: acpSubagentLabel(
+        state.childStates[id]?.title ??
+            announced[id]?['title'] ??
+            rememberedLabels[id]?.title,
+        state.childStates[id]?.description ??
+            announced[id]?['description'] ??
+            rememberedLabels[id]?.description,
       ).name,
   };
   for (final entry in domainEntries) {
@@ -228,6 +237,7 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
       d.AcpActivityRecord(kind: 'child') => _mapActivity(
         entry,
         live: state.childStates[entry.id],
+        remembered: rememberedLabels[entry.id],
       ),
       d.AcpActivityRecord(kind: 'message') => _mapActivity(
         entry,
@@ -240,6 +250,7 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
           sessions: (
             root: state.key.acpSessionId,
             announced: announced,
+            labels: rememberedLabels,
             live: state.childStates,
           ),
           inBackground: state.backgroundWork.commands.containsKey(
@@ -306,6 +317,7 @@ AcpTimelineEntry? _mapTimelineEntryCached(
 AcpTimelineEntry? _mapActivity(
   d.AcpActivityRecord record, {
   d.AcpChildActivity? live,
+  d.AcpChildLabel? remembered,
   Map<String, String> participants = const {},
 }) {
   final id = acpPresentationEntryId(record);
@@ -325,7 +337,10 @@ AcpTimelineEntry? _mapActivity(
         : AcpPlanEntry(id: id, parentToolCallId: parent, plan: plan);
   }
   if (record.kind == 'child') {
-    final label = acpSubagentLabel(fields['title'], fields['description']);
+    final label = acpSubagentLabel(
+      live?.title ?? fields['title'] ?? remembered?.title,
+      live?.description ?? fields['description'] ?? remembered?.description,
+    );
     final status = acpSubagentStateLabel(live?.status);
     return AcpStatusEntry(
       id: id,
@@ -431,6 +446,7 @@ List<AcpSubagentTranscriptEntry> acpSessionSubagents(
   for (final child in session.childStates.entries) {
     final group = d.acpChildGroup(child.key);
     if (retained.contains(group)) continue;
+    final remembered = session.timeline.childLabels[child.key];
     agents.add(
       AcpSubagentTranscriptEntry(
         id: 'subagent-$group',
@@ -440,8 +456,8 @@ List<AcpSubagentTranscriptEntry> acpSessionSubagents(
         owner: AcpStatusEntry(
           id: 'retained-$group',
           message: acpSubagentLabel(
-            child.value.title,
-            child.value.description,
+            child.value.title ?? remembered?.title,
+            child.value.description ?? remembered?.description,
           ).name,
           subagentStatus: acpSubagentStateLabel(child.value.status),
           detail: 'The earlier transcript for this subagent has been trimmed.',
@@ -508,21 +524,29 @@ List<AcpTimelineEntry> _nestSubagentEntries(
     if (orphaned != null && orphaned.isNotEmpty) {
       final childId = d.acpChildSessionId(parent);
       final child = state.childStates[childId];
+      final remembered = childId == null
+          ? null
+          : state.timeline.childLabels[childId];
+      final label = child == null && remembered == null
+          ? null
+          : acpSubagentLabel(
+              child?.title ?? remembered?.title,
+              child?.description ?? remembered?.description,
+            );
+      final status = acpSubagentStateLabel(child?.status);
       result.add(
         AcpSubagentTranscriptEntry(
           id: 'subagent-orphan-$parent',
           launchToolCallId: parent,
           sessionId: childId,
           toolActivity: liveActivity[parent],
-          owner: child == null
+          owner: label == null
               ? null
               : AcpStatusEntry(
                   id: 'retained-$parent',
-                  message: acpSubagentLabel(
-                    child.title,
-                    child.description,
-                  ).name,
-                  subagentStatus: acpSubagentStateLabel(child.status),
+                  message: label.name,
+                  subagentStatus: status,
+                  detail: [status, label.role].nonNulls.join(' · '),
                   stop: acpSubagentStop(child),
                 ),
           entries: [
@@ -788,6 +812,7 @@ AcpToolCallEntry _mapToolCall(
   ({
     String root,
     Map<String, Map<String, Object?>> announced,
+    Map<String, d.AcpChildLabel> labels,
     Map<String, d.AcpChildActivity> live,
   })?
   sessions,
@@ -882,12 +907,15 @@ AcpToolCallEntry _mapToolCall(
           }
           final live = sessions.live[sessionId];
           final fields = sessions.announced[sessionId];
-          if (fields == null && live == null) {
+          final remembered = sessions.labels[sessionId];
+          if (fields == null && live == null && remembered == null) {
             return AcpSessionLink(sessionId: sessionId);
           }
           final label = acpSubagentLabel(
-            live?.title ?? fields?['title'],
-            live?.description ?? fields?['description'],
+            live?.title ?? fields?['title'] ?? remembered?.title,
+            live?.description ??
+                fields?['description'] ??
+                remembered?.description,
           );
           return AcpSessionLink(
             sessionId: sessionId,

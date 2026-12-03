@@ -750,6 +750,62 @@ void registerDomainModelsAcpTimelineTests() {
         expect(texts, ['msg2', 'msg3', 'msg4']);
       });
 
+      test('retains child labels across eviction and skips duplicate rows', () {
+        final builder =
+            AcpTimelineBuilder(limits: const AcpTimelineLimits(maxEntries: 2))
+              ..apply(
+                AcpActivityUpdate({
+                  'sessionUpdate': 'subagent_update',
+                  'sessionId': 'child-1',
+                  'title': 'Audit auth',
+                  'description': 'Explore',
+                }),
+              )
+              ..apply(_chunk('agent_message_chunk', 'm1', messageId: 'm1'))
+              ..apply(_chunk('agent_message_chunk', 'm2', messageId: 'm2'));
+        // Launch record was evicted, but its label survives in childLabels.
+        expect(
+          builder.snapshot().entries.whereType<AcpActivityRecord>(),
+          isEmpty,
+        );
+        expect(builder.snapshot().childLabels['child-1'], (
+          title: 'Audit auth',
+          description: 'Explore',
+        ));
+
+        // A state-only patch after eviction keeps the remembered label and
+        // does not append a nameless record at the end of the timeline.
+        builder.apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'child-1',
+            'state': {'state': 'idle'},
+          }),
+        );
+        expect(
+          builder.snapshot().entries.whereType<AcpActivityRecord>(),
+          isEmpty,
+        );
+        expect(builder.snapshot().childLabels['child-1'], (
+          title: 'Audit auth',
+          description: 'Explore',
+        ));
+
+        // An explicit rename or null clear updates the remembered label.
+        builder.apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'child-1',
+            'title': 'Audit auth v2',
+            'description': null,
+          }),
+        );
+        expect(builder.snapshot().childLabels['child-1'], (
+          title: 'Audit auth v2',
+          description: null,
+        ));
+      });
+
       test('truncates a single oversized text chunk', () {
         final builder = AcpTimelineBuilder(
           limits: const AcpTimelineLimits(maxEntryBytes: 16),
