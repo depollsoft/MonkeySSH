@@ -517,7 +517,7 @@ func TestHandoffWaitingCallReturnsTheOtherAgentsFinalMessage(t *testing.T) {
 	shown := rig.shown("t1")
 	for _, want := range []string{
 		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent-1","update":{` +
-			`"sessionUpdate":"subagent_update","sessionId":"` + shown + `","title":"Codex","description":"Review calc.py",` +
+			`"sessionUpdate":"subagent_update","sessionId":"` + shown + `","title":"Codex · Review calc.py",` +
 			`"capabilities":{"cancel":{}},"state":{"state":"running"}}}}`,
 		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` + shown + `","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Review calc.py"}}}}`,
 		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` + shown + `","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Looking."}}}}`,
@@ -974,7 +974,7 @@ func TestHandoffAgentIsPartOfAHistoryLoad(t *testing.T) {
 	}
 	const toolCall = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"9","status":"completed","rawOutput":"Task t1: Codex finished. Its final message:\n\nLooks right."}}}`
 	agentPart := []string{
-		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent-1","update":{"sessionUpdate":"subagent_update","sessionId":"` + shown + `","title":"Codex","description":"Review"}}}`,
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent-1","update":{"sessionUpdate":"subagent_update","sessionId":"` + shown + `","title":"Codex · Review"}}}`,
 		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` + shown + `","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Review calc.py"}}}}`,
 		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` + shown + `","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Looks right."}}}}`,
 	}
@@ -1202,4 +1202,118 @@ func TestHandoffStopDuringPendingLaunchStopsChildImmediately(t *testing.T) {
 	if child.bridge.hostRunning() {
 		t.Fatal("child bridge launched across parent stop was not stopped")
 	}
+}
+
+func TestHandoffSubagentTitle(t *testing.T) {
+	cases := []struct {
+		name       string
+		agentLabel string
+		taskTitle  string
+		want       string
+	}{
+		{
+			name:       "combines agent and summary",
+			agentLabel: "Codex",
+			taskTitle:  "Review calc.py",
+			want:       "Codex · Review calc.py",
+		},
+		{
+			name:       "short agent name",
+			agentLabel: "Pi",
+			taskTitle:  "Audit auth routes",
+			want:       "Pi · Audit auth routes",
+		},
+		{
+			name:       "deduplicates colon prefix",
+			agentLabel: "Codex",
+			taskTitle:  "codex: Review calc.py",
+			want:       "Codex · Review calc.py",
+		},
+		{
+			name:       "deduplicates middot prefix",
+			agentLabel: "Pi",
+			taskTitle:  "Pi · Audit auth",
+			want:       "Pi · Audit auth",
+		},
+		{
+			name:       "deduplicates spaced dash prefix",
+			agentLabel: "Codex",
+			taskTitle:  "Codex - Review calc.py",
+			want:       "Codex · Review calc.py",
+		},
+		{
+			name:       "deduplicates spaced em dash prefix",
+			agentLabel: "Codex",
+			taskTitle:  "Codex — Review calc.py",
+			want:       "Codex · Review calc.py",
+		},
+		{
+			name:       "preserves hyphenated compound words",
+			agentLabel: "Codex",
+			taskTitle:  "Codex-ACP setup",
+			want:       "Codex · Codex-ACP setup",
+		},
+		{
+			name:       "preserves ordinary word sharing prefix",
+			agentLabel: "Pi",
+			taskTitle:  "Pi calculation",
+			want:       "Pi · Pi calculation",
+		},
+		{
+			name:       "matching agent label is not doubled",
+			agentLabel: "Codex",
+			taskTitle:  "codex",
+			want:       "Codex",
+		},
+		{
+			name:       "trailing delimiter collapses to agent label",
+			agentLabel: "Codex",
+			taskTitle:  "Codex:",
+			want:       "Codex",
+		},
+		{
+			name:       "empty task title falls back to agent label",
+			agentLabel: "Pi",
+			taskTitle:  "   ",
+			want:       "Pi",
+		},
+		{
+			name:       "empty agent label falls back to task title",
+			agentLabel: "",
+			taskTitle:  "Review calc.py",
+			want:       "Review calc.py",
+		},
+		{
+			name:       "handles multi-byte unicode safely",
+			agentLabel: "Pi",
+			taskTitle:  "π approximation",
+			want:       "Pi · π approximation",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := handoffSubagentTitle(tc.agentLabel, tc.taskTitle); got != tc.want {
+				t.Fatalf("handoffSubagentTitle(%q, %q) = %q, want %q", tc.agentLabel, tc.taskTitle, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHandoffDelegateTaskSchemaRequiresSummary(t *testing.T) {
+	for _, tool := range handoffMcpTools {
+		if tool.Name != "delegate_task" {
+			continue
+		}
+		required, ok := tool.InputSchema["required"].([]string)
+		if !ok {
+			t.Fatalf("delegate_task required = %#v", tool.InputSchema["required"])
+		}
+		for _, field := range []string{"agent", "task", "summary"} {
+			if !slices.Contains(required, field) {
+				t.Fatalf("delegate_task required = %v, missing %q", required, field)
+			}
+		}
+		return
+	}
+	t.Fatal("delegate_task tool not found")
 }

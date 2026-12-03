@@ -169,8 +169,8 @@ MonkeyMux runs the handoff on the host, so it carries on while the app is away.
 
 1. Open a Claude native chat and ask it to hand a small task to Codex, such as
    "have Codex review calc.py and tell me what it found".
-2. Codex appears in Claude's chat as a subagent, named **Codex** with the task
-   as its role, as soon as Claude hands the task off. No window is added to
+2. Codex appears in Claude's chat as a subagent, named **Codex · <summary>**
+   as soon as Claude hands the task off. No window is added to
    the window bar. Open the subagent: the task is its first message, followed
    by what Codex says and does. Claude's window shows as working for as long
    as Codex is.

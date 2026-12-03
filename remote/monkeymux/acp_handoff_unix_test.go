@@ -167,7 +167,7 @@ func TestHandoffStartsTheOtherAgentWithoutAWindow(t *testing.T) {
 	eventsMu.Unlock()
 	// The calling chat's client was shown the other agent and its answer.
 	for _, want := range []string{
-		`"sessionUpdate":"subagent_update","state":{"state":"running"},"title":"Second Agent"`,
+		`"sessionUpdate":"subagent_update","state":{"state":"running"},"title":"Second Agent · Say the word banana"`,
 		`"update":{"content":{"text":"Say the word\nbanana","type":"text"},"sessionUpdate":"user_message_chunk"}`,
 		`"text":"helper saw: banana"`,
 		`"state":{"state":"idle","stopReason":"end_turn"}`,

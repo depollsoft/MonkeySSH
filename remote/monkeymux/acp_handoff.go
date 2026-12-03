@@ -670,7 +670,7 @@ var handoffMcpTools = []handoffMcpTool{
 			"the files that matter, constraints, what to report back). Returns a task id at once. " +
 			"When the agent finishes, its final message arrives in this conversation as a new " +
 			"message, so do not poll: carry on with other work, or end your turn if nothing is left.",
-		InputSchema: handoffObjectSchema([]string{"agent", "task"}, map[string]any{
+		InputSchema: handoffObjectSchema([]string{"agent", "task", "summary"}, map[string]any{
 			"agent": map[string]any{
 				"type":        "string",
 				"description": "An agent id from list_agents, for example \"codex\".",
@@ -679,11 +679,11 @@ var handoffMcpTools = []handoffMcpTool{
 				"type":        "string",
 				"description": "The complete instructions for the other agent.",
 			},
-			// Clients lead a tool call with its `summary`, so the user
-			// reads what was handed off rather than the tool's name.
+			// Clients lead a tool call and its subagent row with `summary`, so
+			// the user reads what was handed off rather than only the tool or agent.
 			"summary": map[string]any{
 				"type":        "string",
-				"description": "A few words naming the task, shown to the user.",
+				"description": "A short summary of the task (a few words), shown to the user.",
 			},
 			"wait_seconds": handoffWaitSchema,
 		}),

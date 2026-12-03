@@ -232,12 +232,12 @@ Clients see the other agent as a subagent of the calling session, in the ACP
 frames an agent uses for subagents it runs itself, so a client that shows
 subagents needs nothing else:
 
-- `subagent_update` on the calling session names it: `title` is the agent's
-  label, `description` the task's title, `capabilities` is `{"cancel":{}}`
-  and `state` is `running`, `requires_action` or `idle` (with `stopReason`
-  `end_turn` or `cancelled`). Its `sessionId` is `handoff-BRIDGE-TASK`, which
-  the bridge makes up, so the subagent shows from the moment the task is
-  handed off, before its agent has started.
+- `subagent_update` on the calling session names it: `title` combines the
+  agent's label and the task's summary (`AGENT · SUMMARY`), `capabilities`
+  is `{"cancel":{}}` and `state` is `running`, `requires_action` or `idle`
+  (with `stopReason` `end_turn` or `cancelled`). Its `sessionId` is
+  `handoff-BRIDGE-TASK`, which the bridge makes up, so the subagent shows
+  from the moment the task is handed off, before its agent has started.
 - The task is published as a `user_message_chunk` of that session, followed
   by what the agent streams (messages, thoughts, tool calls, plans, its own
   subagents). Its session state (modes, models, commands, usage) is left out.
