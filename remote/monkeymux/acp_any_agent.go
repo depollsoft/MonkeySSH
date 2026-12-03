@@ -105,11 +105,39 @@ type anyBackend struct {
 	// rather than the conversation: its sign-in and its context use. They
 	// are shown while the agent is the selected one.
 	status map[string][]byte
-	// seen is how much of the conversation the agent has been told.
-	seen     int
+	// seen is how much of the conversation the agent has been told, as a
+	// count of the session's updates, and joined whether it has taken a
+	// prompt of this conversation.
+	seen   int
+	joined bool
+	// replay says what to do with the updates of a stored session of the
+	// agent's own while it loads.
+	replay anyReplay
+	// discard marks an agent stopped because the conversation started
+	// afresh: its own session is not gone back to.
+	discard  bool
 	turns    int
 	used     bool
 	lastUsed time.Time
+}
+
+// anyReplay is what happens to the conversation an agent replays while it
+// loads a session of its own.
+type anyReplay int
+
+const (
+	anyReplayNone anyReplay = iota
+	// anyReplayShow makes it this chat's conversation: the chat is taking
+	// over a conversation the agent had on its own.
+	anyReplayShow
+	// anyReplayDrop leaves it out: the chat already holds it.
+	anyReplayDrop
+)
+
+// anyAdoption is a conversation an agent had on its own that a chat takes
+// over when it opens.
+type anyAdoption struct {
+	agent, native string
 }
 
 type anySession struct {
@@ -129,6 +157,13 @@ type anySession struct {
 	items     anyItems
 	title     string
 	announced bool
+	// resume holds the sessions of agents that are not running, which they
+	// are started on again, and adopt the conversation to take over.
+	resume map[string]anyBackendMeta
+	adopt  *anyAdoption
+	// firstByline names who answered a conversation the chat took over,
+	// before any line of the router's said so.
+	firstByline string
 	// turn is the agent whose turn is running; a prompt for another agent
 	// waits for it.
 	turn      *anyBackend
@@ -422,7 +457,10 @@ func (a *anyAgentRouter) agentLocked(id string) (handoffAgent, bool) {
 }
 
 func (a *anyAgentRouter) addSession(id string, params json.RawMessage) *anySession {
-	session := &anySession{id: id, backends: map[string]*anyBackend{}, picked: map[string]string{}}
+	session := &anySession{
+		id: id, backends: map[string]*anyBackend{}, picked: map[string]string{},
+		resume: map[string]anyBackendMeta{},
+	}
 	session.turnDone = sync.NewCond(&a.mu)
 	_ = json.Unmarshal(params, &session.setup)
 	_ = json.Unmarshal(session.setup["cwd"], &session.cwd)
@@ -501,6 +539,10 @@ func (a *anyAgentRouter) loadSession(frame anyFrame) {
 	restored := false
 	if session == nil {
 		meta, ok := a.store.loadMeta(id)
+		if agent, native, adopted := anyAdoptedSession(id); adopted && !ok {
+			a.adoptSession(frame, id, agent, native)
+			return
+		}
 		if !ok || err != nil {
 			a.client.respond(frame.ID, nil,
 				anyError(-32002, "This conversation is no longer stored on this machine."))
@@ -514,6 +556,8 @@ func (a *anyAgentRouter) loadSession(frame anyFrame) {
 		if meta.Agent != "" {
 			session.picked[meta.Agent] = meta.Model
 		}
+		session.firstByline, session.items.byline = meta.Byline, meta.Byline
+		maps.Copy(session.resume, meta.Backends)
 		for _, stored := range frames {
 			session.items.add(stored, id, nil)
 		}
@@ -548,6 +592,41 @@ func (a *anyAgentRouter) loadSession(frame anyFrame) {
 	}
 }
 
+// adoptSession opens a chat on a conversation one agent had on its own: the
+// agent loads it, what it replays becomes the chat's conversation, and from
+// then on any agent can be picked to go on with it.
+func (a *anyAgentRouter) adoptSession(frame anyFrame, id string, agent string, native string) {
+	if failure := a.waitConfigured(); failure != nil {
+		a.client.respond(frame.ID, nil, failure)
+		return
+	}
+	// What an attempt that was cut short stored would be replayed twice.
+	a.store.forget(id)
+	session := a.addSession(id, frame.Params)
+	a.mu.Lock()
+	session.current = agent
+	session.adopt = &anyAdoption{agent: agent, native: native}
+	a.mu.Unlock()
+	if _, failure := a.backend(session, agent); failure != nil {
+		a.mu.Lock()
+		delete(a.sessions, id)
+		a.mu.Unlock()
+		a.store.forget(id)
+		a.client.respond(frame.ID, nil, failure)
+		return
+	}
+	a.saveMeta(session)
+	session.emit.Lock()
+	a.mu.Lock()
+	options := a.configOptionsLocked(session)
+	session.announced = true
+	a.mu.Unlock()
+	a.client.respond(frame.ID, map[string]any{"configOptions": options}, nil)
+	session.emit.Unlock()
+	a.emitCommands(session)
+	go a.probe(session)
+}
+
 func (a *anyAgentRouter) saveMeta(session *anySession) {
 	a.mu.Lock()
 	meta := anySessionMeta{
@@ -555,7 +634,14 @@ func (a *anyAgentRouter) saveMeta(session *anySession) {
 		Title:     session.title,
 		Agent:     session.current,
 		Model:     a.modelLocked(session, session.current),
+		Byline:    session.firstByline,
+		Backends:  maps.Clone(session.resume),
 		UpdatedAt: time.Now().UTC(),
+	}
+	for id, backend := range session.backends {
+		if backend.joined && backend.sessionID != "" && !backend.discard {
+			meta.Backends[id] = anyBackendMeta{SessionID: backend.sessionID, Seen: backend.seen}
+		}
 	}
 	a.mu.Unlock()
 	a.store.saveMeta(session.id, meta)
@@ -625,16 +711,22 @@ func (a *anyAgentRouter) backend(session *anySession, agentID string) (*anyBacke
 
 func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) {
 	label := backend.agent.Label
+	// taking says the agent is started to take over a conversation. That
+	// failing says nothing about whether the agent works.
+	taking := false
 	fail := func(failure *anyRPCError) {
 		a.mu.Lock()
 		if session.backends[backend.agent.ID] == backend {
 			delete(session.backends, backend.agent.ID)
 		}
-		// The models it listed before still say what it offers once it
-		// starts again.
-		entry := a.models.Agents[backend.agent.ID]
-		entry.Problem, entry.At = failure.Message, time.Now().UTC()
-		store := a.rememberLocked(backend.agent.ID, entry)
+		store := func() {}
+		if !taking {
+			// The models it listed before still say what it offers once
+			// it starts again.
+			entry := a.models.Agents[backend.agent.ID]
+			entry.Problem, entry.At = failure.Message, time.Now().UTC()
+			store = a.rememberLocked(backend.agent.ID, entry)
+		}
 		a.mu.Unlock()
 		store()
 		backend.failure = failure
@@ -673,7 +765,9 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 	}
 	var initialized struct {
 		Capabilities struct {
-			Prompt struct {
+			LoadSession bool                       `json:"loadSession"`
+			Session     map[string]json.RawMessage `json:"sessionCapabilities"`
+			Prompt      struct {
 				Image    bool `json:"image"`
 				Audio    bool `json:"audio"`
 				Embedded bool `json:"embeddedContext"`
@@ -696,18 +790,78 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 		setup[key] = value
 	}
 	setup["mcpServers"] = anyUsableMcpServers(setup["mcpServers"], backend.mcpHTTP, backend.mcpSSE)
-	// The agent's updates follow its answer at once, and are told apart by
-	// the session id in it.
-	result, failure = backend.conn.callFirst(ctx, "session/new", setup, func(result json.RawMessage) {
-		var created struct {
-			SessionID string `json:"sessionId"`
+	canLoad := initialized.Capabilities.LoadSession
+	canResume := anySupports(initialized.Capabilities.Session["resume"])
+
+	a.mu.Lock()
+	adopt := session.adopt
+	if adopt != nil && adopt.agent == backend.agent.ID {
+		session.adopt = nil
+	} else {
+		adopt = nil
+	}
+	stored, known := session.resume[backend.agent.ID]
+	delete(session.resume, backend.agent.ID)
+	a.mu.Unlock()
+	taking = adopt != nil
+	opened := false
+	switch {
+	case adopt != nil:
+		if !canLoad {
+			fail(anyError(-32000, "%s cannot load an earlier conversation, so another agent cannot go on with this one.", label))
+			return
 		}
-		_ = json.Unmarshal(result, &created)
+		result, failure = a.openStored(ctx, backend, setup, adopt.native, "session/load", anyReplayShow)
+		if failure != nil {
+			fail(anyError(-32000, "%s could not load this conversation: %s", label, failure.Message))
+			return
+		}
+		opened = true
+	case known && (canResume || canLoad):
+		// The agent goes on in the session it had, which holds everything
+		// it was told. One that cannot is started afresh and told again.
+		method, replay := "session/load", anyReplayDrop
+		if canResume {
+			method, replay = "session/resume", anyReplayNone
+		}
+		result, failure = a.openStored(ctx, backend, setup, stored.SessionID, method, replay)
+		opened = failure == nil
+	}
+	if opened {
 		a.mu.Lock()
-		backend.sessionID = created.SessionID
 		backend.applySetup(result)
+		backend.joined = true
+		backend.seen = stored.Seen
+		if adopt != nil {
+			backend.seen = session.items.frames
+			byline := backend.bylineLocked()
+			session.firstByline = byline
+			session.items.byline = byline
+			for _, item := range session.items.items {
+				if item.byline == "" {
+					item.byline = byline
+				}
+			}
+		}
 		a.mu.Unlock()
-	})
+		failure = nil
+	} else {
+		a.mu.Lock()
+		backend.sessionID, backend.replay = "", anyReplayNone
+		a.mu.Unlock()
+		// The agent's updates follow its answer at once, and are told
+		// apart by the session id in it.
+		result, failure = backend.conn.callFirst(ctx, "session/new", setup, func(result json.RawMessage) {
+			var created struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(result, &created)
+			a.mu.Lock()
+			backend.sessionID = created.SessionID
+			backend.applySetup(result)
+			a.mu.Unlock()
+		})
+	}
 	if failure != nil {
 		if failure.Code == -32000 && strings.Contains(strings.ToLower(failure.Message), "auth") {
 			fail(anyError(-32000, "%s is not signed in on this machine. Open a %s chat from "+
@@ -747,6 +901,98 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 	}
 }
 
+// openStored has the agent open a session of its own it had before.
+func (a *anyAgentRouter) openStored(
+	ctx context.Context,
+	backend *anyBackend,
+	setup map[string]json.RawMessage,
+	native string,
+	method string,
+	replay anyReplay,
+) (json.RawMessage, *anyRPCError) {
+	params := maps.Clone(setup)
+	params["sessionId"], _ = json.Marshal(native)
+	a.mu.Lock()
+	backend.sessionID, backend.replay = native, replay
+	a.mu.Unlock()
+	// What the agent sends after its answer is new, not a replay.
+	return backend.conn.callFirst(ctx, method, params, func(json.RawMessage) {
+		a.mu.Lock()
+		backend.replay = anyReplayNone
+		a.mu.Unlock()
+	})
+}
+
+// anySupports reports whether a capability is advertised: present and
+// neither null nor false.
+func anySupports(raw json.RawMessage) bool {
+	value := strings.TrimSpace(string(raw))
+	return value != "" && value != "null" && value != "false"
+}
+
+// bylineLocked names the agent and the model it answers with.
+func (b *anyBackend) bylineLocked() string {
+	for _, model := range b.models {
+		if model.ID == b.currentModel && cmp.Or(model.Name, model.ID) != "" {
+			return b.agent.Label + " · " + cmp.Or(model.Name, model.ID)
+		}
+	}
+	return b.agent.Label
+}
+
+// usageLocked is the size of the agent's context and how much of it is in
+// use, in tokens, or zeros when the agent has not said.
+func (b *anyBackend) usageLocked() (window int64, used int64) {
+	var usage struct {
+		Params struct {
+			Update struct {
+				Used int64 `json:"used"`
+				Size int64 `json:"size"`
+			} `json:"update"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(b.status["usage_update"], &usage) != nil {
+		return 0, 0
+	}
+	return usage.Params.Update.Size, usage.Params.Update.Used
+}
+
+// offersLocked reports whether the agent has a command of its own by that
+// name.
+func (b *anyBackend) offersLocked(name string) bool {
+	return slices.Contains(anyCommandNames(b.commands), name)
+}
+
+func anyCommandNames(commands json.RawMessage) []string {
+	var list []struct {
+		Name string `json:"name"`
+	}
+	_ = json.Unmarshal(commands, &list)
+	names := make([]string, 0, len(list))
+	for _, command := range list {
+		names = append(names, strings.ToLower(strings.TrimPrefix(command.Name, "/")))
+	}
+	return names
+}
+
+// anyWithFreshCommand adds the router's own /clear to an agent's commands
+// when the agent has no command that starts afresh.
+func anyWithFreshCommand(commands json.RawMessage) json.RawMessage {
+	for _, name := range anyCommandNames(commands) {
+		if slices.Contains(anyFreshCommands, name) {
+			return commands
+		}
+	}
+	var list []json.RawMessage
+	_ = json.Unmarshal(commands, &list)
+	own, _ := json.Marshal(map[string]string{
+		"name":        anyFreshCommands[0],
+		"description": "Start a new context: every agent forgets the conversation so far",
+	})
+	data, _ := json.Marshal(append(list, own))
+	return data
+}
+
 // rememberModelsLocked keeps what the agent offers now. The caller runs the
 // returned function once it has let go of the mutex, to store it for the
 // next chat.
@@ -767,6 +1013,9 @@ func (a *anyAgentRouter) backendStopped(session *anySession, backend *anyBackend
 	a.mu.Lock()
 	if session.backends[backend.agent.ID] == backend {
 		delete(session.backends, backend.agent.ID)
+		if backend.joined && backend.sessionID != "" && !backend.discard {
+			session.resume[backend.agent.ID] = anyBackendMeta{SessionID: backend.sessionID, Seen: backend.seen}
+		}
 	}
 	var withdrawn []string
 	for id, route := range a.routes {
@@ -1065,6 +1314,7 @@ func (a *anyAgentRouter) emitCommands(session *anySession) {
 		if backend.commands != nil {
 			commands = backend.commands
 		}
+		commands = anyWithFreshCommand(commands)
 		for _, kind := range slices.Sorted(maps.Keys(backend.status)) {
 			status = append(status, backend.status[kind])
 		}
@@ -1353,21 +1603,47 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 	var blocks []json.RawMessage
 	_ = json.Unmarshal(frame.Params, &params)
 	_ = json.Unmarshal(params["prompt"], &blocks)
-	command := len(blocks) > 0 && anySlashCommand.MatchString(anyBlockText(blocks[0]))
-
-	a.mu.Lock()
-	byline := backend.agent.Label
-	for _, model := range backend.models {
-		if model.ID == backend.currentModel && cmp.Or(model.Name, model.ID) != "" {
-			byline += " · " + cmp.Or(model.Name, model.ID)
+	name := ""
+	if len(blocks) > 0 {
+		if match := anySlashCommand.FindStringSubmatch(anyBlockText(blocks[0])); match != nil {
+			name = strings.ToLower(match[1])
 		}
 	}
-	announce := session.items.byline != byline
-	note := ""
+	command := name != ""
+	fresh := slices.Contains(anyFreshCommands, name)
+
+	a.mu.Lock()
+	byline := backend.bylineLocked()
+	notice := ""
+	if previous := session.items.byline; previous != byline {
+		notice = anyNoticeAnswering + byline
+		if agent, _, _ := strings.Cut(previous, " · "); agent == backend.agent.Label {
+			notice = anyNoticeModel + previous + anyNoticeArrow + byline
+		} else if previous != "" {
+			notice = anyNoticeHandedOff + previous + anyNoticeArrow + byline
+		}
+	}
+	// A fresh start the agent has no command for is the router's to do.
+	own := fresh && !backend.offersLocked(name)
+	seen := backend.seen
+	var note, plain, transcript string
+	refers := false
 	if !command {
-		note = anyContextNote(session.items.missed(backend), backend.agent.Label, backend.seen > 0)
+		if missed := session.items.missed(backend); len(missed) > 0 {
+			window, used := backend.usageLocked()
+			budget := anyContextBudget(window, used, len(params["prompt"]))
+			note, refers = anyContextNote(missed, backend.agent.Label, backend.joined, budget,
+				a.store.transcriptPath(session.id))
+			if refers {
+				transcript = session.items.transcript()
+				plain, _ = anyContextNote(missed, backend.agent.Label, backend.joined, budget, "")
+			}
+		}
 	}
 	a.mu.Unlock()
+	if refers && !a.store.saveTranscript(session.id, transcript) {
+		note = plain
+	}
 
 	// The client shows what the user sent itself; the stored copy is for
 	// history loads and for the agents that join later.
@@ -1376,13 +1652,21 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 		a.publish(session, anyUpdateFrame(session.id, "user_message_chunk",
 			fmt.Sprintf("monkeymux-any-user-%d", stamp), block), backend, false)
 	}
-	if announce {
-		a.publish(session, anyUpdateFrame(session.id, "agent_message_chunk",
-			fmt.Sprintf("monkeymux-any-byline-%d", stamp), anyTextBlock(anyBylineHeader+byline)), backend, true)
+	if own {
+		a.startAfresh(session, nil)
+		a.saveMeta(session)
+		a.client.respond(frame.ID, map[string]string{"stopReason": "end_turn"}, nil)
+		// The agent is ready again by the time the user has typed.
+		go func() { _, _ = a.backend(session, agent) }()
+		return
+	}
+	if notice != "" {
+		a.publish(session, anyNoticeFrame(session.id, notice), backend, true)
 	}
 	a.mu.Lock()
+	sentAt := session.items.frames
 	if !command {
-		backend.seen = len(session.items.items)
+		backend.seen = sentAt
 	}
 	sent := anyUsableBlocks(blocks, backend)
 	if note != "" {
@@ -1393,7 +1677,30 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 	params["sessionId"], _ = json.Marshal(backend.sessionID)
 
 	result, failure := backend.conn.call(context.Background(), "session/prompt", params)
-	go a.saveMeta(session)
+	a.mu.Lock()
+	if failure == nil || session.items.wroteSince(backend, sentAt) {
+		backend.joined = true
+		if !command {
+			// What the turn added is the agent's own, which a chat opened
+			// again cannot tell from the other agents' by who wrote it.
+			backend.seen = max(backend.seen, session.items.frames)
+		}
+	} else if !command {
+		// An agent that refused the prompt and wrote nothing did not take
+		// the note in either: the next prompt tells it again.
+		backend.seen = seen
+		if kept, ok := session.resume[agent]; ok && kept.SessionID == backend.sessionID {
+			kept.Seen = seen
+			session.resume[agent] = kept
+		}
+	}
+	a.mu.Unlock()
+	if failure == nil && fresh {
+		a.startAfresh(session, backend)
+	}
+	// Stored before the turn is reported over, so a chat opened again
+	// right after knows what each agent was told.
+	a.saveMeta(session)
 	if failure != nil {
 		if failure == errAnyAgentStopped {
 			failure = anyError(-32000, "%s stopped before it finished. Send the message again to restart it.",
@@ -1403,6 +1710,36 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 		return
 	}
 	a.client.respond(frame.ID, result, nil)
+}
+
+// startAfresh makes this point the start of the conversation for every
+// agent: none is told what came before, and the agents that were told it
+// are stopped and start in new sessions. keep is the agent that cleared its
+// own session, if one did.
+func (a *anyAgentRouter) startAfresh(session *anySession, keep *anyBackend) {
+	a.mu.Lock()
+	var stale []*anyBackend
+	for id, backend := range session.backends {
+		if backend != keep && backend.joined {
+			// Gone from the session at once: the next prompt for the
+			// agent starts it anew instead of reaching one that is ending.
+			backend.discard = true
+			delete(session.backends, id)
+			stale = append(stale, backend)
+		}
+	}
+	clear(session.resume)
+	a.mu.Unlock()
+	a.publish(session, anyNoticeFrame(session.id, anyNoticeFresh), keep, true)
+	for _, backend := range stale {
+		go a.stopBackend(backend)
+	}
+}
+
+// anyNoticeFrame is a line of the router's own in the conversation.
+func anyNoticeFrame(session string, line string) []byte {
+	return anyUpdateFrame(session, "agent_message_chunk",
+		fmt.Sprintf("monkeymux-any-byline-%d", time.Now().UnixNano()), anyTextBlock(anyNoticeHeader+line))
 }
 
 // anyUsableBlocks replaces what the agent cannot read with a line saying so.
@@ -1448,7 +1785,7 @@ func (a *anyAgentRouter) backendRequest(session *anySession, backend *anyBackend
 
 func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend, frame anyFrame, raw []byte) {
 	a.mu.Lock()
-	own := backend.sessionID
+	own, replay := backend.sessionID, backend.replay
 	current := session.current == backend.agent.ID
 	announced := session.announced
 	a.mu.Unlock()
@@ -1495,7 +1832,9 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 	}
 	if params.SessionID != own {
 		// A subagent of the agent: part of the conversation as it is.
-		a.publish(session, shown, backend, true)
+		if replay != anyReplayDrop {
+			a.publish(session, shown, backend, true)
+		}
 		return
 	}
 	switch params.Update.Kind {
@@ -1542,8 +1881,14 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 		}
 	case "user_message_chunk":
 		// An agent's echo of a prompt. The client shows what it sent, and
-		// the echo may carry the router's note.
+		// the echo may carry the router's note. In a conversation the chat
+		// takes over, it is what the user said.
+		if replay == anyReplayShow {
+			a.publish(session, shown, backend, true)
+		}
 	default:
-		a.publish(session, shown, backend, true)
+		if replay != anyReplayDrop {
+			a.publish(session, shown, backend, true)
+		}
 	}
 }

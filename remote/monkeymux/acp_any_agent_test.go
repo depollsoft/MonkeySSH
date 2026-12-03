@@ -2,9 +2,11 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -20,11 +22,40 @@ type anyTestAgent struct {
 	ask bool
 	// signedOut makes the agent refuse to open a session.
 	signedOut bool
+	// caps is the body of the agent's capabilities.
+	caps string
+	// commands are the agent's own commands, instead of one named after it.
+	commands []string
+	// history is what the agent replays when it loads a session: updates
+	// with a %q for the session id.
+	history []string
+	// work is what the agent sends before each answer, in the same form.
+	work []string
+	// answer is the agent's answer, instead of one that counts its turns.
+	answer string
+	// usage is the body of a usage update the agent sends with a session.
+	usage string
 
-	mu      sync.Mutex
+	mu sync.Mutex
+	// refuse makes the agent refuse that many prompts.
+	refuse  int
 	starts  int
 	prompts []string
-	answers []string
+	// opened lists the sessions the agent was asked for: the method and,
+	// for a stored one, its id.
+	opened []string
+}
+
+func (a *anyTestAgent) openedSessions() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return strings.Join(a.opened, " ")
+}
+
+func (a *anyTestAgent) started() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.starts
 }
 
 func (a *anyTestAgent) prompt(index int) string {
@@ -63,8 +94,9 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 				Method string          `json:"method"`
 				Result json.RawMessage `json:"result"`
 				Params struct {
-					Value  string `json:"value"`
-					Prompt []struct {
+					SessionID string `json:"sessionId"`
+					Value     string `json:"value"`
+					Prompt    []struct {
 						Text string `json:"text"`
 					} `json:"prompt"`
 				} `json:"params"`
@@ -72,17 +104,53 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 			if json.Unmarshal(line, &message) != nil {
 				continue
 			}
+			update := func(session string, body string) {
+				write(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":%q,"update":%s}}`, session, body)
+			}
+			// Real agents list their commands right behind the answer.
+			describe := func() {
+				names := a.commands
+				if names == nil {
+					names = []string{a.id + "-command"}
+				}
+				var listed []string
+				for _, name := range names {
+					listed = append(listed, fmt.Sprintf(`{"name":%q}`, name))
+				}
+				update(session, `{"sessionUpdate":"available_commands_update","availableCommands":[`+strings.Join(listed, ",")+`]}`)
+				if a.usage != "" {
+					update(session, `{"sessionUpdate":"usage_update",`+a.usage+`}`)
+				}
+			}
 			switch message.Method {
 			case "initialize":
-				write(`{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}`, message.ID)
+				write(`{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{%s}}}`, message.ID, a.caps)
 			case "session/new":
+				a.mu.Lock()
+				a.opened = append(a.opened, "new")
+				a.mu.Unlock()
 				if a.signedOut {
 					write(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}`, message.ID)
 					continue
 				}
 				write(`{"jsonrpc":"2.0","id":%s,"result":{"sessionId":%q%s}}`, message.ID, session, a.setup)
-				// Real agents list their commands right behind the answer.
-				write(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":%q,"update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":%q}]}}}`, session, a.id+"-command")
+				describe()
+			case "session/load", "session/resume":
+				a.mu.Lock()
+				a.opened = append(a.opened, strings.TrimPrefix(message.Method, "session/")+":"+message.Params.SessionID)
+				a.mu.Unlock()
+				if strings.HasPrefix(message.Params.SessionID, "gone") {
+					write(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"No such session"}}`, message.ID)
+					continue
+				}
+				session = message.Params.SessionID
+				if message.Method == "session/load" {
+					for _, body := range a.history {
+						update(session, body)
+					}
+				}
+				write(`{"jsonrpc":"2.0","id":%s,"result":{%s}}`, message.ID, strings.TrimPrefix(a.setup, ","))
+				describe()
 			case "session/set_config_option", "session/set_model":
 				write(`{"jsonrpc":"2.0","id":%s,"result":{}}`, message.ID)
 			case "session/prompt":
@@ -92,16 +160,27 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 				}
 				a.mu.Lock()
 				a.prompts = append(a.prompts, strings.Join(texts, "\n<block>\n"))
-				answer := fmt.Sprintf("%s answer %d", a.id, len(a.prompts))
+				answer := cmp.Or(a.answer, fmt.Sprintf("%s answer %d", a.id, len(a.prompts)))
+				refused := a.refuse > 0
+				if refused {
+					a.refuse--
+				}
 				a.mu.Unlock()
-				id := message.ID
+				id, session := message.ID, session
+				if refused {
+					write(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Overloaded"}}`, id)
+					continue
+				}
 				go func() {
 					if a.ask {
 						write(`{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":%q,"options":[]}}`, session)
 						answer += " after " + <-replies
 					}
-					write(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":%q,"update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"echo"}}}}`, session)
-					write(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":%q,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%q}}}}`, session, answer)
+					update(session, `{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"echo"}}`)
+					for _, body := range a.work {
+						update(session, body)
+					}
+					update(session, fmt.Sprintf(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%q}}`, answer))
 					write(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`, id)
 				}()
 			case "":
@@ -316,32 +395,32 @@ func TestAnyAgentSwitchesAgentsMidChat(t *testing.T) {
 	rig.request("session/set_config_option",
 		fmt.Sprintf(`{"sessionId":%q,"configId":"any_agent_model","value":"beta/b1"}`, session))
 	updates = strings.Join(rig.prompt(session, "second question"), "\n")
-	anyTestContains(t, updates, `Now answering: Beta · B One`, `"text":"beta answer 1"`)
+	anyTestContains(t, updates, `Handed off: Alpha · A One → Beta · B One`, `"text":"beta answer 1"`)
 	if strings.Contains(updates, `"text":"echo"`) || strings.Contains(updates, "this note is from MonkeySSH") {
 		t.Fatalf("the client was shown the note or its echo:\n%s", updates)
 	}
 	got := beta.prompt(0)
 	anyTestContains(t, got,
 		"has now picked you (Beta) to answer",
-		"User:\nfirst question\n\nAlpha · A One:\nalpha answer 1\n\n[End of the earlier conversation.",
+		"#1 · User:\nfirst question\n\n#2 · Alpha · A One:\nalpha answer 1\n\n[End of the earlier conversation.",
 		"<block>\nsecond question")
 
 	// Back with the first agent: it hears only what it missed.
 	rig.request("session/set_config_option",
 		fmt.Sprintf(`{"sessionId":%q,"configId":"any_agent_model","value":"alpha/a2"}`, session))
 	updates = strings.Join(rig.prompt(session, "third question"), "\n")
-	anyTestContains(t, updates, `Now answering: Alpha · A Two`)
+	anyTestContains(t, updates, `Handed off: Beta · B One → Alpha · A Two`)
 	got = alpha.prompt(1)
 	anyTestContains(t, got,
 		"have now come back to you (Alpha)",
-		"User:\nsecond question\n\nBeta · B One:\nbeta answer 1\n\n[End of the earlier conversation.",
+		"#3 · User:\nsecond question\n\n#4 · Beta · B One:\nbeta answer 1\n\n[End of the earlier conversation.",
 		"<block>\nthird question")
 	if strings.Contains(got, "first question") {
 		t.Fatalf("the agent was told what it already knew:\n%s", got)
 	}
 	// Staying with it needs no note and no new byline.
 	updates = strings.Join(rig.prompt(session, "fourth question"), "\n")
-	if got := alpha.prompt(2); got != "fourth question" || strings.Contains(updates, "Now answering") {
+	if got := alpha.prompt(2); got != "fourth question" || strings.Contains(updates, "MonkeySSH") {
 		t.Fatalf("prompt = %q, updates:\n%s", got, updates)
 	}
 	// An agent's own command must open the prompt, so it carries no note.
@@ -373,7 +452,7 @@ func TestAnyAgentHistoryLoadReplaysTheWholeChat(t *testing.T) {
 		`Now answering: Alpha · A One`,
 		`"text":"alpha answer 1"`,
 		`"text":"second question"`,
-		`Now answering: Beta · B One`,
+		`Handed off: Alpha · A One → Beta · B One`,
 		`"text":"beta answer 1"`,
 	}
 	check := func(rig *anyTestRig) {
@@ -402,7 +481,7 @@ func TestAnyAgentHistoryLoadReplaysTheWholeChat(t *testing.T) {
 	check(restored)
 	restored.prompt(session, "third question")
 	anyTestContains(t, beta.prompt(1),
-		"User:\nfirst question\n\nAlpha · A One:\nalpha answer 1\n\nUser:\nsecond question\n\nBeta · B One:\nbeta answer 1",
+		"#1 · User:\nfirst question\n\n#2 · Alpha · A One:\nalpha answer 1\n\n#3 · User:\nsecond question\n\n#4 · Beta · B One:\nbeta answer 1",
 		"<block>\nthird question")
 }
 
@@ -484,5 +563,284 @@ func TestAnyAgentListsAnAgentThatCannotStartWithTheReason(t *testing.T) {
 	next.send(`{"jsonrpc":"2.0","id":"p","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"hi"}]}}`, session)
 	if answer := next.answer("p"); answer.Error == nil || !strings.Contains(answer.Error.Message, "Beta is not signed in") {
 		t.Fatalf("answer = %+v", answer)
+	}
+}
+
+func (r *anyTestRig) pick(session string, value string) {
+	r.t.Helper()
+	r.request("session/set_config_option",
+		fmt.Sprintf(`{"sessionId":%q,"configId":"any_agent_model","value":%q}`, session, value))
+}
+
+// An agent that refuses a prompt did not take in the note that came with it,
+// so the next prompt tells it again.
+func TestAnyAgentTellsAnAgentAgainAfterARefusedPrompt(t *testing.T) {
+	alpha := &anyTestAgent{id: "alpha", setup: anyTestAlphaSetup}
+	beta := &anyTestAgent{id: "beta", setup: anyTestBetaSetup, refuse: 1}
+	rig := newAnyTestRig(t, t.TempDir(), alpha, beta)
+	session, _ := rig.newSession()
+	rig.prompt(session, "first question")
+	rig.pick(session, "beta/b1")
+	rig.send(`{"jsonrpc":"2.0","id":"p","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"second question"}]}}`, session)
+	if answer := rig.answer("p"); answer.Error == nil || answer.Error.Message != "Overloaded" {
+		t.Fatalf("answer = %+v", answer)
+	}
+	rig.prompt(session, "second question again")
+	got := beta.prompt(1)
+	anyTestContains(t, got,
+		"has now picked you (Beta) to answer", "#1 · User:\nfirst question\n\n#2 · Alpha · A One:\nalpha answer 1",
+		"<block>\nsecond question again")
+	// What the agent was sent itself, it is not told as something it missed.
+	if strings.Contains(got, "User:\nsecond question\n") {
+		t.Fatalf("the agent was told its own refused prompt:\n%s", got)
+	}
+	// Once it has taken a prompt, it is told nothing twice.
+	rig.prompt(session, "third question")
+	if got := beta.prompt(2); got != "third question" {
+		t.Fatalf("the agent was sent %q", got)
+	}
+}
+
+// An agent that joins is told what the others did, not only what they said:
+// the commands they ran, the files they changed and their plan.
+func TestAnyAgentTellsWhatOtherAgentsDid(t *testing.T) {
+	alpha := &anyTestAgent{id: "alpha", setup: anyTestAlphaSetup, work: []string{
+		`{"sessionUpdate":"plan","entries":[{"content":"Run the tests","status":"in_progress"},{"content":"Fix them","status":"pending"}]}`,
+		`{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Run tests","kind":"execute","status":"in_progress","rawInput":{"command":"go test ./..."}}`,
+		`{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"ok  example 0.2s"}}]}`,
+		`{"sessionUpdate":"tool_call","toolCallId":"t2","title":"Read main.go","kind":"read","status":"completed"}`,
+		`{"sessionUpdate":"tool_call","toolCallId":"t3","title":"Edit main.go","kind":"edit","status":"completed","locations":[{"path":"/w/main.go"}],"content":[{"type":"diff","path":"/w/main.go","oldText":"a","newText":"b"},{"type":"diff","path":"/w/util.go","oldText":"","newText":"c"}]}`,
+		`{"sessionUpdate":"plan","entries":[{"content":"Run the tests","status":"completed"},{"content":"Fix them","status":"completed"}]}`,
+	}}
+	beta := &anyTestAgent{id: "beta", setup: anyTestBetaSetup}
+	rig := newAnyTestRig(t, t.TempDir(), alpha, beta)
+	session, _ := rig.newSession()
+	rig.prompt(session, "fix the tests")
+	rig.pick(session, "beta/b1")
+	rig.prompt(session, "what changed?")
+	got := beta.prompt(0)
+	anyTestContains(t, got,
+		"#1 · User:\nfix the tests",
+		"#2 · Alpha · A One's plan:\n- [completed] Run the tests\n- [completed] Fix them",
+		"#3 · Alpha · A One ran a command:\nCommand: go test ./...\nStatus: completed\nok  example 0.2s",
+		"#4 · Alpha · A One changed files:\n/w/main.go, /w/util.go",
+		"#5 · Alpha · A One:\nalpha answer 1")
+	if strings.Contains(got, "Read main.go") {
+		t.Fatalf("the agent was told what another one only read:\n%s", got)
+	}
+}
+
+// An item that does not fit is left out whole, never cut, and the note says
+// where it can be read.
+func TestAnyAgentLeavesOutWholeItemsAndSaysWhereTheyAre(t *testing.T) {
+	dir := t.TempDir()
+	long := strings.Repeat("long answer. ", 6000)
+	alpha := &anyTestAgent{id: "alpha", setup: anyTestAlphaSetup, answer: long}
+	beta := &anyTestAgent{id: "beta", setup: anyTestBetaSetup}
+	rig := newAnyTestRig(t, dir, alpha, beta)
+	session, _ := rig.newSession()
+	rig.prompt(session, "first question")
+	rig.pick(session, "beta/b1")
+	rig.prompt(session, "second question")
+	got := beta.prompt(0)
+	store, _ := newAnyStore(dir)
+	path := store.transcriptPath(session)
+	anyTestContains(t, got,
+		"[1 of these 2 items are left out to fit: #2. Read one only if the request needs it: "+
+			"the whole conversation is in "+path+", one section per item, headed \"## #N\".]",
+		"#1 · User:\nfirst question\n\n[End of the earlier conversation.")
+	if strings.Contains(got, "long answer") || len(got) > anyContextBudgetBytes {
+		t.Fatalf("the note holds part of the item that does not fit (%d bytes)", len(got))
+	}
+	file, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anyTestContains(t, string(file), "## #1 · User\n\nfirst question\n", "## #2 · Alpha · A One\n\n"+strings.TrimSpace(long)+"\n")
+}
+
+// The note shrinks with the room left in the agent's context.
+func TestAnyAgentContextBudgetFollowsTheAgentsContext(t *testing.T) {
+	for _, test := range []struct {
+		window, used int64
+		prompt, want int
+	}{
+		{0, 0, 100, anyContextBudgetBytes},
+		{200_000, 0, 100, anyContextBudgetBytes},
+		{200_000, 120_000, 1_000, 29_000},
+		{200_000, 160_000, 100, 0},
+		{20_000, 0, 0, 10_000},
+	} {
+		if got := anyContextBudget(test.window, test.used, test.prompt); got != test.want {
+			t.Errorf("budget(%d, %d, %d) = %d, want %d", test.window, test.used, test.prompt, got, test.want)
+		}
+	}
+
+	alpha := &anyTestAgent{id: "alpha", setup: anyTestAlphaSetup, answer: strings.Repeat("x", 2000)}
+	beta := &anyTestAgent{id: "beta", setup: anyTestBetaSetup, usage: `"used":96500,"size":130000`}
+	rig := newAnyTestRig(t, t.TempDir(), alpha, beta)
+	session, _ := rig.newSession()
+	rig.prompt(session, "first question")
+	rig.pick(session, "beta/b1")
+	rig.prompt(session, "second question")
+	got := beta.prompt(0)
+	// About a thousand bytes are left: room for the question, not the answer.
+	anyTestContains(t, got, "[1 of these 2 items are left out to fit: #2.", "#1 · User:\nfirst question")
+	if strings.Contains(got, "xxxx") {
+		t.Fatalf("the note does not fit the agent's context:\n%s", got)
+	}
+}
+
+// /clear starts the conversation afresh for every agent. An agent with no
+// such command is started in a new session by the router.
+func TestAnyAgentClearStartsEveryAgentAfresh(t *testing.T) {
+	alpha := &anyTestAgent{id: "alpha", setup: anyTestAlphaSetup}
+	beta := &anyTestAgent{id: "beta", setup: anyTestBetaSetup, commands: []string{"clear"}}
+	rig := newAnyTestRig(t, t.TempDir(), alpha, beta)
+	session, _ := rig.newSession()
+	commands := rig.read(func(frame anyFrame) bool {
+		return strings.Contains(string(frame.Params), "available_commands_update")
+	})
+	anyTestContains(t, string(commands.Params), `"alpha-command"`, `{"description":"Start a new context: every agent forgets the conversation so far","name":"clear"}`)
+	rig.prompt(session, "first question")
+
+	updates := strings.Join(rig.prompt(session, "/clear"), "\n")
+	anyTestContains(t, updates, `MonkeySSH, not the user.]\n\nNew context"`)
+	if got := alpha.prompt(1); got != "" {
+		t.Fatalf("an agent without the command was sent %q", got)
+	}
+	rig.prompt(session, "second question")
+	if got, starts := alpha.prompt(1), alpha.started(); got != "second question" || starts != 2 {
+		t.Fatalf("after a fresh start the agent was sent %q in start %d", got, starts)
+	}
+
+	// An agent with the command clears its own session and keeps running;
+	// the others are told nothing from before.
+	rig.pick(session, "beta/b1")
+	rig.prompt(session, "third question")
+	anyTestContains(t, beta.prompt(0), "#4 · User:\nsecond question")
+	if strings.Contains(beta.prompt(0), "first question") {
+		t.Fatalf("an agent was told what was cleared:\n%s", beta.prompt(0))
+	}
+	updates = strings.Join(rig.prompt(session, "/clear"), "\n")
+	anyTestContains(t, updates, `New context"`)
+	if got := beta.prompt(1); got != "/clear" {
+		t.Fatalf("the agent's own command was sent as %q", got)
+	}
+	rig.pick(session, "alpha/a1")
+	rig.prompt(session, "fourth question")
+	if got, starts := alpha.prompt(2), alpha.started(); got != "fourth question" || starts != 3 {
+		t.Fatalf("after the second fresh start the agent was sent %q in start %d", got, starts)
+	}
+	if starts := beta.started(); starts != 1 {
+		t.Fatalf("the agent that cleared its own session started %d times", starts)
+	}
+}
+
+// A chat opened again starts each agent in the session it had, so the agent
+// still knows what it was told and is told only what came since.
+func TestAnyAgentGoesOnInEachAgentsOwnSession(t *testing.T) {
+	dir := t.TempDir()
+	alpha := &anyTestAgent{id: "alpha", setup: anyTestAlphaSetup, caps: `"sessionCapabilities":{"resume":{}}`}
+	beta := &anyTestAgent{id: "beta", setup: anyTestBetaSetup, caps: `"loadSession":true`,
+		history: []string{`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"replayed"}}`}}
+	rig := newAnyTestRig(t, dir, alpha, beta)
+	session, _ := rig.newSession()
+	rig.prompt(session, "first question")
+	rig.pick(session, "beta/b1")
+	rig.prompt(session, "second question")
+
+	restored := newAnyTestRig(t, dir, alpha, beta)
+	_, updates := restored.request("session/load", fmt.Sprintf(`{"sessionId":%q,"cwd":"/tmp","mcpServers":[]}`, session))
+	updates = append(updates, restored.prompt(session, "third question")...)
+	if got := beta.prompt(1); got != "third question" {
+		t.Fatalf("the agent that had been told everything was sent %q", got)
+	}
+	anyTestContains(t, beta.openedSessions(), "new load:beta-own-1")
+	if shown := strings.Join(updates, "\n"); strings.Contains(shown, "replayed") {
+		t.Fatalf("the client was shown what an agent replayed of its own session:\n%s", shown)
+	}
+	restored.pick(session, "alpha/a1")
+	restored.prompt(session, "fourth question")
+	got := alpha.prompt(1)
+	anyTestContains(t, alpha.openedSessions(), "new resume:alpha-own-1")
+	anyTestContains(t, got, "have now come back to you (Alpha)", "#3 · User:\nsecond question", "#6 · Beta · B One:\nbeta answer 2")
+	if strings.Contains(got, "first question") {
+		t.Fatalf("the agent was told what its own session holds:\n%s", got)
+	}
+}
+
+// A chat can take over a conversation one agent had on its own: the agent
+// loads it, the chat shows it, and another agent picked next is told it.
+func TestAnyAgentTakesOverAnAgentsOwnConversation(t *testing.T) {
+	dir := t.TempDir()
+	alpha := &anyTestAgent{id: "alpha", setup: anyTestAlphaSetup, caps: `"loadSession":true`, history: []string{
+		`{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"earlier question"}}`,
+		`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"earlier answer"}}`,
+	}}
+	beta := &anyTestAgent{id: "beta", setup: anyTestBetaSetup}
+	rig := newAnyTestRig(t, dir, alpha, beta)
+	const session = "alpha~native-7"
+	load := fmt.Sprintf(`{"sessionId":%q,"cwd":"/tmp","mcpServers":[]}`, session)
+	answer, updates := rig.request("session/load", load)
+	shown := strings.Join(updates, "\n")
+	anyTestContains(t, shown,
+		`{"sessionId":"alpha~native-7","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"earlier question"}}}`,
+		`"text":"earlier answer"`)
+	anyTestContains(t, string(answer.Result), `"currentValue":"alpha/a1"`, `"id":"effort"`)
+	anyTestContains(t, alpha.openedSessions(), "load:native-7")
+
+	// The agent it came from goes on without being told anything.
+	rig.prompt(session, "next question")
+	if got := alpha.prompt(0); got != "next question" {
+		t.Fatalf("the agent whose conversation it is was sent %q", got)
+	}
+	rig.pick(session, "beta/")
+	updates = rig.prompt(session, "and you?")
+	anyTestContains(t, strings.Join(updates, "\n"), `Handed off: Alpha · A One → Beta · B One`)
+	anyTestContains(t, beta.prompt(0),
+		"#1 · User:\nearlier question\n\n#2 · Alpha · A One:\nearlier answer\n\n#3 · User:\nnext question\n\n#4 · Alpha · A One:\nalpha answer 1",
+		"<block>\nand you?")
+
+	// The chat is stored under the id it was asked for by.
+	restored := newAnyTestRig(t, dir, alpha, beta)
+	_, updates = restored.request("session/load", load)
+	anyTestContains(t, strings.Join(updates, "\n"), `"text":"earlier question"`, `"text":"beta answer 1"`)
+	if opened := alpha.openedSessions(); strings.Count(opened, "load:native-7") != 1 {
+		t.Fatalf("the conversation was taken over again: %s", opened)
+	}
+	restored.pick(session, "alpha/a1")
+	restored.prompt(session, "back to you")
+	anyTestContains(t, alpha.prompt(1), "#5 · User:\nand you?", "#6 · Beta · B One:\nbeta answer 1")
+	if strings.Contains(alpha.prompt(1), "earlier question") {
+		t.Fatalf("the agent was told its own conversation:\n%s", alpha.prompt(1))
+	}
+}
+
+// Taking over fails without leaving a chat behind when the agent cannot load
+// the conversation, and that does not mark the agent as broken.
+func TestAnyAgentCannotTakeOverWhatTheAgentCannotLoad(t *testing.T) {
+	dir := t.TempDir()
+	alpha := &anyTestAgent{id: "alpha", setup: anyTestAlphaSetup, caps: `"loadSession":true`}
+	beta := &anyTestAgent{id: "beta", setup: anyTestBetaSetup}
+	rig := newAnyTestRig(t, dir, alpha, beta)
+	for session, want := range map[string]string{
+		"alpha~gone-1":  "Alpha could not load this conversation: No such session",
+		"beta~native-1": "Beta cannot load an earlier conversation",
+	} {
+		rig.send(`{"jsonrpc":"2.0","id":%q,"method":"session/load","params":{"sessionId":%q,"cwd":"/tmp","mcpServers":[]}}`, session, session)
+		if answer := rig.answer(session); answer.Error == nil || !strings.Contains(answer.Error.Message, want) {
+			t.Fatalf("%s: answer = %+v", session, answer)
+		}
+	}
+	_, result := rig.newSession()
+	if strings.Contains(result, "Not available") {
+		t.Fatalf("a conversation that could not be loaded marked its agent as broken: %s", result)
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "adopted-") {
+			t.Fatalf("a chat that did not open left %s behind", entry.Name())
+		}
 	}
 }

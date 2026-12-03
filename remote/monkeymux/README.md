@@ -324,14 +324,34 @@ client's `monkeyssh/handoff/configure` message, which the bridge passes on as
   available" with the reason, and a prompt for it returns that reason. All
   agents run in the provider's process group and stop with the bridge.
 - **Turns.** A prompt goes to the agent selected when it arrives and waits
-  for another agent's running turn. An agent that has not seen all of the
-  conversation gets a note ahead of the user's blocks with the messages it
-  missed, as text, newest kept first up to 64 KB, 12 KB each; a prompt that
-  opens with a slash command carries none and the next one does. When the
-  answering agent or model changes, the router first sends an
-  `agent_message_chunk` with its own `messageId` whose text is
+  for another agent's running turn. A prompt that opens with a slash command
+  is sent as it is.
+- **Context.** An agent that has not seen all of the conversation gets a note
+  ahead of the user's blocks with what it missed: the messages, the commands
+  other agents ran (`execute` tool calls, with status and up to 4 KB of
+  output), the files they changed (`edit`, `delete` and `move` calls) and
+  their latest plan. Each item is numbered and is either whole or left out.
+  The budget is 64 KB, less when the agent's last `usage_update` leaves less
+  room: its context size minus what is used, the prompt and a quarter kept
+  for the work, counting a byte per token. The user's last message, the last
+  answer and the user's first message are taken first, then the newest of the
+  rest. When items are left out the note lists their numbers and names a
+  file, `SESSION.transcript.md` next to the stored session, that holds every
+  item under a `## #N` heading for the agent to read. An agent that refuses
+  a prompt without writing anything is sent the note again with the next
+  one.
+- **Status lines.** The router adds lines to the conversation as an
+  `agent_message_chunk` with its own `messageId`, whose text is
   `[MonkeySSH: this message is from MonkeySSH, not the user.]`, a blank line
-  and `Now answering: AGENT · MODEL`. MonkeySSH shows it as a status line.
+  and one of `Now answering: AGENT · MODEL` (the first answer),
+  `Handed off: AGENT · MODEL → AGENT · MODEL`,
+  `Model changed: AGENT · MODEL → AGENT · MODEL` or `New context`. MonkeySSH
+  shows them as status lines.
+- **Fresh start.** `/clear`, `/new` and `/reset` make that point the start of
+  the conversation for every agent: nothing before it is told to an agent
+  again. An agent that has the command runs it itself; for one that has
+  not, the router advertises `/clear` and starts the agent in a new session.
+  The other agents that took part are stopped and start in new sessions.
 - **Requests.** An agent's requests (`session/request_permission`,
   `elicitation/create`, file and terminal calls) reach the client under ids
   `monkeymux-any-route-N` with the chat's session id, and the answers go back
@@ -339,8 +359,20 @@ client's `monkeyssh/handoff/configure` message, which the bridge passes on as
 - **History.** No agent holds the whole conversation, so the router stores
   every conversation update it sent, one file per session, next to
   `models.json`. `session/load` replays that file, for a running chat and for
-  one resumed on a new bridge. After a resume each agent starts a new session
-  of its own and is told the conversation in its first note.
+  one resumed on a new bridge. The session's metadata also records each
+  agent's own session id and how much of the conversation it was told. An
+  agent that is started again, after a resume or after it was stopped for
+  being idle, goes on in that session with `session/resume`, or with
+  `session/load` (whose replay is dropped), and is told only what came
+  since. One that can do neither, or fails to, starts a new session and is
+  told the conversation in its first note.
+- **Taking over a chat.** `session/load` with an id of the form
+  `AGENT_ID~SESSION_ID` that is not stored opens a chat on a conversation
+  that agent had on its own: the agent loads `SESSION_ID`, what it replays
+  becomes the chat's stored conversation, and the chat keeps the id it was
+  asked for by. The agent needs `loadSession`; if it has not, or the load
+  fails, the request fails and nothing is stored. MonkeySSH uses this to hand
+  a normal native chat to another agent.
 
 ### Push notifications
 

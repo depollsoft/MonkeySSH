@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,13 +34,35 @@ func newAnySessionID() (string, error) {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }
 
+// anyAdoptedSession reads the id of a chat that takes over a conversation
+// one agent had on its own: the agent's id and the id the agent knows the
+// conversation by, joined by "~". A client asks for such a chat by loading
+// that id, and the chat keeps it.
+func anyAdoptedSession(id string) (agent string, native string, ok bool) {
+	agent, native, ok = strings.Cut(id, "~")
+	return agent, native, ok && agent != "" && native != "" && len(id) <= 512
+}
+
+// anyBackendMeta is the session an agent holds its part of a chat in, and
+// how much of the chat it has been told, as a count of the chat's updates.
+type anyBackendMeta struct {
+	SessionID string `json:"sessionId"`
+	Seen      int    `json:"seen"`
+}
+
 // anySessionMeta is what a stored session needs besides its updates.
 type anySessionMeta struct {
-	Cwd       string    `json:"cwd"`
-	Title     string    `json:"title,omitempty"`
-	Agent     string    `json:"agent,omitempty"`
-	Model     string    `json:"model,omitempty"`
-	UpdatedAt time.Time `json:"updatedAt"`
+	Cwd   string `json:"cwd"`
+	Title string `json:"title,omitempty"`
+	Agent string `json:"agent,omitempty"`
+	Model string `json:"model,omitempty"`
+	// Byline names who answered a conversation the chat took over, before
+	// any line of the router's said so.
+	Byline string `json:"byline,omitempty"`
+	// Backends are the agents' own sessions, which they go on in after the
+	// chat is opened again.
+	Backends  map[string]anyBackendMeta `json:"backends,omitempty"`
+	UpdatedAt time.Time                 `json:"updatedAt"`
 }
 
 // anyModel is one model an agent offers.
@@ -95,9 +119,47 @@ func newAnyStore(dir string) (*anyStore, error) {
 
 func (s *anyStore) path(session string, suffix string) (string, error) {
 	if !anySessionIDPattern.MatchString(session) {
-		return "", errors.New("invalid session id")
+		if _, _, ok := anyAdoptedSession(session); !ok {
+			return "", errors.New("invalid session id")
+		}
+		// Another program chose the id, so it is not used as a file name.
+		sum := sha256.Sum256([]byte(session))
+		session = "adopted-" + hex.EncodeToString(sum[:16])
 	}
 	return filepath.Join(s.dir, session+suffix), nil
+}
+
+// transcriptPath is the file a session's conversation is written to for the
+// agents to read, or "".
+func (s *anyStore) transcriptPath(session string) string {
+	path, _ := s.path(session, ".transcript.md")
+	return path
+}
+
+// saveTranscript writes that file and reports whether it is there.
+func (s *anyStore) saveTranscript(session string, text string) bool {
+	path, err := s.path(session, ".transcript.md")
+	if err != nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.closed && s.writeBytes(path, []byte(text)) == nil
+}
+
+// forget removes what is stored of a session.
+func (s *anyStore) forget(session string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if file := s.logs[session]; file != nil {
+		_ = file.Close()
+		delete(s.logs, session)
+	}
+	for _, suffix := range []string{".jsonl", ".json", ".transcript.md"} {
+		if path, err := s.path(session, suffix); err == nil {
+			_ = os.Remove(path)
+		}
+	}
 }
 
 func (s *anyStore) writeFile(path string, value any) error {
@@ -105,6 +167,11 @@ func (s *anyStore) writeFile(path string, value any) error {
 	if err != nil {
 		return err
 	}
+	return s.writeBytes(path, data)
+}
+
+// writeBytes replaces a file in one step, so a reader never sees half of it.
+func (s *anyStore) writeBytes(path string, data []byte) error {
 	temp, err := os.CreateTemp(s.dir, ".write-*")
 	if err != nil {
 		return err
