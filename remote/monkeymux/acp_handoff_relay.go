@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -12,7 +13,7 @@ import (
 // shows it to clients as a subagent of the calling session, with the frames
 // an ACP agent uses for subagents it runs itself:
 //
-//   - a subagent_update names it (the agent, and the task as its role) and
+//   - a subagent_update names it (the agent and the task summary) and
 //     carries its state: running, requires_action, idle. It is published
 //     when the task is handed off, under a session id this bridge makes up,
 //     so the agent shows before it has started;
@@ -108,12 +109,58 @@ func (s *handoffBridgeState) announce(b *acpBridge, task *handoffTask, repeat bo
 		"state":         reported,
 	}
 	if reported["state"] == "running" {
-		update["title"] = task.agent.Label
-		update["description"] = task.title
+		update["title"] = handoffSubagentTitle(task.agent.Label, task.title)
 		update["capabilities"] = map[string]any{"cancel": map[string]any{}}
 	}
 	b.addHostChild(task.shown)
 	b.hostPublishUpdate(task.session, update)
+}
+
+// handoffSubagentTitle formats the title shown for a handed-off agent's
+// subagent row, combining the agent label and the task summary so clients
+// display what the subagent is doing alongside which agent is running it.
+func handoffSubagentTitle(agentLabel string, taskTitle string) string {
+	agentLabel = strings.TrimSpace(agentLabel)
+	taskTitle = strings.TrimSpace(taskTitle)
+	if agentLabel == "" {
+		return taskTitle
+	}
+	if taskTitle == "" || strings.EqualFold(taskTitle, agentLabel) {
+		return agentLabel
+	}
+	if stripped, ok := stripHandoffAgentPrefix(agentLabel, taskTitle); ok {
+		if stripped == "" {
+			return agentLabel
+		}
+		taskTitle = stripped
+	}
+	return agentLabel + " · " + taskTitle
+}
+
+// stripHandoffAgentPrefix removes a leading "<agentLabel><sep>" prefix from
+// taskTitle when sep is an explicit delimiter, avoiding duplicate labels like
+// "Codex · Codex: Review calc.py" without altering ordinary words such as
+// "Pi calculation" or "Codex-ACP setup".
+func stripHandoffAgentPrefix(agentLabel string, taskTitle string) (string, bool) {
+	agentRunes := []rune(agentLabel)
+	taskRunes := []rune(taskTitle)
+	if len(taskRunes) <= len(agentRunes) ||
+		!strings.EqualFold(string(taskRunes[:len(agentRunes)]), agentLabel) {
+		return taskTitle, false
+	}
+	rest := string(taskRunes[len(agentRunes):])
+	trimmed := strings.TrimLeft(rest, " \t")
+	for _, sep := range []string{":", "·"} {
+		if after, ok := strings.CutPrefix(trimmed, sep); ok {
+			return strings.TrimSpace(after), true
+		}
+	}
+	for _, sep := range []string{" - ", " — ", " – "} {
+		if after, ok := strings.CutPrefix(rest, sep); ok {
+			return strings.TrimSpace(after), true
+		}
+	}
+	return taskTitle, false
 }
 
 // reannounce repeats the state of session's tasks. A client takes a state
