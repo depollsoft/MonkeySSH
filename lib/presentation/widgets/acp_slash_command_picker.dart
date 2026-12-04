@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_updates.dart';
+import 'acp_chat_typography.dart';
 
 /// A floating autocomplete list of ACP slash commands.
 ///
@@ -10,7 +13,7 @@ import '../../domain/models/acp_updates.dart';
 /// rows remain independently tappable for touch. It renders above the composer
 /// field as its own floating surface (never a nested card) and bounds its own
 /// height so a large, dynamically-reloaded command set stays scrollable.
-class AcpSlashCommandPicker extends StatelessWidget {
+class AcpSlashCommandPicker extends StatefulWidget {
   /// Creates a slash-command picker.
   const AcpSlashCommandPicker({
     required this.commands,
@@ -33,18 +36,67 @@ class AcpSlashCommandPicker extends StatelessWidget {
   final ValueChanged<int>? onHighlightChanged;
 
   @override
+  State<AcpSlashCommandPicker> createState() => _AcpSlashCommandPickerState();
+}
+
+class _AcpSlashCommandPickerState extends State<AcpSlashCommandPicker> {
+  final ScrollController _scrollController = ScrollController();
+  final Map<int, GlobalKey> _rowKeys = <int, GlobalKey>{};
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(covariant AcpSlashCommandPicker oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.highlightedIndex != oldWidget.highlightedIndex ||
+        widget.commands.length != oldWidget.commands.length) {
+      _scrollHighlightedIntoView();
+    }
+  }
+
+  void _scrollHighlightedIntoView() {
+    final index = widget.highlightedIndex;
+    if (index < 0 || index >= widget.commands.length) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final rowContext = _rowKeys[index]?.currentContext;
+      if (rowContext != null) {
+        unawaited(
+          Scrollable.ensureVisible(
+            rowContext,
+            alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+          ),
+        );
+        return;
+      }
+      if (!_scrollController.hasClients) return;
+      const estimatedRowExtent = 56.0;
+      final target = (index * estimatedRowExtent).clamp(
+        0.0,
+        _scrollController.position.maxScrollExtent,
+      );
+      _scrollController.jumpTo(target);
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
-    if (commands.isEmpty) {
+    if (widget.commands.isEmpty) {
       return const SizedBox.shrink();
     }
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
     return Semantics(
       container: true,
       label: 'Slash command suggestions',
       child: Material(
-        color: scheme.surface,
-        elevation: 8,
+        color: isDark ? scheme.surfaceContainerHighest : scheme.surface,
+        elevation: isDark ? 0 : 4,
         borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
         clipBehavior: Clip.antiAlias,
         child: ConstrainedBox(
@@ -52,23 +104,26 @@ class AcpSlashCommandPicker extends StatelessWidget {
           child: DecoratedBox(
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-              border: Border.all(color: scheme.outlineVariant),
+              border: Border.all(color: scheme.outline),
             ),
             child: ListView.builder(
+              controller: _scrollController,
               shrinkWrap: true,
               keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
               padding: const EdgeInsets.symmetric(
                 vertical: FluttyTheme.spacingXs,
               ),
-              itemCount: commands.length,
+              itemCount: widget.commands.length,
               itemBuilder: (context, index) {
-                final command = commands[index];
-                final highlighted = index == highlightedIndex;
+                final command = widget.commands[index];
+                final highlighted = index == widget.highlightedIndex;
+                final rowKey = _rowKeys.putIfAbsent(index, GlobalKey.new);
                 return _SlashCommandRow(
+                  key: rowKey,
                   command: command,
                   highlighted: highlighted,
-                  onTap: () => onSelected(command),
-                  onHover: () => onHighlightChanged?.call(index),
+                  onTap: () => widget.onSelected(command),
+                  onHover: () => widget.onHighlightChanged?.call(index),
                 );
               },
             ),
@@ -85,6 +140,7 @@ class _SlashCommandRow extends StatelessWidget {
     required this.highlighted,
     required this.onTap,
     required this.onHover,
+    super.key,
   });
 
   final AcpAvailableCommand command;
@@ -96,6 +152,7 @@ class _SlashCommandRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final mono = AcpChatTypography.monoStyleOf(context);
     final hint = command.input?.hint;
     return Semantics(
       button: true,
@@ -129,8 +186,8 @@ class _SlashCommandRow extends StatelessWidget {
                         children: [
                           TextSpan(
                             text: '/${command.name}',
-                            style: theme.textTheme.bodyMedium?.copyWith(
-                              fontFamily: 'monospace',
+                            style: mono.copyWith(
+                              fontSize: 13.5,
                               fontWeight: FontWeight.w600,
                               color: scheme.onSurface,
                             ),
@@ -138,8 +195,8 @@ class _SlashCommandRow extends StatelessWidget {
                           if (hint != null && hint.isNotEmpty)
                             TextSpan(
                               text: ' $hint',
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                fontFamily: 'monospace',
+                              style: mono.copyWith(
+                                fontSize: 12,
                                 color: scheme.onSurfaceVariant,
                               ),
                             ),

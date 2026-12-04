@@ -11968,6 +11968,31 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Search Chat',
           action: 'search_chat',
         ),
+        if (_activeNativeAcpSessionState?.status == AcpConnectionStatus.ready)
+          _terminalOverflowMenuItem(
+            context: context,
+            icon: Icons.tune,
+            label: 'Session Settings',
+            action: 'session_settings_chat',
+          ),
+        if (_activeNativeAcpSessionState?.status == AcpConnectionStatus.ready &&
+            (_activeNativeAcpSessionState?.capabilities.providers ?? false))
+          _terminalOverflowMenuItem(
+            context: context,
+            icon: Icons.hub_outlined,
+            label: 'Model Providers',
+            action: 'model_providers_chat',
+          ),
+        if (_activeNativeAcpSessionState != null &&
+            (!_activeNativeAcpSessionState!.isLive ||
+                _activeNativeAcpSessionState!.status ==
+                    AcpConnectionStatus.reconnecting))
+          _terminalOverflowMenuItem(
+            context: context,
+            icon: Icons.refresh,
+            label: 'Reconnect Agent',
+            action: 'reconnect_chat',
+          ),
         _terminalOverflowMenuItem(
           context: context,
           icon: Icons.adaptive.share,
@@ -11980,6 +12005,29 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             icon: Icons.history,
             label: 'Resume Session',
             action: 'resume_chat',
+          ),
+        if ((_activeNativeAcpSessionState?.isLive ?? false) &&
+            (_activeNativeAcpSessionState?.capabilities.session.title ?? false))
+          _terminalOverflowMenuItem(
+            context: context,
+            icon: Icons.drive_file_rename_outline,
+            label: 'Rename Session',
+            action: 'rename_chat',
+          ),
+        if (_activeNativeAcpSessionState?.capabilities.session.fork ?? false)
+          _terminalOverflowMenuItem(
+            context: context,
+            icon: Icons.call_split,
+            label: 'Fork Session',
+            action: 'fork_chat',
+          ),
+        if ((_activeNativeAcpSessionState?.isLive ?? false) &&
+            (_activeNativeAcpSessionState?.capabilities.auth.logout ?? false))
+          _terminalOverflowMenuItem(
+            context: context,
+            icon: Icons.logout,
+            label: 'Sign Out of ${_activeNativeAcpSessionState!.providerLabel}',
+            action: 'sign_out_chat',
           ),
       ],
       if (showsTerminalViewportMenuActions)
@@ -14462,15 +14510,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
+  /// Live state of the native chat currently shown in the terminal, if any.
+  AcpSessionState? get _activeNativeAcpSessionState {
+    final key = _activeNativeAcpSessionKey;
+    if (key == null) return null;
+    return ref.read(acpSessionManagerProvider).state.byKeyValue(key.value);
+  }
+
   /// Whether the native chat on screen can load an earlier session in place.
   bool get _activeNativeAcpSessionResumesStoredSessions {
-    final key = _activeNativeAcpSessionKey;
-    if (key == null) return false;
-    final capabilities = ref
-        .read(acpSessionManagerProvider)
-        .state
-        .byKeyValue(key.value)
-        ?.capabilities;
+    final capabilities = _activeNativeAcpSessionState?.capabilities;
     return capabilities != null && acpAgentResumesStoredSessions(capabilities);
   }
 
@@ -14479,11 +14528,29 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       case 'search_chat':
         _nativeChatActions.openSearch();
         break;
+      case 'session_settings_chat':
+        _nativeChatActions.openSettings();
+        break;
+      case 'model_providers_chat':
+        _nativeChatActions.openModelProviders();
+        break;
+      case 'reconnect_chat':
+        _nativeChatActions.reconnect();
+        break;
       case 'export_chat':
         _nativeChatActions.exportTranscript();
         break;
       case 'resume_chat':
         _nativeChatActions.resumeSession();
+        break;
+      case 'rename_chat':
+        _nativeChatActions.renameSession();
+        break;
+      case 'fork_chat':
+        _nativeChatActions.forkSession();
+        break;
+      case 'sign_out_chat':
+        _nativeChatActions.signOut();
         break;
       case 'snippets':
         await _showSnippetPicker();

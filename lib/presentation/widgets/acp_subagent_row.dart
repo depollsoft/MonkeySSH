@@ -1,11 +1,13 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
 import 'acp_live_tool_ticker.dart';
 import 'acp_subagent_controls.dart';
 import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
+import 'cursor_block.dart';
 
 /// Opens a child conversation and previews its current tool activity.
 class AcpSubagentRow extends StatelessWidget {
@@ -55,93 +57,116 @@ class AcpSubagentRow extends StatelessWidget {
     ThemeData theme,
     ColorScheme colors,
     AcpSubagentToolActivity? activity,
-  ) => Semantics(
-    button: true,
-    label: [
-      'Subagent',
-      agent.title,
-      agent.statusLabel,
-      if (activity != null) activity.call.reason ?? activity.call.title,
-      if (activity != null && activity.additionalCount > 0)
-        '${activity.additionalCount} more',
-    ].join(', '),
-    excludeSemantics: true,
-    onTap: onTap,
-    child: InkWell(
+  ) {
+    final lowerStatus = agent.statusLabel.trim().toLowerCase();
+    final isRunning =
+        (activity?.running ?? false) ||
+        lowerStatus == 'running' ||
+        lowerStatus == 'working';
+    final isFailed = lowerStatus == 'failed' || lowerStatus == 'error';
+    final isCompleted = lowerStatus == 'completed' || lowerStatus == 'done';
+    final statusColor = isRunning
+        ? legibleColor(colors.primary, background: colors.surface)
+        : isFailed
+        ? legibleColor(colors.error, background: colors.surface)
+        : colors.onSurfaceVariant;
+    final leading = isRunning
+        ? CursorBlock(color: statusColor, size: 10)
+        : Icon(
+            isFailed
+                ? Icons.error_outline
+                : isCompleted
+                ? Icons.check_circle_outline
+                : Icons.account_tree_outlined,
+            size: AcpCardMetrics.leadingExtent,
+            color: statusColor,
+          );
+    return Semantics(
+      button: true,
+      label: [
+        'Subagent',
+        agent.title,
+        agent.statusLabel,
+        if (activity != null) activity.call.reason ?? activity.call.title,
+        if (activity != null && activity.additionalCount > 0)
+          '${activity.additionalCount} more',
+      ].join(', '),
+      excludeSemantics: true,
       onTap: onTap,
-      borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 48),
-            child: Padding(
-              // The transcript cards' columns, in the thread and in the
-              // activity bar alike.
-              padding: const EdgeInsets.symmetric(
-                horizontal: AcpCardMetrics.inset,
-              ),
-              child: LayoutBuilder(
-                builder: (context, constraints) => Row(
-                  children: [
-                    AcpCardLeading(
-                      child: Icon(
-                        Icons.account_tree_outlined,
-                        size: AcpCardMetrics.leadingExtent,
-                        color: colors.onSurfaceVariant,
-                      ),
-                    ),
-                    const SizedBox(width: AcpCardMetrics.leadingGap),
-                    Expanded(
-                      child: Text(
-                        agent.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.labelLarge,
-                      ),
-                    ),
-                    const SizedBox(width: FluttyTheme.spacingSm),
-                    ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxWidth: constraints.maxWidth * .42,
-                      ),
-                      child: Text(
-                        agent.statusLabel,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: AcpChatTypography.monoStyleOf(context).copyWith(
-                          fontSize: 12,
-                          color: colors.onSurfaceVariant,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48),
+              child: Padding(
+                // The transcript cards' columns, in the thread and in the
+                // activity bar alike.
+                padding: const EdgeInsets.symmetric(
+                  horizontal: AcpCardMetrics.inset,
+                ),
+                child: LayoutBuilder(
+                  builder: (context, constraints) => Row(
+                    children: [
+                      AcpCardLeading(child: leading),
+                      const SizedBox(width: AcpCardMetrics.leadingGap),
+                      Expanded(
+                        child: Text(
+                          agent.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelLarge,
                         ),
                       ),
-                    ),
-                    const SizedBox(width: FluttyTheme.spacingXs),
-                    Icon(
-                      Icons.chevron_right,
-                      size: AcpCardMetrics.disclosureSize,
-                      color: colors.onSurfaceVariant,
-                    ),
-                  ],
+                      const SizedBox(width: FluttyTheme.spacingSm),
+                      ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: constraints.maxWidth * .42,
+                        ),
+                        child: Text(
+                          agent.statusLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: AcpChatTypography.monoStyleOf(context)
+                              .copyWith(
+                                fontSize: 12,
+                                fontWeight: isRunning || isFailed
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
+                                color: statusColor,
+                              ),
+                        ),
+                      ),
+                      const SizedBox(width: FluttyTheme.spacingXs),
+                      Icon(
+                        Icons.chevron_right,
+                        size: AcpCardMetrics.disclosureSize,
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
-          if (activity != null)
-            Padding(
-              // Indented under the title: the ticker's icon starts at the
-              // title's text column.
-              padding: const EdgeInsets.only(
-                left: AcpCardMetrics.textIndent,
-                right: AcpCardMetrics.inset,
+            if (activity != null)
+              Padding(
+                // Indented under the title: the ticker's icon starts at the
+                // title's text column.
+                padding: const EdgeInsets.only(
+                  left: AcpCardMetrics.textIndent,
+                  right: AcpCardMetrics.inset,
+                ),
+                child: AcpLiveToolTicker(
+                  active: activity.call,
+                  additionalActiveCount: activity.additionalCount,
+                  isRunning: activity.running,
+                ),
               ),
-              child: AcpLiveToolTicker(
-                active: activity.call,
-                additionalActiveCount: activity.additionalCount,
-                isRunning: activity.running,
-              ),
-            ),
-        ],
+          ],
+        ),
       ),
-    ),
-  );
+    );
+  }
 }

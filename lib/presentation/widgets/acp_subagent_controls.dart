@@ -62,7 +62,7 @@ class AcpSubagentStopButton extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final style = TextButton.styleFrom(
       foregroundColor: scheme.error,
-      visualDensity: VisualDensity.compact,
+      minimumSize: const Size(44, 44),
       padding: const EdgeInsets.symmetric(horizontal: FluttyTheme.spacingSm),
     );
     if (stop == AcpSubagentStop.stopping) {

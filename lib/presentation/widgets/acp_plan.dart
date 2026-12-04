@@ -159,32 +159,42 @@ class _PlanItemRow extends StatelessWidget {
     final scheme = theme.colorScheme;
     final completed = item.status == AcpPlanItemStatus.completed;
     final inProgress = item.status == AcpPlanItemStatus.inProgress;
+    final statusWord = completed
+        ? 'Completed'
+        : inProgress
+        ? 'In progress'
+        : 'Pending';
     final iconColor = completed || inProgress
         ? scheme.primary
         : scheme.onSurfaceVariant;
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 3),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(top: 2),
-            child: Icon(item.status.icon, size: 15, color: iconColor),
-          ),
-          const SizedBox(width: FluttyTheme.spacingSm),
-          Expanded(
-            child: Text(
-              item.title,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: completed ? scheme.onSurfaceVariant : scheme.onSurface,
-                decoration: completed
-                    ? TextDecoration.lineThrough
-                    : TextDecoration.none,
-                fontWeight: inProgress ? FontWeight.w600 : FontWeight.w400,
+    return Semantics(
+      container: true,
+      label: '$statusWord, ${item.title}',
+      excludeSemantics: true,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Icon(item.status.icon, size: 15, color: iconColor),
+            ),
+            const SizedBox(width: FluttyTheme.spacingSm),
+            Expanded(
+              child: Text(
+                item.title,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: completed ? scheme.onSurfaceVariant : scheme.onSurface,
+                  decoration: completed
+                      ? TextDecoration.lineThrough
+                      : TextDecoration.none,
+                  fontWeight: inProgress ? FontWeight.w600 : FontWeight.w400,
+                ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

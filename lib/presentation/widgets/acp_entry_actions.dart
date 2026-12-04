@@ -255,9 +255,8 @@ class _AcpEntryCornerToggleState extends State<AcpEntryCornerToggle> {
         ? Icon(
             Icons.more_horiz,
             key: const ValueKey('acp-entry-marker'),
-            size: 14,
-            // Quieter than the time it stands in for.
-            color: muted.withValues(alpha: .55),
+            size: 16,
+            color: muted,
           )
         : Text(
             label,
@@ -270,7 +269,9 @@ class _AcpEntryCornerToggleState extends State<AcpEntryCornerToggle> {
             ),
           );
     final body = ConstrainedBox(
-      constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+      constraints: corner.hasActions
+          ? const BoxConstraints(minWidth: 44, minHeight: 44)
+          : const BoxConstraints(minWidth: 32, minHeight: 32),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 6),
         child: Center(widthFactor: 1, child: visual),

@@ -36,6 +36,7 @@ import '../../domain/models/acp_native_preview.dart';
 import '../../domain/models/acp_protocol.dart'
     show AcpAuthState, AcpSteeringOutcome, AcpStopReason;
 import '../../domain/models/acp_provider.dart';
+import '../../domain/models/acp_session_activity.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/acp_terminal_display.dart';
@@ -73,6 +74,7 @@ import '../models/acp_timeline.dart' as ui;
 import '../models/acp_timeline_mapper.dart';
 import '../models/acp_transcript_markdown.dart';
 import '../models/acp_unread.dart';
+import '../providers/entity_list_providers.dart';
 import '../providers/push_page_focus.dart';
 import '../shortcuts/app_shortcut_scope.dart';
 import '../shortcuts/app_shortcuts.dart';
@@ -91,6 +93,7 @@ import '../widgets/acp_mcp_app_actions.dart';
 import '../widgets/acp_mcp_app_card.dart';
 import '../widgets/acp_message_thread.dart';
 import '../widgets/acp_model_providers_sheet.dart';
+import '../widgets/acp_native_starting_view.dart';
 import '../widgets/acp_new_session_sheet.dart';
 import '../widgets/acp_ongoing_activity_bar.dart';
 import '../widgets/acp_permission_surface.dart';
@@ -111,6 +114,7 @@ import '../widgets/ai_session_picker.dart';
 import '../widgets/brand_error_state.dart';
 import '../widgets/cursor_block.dart';
 import '../widgets/delete_confirmation_dialog.dart';
+import '../widgets/display_fold.dart';
 import '../widgets/image_viewer_screen.dart';
 import '../widgets/keyboard_toolbar.dart';
 import '../widgets/scroll_edge_fade.dart';
@@ -719,6 +723,34 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     openSearch: _openSearch,
     exportTranscript: () => unawaited(_exportTranscript()),
     resumeSession: () => unawaited(_resumeStoredSession()),
+    openSettings: () => unawaited(_openConfig()),
+    openModelProviders: () {
+      final session = _lastSession;
+      if (session != null) {
+        unawaited(
+          showAcpModelProvidersSheet(
+            context,
+            sessionKey: _key,
+            providerLabel: session.providerLabel,
+            onStartNewChat: () => unawaited(_startNewChatLikeThis(session)),
+          ),
+        );
+      }
+    },
+    reconnect: () => unawaited(_ensureConnected()),
+    renameSession: () {
+      final session = _lastSession;
+      if (session != null) {
+        unawaited(_renameSession(session));
+      }
+    },
+    forkSession: () => unawaited(_fork()),
+    signOut: () {
+      final session = _lastSession;
+      if (session != null) {
+        unawaited(_signOut(session));
+      }
+    },
   );
 
   void _onInlineTerminalsChanged() {
@@ -1368,31 +1400,51 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     if (selectors.isEmpty) {
       return null;
     }
-    return MediaQuery.withNoTextScaling(
+    // Keep active YOLO / auto-approve visible first so high-impact permission
+    // mode is never hidden off-screen in the horizontal scroller.
+    final orderedSelectors = session.autoApprovePermissions
+        ? <AcpQuickSelectorData>[
+            for (final s in selectors)
+              if (s.label == 'Permission') s,
+            for (final s in selectors)
+              if (s.label != 'Permission') s,
+          ]
+        : selectors;
+    final media = MediaQuery.of(context);
+    final clampedScaler = media.textScaler.clamp(
+      minScaleFactor: 1,
+      maxScaleFactor: 1.3,
+    );
+    final rowHeight = (44 * clampedScaler.scale(1)).clamp(44.0, 58.0);
+    return MediaQuery(
+      data: media.copyWith(textScaler: clampedScaler),
       child: SizedBox(
         key: const ValueKey('acp-composer-controls'),
-        height: 44,
+        height: rowHeight,
         child: LayoutBuilder(
           builder: (context, constraints) {
             final labelMaxWidth = _AcpQuickSelector.labelMaxWidthFor(
               context,
-              selectors,
+              orderedSelectors,
               rowWidth: constraints.maxWidth,
             );
             return ScrollEdgeFade(
               child: ListView.separated(
                 scrollDirection: Axis.horizontal,
-                itemCount: selectors.length,
+                itemCount: orderedSelectors.length,
                 separatorBuilder: (_, _) =>
                     const SizedBox(width: _AcpQuickSelector.gap),
                 itemBuilder: (context, index) {
-                  final selector = selectors[index];
+                  final selector = orderedSelectors[index];
                   return _AcpQuickSelector(
                     key: selector.label == 'Permission'
                         ? const ValueKey('permission-mode-pill')
                         : ValueKey(selector.label),
                     selector: selector,
                     labelMaxWidth: labelMaxWidth,
+                    cautionHighlight:
+                        selector.label == 'Permission' &&
+                        session.autoApprovePermissions,
                   );
                 },
               ),
@@ -1443,10 +1495,33 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     Map<String, String> toolTitles,
     List<ui.AcpTimelineEntry> entries,
   ) {
+    if (session.pendingPermissions.isEmpty && session.pendingWrites.isEmpty) {
+      return const <AcpPermissionPrompt>[];
+    }
     final manager = ref.read(acpSessionManagerProvider);
     final toolCalls = session.pendingPermissions.isEmpty
         ? const <String, ui.AcpToolCall>{}
         : ui.acpToolCallsById(entries);
+    String? hostLabel;
+    if (ref.read(allHostsProvider.exists)) {
+      hostLabel = ref
+          .read(allHostsProvider)
+          .asData
+          ?.value
+          .where((host) => host.id == session.key.hostId)
+          .firstOrNull
+          ?.label;
+    }
+    hostLabel ??= ref
+        .read(sshServiceProvider)
+        .getSessionsForHost(session.key.hostId)
+        .firstOrNull
+        ?.config
+        .hostname;
+    final locationLine = [
+      if (hostLabel != null && hostLabel.trim().isNotEmpty) hostLabel.trim(),
+      acpCwdSummary(session.cwd),
+    ].join(' · ');
     return [
       for (final pending in session.pendingPermissions)
         acpToolPromptFromSession(
@@ -1466,6 +1541,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           reason: pending.sessionId == _resumingSessionId
               ? null
               : toolCalls[pending.toolCallId]?.reason,
+          locationLine: locationLine,
         ),
       for (final write in session.pendingWrites)
         AcpWritePermissionPrompt(
@@ -1910,16 +1986,25 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       ),
     );
 
-    final isWide = MediaQuery.sizeOf(context).width >= kAgentChatWideBreakpoint;
+    final mediaQuery = MediaQuery.of(context);
+    final fold = resolveDisplayFold(mediaQuery);
+    final hasVerticalFold = fold != null && fold.isVertical;
+    final isWide =
+        hasVerticalFold || mediaQuery.size.width >= kAgentChatWideBreakpoint;
     final conversation = isWide && !widget.embedded
         ? Scaffold(
             body: Row(
               children: [
-                AcpSessionRail(currentKey: _key),
+                AcpSessionRail(
+                  currentKey: _key,
+                  width: hasVerticalFold ? fold.leadingPageExtent : null,
+                ),
+                if (hasVerticalFold) SizedBox(width: fold.thickness),
                 Expanded(
                   child: _buildConversation(
                     session,
                     showBack: true,
+                    isWide: true,
                     contentWrapper: wrapContent,
                   ),
                 ),
@@ -1929,6 +2014,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         : _buildConversation(
             session,
             showBack: !widget.embedded,
+            isWide: false,
             contentWrapper: wrapContent,
           );
     // Android's back closes the find bar first, as find in page does. Apple
@@ -2042,6 +2128,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   Widget _buildConversation(
     AcpSessionState? session, {
     required bool showBack,
+    required bool isWide,
     required Widget Function(Widget child) contentWrapper,
   }) {
     if (session == null) {
@@ -2115,7 +2202,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       appBar: widget.embedded
           ? null
           : VerticalBarAppBar(
-              _buildAppBar(session, activity, showBack: showBack),
+              _buildAppBar(
+                session,
+                activity,
+                showBack: showBack,
+                isWide: isWide,
+              ),
             ),
       body: SafeArea(
         top: false,
@@ -2129,7 +2221,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                   bottom: !widget.embedded,
                   child: LayoutBuilder(
                     builder: (context, constraints) {
-                      // A wide chat reads in a centred column about 70
+                      // A wide chat reads in a centred column about 100
                       // characters wide. The composer, the banners' text and
                       // the floating buttons line up with it.
                       final measure = acpReadingMeasure(context);
@@ -2137,6 +2229,21 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                         constraints.maxWidth,
                         maxContentWidth: measure,
                       );
+                      final hasVisiblePendingCard =
+                          prompts.isNotEmpty ||
+                          session.pendingElicitations.isNotEmpty;
+                      final hasTerminalDisconnect =
+                          session.status == AcpConnectionStatus.failed ||
+                          session.status == AcpConnectionStatus.bridgeExpired ||
+                          session.status == AcpConnectionStatus.providerExited;
+                      final showsStartingEmptyView =
+                          entries.every((entry) => entry is ui.AcpUsageEntry) &&
+                          (session.status == AcpConnectionStatus.connecting ||
+                              session.status ==
+                                  AcpConnectionStatus.initializing ||
+                              session.status == AcpConnectionStatus.idle ||
+                              session.status ==
+                                  AcpConnectionStatus.reconnecting);
                       final composerVisible =
                           !(_search.isOpen &&
                               (_search.fieldFocused ||
@@ -2145,7 +2252,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                                   kAgentChatSearchFoldsComposerBelow);
                       return Column(
                         children: [
-                          ?_buildBanner(session, activity, gutter: gutter),
+                          if (!showsStartingEmptyView)
+                            ?_buildBanner(
+                              session,
+                              activity,
+                              gutter: gutter,
+                              hasVisiblePendingCard: hasVisiblePendingCard,
+                            ),
                           if (session.notice case final notice?)
                             Padding(
                               padding: EdgeInsets.symmetric(
@@ -2321,7 +2434,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                           ),
                           if (!_search.isOpen &&
                               composerVisible &&
-                              constraints.maxHeight >= 220)
+                              constraints.maxHeight >= 220 &&
+                              !hasVisiblePendingCard)
                             Padding(
                               // The transcript cards' edges, which the
                               // composer below shares.
@@ -2333,6 +2447,22 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                                 session,
                                 entries,
                                 constraints.maxHeight * .24,
+                              ),
+                            ),
+                          if (hasTerminalDisconnect && composerVisible)
+                            Padding(
+                              padding: EdgeInsets.fromLTRB(
+                                gutter + FluttyTheme.spacingMd,
+                                FluttyTheme.spacingXs,
+                                gutter + FluttyTheme.spacingMd,
+                                FluttyTheme.spacingXs,
+                              ),
+                              child: _DisconnectRecoveryCard(
+                                message: _disconnectRecoveryMessage(
+                                  session,
+                                  entries,
+                                ),
+                                onReconnect: _ensureConnected,
                               ),
                             ),
                           if (composerVisible && session.remoteWriter == null)
@@ -2408,17 +2538,27 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     AcpSessionState session,
     AcpStatusDisplay activity, {
     required bool showBack,
+    required bool isWide,
   }) {
-    final colorScheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final canTapTitle = !widget.embedded && !isWide;
+    final statusColor = acpStatusColor(
+      colorScheme,
+      activity.isReady && !activity.needsInput
+          ? AcpStatusTone.neutral
+          : activity.tone,
+      background: theme.scaffoldBackgroundColor,
+    );
     return AppBar(
       automaticallyImplyLeading: showBack,
       titleSpacing: 0,
       title: Tooltip(
-        message: 'Switch agent session',
+        message: canTapTitle ? 'Switch agent session' : '',
         child: InkWell(
-          onTap: widget.embedded
-              ? null
-              : () => showAcpSessionSwitcher(context, currentKey: _key),
+          onTap: canTapTitle
+              ? () => showAcpSessionSwitcher(context, currentKey: _key)
+              : null,
           child: Padding(
             padding: const EdgeInsets.symmetric(
               horizontal: FluttyTheme.spacingSm,
@@ -2437,20 +2577,44 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                         style: FluttyTheme.displayMono(fontSize: 16),
                         overflow: TextOverflow.ellipsis,
                       ),
-                      Text(
-                        '${session.providerLabel} · '
-                        '${acpCwdSummary(session.cwd)} · '
-                        '${activity.label}',
-                        style: FluttyTheme.monoStyle.copyWith(
-                          color: colorScheme.onSurfaceVariant,
-                          fontSize: 12,
-                        ),
-                        overflow: TextOverflow.ellipsis,
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              '${session.providerLabel} · '
+                              '${acpCwdSummary(session.cwd)}',
+                              style: FluttyTheme.monoStyle.copyWith(
+                                color: colorScheme.onSurfaceVariant,
+                                fontSize: 12,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          Text(
+                            ' · ',
+                            style: FluttyTheme.monoStyle.copyWith(
+                              color: colorScheme.onSurfaceVariant,
+                              fontSize: 12,
+                            ),
+                          ),
+                          Text(
+                            activity.label,
+                            style: FluttyTheme.monoStyle.copyWith(
+                              color: statusColor,
+                              fontSize: 12,
+                              fontWeight: activity.isReady
+                                  ? FontWeight.w400
+                                  : FontWeight.w600,
+                            ),
+                          ),
+                        ],
                       ),
                     ],
                   ),
                 ),
-                if (!widget.embedded) const Icon(Icons.expand_more, size: 20),
+                if (canTapTitle) const Icon(Icons.expand_more, size: 20),
               ],
             ),
           ),
@@ -2477,6 +2641,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     AcpSessionState session,
     AcpStatusDisplay activity, {
     required double gutter,
+    required bool hasVisiblePendingCard,
   }) {
     // A read-only chat explains itself beside the composer instead.
     if (session.remoteWriter != null) return null;
@@ -2491,10 +2656,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         gutter: gutter,
         message: 'agent sign-in required',
         icon: Icons.lock_outline,
+        tone: AcpStatusTone.warning,
         transitioning: false,
         actionLabel: 'Sign in',
         onAction: () => unawaited(_signIn(session)),
       );
+    }
+    // In standalone chat, the AppBar already shows `waiting for input` in
+    // Alert Red; skip the duplicate top banner when the decision card itself
+    // is visible right above the composer.
+    if (!widget.embedded && activity.needsInput && hasVisiblePendingCard) {
+      return null;
     }
     if (!activity.isReady && activity.label != 'working') {
       return _SessionStatusBanner(
@@ -2527,10 +2699,29 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       // Providers such as Antigravity emit an initial usage_update before any
       // turn begins; usage alone is not conversation history.
       if (entries.every((entry) => entry is ui.AcpUsageEntry))
-        _AcpEmptyConversation(
-          providerLabel: session.providerLabel,
-          cwd: acpCwdSummary(session.cwd),
-        )
+        if (session.status == AcpConnectionStatus.connecting ||
+            session.status == AcpConnectionStatus.initializing ||
+            session.status == AcpConnectionStatus.idle ||
+            session.status == AcpConnectionStatus.reconnecting)
+          AcpNativeStartingView(
+            providerLabel: session.providerLabel,
+            resuming: session.status == AcpConnectionStatus.reconnecting,
+            detail: session.queuesPromptsDuringSetup
+                ? 'Connecting. Your first message will queue.'
+                : switch (session.status) {
+                    AcpConnectionStatus.reconnecting =>
+                      'Reattaching to remote session…',
+                    AcpConnectionStatus.initializing =>
+                      'Starting ${session.providerLabel}…',
+                    _ => 'Connecting to ${session.providerLabel}…',
+                  },
+          )
+        else
+          _AcpEmptyConversation(
+            providerLabel: session.providerLabel,
+            cwd: acpCwdSummary(session.cwd),
+            embedded: widget.embedded,
+          )
       else
         NotificationListener<ScrollMetricsNotification>(
           onNotification: (notification) {
@@ -2930,41 +3121,68 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         status == AcpConnectionStatus.authenticationRequired ||
         (!transitioning &&
             session.error?.kind == AcpSessionErrorKind.authenticationRequired);
-    final (message, icon) = switch (status) {
-      AcpConnectionStatus.idle => ('agent is getting ready', Icons.schedule),
-      AcpConnectionStatus.connecting => ('connecting to agent', Icons.link),
-      AcpConnectionStatus.initializing => (
-        'initializing native chat',
-        Icons.settings_outlined,
+    final (message, icon, tone) = switch (status) {
+      AcpConnectionStatus.idle => (
+        'agent is getting ready',
+        Icons.schedule,
+        AcpStatusTone.neutral,
       ),
-      AcpConnectionStatus.reconnecting => ('reattaching session', Icons.sync),
+      AcpConnectionStatus.connecting => (
+        'connecting to agent',
+        Icons.link,
+        AcpStatusTone.warning,
+      ),
+      AcpConnectionStatus.initializing => (
+        'starting ${session.providerLabel}',
+        Icons.settings_outlined,
+        AcpStatusTone.warning,
+      ),
+      AcpConnectionStatus.reconnecting => (
+        'reattaching session',
+        Icons.sync,
+        AcpStatusTone.warning,
+      ),
       AcpConnectionStatus.authenticationRequired => (
         'agent sign-in required',
         Icons.lock_outline,
+        AcpStatusTone.warning,
       ),
       AcpConnectionStatus.detached => (
         'session is detached',
         Icons.pause_circle_outline,
+        AcpStatusTone.neutral,
       ),
       AcpConnectionStatus.bridgeExpired => (
         'remote session expired',
         Icons.history_toggle_off,
+        AcpStatusTone.error,
       ),
       AcpConnectionStatus.providerExited => (
         'agent process exited',
         Icons.exit_to_app,
+        AcpStatusTone.error,
       ),
       AcpConnectionStatus.failed => (
         'agent connection failed',
         Icons.error_outline,
+        AcpStatusTone.error,
       ),
-      AcpConnectionStatus.closed => ('session is closed', Icons.link_off),
-      AcpConnectionStatus.ready => ('ready', Icons.check_circle_outline),
+      AcpConnectionStatus.closed => (
+        'session is closed',
+        Icons.link_off,
+        AcpStatusTone.neutral,
+      ),
+      AcpConnectionStatus.ready => (
+        'ready',
+        Icons.check_circle_outline,
+        AcpStatusTone.active,
+      ),
     };
     return _SessionStatusBanner(
       gutter: gutter,
       message: needsSignIn ? 'agent sign-in required' : message,
       icon: needsSignIn ? Icons.lock_outline : icon,
+      tone: needsSignIn ? AcpStatusTone.warning : tone,
       transitioning: transitioning,
       actionLabel: needsSignIn
           ? 'Sign in'
@@ -3170,125 +3388,136 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       // Names it apart from the menu key the vertical bar folds actions into.
       tooltip: 'Chat actions',
       onSelected: (action) => _handleAction(action, session),
-      itemBuilder: (context) => [
-        if (session.status == AcpConnectionStatus.ready)
-          const PopupMenuItem(
-            value: _ChatAction.settings,
-            child: ListTile(
-              leading: Icon(Icons.tune),
-              title: Text('Session settings'),
-            ),
-          ),
-        if (session.status == AcpConnectionStatus.ready &&
-            session.capabilities.providers)
-          const PopupMenuItem(
-            value: _ChatAction.modelProviders,
-            child: ListTile(
-              leading: Icon(Icons.hub_outlined),
-              title: Text('Model providers'),
-            ),
-          ),
-        if (!session.isLive ||
-            session.status == AcpConnectionStatus.reconnecting)
-          const PopupMenuItem(
-            value: _ChatAction.reconnect,
-            child: ListTile(
-              leading: Icon(Icons.refresh),
-              title: Text('Reconnect'),
-            ),
-          ),
-        const PopupMenuItem(
-          value: _ChatAction.workingTreeChanges,
-          child: ListTile(
-            leading: Icon(Icons.difference_outlined),
-            title: Text('Working tree changes'),
-          ),
-        ),
-        const PopupMenuItem(
-          value: _ChatAction.detach,
-          child: ListTile(
-            leading: Icon(Icons.pause_circle_outline),
-            title: Text('Detach'),
-          ),
-        ),
-        const PopupMenuItem(
-          value: _ChatAction.stop,
-          child: ListTile(
-            leading: Icon(Icons.stop_circle_outlined),
-            title: Text('Stop session'),
-          ),
-        ),
-        PopupMenuItem(
-          value: _ChatAction.export,
-          child: ListTile(
-            leading: Icon(Icons.adaptive.share),
-            title: const Text('Export chat'),
-          ),
-        ),
-        if (acpAgentResumesStoredSessions(session.capabilities))
-          const PopupMenuItem(
-            value: _ChatAction.resume,
-            child: ListTile(
-              leading: Icon(Icons.history),
-              title: Text('Resume another session'),
-            ),
-          ),
-        if (session.isLive && sessionCaps.title)
-          const PopupMenuItem(
-            value: _ChatAction.rename,
-            child: ListTile(
-              leading: Icon(Icons.drive_file_rename_outline),
-              title: Text('Rename session'),
-            ),
-          ),
-        if (sessionCaps.fork)
-          const PopupMenuItem(
-            value: _ChatAction.fork,
-            child: ListTile(
-              leading: Icon(Icons.call_split),
-              title: Text('Fork session'),
-            ),
-          ),
-        if (sessionCaps.delete)
-          const PopupMenuItem(
-            value: _ChatAction.delete,
-            child: ListTile(
-              leading: Icon(Icons.delete_outline),
-              title: Text('Delete session'),
-            ),
-          ),
-        if (account != null || canSignOut) const PopupMenuDivider(),
-        if (account != null)
-          PopupMenuItem(
-            value: _ChatAction.account,
-            child: ListTile(
-              leading: const Icon(Icons.account_circle_outlined),
-              title: Text(
-                account.title,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-              ),
-              subtitle: account.detail == null
-                  ? null
-                  : Text(
-                      account.detail!,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-            ),
-          ),
-        if (canSignOut)
-          PopupMenuItem(
-            value: _ChatAction.signOut,
-            child: ListTile(
-              leading: const Icon(Icons.logout),
-              title: Text(
-                'Sign out of ${session.providerLabel}',
-                overflow: TextOverflow.ellipsis,
+      itemBuilder: (context) {
+        final errorColor = Theme.of(context).colorScheme.error;
+        return [
+          if (session.status == AcpConnectionStatus.ready)
+            const PopupMenuItem(
+              value: _ChatAction.settings,
+              child: ListTile(
+                leading: Icon(Icons.tune),
+                title: Text('Session settings'),
               ),
             ),
+          if (session.status == AcpConnectionStatus.ready &&
+              session.capabilities.providers)
+            const PopupMenuItem(
+              value: _ChatAction.modelProviders,
+              child: ListTile(
+                leading: Icon(Icons.hub_outlined),
+                title: Text('Model providers'),
+              ),
+            ),
+          const PopupMenuItem(
+            value: _ChatAction.workingTreeChanges,
+            child: ListTile(
+              leading: Icon(Icons.difference_outlined),
+              title: Text('Working tree changes'),
+            ),
           ),
-      ],
+          if (session.isLive && sessionCaps.title)
+            const PopupMenuItem(
+              value: _ChatAction.rename,
+              child: ListTile(
+                leading: Icon(Icons.drive_file_rename_outline),
+                title: Text('Rename session'),
+              ),
+            ),
+          if (sessionCaps.fork)
+            const PopupMenuItem(
+              value: _ChatAction.fork,
+              child: ListTile(
+                leading: Icon(Icons.call_split),
+                title: Text('Fork session'),
+              ),
+            ),
+          PopupMenuItem(
+            value: _ChatAction.export,
+            child: ListTile(
+              leading: Icon(Icons.adaptive.share),
+              title: const Text('Export chat'),
+            ),
+          ),
+          const PopupMenuDivider(),
+          if (!session.isLive ||
+              session.status == AcpConnectionStatus.reconnecting)
+            const PopupMenuItem(
+              value: _ChatAction.reconnect,
+              child: ListTile(
+                leading: Icon(Icons.refresh),
+                title: Text('Reconnect'),
+              ),
+            ),
+          if (acpAgentResumesStoredSessions(session.capabilities))
+            const PopupMenuItem(
+              value: _ChatAction.resume,
+              child: ListTile(
+                leading: Icon(Icons.history),
+                title: Text('Resume another session'),
+              ),
+            ),
+          const PopupMenuItem(
+            value: _ChatAction.detach,
+            child: ListTile(
+              leading: Icon(Icons.pause_circle_outline),
+              title: Text('Detach'),
+              subtitle: Text('Leave running on host'),
+            ),
+          ),
+          const PopupMenuItem(
+            value: _ChatAction.stop,
+            child: ListTile(
+              leading: Icon(Icons.stop_circle_outlined),
+              title: Text('Stop session'),
+              subtitle: Text('End remote agent process'),
+            ),
+          ),
+          if (sessionCaps.delete) ...[
+            const PopupMenuDivider(),
+            PopupMenuItem(
+              value: _ChatAction.delete,
+              child: ListTile(
+                leading: Icon(Icons.delete_outline, color: errorColor),
+                title: Text(
+                  'Delete session',
+                  style: TextStyle(color: errorColor),
+                ),
+              ),
+            ),
+          ],
+          if (account != null || canSignOut) const PopupMenuDivider(),
+          if (account != null)
+            PopupMenuItem(
+              value: _ChatAction.account,
+              child: ListTile(
+                leading: const Icon(Icons.account_circle_outlined),
+                title: Text(
+                  account.title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: account.detail == null
+                    ? null
+                    : Text(
+                        account.detail!,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+              ),
+            ),
+          if (canSignOut)
+            PopupMenuItem(
+              value: _ChatAction.signOut,
+              child: ListTile(
+                leading: const Icon(Icons.logout),
+                title: Text(
+                  'Sign out of ${session.providerLabel}',
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ),
+        ];
+      },
     );
   }
 
@@ -3326,6 +3555,36 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     requestFocus: terminalOverlayRouteRequestFocus(context),
   );
 
+  Future<bool> _confirmStopSession(AcpSessionState session) async {
+    final title = acpSessionDisplayTitle(session);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      requestFocus: terminalOverlayRouteRequestFocus(context),
+      builder: (dialogContext) => AlertDialog(
+        title: Text('Stop $title?'),
+        content: Text(
+          '${session.providerLabel} is still working on the remote host. '
+          'Stopping ends the active turn and shuts down the remote session.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Keep running'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(dialogContext).colorScheme.error,
+              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Stop session'),
+          ),
+        ],
+      ),
+    );
+    return confirmed ?? false;
+  }
+
   Future<void> _handleAction(
     _ChatAction action,
     AcpSessionState session,
@@ -3341,6 +3600,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           await manager.detachSession(_key);
           if (mounted) _leaveChat();
         case _ChatAction.stop:
+          if ((session.hasActiveWork ||
+                  session.promptStatus != AcpPromptStatus.idle) &&
+              (!await _confirmStopSession(session) || !mounted)) {
+            return;
+          }
           await manager.stopSession(_key);
           if (mounted) _leaveChat();
         case _ChatAction.fork:
@@ -3826,6 +4090,7 @@ class _AcpQuickSelector extends StatefulWidget {
   const _AcpQuickSelector({
     required this.selector,
     required this.labelMaxWidth,
+    this.cautionHighlight = false,
     super.key,
   });
 
@@ -3833,6 +4098,9 @@ class _AcpQuickSelector extends StatefulWidget {
 
   /// Widest the label is set before it ends in an ellipsis.
   final double labelMaxWidth;
+
+  /// Highlights the pill in Caution Amber when auto-approve (YOLO) is active.
+  final bool cautionHighlight;
 
   /// Space between two pills in the composer's row.
   static const double gap = FluttyTheme.spacingXs;
@@ -3879,19 +4147,16 @@ class _AcpQuickSelector extends StatefulWidget {
       );
 
   // The app's section voice, lowercase mono, so the caption reads as a
-  // field name rather than a second value.
+  // field name rather than a second value while staying WCAG AA (4.5:1).
   static TextStyle _captionStyle(ThemeData theme) =>
       FluttyTheme.monoStyle.copyWith(
-        // Faded below the muted ink so the value stays the pill's voice, but
-        // never below 3:1 on the pill, which terminal themes can push it to.
         color: legibleColor(
-          theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
+          theme.colorScheme.onSurfaceVariant,
           background: theme.colorScheme.surfaceContainerHighest,
-          minimumContrast: 3,
         ),
-        fontSize: 8.5,
+        fontSize: 10,
         fontWeight: FontWeight.w400,
-        height: 1.2,
+        height: 1.15,
       );
 
   /// How wide the labels of [selectors] may grow in a row [rowWidth] wide.
@@ -4331,61 +4596,76 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
           child: ConstrainedBox(
             constraints: const BoxConstraints(minHeight: 44),
             child: Center(
-              child: Ink(
-                key: ValueKey('acp-quick-selector-pill-${selector.label}'),
-                height: 40,
-                decoration: BoxDecoration(
-                  color: scheme.surfaceContainerHighest,
-                  border: _AcpQuickSelector._borderOf(theme),
-                  borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-                ),
-                padding: _AcpQuickSelector._padding,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxWidth: widget.labelMaxWidth,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 40),
+                child: Ink(
+                  key: ValueKey('acp-quick-selector-pill-${selector.label}'),
+                  decoration: BoxDecoration(
+                    color: widget.cautionHighlight
+                        ? Color.alphaBlend(
+                            scheme.tertiary.withValues(alpha: 0.16),
+                            scheme.surfaceContainerHighest,
+                          )
+                        : scheme.surfaceContainerHighest,
+                    border: widget.cautionHighlight
+                        ? Border.all(
+                            color: legibleColor(
+                              scheme.tertiary,
+                              background: scheme.surfaceContainerHighest,
+                              minimumContrast: 3,
+                            ),
+                          )
+                        : _AcpQuickSelector._borderOf(theme),
+                    borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+                  ),
+                  padding: _AcpQuickSelector._padding,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: widget.labelMaxWidth,
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _AcpQuickSelector._captionOf(selector),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: _AcpQuickSelector._captionStyle(theme)
+                                  .copyWith(
+                                    color: selector.enabled
+                                        ? null
+                                        : disabledColor,
+                                  ),
+                            ),
+                            Text(
+                              value,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: _AcpQuickSelector._labelStyle(theme)
+                                  ?.copyWith(
+                                    color: selector.enabled
+                                        ? null
+                                        : disabledColor,
+                                  ),
+                            ),
+                          ],
+                        ),
                       ),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            _AcpQuickSelector._captionOf(selector),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: _AcpQuickSelector._captionStyle(theme)
-                                .copyWith(
-                                  color: selector.enabled
-                                      ? null
-                                      : disabledColor,
-                                ),
-                          ),
-                          Text(
-                            value,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: _AcpQuickSelector._labelStyle(theme)
-                                ?.copyWith(
-                                  color: selector.enabled
-                                      ? null
-                                      : disabledColor,
-                                ),
-                          ),
-                        ],
+                      const SizedBox(width: _AcpQuickSelector._chevronGap),
+                      Icon(
+                        Icons.keyboard_arrow_down_rounded,
+                        size: _AcpQuickSelector._chevronSize,
+                        color: selector.enabled
+                            ? scheme.onSurfaceVariant
+                            : disabledColor,
                       ),
-                    ),
-                    const SizedBox(width: _AcpQuickSelector._chevronGap),
-                    Icon(
-                      Icons.keyboard_arrow_down_rounded,
-                      size: _AcpQuickSelector._chevronSize,
-                      color: selector.enabled
-                          ? scheme.onSurfaceVariant
-                          : disabledColor,
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -4424,7 +4704,11 @@ class _SessionStatusBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final statusColor = acpStatusColor(scheme, tone);
+    final statusColor = acpStatusColor(
+      scheme,
+      tone,
+      background: scheme.surfaceContainerHigh,
+    );
     return Semantics(
       container: true,
       liveRegion: true,
@@ -4462,13 +4746,7 @@ class _SessionStatusBanner extends StatelessWidget {
                         ),
                         if (transitioning) ...[
                           const SizedBox(width: FluttyTheme.spacingSm),
-                          SizedBox.square(
-                            dimension: 10,
-                            child: CircularProgressIndicator.adaptive(
-                              strokeWidth: 1.5,
-                              valueColor: AlwaysStoppedAnimation(statusColor),
-                            ),
-                          ),
+                          CursorBlock(color: statusColor, size: 10),
                         ],
                       ],
                     ),
@@ -4494,22 +4772,124 @@ class _SessionStatusBanner extends StatelessWidget {
   }
 }
 
-class _AcpEmptyConversation extends StatelessWidget {
-  const _AcpEmptyConversation({required this.providerLabel, required this.cwd});
+String _disconnectRecoveryMessage(
+  AcpSessionState session,
+  List<ui.AcpTimelineEntry> entries,
+) {
+  final errorMessage = session.error?.message.trim();
+  if (errorMessage != null && errorMessage.isNotEmpty) {
+    final alreadyShown = entries.any(
+      (entry) =>
+          entry is ui.AcpStatusEntry && entry.message.trim() == errorMessage,
+    );
+    if (!alreadyShown) {
+      return errorMessage;
+    }
+    return 'Session disconnected. Reconnect to resume and check remote work.';
+  }
+  return 'Connection lost. Reconnect to resume and check remote work.';
+}
 
-  final String providerLabel;
-  final String cwd;
+class _DisconnectRecoveryCard extends StatelessWidget {
+  const _DisconnectRecoveryCard({
+    required this.message,
+    required this.onReconnect,
+  });
+
+  final String message;
+  final VoidCallback onReconnect;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final errorInk = legibleColor(
+      scheme.error,
+      background: scheme.surfaceContainerHigh,
+    );
+    return Semantics(
+      container: true,
+      liveRegion: true,
+      label: '$message Reconnect to resume this session.',
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+          border: Border.all(color: errorInk.withValues(alpha: 0.55)),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.error_outline, size: 18, color: errorInk),
+                  const SizedBox(width: FluttyTheme.spacingSm),
+                  Expanded(
+                    child: Text(
+                      message,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurface,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: FluttyTheme.spacingSm),
+              FilledButton.icon(
+                onPressed: onReconnect,
+                icon: const Icon(Icons.refresh, size: 18),
+                label: const Text('Reconnect session'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AcpEmptyConversation extends StatelessWidget {
+  const _AcpEmptyConversation({
+    required this.providerLabel,
+    required this.cwd,
+    required this.embedded,
+  });
+
+  final String providerLabel;
+  final String cwd;
+  final bool embedded;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isMobile =
+        theme.platform == TargetPlatform.iOS ||
+        theme.platform == TargetPlatform.android;
+    final primaryHint = isMobile
+        ? 'Type / for commands · ! to run a shell command · pinch to resize.'
+        : 'Type / for commands · Ctrl/⌘ + Enter to send · pinch to resize.';
+    final navHint = embedded
+        ? 'Switch windows or agents from the bottom bar.'
+        : 'Tap the title to switch sessions.';
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(FluttyTheme.spacingLg),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.terminal, color: scheme.primary, size: 22),
+            CursorBlock(
+              color: legibleColor(
+                scheme.primary,
+                background: theme.scaffoldBackgroundColor,
+                minimumContrast: 3,
+              ),
+              size: 18,
+            ),
             const SizedBox(height: FluttyTheme.spacingMd),
             Text(
               'ready when you are',
@@ -4528,17 +4908,19 @@ class _AcpEmptyConversation extends StatelessWidget {
             ),
             const SizedBox(height: FluttyTheme.spacingSm),
             Text(
-              'Type / for commands · Ctrl/⌘ + Enter to send · pinch to resize.',
+              primaryHint,
               textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.bodySmall
-                  ?.copyWith(color: scheme.onSurfaceVariant),
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
             ),
             const SizedBox(height: FluttyTheme.spacingXs),
             Text(
-              'Tap the title for sessions; windows stay in the top bar.',
+              navHint,
               textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.bodySmall
-                  ?.copyWith(color: scheme.onSurfaceVariant),
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
             ),
           ],
         ),

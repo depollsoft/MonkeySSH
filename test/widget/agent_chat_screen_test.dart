@@ -663,7 +663,7 @@ void main() {
       );
       await pumpSetup(tester);
 
-      expect(find.text('initializing native chat'), findsOneWidget);
+      expect(find.text('starting Copilot CLI'), findsOneWidget);
       await tester.enterText(composerField(), 'start on this');
       await tester.pump();
       await tester.tap(findTooltip('Queue message'));
@@ -1251,10 +1251,12 @@ void main() {
 
     expect(findTooltip('Switch agent session'), findsOneWidget);
     expect(find.textContaining('Type / for commands'), findsOneWidget);
-    expect(find.textContaining('Ctrl/⌘ + Enter'), findsOneWidget);
+    expect(find.textContaining('! to run a shell command'), findsOneWidget);
     expect(find.textContaining('pinch to resize'), findsOneWidget);
-    expect(find.textContaining('title for sessions'), findsOneWidget);
-    expect(find.textContaining('windows stay in the top bar'), findsOneWidget);
+    expect(
+      find.textContaining('Tap the title to switch sessions'),
+      findsOneWidget,
+    );
     expect(find.text('Ask'), findsOneWidget);
     expect(find.text('Permission'), findsNothing);
 
@@ -1669,15 +1671,8 @@ void main() {
       final pill = theme.colorScheme.surfaceContainerHighest;
       expect(
         contrastRatio(Color.alphaBlend(caption.style!.color!, pill), pill),
-        greaterThanOrEqualTo(3),
+        greaterThanOrEqualTo(4.5),
       );
-      if (identical(theme, themes.first)) {
-        // The app's own dark theme keeps the faded caption as designed.
-        expect(
-          caption.style!.color,
-          theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
-        );
-      }
     }
   });
 
@@ -4135,7 +4130,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('ready when you are'), findsOneWidget);
-        expect(find.text('Antigravity · …/project'), findsOneWidget);
+        expect(find.text('Antigravity · …/project'), findsAtLeastNWidgets(1));
         expect(find.byType(AcpMessageThread), findsNothing);
         expect(find.byType(AcpUsageView), findsNothing);
 

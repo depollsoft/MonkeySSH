@@ -139,7 +139,8 @@ void main() {
         find.textContaining('2 edit, 1 read, 1 search, …', findRichText: true),
         findsOneWidget,
       );
-      expect(find.text('+3 -2'), findsOneWidget);
+      expect(find.text('+3'), findsOneWidget);
+      expect(find.text('-2'), findsOneWidget);
     });
 
     testWidgets(

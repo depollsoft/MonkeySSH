@@ -320,14 +320,14 @@ class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
                                             ),
                                           ),
                                           const SizedBox(width: 4),
-                                        ] else if (summary.diffTally
-                                            case final tally?) ...[
-                                          Text(
-                                            tally,
-                                            style: monoStyle.copyWith(
-                                              fontSize: 11,
-                                              color: surfaces.mutedText,
-                                            ),
+                                        ] else if (summary.diffTally !=
+                                            null) ...[
+                                          AcpDiffStatBadge(
+                                            addedLines: summary.totalAdditions,
+                                            removedLines:
+                                                summary.totalDeletions,
+                                            surface: surfaces.header,
+                                            fontSize: 11,
                                           ),
                                           const SizedBox(width: 4),
                                         ],

@@ -1944,14 +1944,24 @@ class _PrimaryActionButton extends StatelessWidget {
         : (queueing || queuesUntilReady ? 'Queue message' : 'Send');
     final backgroundColor = shellMode
         ? scheme.tertiary
-        : (stopping ? scheme.onSurface : scheme.primary);
+        : (stopping ? scheme.surfaceContainerHighest : scheme.primary);
     final foregroundColor = shellMode
         ? scheme.onTertiary
-        : (stopping ? scheme.surface : scheme.onPrimary);
+        : (stopping ? scheme.error : scheme.onPrimary);
     final icon = shellMode
         ? Icons.play_arrow_rounded
-        : (stopping ? Icons.stop_rounded : Icons.arrow_upward_rounded);
-    final iconSize = shellMode ? 21.0 : (stopping ? 17.0 : 20.0);
+        : stopping
+        ? Icons.stop_rounded
+        : (queueing || queuesUntilReady)
+        ? Icons.schedule_send_rounded
+        : Icons.arrow_upward_rounded;
+    final iconSize = shellMode
+        ? 21.0
+        : stopping
+        ? 18.0
+        : (queueing || queuesUntilReady)
+        ? 18.0
+        : 20.0;
     return Semantics(
       button: true,
       enabled: enabled,
