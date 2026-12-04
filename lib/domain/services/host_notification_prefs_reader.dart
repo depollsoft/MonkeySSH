@@ -54,5 +54,5 @@ bool pushKindAllowedByHost(
           (categories.contains('notice') && prefs.shellNotifications),
     _ => prefs.windowAlerts && prefs.shellNotifications,
   },
-  PushEventKind.test => true,
+  PushEventKind.test || PushEventKind.clear => true,
 };

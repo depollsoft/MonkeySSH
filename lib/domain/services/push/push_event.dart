@@ -34,7 +34,10 @@ enum PushEventKind {
   alert,
 
   /// The user asked for a test notification.
-  test;
+  test,
+
+  /// A MonkeyMux window closed; clears its delivered notifications.
+  clear;
 
   /// Parses a wire name, returning null for unknown kinds.
   static PushEventKind? tryParse(Object? value) {
@@ -196,6 +199,7 @@ class PushNavigationTarget {
     this.acpSessionRef,
     this.connectionId,
     this.alertCategories,
+    this.timestamp,
   });
 
   /// The saved host.
@@ -222,6 +226,9 @@ class PushNavigationTarget {
   /// For an `alert`, its categories when the host said; see
   /// [PushEvent.alertCategories].
   final Set<String>? alertCategories;
+
+  /// When the host emitted the event, when known.
+  final DateTime? timestamp;
 
   /// Whether the target names a specific window.
   bool get hasWindow => sessionName != null && windowId != null;

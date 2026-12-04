@@ -18,6 +18,7 @@
 		3B3967161E833CAA004F5970 /* AppFrameworkInfo.plist in Resources */ = {isa = PBXBuildFile; fileRef = 3B3967151E833CAA004F5970 /* AppFrameworkInfo.plist */; };
 		3E2CF8BC78FB07EDD52634C4 /* ConnectionStatusLiveActivityExtension.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = C0B9F2DC4F6E27526B4B2044 /* ConnectionStatusLiveActivityExtension.appex */; };
 		3E51B481ABAA1AF0184BAEB3 /* PushNotificationPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = F36DEBA9E700BD89E5FB9BAE /* PushNotificationPresentation.swift */; };
+		C7A4E912B8D34F50A12C6E7B /* PushNotificationPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = F36DEBA9E700BD89E5FB9BAE /* PushNotificationPresentation.swift */; };
 		3F74579C47C886D108F4B412 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0DFE4476004D01EE8CFFDAE8 /* SceneDelegate.swift */; };
 		47541F856D9653B06245AFD7 /* MainFlutterViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15700CFE3E61759F0242176B /* MainFlutterViewController.swift */; };
 		5A0D5E5A2E8C1A0000A0D5E1 /* AdServices.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5A0D5E592E8C1A0000A0D5E1 /* AdServices.framework */; };
@@ -572,6 +573,7 @@
 				10F236A3A094B53411236F3F /* ConnectionStatusLiveActivityManager.swift in Sources */,
 				FCDBD9620C4F63C25F6191B2 /* SocksBrowserProxyChannel.swift in Sources */,
 				E605969F97F6E0350347CAC8 /* PushNotificationContextKeychain.swift in Sources */,
+				C7A4E912B8D34F50A12C6E7B /* PushNotificationPresentation.swift in Sources */,
 				3F74579C47C886D108F4B412 /* SceneDelegate.swift in Sources */,
 				47541F856D9653B06245AFD7 /* MainFlutterViewController.swift in Sources */,
 			);

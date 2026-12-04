@@ -426,3 +426,106 @@ test("test notifications cannot use up the approval budget", async () => {
   const urgent = await handlePushNotify(post({ ...valid, kind: "permission" }), h.deps);
   assert.equal(urgent.status, 202);
 });
+
+test("clear sends a silent normal-priority data message to Android", async () => {
+  for (const appNotifications of [true, false]) {
+    const androidTicket = sealTicket(keys, {
+      target: { fid },
+      deviceId: "dev_test_device_00001",
+      issuedAt: 1760000000,
+      platform: "android",
+      appNotifications,
+    });
+    const h = harness();
+    const response = await handlePushNotify(
+      post({ ...valid, ticket: androidTicket, kind: "clear" }),
+      h.deps,
+    );
+    assert.equal(response.status, 202);
+    const message = h.sent[0];
+    assert.deepEqual(message.data, {
+      v: "1",
+      p: payload,
+      k: "clear",
+      c: collapse,
+    });
+    assert.equal(message.notification, undefined);
+    assert.equal(message.apns, undefined);
+    assert.equal(message.android?.priority, "normal");
+    assert.equal(message.android?.collapseKey, collapse);
+    assert.equal(message.android?.notification, undefined);
+    assertLogsClean(h.logs);
+  }
+});
+
+test("clear sends a silent background push to iOS", async () => {
+  const h = harness();
+  const response = await handlePushNotify(
+    post({ ...valid, ticket: iosTicket, kind: "clear" }),
+    h.deps,
+  );
+  assert.equal(response.status, 202);
+  const message = h.sent[0];
+  assert.deepEqual(message.data, {
+    v: "1",
+    p: payload,
+    k: "clear",
+    c: collapse,
+  });
+  assert.equal(message.notification, undefined);
+  assert.equal(message.android, undefined);
+  assert.equal(message.apns?.headers?.["apns-priority"], "5");
+  assert.equal(message.apns?.headers?.["apns-push-type"], "background");
+  assert.equal(message.apns?.headers?.["apns-collapse-id"], collapse);
+  assert.equal(message.apns?.payload?.aps.contentAvailable, true);
+  assert.equal(message.apns?.payload?.aps.mutableContent, undefined);
+  assert.equal(message.apns?.payload?.aps.sound, undefined);
+  assertLogsClean(h.logs);
+});
+
+test("clear for a ticket without a platform sends silent Android and APNs fields", async () => {
+  const unknownPlatform = sealTicket(keys, {
+    target: { fid },
+    deviceId: "dev_test_device_00001",
+    issuedAt: 1760000000,
+  });
+  const h = harness();
+  const response = await handlePushNotify(
+    post({ ...valid, ticket: unknownPlatform, kind: "clear" }),
+    h.deps,
+  );
+  assert.equal(response.status, 202);
+  const message = h.sent[0];
+  assert.equal(message.notification, undefined);
+  assert.equal(message.android?.priority, "normal");
+  assert.equal(message.android?.notification, undefined);
+  assert.equal(message.apns?.headers?.["apns-push-type"], "background");
+  assert.equal(message.apns?.payload?.aps.contentAvailable, true);
+});
+
+test("clear notifications have their own rate-limit budget", async () => {
+  const limiter = new TokenBucketLimiter({
+    burst: 5,
+    refillPerHour: 30,
+    now: () => 0,
+  });
+  const h = harness({ limiter });
+  for (let index = 0; index < 5; index++) {
+    assert.equal(
+      (await handlePushNotify(post({ ...valid, kind: "clear" }), h.deps)).status,
+      202,
+    );
+  }
+  assert.equal(
+    (await handlePushNotify(post({ ...valid, kind: "clear" }), h.deps)).status,
+    429,
+  );
+  assert.equal(
+    (await handlePushNotify(post({ ...valid, kind: "permission" }), h.deps)).status,
+    202,
+  );
+  assert.equal(
+    (await handlePushNotify(post({ ...valid, kind: "finished" }), h.deps)).status,
+    202,
+  );
+});

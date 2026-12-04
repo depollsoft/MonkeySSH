@@ -632,6 +632,8 @@ class AcpNotificationPayload {
     required this.providerId,
     required this.bridgeId,
     required this.acpSessionId,
+    this.tmuxSessionName,
+    this.tmuxWindowId,
   });
 
   static const _type = 'acp-notification';
@@ -652,6 +654,13 @@ class AcpNotificationPayload {
   /// Remote ACP session identifier.
   final String acpSessionId;
 
+  /// MonkeyMux session owning the native agent window, when known.
+  final String? tmuxSessionName;
+
+  /// Stable MonkeyMux window ID (such as `@3`) owning the native agent
+  /// bridge, when known.
+  final String? tmuxWindowId;
+
   /// Encodes this payload for the notification plugin.
   String encode() => jsonEncode(<String, Object>{
     'type': _type,
@@ -661,6 +670,8 @@ class AcpNotificationPayload {
     'providerId': providerId,
     'bridgeId': bridgeId,
     'acpSessionId': acpSessionId,
+    'tmuxSessionName': ?tmuxSessionName,
+    'tmuxWindowId': ?tmuxWindowId,
   });
 
   /// Decodes a notification payload, returning `null` for other payload types.
@@ -697,12 +708,24 @@ class AcpNotificationPayload {
           acpSessionId.isEmpty) {
         return null;
       }
+      final rawSessionName = decoded['tmuxSessionName'];
+      final tmuxSessionName =
+          rawSessionName is String && rawSessionName.trim().isNotEmpty
+          ? rawSessionName
+          : null;
+      final rawWindowId = decoded['tmuxWindowId'];
+      final tmuxWindowId =
+          rawWindowId is String && isValidTmuxWindowId(rawWindowId)
+          ? rawWindowId
+          : null;
       return AcpNotificationPayload(
         kind: kind,
         hostId: hostId,
         providerId: providerId,
         bridgeId: bridgeId,
         acpSessionId: acpSessionId,
+        tmuxSessionName: tmuxSessionName,
+        tmuxWindowId: tmuxWindowId,
       );
     } on FormatException {
       return null;
@@ -717,11 +740,20 @@ class AcpNotificationPayload {
           hostId == other.hostId &&
           providerId == other.providerId &&
           bridgeId == other.bridgeId &&
-          acpSessionId == other.acpSessionId;
+          acpSessionId == other.acpSessionId &&
+          tmuxSessionName == other.tmuxSessionName &&
+          tmuxWindowId == other.tmuxWindowId;
 
   @override
-  int get hashCode =>
-      Object.hash(kind, hostId, providerId, bridgeId, acpSessionId);
+  int get hashCode => Object.hash(
+    kind,
+    hostId,
+    providerId,
+    bridgeId,
+    acpSessionId,
+    tmuxSessionName,
+    tmuxWindowId,
+  );
 }
 
 /// Route path for the full-screen ACP agent chat.

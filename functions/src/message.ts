@@ -12,6 +12,7 @@ export const pushKinds = [
   "finished",
   "alert",
   "test",
+  "clear",
 ] as const;
 
 /** A coarse event kind. */
@@ -23,11 +24,13 @@ export function isUrgentKind(kind: PushKind): boolean {
 }
 
 /**
- * Rate-limit budget for a kind. Tests have their own, so "Send test" can
- * never hold back an approval request.
+ * Rate-limit budget for a kind. Tests and window-close clears have their own,
+ * so "Send test" and closing windows can never hold back approval requests or
+ * routine alerts.
  */
-export function budgetFor(kind: PushKind): "urgent" | "routine" | "test" {
+export function budgetFor(kind: PushKind): "urgent" | "routine" | "test" | "clear" {
   if (kind === "test") return "test";
+  if (kind === "clear") return "clear";
   return isUrgentKind(kind) ? "urgent" : "routine";
 }
 
@@ -44,7 +47,7 @@ interface KindPresentation {
   readonly urgent: boolean;
 }
 
-const presentations: Record<PushKind, KindPresentation> = {
+const presentations: Record<Exclude<PushKind, "clear">, KindPresentation> = {
   permission: {
     title: "Approval needed",
     body: "An agent is waiting for your approval.",
@@ -113,6 +116,41 @@ export interface FcmMessageInput {
  * notification service extension rewrites.
  */
 export function buildFcmMessage(input: FcmMessageInput): TargetedMessage {
+  if (input.kind === "clear") {
+    // Silent dismissal for a closed window: never includes a visible
+    // notification block, so older app builds that do not recognize `clear`
+    // ignore it without showing an alert.
+    return {
+      ...input.target,
+      data: { v: "1", p: input.payload, k: input.kind, c: input.collapse },
+      ...(input.platform !== "ios"
+        ? {
+            android: {
+              priority: "normal" as const,
+              collapseKey: input.collapse,
+              ttl: timeToLiveSeconds * 1000,
+            },
+          }
+        : {}),
+      ...(input.platform !== "android"
+        ? {
+            apns: {
+              headers: {
+                "apns-priority": "5",
+                "apns-push-type": "background",
+                "apns-collapse-id": input.collapse,
+                "apns-expiration": String(input.nowSeconds + timeToLiveSeconds),
+              },
+              payload: {
+                aps: {
+                  contentAvailable: true,
+                },
+              },
+            },
+          }
+        : {}),
+    };
+  }
   const presentation = presentations[input.kind];
   if (input.platform === "android" && input.appNotifications === true) {
     return {

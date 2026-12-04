@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/push/push_background_message.dart';
@@ -471,5 +472,180 @@ void registerDomainServicesPushPushBackgroundMessageTests() {
         isNull,
       );
     });
+
+    test(
+      'a clear push never posts a notification and clears matching active ones',
+      () async {
+        const bridge = '0123456789abcdef0123456789abcdef';
+        final clearPayload = await seal({
+          'v': 1,
+          'hostRef': 'ref-build-box',
+          'window': '@3',
+          'sessionId': 'MonkeySSH',
+          'bridgeId': bridge,
+          'kind': 'clear',
+          'ts': 1760000100,
+        });
+        final encodedContext = PushNotificationContext(
+          seed: device.seed,
+          hosts: const {'ref-build-box': 'build-box'},
+          hostIds: const {'ref-build-box': 4},
+        ).encode();
+
+        final posts = <PushNotificationPost>[];
+        final clears = <PushNotificationClearRequest>[];
+        await showPushNotificationFromData(
+          {'v': '1', 'p': clearPayload, 'k': 'clear', 'c': 'collapse-clear'},
+          store: _MemoryContextStore(encodedContext),
+          post: (post) async => posts.add(post),
+          clear: (request) async => clears.add(request),
+        );
+        expect(posts, isEmpty);
+        final request = clears.single;
+        expect(request.hostRef, 'ref-build-box');
+        expect(request.sessionName, 'MonkeySSH');
+        expect(request.windowId, '@3');
+        expect(request.bridgeId, bridge);
+        expect(request.hostId, 4);
+        expect(request.timestamp.millisecondsSinceEpoch, 1760000100 * 1000);
+
+        // An unreadable clear push never posts a generic alert either.
+        await showPushNotificationFromData(
+          {'v': '1', 'p': clearPayload, 'k': 'clear', 'c': 'collapse-clear'},
+          store: _MemoryContextStore(),
+          post: (post) async => posts.add(post),
+          clear: (request) async => clears.add(request),
+        );
+        expect(posts, isEmpty);
+        expect(clears, hasLength(1));
+
+        // Verify active notification matching: pushes at/before clear ts and
+        // local notifications for the window/bridge match; newer pushes, other
+        // windows/sessions/hosts, and tests stay.
+        final matchingPush = await seal({
+          'v': 1,
+          'hostRef': 'ref-build-box',
+          'window': '@3',
+          'sessionId': 'MonkeySSH',
+          'kind': 'permission',
+          'ts': 1760000090,
+        });
+        final newerPush = await seal({
+          'v': 1,
+          'hostRef': 'ref-build-box',
+          'window': '@3',
+          'sessionId': 'MonkeySSH',
+          'kind': 'finished',
+          'ts': 1760000101,
+        });
+        final otherWindowPush = await seal({
+          'v': 1,
+          'hostRef': 'ref-build-box',
+          'window': '@2',
+          'sessionId': 'MonkeySSH',
+          'kind': 'finished',
+          'ts': 1760000095,
+        });
+        final testPush = await seal({
+          'v': 1,
+          'hostRef': 'ref-build-box',
+          'window': '@3',
+          'sessionId': 'MonkeySSH',
+          'kind': 'test',
+          'ts': 1760000095,
+        });
+
+        final active = <ActiveNotification>[
+          ActiveNotification(id: 1, payload: pushTapPayload(matchingPush)),
+          ActiveNotification(id: 2, payload: pushTapPayload(newerPush)),
+          ActiveNotification(id: 3, payload: pushTapPayload(otherWindowPush)),
+          ActiveNotification(id: 4, payload: pushTapPayload(testPush)),
+          ActiveNotification(
+            id: 5,
+            payload: const TmuxAlertNotificationPayload(
+              hostId: 4,
+              connectionId: 1,
+              tmuxSessionName: 'MonkeySSH',
+              windowIndex: 2,
+              windowId: '@3',
+            ).encode(),
+          ),
+          ActiveNotification(
+            id: 6,
+            payload: const TerminalNotificationPayload(
+              hostId: 4,
+              connectionId: 1,
+              tmuxSessionName: 'MonkeySSH',
+              tmuxWindowIndex: 2,
+              tmuxWindowId: '@3',
+            ).encode(),
+          ),
+          ActiveNotification(
+            id: 7,
+            payload: const AcpNotificationPayload(
+              kind: AcpNotificationKind.completion,
+              hostId: 4,
+              providerId: 'claude',
+              bridgeId: bridge,
+              acpSessionId: 'chat-1',
+            ).encode(),
+          ),
+          ActiveNotification(
+            id: 8,
+            payload: const AcpNotificationPayload(
+              kind: AcpNotificationKind.completion,
+              hostId: 4,
+              providerId: 'claude',
+              bridgeId: 'fedcba9876543210fedcba9876543210',
+              acpSessionId: 'chat-2',
+            ).encode(),
+          ),
+        ];
+
+        final matched = await matchingActiveNotificationsForClear(
+          active,
+          request,
+        );
+        expect([for (final item in matched) item.id], [1, 5, 6, 7]);
+
+        // An ACP local notification carrying session/window identity also
+        // matches when the clear payload omits bridgeId.
+        final acpWithWindow = ActiveNotification(
+          id: 9,
+          payload: const AcpNotificationPayload(
+            kind: AcpNotificationKind.completion,
+            hostId: 4,
+            providerId: 'claude',
+            bridgeId: 'fedcba9876543210fedcba9876543210',
+            acpSessionId: 'chat-3',
+            tmuxSessionName: 'MonkeySSH',
+            tmuxWindowId: '@3',
+          ).encode(),
+        );
+        final clearWithoutBridge = PushNotificationClearRequest(
+          hostRef: request.hostRef,
+          sessionName: request.sessionName,
+          windowId: request.windowId,
+          timestamp: request.timestamp,
+          seed: request.seed,
+          hostId: request.hostId,
+        );
+        final matchedByWindow = await matchingActiveNotificationsForClear([
+          acpWithWindow,
+        ], clearWithoutBridge);
+        expect([for (final item in matchedByWindow) item.id], [9]);
+
+        // Revalidation skips an (id, tag) slot replaced by a newer payload.
+        final current = <ActiveNotification>[
+          ActiveNotification(id: 1, payload: pushTapPayload(newerPush)),
+          active[4],
+        ];
+        final confirmed = confirmedActiveNotificationsForClear(
+          matched,
+          current,
+        );
+        expect([for (final item in confirmed) item.id], [5]);
+      },
+    );
   });
 }
