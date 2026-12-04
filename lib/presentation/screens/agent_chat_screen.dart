@@ -1543,10 +1543,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         .firstOrNull
         ?.config
         .hostname;
-    final locationLine = [
-      if (hostLabel != null && hostLabel.trim().isNotEmpty) hostLabel.trim(),
+    final trimmedHost = hostLabel?.trim();
+    final hasHost = trimmedHost != null && trimmedHost.isNotEmpty;
+    final parentLocationLine = [
+      if (hasHost) trimmedHost,
       acpCwdSummary(session.cwd),
     ].join(' · ');
+    final foreignLocationLine = hasHost ? trimmedHost : null;
     return [
       for (final pending in session.pendingPermissions)
         acpToolPromptFromSession(
@@ -1566,7 +1569,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           reason: pending.sessionId == _resumingSessionId
               ? null
               : toolCalls[pending.toolCallId]?.reason,
-          locationLine: locationLine,
+          // Only attach this session's cwd when the request actually belongs
+          // to this session; subagents and loading replacements may execute
+          // in a different directory.
+          locationLine: pending.sessionId == session.key.acpSessionId
+              ? parentLocationLine
+              : foreignLocationLine,
         ),
       for (final write in session.pendingWrites)
         AcpWritePermissionPrompt(
