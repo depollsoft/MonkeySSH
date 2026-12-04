@@ -149,33 +149,37 @@ class _AcpSlashCommandPickerState extends State<AcpSlashCommandPicker> {
         elevation: isDark ? 0 : 4,
         borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
         clipBehavior: Clip.antiAlias,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 240),
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-              border: Border.all(color: scheme.outline),
-            ),
-            child: ListView.builder(
-              controller: _scrollController,
-              shrinkWrap: true,
-              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
-              padding: const EdgeInsets.symmetric(
-                vertical: FluttyTheme.spacingXs,
+        child: Listener(
+          behavior: HitTestBehavior.opaque,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 240),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+                border: Border.all(color: scheme.outline),
               ),
-              itemCount: widget.commands.length,
-              itemBuilder: (context, index) {
-                final command = widget.commands[index];
-                final highlighted = index == widget.highlightedIndex;
-                final rowKey = _rowKeys.putIfAbsent(index, GlobalKey.new);
-                return _SlashCommandRow(
-                  key: rowKey,
-                  command: command,
-                  highlighted: highlighted,
-                  onTap: () => widget.onSelected(command),
-                  onHover: () => widget.onHighlightChanged?.call(index),
-                );
-              },
+              child: ListView.builder(
+                controller: _scrollController,
+                shrinkWrap: true,
+                keyboardDismissBehavior:
+                    ScrollViewKeyboardDismissBehavior.manual,
+                padding: const EdgeInsets.symmetric(
+                  vertical: FluttyTheme.spacingXs,
+                ),
+                itemCount: widget.commands.length,
+                itemBuilder: (context, index) {
+                  final command = widget.commands[index];
+                  final highlighted = index == widget.highlightedIndex;
+                  final rowKey = _rowKeys.putIfAbsent(index, GlobalKey.new);
+                  return _SlashCommandRow(
+                    key: rowKey,
+                    command: command,
+                    highlighted: highlighted,
+                    onTap: () => widget.onSelected(command),
+                    onHover: () => widget.onHighlightChanged?.call(index),
+                  );
+                },
+              ),
             ),
           ),
         ),

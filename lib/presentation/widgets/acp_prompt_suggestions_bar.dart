@@ -188,9 +188,13 @@ class AcpPromptSuggestionsBar extends StatelessWidget {
         }
       }
 
+      final theme = Theme.of(context);
+      final chipBackground =
+          theme.chipTheme.backgroundColor ??
+          theme.colorScheme.surfaceContainerHigh;
       return Padding(
         key: const ValueKey('acp-prompt-suggestions'),
-        padding: const EdgeInsets.only(bottom: FluttyTheme.spacingXs),
+        padding: const EdgeInsets.symmetric(vertical: FluttyTheme.spacingXs),
         child: LayoutBuilder(
           builder: (context, constraints) {
             // One suggestion may use the whole row; several share it, and
@@ -220,6 +224,7 @@ class AcpPromptSuggestionsBar extends StatelessWidget {
                           // action, so expose the same selection here.
                           onTap: () => select(offered[i]),
                           child: ActionChip(
+                            backgroundColor: chipBackground,
                             label: Text(
                               offered[i].text.replaceAll(RegExp(r'\s+'), ' '),
                               maxLines: 1,

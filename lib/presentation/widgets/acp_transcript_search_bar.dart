@@ -22,15 +22,19 @@ class AcpTranscriptSearchBar extends StatefulWidget {
   const AcpTranscriptSearchBar({
     required this.controller,
     this.gutter = 0,
+    this.bottomPadding = 0,
     super.key,
   });
 
   /// The search state to display and drive.
   final AcpTranscriptSearchController controller;
 
-  /// Extra side padding that lines the bar's contents up with a wide chat's
-  /// centred reading column while the bar itself spans the pane.
+  /// Extra side padding that lines the bar up with a wide chat's centred
+  /// reading column.
   final double gutter;
+
+  /// Space left beneath the floating bar when nothing sits below it.
+  final double bottomPadding;
 
   @override
   State<AcpTranscriptSearchBar> createState() => _AcpTranscriptSearchBarState();
@@ -156,125 +160,141 @@ class _AcpTranscriptSearchBarState extends State<AcpTranscriptSearchBar> {
                 capped: result.capped,
               )
             : ('', false);
-        return Material(
-          key: const ValueKey('acp-transcript-search-bar'),
-          color: scheme.surfaceContainerHigh,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              border: Border(top: BorderSide(color: scheme.outlineVariant)),
+        final isDark = theme.brightness == Brightness.dark;
+        return Padding(
+          padding: EdgeInsets.fromLTRB(
+            FluttyTheme.spacingMd + widget.gutter,
+            6,
+            FluttyTheme.spacingMd + widget.gutter,
+            widget.bottomPadding,
+          ),
+          child: Material(
+            key: const ValueKey('acp-transcript-search-bar'),
+            color: scheme.surfaceContainerHigh,
+            elevation: isDark ? 4 : 2,
+            shadowColor: Colors.black.withValues(alpha: isDark ? 0.40 : 0.14),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+              side: BorderSide(color: scheme.outlineVariant),
             ),
-            child: Padding(
-              padding: EdgeInsets.fromLTRB(
-                FluttyTheme.spacingSm + widget.gutter,
-                FluttyTheme.spacingXs,
-                FluttyTheme.spacingXs + widget.gutter,
-                FluttyTheme.spacingXs,
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  // Held at its height while typing pauses, so the bar does
-                  // not grow and shrink by a line with every keystroke.
-                  if (hasQuery)
-                    _MatchContext(
-                      match: _search.isSettled ? _search.activeMatch : null,
-                      empty: count == 0,
-                      pending: !_search.isSettled,
-                    ),
-                  Row(
-                    children: [
-                      Expanded(
-                        // A name of its own, rather than one borrowed from
-                        // the hint, which goes once the field has text.
-                        child: Semantics(
-                          label: 'Search chat',
-                          child: TextField(
-                            key: const ValueKey('acp-transcript-search-field'),
-                            controller: _text,
-                            focusNode: _focus,
-                            onChanged: _search.setQuery,
-                            onSubmitted: (_) => _submit(),
-                            // Keep the keyboard up so the next press steps on.
-                            onEditingComplete: () {},
-                            textInputAction: TextInputAction.search,
-                            style: theme.textTheme.bodyMedium?.copyWith(
-                              color: scheme.onSurface,
-                            ),
-                            decoration: InputDecoration(
-                              hintText: 'Search chat',
-                              isDense: true,
-                              filled: false,
-                              border: InputBorder.none,
-                              enabledBorder: InputBorder.none,
-                              focusedBorder: InputBorder.none,
-                              prefixIcon: Icon(
-                                Icons.search,
-                                size: 18,
-                                color: scheme.onSurfaceVariant,
-                              ),
-                              prefixIconConstraints: const BoxConstraints(
-                                minWidth: 32,
-                                minHeight: 44,
-                              ),
-                              contentPadding: const EdgeInsets.symmetric(
-                                vertical: 12,
-                              ),
-                            ),
-                          ),
-                        ),
+            clipBehavior: Clip.antiAlias,
+            child: Listener(
+              behavior: HitTestBehavior.opaque,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  FluttyTheme.spacingSm,
+                  FluttyTheme.spacingXs,
+                  FluttyTheme.spacingXs,
+                  FluttyTheme.spacingXs,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // Held at its height while typing pauses, so the bar does
+                    // not grow and shrink by a line with every keystroke.
+                    if (hasQuery)
+                      _MatchContext(
+                        match: _search.isSettled ? _search.activeMatch : null,
+                        empty: count == 0,
+                        pending: !_search.isSettled,
                       ),
-                      if (hasQuery)
-                        Semantics(
-                          key: const ValueKey(
-                            'acp-transcript-search-count-semantics',
-                          ),
-                          container: true,
-                          liveRegion: countLive,
-                          label: countLabel,
-                          child: ExcludeSemantics(
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: FluttyTheme.spacingXs,
+                    Row(
+                      children: [
+                        Expanded(
+                          // A name of its own, rather than one borrowed from
+                          // the hint, which goes once the field has text.
+                          child: Semantics(
+                            label: 'Search chat',
+                            child: TextField(
+                              key: const ValueKey(
+                                'acp-transcript-search-field',
                               ),
-                              child: Text(
-                                count == 0
-                                    ? '0/0'
-                                    : '${(active ?? 0) + 1}/$count'
-                                          '${result.capped ? '+' : ''}',
-                                key: const ValueKey(
-                                  'acp-transcript-search-count',
+                              controller: _text,
+                              focusNode: _focus,
+                              onChanged: _search.setQuery,
+                              onSubmitted: (_) => _submit(),
+                              // Keep the keyboard up so the next press steps on.
+                              onEditingComplete: () {},
+                              textInputAction: TextInputAction.search,
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                color: scheme.onSurface,
+                              ),
+                              decoration: InputDecoration(
+                                hintText: 'Search chat',
+                                isDense: true,
+                                filled: false,
+                                border: InputBorder.none,
+                                enabledBorder: InputBorder.none,
+                                focusedBorder: InputBorder.none,
+                                prefixIcon: Icon(
+                                  Icons.search,
+                                  size: 18,
+                                  color: scheme.onSurfaceVariant,
                                 ),
-                                style: AcpChatTypography.monoStyleOf(context)
-                                    .copyWith(
-                                      fontSize: 12,
-                                      color: scheme.onSurfaceVariant,
-                                    ),
+                                prefixIconConstraints: const BoxConstraints(
+                                  minWidth: 32,
+                                  minHeight: 44,
+                                ),
+                                contentPadding: const EdgeInsets.symmetric(
+                                  vertical: 12,
+                                ),
                               ),
                             ),
                           ),
                         ),
-                      _BarButton(
-                        key: const ValueKey('acp-transcript-search-older'),
-                        tooltip: 'Older match',
-                        icon: Icons.keyboard_arrow_up_rounded,
-                        onPressed: canStep ? _search.previous : null,
-                      ),
-                      _BarButton(
-                        key: const ValueKey('acp-transcript-search-newer'),
-                        tooltip: 'Newer match',
-                        icon: Icons.keyboard_arrow_down_rounded,
-                        onPressed: canStep ? _search.next : null,
-                      ),
-                      _BarButton(
-                        key: const ValueKey('acp-transcript-search-close'),
-                        tooltip: 'Close search',
-                        icon: Icons.close,
-                        onPressed: _search.close,
-                      ),
-                    ],
-                  ),
-                ],
+                        if (hasQuery)
+                          Semantics(
+                            key: const ValueKey(
+                              'acp-transcript-search-count-semantics',
+                            ),
+                            container: true,
+                            liveRegion: countLive,
+                            label: countLabel,
+                            child: ExcludeSemantics(
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: FluttyTheme.spacingXs,
+                                ),
+                                child: Text(
+                                  count == 0
+                                      ? '0/0'
+                                      : '${(active ?? 0) + 1}/$count'
+                                            '${result.capped ? '+' : ''}',
+                                  key: const ValueKey(
+                                    'acp-transcript-search-count',
+                                  ),
+                                  style: AcpChatTypography.monoStyleOf(context)
+                                      .copyWith(
+                                        fontSize: 12,
+                                        color: scheme.onSurfaceVariant,
+                                      ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        _BarButton(
+                          key: const ValueKey('acp-transcript-search-older'),
+                          tooltip: 'Older match',
+                          icon: Icons.keyboard_arrow_up_rounded,
+                          onPressed: canStep ? _search.previous : null,
+                        ),
+                        _BarButton(
+                          key: const ValueKey('acp-transcript-search-newer'),
+                          tooltip: 'Newer match',
+                          icon: Icons.keyboard_arrow_down_rounded,
+                          onPressed: canStep ? _search.next : null,
+                        ),
+                        _BarButton(
+                          key: const ValueKey('acp-transcript-search-close'),
+                          tooltip: 'Close search',
+                          icon: Icons.close,
+                          onPressed: _search.close,
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             ),
           ),

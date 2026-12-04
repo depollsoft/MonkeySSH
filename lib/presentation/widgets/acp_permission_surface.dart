@@ -292,24 +292,27 @@ class _PermissionCardState extends State<_PermissionCard> {
       container: true,
       liveRegion: true,
       label: prompt.semanticsLabel,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: scheme.surfaceContainerHigh,
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-          border: Border.all(color: scheme.outlineVariant),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: switch (prompt) {
-            AcpToolPermissionPrompt() => _buildTool(
-              context,
-              prompt as AcpToolPermissionPrompt,
-            ),
-            AcpWritePermissionPrompt() => _buildWrite(
-              context,
-              prompt as AcpWritePermissionPrompt,
-            ),
-          },
+      child: Listener(
+        behavior: HitTestBehavior.opaque,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: scheme.surfaceContainerHigh,
+            borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+            border: Border.all(color: scheme.outlineVariant),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: switch (prompt) {
+              AcpToolPermissionPrompt() => _buildTool(
+                context,
+                prompt as AcpToolPermissionPrompt,
+              ),
+              AcpWritePermissionPrompt() => _buildWrite(
+                context,
+                prompt as AcpWritePermissionPrompt,
+              ),
+            },
+          ),
         ),
       ),
     );

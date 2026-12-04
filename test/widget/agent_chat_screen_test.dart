@@ -4511,4 +4511,265 @@ void main() {
     expect(find.text('second queued'), findsNothing);
     expect(find.text('first queued updated'), findsOneWidget);
   });
+
+  group('floating composer and expanders over transcript', () {
+    AcpSessionState longSessionWithActivity() =>
+        fakeAcpSession(
+          timeline: AcpTimeline(
+            entries: [
+              for (var i = 0; i < 30; i++)
+                AcpMessageEntry(
+                  order: i,
+                  role: i.isEven ? AcpMessageRole.user : AcpMessageRole.agent,
+                  messageId: 'float-$i',
+                  content: [
+                    AcpTextContent('Floating transcript entry $i ' * 3),
+                  ],
+                ),
+            ],
+          ),
+        ).copyWith(
+          childStates: const {
+            'scout': (
+              status: 'running',
+              title: 'Background review',
+              description: 'Explore',
+              canCancel: true,
+              stopping: false,
+            ),
+          },
+        );
+
+    for (final embedded in [true, false]) {
+      final mode = embedded ? 'embedded native window' : 'standalone screen';
+
+      testWidgets(
+        '$mode scrolls transcript behind floating expander and composer while '
+        'clearing them at the bottom',
+        (tester) async {
+          const size = Size(390, 800);
+          const bottomSafeArea = 34.0;
+          tester.view
+            ..physicalSize = size
+            ..devicePixelRatio = 1;
+          final manager = FakeAcpSessionManager(
+            sessions: [longSessionWithActivity()],
+          );
+          addTearDown(() {
+            tester.view
+              ..resetPhysicalSize()
+              ..resetDevicePixelRatio();
+            manager.dispose();
+          });
+
+          await tester.pumpWidget(
+            _wrap(
+              manager,
+              embedded: embedded,
+              mediaPadding: const EdgeInsets.only(bottom: bottomSafeArea),
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.pump();
+
+          final scrollViewRect = tester.getRect(find.byType(CustomScrollView));
+          final activityRect = tester.getRect(
+            find.byType(AcpOngoingActivityBar),
+          );
+          final composerRect = tester.getRect(find.byType(AcpComposer));
+
+          // The scroll viewport runs all the way to the bottom behind the
+          // floating activity expander, composer, and safe area.
+          expect(scrollViewRect.bottom, closeTo(size.height, 0.5));
+          expect(scrollViewRect.bottom, greaterThan(activityRect.top));
+          expect(
+            scrollViewRect.bottom,
+            greaterThanOrEqualTo(composerRect.bottom),
+          );
+          if (!embedded) {
+            expect(
+              composerRect.bottom,
+              closeTo(size.height - bottomSafeArea, 0.5),
+            );
+          }
+
+          // At the bottom of the thread, the newest entry sits clear above the
+          // floating activity expander and composer.
+          final newest = find
+              .textContaining(
+                'Floating transcript entry 29',
+                findRichText: true,
+              )
+              .last;
+          expect(
+            tester.getRect(newest).bottom,
+            lessThanOrEqualTo(activityRect.top),
+          );
+
+          // Scrolling up moves newer entries down behind the floating controls
+          // and keeps Jump to latest clear above the activity expander.
+          await tester.drag(
+            find.byType(CustomScrollView),
+            const Offset(0, 120),
+          );
+          await tester.pumpAndSettle();
+
+          expect(tester.getRect(newest).bottom, greaterThan(activityRect.top));
+          final jumpRect = tester.getRect(findTooltip('Jump to latest'));
+          expect(jumpRect.bottom, lessThanOrEqualTo(activityRect.top));
+        },
+      );
+    }
+
+    testWidgets(
+      'expanding and collapsing the activity bar keeps the newest line anchored',
+      (tester) async {
+        final manager = FakeAcpSessionManager(
+          sessions: [longSessionWithActivity()],
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(_wrap(manager, embedded: true));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump();
+
+        final scrollable = find.descendant(
+          of: find.byType(AcpMessageThread),
+          matching: find.byType(Scrollable),
+        );
+        final position = tester
+            .state<ScrollableState>(scrollable.first)
+            .position;
+        final panel = find.byType(AcpOngoingActivityBar);
+        final newest = find
+            .textContaining('Floating transcript entry 29', findRichText: true)
+            .last;
+
+        // While following tail, expanding keeps the newest entry clear above
+        // the expanded bar in the same frame.
+        final collapsedHeight = tester.getSize(panel).height;
+        await tester.tap(find.textContaining('1 subagent'));
+        await tester.pump();
+        expect(tester.getSize(panel).height, greaterThan(collapsedHeight));
+        expect(
+          tester.getRect(newest).bottom,
+          lessThanOrEqualTo(tester.getRect(panel).top),
+        );
+
+        // Collapse again and scroll up off the tail.
+        await tester.tap(find.textContaining('1 subagent'));
+        await tester.pumpAndSettle();
+        await tester.drag(find.byType(CustomScrollView), const Offset(0, 140));
+        await tester.pumpAndSettle();
+        final fromEnd = position.maxScrollExtent - position.pixels;
+        expect(fromEnd, greaterThan(50));
+
+        // Expanding and collapsing while scrolled up preserves distance from
+        // the unobscured bottom edge.
+        await tester.tap(find.textContaining('1 subagent'));
+        await tester.pump();
+        expect(position.maxScrollExtent - position.pixels, closeTo(fromEnd, 1));
+        await tester.tap(find.textContaining('1 subagent'));
+        await tester.pump();
+        expect(position.maxScrollExtent - position.pixels, closeTo(fromEnd, 1));
+      },
+    );
+
+    testWidgets(
+      'transparent gutters pass scrolls to the transcript while the opaque '
+      'composer surface blocks taps from reaching hidden rows',
+      (tester) async {
+        const size = Size(1200, 800);
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await tester.binding.setSurfaceSize(size);
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              timeline: AcpTimeline(
+                entries: [
+                  for (var i = 0; i < 25; i++) ...[
+                    AcpMessageEntry(
+                      order: i * 2,
+                      role: AcpMessageRole.user,
+                      messageId: 'hit-u-$i',
+                      content: [AcpTextContent('Question $i')],
+                    ),
+                    AcpToolCallEntry(
+                      toolCallId: 'tool-$i',
+                      order: i * 2 + 1,
+                      title: 'Tool action $i',
+                      status: AcpToolStatus.completed,
+                      content: [
+                        AcpToolContentBlock(
+                          content: AcpTextContent('Hidden tool output $i'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(
+          _wrap(manager, size: size, embedded: true, preferredFontSize: 8),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump();
+
+        final scrollable = find.descendant(
+          of: find.byType(AcpMessageThread),
+          matching: find.byType(Scrollable),
+        );
+        final position = tester
+            .state<ScrollableState>(scrollable.first)
+            .position;
+        final composerSurface = tester.getRect(
+          find.byKey(const ValueKey('acp-composer-surface')),
+        );
+        // Wide layout has a generous transparent gutter to the left of the
+        // floating composer.
+        expect(composerSurface.left, greaterThan(40));
+
+        // Dragging vertically in the transparent gutter beside the composer
+        // scrolls the transcript behind it.
+        final beforeDrag = position.pixels;
+        expect(beforeDrag, greaterThan(100));
+        await tester.dragFrom(
+          Offset(composerSurface.left / 2, composerSurface.center.dy),
+          const Offset(0, 120),
+        );
+        await tester.pumpAndSettle();
+        expect(position.pixels, lessThan(beforeDrag - 20));
+
+        // Scroll so a collapsed tool card sits directly behind the composer
+        // surface, then tap empty space inside the composer surface and verify
+        // the hidden tool card does not expand.
+        final hiddenTool = find.text('Tool action 24').last;
+        final hiddenRect = tester.getRect(hiddenTool);
+        position.jumpTo(
+          (position.pixels + (hiddenRect.center.dy - composerSurface.center.dy))
+              .clamp(position.minScrollExtent, position.maxScrollExtent),
+        );
+        await tester.pump();
+        final alignedToolRect = tester.getRect(hiddenTool);
+        expect(alignedToolRect.center.dy, greaterThan(composerSurface.top));
+        expect(alignedToolRect.center.dy, lessThan(composerSurface.bottom));
+        expect(find.text('Hidden tool output 24'), findsNothing);
+        // Tap inside the composer's bottom-center toolbar dead space right over
+        // the hidden tool card (bottom of surface avoids focusing the TextField
+        // at the top while still overlapping the tool card).
+        await tester.tapAt(
+          Offset(composerSurface.center.dx, alignedToolRect.center.dy),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Hidden tool output 24'), findsNothing);
+      },
+    );
+  });
 }

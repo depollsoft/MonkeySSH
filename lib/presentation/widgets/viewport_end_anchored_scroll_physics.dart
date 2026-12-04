@@ -20,6 +20,7 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
     super.parent,
     this.anchorsEnd,
     this.onStartDisplaced,
+    this.takeBottomInsetDelta,
   });
 
   /// Whether to anchor the end of the viewport now. Null always anchors it.
@@ -34,12 +35,19 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
   /// content's end. It is called during layout.
   final VoidCallback? onStartDisplaced;
 
+  /// Returns and consumes the change in bottom overlay inset since the
+  /// previous layout (`newInset - oldInset`), so a floating bottom dock
+  /// growing or shrinking anchors the unobscured bottom edge just like a
+  /// viewport resize.
+  final double Function()? takeBottomInsetDelta;
+
   @override
   ViewportEndAnchoredScrollPhysics applyTo(ScrollPhysics? ancestor) =>
       ViewportEndAnchoredScrollPhysics(
         parent: buildParent(ancestor),
         anchorsEnd: anchorsEnd,
         onStartDisplaced: onStartDisplaced,
+        takeBottomInsetDelta: takeBottomInsetDelta,
       );
 
   @override
@@ -60,12 +68,16 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
         newPosition.maxScrollExtent,
       );
     }
-    final lost = oldPosition.viewportDimension - newPosition.viewportDimension;
+    final viewportLost =
+        oldPosition.viewportDimension - newPosition.viewportDimension;
+    final insetDelta = takeBottomInsetDelta?.call() ?? 0.0;
+    final lost = viewportLost + insetDelta;
     // A drag, fling or animation in progress owns the offset: a drag
     // reports no velocity, and may have pulled the offset past an edge.
     if (isScrolling ||
         velocity != 0 ||
-        lost.abs() <= precisionErrorTolerance ||
+        (viewportLost.abs() <= precisionErrorTolerance &&
+            insetDelta.abs() <= precisionErrorTolerance) ||
         oldPosition.outOfRange ||
         oldPosition.axis != newPosition.axis) {
       return super.adjustPositionForNewDimensions(
@@ -75,11 +87,20 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
         velocity: velocity,
       );
     }
+    if (lost.abs() <= precisionErrorTolerance) {
+      _resolvedFor[oldPosition] = true;
+      return super.adjustPositionForNewDimensions(
+        oldPosition: oldPosition,
+        newPosition: newPosition,
+        isScrolling: isScrolling,
+        velocity: velocity,
+      );
+    }
     if (!(anchorsEnd?.call() ?? true)) {
+      _resolvedFor[oldPosition] = true;
       if (lost < 0 &&
           newPosition.pixels >
               newPosition.maxScrollExtent + precisionErrorTolerance) {
-        _resolvedFor[oldPosition] = true;
         onStartDisplaced?.call();
       }
       return super.adjustPositionForNewDimensions(

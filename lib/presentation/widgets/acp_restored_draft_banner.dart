@@ -88,79 +88,87 @@ class AcpRestoredDraftBanner extends StatelessWidget {
     return Semantics(
       container: true,
       liveRegion: true,
-      child: Container(
-        width: double.infinity,
-        // Hairline only, no fill: the note annotates the draft below and
-        // stays quieter than the composer it describes.
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-          border: Border.all(color: scheme.outlineVariant),
-        ),
-        padding: const EdgeInsetsDirectional.only(
-          start: FluttyTheme.spacingMd,
-          top: FluttyTheme.spacingXs,
-          bottom: FluttyTheme.spacingXs,
-        ),
-        child: Row(
-          children: [
-            ExcludeSemantics(
-              child: Icon(
-                Icons.edit_note_rounded,
-                size: 20,
-                color: scheme.onSurfaceVariant,
-              ),
-            ),
-            const SizedBox(width: FluttyTheme.spacingSm),
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  vertical: FluttyTheme.spacingXs,
+      child: Listener(
+        behavior: HitTestBehavior.opaque,
+        child: Container(
+          width: double.infinity,
+          // Quiet opaque fill so transcript lines scrolling underneath stay
+          // separated from the note's text.
+          decoration: BoxDecoration(
+            color: scheme.surfaceContainerLow,
+            borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+            border: Border.all(color: scheme.outlineVariant),
+          ),
+          padding: const EdgeInsetsDirectional.only(
+            start: FluttyTheme.spacingMd,
+            top: FluttyTheme.spacingXs,
+            bottom: FluttyTheme.spacingXs,
+          ),
+          child: Row(
+            children: [
+              ExcludeSemantics(
+                child: Icon(
+                  Icons.edit_note_rounded,
+                  size: 20,
+                  color: scheme.onSurfaceVariant,
                 ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      headlineFor(notice),
-                      style: FluttyTheme.monoStyle.copyWith(
-                        fontWeight: FontWeight.w600,
-                        color: scheme.onSurface,
-                      ),
-                    ),
-                    if (detail.isNotEmpty) ...[
-                      const SizedBox(height: 2),
-                      Text.rich(
-                        TextSpan(
-                          children: [
-                            for (final part in detail)
-                              TextSpan(
-                                text: part.text,
-                                // Names as the attachment strip shows them.
-                                style: part.isName
-                                    ? TextStyle(
-                                        fontWeight: FontWeight.w600,
-                                        color: scheme.onSurface,
-                                      )
-                                    : null,
-                              ),
-                          ],
-                        ),
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
+              ),
+              const SizedBox(width: FluttyTheme.spacingSm),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    vertical: FluttyTheme.spacingXs,
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        headlineFor(notice),
+                        style: FluttyTheme.monoStyle.copyWith(
+                          fontWeight: FontWeight.w600,
+                          color: scheme.onSurface,
                         ),
                       ),
+                      if (detail.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text.rich(
+                          TextSpan(
+                            children: [
+                              for (final part in detail)
+                                TextSpan(
+                                  text: part.text,
+                                  // Names as the attachment strip shows them.
+                                  style: part.isName
+                                      ? TextStyle(
+                                          fontWeight: FontWeight.w600,
+                                          color: scheme.onSurface,
+                                        )
+                                      : null,
+                                ),
+                            ],
+                          ),
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
               ),
-            ),
-            IconButton(
-              tooltip: 'Hide notice',
-              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-              icon: Icon(Icons.close, size: 18, color: scheme.onSurfaceVariant),
-              onPressed: onDismiss,
-            ),
-          ],
+              IconButton(
+                tooltip: 'Hide notice',
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                icon: Icon(
+                  Icons.close,
+                  size: 18,
+                  color: scheme.onSurfaceVariant,
+                ),
+                onPressed: onDismiss,
+              ),
+            ],
+          ),
         ),
       ),
     );

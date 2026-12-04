@@ -3462,4 +3462,128 @@ void main() {
       ),
     );
   });
+
+  testWidgets('bottomOverlayInset excludes hidden rows from last-visible reporting and '
+      'anchors scroll position when the inset changes', (tester) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    final entries = <AcpTimelineEntry>[
+      for (var i = 0; i < 40; i++)
+        if (i.isEven)
+          AcpUserPromptEntry(
+            id: 'inset-u-$i',
+            parts: [AcpTextPart('Prompt $i')],
+          )
+        else
+          AcpAssistantMessageEntry(
+            id: 'inset-a-$i',
+            markdown: 'Reply body $i\n\nSecond paragraph $i.',
+          ),
+    ];
+    (int, String)? lastVisibleNoInset;
+    (int, String)? lastVisibleWithInset;
+
+    Widget buildThread({
+      required double inset,
+      required void Function(int, String) onLastVisible,
+    }) => MaterialApp(
+      theme: FluttyTheme.dark,
+      home: Scaffold(
+        body: SizedBox(
+          width: 390,
+          height: 400,
+          child: AcpMessageThread(
+            controller: controller,
+            entries: entries,
+            bottomOverlayInset: inset,
+            onLastVisibleEntryChanged: onLastVisible,
+          ),
+        ),
+      ),
+    );
+
+    await tester.pumpWidget(
+      buildThread(
+        inset: 0,
+        onLastVisible: (index, id) => lastVisibleNoInset = (index, id),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(lastVisibleNoInset, isNotNull);
+
+    // Re-mount at scroll offset 0 with a 180px floating overlay at the bottom:
+    // entries hidden behind the bottom 180px must not count as seen.
+    final insetController = ScrollController();
+    addTearDown(insetController.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: FluttyTheme.dark,
+        home: Scaffold(
+          body: SizedBox(
+            width: 390,
+            height: 400,
+            child: AcpMessageThread(
+              controller: insetController,
+              entries: entries,
+              bottomOverlayInset: 180,
+              onLastVisibleEntryChanged: (index, id) =>
+                  lastVisibleWithInset = (index, id),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(lastVisibleWithInset, isNotNull);
+    expect(lastVisibleWithInset!.$1, lessThan(lastVisibleNoInset!.$1));
+
+    // Scroll to mid-thread, then grow and shrink bottomOverlayInset and
+    // verify end-anchored scroll keeps distance from maxScrollExtent stable.
+    final position = insetController.position;
+    insetController.jumpTo(position.maxScrollExtent - 150);
+    await tester.pumpAndSettle();
+    final fromEnd = position.maxScrollExtent - position.pixels;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: FluttyTheme.dark,
+        home: Scaffold(
+          body: SizedBox(
+            width: 390,
+            height: 400,
+            child: AcpMessageThread(
+              controller: insetController,
+              entries: entries,
+              bottomOverlayInset: 240,
+              onLastVisibleEntryChanged: (index, id) =>
+                  lastVisibleWithInset = (index, id),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(position.maxScrollExtent - position.pixels, closeTo(fromEnd, 1));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: FluttyTheme.dark,
+        home: Scaffold(
+          body: SizedBox(
+            width: 390,
+            height: 400,
+            child: AcpMessageThread(
+              controller: insetController,
+              entries: entries,
+              bottomOverlayInset: 120,
+              onLastVisibleEntryChanged: (index, id) =>
+                  lastVisibleWithInset = (index, id),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(position.maxScrollExtent - position.pixels, closeTo(fromEnd, 1));
+  });
 }

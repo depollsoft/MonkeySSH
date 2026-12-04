@@ -93,8 +93,9 @@ void registerAcpTranscriptToolsTests() {
       final (bar, field) = await layout(gutter: 40);
       expect(field.left, flushField.left + 40);
       expect(field.right, flushField.right - 40);
-      // The bar itself still spans the pane.
-      expect(bar, flushBar);
+      // The floating card insets with the column, leaving transparent gutters.
+      expect(bar.left, flushBar.left + 40);
+      expect(bar.right, flushBar.right - 40);
     });
 
     testWidgets('bar shows the count, the match context and navigates', (

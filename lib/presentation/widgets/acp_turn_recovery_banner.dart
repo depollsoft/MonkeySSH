@@ -61,50 +61,59 @@ class AcpTurnRecoveryBanner extends StatelessWidget {
     return Semantics(
       container: true,
       liveRegion: true,
-      child: Container(
-        key: const ValueKey('acp-turn-recovery-banner'),
-        width: double.infinity,
-        decoration: BoxDecoration(
-          color: scheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-          border: Border.all(color: scheme.outlineVariant),
-        ),
-        padding: const EdgeInsets.fromLTRB(
-          FluttyTheme.spacingMd,
-          FluttyTheme.spacingXs,
-          FluttyTheme.spacingXs,
-          FluttyTheme.spacingXs,
-        ),
-        child: AcpNoticeLayout(
-          icon: Icon(icon, size: 18, color: iconColor),
-          message: Text(
-            message,
-            style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurface),
+      child: Listener(
+        behavior: HitTestBehavior.opaque,
+        child: Container(
+          key: const ValueKey('acp-turn-recovery-banner'),
+          width: double.infinity,
+          decoration: BoxDecoration(
+            color: scheme.surfaceContainerHighest,
+            borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+            border: Border.all(color: scheme.outlineVariant),
           ),
-          actionLabels: [editLabel],
-          actions: [
-            TextButton(
-              key: const ValueKey('acp-turn-recovery-edit'),
-              // The accent on this raised surface falls short of AA in the
-              // dark theme; weight carries the emphasis instead.
-              style: TextButton.styleFrom(
-                minimumSize: const Size(44, 44),
-                foregroundColor: scheme.onSurface,
-                textStyle: theme.textTheme.labelLarge?.copyWith(
-                  fontWeight: FontWeight.w700,
-                ),
+          padding: const EdgeInsets.fromLTRB(
+            FluttyTheme.spacingMd,
+            FluttyTheme.spacingXs,
+            FluttyTheme.spacingXs,
+            FluttyTheme.spacingXs,
+          ),
+          child: AcpNoticeLayout(
+            icon: Icon(icon, size: 18, color: iconColor),
+            message: Text(
+              message,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onSurface,
               ),
-              onPressed: onEdit,
-              child: Text(editLabel),
             ),
-            IconButton(
-              tooltip: 'Dismiss',
-              visualDensity: VisualDensity.compact,
-              constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-              icon: Icon(Icons.close, size: 18, color: scheme.onSurfaceVariant),
-              onPressed: onDismiss,
-            ),
-          ],
+            actionLabels: [editLabel],
+            actions: [
+              TextButton(
+                key: const ValueKey('acp-turn-recovery-edit'),
+                // The accent on this raised surface falls short of AA in the
+                // dark theme; weight carries the emphasis instead.
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(44, 44),
+                  foregroundColor: scheme.onSurface,
+                  textStyle: theme.textTheme.labelLarge?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                onPressed: onEdit,
+                child: Text(editLabel),
+              ),
+              IconButton(
+                tooltip: 'Dismiss',
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+                icon: Icon(
+                  Icons.close,
+                  size: 18,
+                  color: scheme.onSurfaceVariant,
+                ),
+                onPressed: onDismiss,
+              ),
+            ],
+          ),
         ),
       ),
     );
