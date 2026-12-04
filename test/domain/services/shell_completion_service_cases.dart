@@ -1472,6 +1472,8 @@ void registerDomainServicesShellCompletionServiceTests() {
             ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
             ..remoteMuxSessionName = 'main';
       final monkeyMux = _MockMonkeyMuxService();
+      final capturedCommands = <String>[];
+      final capturedTimeouts = <Duration?>[];
       var calls = 0;
       when(
         () => monkeyMux.runClientCommand(
@@ -1483,8 +1485,10 @@ void registerDomainServicesShellCompletionServiceTests() {
           timeout: any(named: 'timeout'),
           keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
         ),
-      ).thenAnswer((_) async {
+      ).thenAnswer((invocation) async {
         calls += 1;
+        capturedCommands.add(invocation.positionalArguments[2] as String);
+        capturedTimeouts.add(invocation.namedArguments[#timeout] as Duration?);
         if (calls == 1) {
           return const TerminalClientCommandResult(
             output: '__FLUTTY_HISTORY_START__\n__FLUTTY_HISTORY_DONE__\n',
@@ -1514,6 +1518,11 @@ void registerDomainServicesShellCompletionServiceTests() {
 
       expect(suggestions.map((s) => s.label), contains('git'));
       expect(calls, 2);
+      // MonkeyMux runs commands through cmd /c on Windows, so the completion
+      // payload must stay compact under Windows's 8,191-char limit, and both
+      // calls forward their timeouts to the remote helper.
+      expect(capturedCommands[1].length, lessThan(8191));
+      expect(capturedTimeouts, [service.historyTimeout, service.timeout]);
       verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
     });
   });

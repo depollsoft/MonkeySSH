@@ -440,17 +440,27 @@ class ShellCompletionService {
     SshSession session,
     ShellCompletionInvocation invocation,
   ) async {
-    final command = session.remoteIsWindows
-        ? buildWindowsPowerShellCommand(
-            buildWindowsShellHistoryScript(invocation),
-          )
-        : buildShellHistoryRemoteCommand(invocation);
     final workspace = MonkeyMuxService.workspaceName(session);
     final monkeyMux = _monkeyMux;
+    final useMonkeyMux = monkeyMux != null && workspace != null;
+    final command = session.remoteIsWindows
+        ? (useMonkeyMux
+              ? buildCompactWindowsPowerShellCommand(
+                  buildWindowsShellHistoryScript(invocation),
+                )
+              : buildWindowsPowerShellCommand(
+                  buildWindowsShellHistoryScript(invocation),
+                ))
+        : buildShellHistoryRemoteCommand(invocation);
     try {
-      if (monkeyMux != null && workspace != null) {
+      if (useMonkeyMux) {
         final result = await monkeyMux
-            .runClientCommand(session, workspace, command)
+            .runClientCommand(
+              session,
+              workspace,
+              command,
+              timeout: historyTimeout,
+            )
             .timeout(historyTimeout);
         final output = result.output.length > maxHistoryOutputChars
             ? result.output.substring(0, maxHistoryOutputChars)
@@ -524,17 +534,22 @@ class ShellCompletionService {
       }
     }
 
-    final command = session.remoteIsWindows
-        ? buildWindowsPowerShellCommand(
-            buildWindowsShellCompletionScript(invocation),
-          )
-        : buildShellCompletionRemoteCommand(invocation);
     final workspace = MonkeyMuxService.workspaceName(session);
     final monkeyMux = _monkeyMux;
+    final useMonkeyMux = monkeyMux != null && workspace != null;
+    final command = session.remoteIsWindows
+        ? (useMonkeyMux
+              ? buildCompactWindowsPowerShellCommand(
+                  buildWindowsShellCompletionScript(invocation),
+                )
+              : buildWindowsPowerShellCommand(
+                  buildWindowsShellCompletionScript(invocation),
+                ))
+        : buildShellCompletionRemoteCommand(invocation);
     try {
-      if (monkeyMux != null && workspace != null) {
+      if (useMonkeyMux) {
         final result = await monkeyMux
-            .runClientCommand(session, workspace, command)
+            .runClientCommand(session, workspace, command, timeout: timeout)
             .timeout(timeout);
         return result.output.length > maxOutputChars
             ? result.output.substring(0, maxOutputChars)
