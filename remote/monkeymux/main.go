@@ -8332,6 +8332,7 @@ func (s *muxServer) markWindowClosed(windowID string) {
 	}
 	s.refreshWindowVisibilityLocked()
 	snapshots := s.snapshotsLocked()
+	s.notePushWindowClosed(windowID, nativeAcpBridgeID)
 	// Commit an idle shutdown under the same lock that retired the last
 	// window, so a start admitted before this point keeps the server and one
 	// admitted after it is rejected.
@@ -11983,6 +11984,7 @@ func (s *muxServer) closeWindow(windowID string) (bool, error) {
 		}
 	}
 	s.attachMu.Unlock()
+	s.notePushWindowClosed(windowID, nativeAcpBridgeID)
 
 	s.broadcast(controlResponse{
 		Type:    "window_removed",
