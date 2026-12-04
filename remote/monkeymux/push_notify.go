@@ -1270,11 +1270,7 @@ func (s *muxServer) deliverPushWindowClosed(closed pushClosedWindow) {
 		closedAt = now
 	}
 	chat := pushNativeChat{BridgeID: closed.bridgeID}
-	type clearTarget struct {
-		device        pushDeviceRecord
-		distinctAlias bool
-	}
-	admitted := make([]clearTarget, 0, len(pushedRefs))
+	admitted := make([]pushDeviceRecord, 0, len(pushedRefs))
 	notifier.mu.Lock()
 	for _, device := range pushDevicesByID(devices) {
 		refs := pushedRefs[device.DeviceID]
@@ -1291,22 +1287,19 @@ func (s *muxServer) deliverPushWindowClosed(closed pushClosedWindow) {
 			if hostRef != "" {
 				record.HostRef = hostRef
 			}
-			admitted = append(admitted, clearTarget{
-				device:        record,
-				distinctAlias: len(refs) > 1,
-			})
+			admitted = append(admitted, record)
 		}
 	}
 	notifier.mu.Unlock()
-	for _, target := range admitted {
-		job, err := buildPushJob(target.device, salt, s.session, closed.windowID, chat, "", "", pushKindClear, 0, false, closedAt)
+	for _, device := range admitted {
+		job, err := buildPushJob(device, salt, s.session, closed.windowID, chat, "", "", pushKindClear, 0, false, closedAt)
 		if err != nil {
 			continue
 		}
-		if target.distinctAlias {
-			// Give each saved-host alias its own collapse key so FCM/APNs does
-			// not drop one alias's clear when replacing the other.
-			job.collapse = pushCollapseKey(salt, target.device.DeviceID, s.session, closed.windowID+"\n"+target.device.HostRef, pushKindClear)
+		if device.HostRef != "" {
+			// Scope clear collapse keys per hostRef so clears for distinct
+			// saved-host aliases never overwrite one another in FCM/APNs.
+			job.collapse = pushCollapseKey(salt, device.DeviceID, s.session, closed.windowID+"\n"+device.HostRef, pushKindClear)
 		}
 		notifier.post(job, nil)
 	}
@@ -1354,6 +1347,11 @@ func (n *pushNotifier) sendClearSync(
 	job, err := buildPushJob(*target, salt, session, windowID, pushNativeChat{BridgeID: bridgeID}, "", "", pushKindClear, 0, false, closedAt)
 	if err != nil {
 		return
+	}
+	if target.HostRef != "" {
+		// Scope clear collapse keys per hostRef so concurrent follow-up clears
+		// for distinct saved-host aliases never overwrite one another.
+		job.collapse = pushCollapseKey(salt, target.DeviceID, session, windowID+"\n"+target.HostRef, pushKindClear)
 	}
 	n.deliverWithRetries(job, pushRetryDelays)
 }

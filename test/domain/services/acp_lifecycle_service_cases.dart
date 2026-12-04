@@ -16,6 +16,7 @@ import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
 import '../../helpers/acp_test_fakes.dart';
@@ -564,6 +565,73 @@ void registerDomainServicesAcpLifecycleServiceTests() {
 
         // The user opens the app while the label is still resolving.
         await testLifecycle.handleForeground();
+        hostLookup.complete('devbox');
+        await _pump();
+
+        expect(notifications.calls, isEmpty);
+      },
+    );
+
+    test(
+      'closing the MonkeyMux window during the host lookup drops the ACP alert',
+      () async {
+        final key = fakeAcpKey();
+        final initial = fakeAcpSession(key: key);
+        final fakeManager = FakeAcpSessionManager(sessions: [initial]);
+        final notifications = _RecordingAcpNotificationService();
+        final hostLookup = Completer<String?>();
+        final windowStates =
+            StreamController<MonkeyMuxSessionWindowState>.broadcast();
+        ({String sessionName, String windowId})? muxWindow = (
+          sessionName: 'main',
+          windowId: '@3',
+        );
+        final testLifecycle = AcpLifecycleService(
+          sessionManager: fakeManager,
+          hasActiveSshSession: (_) => true,
+          notificationService: notifications,
+          resolveHostLabel: (_) => hostLookup.future,
+          resolveMuxWindow: (_, _) => muxWindow,
+          windowStates: windowStates.stream,
+          diagnostics: const NoopDiagnosticsLogger(),
+        )..start();
+        addTearDown(testLifecycle.dispose);
+        addTearDown(fakeManager.dispose);
+        addTearDown(notifications.dispose);
+        addTearDown(windowStates.close);
+
+        await _pump();
+        await testLifecycle.handleBackground();
+        fakeManager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              initial.copyWith(
+                pendingWrites: [
+                  AcpPendingWrite(
+                    requestKey: 's:write-2',
+                    sessionId: key.acpSessionId,
+                    path: '/private/path-never-notified',
+                    contentByteLength: 7,
+                    requestedAt: DateTime(2026),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        await _pump();
+        expect(notifications.calls, isEmpty);
+
+        // The window closes and leaves the cache while the host lookup runs.
+        muxWindow = null;
+        windowStates.add(
+          MonkeyMuxSessionWindowState(
+            hostId: key.hostId,
+            sessionName: 'main',
+            closedWindowIds: const {'@3'},
+            closedBridgeIds: {key.bridgeId},
+          ),
+        );
         hostLookup.complete('devbox');
         await _pump();
 

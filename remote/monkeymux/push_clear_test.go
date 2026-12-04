@@ -352,3 +352,26 @@ func TestPushInFlightFollowUpClearUsesRecordedCloseTimestamp(t *testing.T) {
 		t.Fatalf("follow-up clear ts = %d, want close time %d", payload.TS, closeTime.Unix())
 	}
 }
+
+func TestPushInFlightFollowUpClearsUseDistinctCollapseKeysPerAlias(t *testing.T) {
+	h := newPushTestHarness(t)
+	aliasA := newPushTestDevice(t, 1)
+	aliasA.record.HostRef = "hostRefAliasA"
+	aliasB := aliasA
+	aliasB.record.HostRef = "hostRefAliasB"
+	h.register(t, aliasA)
+	h.addPushStatusWindow("@2", "")
+	h.addPushStatusWindow("@3", "")
+
+	closeTime := h.clock.now
+	h.notifier.sendClearSync(aliasA.id, aliasA.record.HostRef, h.server.session, "@2", "", closeTime)
+	h.notifier.sendClearSync(aliasB.id, aliasB.record.HostRef, h.server.session, "@2", "", closeTime)
+
+	received := h.endpoint.received()
+	if len(received) != 2 {
+		t.Fatalf("received %d requests, want 2", len(received))
+	}
+	if received[0].Collapse == received[1].Collapse {
+		t.Fatalf("follow-up clear collapse keys collided across aliases: %q", received[0].Collapse)
+	}
+}

@@ -1104,12 +1104,22 @@ void registerAppPushNotificationBridgeTests() {
           await tester.pumpAndSettle();
           expect(find.byType(SnackBar), findsNothing);
 
-          // Once a recreated session reports @3 live again, new alerts show.
+          // Reconnecting with only @1 keeps @3 closed, and a subsequent
+          // live-set addition that reuses @3 prunes the old close so new
+          // alerts for @3 show again.
           windowStates.add(
             const MonkeyMuxSessionWindowState(
               hostId: 4,
               sessionName: 'main',
-              liveWindowIds: {'@3'},
+              liveWindowIds: {'@1'},
+            ),
+          );
+          await tester.pump();
+          windowStates.add(
+            const MonkeyMuxSessionWindowState(
+              hostId: 4,
+              sessionName: 'main',
+              liveWindowIds: {'@1', '@3'},
             ),
           );
           await tester.pump();

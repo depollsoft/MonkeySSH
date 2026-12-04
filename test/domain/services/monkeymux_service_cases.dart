@@ -2851,7 +2851,8 @@ void registerDomainServicesMonkeymuxServiceTests() {
         expect(states.single.liveWindowIds, {'@1', '@2'});
         expect(states.single.closedWindowIds, isEmpty);
 
-        // Adding a new window without closing any does not emit.
+        // Adding a new window emits the updated live set so retained closes
+        // for reused window ids are pruned.
         send({
           'type': 'window_list',
           'status': 'ok',
@@ -2867,7 +2868,27 @@ void registerDomainServicesMonkeymuxServiceTests() {
           ],
         });
         await pumpEventQueue();
-        expect(states, hasLength(1));
+        expect(states, hasLength(2));
+        expect(states.last.liveWindowIds, {'@1', '@2', '@3'});
+        expect(states.last.closedWindowIds, isEmpty);
+
+        // An unchanged live window set does not emit again.
+        send({
+          'type': 'window_list',
+          'status': 'ok',
+          'windows': [
+            {..._fakeWindowJson, 'id': '@1', 'index': 0},
+            {
+              ..._fakeWindowJson,
+              'id': '@2',
+              'index': 1,
+              'nativeAcpBridgeId': bridge,
+            },
+            {..._fakeWindowJson, 'id': '@3', 'index': 2},
+          ],
+        });
+        await pumpEventQueue();
+        expect(states, hasLength(2));
 
         // window_removed reports the closed window and its cached bridge id.
         send({
@@ -2876,7 +2897,7 @@ void registerDomainServicesMonkeymuxServiceTests() {
           'window': {'id': '@2'},
         });
         await pumpEventQueue();
-        expect(states, hasLength(2));
+        expect(states, hasLength(3));
         expect(states.last.closedWindowIds, {'@2'});
         expect(states.last.closedBridgeIds, {bridge});
 
@@ -2890,7 +2911,7 @@ void registerDomainServicesMonkeymuxServiceTests() {
           ],
         });
         await pumpEventQueue();
-        expect(states, hasLength(3));
+        expect(states, hasLength(4));
         expect(states.last.liveWindowIds, {'@1', '@3'});
         expect(states.last.closedWindowIds, {'@2'});
         expect(states.last.closedBridgeIds, {bridge});

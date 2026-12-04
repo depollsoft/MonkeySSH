@@ -59,6 +59,7 @@ class AcpLifecycleService {
       String bridgeId,
     )?
     resolveMuxWindow,
+    Stream<MonkeyMuxSessionWindowState>? windowStates,
     DiagnosticsLogger? diagnostics,
   }) : _sessionManager = sessionManager,
        _hasActiveSshSession = hasActiveSshSession,
@@ -66,6 +67,7 @@ class AcpLifecycleService {
        _resolveHostLabel = resolveHostLabel,
        _resolveNotificationPrefs = resolveNotificationPrefs,
        _resolveMuxWindow = resolveMuxWindow,
+       _windowStates = windowStates,
        _diagnostics = diagnostics ?? DiagnosticsLogService.instance;
 
   final AcpSessionManager _sessionManager;
@@ -85,11 +87,15 @@ class AcpLifecycleService {
     String bridgeId,
   )?
   _resolveMuxWindow;
+  final Stream<MonkeyMuxSessionWindowState>? _windowStates;
   final LocalNotificationService _notificationService;
 
   final DiagnosticsLogger _diagnostics;
 
   StreamSubscription<AcpSessionManagerState>? _stateSubscription;
+  StreamSubscription<MonkeyMuxSessionWindowState>? _windowStateSubscription;
+  final List<_PendingAcpNotification> _pendingNotifications =
+      <_PendingAcpNotification>[];
   bool _isForeground = true;
   bool _started = false;
   bool _disposed = false;
@@ -105,6 +111,7 @@ class AcpLifecycleService {
     if (_started) return;
     _started = true;
     _stateSubscription = _sessionManager.states.listen(_onManagerStateChanged);
+    _windowStateSubscription = _windowStates?.listen(_onWindowStateChanged);
   }
 
   /// Releases this coordinator's state subscription.
@@ -115,6 +122,21 @@ class AcpLifecycleService {
     _disposed = true;
     await _stateSubscription?.cancel();
     _stateSubscription = null;
+    await _windowStateSubscription?.cancel();
+    _windowStateSubscription = null;
+    _pendingNotifications.clear();
+  }
+
+  void _onWindowStateChanged(MonkeyMuxSessionWindowState state) {
+    for (final pending in _pendingNotifications) {
+      if (pending.hostId != state.hostId) continue;
+      if (state.closedBridgeIds.contains(pending.bridgeId) ||
+          (pending.sessionName == state.sessionName &&
+              pending.windowId != null &&
+              state.isWindowClosed(pending.windowId!))) {
+        pending.invalidated = true;
+      }
+    }
   }
 
   /// Call when the app returns to the foreground. Healthy attachments remain
@@ -332,20 +354,40 @@ class AcpLifecycleService {
     required String title,
     required String body,
   }) async {
-    final hostLabel = await _hostLabelFor(session.key.hostId);
-    if (!await _hostAllows(session.key.hostId, kind)) return;
-    if (_disposed || !_canNotify(session.key.hostId)) return;
-    final payload = _payload(session, kind);
-    await _notificationService.showAcpNotification(
-      notificationId: acpNotificationIdFor(payload),
-      title: title,
-      subtitle: buildNotificationSubtitle(<String?>[
-        hostLabel,
-        session.title,
-      ], title: title),
-      body: body,
-      payload: payload,
+    // Capture the MonkeyMux window association before async lookups so a
+    // window close during the await invalidates this notification instead of
+    // posting a stale notification without window identity.
+    final muxWindow = _resolveMuxWindow?.call(
+      session.key.hostId,
+      session.key.bridgeId,
     );
+    final pending = _PendingAcpNotification(
+      hostId: session.key.hostId,
+      bridgeId: session.key.bridgeId,
+      sessionName: muxWindow?.sessionName,
+      windowId: muxWindow?.windowId,
+    );
+    _pendingNotifications.add(pending);
+    try {
+      final hostLabel = await _hostLabelFor(session.key.hostId);
+      if (!await _hostAllows(session.key.hostId, kind)) return;
+      if (_disposed || pending.invalidated || !_canNotify(session.key.hostId)) {
+        return;
+      }
+      final payload = _payload(session, kind, muxWindow: muxWindow);
+      await _notificationService.showAcpNotification(
+        notificationId: acpNotificationIdFor(payload),
+        title: title,
+        subtitle: buildNotificationSubtitle(<String?>[
+          hostLabel,
+          session.title,
+        ], title: title),
+        body: body,
+        payload: payload,
+      );
+    } finally {
+      _pendingNotifications.remove(pending);
+    }
   }
 
   /// Whether the host's notification preferences allow [kind]: completion
@@ -389,22 +431,32 @@ class AcpLifecycleService {
 
   AcpNotificationPayload _payload(
     AcpSessionState session,
-    AcpNotificationKind kind,
-  ) {
-    final muxWindow = _resolveMuxWindow?.call(
-      session.key.hostId,
-      session.key.bridgeId,
-    );
-    return AcpNotificationPayload(
-      kind: kind,
-      hostId: session.key.hostId,
-      providerId: session.key.providerId,
-      bridgeId: session.key.bridgeId,
-      acpSessionId: session.key.acpSessionId,
-      tmuxSessionName: muxWindow?.sessionName,
-      tmuxWindowId: muxWindow?.windowId,
-    );
-  }
+    AcpNotificationKind kind, {
+    ({String sessionName, String windowId})? muxWindow,
+  }) => AcpNotificationPayload(
+    kind: kind,
+    hostId: session.key.hostId,
+    providerId: session.key.providerId,
+    bridgeId: session.key.bridgeId,
+    acpSessionId: session.key.acpSessionId,
+    tmuxSessionName: muxWindow?.sessionName,
+    tmuxWindowId: muxWindow?.windowId,
+  );
+}
+
+final class _PendingAcpNotification {
+  _PendingAcpNotification({
+    required this.hostId,
+    required this.bridgeId,
+    this.sessionName,
+    this.windowId,
+  });
+
+  final int hostId;
+  final String bridgeId;
+  final String? sessionName;
+  final String? windowId;
+  bool invalidated = false;
 }
 
 final class _AcpNotificationSnapshot {
@@ -451,6 +503,7 @@ final acpLifecycleServiceProvider = Provider<AcpLifecycleService>((ref) {
               .map((session) => session.connectionId),
           bridgeId,
         ),
+    windowStates: MonkeyMuxService.sessionWindowStates,
   )..start();
   ref.onDispose(() => unawaited(service.dispose()));
   return service;

@@ -1033,26 +1033,14 @@ class MonkeyMuxService implements RemoteMultiplexerService {
         ? trimmedWindowId
         : targetWindow?.id;
     final resolvedBridgeId = targetWindow?.nativeAcpBridgeId;
-    try {
-      await _runControlCommand(session, sessionName, {
-        'type': 'close_window',
-        'clientId': session.monkeyMuxClientId,
-        if (trimmedWindowId != null && trimmedWindowId.isNotEmpty)
-          'windowId': trimmedWindowId
-        else
-          'windowIndex': windowIndex,
-      });
-    } on Object catch (error) {
-      if (isExpectedMonkeyMuxFinalCloseError(error)) {
-        _emitWindowClosed(
-          session.hostId,
-          sessionName,
-          windowId: resolvedWindowId,
-          bridgeId: resolvedBridgeId,
-        );
-      }
-      rethrow;
-    }
+    await _runControlCommand(session, sessionName, {
+      'type': 'close_window',
+      'clientId': session.monkeyMuxClientId,
+      if (trimmedWindowId != null && trimmedWindowId.isNotEmpty)
+        'windowId': trimmedWindowId
+      else
+        'windowIndex': windowIndex,
+    });
     _emitWindowClosed(
       session.hostId,
       sessionName,
@@ -1976,12 +1964,15 @@ class MonkeyMuxService implements RemoteMultiplexerService {
         }
       }
     }
+    final lastLive = state.lastReportedLiveWindowIds;
+    final liveChanged =
+        liveIds != null &&
+        (previousWindows == null ||
+            lastLive == null ||
+            lastLive.length != liveIds.length ||
+            !lastLive.containsAll(liveIds));
     final shouldEmit =
-        (liveIds != null &&
-            (previousWindows == null ||
-                state.lastReportedLiveWindowIds == null)) ||
-        closedIds.isNotEmpty ||
-        closedBridges.isNotEmpty;
+        liveChanged || closedIds.isNotEmpty || closedBridges.isNotEmpty;
     if (liveIds != null) {
       state.lastReportedLiveWindowIds = liveIds;
     }
