@@ -9850,6 +9850,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         )
         .firstOrNull;
     if (tracked != null && tracked.isLive) {
+      if (tracked.status == AcpConnectionStatus.reconnecting) {
+        manager.retryReconnect(tracked.key);
+      }
       await _switchTmuxWindow(
         sshSession,
         windowIndex,

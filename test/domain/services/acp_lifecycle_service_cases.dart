@@ -11,6 +11,7 @@ import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
+import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_lifecycle_service.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -162,6 +163,34 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         );
         expect(
           manager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.ready,
+        );
+      });
+
+      test('foreground nudges reconnecting sessions without touching healthy '
+          'ones', () async {
+        final healthyKey = await startSession(hostId: 1);
+        final stuckKey = await startSession(hostId: 2);
+        connector.stateControllers.last.add(
+          MonkeyMuxAcpTransportState(
+            status: MonkeyMuxAcpTransportStatus.reconnecting,
+            bridgeId: stuckKey.bridgeId,
+            lastDeliveredSequence: 0,
+          ),
+        );
+        await _pump();
+        expect(
+          manager.state.byKeyValue(stuckKey.value)!.status,
+          AcpConnectionStatus.reconnecting,
+        );
+
+        await lifecycle.handleForeground();
+
+        expect(connector.reconnectNowCalls, [
+          (bridgeId: stuckKey.bridgeId, resetAttempts: false),
+        ]);
+        expect(
+          manager.state.byKeyValue(healthyKey.value)!.status,
           AcpConnectionStatus.ready,
         );
       });

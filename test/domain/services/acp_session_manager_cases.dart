@@ -625,6 +625,9 @@ class _FakeConnector implements AcpBridgeConnector {
 
   /// Background-ingest switches per bridge, in order.
   final Map<String, List<bool>> backgroundIngest = <String, List<bool>>{};
+  final Map<String, bool> isTransportConnectedByBridge = <String, bool>{};
+  final List<({String bridgeId, bool resetAttempts})> reconnectNowCalls = [];
+  bool reconnectNowResult = true;
 
   @override
   Future<MonkeyMuxAcpBridgeStartResult> startBridge({
@@ -747,6 +750,15 @@ class _FakeConnector implements AcpBridgeConnector {
       transportErrors: errors.stream,
       skippedHistoricalReplay: () => skippedHistoricalReplay,
       lastDeliveredSequence: () => lastDeliveredSequences[bridgeId] ?? 0,
+      isTransportConnected: () =>
+          isTransportConnectedByBridge[bridgeId] ?? false,
+      reconnectNow: ({bool resetAttempts = false}) {
+        reconnectNowCalls.add((
+          bridgeId: bridgeId,
+          resetAttempts: resetAttempts,
+        ));
+        return reconnectNowResult;
+      },
       waitForReplay: () async => waitForReplay?.call(server),
       setBackgroundIngest: ({required background}) => backgroundIngest
           .putIfAbsent(bridgeId, () => <bool>[])
@@ -4195,6 +4207,118 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(
           server.methods.where((method) => method == 'session/prompt'),
           hasLength(1),
+        );
+      });
+
+      test('retryReconnect nudges a reconnecting transport and self-heals when '
+          'already connected', () async {
+        final key = await startCopilot();
+        connector
+            .statesFor(key.bridgeId)
+            .add(
+              MonkeyMuxAcpTransportState(
+                status: MonkeyMuxAcpTransportStatus.reconnecting,
+                bridgeId: key.bridgeId,
+                lastDeliveredSequence: 0,
+              ),
+            );
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.reconnecting,
+        );
+
+        // When transport is still disconnected, retryReconnect delegates to
+        // transport.reconnectNow.
+        expect(manager.retryReconnect(key, resetAttempts: true), isTrue);
+        expect(connector.reconnectNowCalls, [
+          (bridgeId: key.bridgeId, resetAttempts: true),
+        ]);
+
+        // If the underlying transport already finished connecting while state
+        // still showed reconnecting, retryReconnect reconciles state to ready.
+        connector.isTransportConnectedByBridge[key.bridgeId] = true;
+        expect(manager.retryReconnect(key), isTrue);
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.ready,
+        );
+        expect(connector.reconnectNowCalls, hasLength(1));
+      });
+
+      test('transport recovery during reconnect setup does not prematurely '
+          'mark the session ready', () async {
+        final loadGate = Completer<void>();
+        final gatedConnector = _FakeConnector(
+          serverFactory: (_, _) => _FakeAcpServer(
+            supportsResume: false,
+            loadResponseGate: loadGate.future,
+          ),
+        );
+        final gatedManager = buildManagerWith(gatedConnector);
+        final started = await gatedManager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/repo',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+        await gatedManager.detachSession(key);
+
+        final reconnecting = gatedManager.reconnectSession(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          cwd: '/repo',
+        );
+        for (
+          var turn = 0;
+          turn < 100 &&
+              gatedManager.state.byKeyValue(key.value)?.status !=
+                  AcpConnectionStatus.connecting;
+          turn++
+        ) {
+          await Future<void>.delayed(const Duration(milliseconds: 1));
+        }
+        expect(
+          gatedManager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.connecting,
+        );
+
+        // Transport flaps while session/load is still awaiting its response.
+        gatedConnector
+            .statesFor(key.bridgeId)
+            .add(
+              MonkeyMuxAcpTransportState(
+                status: MonkeyMuxAcpTransportStatus.reconnecting,
+                bridgeId: key.bridgeId,
+                lastDeliveredSequence: 0,
+              ),
+            );
+        await _pump();
+        gatedConnector
+            .statesFor(key.bridgeId)
+            .add(
+              MonkeyMuxAcpTransportState(
+                status: MonkeyMuxAcpTransportStatus.connected,
+                bridgeId: key.bridgeId,
+                lastDeliveredSequence: 0,
+              ),
+            );
+        await _pump();
+
+        expect(
+          gatedManager.state.byKeyValue(key.value)!.status,
+          isNot(AcpConnectionStatus.ready),
+        );
+
+        loadGate.complete();
+        final outcome = await reconnecting;
+        expect(outcome, isA<AcpSessionLaunchStarted>());
+        expect(
+          gatedManager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.ready,
         );
       });
 

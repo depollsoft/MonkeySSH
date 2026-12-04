@@ -360,6 +360,14 @@ bool isExpectedMonkeyMuxFinalCloseError(Object error) {
       message.contains('closed without a response');
 }
 
+/// Event emitted when a workspace MonkeyMux control channel completes its hello
+/// handshake with `acp-stream-v1`.
+typedef MonkeyMuxControlChannelReadyEvent = ({
+  int hostId,
+  int connectionId,
+  String sessionName,
+});
+
 /// Controls a remote MonkeyMux session through its JSON backchannel.
 class MonkeyMuxService implements RemoteMultiplexerService {
   /// Creates a MonkeyMux service.
@@ -402,11 +410,19 @@ class MonkeyMuxService implements RemoteMultiplexerService {
   static final _states = <_MonkeyMuxWatchKey, _MonkeyMuxSessionState>{};
   static final _sessionWindowStates =
       StreamController<MonkeyMuxSessionWindowState>.broadcast();
+  static final _controlChannelReady =
+      StreamController<MonkeyMuxControlChannelReadyEvent>.broadcast();
   static const _agentSessionMetadataFreshTtl = Duration(seconds: 5);
 
   /// Broadcasts live/closed window state updates for MonkeyMux sessions.
   static Stream<MonkeyMuxSessionWindowState> get sessionWindowStates =>
       _sessionWindowStates.stream;
+
+  /// Fires when a workspace control channel completes its hello handshake with
+  /// `acp-stream-v1`, allowing reconnecting ACP transports to retry immediately
+  /// instead of waiting out their backoff timer.
+  static Stream<MonkeyMuxControlChannelReadyEvent> get controlChannelReady =>
+      _controlChannelReady.stream;
 
   /// Returns the cached MonkeyMux `(sessionName, windowId)` that owns
   /// [bridgeId] on any of [connectionIds], or null when not cached.
@@ -682,6 +698,13 @@ class MonkeyMuxService implements RemoteMultiplexerService {
         // not have heard this client's visibility, or may hold an old one: the
         // observer outlives reconnections and server replacements.
         _syncClientVisibility(session, sessionName, state);
+        if (status.supportsAcpStreams && !_controlChannelReady.isClosed) {
+          _controlChannelReady.add((
+            hostId: session.hostId,
+            connectionId: session.connectionId,
+            sessionName: sessionName,
+          ));
+        }
       },
       onWindowSnapshot: (window) {
         final cachedWindows = state.windows;
@@ -2577,6 +2600,13 @@ class _MonkeyMuxWindowChangeObserver {
     _controller.add(TmuxWindowListEvent(windows));
   }
 
+  Duration _responseTimeoutFor(_MonkeyMuxControlRequest request) =>
+      (request.priority == SshExecPriority.low
+          ? lowPriorityControlResponseTimeoutOverride
+          : null) ??
+      controlResponseTimeoutOverride ??
+      _oneShotResponseTimeout(request.payload);
+
   Future<_MonkeyMuxControlResponse> runCommand(
     Map<String, Object?> command, {
     SshExecPriority priority = SshExecPriority.normal,
@@ -2587,16 +2617,19 @@ class _MonkeyMuxWindowChangeObserver {
       );
     }
     final request = _MonkeyMuxControlRequest(command, priority: priority);
-    // Arm the deadline before the channel is negotiated. Opening the control
-    // session is unbounded, and a request that is disposed or dropped while
-    // still queued never reaches the write path, so a timeout armed only when
-    // the command is written would leave the caller awaiting forever.
+    // Arm a deadline before the channel is negotiated so a wedged open cannot
+    // leave the caller awaiting forever. While the control session is still
+    // opening, give the open its full [_channelOpenTimeout] instead of
+    // aborting an in-flight SSH exec at the shorter response deadline; once
+    // written in [_drainCommands], the timer resets to the response deadline.
+    final responseTimeout = _responseTimeoutFor(request);
+    final openTimeout = _channelOpenTimeout;
+    final initialTimeout =
+        _controlSession == null && openTimeout > responseTimeout
+        ? openTimeout
+        : responseTimeout;
     request.scheduleTimeout(
-      (priority == SshExecPriority.low
-              ? lowPriorityControlResponseTimeoutOverride
-              : null) ??
-          controlResponseTimeoutOverride ??
-          _oneShotResponseTimeout(request.payload),
+      initialTimeout,
       () => _handleRequestTimeout(request),
     );
     switch (priority) {
@@ -2773,6 +2806,10 @@ class _MonkeyMuxWindowChangeObserver {
           ? _normalCommandQueue.removeFirst()
           : _lowCommandQueue.removeFirst();
       _pendingCommands[request.id] = request;
+      request.rescheduleTimeout(
+        _responseTimeoutFor(request),
+        () => _handleRequestTimeout(request),
+      );
       try {
         controlSession.write(utf8.encode('${jsonEncode(request.payload)}\n'));
       } on Object catch (error, stackTrace) {
@@ -2793,14 +2830,17 @@ class _MonkeyMuxWindowChangeObserver {
     final lastLineAt = _lastLineAt;
     final channelSilent =
         armedAt == null || lastLineAt == null || lastLineAt.isBefore(armedAt);
-    // The server runs `run_command` asynchronously, so a slow low-priority
-    // probe proves nothing about the channel while other lines keep arriving.
-    // A normal-priority stall, an unsent request, or a channel that stayed
-    // silent for the whole window means it is wedged: fail the in-flight
+    // The server runs every `run_command` asynchronously, so a slow shell
+    // command proves nothing about the channel while other lines keep arriving.
+    // A non-shell normal-priority stall, an unsent request, or a channel that
+    // stayed silent for the whole window means it is wedged: fail the in-flight
     // requests and recycle it so the next command runs on a fresh session
     // instead of leaving the UI stuck on a perpetual spinner.
+    final isAsyncShellCommand = request.payload['type'] == 'run_command';
     final recycle =
-        request.priority == SshExecPriority.normal || !sent || channelSilent;
+        (!isAsyncShellCommand && request.priority == SshExecPriority.normal) ||
+        !sent ||
+        channelSilent;
     DiagnosticsLogService.instance.warning(
       'monkeymux.watch',
       'request_timeout',
@@ -3059,6 +3099,15 @@ class _MonkeyMuxControlRequest {
   /// and stall the window switcher on a perpetual spinner.
   void scheduleTimeout(Duration timeout, void Function() onTimeout) {
     if (_timeoutTimer != null) return;
+    armedAt = DateTime.now();
+    _timeoutTimer = Timer(timeout, onTimeout);
+  }
+
+  /// Replaces the active deadline (for example when a queued request is
+  /// actually written to the control channel after channel open finishes).
+  void rescheduleTimeout(Duration timeout, void Function() onTimeout) {
+    if (_completer.isCompleted) return;
+    _timeoutTimer?.cancel();
     armedAt = DateTime.now();
     _timeoutTimer = Timer(timeout, onTimeout);
   }

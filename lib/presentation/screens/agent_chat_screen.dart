@@ -737,7 +737,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         );
       }
     },
-    reconnect: () => unawaited(_ensureConnected()),
+    reconnect: () => unawaited(_ensureConnected(forceReconnect: true)),
     renameSession: () {
       final session = _lastSession;
       if (session != null) {
@@ -992,13 +992,30 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       .firstOrNull
       ?.connectionId;
 
-  Future<void> _ensureConnected({bool takeOver = false}) async {
+  Future<void> _ensureConnected({
+    bool takeOver = false,
+    bool forceReconnect = false,
+  }) async {
     final manager = ref.read(acpSessionManagerProvider);
     final existing = manager.state.byKeyValue(_key.value);
     if (existing != null && existing.isLive) {
-      unawaited(manager.selectSession(_key));
-      unawaited(_ensureSftpClient());
-      return;
+      if (existing.status == AcpConnectionStatus.reconnecting) {
+        final nudged = manager.retryReconnect(
+          _key,
+          resetAttempts: forceReconnect,
+        );
+        if (nudged || !forceReconnect) {
+          unawaited(manager.selectSession(_key));
+          unawaited(_ensureSftpClient());
+          return;
+        }
+        await manager.detachSession(_key);
+        if (!mounted) return;
+      } else {
+        unawaited(manager.selectSession(_key));
+        unawaited(_ensureSftpClient());
+        return;
+      }
     }
     // A new session still being set up belongs to its launch, and has no
     // id to reconnect to.
@@ -3607,7 +3624,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         case _ChatAction.settings:
           await _openConfig();
         case _ChatAction.reconnect:
-          await _ensureConnected();
+          await _ensureConnected(forceReconnect: true);
         case _ChatAction.detach:
           await manager.detachSession(_key);
           if (mounted) _leaveChat();

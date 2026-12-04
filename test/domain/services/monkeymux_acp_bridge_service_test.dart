@@ -382,6 +382,144 @@ void main() {
     });
   });
 
+  testWidgets(
+    'initial hello write error cleans up channel and handshake timer before '
+    'reconnecting',
+    (tester) async {
+      final client = MockSshClient();
+      var attempts = 0;
+      late _TestChannel secondChannel;
+      final firstChannel = _TestChannel(
+        onWrite: (_) => throw StateError('broken pipe on hello'),
+      );
+      secondChannel = _TestChannel(
+        onWrite: (value) {
+          if ((jsonDecode(value) as Map)['type'] != 'hello') return;
+          secondChannel.addText(
+            _frame({
+              'version': 1,
+              'type': 'hello',
+              'bridgeId': _bridgeId,
+              'clientId': _otherBridgeId,
+              'canSend': true,
+              'bridge': _metadata(),
+            }),
+          );
+        },
+      );
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((_) {
+        attempts += 1;
+        return Future.value(
+          attempts == 1 ? firstChannel.session : secondChannel.session,
+        );
+      });
+
+      final transport = _bridgeService().connect(
+        sessionProvider: () async => _sshSession(client),
+        bridgeId: _bridgeId,
+        providerId: 'copilot',
+        reconnectBackoff: const [Duration(milliseconds: 50)],
+        handshakeTimeout: const Duration(milliseconds: 200),
+      );
+
+      await tester.pump();
+      expect(attempts, 1);
+      expect(firstChannel.localCloseCount, 1);
+      expect(transport.isConnected, isFalse);
+
+      // Reconnect succeeds on attempt 2, and the cancelled handshake timer
+      // from attempt 1 must not tear down the live channel later.
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(attempts, 2);
+      expect(transport.isConnected, isTrue);
+
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(transport.isConnected, isTrue);
+      expect(attempts, 2);
+
+      await tester.runAsync(() async {
+        await transport.close();
+        await firstChannel.remoteClose();
+        await secondChannel.remoteClose();
+      });
+    },
+  );
+
+  testWidgets(
+    'reconnectNow with resetAttempts cancels backoff and replaces a stalled '
+    'handshake attempt',
+    (tester) async {
+      final client = MockSshClient();
+      var calls = 0;
+      _TestChannel makeLiveChannel() {
+        late _TestChannel ch;
+        return ch = _TestChannel(
+          onWrite: (value) {
+            if ((jsonDecode(value) as Map)['type'] != 'hello') return;
+            ch.addText(
+              _frame({
+                'version': 1,
+                'type': 'hello',
+                'bridgeId': _bridgeId,
+                'clientId': _otherBridgeId,
+                'canSend': true,
+                'bridge': _metadata(),
+              }),
+            );
+          },
+        );
+      }
+
+      final firstChannel = makeLiveChannel();
+      final stalledHandshakeChannel = _TestChannel();
+      final recoveredChannel = makeLiveChannel();
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((_) {
+        calls += 1;
+        if (calls == 1) return Future.value(firstChannel.session);
+        if (calls == 2) return Future.value(stalledHandshakeChannel.session);
+        return Future.value(recoveredChannel.session);
+      });
+
+      final transport = _bridgeService().connect(
+        sessionProvider: () async => _sshSession(client),
+        bridgeId: _bridgeId,
+        providerId: 'copilot',
+        reconnectBackoff: const [Duration(seconds: 30)],
+        handshakeTimeout: const Duration(seconds: 30),
+      );
+      await tester.pump();
+      expect(transport.isConnected, isTrue);
+
+      // Drop connection so the transport enters the 30s backoff timer.
+      await firstChannel.remoteClose();
+      await tester.pump();
+      expect(transport.isConnected, isFalse);
+      expect(calls, 1);
+
+      // Non-reset nudge wakes the sleeping backoff timer immediately.
+      expect(transport.reconnectNow(), isTrue);
+      await tester.pump();
+      expect(calls, 2);
+      expect(transport.isConnected, isFalse);
+
+      // While attempt 2 is stalled waiting on its hello reply, a non-reset
+      // nudge leaves it alone, while resetAttempts: true closes it and opens a
+      // fresh channel immediately.
+      expect(transport.reconnectNow(), isFalse);
+      expect(transport.reconnectNow(resetAttempts: true), isTrue);
+      await tester.pump();
+      expect(stalledHandshakeChannel.localCloseCount, 1);
+      expect(calls, 3);
+      expect(transport.isConnected, isTrue);
+
+      await tester.runAsync(() async {
+        await transport.close();
+        await stalledHandshakeChannel.remoteClose();
+        await recoveredChannel.remoteClose();
+      });
+    },
+  );
+
   setUpAll(() {
     registerFallbackValue(Uint8List(0));
     registerFallbackValue(SshExecPriority.normal);
@@ -4665,6 +4803,35 @@ touch "$HOME/installed"
       expect(h.sshAttaches, hasLength(1));
       expect(h.commands.last, contains("'connect'"));
       expect(framesOfType(h.streamFrames, 'acp_stream_open'), isEmpty);
+    });
+
+    test('wakes a reconnecting transport immediately when controlChannelReady '
+        'fires after recovery', () async {
+      final h = harness(connectionId: 1815);
+      final transport = h.bridge.connect(
+        sessionProvider: () async => h.session,
+        bridgeId: _bridgeId,
+        providerId: 'copilot',
+        // Long backoff so waking only happens via controlChannelReady.
+        reconnectBackoff: const [Duration(seconds: 30)],
+      );
+      addTearDown(transport.close);
+      await _waitUntil(() => transport.isConnected);
+      expect(h.controls, hasLength(1));
+
+      // Drop the control channel; the transport enters its 30s backoff.
+      await h.controls.single.remoteClose();
+      await _waitUntil(() => !transport.isConnected);
+
+      // Another consumer brings the control channel back up and completes
+      // hello (emitting controlChannelReady). The transport should wake
+      // without waiting out the 30s backoff timer.
+      final windows = h.mux
+          .watchWindowChanges(h.session, 'work')
+          .listen((_) {});
+      addTearDown(windows.cancel);
+      await _waitUntil(() => transport.isConnected);
+      expect(h.controls, hasLength(2));
     });
   });
 }

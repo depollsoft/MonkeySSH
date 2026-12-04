@@ -897,6 +897,8 @@ final class MonkeyMuxAcpBridgeService {
       Duration(seconds: 1),
       Duration(seconds: 2),
       Duration(seconds: 4),
+      Duration(seconds: 4),
+      Duration(seconds: 4),
     ],
     Duration handshakeTimeout = const Duration(seconds: 10),
     int lastAcknowledgedSequence = 0,
@@ -1126,6 +1128,11 @@ final class MonkeyMuxAcpTransport
        _heartbeatInterval = heartbeatInterval,
        _clock = clock,
        _maxFrameBytes = maxFrameBytes {
+    if (_monkeyMux != null) {
+      _controlReadySub = MonkeyMuxService.controlChannelReady.listen(
+        _onControlChannelReady,
+      );
+    }
     scheduleMicrotask(() {
       _emitState(MonkeyMuxAcpTransportStatus.connecting);
       unawaited(_openChannel());
@@ -1193,6 +1200,11 @@ final class MonkeyMuxAcpTransport
 
   _AcpBridgeChannel? _channel;
   StreamSubscription<Uint8List>? _stdoutSubscription;
+  // Cancelled in _doReleaseResources().
+  // ignore: cancel_subscriptions
+  StreamSubscription<MonkeyMuxControlChannelReadyEvent>? _controlReadySub;
+  int? _lastHostId;
+  int? _lastConnectionId;
   Timer? _reconnectTimer;
   Timer? _handshakeTimer;
   Future<void>? _closeFuture;
@@ -1252,8 +1264,61 @@ final class MonkeyMuxAcpTransport
   int get lastDeliveredSequence => _lastDeliveredSequence;
 
   /// Whether the writer handshake completed.
-  @visibleForTesting
   bool get isConnected => _connected;
+
+  /// Nudges a reconnecting transport to retry right away instead of waiting out
+  /// its backoff timer.
+  ///
+  /// When [resetAttempts] is `true` (an explicit user retry), the backoff
+  /// counter resets and any in-flight open or handshake attempt is replaced
+  /// immediately so a stalled attempt cannot keep the chat stuck reconnecting.
+  bool reconnectNow({bool resetAttempts = false}) {
+    if (_closed || _terminalFailure || _connected) return false;
+    final hadTimer = _reconnectTimer != null;
+    if (!hadTimer && !resetAttempts) return false;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    if (resetAttempts) {
+      _reconnectAttempt = 0;
+      _replayComplete = false;
+      _statusRequested = false;
+      _stopHeartbeat();
+      _discardWireInput();
+      _handshakeHighWaterSequence = null;
+      _replayWindowRetainedFrom = null;
+      _replayWindowHighWaterSequence = null;
+      _handshakeTimer?.cancel();
+      _handshakeTimer = null;
+      final channel = _channel;
+      _channel = null;
+      unawaited(_stdoutSubscription?.cancel());
+      _stdoutSubscription = null;
+      channel?.close();
+    }
+    _diagnostics.info(
+      'acp.transport',
+      'reconnect_nudged',
+      fields: {
+        'providerHash': _providerHash,
+        'bridgeId': _bridgeId,
+        'attempt': _reconnectAttempt,
+        'resetAttempts': resetAttempts,
+        'cancelledBackoff': hadTimer,
+      },
+    );
+    unawaited(_openChannel());
+    return true;
+  }
+
+  void _onControlChannelReady(MonkeyMuxControlChannelReadyEvent event) {
+    if (_closed || _terminalFailure || _connected) return;
+    if (_reconnectTimer == null) return;
+    final matchesHost = _lastHostId != null && event.hostId == _lastHostId;
+    final matchesConnection =
+        _lastConnectionId != null && event.connectionId == _lastConnectionId;
+    if (_lastHostId != null && !matchesHost && !matchesConnection) return;
+    reconnectNow();
+  }
 
   /// Whether the first handshake deliberately skipped superseded replay.
   bool didSkipHistoricalReplay() => _skippedHistoricalReplay;
@@ -1436,6 +1501,8 @@ final class MonkeyMuxAcpTransport
     _AcpBridgeChannel? channel;
     try {
       session = await _sessionProvider();
+      _lastHostId = session.hostId;
+      _lastConnectionId = session.connectionId;
       final installation = await _installer.ensureInstalled(
         session,
         priority: SshExecPriority.normal,
@@ -1531,6 +1598,10 @@ final class MonkeyMuxAcpTransport
         },
       );
     } on Object catch (error) {
+      if (channel != null && identical(_channel, channel)) {
+        _handleChannelLoss(generation, error);
+        return;
+      }
       channel?.close();
       if (generation == _generation && !_closed && !_terminalFailure) {
         _scheduleReconnect(error);
@@ -3161,6 +3232,9 @@ final class MonkeyMuxAcpTransport
     final stdoutSubscription = _stdoutSubscription;
     _stdoutSubscription = null;
     await stdoutSubscription?.cancel();
+    final controlReadySub = _controlReadySub;
+    _controlReadySub = null;
+    await controlReadySub?.cancel();
     final channel = _channel;
     _channel = null;
     channel?.close();

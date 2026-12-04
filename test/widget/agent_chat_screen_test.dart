@@ -4511,4 +4511,25 @@ void main() {
     expect(find.text('second queued'), findsNothing);
     expect(find.text('first queued updated'), findsOneWidget);
   });
+
+  testWidgets(
+    'tapping Reconnect while reconnecting triggers an immediate retry with '
+    'resetAttempts',
+    (tester) async {
+      final session = fakeAcpSession(status: AcpConnectionStatus.reconnecting);
+      final manager = FakeAcpSessionManager(sessions: [session]);
+      await tester.pumpWidget(_wrap(manager));
+      await tester.pumpAndSettle();
+
+      await tester.tap(findTooltip('Chat actions'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Reconnect'));
+      await tester.pumpAndSettle();
+
+      expect(manager.retryReconnectCalls, [
+        (key: session.key.value, resetAttempts: false),
+        (key: session.key.value, resetAttempts: true),
+      ]);
+    },
+  );
 }
