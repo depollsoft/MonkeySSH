@@ -195,7 +195,11 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
       await _waitUntil(() => transport.isConnected);
 
       final hello = channels.single.frames.first;
-      expect(hello['capabilities'], ['writer_lease', 'transcript_tail']);
+      expect(hello['capabilities'], [
+        'writer_lease',
+        'background_work',
+        'transcript_tail',
+      ]);
       expect(hello['deviceLabel'], 'iPad');
       expect(hello['clientToken'], _token);
       expect(hello['takeover'], isTrue);

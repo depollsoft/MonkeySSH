@@ -428,6 +428,10 @@ class _FakeAcpServer implements AcpTransport {
     });
   }
 
+  void pushNotification(String method, Map<String, Object?> params) {
+    _push({'jsonrpc': '2.0', 'method': method, 'params': params});
+  }
+
   /// Sends a permission request with an auto-allocated id and returns it.
   Object requestPermission(String sessionId, String toolCallId) {
     final id = 'srv-${++_serverRequestId}';
@@ -7567,6 +7571,50 @@ void registerDomainServicesAcpSessionManagerTests() {
           );
         },
       );
+
+      test('bridge-primed background work snapshot restores monitors and '
+          'commands on attach', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!;
+        final now = DateTime.now().toUtc();
+        server.pushNotification(kAcpBackgroundWorkSnapshotMethod, {
+          'commands': [
+            {
+              'sessionId': key.acpSessionId,
+              'toolCallId': 'toolu_bg',
+              'title': 'npm run dev',
+              'description': 'Dev server',
+              'command': 'npm run dev',
+              'taskId': 'bk1',
+            },
+          ],
+          'watches': [
+            {
+              'sessionId': key.acpSessionId,
+              'toolCallId': 'toolu_mon',
+              'taskId': 'mt1',
+              'kind': 'monitor',
+              'description': 'CI checks',
+              'startedAtMs': now.millisecondsSinceEpoch,
+              'expiresAtMs': now
+                  .add(const Duration(minutes: 5))
+                  .millisecondsSinceEpoch,
+            },
+          ],
+        });
+        await _pump();
+        final work = manager.state.byKeyValue(key.value)!.backgroundWork;
+        expect(work.commands['toolu_bg']?.description, 'Dev server');
+        expect(work.watches['toolu_mon']?.description, 'CI checks');
+        expect(work.watches['toolu_mon']?.kind, AcpBackgroundWatchKind.monitor);
+
+        // Live terminal_exit after snapshot removes the command cleanly.
+        server.pushUpdate(key.acpSessionId, probeBackgroundBashExit());
+        await _pump();
+        final afterExit = manager.state.byKeyValue(key.value)!.backgroundWork;
+        expect(afterExit.commands, isEmpty);
+        expect(afterExit.watches['toolu_mon']?.description, 'CI checks');
+      });
     });
   });
 }

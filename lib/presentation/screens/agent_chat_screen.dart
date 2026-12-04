@@ -3602,15 +3602,20 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   Future<bool> _confirmStopSession(AcpSessionState session) async {
     final title = acpSessionDisplayTitle(session);
+    final activeForeground =
+        session.hasActiveWork || session.promptStatus != AcpPromptStatus.idle;
+    final message = activeForeground
+        ? '${session.providerLabel} is still working on the remote host. '
+              'Stopping ends the active turn and shuts down the remote session.'
+        : '${session.providerLabel} still has active monitors or scheduled '
+              'tasks on the remote host. Stopping ends them and shuts down the '
+              'remote session.';
     final confirmed = await showDialog<bool>(
       context: context,
       requestFocus: terminalOverlayRouteRequestFocus(context),
       builder: (dialogContext) => AlertDialog(
         title: Text('Stop $title?'),
-        content: Text(
-          '${session.providerLabel} is still working on the remote host. '
-          'Stopping ends the active turn and shuts down the remote session.',
-        ),
+        content: Text(message),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
@@ -3646,7 +3651,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           if (mounted) _leaveChat();
         case _ChatAction.stop:
           if ((session.hasActiveWork ||
-                  session.promptStatus != AcpPromptStatus.idle) &&
+                  session.promptStatus != AcpPromptStatus.idle ||
+                  session.backgroundWork.watches.isNotEmpty) &&
               (!await _confirmStopSession(session) || !mounted)) {
             return;
           }

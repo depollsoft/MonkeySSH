@@ -2687,6 +2687,7 @@ class AcpSessionManager {
             autoApprovePermissions: autoApprovePermissions,
           ),
           diagnostics: _diagnostics,
+          clock: _clock,
           // Only a process this launch started lacks the saved settings.
           afterFreshInitialize: startedBridge
               ? _savedModelProviderApplier(hostId, launch.providerId)
@@ -3882,6 +3883,7 @@ class _BridgeAttachment {
     AcpInitializeResult? initialization,
     AcpClientCapabilityService? capabilityService,
     DiagnosticsLogger? diagnostics,
+    DateTime Function()? clock,
     Future<int> Function(AcpClient client)? afterFreshInitialize,
   }) : _session = session,
        _capabilityServiceFactory = capabilityServiceFactory,
@@ -3892,9 +3894,25 @@ class _BridgeAttachment {
          session.client,
          transportStates: session.transportStates,
          diagnostics: diagnostics,
-       );
+       ) {
+    _backgroundWork = AcpBackgroundWorkTracker(
+      clock: clock ?? DateTime.now,
+      onExpired: _notifyBackgroundWorkChanged,
+    );
+    if (session.client.latestBackgroundWorkSnapshot case final snapshot?) {
+      _backgroundWork.replaceSnapshot(snapshot);
+    }
+    _backgroundSnapshotsSub = session.client.backgroundWorkSnapshots.listen(
+      _onBackgroundWorkSnapshot,
+    );
+    _backgroundUpdatesSub = session.client.updates.listen(_onBackgroundUpdate);
+    _backgroundTransportSub = session.transportStates.listen(
+      _onBackgroundTransportState,
+    );
+  }
 
   static const int _maxMcpUiEventOwners = 512;
+  static const int _maxTrackedChildParents = 512;
 
   final AcpBridgeKey bridgeKey;
   final String providerId;
@@ -3903,6 +3921,96 @@ class _BridgeAttachment {
 
   /// The connection's sign-in state, shared by every session on it.
   final AcpAuthStatusTracker authStatus;
+
+  late final AcpBackgroundWorkTracker _backgroundWork;
+  final _backgroundWorkChanges = StreamController<void>.broadcast(sync: true);
+  final LinkedHashMap<String, String> _childParents =
+      LinkedHashMap<String, String>();
+  StreamSubscription<AcpBackgroundWorkSnapshot>? _backgroundSnapshotsSub;
+  StreamSubscription<AcpSessionNotification>? _backgroundUpdatesSub;
+  StreamSubscription<MonkeyMuxAcpTransportState>? _backgroundTransportSub;
+
+  /// Fires whenever attachment-scoped live background commands or watches
+  /// change (from a bridge snapshot, live tool update, expiry, or disconnect).
+  Stream<void> get backgroundWorkChanges => _backgroundWorkChanges.stream;
+
+  /// Projects the attachment's wire-order reconciled background commands and
+  /// watches for one session tree, combined with that session's [agentTurn].
+  AcpBackgroundWork backgroundWorkFor({
+    required bool Function(String sessionId) ownsSession,
+    required String? Function(String sessionId) scopeFor,
+    required bool agentTurn,
+  }) => _backgroundWork.project(
+    ownsSession: ownsSession,
+    scopeFor: scopeFor,
+    agentTurn: agentTurn,
+  );
+
+  void _notifyBackgroundWorkChanged() {
+    if (!_backgroundWorkChanges.isClosed) {
+      _backgroundWorkChanges.add(null);
+    }
+  }
+
+  String _rootSessionOf(String sessionId) {
+    var current = sessionId;
+    final visited = <String>{};
+    while (visited.add(current)) {
+      final parent = _childParents[current];
+      if (parent == null) break;
+      current = parent;
+    }
+    return current;
+  }
+
+  void _onBackgroundWorkSnapshot(AcpBackgroundWorkSnapshot snapshot) {
+    if (_backgroundWork.replaceSnapshot(snapshot)) {
+      _notifyBackgroundWorkChanged();
+    }
+  }
+
+  void _onBackgroundUpdate(AcpSessionNotification notification) {
+    if (notification.update case AcpActivityUpdate(
+      kind: 'subagent_update',
+      :final fields,
+    )) {
+      final child = AcpJson.identifier(fields, 'sessionId');
+      if (child != null && child != notification.sessionId) {
+        _childParents.remove(child);
+        _childParents[child] = notification.sessionId;
+        while (_childParents.length > _maxTrackedChildParents) {
+          _childParents.remove(_childParents.keys.first);
+        }
+      }
+      return;
+    }
+    if (notification.isReplay) return;
+    final update = notification.update;
+    if (update is! AcpToolCallUpdate) return;
+    final sessionId = notification.sessionId;
+    final root = _rootSessionOf(sessionId);
+    if (client.connection.isLoadingSession(sessionId) ||
+        (root != sessionId && client.connection.isLoadingSession(root))) {
+      return;
+    }
+    if (_backgroundWork.observe(
+      scope: sessionId,
+      sessionId: sessionId,
+      update: update,
+      promptOpen: true,
+      sameScope: (other) => _rootSessionOf(other) == root,
+    )) {
+      _notifyBackgroundWorkChanged();
+    }
+  }
+
+  void _onBackgroundTransportState(MonkeyMuxAcpTransportState state) {
+    if (state.status != MonkeyMuxAcpTransportStatus.connected &&
+        state.status != MonkeyMuxAcpTransportStatus.connecting &&
+        _backgroundWork.reset()) {
+      _notifyBackgroundWorkChanged();
+    }
+  }
 
   /// Sends saved model provider settings to a process initialized here for
   /// the first time, returning how many it refused.
@@ -4005,6 +4113,11 @@ class _BridgeAttachment {
       // rebind and replay them without duplicating or auto-answering them.
       await _capabilityService?.detach();
     }
+    await _backgroundSnapshotsSub?.cancel();
+    await _backgroundUpdatesSub?.cancel();
+    await _backgroundTransportSub?.cancel();
+    _backgroundWork.dispose();
+    await _backgroundWorkChanges.close();
     await authStatus.close();
     await _session.close();
   }
@@ -4201,9 +4314,7 @@ class _SessionController {
       AcpBackgroundWorkTracker(
         clock: _clock,
         onExpired: () {
-          if (!_disposed) {
-            _update((s) => s.copyWith(backgroundWork: _backgroundWork.state));
-          }
+          if (!_disposed) _syncBackgroundWork();
         },
       );
   AcpTimelineBuilder? _loadingTimelineBuilder;
@@ -4244,6 +4355,7 @@ class _SessionController {
   StreamSubscription<AcpSessionNotification>? _updatesSub;
   StreamSubscription<McpUiToolEvent>? _mcpUiToolEventsSub;
   StreamSubscription<AcpHostPrompt>? _hostPromptsSub;
+  StreamSubscription<void>? _backgroundWorkChangesSub;
   var _handoffConfigGeneration = 0;
   StreamSubscription<List<cap.AcpPendingClientRequest>>? _capabilityRequestsSub;
   StreamSubscription<MonkeyMuxAcpTransportState>? _transportSub;
@@ -5574,6 +5686,29 @@ class _SessionController {
     _mcpUiToolEventsSub = attachment.mcpUiToolEvents.listen(_onMcpUiToolEvent);
     _hostPromptsSub?.cancel();
     _hostPromptsSub = attachment.client.hostPrompts.listen(_onHostPrompt);
+    _backgroundWorkChangesSub?.cancel();
+    _backgroundWorkChangesSub = attachment.backgroundWorkChanges.listen(
+      (_) => _syncBackgroundWork(),
+    );
+    _syncBackgroundWork();
+  }
+
+  AcpBackgroundWork _effectiveBackgroundWork() => attachment.backgroundWorkFor(
+    ownsSession: _ownsSession,
+    scopeFor: _childScope,
+    agentTurn: _backgroundWork.state.agentTurn,
+  );
+
+  void _syncBackgroundWork() {
+    if (_disposed ||
+        !_state.attached ||
+        _state.status != AcpConnectionStatus.ready) {
+      return;
+    }
+    final next = _effectiveBackgroundWork();
+    if (next != _state.backgroundWork) {
+      _update((s) => s.copyWith(backgroundWork: next));
+    }
   }
 
   void _onMcpUiToolEvent(McpUiToolEvent event) {
@@ -5932,7 +6067,7 @@ class _SessionController {
               _detachedTurnInFlight ||
               _state.promptStatus != AcpPromptStatus.idle,
         )) {
-      _state = _state.copyWith(backgroundWork: _backgroundWork.state);
+      _state = _state.copyWith(backgroundWork: _effectiveBackgroundWork());
     }
     // Classify a suggestion list on arrival: the update pump can apply it
     // after the load response has already ended the load, and a replayed or
@@ -6780,7 +6915,7 @@ class _SessionController {
         _backgroundWork.endAgentTurn();
         _update(
           (s) => s.copyWith(
-            backgroundWork: _backgroundWork.state,
+            backgroundWork: _effectiveBackgroundWork(),
             promptStatus: AcpPromptStatus.streaming,
             clearLastStopReason: true,
             clearError: true,
@@ -6799,7 +6934,7 @@ class _SessionController {
           final endedTimeline = _endPromptTurn();
           _update(
             (s) => s.copyWith(
-              backgroundWork: _backgroundWork.state,
+              backgroundWork: _effectiveBackgroundWork(),
               timeline: endedTimeline,
               promptStatus: AcpPromptStatus.idle,
               lastStopReason: result.stopReason,
@@ -6847,7 +6982,7 @@ class _SessionController {
             final endedTimeline = _endPromptTurn();
             _update(
               (s) => s.copyWith(
-                backgroundWork: _backgroundWork.state,
+                backgroundWork: _effectiveBackgroundWork(),
                 timeline: endedTimeline,
                 promptStatus: AcpPromptStatus.idle,
                 lastStopReason: result.stopReason,
@@ -7308,6 +7443,7 @@ class _SessionController {
         ),
         initialization: priorInitialization,
         capabilityService: priorCapabilityService,
+        clock: _clock,
       );
       _manager._attachments[bridgeKey.value] = target;
     }
@@ -7735,6 +7871,8 @@ class _SessionController {
     await _mcpUiToolEventsSub?.cancel();
     await _hostPromptsSub?.cancel();
     _hostPromptsSub = null;
+    await _backgroundWorkChangesSub?.cancel();
+    _backgroundWorkChangesSub = null;
     final updatePump = _sessionUpdatePumpFuture;
     if (updatePump != null) await updatePump;
     _pendingSessionUpdates.clear();
@@ -7772,9 +7910,16 @@ class _SessionController {
       );
     }
     // Only a ready, attached connection confirms background work.
-    if ((!_state.attached || _state.status != AcpConnectionStatus.ready) &&
-        _backgroundWork.reset()) {
-      _state = _state.copyWith(backgroundWork: AcpBackgroundWork.none);
+    if (!_state.attached || _state.status != AcpConnectionStatus.ready) {
+      _backgroundWork.reset();
+      if (!_state.backgroundWork.isEmpty) {
+        _state = _state.copyWith(backgroundWork: AcpBackgroundWork.none);
+      }
+    } else {
+      final next = _effectiveBackgroundWork();
+      if (next != _state.backgroundWork) {
+        _state = _state.copyWith(backgroundWork: next);
+      }
     }
     // Rebuild under a new identity through the single copyWith path so no
     // field can ever be silently dropped when the key changes.

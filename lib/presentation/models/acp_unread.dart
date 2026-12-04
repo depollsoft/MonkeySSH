@@ -682,6 +682,7 @@ final class _DigestCounter {
           }
         case AcpToolStatus.pending ||
             AcpToolStatus.running ||
+            AcpToolStatus.paused ||
             AcpToolStatus.cancelled:
           break;
       }

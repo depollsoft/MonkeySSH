@@ -148,8 +148,12 @@ void registerAcpBackgroundActivityTests() {
       final watch = items.last;
       expect(watch.title, 'Watching: probe ticks');
       expect(watch.detail, 'Monitor');
+      expect(watch.phase, AcpActivityPhase.waiting);
       expect(watch.until, expires);
-      expect(acpActivitySummary(items), '2 running');
+      expect(acpActivitySummary(items), '1 running · 1 watching');
+
+      // A single passive watch or schedule names itself in the collapsed bar.
+      expect(acpActivitySummary([watch]), 'Watching: probe ticks');
 
       final bare = acpOngoingActivity(
         _session(
@@ -189,6 +193,73 @@ void registerAcpBackgroundActivityTests() {
       expect(status(working), p.AcpStreamStatus.streaming);
       expect(acpSessionActivityDisplay(idle).label, 'ready');
       expect(acpSessionActivityDisplay(working).label, 'working');
+    });
+
+    test('live monitor and scheduled wakeup update transcript cards, header '
+        'status, and activity summaries', () {
+      final expires = _started.add(const Duration(minutes: 2));
+      final monitorTimeline = _timeline(probeMonitor());
+      final watchingSession = _session(
+        monitorTimeline,
+        work: AcpBackgroundWork(
+          watches: {
+            'toolu_mon': AcpLiveBackgroundWatch(
+              sessionId: 'root',
+              taskId: 'mt1',
+              description: 'probe ticks',
+              startedAt: _started,
+              expiresAt: expires,
+            ),
+          },
+        ),
+      );
+      final monitorCard = _card(watchingSession);
+      expect(monitorCard.status, p.AcpToolStatus.running);
+      expect(monitorCard.backgroundStatusLabel, 'watching');
+      expect(monitorCard.completedAt, isNull);
+      expect(acpSessionActivityDisplay(watchingSession).label, 'watching');
+      expect(acpSessionActivityDisplay(watchingSession).isReady, isTrue);
+
+      final wakeupTimeline = _timeline([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'toolu_wake',
+          'name': 'ScheduleWakeup',
+          'title': 'ScheduleWakeup',
+          'kind': 'other',
+          'rawInput': {'delaySeconds': 120, 'reason': 'Check deploy'},
+          'status': 'completed',
+        },
+      ]);
+      final scheduledSession = _session(
+        wakeupTimeline,
+        work: AcpBackgroundWork(
+          watches: {
+            'toolu_wake': AcpLiveBackgroundWatch(
+              sessionId: 'root',
+              taskId: 'toolu_wake',
+              kind: AcpBackgroundWatchKind.schedule,
+              description: 'Check deploy',
+              startedAt: _started,
+              expiresAt: expires,
+            ),
+          },
+        ),
+      );
+      final wakeupCard = _card(scheduledSession);
+      expect(wakeupCard.status, p.AcpToolStatus.pending);
+      expect(wakeupCard.backgroundStatusLabel, 'scheduled');
+      expect(wakeupCard.completedAt, isNull);
+      expect(acpSessionActivityDisplay(scheduledSession).label, 'scheduled');
+      expect(acpSessionActivityDisplay(scheduledSession).isReady, isTrue);
+      final scheduleItems = acpOngoingActivity(
+        scheduledSession,
+        mapAcpSessionTimeline(scheduledSession),
+        const [],
+      );
+      expect(scheduleItems.single.kind, AcpActivityKind.schedule);
+      expect(scheduleItems.single.phase, AcpActivityPhase.waiting);
+      expect(acpActivitySummary(scheduleItems), 'Scheduled: Check deploy');
     });
   });
 }

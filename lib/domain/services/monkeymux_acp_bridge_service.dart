@@ -11,6 +11,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/acp_authentication.dart';
+import '../models/acp_background_work.dart';
 import '../models/acp_handoff.dart';
 import '../models/acp_json.dart';
 import '../models/acp_provider.dart';
@@ -1506,6 +1507,7 @@ final class MonkeyMuxAcpTransport
         // Bridges without the writer lease ignore these fields.
         'capabilities': [
           monkeyMuxAcpWriterLeaseCapability,
+          kAcpBackgroundWorkBridgeCapability,
           if (_pendingOnlyHandshakeRequested) 'transcript_tail',
         ],
         'deviceLabel': _deviceLabel,

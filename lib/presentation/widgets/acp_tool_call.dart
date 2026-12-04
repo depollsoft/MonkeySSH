@@ -39,6 +39,7 @@ extension AcpToolStatusPresentation on AcpToolStatus {
   String get label => switch (this) {
     AcpToolStatus.pending => 'Pending',
     AcpToolStatus.running => 'Running',
+    AcpToolStatus.paused => 'Paused',
     AcpToolStatus.completed => 'Completed',
     AcpToolStatus.failed => 'Failed',
     AcpToolStatus.cancelled => 'Cancelled',
@@ -310,11 +311,12 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
             ],
             Flexible(
               child: Text(
-                switch (call.presentation) {
-                  AcpCommandToolPresentation(runsInBackground: true) =>
-                    'in background',
-                  _ => 'running',
-                },
+                call.backgroundStatusLabel ??
+                    switch (call.presentation) {
+                      AcpCommandToolPresentation(runsInBackground: true) =>
+                        'in background',
+                      _ => 'running',
+                    },
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: monoStyle.copyWith(fontSize: 11, color: primaryText),
@@ -322,21 +324,45 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
             ),
           ],
         );
-      case AcpToolStatus.pending:
+      case AcpToolStatus.paused:
         return Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.schedule, size: 13, color: surfaces.mutedText),
+            Icon(
+              Icons.pause_circle_outline,
+              size: 13,
+              color: surfaces.mutedText,
+            ),
             const SizedBox(width: 3),
             Flexible(
               child: Text(
-                'pending',
+                'paused',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: monoStyle.copyWith(
                   fontSize: 11,
                   color: surfaces.mutedText,
                 ),
+              ),
+            ),
+          ],
+        );
+      case AcpToolStatus.pending:
+        final label = call.backgroundStatusLabel ?? 'pending';
+        final color = call.backgroundStatusLabel != null
+            ? primaryText
+            : surfaces.mutedText;
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.schedule, size: 13, color: color),
+            const SizedBox(width: 3),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: monoStyle.copyWith(fontSize: 11, color: color),
               ),
             ),
           ],

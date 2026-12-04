@@ -70,11 +70,19 @@ void registerWidgetAcpBackgroundWorkTests() {
                 ),
                 AcpOngoingItem(
                   AcpActivityKind.watch,
-                  AcpActivityPhase.running,
+                  AcpActivityPhase.waiting,
                   'Watching: probe ticks',
                   'Monitor',
                   const AcpActivityDetailsTarget('Watching', 'Monitor'),
                   until: DateTime(2026, 11, 29, 16, 5),
+                ),
+                AcpOngoingItem(
+                  AcpActivityKind.schedule,
+                  AcpActivityPhase.waiting,
+                  'Scheduled: Check deploy',
+                  'Scheduled',
+                  const AcpActivityDetailsTarget('Scheduled', 'Scheduled'),
+                  until: DateTime(2026, 11, 29, 16, 10),
                 ),
                 const AcpOngoingItem(
                   AcpActivityKind.background,
@@ -89,7 +97,7 @@ void registerWidgetAcpBackgroundWorkTests() {
             theme,
           ),
         );
-        await tester.tap(find.text('3 running'));
+        await tester.tap(find.text('2 running · 1 watching · 1 scheduled'));
         await tester.pump();
 
         final description = tester.widget<Text>(
@@ -105,7 +113,10 @@ void registerWidgetAcpBackgroundWorkTests() {
         );
         expect(find.text('Watching: probe ticks'), findsOneWidget);
         expect(find.text('Monitor · Ends by 4:05 PM'), findsOneWidget);
+        expect(find.text('Scheduled: Check deploy'), findsOneWidget);
+        expect(find.text('Scheduled · Fires at 4:10 PM'), findsOneWidget);
         expect(find.byIcon(Icons.visibility_outlined), findsOneWidget);
+        expect(find.byIcon(Icons.schedule_outlined), findsOneWidget);
         expect(find.byIcon(Icons.terminal), findsNWidgets(2));
         expect(
           tester.widget<Text>(find.text('npm run watch')).style?.fontFamily,
@@ -144,6 +155,39 @@ void registerWidgetAcpBackgroundWorkTests() {
         expect(find.text('in background'), findsNothing);
         expect(find.text('Ran in background'), findsOneWidget);
         expect(find.text('Open output'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      });
+
+      testWidgets('monitor and schedule cards render live waiting labels '
+          '($name)', (tester) async {
+        await tester.pumpWidget(
+          _wrap(
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                AcpToolCallView(
+                  toolCall: AcpToolCall(
+                    id: 'toolu_mon',
+                    title: 'Monitor',
+                    status: AcpToolStatus.running,
+                    backgroundStatusLabel: 'watching',
+                  ),
+                ),
+                AcpToolCallView(
+                  toolCall: AcpToolCall(
+                    id: 'toolu_wake',
+                    title: 'ScheduleWakeup',
+                    backgroundStatusLabel: 'scheduled',
+                  ),
+                ),
+              ],
+            ),
+            theme,
+          ),
+        );
+        await tester.pump();
+        expect(find.text('watching'), findsOneWidget);
+        expect(find.text('scheduled'), findsOneWidget);
         expect(tester.takeException(), isNull);
       });
     }

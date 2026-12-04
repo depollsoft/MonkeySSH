@@ -18,11 +18,13 @@ const _maxTrackedCalls = 256;
 const _maxLiveItems = 64;
 
 /// Follows the work an agent does outside its prompt turns, from live
-/// notifications only: background commands, watches, and output the agent
+/// notifications and live-bridge attach snapshots: background commands,
+/// watches/monitors, workflows, scheduled wakeups/crons, and output the agent
 /// sends with no prompt open.
 ///
 /// Replayed or reloaded history never confirms that work is still running,
-/// so callers pass only notifications received live.
+/// so callers pass only notifications received live or snapshots primed by a
+/// live MonkeyMux bridge.
 class AcpBackgroundWorkTracker {
   /// Creates a tracker. [onExpired] runs when time alone changed [state].
   AcpBackgroundWorkTracker({
@@ -46,6 +48,8 @@ class AcpBackgroundWorkTracker {
   final void Function() _onExpired;
   final AcpBackgroundTimerFactory _timerFactory;
   final _calls = <String, AcpBackgroundToolView>{};
+  final _wireToolIds = <String, String>{};
+  final _snapshotWatchIds = <String>{};
   final _rootCalls = <String>{};
   AcpBackgroundWork _state = AcpBackgroundWork.none;
   DateTime? _lastAgentOutputAt;
@@ -57,12 +61,15 @@ class AcpBackgroundWorkTracker {
 
   /// Applies one live [update] from [sessionId], whose child scope is [scope]
   /// (`null` for the root session). [promptOpen] says whether a prompt turn
-  /// is in flight. Returns whether [state] changed.
+  /// is in flight. [sameScope], when provided, constrains task-stop removals
+  /// to items whose session belongs to the same session tree. Returns whether
+  /// [state] changed.
   bool observe({
     required String? scope,
     required String sessionId,
     required AcpSessionUpdate update,
     required bool promptOpen,
+    bool Function(String sessionId)? sameScope,
   }) {
     if (_disposed) return false;
     final before = _state;
@@ -70,7 +77,7 @@ class AcpBackgroundWorkTracker {
     final root = scope == null && !_isNested(update.meta);
     switch (update) {
       case AcpToolCallUpdate():
-        _observeTool(scope, sessionId, update);
+        _observeTool(scope, sessionId, update, sameScope: sameScope);
         if (root && update.isInitial) _agentOutput(promptOpen: promptOpen);
       case AcpContentChunkUpdate(:final kind)
           when root &&
@@ -84,6 +91,125 @@ class AcpBackgroundWorkTracker {
     }
     _schedule();
     return !identical(before, _state);
+  }
+
+  /// Hydrates live background commands and watches from a snapshot primed by a
+  /// running MonkeyMux bridge when this client attached. Existing newer items
+  /// already observed live on this connection are preserved. Returns whether
+  /// [state] changed.
+  bool adoptSnapshot(
+    AcpBackgroundWorkSnapshot snapshot, {
+    required bool Function(String sessionId) ownsSession,
+    required String? Function(String sessionId) scopeFor,
+  }) {
+    if (_disposed || snapshot.isEmpty) return false;
+    final before = _state;
+    final now = _clock();
+    _pruneWatches(now);
+    final commands = Map.of(_state.commands);
+    final watches = Map.of(_state.watches);
+    for (final entry in snapshot.commands) {
+      if (!ownsSession(entry.command.sessionId)) continue;
+      final id = acpScopedToolId(
+        scopeFor(entry.command.sessionId),
+        entry.toolCallId,
+      );
+      if (!commands.containsKey(id)) {
+        commands[id] = entry.command;
+        _wireToolIds[id] = entry.toolCallId;
+      }
+    }
+    for (final entry in snapshot.watches) {
+      if (!ownsSession(entry.watch.sessionId) || _expired(entry.watch, now)) {
+        continue;
+      }
+      final id = acpScopedToolId(
+        scopeFor(entry.watch.sessionId),
+        entry.toolCallId,
+      );
+      if (!watches.containsKey(id)) {
+        watches[id] = entry.watch;
+        _wireToolIds[id] = entry.toolCallId;
+        _snapshotWatchIds.add(id);
+      }
+    }
+    _trim(commands);
+    _trim(watches);
+    _pruneWireToolIds(commands, watches);
+    _replace(commands: commands, watches: watches);
+    _schedule();
+    return !identical(before, _state);
+  }
+
+  /// Replaces tracked background commands and watches with an authoritative
+  /// bridge-primed snapshot in wire order, scoping each item by its owning
+  /// session id so multi-session bridges never collide. Returns whether
+  /// [state] changed.
+  bool replaceSnapshot(AcpBackgroundWorkSnapshot snapshot) {
+    if (_disposed) return false;
+    final before = _state;
+    final now = _clock();
+    _wireToolIds.clear();
+    _snapshotWatchIds.clear();
+    final commands = <String, AcpLiveBackgroundCommand>{};
+    final watches = <String, AcpLiveBackgroundWatch>{};
+    for (final entry in snapshot.commands) {
+      final id = acpScopedToolId(entry.command.sessionId, entry.toolCallId);
+      commands[id] = entry.command;
+      _wireToolIds[id] = entry.toolCallId;
+    }
+    for (final entry in snapshot.watches) {
+      if (_expired(entry.watch, now)) continue;
+      final id = acpScopedToolId(entry.watch.sessionId, entry.toolCallId);
+      watches[id] = entry.watch;
+      _wireToolIds[id] = entry.toolCallId;
+      _snapshotWatchIds.add(id);
+    }
+    // Drop cached call views for items that left the authoritative snapshot,
+    // while keeping unrelated in-flight launching calls intact.
+    for (final oldId in _state.commands.keys) {
+      if (!commands.containsKey(oldId)) _calls.remove(oldId);
+    }
+    for (final oldId in _state.watches.keys) {
+      if (!watches.containsKey(oldId)) _calls.remove(oldId);
+    }
+    _trim(commands);
+    _trim(watches);
+    _pruneWireToolIds(commands, watches);
+    _replace(commands: commands, watches: watches);
+    _schedule();
+    return !identical(before, _state);
+  }
+
+  /// Projects tracked commands and watches for one session tree, re-scoping
+  /// keys with [scopeFor] (so root tool calls use bare wire IDs and child
+  /// tool calls use child-scoped IDs).
+  AcpBackgroundWork project({
+    required bool Function(String sessionId) ownsSession,
+    required String? Function(String sessionId) scopeFor,
+    bool agentTurn = false,
+  }) {
+    final now = _clock();
+    final commands = <String, AcpLiveBackgroundCommand>{};
+    for (final MapEntry(:key, :value) in _state.commands.entries) {
+      if (!ownsSession(value.sessionId)) continue;
+      final wireId = _wireToolIds[key] ?? key;
+      commands[acpScopedToolId(scopeFor(value.sessionId), wireId)] = value;
+    }
+    final watches = <String, AcpLiveBackgroundWatch>{};
+    for (final MapEntry(:key, :value) in _state.watches.entries) {
+      if (!ownsSession(value.sessionId) || _expired(value, now)) continue;
+      final wireId = _wireToolIds[key] ?? key;
+      watches[acpScopedToolId(scopeFor(value.sessionId), wireId)] = value;
+    }
+    if (commands.isEmpty && watches.isEmpty && !agentTurn) {
+      return AcpBackgroundWork.none;
+    }
+    return AcpBackgroundWork(
+      commands: commands,
+      watches: watches,
+      agentTurn: agentTurn,
+    );
   }
 
   /// Ends an unprompted turn: a prompt started or answered. Returns whether
@@ -101,6 +227,8 @@ class AcpBackgroundWorkTracker {
     _timer?.cancel();
     _timer = null;
     _calls.clear();
+    _wireToolIds.clear();
+    _snapshotWatchIds.clear();
     _rootCalls.clear();
     _lastAgentOutputAt = null;
     final changed = !_state.isEmpty;
@@ -144,7 +272,12 @@ class AcpBackgroundWorkTracker {
     return true;
   }
 
-  void _observeTool(String? scope, String sessionId, AcpToolCallUpdate update) {
+  void _observeTool(
+    String? scope,
+    String sessionId,
+    AcpToolCallUpdate update, {
+    bool Function(String sessionId)? sameScope,
+  }) {
     if (update.toolCallId.isEmpty) return;
     final id = acpScopedToolId(scope, update.toolCallId);
     final view = (_calls.remove(id) ?? const AcpBackgroundToolView()).merge(
@@ -171,34 +304,94 @@ class AcpBackgroundWorkTracker {
         taskId: command.taskId,
         outputPath: command.outputPath,
       );
+      _wireToolIds[id] = update.toolCallId;
     }
 
     final watch = view.watch;
-    if (watch != null &&
-        !watches.containsKey(id) &&
-        (status == AcpToolStatus.completed ||
-            status == AcpToolStatus.inProgress)) {
+    final existingWatch = watches[id];
+    final snapshotBackedWatch =
+        existingWatch != null && _snapshotWatchIds.contains(id);
+    final watchActive =
+        status == AcpToolStatus.completed ||
+        status == AcpToolStatus.inProgress ||
+        status == AcpToolStatus.paused ||
+        (snapshotBackedWatch && status == null);
+    if (status == AcpToolStatus.failed ||
+        status == AcpToolStatus.cancelled ||
+        view.isDisqualifiedWatch) {
+      watches.remove(id);
+      _snapshotWatchIds.remove(id);
+    } else if (watch != null && watchActive) {
       final now = _clock();
-      watches[id] = AcpLiveBackgroundWatch(
-        sessionId: sessionId,
-        taskId: watch.taskId,
-        description: _bounded(watch.description),
-        startedAt: now,
-        expiresAt: watch.persistent
-            ? null
-            : now.add(watch.timeout ?? defaultWatchTimeout),
-      );
-    } else if (watches.containsKey(id) &&
-        (status == AcpToolStatus.failed || status == AcpToolStatus.cancelled)) {
+      final startedAt = existingWatch?.startedAt ?? now;
+      final DateTime? expiresAt;
+      if (watch.persistent &&
+          (watch.hasExplicitPersistence || !snapshotBackedWatch)) {
+        expiresAt = null;
+      } else if (snapshotBackedWatch &&
+          existingWatch.expiresAt == null &&
+          !watch.hasExplicitPersistence) {
+        expiresAt = null;
+      } else if (watch.scheduledFor != null) {
+        expiresAt = watch.scheduledFor;
+      } else if (watch.timeout != null) {
+        expiresAt = startedAt.add(watch.timeout!);
+      } else if (snapshotBackedWatch && !watch.hasExplicitPersistence) {
+        expiresAt = existingWatch.expiresAt;
+      } else {
+        expiresAt =
+            existingWatch?.expiresAt ?? startedAt.add(defaultWatchTimeout);
+      }
+      if (expiresAt == null || now.isBefore(expiresAt)) {
+        final taskId =
+            !watch.hasExplicitTaskId &&
+                existingWatch != null &&
+                (snapshotBackedWatch ||
+                    existingWatch.taskId != update.toolCallId)
+            ? existingWatch.taskId
+            : watch.taskId;
+        final recurring = snapshotBackedWatch && !watch.hasExplicitRecurring
+            ? existingWatch.recurring
+            : watch.recurring;
+        watches[id] = AcpLiveBackgroundWatch(
+          sessionId: sessionId,
+          taskId: taskId,
+          kind: watch.kind,
+          description:
+              _bounded(watch.description) ?? existingWatch?.description,
+          scheduleExpression:
+              _bounded(watch.scheduleExpression) ??
+              existingWatch?.scheduleExpression,
+          startedAt: startedAt,
+          expiresAt: expiresAt,
+          recurring: recurring,
+        );
+        _wireToolIds[id] = update.toolCallId;
+      } else {
+        watches.remove(id);
+        _snapshotWatchIds.remove(id);
+      }
+    } else if (!snapshotBackedWatch) {
+      // Retract provisional watches if merged metadata no longer describes a
+      // live watch. Snapshot-backed watches survive sparse status-only updates
+      // that omit the original tool name or input.
       watches.remove(id);
     }
 
     if (view.stoppedTaskId case final stopped?) {
-      commands.removeWhere((_, item) => item.taskId == stopped);
-      watches.removeWhere((_, item) => item.taskId == stopped);
+      commands.removeWhere(
+        (_, item) =>
+            item.taskId == stopped &&
+            (sameScope == null || sameScope(item.sessionId)),
+      );
+      watches.removeWhere(
+        (_, item) =>
+            item.taskId == stopped &&
+            (sameScope == null || sameScope(item.sessionId)),
+      );
     }
 
-    if (!finished || commands.containsKey(id)) {
+    if (!finished || commands.containsKey(id) || watches.containsKey(id)) {
       _calls[id] = view;
       while (_calls.length > _maxTrackedCalls) {
         _calls.remove(_calls.keys.first);
@@ -212,7 +405,18 @@ class AcpBackgroundWorkTracker {
     _rootCalls.retainAll(_calls.keys);
     _trim(commands);
     _trim(watches);
+    _pruneWireToolIds(commands, watches);
     _replace(commands: commands, watches: watches);
+  }
+
+  void _pruneWireToolIds(
+    Map<String, AcpLiveBackgroundCommand> commands,
+    Map<String, AcpLiveBackgroundWatch> watches,
+  ) {
+    _wireToolIds.removeWhere(
+      (id, _) => !commands.containsKey(id) && !watches.containsKey(id),
+    );
+    _snapshotWatchIds.retainAll(watches.keys);
   }
 
   static void _trim(Map<String, Object> items) {
@@ -240,13 +444,12 @@ class AcpBackgroundWorkTracker {
 
   void _pruneWatches(DateTime now) {
     if (!_state.watches.values.any((watch) => _expired(watch, now))) return;
-    _replace(
-      commands: _state.commands,
-      watches: {
-        for (final MapEntry(:key, :value) in _state.watches.entries)
-          if (!_expired(value, now)) key: value,
-      },
-    );
+    final watches = {
+      for (final MapEntry(:key, :value) in _state.watches.entries)
+        if (!_expired(value, now)) key: value,
+    };
+    _pruneWireToolIds(_state.commands, watches);
+    _replace(commands: _state.commands, watches: watches);
   }
 
   static bool _expired(AcpLiveBackgroundWatch watch, DateTime now) =>

@@ -3,6 +3,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/acp_background_work.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/services/acp_background_work_tracker.dart';
 
@@ -217,6 +218,367 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
         ])
         ..feed([probeAgentChunk('child says hi')], scope: 'child-session');
       expect(harness.tracker.state.agentTurn, isFalse);
+    });
+
+    test('updates an in-progress monitor in place when metadata arrives', () {
+      final harness = _Harness()
+        ..feed([
+          {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'm_live',
+            'name': 'Monitor',
+            'status': 'in_progress',
+          },
+        ], promptOpen: true);
+      final initial = harness.tracker.state.watches['m_live']!;
+      expect(initial.taskId, 'm_live');
+      expect(initial.description, isNull);
+
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'm_live',
+          'rawInput': {'description': 'PR checks', 'timeout_ms': 120000},
+          '_meta': {
+            'claudeCode': {
+              'toolName': 'Monitor',
+              'toolResponse': {'taskId': 'mt9', 'timeoutMs': 120000},
+            },
+          },
+          'status': 'completed',
+        },
+      ], promptOpen: true);
+      final updated = harness.tracker.state.watches['m_live']!;
+      expect(updated.taskId, 'mt9');
+      expect(updated.description, 'PR checks');
+      expect(updated.startedAt, initial.startedAt);
+      expect(
+        updated.expiresAt,
+        initial.startedAt.add(const Duration(minutes: 2)),
+      );
+    });
+
+    test('adoptSnapshot restores live commands and watches with remaining '
+        'expiry timers and skips expired items', () {
+      final harness = _Harness();
+      final started = harness.now.subtract(const Duration(minutes: 2));
+      final liveExpiry = harness.now.add(const Duration(minutes: 3));
+      final expired = harness.now.subtract(const Duration(seconds: 5));
+      final snapshot = AcpBackgroundWorkSnapshot.tryFromJson({
+        'commands': [
+          {
+            'sessionId': 'root',
+            'toolCallId': 'bg1',
+            'title': 'npm run dev',
+            'command': 'npm run dev',
+            'taskId': 'b1',
+          },
+          {'sessionId': 'other', 'toolCallId': 'bg_other', 'title': 'ignored'},
+        ],
+        'watches': [
+          {
+            'sessionId': 'root',
+            'toolCallId': 'mon1',
+            'taskId': 'mt1',
+            'kind': 'monitor',
+            'description': 'Watch CI',
+            'startedAtMs': started.millisecondsSinceEpoch,
+            'expiresAtMs': liveExpiry.millisecondsSinceEpoch,
+          },
+          {
+            'sessionId': 'root',
+            'toolCallId': 'mon_expired',
+            'taskId': 'mt_old',
+            'kind': 'monitor',
+            'startedAtMs': started.millisecondsSinceEpoch,
+            'expiresAtMs': expired.millisecondsSinceEpoch,
+          },
+        ],
+      })!;
+
+      final changed = harness.tracker.adoptSnapshot(
+        snapshot,
+        ownsSession: (id) => id == 'root',
+        scopeFor: (id) => id == 'root' ? null : id,
+      );
+      expect(changed, isTrue);
+      expect(harness.tracker.state.commands.keys, ['bg1']);
+      expect(harness.tracker.state.watches.keys, ['mon1']);
+      expect(harness.pending!.delay, const Duration(minutes: 3));
+
+      harness.elapse(const Duration(minutes: 3));
+      expect(harness.tracker.state.watches, isEmpty);
+      expect(harness.expirations, 1);
+    });
+
+    test('retracts provisional watches when merged metadata marks them '
+        'durable or daemon', () {
+      final harness = _Harness()
+        ..feed([
+          {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'cron_dur',
+            'name': 'CronCreate',
+            'status': 'in_progress',
+          },
+        ], promptOpen: true);
+      expect(harness.tracker.state.watches, hasLength(1));
+
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'cron_dur',
+          'rawInput': {'cron': '0 9 * * *', 'prompt': 'Daily', 'durable': true},
+          'status': 'completed',
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches, isEmpty);
+    });
+
+    test('replaceSnapshot reconciles with subsequent live exits and respects '
+        'session-scoped stops', () {
+      final harness = _Harness();
+      final started = harness.now;
+      final snapshot = AcpBackgroundWorkSnapshot.tryFromJson({
+        'commands': [
+          {
+            'sessionId': 'sess-a',
+            'toolCallId': 'bg_a',
+            'title': 'dev A',
+            'taskId': 'dev',
+          },
+          {
+            'sessionId': 'sess-b',
+            'toolCallId': 'bg_b',
+            'title': 'dev B',
+            'taskId': 'dev',
+          },
+        ],
+        'watches': [
+          {
+            'sessionId': 'sess-a',
+            'toolCallId': 'mon_a',
+            'taskId': 'mt1',
+            'kind': 'monitor',
+            'startedAtMs': started.millisecondsSinceEpoch,
+            'expiresAtMs': started
+                .add(const Duration(minutes: 5))
+                .millisecondsSinceEpoch,
+          },
+        ],
+      })!;
+
+      harness.tracker.replaceSnapshot(snapshot);
+      // Stopping task "dev" in sess-a must only remove sess-a's command.
+      harness.tracker.observe(
+        scope: 'sess-a',
+        sessionId: 'sess-a',
+        update: AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'stop_a',
+          'name': 'stop_bash',
+          'rawInput': {'shellId': 'dev'},
+          'status': 'completed',
+        }),
+        promptOpen: true,
+        sameScope: (other) => other == 'sess-a',
+      );
+      final projA = harness.tracker.project(
+        ownsSession: (id) => id == 'sess-a',
+        scopeFor: (id) => id == 'sess-a' ? null : id,
+      );
+      final projB = harness.tracker.project(
+        ownsSession: (id) => id == 'sess-b',
+        scopeFor: (id) => id == 'sess-b' ? null : id,
+      );
+      expect(projA.commands, isEmpty);
+      expect(projA.watches.keys, ['mon_a']);
+      expect(projB.commands.keys, ['bg_b']);
+    });
+
+    test('preserves snapshot-backed watches across sparse status-only and '
+        'name-only updates and retracts on failure or disqualification', () {
+      final harness = _Harness();
+      final started = harness.now;
+      final snapshot = AcpBackgroundWorkSnapshot.tryFromJson({
+        'commands': const <Object?>[],
+        'watches': [
+          {
+            'sessionId': 'root',
+            'toolCallId': 'mon_live',
+            'taskId': 'mt_real',
+            'kind': 'monitor',
+            'description': 'Watch deploy',
+            'startedAtMs': started.millisecondsSinceEpoch,
+          },
+          {
+            'sessionId': 'root',
+            'toolCallId': 'cron_live',
+            'taskId': 'cron_real',
+            'kind': 'cron',
+            'description': 'Session poll',
+            'scheduleExpression': '*/5 * * * *',
+            'startedAtMs': started.millisecondsSinceEpoch,
+            'expiresAtMs': started
+                .add(const Duration(minutes: 5))
+                .millisecondsSinceEpoch,
+            'recurring': false,
+          },
+        ],
+      })!;
+
+      harness.tracker.replaceSnapshot(snapshot);
+
+      // Sparse status-only update (no name/input) must keep restored watch.
+      harness.tracker.observe(
+        scope: 'root',
+        sessionId: 'root',
+        update: AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'mon_live',
+          'status': 'completed',
+        }),
+        promptOpen: true,
+      );
+      var projected = harness.tracker.project(
+        ownsSession: (id) => id == 'root',
+        scopeFor: (id) => id == 'root' ? null : id,
+      );
+      expect(projected.watches['mon_live']?.taskId, 'mt_real');
+      expect(projected.watches['mon_live']?.description, 'Watch deploy');
+      expect(projected.watches['mon_live']?.expiresAt, isNull);
+
+      // Sparse name-only update must not overwrite taskId with toolCallId
+      // fallback or invent a default timeout for a persistent watch.
+      harness.tracker.observe(
+        scope: 'root',
+        sessionId: 'root',
+        update: AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'mon_live',
+          'name': 'Monitor',
+          'status': 'completed',
+        }),
+        promptOpen: true,
+      );
+      // Sparse name-only update on one-shot cron must preserve recurring/expiry.
+      harness.tracker.observe(
+        scope: 'root',
+        sessionId: 'root',
+        update: AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'cron_live',
+          'name': 'CronCreate',
+          'status': 'completed',
+        }),
+        promptOpen: true,
+      );
+      projected = harness.tracker.project(
+        ownsSession: (id) => id == 'root',
+        scopeFor: (id) => id == 'root' ? null : id,
+      );
+      expect(projected.watches['mon_live']?.taskId, 'mt_real');
+      expect(projected.watches['mon_live']?.expiresAt, isNull);
+      expect(projected.watches['cron_live']?.taskId, 'cron_real');
+      expect(projected.watches['cron_live']?.recurring, isFalse);
+      expect(
+        projected.watches['cron_live']?.expiresAt,
+        started.toUtc().add(const Duration(minutes: 5)),
+      );
+
+      // Stopping the real task ID still matches the preserved monitor.
+      harness.tracker.observe(
+        scope: 'root',
+        sessionId: 'root',
+        update: AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'stop_mon',
+          'name': 'TaskStop',
+          'rawInput': {'task_id': 'mt_real'},
+          'status': 'completed',
+        }),
+        promptOpen: true,
+      );
+      projected = harness.tracker.project(
+        ownsSession: (id) => id == 'root',
+        scopeFor: (id) => id == 'root' ? null : id,
+      );
+      expect(projected.watches.containsKey('mon_live'), isFalse);
+      expect(projected.watches.containsKey('cron_live'), isTrue);
+
+      // Disqualifying metadata (durable: true) retracts the restored cron.
+      harness.tracker.observe(
+        scope: 'root',
+        sessionId: 'root',
+        update: AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'cron_live',
+          'rawInput': {'durable': true},
+          'status': 'completed',
+        }),
+        promptOpen: true,
+      );
+      projected = harness.tracker.project(
+        ownsSession: (id) => id == 'root',
+        scopeFor: (id) => id == 'root' ? null : id,
+      );
+      expect(projected.watches, isEmpty);
+
+      // Explicit failure also retracts a snapshot-backed watch.
+      harness.tracker.replaceSnapshot(snapshot);
+      harness.tracker.observe(
+        scope: 'root',
+        sessionId: 'root',
+        update: AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'mon_live',
+          'status': 'failed',
+        }),
+        promptOpen: true,
+      );
+      projected = harness.tracker.project(
+        ownsSession: (id) => id == 'root',
+        scopeFor: (id) => id == 'root' ? null : id,
+      );
+      expect(projected.watches.containsKey('mon_live'), isFalse);
+
+      // Persistent monitor with timeout_ms stays persistent both locally and
+      // when a sparse update after a snapshot carries timeoutMs.
+      harness.tracker.replaceSnapshot(snapshot);
+      harness.tracker.observe(
+        scope: 'root',
+        sessionId: 'root',
+        update: AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'mon_live',
+          'name': 'Monitor',
+          '_meta': {
+            'claudeCode': {
+              'toolResponse': {'timeoutMs': 120000},
+            },
+          },
+          'status': 'completed',
+        }),
+        promptOpen: true,
+      );
+      harness.tracker.observe(
+        scope: 'root',
+        sessionId: 'root',
+        update: AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'mon_persist_local',
+          'name': 'Monitor',
+          'rawInput': {'persistent': true, 'timeout_ms': 120000},
+          'status': 'completed',
+        }),
+        promptOpen: true,
+      );
+      projected = harness.tracker.project(
+        ownsSession: (id) => id == 'root',
+        scopeFor: (id) => id == 'root' ? null : id,
+      );
+      expect(projected.watches['mon_live']?.expiresAt, isNull);
+      expect(projected.watches['mon_persist_local']?.expiresAt, isNull);
     });
   });
 }

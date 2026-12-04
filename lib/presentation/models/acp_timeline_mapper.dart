@@ -50,6 +50,8 @@ final Expando<_CachedMappedEntry> _sharedStreamingEntryMappings =
     Expando<_CachedMappedEntry>('ACP streaming timeline entry');
 final Expando<_CachedMappedEntry> _sharedBackgroundEntryMappings =
     Expando<_CachedMappedEntry>('ACP background command entry');
+final Expando<_CachedMappedEntry> _sharedWatchEntryMappings =
+    Expando<_CachedMappedEntry>('ACP background watch entry');
 
 // The builder reuses tool-content and image objects across successive entry
 // snapshots (status updates, appended chunks), so expensive per-object work
@@ -262,6 +264,7 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
           inBackground: state.backgroundWork.commands.containsKey(
             entry.toolCallId,
           ),
+          liveWatch: state.backgroundWork.watches[entry.toolCallId],
         ),
       _ => _mapTimelineEntryCached(
         entry,
@@ -269,6 +272,9 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
         inBackground:
             entry is d.AcpToolCallEntry &&
             state.backgroundWork.commands.containsKey(entry.toolCallId),
+        liveWatch: entry is d.AcpToolCallEntry
+            ? state.backgroundWork.watches[entry.toolCallId]
+            : null,
       ),
     };
     if (mapped != null) entries.add(mapped);
@@ -302,7 +308,23 @@ AcpTimelineEntry? _mapTimelineEntryCached(
   d.AcpTimelineEntry entry, {
   required bool streaming,
   bool inBackground = false,
+  d.AcpLiveBackgroundWatch? liveWatch,
 }) {
+  if (liveWatch != null && entry is d.AcpToolCallEntry) {
+    final cached = _sharedWatchEntryMappings[entry];
+    final desiredLabel = _watchStatusLabel(liveWatch.kind);
+    if (cached?.value case final AcpToolCallEntry mapped
+        when mapped.toolCall.backgroundStatusLabel == desiredLabel) {
+      return mapped;
+    }
+    final mapped = _mapToolCall(
+      entry,
+      inBackground: inBackground,
+      liveWatch: liveWatch,
+    );
+    _sharedWatchEntryMappings[entry] = _CachedMappedEntry(mapped);
+    return mapped;
+  }
   final mappings = inBackground
       ? _sharedBackgroundEntryMappings
       : streaming
@@ -854,7 +876,8 @@ String _markdownLinkText(String text) =>
     text.replaceAllMapped(RegExp(r'[\\\[\]]'), (m) => '\\${m[0]}');
 
 /// Maps a tool call. [inBackground] marks a command confirmed still running
-/// after its call completed.
+/// after its call completed, and [liveWatch] marks a live monitor, workflow,
+/// or scheduled wait.
 AcpToolCallEntry _mapToolCall(
   d.AcpToolCallEntry entry, {
   ({
@@ -865,6 +888,7 @@ AcpToolCallEntry _mapToolCall(
   })?
   sessions,
   bool inBackground = false,
+  d.AcpLiveBackgroundWatch? liveWatch,
 }) {
   final rawMcpUiAttachments = entry.mcpUiAttachments.isNotEmpty
       ? entry.mcpUiAttachments
@@ -1032,8 +1056,16 @@ AcpToolCallEntry _mapToolCall(
 
   final mappedKind = _mapToolKind(entry.toolKind);
   final background = d.acpBackgroundCommandFacts(entry);
+  final watchStatusLabel = liveWatch == null
+      ? null
+      : _watchStatusLabel(liveWatch.kind);
   final mappedStatus = inBackground
       ? AcpToolStatus.running
+      : liveWatch != null
+      ? (liveWatch.kind == d.AcpBackgroundWatchKind.schedule ||
+                liveWatch.kind == d.AcpBackgroundWatchKind.cron
+            ? AcpToolStatus.pending
+            : AcpToolStatus.running)
       : _mapToolStatus(entry.status);
   final resolvedName = resolveAcpToolName(entry);
   final resolvedTitle = (entry.title?.isNotEmpty ?? false)
@@ -1135,13 +1167,16 @@ AcpToolCallEntry _mapToolCall(
       startedAt: entry.startedAt,
       updatedAt: entry.updatedAt,
       // A background command's call completes when it detaches; it ends at
-      // its terminal exit, the call's last update.
-      completedAt: inBackground
+      // its terminal exit, the call's last update. Live watches and scheduled
+      // waits likewise stay open until they end or expire.
+      completedAt: inBackground || liveWatch != null
           ? null
           : (background?.exited ?? false)
           ? entry.updatedAt ?? entry.completedAt
           : entry.completedAt,
       isStreaming: isStreaming,
+      backgroundStatusLabel:
+          watchStatusLabel ?? (inBackground ? 'in background' : null),
       presentation: presentation,
       resources: resources,
       mcpUiAttachments: mcpUiAttachments,
@@ -1353,11 +1388,19 @@ AcpToolStatus _mapToolStatus(d.AcpToolStatus? status) =>
     switch (status?.value) {
       'pending' => AcpToolStatus.pending,
       'in_progress' => AcpToolStatus.running,
+      'paused' => AcpToolStatus.paused,
       'completed' => AcpToolStatus.completed,
       'failed' => AcpToolStatus.failed,
       'cancelled' => AcpToolStatus.cancelled,
       _ => AcpToolStatus.pending,
     };
+
+String _watchStatusLabel(d.AcpBackgroundWatchKind kind) => switch (kind) {
+  d.AcpBackgroundWatchKind.monitor => 'watching',
+  d.AcpBackgroundWatchKind.workflow => 'in background',
+  d.AcpBackgroundWatchKind.schedule ||
+  d.AcpBackgroundWatchKind.cron => 'scheduled',
+};
 
 /// Formats opaque ACP tool input/output as bounded, YAML-like text and reports
 /// whether the payload is structured, including JSON encoded inside a string.

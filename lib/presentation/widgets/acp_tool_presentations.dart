@@ -1202,6 +1202,11 @@ class _BatchItemRow extends StatelessWidget {
         size: 14,
         color: surfaces.mutedText,
       ),
+      AcpToolStatus.paused => Icon(
+        Icons.pause_circle_outline,
+        size: 14,
+        color: surfaces.mutedText,
+      ),
     };
 
     final subject = item.subject?.trim();

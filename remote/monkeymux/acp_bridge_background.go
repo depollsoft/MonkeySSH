@@ -1,0 +1,1167 @@
+package main
+
+import (
+	"encoding/json"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	acpBackgroundWorkCapability      = "background_work"
+	acpBackgroundWorkSnapshotMethod  = "monkeyssh/background_work/snapshot"
+	acpBackgroundMaxTrackedCalls     = 256
+	acpBackgroundMaxLiveItems        = 64
+	acpBackgroundDefaultWatchTimeout = 10 * time.Minute
+	acpBackgroundMaxResultChars      = 4096
+	acpBackgroundMaxFieldChars       = 512
+	acpBackgroundOutputFileMarker    = "output is being written to:"
+)
+
+var (
+	acpBackgroundIDPattern = regexp.MustCompile(
+		`(?i)^\s*(?:command )?running in (?:the )?background with id:\s*([A-Za-z0-9_-]+)`,
+	)
+	acpWatchStartedPattern = regexp.MustCompile(
+		`(?i)^\s*monitor started \(task ([A-Za-z0-9_-]+)`,
+	)
+	acpTaskRefPattern = regexp.MustCompile(
+		`(?i)\b(?:task|job|shell|timer|schedule)(?:\s+(?:id\s*)?[:#]?\s*|\s*[:#]\s*)([A-Za-z0-9_-]+)`,
+	)
+	acpIDParenPattern = regexp.MustCompile(
+		`(?i)\((?:id|task|job)\s*[:=]?\s*([A-Za-z0-9_-]+)`,
+	)
+	acpExpiresInPattern = regexp.MustCompile(
+		`(?i)(?:expires|fires|wake\s*up|wakes?\s*up)\s+in\s+(\d+)\s*(ms|s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)\b`,
+	)
+)
+
+type acpBackgroundKey struct {
+	sessionID  string
+	toolCallID string
+}
+
+type acpBackgroundToolView struct {
+	toolCallID     string
+	name           string
+	title          string
+	kind           string
+	status         string
+	input          map[string]any
+	hasTerminal    bool
+	terminalOutput string
+	contentText    string
+	rawOutputText  string
+	rawOutputMap   map[string]any
+	toolResponse   map[string]any
+	exited         bool
+}
+
+type acpBackgroundCommandItem struct {
+	SessionID   string `json:"sessionId"`
+	ToolCallID  string `json:"toolCallId"`
+	Title       string `json:"title"`
+	Description string `json:"description,omitempty"`
+	Command     string `json:"command,omitempty"`
+	TaskID      string `json:"taskId,omitempty"`
+	OutputPath  string `json:"outputPath,omitempty"`
+}
+
+type acpBackgroundWatchItem struct {
+	SessionID          string `json:"sessionId"`
+	ToolCallID         string `json:"toolCallId"`
+	TaskID             string `json:"taskId"`
+	Kind               string `json:"kind"`
+	Description        string `json:"description,omitempty"`
+	ScheduleExpression string `json:"scheduleExpression,omitempty"`
+	StartedAtMs        int64  `json:"startedAtMs"`
+	ExpiresAtMs        int64  `json:"expiresAtMs,omitempty"`
+	Recurring          bool   `json:"recurring,omitempty"`
+}
+
+// acpBackgroundTracker retains live background commands, monitors/watches,
+// workflows, and scheduled wakeups observed on a running provider process so
+// attaching clients restore them immediately across reconnects and device
+// switches. All state stays strictly in memory and is cleared when the
+// provider exits.
+type acpBackgroundTracker struct {
+	calls        map[acpBackgroundKey]*acpBackgroundToolView
+	callOrder    []acpBackgroundKey
+	commands     map[acpBackgroundKey]acpBackgroundCommandItem
+	commandOrder []acpBackgroundKey
+	watches      map[acpBackgroundKey]acpBackgroundWatchItem
+	watchOrder   []acpBackgroundKey
+}
+
+func (b *acpBridge) sessionInAnyLoadLocked(sessionID string) bool {
+	if len(b.loadingSessions) == 0 || sessionID == "" {
+		return false
+	}
+	for _, root := range b.loadingSessions {
+		if b.sessionInTreeLocked(sessionID, root) {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *acpBridge) rootSessionIDLocked(sessionID string) string {
+	if index, ok := b.childIndex[sessionID]; ok && b.childAssociations[index].root != "" {
+		return b.childAssociations[index].root
+	}
+	return sessionID
+}
+
+func (b *acpBridge) observeBackgroundUpdateLocked(envelope acpEnvelope, now time.Time) bool {
+	if envelope.method != "session/update" || len(envelope.Params) == 0 {
+		return false
+	}
+	var params struct {
+		SessionID string `json:"sessionId"`
+		Update    struct {
+			SessionUpdate string           `json:"sessionUpdate"`
+			ToolCallID    string           `json:"toolCallId"`
+			Name          *string          `json:"name"`
+			Title         *string          `json:"title"`
+			Kind          *string          `json:"kind"`
+			Status        *string          `json:"status"`
+			RawInput      json.RawMessage  `json:"rawInput"`
+			RawOutput     json.RawMessage  `json:"rawOutput"`
+			Content       []map[string]any `json:"content"`
+			Meta          map[string]any   `json:"_meta"`
+		} `json:"update"`
+	}
+	if json.Unmarshal(envelope.Params, &params) != nil {
+		return false
+	}
+	if !validAcpSessionID(params.SessionID) || params.Update.ToolCallID == "" {
+		return false
+	}
+	if params.Update.SessionUpdate != "tool_call" && params.Update.SessionUpdate != "tool_call_update" {
+		return false
+	}
+	if b.sessionInAnyLoadLocked(params.SessionID) {
+		return false
+	}
+	originRoot := b.rootSessionIDLocked(params.SessionID)
+	return b.background.observeTool(
+		params.SessionID,
+		params.Update.ToolCallID,
+		params.Update.Name,
+		params.Update.Title,
+		params.Update.Kind,
+		params.Update.Status,
+		params.Update.RawInput,
+		params.Update.RawOutput,
+		params.Update.Content,
+		params.Update.Meta,
+		now,
+		func(itemSessionID string) bool {
+			return b.rootSessionIDLocked(itemSessionID) == originRoot
+		},
+	)
+}
+
+func (b *acpBridge) forgetBackgroundWorkLocked() {
+	b.background.reset()
+}
+
+func (b *acpBridge) primedBackgroundWorkLocked(now time.Time) (acpWireMessage, bool) {
+	return b.backgroundWorkSnapshotFrameLocked(now, false)
+}
+
+func (b *acpBridge) backgroundWorkSnapshotFrameLocked(now time.Time, includeEmpty bool) (acpWireMessage, bool) {
+	commands, watches := b.background.snapshot(now)
+	if !includeEmpty && len(commands) == 0 && len(watches) == 0 {
+		return acpWireMessage{}, false
+	}
+	payload, err := json.Marshal(struct {
+		Version string `json:"jsonrpc"`
+		Method  string `json:"method"`
+		Params  struct {
+			Commands []acpBackgroundCommandItem `json:"commands"`
+			Watches  []acpBackgroundWatchItem   `json:"watches"`
+		} `json:"params"`
+	}{
+		Version: "2.0",
+		Method:  acpBackgroundWorkSnapshotMethod,
+		Params: struct {
+			Commands []acpBackgroundCommandItem `json:"commands"`
+			Watches  []acpBackgroundWatchItem   `json:"watches"`
+		}{
+			Commands: commands,
+			Watches:  watches,
+		},
+	})
+	if err != nil {
+		return acpWireMessage{}, false
+	}
+	frame := acpWireMessage{
+		Version:  acpBridgeProtocolVersion,
+		Type:     "output",
+		BridgeID: b.id,
+		Data:     payload,
+	}
+	if !acpWireFrameFits(frame) {
+		return acpWireMessage{}, false
+	}
+	return frame, true
+}
+
+func (t *acpBackgroundTracker) reset() {
+	t.calls = nil
+	t.callOrder = nil
+	t.commands = nil
+	t.commandOrder = nil
+	t.watches = nil
+	t.watchOrder = nil
+}
+
+func (t *acpBackgroundTracker) snapshot(now time.Time) ([]acpBackgroundCommandItem, []acpBackgroundWatchItem) {
+	t.pruneExpired(now)
+	commands := make([]acpBackgroundCommandItem, 0, len(t.commandOrder))
+	for _, key := range t.commandOrder {
+		if item, ok := t.commands[key]; ok {
+			commands = append(commands, item)
+		}
+	}
+	watches := make([]acpBackgroundWatchItem, 0, len(t.watchOrder))
+	for _, key := range t.watchOrder {
+		if item, ok := t.watches[key]; ok {
+			watches = append(watches, item)
+		}
+	}
+	return commands, watches
+}
+
+func (t *acpBackgroundTracker) observeTool(
+	sessionID string,
+	toolCallID string,
+	name *string,
+	title *string,
+	kind *string,
+	status *string,
+	rawInput json.RawMessage,
+	rawOutput json.RawMessage,
+	content []map[string]any,
+	meta map[string]any,
+	now time.Time,
+	sameScope func(itemSessionID string) bool,
+) bool {
+	changed := t.pruneExpired(now)
+	key := acpBackgroundKey{sessionID: sessionID, toolCallID: toolCallID}
+	view := t.calls[key]
+	if view == nil {
+		view = &acpBackgroundToolView{toolCallID: toolCallID}
+	}
+	view.merge(name, title, kind, status, rawInput, rawOutput, content, meta)
+
+	finished := view.status == "completed" || view.status == "failed" || view.status == "cancelled"
+
+	if cmd, ok := view.backgroundCommand(); view.exited || (finished && view.status != "completed") {
+		if t.removeCommand(key) {
+			changed = true
+		}
+	} else if ok && view.status == "completed" {
+		if t.putCommand(key, acpBackgroundCommandItem{
+			SessionID:   sessionID,
+			ToolCallID:  toolCallID,
+			Title:       acpBoundedText(view.title, "Background command"),
+			Description: acpBoundedOptionalText(cmd.description),
+			Command:     acpBoundedOptionalText(cmd.command),
+			TaskID:      cmd.taskID,
+			OutputPath:  acpBoundedOptionalText(cmd.outputPath),
+		}) {
+			changed = true
+		}
+	}
+
+	if watch, ok := view.watch(); ok && (view.status == "completed" || view.status == "in_progress" || view.status == "paused") {
+		existing, hasExisting := t.watches[key]
+		startedAt := now.UTC()
+		if hasExisting && existing.StartedAtMs > 0 {
+			startedAt = time.UnixMilli(existing.StartedAtMs).UTC()
+		}
+		var expiresAtMs int64
+		if !watch.persistent {
+			switch {
+			case watch.scheduledForMs > 0:
+				expiresAtMs = watch.scheduledForMs
+			case watch.timeout > 0:
+				expiresAtMs = startedAt.Add(watch.timeout).UnixMilli()
+			case hasExisting && existing.ExpiresAtMs > 0:
+				expiresAtMs = existing.ExpiresAtMs
+			default:
+				expiresAtMs = startedAt.Add(acpBackgroundDefaultWatchTimeout).UnixMilli()
+			}
+		}
+		if expiresAtMs == 0 || now.UTC().UnixMilli() < expiresAtMs {
+			desc := acpBoundedOptionalText(watch.description)
+			if desc == "" && hasExisting {
+				desc = existing.Description
+			}
+			expr := acpBoundedOptionalText(watch.scheduleExpression)
+			if expr == "" && hasExisting {
+				expr = existing.ScheduleExpression
+			}
+			if t.putWatch(key, acpBackgroundWatchItem{
+				SessionID:          sessionID,
+				ToolCallID:         toolCallID,
+				TaskID:             watch.taskID,
+				Kind:               watch.kind,
+				Description:        desc,
+				ScheduleExpression: expr,
+				StartedAtMs:        startedAt.UnixMilli(),
+				ExpiresAtMs:        expiresAtMs,
+				Recurring:          watch.recurring,
+			}) {
+				changed = true
+			}
+		} else if t.removeWatch(key) {
+			changed = true
+		}
+	} else {
+		// Retract any provisional watch if the call failed/cancelled or merged
+		// metadata disqualified it (for example durable: true or IsDaemon: true).
+		if t.removeWatch(key) {
+			changed = true
+		}
+	}
+
+	if stopped := view.stoppedTaskID(); stopped != "" {
+		if t.removeByTaskID(stopped, sameScope) {
+			changed = true
+		}
+	}
+
+	_, hasCmd := t.commands[key]
+	_, hasWatch := t.watches[key]
+	if !finished || hasCmd || hasWatch {
+		t.putCall(key, view)
+	} else {
+		t.removeCall(key)
+	}
+	return changed
+}
+
+func (t *acpBackgroundTracker) pruneExpired(now time.Time) bool {
+	if len(t.watches) == 0 {
+		return false
+	}
+	nowMs := now.UTC().UnixMilli()
+	kept := t.watchOrder[:0]
+	pruned := false
+	for _, key := range t.watchOrder {
+		item, ok := t.watches[key]
+		if !ok {
+			continue
+		}
+		if item.ExpiresAtMs > 0 && nowMs >= item.ExpiresAtMs {
+			delete(t.watches, key)
+			pruned = true
+			continue
+		}
+		kept = append(kept, key)
+	}
+	t.watchOrder = kept
+	return pruned
+}
+
+func (t *acpBackgroundTracker) putCall(key acpBackgroundKey, view *acpBackgroundToolView) {
+	if t.calls == nil {
+		t.calls = make(map[acpBackgroundKey]*acpBackgroundToolView)
+	}
+	if _, exists := t.calls[key]; exists {
+		t.removeCallOrder(key)
+	}
+	t.calls[key] = view
+	t.callOrder = append(t.callOrder, key)
+	for len(t.callOrder) > acpBackgroundMaxTrackedCalls {
+		oldest := t.callOrder[0]
+		t.callOrder = t.callOrder[1:]
+		delete(t.calls, oldest)
+	}
+}
+
+func (t *acpBackgroundTracker) removeCall(key acpBackgroundKey) {
+	if _, exists := t.calls[key]; !exists {
+		return
+	}
+	delete(t.calls, key)
+	t.removeCallOrder(key)
+}
+
+func (t *acpBackgroundTracker) removeCallOrder(key acpBackgroundKey) {
+	for i, k := range t.callOrder {
+		if k == key {
+			t.callOrder = append(t.callOrder[:i], t.callOrder[i+1:]...)
+			return
+		}
+	}
+}
+
+func (t *acpBackgroundTracker) putCommand(key acpBackgroundKey, item acpBackgroundCommandItem) bool {
+	if t.commands == nil {
+		t.commands = make(map[acpBackgroundKey]acpBackgroundCommandItem)
+	}
+	if prev, exists := t.commands[key]; exists {
+		if prev == item {
+			return false
+		}
+		t.removeCommandOrder(key)
+	}
+	t.commands[key] = item
+	t.commandOrder = append(t.commandOrder, key)
+	for len(t.commandOrder) > acpBackgroundMaxLiveItems {
+		oldest := t.commandOrder[0]
+		t.commandOrder = t.commandOrder[1:]
+		delete(t.commands, oldest)
+	}
+	return true
+}
+
+func (t *acpBackgroundTracker) removeCommand(key acpBackgroundKey) bool {
+	if _, exists := t.commands[key]; !exists {
+		return false
+	}
+	delete(t.commands, key)
+	t.removeCommandOrder(key)
+	return true
+}
+
+func (t *acpBackgroundTracker) removeCommandOrder(key acpBackgroundKey) {
+	for i, k := range t.commandOrder {
+		if k == key {
+			t.commandOrder = append(t.commandOrder[:i], t.commandOrder[i+1:]...)
+			return
+		}
+	}
+}
+
+func (t *acpBackgroundTracker) putWatch(key acpBackgroundKey, item acpBackgroundWatchItem) bool {
+	if t.watches == nil {
+		t.watches = make(map[acpBackgroundKey]acpBackgroundWatchItem)
+	}
+	if prev, exists := t.watches[key]; exists {
+		if prev == item {
+			return false
+		}
+		t.removeWatchOrder(key)
+	}
+	t.watches[key] = item
+	t.watchOrder = append(t.watchOrder, key)
+	for len(t.watchOrder) > acpBackgroundMaxLiveItems {
+		oldest := t.watchOrder[0]
+		t.watchOrder = t.watchOrder[1:]
+		delete(t.watches, oldest)
+	}
+	return true
+}
+
+func (t *acpBackgroundTracker) removeWatch(key acpBackgroundKey) bool {
+	if _, exists := t.watches[key]; !exists {
+		return false
+	}
+	delete(t.watches, key)
+	t.removeWatchOrder(key)
+	return true
+}
+
+func (t *acpBackgroundTracker) removeWatchOrder(key acpBackgroundKey) {
+	for i, k := range t.watchOrder {
+		if k == key {
+			t.watchOrder = append(t.watchOrder[:i], t.watchOrder[i+1:]...)
+			return
+		}
+	}
+}
+
+func (t *acpBackgroundTracker) removeByTaskID(taskID string, sameScope func(itemSessionID string) bool) bool {
+	removed := false
+	if len(t.commands) > 0 {
+		kept := t.commandOrder[:0]
+		for _, key := range t.commandOrder {
+			if item, ok := t.commands[key]; ok && item.TaskID == taskID &&
+				(sameScope == nil || sameScope(item.SessionID)) {
+				delete(t.commands, key)
+				removed = true
+				continue
+			}
+			kept = append(kept, key)
+		}
+		t.commandOrder = kept
+	}
+	if len(t.watches) > 0 {
+		kept := t.watchOrder[:0]
+		for _, key := range t.watchOrder {
+			if item, ok := t.watches[key]; ok && item.TaskID == taskID &&
+				(sameScope == nil || sameScope(item.SessionID)) {
+				delete(t.watches, key)
+				removed = true
+				continue
+			}
+			kept = append(kept, key)
+		}
+		t.watchOrder = kept
+	}
+	return removed
+}
+
+func (v *acpBackgroundToolView) merge(
+	name *string,
+	title *string,
+	kind *string,
+	status *string,
+	rawInput json.RawMessage,
+	rawOutput json.RawMessage,
+	content []map[string]any,
+	meta map[string]any,
+) {
+	if name != nil {
+		v.name = *name
+	} else if metaName := acpMetaToolName(meta); metaName != "" {
+		v.name = metaName
+	}
+	if title != nil {
+		v.title = *title
+	}
+	if kind != nil {
+		v.kind = *kind
+	}
+	if status != nil {
+		v.status = *status
+	}
+	if len(rawInput) > 0 {
+		var parsed map[string]any
+		if json.Unmarshal(rawInput, &parsed) == nil && parsed != nil {
+			v.input = acpSlimInputMap(parsed)
+		}
+	}
+	if _, ok := meta["terminal_info"].(map[string]any); ok {
+		v.hasTerminal = true
+	}
+	if content != nil {
+		var parts []string
+		for _, item := range content {
+			if itemType, _ := item["type"].(string); itemType == "terminal" {
+				v.hasTerminal = true
+			} else if itemType == "content" {
+				if inner, ok := item["content"].(map[string]any); ok {
+					if innerType, _ := inner["type"].(string); innerType == "text" {
+						if text, ok := inner["text"].(string); ok {
+							parts = append(parts, text)
+						}
+					}
+				}
+			}
+		}
+		v.contentText = acpHeadText(strings.Join(parts, "\n"))
+	}
+	if len(rawOutput) > 0 {
+		v.rawOutputText = acpHeadText(acpRawOutputText(rawOutput))
+		if obj := acpRawOutputMap(rawOutput); obj != nil {
+			v.rawOutputMap = obj
+		} else {
+			v.rawOutputMap = nil
+		}
+	}
+	if out, ok := meta["terminal_output"].(map[string]any); ok {
+		if chunk, ok := out["data"].(string); ok && len(v.terminalOutput) < acpBackgroundMaxResultChars {
+			v.terminalOutput = acpHeadText(v.terminalOutput + chunk)
+		}
+	} else if delta, ok := meta["terminal_output_delta"].(map[string]any); ok {
+		if chunk, ok := delta["data"].(string); ok && len(v.terminalOutput) < acpBackgroundMaxResultChars {
+			v.terminalOutput = acpHeadText(v.terminalOutput + chunk)
+		}
+	}
+	if resp := acpMetaToolResponse(meta); resp != nil {
+		v.toolResponse = resp
+	}
+	if _, ok := meta["terminal_exit"].(map[string]any); ok {
+		v.exited = true
+	}
+}
+
+type acpBackgroundCommandFacts struct {
+	taskID      string
+	outputPath  string
+	description string
+	command     string
+}
+
+type acpBackgroundWatchFacts struct {
+	taskID             string
+	kind               string
+	description        string
+	scheduleExpression string
+	timeout            time.Duration
+	scheduledForMs     int64
+	persistent         bool
+	recurring          bool
+}
+
+func (v *acpBackgroundToolView) resultTexts() [3]string {
+	return [3]string{v.terminalOutput, v.contentText, v.rawOutputText}
+}
+
+func (v *acpBackgroundToolView) joinedResultText() string {
+	var parts []string
+	for _, text := range v.resultTexts() {
+		if text != "" {
+			parts = append(parts, text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func (v *acpBackgroundToolView) leadingMatch(re *regexp.Regexp) []string {
+	for _, text := range v.resultTexts() {
+		if text == "" {
+			continue
+		}
+		if match := re.FindStringSubmatch(text); len(match) > 0 {
+			return match
+		}
+	}
+	return nil
+}
+
+func (v *acpBackgroundToolView) responseMap() map[string]any {
+	if v.toolResponse != nil {
+		return v.toolResponse
+	}
+	if v.rawOutputMap != nil {
+		return v.rawOutputMap
+	}
+	if parsed := acpParseJSONObject(v.rawOutputText); parsed != nil {
+		return parsed
+	}
+	if parsed := acpParseJSONObject(v.contentText); parsed != nil {
+		return parsed
+	}
+	return nil
+}
+
+func (v *acpBackgroundToolView) isCommand() bool {
+	return v.kind == "execute" || v.hasTerminal || acpMapString(v.input, "command") != ""
+}
+
+func (v *acpBackgroundToolView) backgroundCommand() (acpBackgroundCommandFacts, bool) {
+	if !v.isCommand() {
+		return acpBackgroundCommandFacts{}, false
+	}
+	if _, isWatch := v.watch(); isWatch {
+		return acpBackgroundCommandFacts{}, false
+	}
+	mode := strings.ToLower(strings.TrimSpace(acpMapString(v.input, "mode")))
+	flagged := acpMapBool(v.input, "run_in_background") ||
+		acpMapBool(v.input, "runInBackground") ||
+		acpMapBool(v.input, "detach") ||
+		mode == "async"
+	resp := v.responseMap()
+	structuredID := acpMapIdentifier(resp, "backgroundTaskId")
+	if structuredID == "" && flagged {
+		structuredID = acpFirstIdentifier(resp, "shellId", "shell_id", "taskId", "task_id")
+	}
+	match := v.leadingMatch(acpBackgroundIDPattern)
+	if !flagged && structuredID == "" && len(match) == 0 {
+		return acpBackgroundCommandFacts{}, false
+	}
+	taskID := structuredID
+	if taskID == "" && len(match) > 1 {
+		taskID = match[1]
+	}
+	if taskID == "" && flagged {
+		taskID = acpFirstIdentifier(v.input, "shellId", "shell_id")
+	}
+	outputPath := acpExtractOutputPath(v.joinedResultText())
+	if outputPath == "" {
+		outputPath = acpMapString(v.toolResponse, "outputFile")
+	}
+	return acpBackgroundCommandFacts{
+		taskID:      taskID,
+		outputPath:  outputPath,
+		description: strings.TrimSpace(acpMapString(v.input, "description")),
+		command:     strings.TrimSpace(acpMapString(v.input, "command")),
+	}, true
+}
+
+func (v *acpBackgroundToolView) watch() (acpBackgroundWatchFacts, bool) {
+	if w, ok := v.monitorWatch(); ok {
+		return w, true
+	}
+	if w, ok := v.scheduleWakeupWatch(); ok {
+		return w, true
+	}
+	if w, ok := v.cronWatch(); ok {
+		return w, true
+	}
+	if w, ok := v.workflowWatch(); ok {
+		return w, true
+	}
+	return acpBackgroundWatchFacts{}, false
+}
+
+func (v *acpBackgroundToolView) monitorWatch() (acpBackgroundWatchFacts, bool) {
+	norm := strings.ToLower(strings.TrimSpace(v.name))
+	trimmedTitle := strings.ToLower(strings.TrimSpace(v.title))
+	started := v.leadingMatch(acpWatchStartedPattern)
+	isMonitorName := norm == "monitor"
+	isMonitorTitle := norm == "" && (trimmedTitle == "monitor" || strings.HasPrefix(trimmedTitle, "monitor:"))
+	if !isMonitorName && !isMonitorTitle && len(started) == 0 {
+		return acpBackgroundWatchFacts{}, false
+	}
+	text := v.joinedResultText()
+	resp := v.responseMap()
+	taskID := acpFirstIdentifier(resp, "taskId", "task_id")
+	if taskID == "" && len(started) > 1 {
+		taskID = started[1]
+	}
+	if taskID == "" {
+		if m := acpTaskRefPattern.FindStringSubmatch(text); len(m) > 1 {
+			taskID = m[1]
+		}
+	}
+	if taskID == "" && (isMonitorName || isMonitorTitle) {
+		taskID = strings.TrimSpace(v.toolCallID)
+	}
+	if taskID == "" {
+		return acpBackgroundWatchFacts{}, false
+	}
+	timeoutMs := acpFirstInt64(v.input, "timeout_ms", "timeoutMs")
+	if timeoutMs <= 0 {
+		timeoutMs = acpFirstInt64(resp, "timeoutMs")
+	}
+	var timeout time.Duration
+	if timeoutMs > 0 {
+		timeout = time.Duration(timeoutMs) * time.Millisecond
+	} else {
+		timeout = acpParseExpiresIn(text)
+	}
+	desc := strings.TrimSpace(acpMapString(v.input, "description"))
+	if desc == "" {
+		desc = strings.TrimSpace(acpMapString(v.input, "command"))
+	}
+	return acpBackgroundWatchFacts{
+		taskID:      taskID,
+		kind:        "monitor",
+		description: desc,
+		timeout:     timeout,
+		persistent:  acpMapBool(resp, "persistent") || acpMapBool(v.input, "persistent"),
+	}, true
+}
+
+func (v *acpBackgroundToolView) scheduleWakeupWatch() (acpBackgroundWatchFacts, bool) {
+	norm := strings.ToLower(strings.TrimSpace(v.name))
+	isClaudeWakeup := norm == "schedulewakeup" || norm == "schedule_wakeup"
+	isGenericSchedule := norm == "schedule"
+	if !isClaudeWakeup && !isGenericSchedule {
+		return acpBackgroundWatchFacts{}, false
+	}
+	if isGenericSchedule && (acpMapBool(v.input, "IsDaemon") || acpMapBool(v.input, "isDaemon")) {
+		return acpBackgroundWatchFacts{}, false
+	}
+	resp := v.responseMap()
+	cronExpr := strings.TrimSpace(acpFirstString(v.input, "CronExpression", "cronExpression", "cron"))
+	if cronExpr == "" {
+		cronExpr = strings.TrimSpace(acpMapString(resp, "cron"))
+	}
+	if isGenericSchedule && cronExpr != "" {
+		return acpBackgroundWatchFacts{}, false
+	}
+	delaySec := acpFirstInt64(v.input, "delaySeconds", "delay_seconds", "DurationSeconds", "durationSeconds")
+	if delaySec <= 0 {
+		delaySec = acpFirstInt64(resp, "delaySeconds", "delay_seconds")
+	}
+	scheduledForMs := acpFirstInt64(resp, "scheduledFor", "scheduled_for")
+	text := v.joinedResultText()
+	var timeout time.Duration
+	if delaySec > 0 {
+		timeout = time.Duration(delaySec) * time.Second
+	} else {
+		timeout = acpParseExpiresIn(text)
+	}
+	if isGenericSchedule && timeout <= 0 && scheduledForMs <= 0 {
+		return acpBackgroundWatchFacts{}, false
+	}
+	taskID := acpFirstIdentifier(resp, "taskId", "task_id", "TaskId", "id")
+	if taskID == "" {
+		if m := acpIDParenPattern.FindStringSubmatch(text); len(m) > 1 {
+			taskID = m[1]
+		}
+	}
+	if taskID == "" {
+		if m := acpTaskRefPattern.FindStringSubmatch(text); len(m) > 1 {
+			taskID = m[1]
+		}
+	}
+	if taskID == "" {
+		taskID = strings.TrimSpace(v.toolCallID)
+	}
+	if taskID == "" {
+		return acpBackgroundWatchFacts{}, false
+	}
+	desc := strings.TrimSpace(acpFirstString(v.input, "reason", "description", "Prompt", "prompt"))
+	return acpBackgroundWatchFacts{
+		taskID:         taskID,
+		kind:           "schedule",
+		description:    desc,
+		timeout:        timeout,
+		scheduledForMs: scheduledForMs,
+	}, true
+}
+
+func (v *acpBackgroundToolView) cronWatch() (acpBackgroundWatchFacts, bool) {
+	norm := strings.ToLower(strings.TrimSpace(v.name))
+	isCronCreate := norm == "croncreate" || norm == "cron_create"
+	isScheduleCron := norm == "schedule" && strings.TrimSpace(acpFirstString(v.input, "CronExpression", "cronExpression")) != ""
+	if !isCronCreate && !isScheduleCron {
+		return acpBackgroundWatchFacts{}, false
+	}
+	resp := v.responseMap()
+	if acpMapBool(v.input, "durable") || acpMapBool(resp, "durable") ||
+		acpMapBool(v.input, "IsDaemon") || acpMapBool(v.input, "isDaemon") {
+		return acpBackgroundWatchFacts{}, false
+	}
+	cronExpr := strings.TrimSpace(acpFirstString(v.input, "cron", "CronExpression", "cronExpression"))
+	if cronExpr == "" {
+		cronExpr = strings.TrimSpace(acpMapString(resp, "cron"))
+	}
+	text := v.joinedResultText()
+	taskID := acpFirstIdentifier(resp, "id", "jobId", "job_id", "taskId", "task_id", "TaskId")
+	if taskID == "" {
+		if m := acpIDParenPattern.FindStringSubmatch(text); len(m) > 1 {
+			taskID = m[1]
+		}
+	}
+	if taskID == "" {
+		if m := acpTaskRefPattern.FindStringSubmatch(text); len(m) > 1 {
+			taskID = m[1]
+		}
+	}
+	if taskID == "" {
+		taskID = strings.TrimSpace(v.toolCallID)
+	}
+	if taskID == "" {
+		return acpBackgroundWatchFacts{}, false
+	}
+	recurring := true
+	if !isScheduleCron {
+		if b, ok := v.input["recurring"].(bool); ok && !b {
+			recurring = false
+		}
+		if b, ok := resp["recurring"].(bool); ok && !b {
+			recurring = false
+		}
+	}
+	var timeout time.Duration
+	if !recurring {
+		timeout = acpParseExpiresIn(text)
+	}
+	desc := strings.TrimSpace(acpFirstString(v.input, "prompt", "Prompt", "description"))
+	return acpBackgroundWatchFacts{
+		taskID:             taskID,
+		kind:               "cron",
+		description:        desc,
+		scheduleExpression: cronExpr,
+		timeout:            timeout,
+		persistent:         recurring || timeout == 0,
+		recurring:          recurring,
+	}, true
+}
+
+func (v *acpBackgroundToolView) workflowWatch() (acpBackgroundWatchFacts, bool) {
+	norm := strings.ToLower(strings.TrimSpace(v.name))
+	resp := v.responseMap()
+	workflowName := strings.TrimSpace(acpFirstString(v.input, "workflow_name", "workflowName"))
+	if workflowName == "" {
+		workflowName = strings.TrimSpace(acpFirstString(resp, "workflowName", "workflow_name"))
+	}
+	if norm != "workflow" && workflowName == "" {
+		return acpBackgroundWatchFacts{}, false
+	}
+	text := v.joinedResultText()
+	taskID := acpFirstIdentifier(resp, "taskId", "task_id")
+	if taskID == "" {
+		if m := acpTaskRefPattern.FindStringSubmatch(text); len(m) > 1 {
+			taskID = m[1]
+		}
+	}
+	if taskID == "" {
+		taskID = strings.TrimSpace(v.toolCallID)
+	}
+	if taskID == "" {
+		return acpBackgroundWatchFacts{}, false
+	}
+	desc := strings.TrimSpace(acpMapString(v.input, "description"))
+	if desc == "" {
+		desc = workflowName
+	}
+	if desc == "" {
+		desc = strings.TrimSpace(v.title)
+	}
+	return acpBackgroundWatchFacts{
+		taskID:      taskID,
+		kind:        "workflow",
+		description: desc,
+		persistent:  true,
+	}, true
+}
+
+func (v *acpBackgroundToolView) stoppedTaskID() string {
+	if v.status != "completed" {
+		return ""
+	}
+	norm := strings.ToLower(strings.TrimSpace(v.name))
+	action := strings.ToLower(strings.TrimSpace(acpFirstString(v.input, "Action", "action")))
+	stopTool := norm == "taskstop" ||
+		norm == "killshell" ||
+		norm == "killbash" ||
+		norm == "stop_bash" ||
+		norm == "stopbash" ||
+		norm == "crondelete" ||
+		norm == "cron_delete" ||
+		(norm == "manage_task" && action == "kill")
+	resp := v.responseMap()
+	id := acpFirstIdentifier(resp, "task_id", "taskId", "TaskId", "shell_id", "shellId", "job_id", "jobId", "id")
+	if id == "" && stopTool {
+		id = acpFirstIdentifier(v.input, "task_id", "taskId", "TaskId", "shell_id", "shellId", "job_id", "jobId", "id")
+	}
+	if id == "" {
+		return ""
+	}
+	msg := strings.ToLower(acpMapString(resp, "message"))
+	if stopTool || strings.Contains(msg, "stopped") || strings.Contains(msg, "kill") {
+		return id
+	}
+	return ""
+}
+
+func acpMetaToolName(meta map[string]any) string {
+	claude, ok := meta["claudeCode"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	return acpMapString(claude, "toolName")
+}
+
+func acpMetaToolResponse(meta map[string]any) map[string]any {
+	claude, ok := meta["claudeCode"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	resp, ok := claude["toolResponse"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	return acpSlimResponseMap(resp)
+}
+
+func acpSlimResponseMap(resp map[string]any) map[string]any {
+	slim := make(map[string]any)
+	for _, key := range []string{
+		"backgroundTaskId", "outputFile", "taskId", "task_id", "TaskId",
+		"id", "jobId", "job_id", "shellId", "shell_id",
+		"timeoutMs", "delaySeconds", "delay_seconds",
+		"scheduledFor", "scheduled_for", "persistent", "recurring",
+		"durable", "cron", "workflowName", "workflow_name", "message",
+	} {
+		if value, ok := acpSlimValue(resp[key]); ok {
+			slim[key] = value
+		}
+	}
+	return slim
+}
+
+func acpRawOutputMap(raw json.RawMessage) map[string]any {
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) != nil || obj == nil {
+		return nil
+	}
+	return acpSlimResponseMap(obj)
+}
+
+func acpSlimInputMap(input map[string]any) map[string]any {
+	slim := make(map[string]any)
+	for _, key := range []string{
+		"run_in_background", "runInBackground", "mode", "detach",
+		"description", "command", "timeout_ms", "timeoutMs", "persistent",
+		"task_id", "taskId", "TaskId", "shell_id", "shellId",
+		"id", "job_id", "jobId",
+		"delaySeconds", "delay_seconds", "DurationSeconds", "durationSeconds",
+		"reason", "prompt", "Prompt",
+		"cron", "CronExpression", "cronExpression", "recurring", "durable",
+		"IsDaemon", "isDaemon", "TimerCondition", "timerCondition",
+		"workflow_name", "workflowName", "Action", "action",
+	} {
+		if value, ok := acpSlimValue(input[key]); ok {
+			slim[key] = value
+		}
+	}
+	return slim
+}
+
+func acpSlimValue(value any) (any, bool) {
+	switch typed := value.(type) {
+	case string:
+		if len(typed) <= 1024 {
+			return typed, true
+		}
+	case bool, float64:
+		return typed, true
+	}
+	return nil, false
+}
+
+func acpRawOutputText(raw json.RawMessage) string {
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return text
+	}
+	var items []map[string]any
+	if json.Unmarshal(raw, &items) == nil {
+		var parts []string
+		for _, item := range items {
+			if itemType, _ := item["type"].(string); itemType == "text" {
+				if t, ok := item["text"].(string); ok {
+					parts = append(parts, t)
+				}
+			}
+		}
+		return strings.Join(parts, "\n")
+	}
+	return ""
+}
+
+func acpParseJSONObject(text string) map[string]any {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "{") || len(trimmed) > acpBackgroundMaxResultChars {
+		return nil
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(trimmed), &obj) != nil {
+		return nil
+	}
+	return obj
+}
+
+func acpHeadText(text string) string {
+	if len(text) <= acpBackgroundMaxResultChars {
+		return text
+	}
+	return text[:acpBackgroundMaxResultChars]
+}
+
+func acpBoundedOptionalText(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	runes := []rune(trimmed)
+	if len(runes) > acpBackgroundMaxFieldChars {
+		return string(runes[:acpBackgroundMaxFieldChars-1]) + "…"
+	}
+	return trimmed
+}
+
+func acpBoundedText(text, fallback string) string {
+	if bounded := acpBoundedOptionalText(text); bounded != "" {
+		return bounded
+	}
+	return fallback
+}
+
+func acpExtractOutputPath(text string) string {
+	lower := strings.ToLower(text)
+	start := strings.Index(lower, acpBackgroundOutputFileMarker)
+	if start < 0 {
+		return ""
+	}
+	rest := strings.TrimLeft(text[start+len(acpBackgroundOutputFileMarker):], " \t")
+	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+		rest = rest[:nl]
+	}
+	if sentence := strings.Index(rest, ". "); sentence >= 0 {
+		rest = rest[:sentence]
+	}
+	rest = strings.TrimSpace(rest)
+	rest = strings.TrimSuffix(rest, ".")
+	return rest
+}
+
+func acpParseExpiresIn(text string) time.Duration {
+	m := acpExpiresInPattern.FindStringSubmatch(text)
+	if len(m) < 3 {
+		return 0
+	}
+	n, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	unit := strings.ToLower(m[2])
+	switch {
+	case unit == "ms":
+		return time.Duration(n) * time.Millisecond
+	case strings.HasPrefix(unit, "s"):
+		return time.Duration(n) * time.Second
+	case strings.HasPrefix(unit, "m"):
+		return time.Duration(n) * time.Minute
+	default:
+		return time.Duration(n) * time.Hour
+	}
+}
+
+func acpMapString(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	s, _ := m[key].(string)
+	return s
+}
+
+func acpFirstString(m map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if s := acpMapString(m, key); strings.TrimSpace(s) != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func acpMapIdentifier(m map[string]any, key string) string {
+	s := strings.TrimSpace(acpMapString(m, key))
+	if s == "" || len(s) > 4096 || strings.ContainsRune(s, 0) {
+		return ""
+	}
+	return s
+}
+
+func acpFirstIdentifier(m map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if id := acpMapIdentifier(m, key); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func acpMapBool(m map[string]any, key string) bool {
+	if m == nil {
+		return false
+	}
+	b, _ := m[key].(bool)
+	return b
+}
+
+func acpFirstInt64(m map[string]any, keys ...string) int64 {
+	if m == nil {
+		return 0
+	}
+	for _, key := range keys {
+		if f, ok := m[key].(float64); ok && f > 0 {
+			return int64(f + 0.5)
+		}
+	}
+	return 0
+}

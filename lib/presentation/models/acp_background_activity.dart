@@ -1,3 +1,4 @@
+import '../../domain/models/acp_background_work.dart';
 import '../../domain/models/acp_session_state.dart';
 import 'acp_ongoing_activity.dart';
 
@@ -7,9 +8,9 @@ bool acpIsBackgroundActivity(AcpSessionState session, String scopedToolId) =>
     session.backgroundWork.commands.containsKey(scopedToolId) ||
     session.backgroundWork.watches.containsKey(scopedToolId);
 
-/// Activity rows for the background commands and watches confirmed on the
-/// current connection. [targets] holds the transcript rows still retained,
-/// keyed by scoped tool call id.
+/// Activity rows for the background commands, monitors/watches, workflows, and
+/// scheduled wakeups confirmed on the current connection. [targets] holds the
+/// transcript rows still retained, keyed by scoped tool call id.
 ///
 /// Rows lead with the agent's human-readable description; the command stays
 /// on the muted detail line, and leads only when there is no description.
@@ -39,19 +40,75 @@ List<AcpOngoingItem> acpBackgroundActivity(
   }
   for (final MapEntry(:key, :value) in work.watches.entries) {
     final description = value.description;
-    final title = description == null ? 'Watching' : 'Watching: $description';
     final until = value.expiresAt;
-    final detail = until == null ? 'Monitor · Until stopped' : 'Monitor';
-    items.add(
-      AcpOngoingItem(
-        AcpActivityKind.watch,
-        AcpActivityPhase.running,
-        title,
-        detail,
-        targets[key] ?? AcpActivityDetailsTarget(title, detail),
-        until: until,
-      ),
-    );
+    switch (value.kind) {
+      case AcpBackgroundWatchKind.monitor:
+        final title = description == null
+            ? 'Watching'
+            : 'Watching: $description';
+        final detail = until == null ? 'Monitor · Until stopped' : 'Monitor';
+        items.add(
+          AcpOngoingItem(
+            AcpActivityKind.watch,
+            AcpActivityPhase.waiting,
+            title,
+            detail,
+            targets[key] ?? AcpActivityDetailsTarget(title, detail),
+            until: until,
+          ),
+        );
+      case AcpBackgroundWatchKind.workflow:
+        final title = description == null
+            ? 'Workflow'
+            : 'Workflow: $description';
+        const detail = 'Workflow · Running';
+        items.add(
+          AcpOngoingItem(
+            AcpActivityKind.watch,
+            AcpActivityPhase.running,
+            title,
+            detail,
+            targets[key] ?? AcpActivityDetailsTarget(title, detail),
+          ),
+        );
+      case AcpBackgroundWatchKind.schedule:
+        final title = description == null
+            ? 'Scheduled wakeup'
+            : 'Scheduled: $description';
+        final detail = until == null ? 'Scheduled · Waiting' : 'Scheduled';
+        items.add(
+          AcpOngoingItem(
+            AcpActivityKind.schedule,
+            AcpActivityPhase.waiting,
+            title,
+            detail,
+            targets[key] ?? AcpActivityDetailsTarget(title, detail),
+            until: until,
+          ),
+        );
+      case AcpBackgroundWatchKind.cron:
+        final expr = value.scheduleExpression;
+        final title = description != null
+            ? 'Scheduled: $description'
+            : expr != null
+            ? 'Cron: $expr'
+            : 'Scheduled cron';
+        final detail = [
+          'Cron',
+          ?expr,
+          if (value.recurring && until == null) 'Until stopped',
+        ].join(' · ');
+        items.add(
+          AcpOngoingItem(
+            AcpActivityKind.schedule,
+            AcpActivityPhase.waiting,
+            title,
+            detail,
+            targets[key] ?? AcpActivityDetailsTarget(title, detail),
+            until: until,
+          ),
+        );
+    }
   }
   return items;
 }
