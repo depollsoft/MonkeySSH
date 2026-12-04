@@ -615,6 +615,73 @@ void main() {
       variant: TargetPlatformVariant.only(TargetPlatform.android),
     );
 
+    testWidgets(
+      'system Back dismisses nested modal sheets in two-pane layout',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        tester.view.physicalSize = const Size(960, 720);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final router = GoRouter(
+          initialLocation: '/settings',
+          routes: [
+            GoRoute(
+              path: '/',
+              builder: (context, state) =>
+                  const Scaffold(body: Text('Home destination')),
+              routes: [
+                GoRoute(
+                  path: 'settings',
+                  builder: (context, state) => const SettingsScreen(
+                    initialCategory: SettingsCategory.terminal,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        );
+        addTearDown(router.dispose);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              databaseProvider.overrideWithValue(db),
+              authServiceProvider.overrideWithValue(FakeAuthService()),
+              authStateProvider.overrideWith(MockAuthStateNotifier.new),
+            ],
+            child: MaterialApp.router(
+              theme: FluttyTheme.dark,
+              routerConfig: router,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final shortcutsTile = find.byKey(
+          const ValueKey('settings-keyboard-shortcuts'),
+        );
+        await tester.scrollUntilVisible(
+          shortcutsTile,
+          200,
+          scrollable: find.byType(Scrollable).last,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(shortcutsTile);
+        await tester.pumpAndSettle();
+        expect(find.text('keyboard shortcuts'), findsOneWidget);
+
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+
+        expect(find.text('keyboard shortcuts'), findsNothing);
+        expect(find.byKey(SettingsCategory.terminal.hubKey), findsOneWidget);
+        expect(find.text('Home destination'), findsNothing);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+
     testWidgets('splits hub and detail across a vertical display fold', (
       tester,
     ) async {

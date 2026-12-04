@@ -499,7 +499,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         );
 
         return NavigatorPopHandler(
-          enabled: !isTwoPane && activeCategory != null,
           onPopWithResult: (_) {
             _settingsNavigatorKey.currentState?.maybePop();
           },
