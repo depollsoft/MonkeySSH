@@ -1400,19 +1400,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     if (selectors.isEmpty) {
       return null;
     }
-    // Keep active YOLO / auto-approve visible first so high-impact permission
-    // mode is never hidden off-screen in the horizontal scroller. Derive the
-    // active state from the permission selector itself so provider-supplied
-    // permission modes get the same ordering and warning highlight.
-    final hasYoloPermission = selectors.any(_isPermissionSelectorYolo);
-    final orderedSelectors = hasYoloPermission
-        ? <AcpQuickSelectorData>[
-            for (final s in selectors)
-              if (s.label == 'Permission') s,
-            for (final s in selectors)
-              if (s.label != 'Permission') s,
-          ]
-        : selectors;
     final media = MediaQuery.of(context);
     final clampedScaler = media.textScaler.clamp(
       minScaleFactor: 1,
@@ -1428,24 +1415,23 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           builder: (context, constraints) {
             final labelMaxWidth = _AcpQuickSelector.labelMaxWidthFor(
               context,
-              orderedSelectors,
+              selectors,
               rowWidth: constraints.maxWidth,
             );
             return ScrollEdgeFade(
               child: ListView.separated(
                 scrollDirection: Axis.horizontal,
-                itemCount: orderedSelectors.length,
+                itemCount: selectors.length,
                 separatorBuilder: (_, _) =>
                     const SizedBox(width: _AcpQuickSelector.gap),
                 itemBuilder: (context, index) {
-                  final selector = orderedSelectors[index];
+                  final selector = selectors[index];
                   return _AcpQuickSelector(
                     key: selector.label == 'Permission'
                         ? const ValueKey('permission-mode-pill')
                         : ValueKey(selector.label),
                     selector: selector,
                     labelMaxWidth: labelMaxWidth,
-                    cautionHighlight: _isPermissionSelectorYolo(selector),
                   );
                 },
               ),
@@ -1454,30 +1440,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         ),
       ),
     );
-  }
-
-  static bool _isPermissionSelectorYolo(AcpQuickSelectorData selector) {
-    if (selector.label != 'Permission') return false;
-    final current = selector.choices
-        .where((c) => c.value == selector.currentValue)
-        .firstOrNull;
-    final value = selector.currentValue.toLowerCase();
-    final label = (current?.label ?? '').toLowerCase();
-    if (value == 'true') return true;
-    const markers = <String>[
-      'yolo',
-      'bypass',
-      'auto-approve',
-      'auto_approve',
-      'autoapprove',
-      'full-access',
-      'full_access',
-      'full access',
-      'danger',
-      'never',
-      'unrestricted',
-    ];
-    return markers.any((m) => value.contains(m) || label.contains(m));
   }
 
   Future<void> _openConfig() => showAcpConfigOptions(context, sessionKey: _key);
@@ -4141,7 +4103,6 @@ class _AcpQuickSelector extends StatefulWidget {
   const _AcpQuickSelector({
     required this.selector,
     required this.labelMaxWidth,
-    this.cautionHighlight = false,
     super.key,
   });
 
@@ -4149,9 +4110,6 @@ class _AcpQuickSelector extends StatefulWidget {
 
   /// Widest the label is set before it ends in an ellipsis.
   final double labelMaxWidth;
-
-  /// Highlights the pill in Caution Amber when auto-approve (YOLO) is active.
-  final bool cautionHighlight;
 
   /// Space between two pills in the composer's row.
   static const double gap = FluttyTheme.spacingXs;
@@ -4631,18 +4589,6 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
     final scheme = theme.colorScheme;
     final value = _AcpQuickSelector._labelOf(selector);
     final disabledColor = scheme.onSurface.withValues(alpha: 0.38);
-    final pillFill = widget.cautionHighlight
-        ? Color.alphaBlend(
-            scheme.tertiary.withValues(alpha: 0.16),
-            scheme.surfaceContainerHighest,
-          )
-        : scheme.surfaceContainerHighest;
-    final cautionCaptionColor = widget.cautionHighlight
-        ? legibleColor(scheme.onSurfaceVariant, background: pillFill)
-        : null;
-    final cautionValueColor = widget.cautionHighlight
-        ? legibleColor(scheme.onSurface, background: pillFill)
-        : null;
     return Semantics(
       button: true,
       enabled: selector.enabled,
@@ -4664,16 +4610,8 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
                 child: Ink(
                   key: ValueKey('acp-quick-selector-pill-${selector.label}'),
                   decoration: BoxDecoration(
-                    color: pillFill,
-                    border: widget.cautionHighlight
-                        ? Border.all(
-                            color: legibleColor(
-                              scheme.tertiary,
-                              background: scheme.surfaceContainerHighest,
-                              minimumContrast: 3,
-                            ),
-                          )
-                        : _AcpQuickSelector._borderOf(theme),
+                    color: scheme.surfaceContainerHighest,
+                    border: _AcpQuickSelector._borderOf(theme),
                     borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
                   ),
                   padding: _AcpQuickSelector._padding,
@@ -4696,7 +4634,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
                               style: _AcpQuickSelector._captionStyle(theme)
                                   .copyWith(
                                     color: selector.enabled
-                                        ? cautionCaptionColor
+                                        ? null
                                         : disabledColor,
                                   ),
                             ),
@@ -4707,7 +4645,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
                               style: _AcpQuickSelector._labelStyle(theme)
                                   ?.copyWith(
                                     color: selector.enabled
-                                        ? cautionValueColor
+                                        ? null
                                         : disabledColor,
                                   ),
                             ),
@@ -4719,7 +4657,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
                         Icons.keyboard_arrow_down_rounded,
                         size: _AcpQuickSelector._chevronSize,
                         color: selector.enabled
-                            ? (cautionCaptionColor ?? scheme.onSurfaceVariant)
+                            ? scheme.onSurfaceVariant
                             : disabledColor,
                       ),
                     ],

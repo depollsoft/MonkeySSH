@@ -2121,6 +2121,107 @@ void main() {
     expect(manager.configOptionSets, contains(('approval-mode', 'plan')));
   });
 
+  testWidgets(
+    'permission pill matches other pills and stays right of effort in YOLO mode',
+    (tester) async {
+      const baseOptions = <AcpSessionConfigOption>[
+        AcpSelectConfigOption(
+          id: 'model',
+          name: 'Model',
+          currentValue: 'sonnet',
+          category: 'model',
+          options: [
+            AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+            AcpConfigValue(value: 'opus', name: 'Opus'),
+          ],
+        ),
+        AcpSelectConfigOption(
+          id: 'effort',
+          name: 'Effort',
+          currentValue: 'high',
+          category: 'thought',
+          options: [
+            AcpConfigValue(value: 'medium', name: 'Medium'),
+            AcpConfigValue(value: 'high', name: 'High'),
+          ],
+        ),
+      ];
+      final sessions = [
+        fakeAcpSession(configOptions: baseOptions)
+            .copyWith(autoApprovePermissions: true),
+        fakeAcpSession(
+          configOptions: const [
+            ...baseOptions,
+            AcpSelectConfigOption(
+              id: 'approval-mode',
+              name: 'Approval mode',
+              category: 'permission',
+              currentValue: 'auto',
+              options: [
+                AcpConfigValue(value: 'ask', name: 'Ask'),
+                AcpConfigValue(value: 'auto', name: 'YOLO'),
+              ],
+            ),
+          ],
+        ),
+      ];
+      for (final theme in [FluttyTheme.light, FluttyTheme.dark]) {
+        for (final session in sessions) {
+          await tester.pumpWidget(
+            _wrap(
+              FakeAcpSessionManager(sessions: [session]),
+              embedded: true,
+              theme: theme,
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          final modelPill = find.byKey(
+            const ValueKey('acp-quick-selector-pill-Model'),
+          );
+          final effortPill = find.byKey(
+            const ValueKey('acp-quick-selector-pill-Effort'),
+          );
+          final permissionPill = find.byKey(
+            const ValueKey('acp-quick-selector-pill-Permission'),
+          );
+
+          expect(
+            tester.getTopLeft(modelPill).dx,
+            lessThan(tester.getTopLeft(effortPill).dx),
+          );
+          expect(
+            tester.getTopLeft(effortPill).dx,
+            lessThan(tester.getTopLeft(permissionPill).dx),
+          );
+
+          final modelDecoration =
+              tester.widget<Ink>(modelPill).decoration! as BoxDecoration;
+          final permissionDecoration =
+              tester.widget<Ink>(permissionPill).decoration! as BoxDecoration;
+          expect(permissionDecoration.color, modelDecoration.color);
+          expect(permissionDecoration.border, modelDecoration.border);
+
+          expect(
+            tester.widget<Text>(find.text('permission')).style?.color,
+            tester.widget<Text>(find.text('model')).style?.color,
+          );
+          expect(
+            tester.widget<Text>(find.text('YOLO')).style?.color,
+            tester.widget<Text>(find.text('Sonnet')).style?.color,
+          );
+          final modelChevron = tester.widget<Icon>(
+            find.descendant(of: modelPill, matching: find.byType(Icon)),
+          );
+          final permissionChevron = tester.widget<Icon>(
+            find.descendant(of: permissionPill, matching: find.byType(Icon)),
+          );
+          expect(permissionChevron.color, modelChevron.color);
+        }
+      }
+    },
+  );
+
   testWidgets('standalone pills respect SafeArea and default/off stays Mode', (
     tester,
   ) async {
