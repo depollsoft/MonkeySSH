@@ -310,5 +310,90 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       expect(harness.tracker.state.watches, isEmpty);
       expect(harness.expirations, 1);
     });
+
+    test('retracts provisional watches when merged metadata marks them '
+        'durable or daemon', () {
+      final harness = _Harness()
+        ..feed([
+          {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'cron_dur',
+            'name': 'CronCreate',
+            'status': 'in_progress',
+          },
+        ], promptOpen: true);
+      expect(harness.tracker.state.watches, hasLength(1));
+
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'cron_dur',
+          'rawInput': {'cron': '0 9 * * *', 'prompt': 'Daily', 'durable': true},
+          'status': 'completed',
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches, isEmpty);
+    });
+
+    test('replaceSnapshot reconciles with subsequent live exits and respects '
+        'session-scoped stops', () {
+      final harness = _Harness();
+      final started = harness.now;
+      final snapshot = AcpBackgroundWorkSnapshot.tryFromJson({
+        'commands': [
+          {
+            'sessionId': 'sess-a',
+            'toolCallId': 'bg_a',
+            'title': 'dev A',
+            'taskId': 'dev',
+          },
+          {
+            'sessionId': 'sess-b',
+            'toolCallId': 'bg_b',
+            'title': 'dev B',
+            'taskId': 'dev',
+          },
+        ],
+        'watches': [
+          {
+            'sessionId': 'sess-a',
+            'toolCallId': 'mon_a',
+            'taskId': 'mt1',
+            'kind': 'monitor',
+            'startedAtMs': started.millisecondsSinceEpoch,
+            'expiresAtMs': started
+                .add(const Duration(minutes: 5))
+                .millisecondsSinceEpoch,
+          },
+        ],
+      })!;
+
+      harness.tracker.replaceSnapshot(snapshot);
+      // Stopping task "dev" in sess-a must only remove sess-a's command.
+      harness.tracker.observe(
+        scope: 'sess-a',
+        sessionId: 'sess-a',
+        update: AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'stop_a',
+          'name': 'stop_bash',
+          'rawInput': {'shellId': 'dev'},
+          'status': 'completed',
+        }),
+        promptOpen: true,
+        sameScope: (other) => other == 'sess-a',
+      );
+      final projA = harness.tracker.project(
+        ownsSession: (id) => id == 'sess-a',
+        scopeFor: (id) => id == 'sess-a' ? null : id,
+      );
+      final projB = harness.tracker.project(
+        ownsSession: (id) => id == 'sess-b',
+        scopeFor: (id) => id == 'sess-b' ? null : id,
+      );
+      expect(projA.commands, isEmpty);
+      expect(projA.watches.keys, ['mon_a']);
+      expect(projB.commands.keys, ['bg_b']);
+    });
   });
 }

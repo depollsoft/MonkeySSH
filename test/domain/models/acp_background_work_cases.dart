@@ -376,5 +376,50 @@ void registerDomainModelsAcpBackgroundWorkTests() {
       expect(snapshot.watches.single.watch.startedAt, started);
       expect(snapshot.watches.single.watch.expiresAt, expires);
     });
+
+    test('handles title-only monitors, unknown-expiry one-shot crons, and '
+        'object-valued rawOutput', () {
+      final titleOnly = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_title_mon',
+          'title': 'Monitor: logs',
+          'status': 'completed',
+        },
+      ]).watch!;
+      expect(titleOnly.kind, AcpBackgroundWatchKind.monitor);
+      expect(titleOnly.taskId, 'call_title_mon');
+
+      final oneShotCron = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_once',
+          'name': 'CronCreate',
+          'rawInput': {
+            'cron': '0 18 * * *',
+            'prompt': 'Evening check',
+            'recurring': false,
+          },
+          'status': 'completed',
+          'rawOutput': {'id': 'job99'},
+        },
+      ]).watch!;
+      expect(oneShotCron.kind, AcpBackgroundWatchKind.cron);
+      expect(oneShotCron.taskId, 'job99');
+      expect(oneShotCron.recurring, isFalse);
+      expect(oneShotCron.timeout, isNull);
+      expect(oneShotCron.persistent, isTrue);
+
+      final objStop = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_del',
+          'name': 'CronDelete',
+          'status': 'completed',
+          'rawOutput': {'id': 'job99'},
+        },
+      ]);
+      expect(objStop.stoppedTaskId, 'job99');
+    });
   });
 }

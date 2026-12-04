@@ -158,3 +158,53 @@ func TestAcpBackgroundWorkIgnoresSessionLoadReplay(t *testing.T) {
 	// Keep net imported cleanly in case test helpers are split.
 	var _ net.Conn
 }
+
+func TestAcpBackgroundWorkTitleOnlyOneShotObjectOutputRetractAndSessionScope(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	bridge := &acpBridge{
+		id:        "bg-edge",
+		state:     "running",
+		clients:   map[string]*acpBridgeClient{},
+		done:      make(chan struct{}),
+		startedAt: now,
+		now:       func() time.Time { return now },
+	}
+	t.Cleanup(func() { close(bridge.done) })
+
+	// 1. Title-only Monitor without name falls back to toolCallId.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"rootA","update":{"sessionUpdate":"tool_call","toolCallId":"mon_title","title":"Monitor: logs","status":"completed"}}}`)
+
+	// 2. One-shot CronCreate with object-valued rawOutput keeps job id and no invented 10m expiry.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"rootA","update":{"sessionUpdate":"tool_call","toolCallId":"cron_once","name":"CronCreate","status":"completed","rawInput":{"cron":"0 18 * * *","prompt":"Evening check","recurring":false},"rawOutput":{"id":"job_once"}}}}`)
+
+	// 3. Provisional in_progress CronCreate retracted when durable: true arrives.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"rootA","update":{"sessionUpdate":"tool_call","toolCallId":"cron_dur","name":"CronCreate","status":"in_progress"}}}`)
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"rootA","update":{"sessionUpdate":"tool_call_update","toolCallId":"cron_dur","rawInput":{"cron":"0 9 * * *","prompt":"Daily","durable":true},"status":"completed"}}}`)
+
+	// 4. Sibling sessions with the same shellId "dev": stopping in rootA spares rootB.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"rootA","update":{"sessionUpdate":"tool_call","toolCallId":"sh_a","name":"bash","kind":"execute","status":"completed","rawInput":{"command":"npm run dev","mode":"async","shellId":"dev"}}}}`)
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"rootB","update":{"sessionUpdate":"tool_call","toolCallId":"sh_b","name":"bash","kind":"execute","status":"completed","rawInput":{"command":"npm run dev","mode":"async","shellId":"dev"}}}}`)
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"rootA","update":{"sessionUpdate":"tool_call","toolCallId":"stop_a","name":"stop_bash","status":"completed","rawInput":{"shellId":"dev"}}}}`)
+
+	// Advance 20 minutes: mon_title (default 10m) expires, cron_once (unknown expiry) stays live.
+	later := now.Add(20 * time.Minute)
+	bridge.mu.Lock()
+	cmds, watches := bridge.background.snapshot(later)
+	bridge.mu.Unlock()
+	if len(cmds) != 1 || cmds[0].SessionID != "rootB" || cmds[0].ToolCallID != "sh_b" {
+		t.Fatalf("expected only rootB's dev command to remain, got %+v", cmds)
+	}
+	if len(watches) != 1 || watches[0].ToolCallID != "cron_once" || watches[0].TaskID != "job_once" || watches[0].ExpiresAtMs != 0 {
+		t.Fatalf("expected only unknown-expiry one-shot cron with object rawOutput id, got %+v", watches)
+	}
+
+	// CronDelete with object-valued rawOutput clears cron_once.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"rootA","update":{"sessionUpdate":"tool_call","toolCallId":"del_once","name":"CronDelete","status":"completed","rawOutput":{"id":"job_once"}}}}`)
+	bridge.mu.Lock()
+	_, watches = bridge.background.snapshot(later)
+	bridge.mu.Unlock()
+	if len(watches) != 0 {
+		t.Fatalf("expected cron_once removed by CronDelete, got %+v", watches)
+	}
+}

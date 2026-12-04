@@ -7427,6 +7427,13 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(work.commands['toolu_bg']?.description, 'Dev server');
         expect(work.watches['toolu_mon']?.description, 'CI checks');
         expect(work.watches['toolu_mon']?.kind, AcpBackgroundWatchKind.monitor);
+
+        // Live terminal_exit after snapshot removes the command cleanly.
+        server.pushUpdate(key.acpSessionId, probeBackgroundBashExit());
+        await _pump();
+        final afterExit = manager.state.byKeyValue(key.value)!.backgroundWork;
+        expect(afterExit.commands, isEmpty);
+        expect(afterExit.watches['toolu_mon']?.description, 'CI checks');
       });
     });
   });

@@ -215,6 +215,7 @@ final class AcpBackgroundToolView {
     this.terminalOutput = '',
     this.contentText = '',
     this.rawOutputText = '',
+    this.rawOutputMap,
     this.toolResponse,
     this.exited = false,
   });
@@ -234,6 +235,7 @@ final class AcpBackgroundToolView {
         terminalOutput: _head(entry.streamedTerminalOutput ?? ''),
         contentText: _contentText(entry.content),
         rawOutputText: _rawOutputText(entry.rawOutput),
+        rawOutputMap: _rawOutputMap(entry.rawOutput),
         toolResponse: _toolResponseOf(entry.meta),
         exited: acpToolTerminalExited(entry),
       );
@@ -268,6 +270,9 @@ final class AcpBackgroundToolView {
 
   /// Start of the call's raw text output.
   final String rawOutputText;
+
+  /// Slimmed object-valued `rawOutput` when the provider sends structured JSON.
+  final AcpJsonMap? rawOutputMap;
 
   /// Structured tool result an agent attached, such as
   /// `_meta.claudeCode.toolResponse`.
@@ -305,6 +310,9 @@ final class AcpBackgroundToolView {
       rawOutputText: update.rawOutput == null
           ? rawOutputText
           : _rawOutputText(update.rawOutput),
+      rawOutputMap: update.rawOutput == null
+          ? rawOutputMap
+          : _rawOutputMap(update.rawOutput),
       toolResponse: _toolResponseOf(meta) ?? toolResponse,
       exited: exited || meta['terminal_exit'] is Map,
     );
@@ -328,6 +336,7 @@ final class AcpBackgroundToolView {
 
   AcpJsonMap get _responseOrJson =>
       toolResponse ??
+      rawOutputMap ??
       _jsonObject(rawOutputText) ??
       _jsonObject(contentText) ??
       const <String, Object?>{};
@@ -394,7 +403,7 @@ final class AcpBackgroundToolView {
         AcpJson.identifier(response, 'task_id') ??
         started?.group(1) ??
         _taskReferencePattern.firstMatch(text)?.group(1) ??
-        (isMonitorName ? _nonBlank(toolCallId) : null);
+        (isMonitorName || isMonitorTitle ? _nonBlank(toolCallId) : null);
     if (taskId == null) return null;
     final timeoutMs =
         _integer(input['timeout_ms']) ??
@@ -514,13 +523,14 @@ final class AcpBackgroundToolView {
         _nonBlank(AcpJson.string(input, 'prompt')) ??
         _nonBlank(AcpJson.string(input, 'Prompt')) ??
         _nonBlank(AcpJson.string(input, 'description'));
+    final timeout = recurring ? null : _expiresIn(_resultText);
     return AcpBackgroundWatchFacts(
       taskId: taskId,
       kind: AcpBackgroundWatchKind.cron,
       description: description,
       scheduleExpression: cronExpr,
-      timeout: recurring ? null : _expiresIn(_resultText),
-      persistent: recurring,
+      timeout: timeout,
+      persistent: recurring || timeout == null,
       recurring: recurring,
     );
   }
@@ -615,6 +625,10 @@ final class AcpBackgroundToolView {
           exited == other.exited &&
           const DeepCollectionEquality().equals(input, other.input) &&
           const DeepCollectionEquality().equals(
+            rawOutputMap,
+            other.rawOutputMap,
+          ) &&
+          const DeepCollectionEquality().equals(
             toolResponse,
             other.toolResponse,
           );
@@ -632,6 +646,7 @@ final class AcpBackgroundToolView {
     rawOutputText,
     exited,
     const DeepCollectionEquality().hash(input),
+    const DeepCollectionEquality().hash(rawOutputMap),
     const DeepCollectionEquality().hash(toolResponse),
   );
 }
@@ -991,34 +1006,41 @@ AcpJsonMap? _toolResponseOf(AcpJsonMap meta) {
   final response = claude == null
       ? null
       : AcpJson.objectField(claude, 'toolResponse');
-  if (response == null) return null;
-  return {
-    for (final key in const [
-      'backgroundTaskId',
-      'outputFile',
-      'taskId',
-      'task_id',
-      'id',
-      'jobId',
-      'job_id',
-      'shellId',
-      'shell_id',
-      'timeoutMs',
-      'delaySeconds',
-      'delay_seconds',
-      'scheduledFor',
-      'scheduled_for',
-      'persistent',
-      'recurring',
-      'durable',
-      'cron',
-      'workflowName',
-      'workflow_name',
-      'message',
-    ])
-      key: ?_slimValue(response[key]),
-  };
+  return response == null ? null : _slimResponseMap(response);
 }
+
+AcpJsonMap? _rawOutputMap(Object? rawOutput) {
+  final object = AcpJson.object(rawOutput);
+  return object == null ? null : _slimResponseMap(object);
+}
+
+AcpJsonMap _slimResponseMap(AcpJsonMap response) => {
+  for (final key in const [
+    'backgroundTaskId',
+    'outputFile',
+    'taskId',
+    'task_id',
+    'TaskId',
+    'id',
+    'jobId',
+    'job_id',
+    'shellId',
+    'shell_id',
+    'timeoutMs',
+    'delaySeconds',
+    'delay_seconds',
+    'scheduledFor',
+    'scheduled_for',
+    'persistent',
+    'recurring',
+    'durable',
+    'cron',
+    'workflowName',
+    'workflow_name',
+    'message',
+  ])
+    key: ?_slimValue(response[key]),
+};
 
 AcpJsonMap? _slimInput(Object? rawInput) {
   final input = AcpJson.object(rawInput);

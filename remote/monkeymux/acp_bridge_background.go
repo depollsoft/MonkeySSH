@@ -53,6 +53,7 @@ type acpBackgroundToolView struct {
 	terminalOutput string
 	contentText    string
 	rawOutputText  string
+	rawOutputMap   map[string]any
 	toolResponse   map[string]any
 	exited         bool
 }
@@ -105,6 +106,13 @@ func (b *acpBridge) sessionInAnyLoadLocked(sessionID string) bool {
 	return false
 }
 
+func (b *acpBridge) rootSessionIDLocked(sessionID string) string {
+	if index, ok := b.childIndex[sessionID]; ok && b.childAssociations[index].root != "" {
+		return b.childAssociations[index].root
+	}
+	return sessionID
+}
+
 func (b *acpBridge) observeBackgroundUpdateLocked(envelope acpEnvelope, now time.Time) {
 	if envelope.method != "session/update" || len(envelope.Params) == 0 {
 		return
@@ -136,6 +144,7 @@ func (b *acpBridge) observeBackgroundUpdateLocked(envelope acpEnvelope, now time
 	if b.sessionInAnyLoadLocked(params.SessionID) {
 		return
 	}
+	originRoot := b.rootSessionIDLocked(params.SessionID)
 	b.background.observeTool(
 		params.SessionID,
 		params.Update.ToolCallID,
@@ -148,6 +157,9 @@ func (b *acpBridge) observeBackgroundUpdateLocked(envelope acpEnvelope, now time
 		params.Update.Content,
 		params.Update.Meta,
 		now,
+		func(itemSessionID string) bool {
+			return b.rootSessionIDLocked(itemSessionID) == originRoot
+		},
 	)
 }
 
@@ -227,6 +239,7 @@ func (t *acpBackgroundTracker) observeTool(
 	content []map[string]any,
 	meta map[string]any,
 	now time.Time,
+	sameScope func(itemSessionID string) bool,
 ) {
 	t.pruneExpired(now)
 	key := acpBackgroundKey{sessionID: sessionID, toolCallID: toolCallID}
@@ -294,12 +307,14 @@ func (t *acpBackgroundTracker) observeTool(
 		} else {
 			t.removeWatch(key)
 		}
-	} else if view.status == "failed" || view.status == "cancelled" {
+	} else {
+		// Retract any provisional watch if the call failed/cancelled or merged
+		// metadata disqualified it (for example durable: true or IsDaemon: true).
 		t.removeWatch(key)
 	}
 
 	if stopped := view.stoppedTaskID(); stopped != "" {
-		t.removeByTaskID(stopped)
+		t.removeByTaskID(stopped, sameScope)
 	}
 
 	_, hasCmd := t.commands[key]
@@ -430,11 +445,12 @@ func (t *acpBackgroundTracker) removeWatchOrder(key acpBackgroundKey) {
 	}
 }
 
-func (t *acpBackgroundTracker) removeByTaskID(taskID string) {
+func (t *acpBackgroundTracker) removeByTaskID(taskID string, sameScope func(itemSessionID string) bool) {
 	if len(t.commands) > 0 {
 		kept := t.commandOrder[:0]
 		for _, key := range t.commandOrder {
-			if item, ok := t.commands[key]; ok && item.TaskID == taskID {
+			if item, ok := t.commands[key]; ok && item.TaskID == taskID &&
+				(sameScope == nil || sameScope(item.SessionID)) {
 				delete(t.commands, key)
 				continue
 			}
@@ -445,7 +461,8 @@ func (t *acpBackgroundTracker) removeByTaskID(taskID string) {
 	if len(t.watches) > 0 {
 		kept := t.watchOrder[:0]
 		for _, key := range t.watchOrder {
-			if item, ok := t.watches[key]; ok && item.TaskID == taskID {
+			if item, ok := t.watches[key]; ok && item.TaskID == taskID &&
+				(sameScope == nil || sameScope(item.SessionID)) {
 				delete(t.watches, key)
 				continue
 			}
@@ -507,6 +524,11 @@ func (v *acpBackgroundToolView) merge(
 	}
 	if len(rawOutput) > 0 {
 		v.rawOutputText = acpHeadText(acpRawOutputText(rawOutput))
+		if obj := acpRawOutputMap(rawOutput); obj != nil {
+			v.rawOutputMap = obj
+		} else {
+			v.rawOutputMap = nil
+		}
 	}
 	if out, ok := meta["terminal_output"].(map[string]any); ok {
 		if chunk, ok := out["data"].(string); ok && len(v.terminalOutput) < acpBackgroundMaxResultChars {
@@ -572,6 +594,9 @@ func (v *acpBackgroundToolView) leadingMatch(re *regexp.Regexp) []string {
 func (v *acpBackgroundToolView) responseMap() map[string]any {
 	if v.toolResponse != nil {
 		return v.toolResponse
+	}
+	if v.rawOutputMap != nil {
+		return v.rawOutputMap
 	}
 	if parsed := acpParseJSONObject(v.rawOutputText); parsed != nil {
 		return parsed
@@ -662,7 +687,7 @@ func (v *acpBackgroundToolView) monitorWatch() (acpBackgroundWatchFacts, bool) {
 			taskID = m[1]
 		}
 	}
-	if taskID == "" && isMonitorName {
+	if taskID == "" && (isMonitorName || isMonitorTitle) {
 		taskID = strings.TrimSpace(v.toolCallID)
 	}
 	if taskID == "" {
@@ -805,7 +830,7 @@ func (v *acpBackgroundToolView) cronWatch() (acpBackgroundWatchFacts, bool) {
 		description:        desc,
 		scheduleExpression: cronExpr,
 		timeout:            timeout,
-		persistent:         recurring,
+		persistent:         recurring || timeout == 0,
 		recurring:          recurring,
 	}, true
 }
@@ -894,9 +919,13 @@ func acpMetaToolResponse(meta map[string]any) map[string]any {
 	if !ok {
 		return nil
 	}
+	return acpSlimResponseMap(resp)
+}
+
+func acpSlimResponseMap(resp map[string]any) map[string]any {
 	slim := make(map[string]any)
 	for _, key := range []string{
-		"backgroundTaskId", "outputFile", "taskId", "task_id",
+		"backgroundTaskId", "outputFile", "taskId", "task_id", "TaskId",
 		"id", "jobId", "job_id", "shellId", "shell_id",
 		"timeoutMs", "delaySeconds", "delay_seconds",
 		"scheduledFor", "scheduled_for", "persistent", "recurring",
@@ -907,6 +936,14 @@ func acpMetaToolResponse(meta map[string]any) map[string]any {
 		}
 	}
 	return slim
+}
+
+func acpRawOutputMap(raw json.RawMessage) map[string]any {
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) != nil || obj == nil {
+		return nil
+	}
+	return acpSlimResponseMap(obj)
 }
 
 func acpSlimInputMap(input map[string]any) map[string]any {
