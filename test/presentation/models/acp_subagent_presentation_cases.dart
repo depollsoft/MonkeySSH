@@ -411,6 +411,7 @@ void registerAcpSubagentPresentationTests() {
       final mapped = mapAcpSessionTimeline(state);
       final orphan = mapped.whereType<p.AcpSubagentTranscriptEntry>().single;
       expect(orphan.title, 'Audit auth');
+      expect(orphan.description, 'Explore');
       expect((orphan.owner! as p.AcpStatusEntry).detail, 'Idle · Explore');
       final message = mapped.whereType<p.AcpStatusEntry>().single;
       expect(message.message, 'Main agent → Audit auth');
@@ -429,6 +430,32 @@ void registerAcpSubagentPresentationTests() {
         mapAcpSessionTimeline(emptyEntriesState),
       );
       expect(retained.single.title, 'Audit auth');
+      expect(retained.single.description, 'Explore');
+    });
+
+    test('subagent transcript entries expose descriptions only when distinct '
+        'from the title', () {
+      final timeline = _announced({
+        'with-summary': {'title': 'Codex', 'description': 'Review calc.py'},
+        'same': {'title': 'Scout', 'description': 'Scout'},
+        'description-only': {'description': 'Audit auth'},
+        'title-only': {'title': 'Codex · Review calc.py'},
+        'bare': {},
+      });
+      final entries = mapAcpSessionTimeline(_session(timeline))
+          .whereType<p.AcpSubagentTranscriptEntry>()
+          .toList();
+      final byId = {for (final entry in entries) entry.sessionId: entry};
+      expect(byId['with-summary']?.title, 'Codex');
+      expect(byId['with-summary']?.description, 'Review calc.py');
+      expect(byId['same']?.title, 'Scout');
+      expect(byId['same']?.description, isNull);
+      expect(byId['description-only']?.title, 'Audit auth');
+      expect(byId['description-only']?.description, isNull);
+      expect(byId['title-only']?.title, 'Codex · Review calc.py');
+      expect(byId['title-only']?.description, isNull);
+      expect(byId['bare']?.title, 'Subagent');
+      expect(byId['bare']?.description, isNull);
     });
   });
 }

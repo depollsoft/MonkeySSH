@@ -99,6 +99,7 @@ class _AcpSubagentWindowState extends ConsumerState<AcpSubagentWindow> {
                     child: Text(
                       [
                         'Subagent',
+                        ?agent?.description,
                         if (agent != null) agent.statusLabel,
                       ].join(' · '),
                       maxLines: 1,

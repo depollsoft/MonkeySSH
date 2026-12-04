@@ -58,6 +58,7 @@ class AcpSubagentRow extends StatelessWidget {
     ColorScheme colors,
     AcpSubagentToolActivity? activity,
   ) {
+    final description = agent.description;
     final lowerStatus = agent.statusLabel.trim().toLowerCase();
     final isRunning =
         (activity?.running ?? false) ||
@@ -86,6 +87,7 @@ class AcpSubagentRow extends StatelessWidget {
       label: [
         'Subagent',
         agent.title,
+        ?description,
         agent.statusLabel,
         if (activity != null) activity.call.reason ?? activity.call.title,
         if (activity != null && activity.additionalCount > 0)
@@ -106,6 +108,7 @@ class AcpSubagentRow extends StatelessWidget {
                 // activity bar alike.
                 padding: const EdgeInsets.symmetric(
                   horizontal: AcpCardMetrics.inset,
+                  vertical: 8,
                 ),
                 child: LayoutBuilder(
                   builder: (context, constraints) => Row(
@@ -113,11 +116,26 @@ class AcpSubagentRow extends StatelessWidget {
                       AcpCardLeading(child: leading),
                       const SizedBox(width: AcpCardMetrics.leadingGap),
                       Expanded(
-                        child: Text(
-                          agent.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.labelLarge,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              agent.title,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.labelLarge,
+                            ),
+                            if (description != null)
+                              Text(
+                                description,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: colors.onSurfaceVariant,
+                                ),
+                              ),
+                          ],
                         ),
                       ),
                       const SizedBox(width: FluttyTheme.spacingSm),
