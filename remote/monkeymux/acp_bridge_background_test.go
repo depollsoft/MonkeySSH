@@ -1,0 +1,160 @@
+package main
+
+import (
+	"encoding/json"
+	"net"
+	"testing"
+	"time"
+)
+
+func bgPublish(t *testing.T, bridge *acpBridge, raw string) {
+	t.Helper()
+	if !bridge.publish("output", json.RawMessage(raw), "", nil) {
+		t.Fatalf("publish rejected frame: %s", raw)
+	}
+}
+
+func TestAcpBackgroundWorkTracksCommandsMonitorsSchedulesAndPrimesAttach(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	bridge := &acpBridge{
+		id:        "bg-bridge",
+		state:     "running",
+		clients:   map[string]*acpBridgeClient{},
+		done:      make(chan struct{}),
+		startedAt: now,
+		now:       func() time.Time { return now },
+	}
+	t.Cleanup(func() { close(bridge.done) })
+
+	// Background Bash command detaches when status becomes completed.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"toolu_bg","name":"Bash","kind":"execute","status":"pending","title":"Terminal","rawInput":{"command":"npm run dev","description":"Start dev server","run_in_background":true}}}}`)
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_bg","_meta":{"claudeCode":{"toolName":"Bash","toolResponse":{"backgroundTaskId":"bk1","outputFile":"/tmp/bk1.output"}}},"status":"completed"}}}`)
+
+	// Claude Code Monitor watch.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"toolu_mon","name":"Monitor","kind":"other","status":"pending","title":"Monitor","rawInput":{"description":"CI checks","timeout_ms":120000}}}}`)
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_mon","_meta":{"claudeCode":{"toolName":"Monitor","toolResponse":{"taskId":"mt1","timeoutMs":120000,"persistent":false}}},"status":"completed","rawOutput":"Monitor started (task mt1, expires in 2m)."}}}`)
+
+	// Claude Code ScheduleWakeup.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"toolu_wake","name":"ScheduleWakeup","kind":"other","status":"completed","rawInput":{"delaySeconds":300,"reason":"Check deploy status"}}}}`)
+
+	// Claude Code CronCreate (non-durable) and durable (must be skipped).
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"toolu_cron","name":"CronCreate","kind":"other","status":"completed","rawInput":{"cron":"*/5 * * * *","prompt":"Poll PR checks","recurring":true},"rawOutput":"{\"id\":\"cron1\"}"}}}`)
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"toolu_durable","name":"CronCreate","kind":"other","status":"completed","rawInput":{"cron":"0 9 * * *","prompt":"Daily report","durable":true}}}}`)
+
+	// Antigravity schedule (one-shot timer) and daemon (skipped).
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"toolu_agy","name":"schedule","kind":"other","status":"completed","rawInput":{"DurationSeconds":180,"Prompt":"Check build"},"rawOutput":"{\"TaskId\":\"agy1\"}"}}}`)
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"toolu_daemon","name":"schedule","kind":"other","status":"completed","rawInput":{"CronExpression":"*/10 * * * *","Prompt":"Daemon","IsDaemon":true}}}}`)
+
+	// Attaching WITHOUT background_work capability must not send snapshot.
+	peerNoCap, readerNoCap := attachTestClient(t, bridge, acpWireMessage{
+		ReplayMode: "pending",
+	})
+	_ = readTestAcpFrame(t, readerNoCap, peerNoCap) // hello
+	if end := readTestAcpFrame(t, readerNoCap, peerNoCap); end.Type != "replay_end" {
+		t.Fatalf("expected replay_end without background_work capability, got %+v", end)
+	}
+	_ = peerNoCap.Close()
+
+	// Advance clock by 1 minute and attach WITH background_work capability.
+	now = now.Add(1 * time.Minute)
+	peer, reader := attachTestClient(t, bridge, acpWireMessage{
+		ReplayMode:   "pending",
+		Capabilities: []string{acpBackgroundWorkCapability},
+	})
+	hello := readTestAcpFrame(t, reader, peer)
+	if hello.Type != "hello" {
+		t.Fatalf("expected hello, got %+v", hello)
+	}
+	snapFrame := readTestAcpFrame(t, reader, peer)
+	if snapFrame.Type != "output" || snapFrame.Sequence != 0 {
+		t.Fatalf("expected unsequenced primed output frame, got %+v", snapFrame)
+	}
+	var rpc struct {
+		Method string `json:"method"`
+		Params struct {
+			Commands []acpBackgroundCommandItem `json:"commands"`
+			Watches  []acpBackgroundWatchItem   `json:"watches"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(snapFrame.Data, &rpc); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	if rpc.Method != acpBackgroundWorkSnapshotMethod {
+		t.Fatalf("method = %q, want %q", rpc.Method, acpBackgroundWorkSnapshotMethod)
+	}
+	if len(rpc.Params.Commands) != 1 || rpc.Params.Commands[0].TaskID != "bk1" || rpc.Params.Commands[0].OutputPath != "/tmp/bk1.output" {
+		t.Fatalf("unexpected commands: %+v", rpc.Params.Commands)
+	}
+	if len(rpc.Params.Watches) != 4 {
+		t.Fatalf("expected 4 watches (monitor, wakeup, cron, agy), got %d: %+v", len(rpc.Params.Watches), rpc.Params.Watches)
+	}
+	wantStarted := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC).UnixMilli()
+	if rpc.Params.Watches[0].Kind != "monitor" || rpc.Params.Watches[0].StartedAtMs != wantStarted ||
+		rpc.Params.Watches[0].ExpiresAtMs != wantStarted+(120*1000) {
+		t.Fatalf("unexpected monitor watch: %+v", rpc.Params.Watches[0])
+	}
+	if rpc.Params.Watches[1].Kind != "schedule" || rpc.Params.Watches[1].Description != "Check deploy status" {
+		t.Fatalf("unexpected schedule watch: %+v", rpc.Params.Watches[1])
+	}
+	if rpc.Params.Watches[2].Kind != "cron" || rpc.Params.Watches[2].ScheduleExpression != "*/5 * * * *" || !rpc.Params.Watches[2].Recurring {
+		t.Fatalf("unexpected cron watch: %+v", rpc.Params.Watches[2])
+	}
+	if rpc.Params.Watches[3].Kind != "schedule" || rpc.Params.Watches[3].TaskID != "agy1" {
+		t.Fatalf("unexpected antigravity schedule watch: %+v", rpc.Params.Watches[3])
+	}
+	_ = peer.Close()
+
+	// Stop tools remove matching items and terminal_exit removes command.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_bg","_meta":{"terminal_exit":{"terminal_id":"toolu_bg","exit_code":null,"signal":null}}}}}`)
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"stop_cron","name":"CronDelete","status":"completed","rawInput":{"id":"cron1"}}}}`)
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"kill_agy","name":"manage_task","status":"completed","rawInput":{"Action":"kill","TaskId":"agy1"}}}}`)
+
+	// Advance past the 2m monitor expiry (leaving only the 5m wakeup).
+	now = now.Add(2 * time.Minute)
+	bridge.mu.Lock()
+	cmds, watches := bridge.background.snapshot(now)
+	bridge.mu.Unlock()
+	if len(cmds) != 0 {
+		t.Fatalf("expected 0 commands after terminal_exit, got %+v", cmds)
+	}
+	if len(watches) != 1 || watches[0].ToolCallID != "toolu_wake" {
+		t.Fatalf("expected only wakeup remaining, got %+v", watches)
+	}
+
+	// Provider exit forgets everything.
+	bridge.mu.Lock()
+	bridge.forgetBackgroundWorkLocked()
+	cmds, watches = bridge.background.snapshot(now)
+	bridge.mu.Unlock()
+	if len(cmds) != 0 || len(watches) != 0 {
+		t.Fatalf("expected empty after forget, got cmds=%+v watches=%+v", cmds, watches)
+	}
+}
+
+func TestAcpBackgroundWorkIgnoresSessionLoadReplay(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	bridge := &acpBridge{
+		id:              "bg-load",
+		state:           "running",
+		clients:         map[string]*acpBridgeClient{},
+		loadingSessions: map[string]string{"req1": "root"},
+		done:            make(chan struct{}),
+		startedAt:       now,
+		now:             func() time.Time { return now },
+	}
+	t.Cleanup(func() { close(bridge.done) })
+
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"toolu_mon","name":"Monitor","status":"completed","rawInput":{"description":"Historical","timeout_ms":60000},"rawOutput":"Monitor started (task mt_old, expires in 1m)."}}}`)
+
+	bridge.mu.Lock()
+	cmds, watches := bridge.background.snapshot(now)
+	bridge.mu.Unlock()
+	if len(cmds) != 0 || len(watches) != 0 {
+		t.Fatalf("historical session/load must not populate live background work: cmds=%+v watches=%+v", cmds, watches)
+	}
+
+	// Keep net imported cleanly in case test helpers are split.
+	var _ net.Conn
+}

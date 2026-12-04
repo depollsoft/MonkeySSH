@@ -3,6 +3,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/acp_background_work.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/services/acp_background_work_tracker.dart';
 
@@ -217,6 +218,97 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
         ])
         ..feed([probeAgentChunk('child says hi')], scope: 'child-session');
       expect(harness.tracker.state.agentTurn, isFalse);
+    });
+
+    test('updates an in-progress monitor in place when metadata arrives', () {
+      final harness = _Harness()
+        ..feed([
+          {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'm_live',
+            'name': 'Monitor',
+            'status': 'in_progress',
+          },
+        ], promptOpen: true);
+      final initial = harness.tracker.state.watches['m_live']!;
+      expect(initial.taskId, 'm_live');
+      expect(initial.description, isNull);
+
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'm_live',
+          'rawInput': {'description': 'PR checks', 'timeout_ms': 120000},
+          '_meta': {
+            'claudeCode': {
+              'toolName': 'Monitor',
+              'toolResponse': {'taskId': 'mt9', 'timeoutMs': 120000},
+            },
+          },
+          'status': 'completed',
+        },
+      ], promptOpen: true);
+      final updated = harness.tracker.state.watches['m_live']!;
+      expect(updated.taskId, 'mt9');
+      expect(updated.description, 'PR checks');
+      expect(updated.startedAt, initial.startedAt);
+      expect(
+        updated.expiresAt,
+        initial.startedAt.add(const Duration(minutes: 2)),
+      );
+    });
+
+    test('adoptSnapshot restores live commands and watches with remaining '
+        'expiry timers and skips expired items', () {
+      final harness = _Harness();
+      final started = harness.now.subtract(const Duration(minutes: 2));
+      final liveExpiry = harness.now.add(const Duration(minutes: 3));
+      final expired = harness.now.subtract(const Duration(seconds: 5));
+      final snapshot = AcpBackgroundWorkSnapshot.tryFromJson({
+        'commands': [
+          {
+            'sessionId': 'root',
+            'toolCallId': 'bg1',
+            'title': 'npm run dev',
+            'command': 'npm run dev',
+            'taskId': 'b1',
+          },
+          {'sessionId': 'other', 'toolCallId': 'bg_other', 'title': 'ignored'},
+        ],
+        'watches': [
+          {
+            'sessionId': 'root',
+            'toolCallId': 'mon1',
+            'taskId': 'mt1',
+            'kind': 'monitor',
+            'description': 'Watch CI',
+            'startedAtMs': started.millisecondsSinceEpoch,
+            'expiresAtMs': liveExpiry.millisecondsSinceEpoch,
+          },
+          {
+            'sessionId': 'root',
+            'toolCallId': 'mon_expired',
+            'taskId': 'mt_old',
+            'kind': 'monitor',
+            'startedAtMs': started.millisecondsSinceEpoch,
+            'expiresAtMs': expired.millisecondsSinceEpoch,
+          },
+        ],
+      })!;
+
+      final changed = harness.tracker.adoptSnapshot(
+        snapshot,
+        ownsSession: (id) => id == 'root',
+        scopeFor: (id) => id == 'root' ? null : id,
+      );
+      expect(changed, isTrue);
+      expect(harness.tracker.state.commands.keys, ['bg1']);
+      expect(harness.tracker.state.watches.keys, ['mon1']);
+      expect(harness.pending!.delay, const Duration(minutes: 3));
+
+      harness.elapse(const Duration(minutes: 3));
+      expect(harness.tracker.state.watches, isEmpty);
+      expect(harness.expirations, 1);
     });
   });
 }

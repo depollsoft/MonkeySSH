@@ -4180,6 +4180,8 @@ class _SessionController {
   StreamSubscription<AcpSessionNotification>? _updatesSub;
   StreamSubscription<McpUiToolEvent>? _mcpUiToolEventsSub;
   StreamSubscription<AcpHostPrompt>? _hostPromptsSub;
+  StreamSubscription<AcpBackgroundWorkSnapshot>? _backgroundWorkSnapshotsSub;
+  AcpBackgroundWorkSnapshot? _hydratedBackgroundWorkSnapshot;
   var _handoffConfigGeneration = 0;
   StreamSubscription<List<cap.AcpPendingClientRequest>>? _capabilityRequestsSub;
   StreamSubscription<MonkeyMuxAcpTransportState>? _transportSub;
@@ -5510,6 +5512,29 @@ class _SessionController {
     _mcpUiToolEventsSub = attachment.mcpUiToolEvents.listen(_onMcpUiToolEvent);
     _hostPromptsSub?.cancel();
     _hostPromptsSub = attachment.client.hostPrompts.listen(_onHostPrompt);
+    _backgroundWorkSnapshotsSub?.cancel();
+    _backgroundWorkSnapshotsSub = attachment.client.backgroundWorkSnapshots
+        .listen(_onBackgroundWorkSnapshot);
+    if (attachment.client.latestBackgroundWorkSnapshot case final snapshot?) {
+      _onBackgroundWorkSnapshot(snapshot);
+    }
+  }
+
+  void _onBackgroundWorkSnapshot(AcpBackgroundWorkSnapshot snapshot) {
+    if (_disposed ||
+        !_state.attached ||
+        _state.status != AcpConnectionStatus.ready ||
+        identical(snapshot, _hydratedBackgroundWorkSnapshot)) {
+      return;
+    }
+    _hydratedBackgroundWorkSnapshot = snapshot;
+    if (_backgroundWork.adoptSnapshot(
+      snapshot,
+      ownsSession: _ownsSession,
+      scopeFor: _childScope,
+    )) {
+      _update((s) => s.copyWith(backgroundWork: _backgroundWork.state));
+    }
   }
 
   void _onMcpUiToolEvent(McpUiToolEvent event) {
@@ -7566,6 +7591,8 @@ class _SessionController {
     await _mcpUiToolEventsSub?.cancel();
     await _hostPromptsSub?.cancel();
     _hostPromptsSub = null;
+    await _backgroundWorkSnapshotsSub?.cancel();
+    _backgroundWorkSnapshotsSub = null;
     final updatePump = _sessionUpdatePumpFuture;
     if (updatePump != null) await updatePump;
     _pendingSessionUpdates.clear();
@@ -7606,6 +7633,19 @@ class _SessionController {
     if ((!_state.attached || _state.status != AcpConnectionStatus.ready) &&
         _backgroundWork.reset()) {
       _state = _state.copyWith(backgroundWork: AcpBackgroundWork.none);
+    } else if (_state.attached && _state.status == AcpConnectionStatus.ready) {
+      final snapshot = attachment.client.latestBackgroundWorkSnapshot;
+      if (snapshot != null &&
+          !identical(snapshot, _hydratedBackgroundWorkSnapshot)) {
+        _hydratedBackgroundWorkSnapshot = snapshot;
+        if (_backgroundWork.adoptSnapshot(
+          snapshot,
+          ownsSession: _ownsSession,
+          scopeFor: _childScope,
+        )) {
+          _state = _state.copyWith(backgroundWork: _backgroundWork.state);
+        }
+      }
     }
     // Rebuild under a new identity through the single copyWith path so no
     // field can ever be silently dropped when the key changes.

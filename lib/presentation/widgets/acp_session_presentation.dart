@@ -7,6 +7,7 @@ library;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../../domain/models/acp_background_work.dart';
 import '../../domain/models/acp_session_activity.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/acp_updates.dart';
@@ -64,23 +65,38 @@ final class AcpActivitySnapshot {
     required this.needsInput,
     required this.planItemCount,
     required this.completedPlanItemCount,
+    this.watchingCount = 0,
+    this.scheduledCount = 0,
   });
 
   /// Extracts presentation-relevant fields without retaining transcript data.
-  factory AcpActivitySnapshot.fromSession(AcpSessionState session) =>
-      AcpActivitySnapshot(
-        status: session.status,
-        promptStatus: session.promptStatus,
-        activeWork: session.hasActiveWork,
-        needsInput:
-            session.pendingPermissions.isNotEmpty ||
-            session.pendingWrites.isNotEmpty ||
-            session.pendingElicitations.isNotEmpty,
-        planItemCount: session.plan.length,
-        completedPlanItemCount: session.plan
-            .where((entry) => entry.status == AcpPlanStatus.completed)
-            .length,
-      );
+  factory AcpActivitySnapshot.fromSession(AcpSessionState session) {
+    var watchingCount = 0;
+    var scheduledCount = 0;
+    for (final watch in session.backgroundWork.watches.values) {
+      if (watch.kind == AcpBackgroundWatchKind.schedule ||
+          watch.kind == AcpBackgroundWatchKind.cron) {
+        scheduledCount++;
+      } else {
+        watchingCount++;
+      }
+    }
+    return AcpActivitySnapshot(
+      status: session.status,
+      promptStatus: session.promptStatus,
+      activeWork: session.hasActiveWork,
+      needsInput:
+          session.pendingPermissions.isNotEmpty ||
+          session.pendingWrites.isNotEmpty ||
+          session.pendingElicitations.isNotEmpty,
+      planItemCount: session.plan.length,
+      completedPlanItemCount: session.plan
+          .where((entry) => entry.status == AcpPlanStatus.completed)
+          .length,
+      watchingCount: watchingCount,
+      scheduledCount: scheduledCount,
+    );
+  }
 
   /// Connection state.
   final AcpConnectionStatus status;
@@ -101,6 +117,12 @@ final class AcpActivitySnapshot {
   /// Completed plan tasks.
   final int completedPlanItemCount;
 
+  /// Live monitors or background workflows waiting on events.
+  final int watchingCount;
+
+  /// Live scheduled wakeups or session-scoped cron jobs waiting to fire.
+  final int scheduledCount;
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -110,7 +132,9 @@ final class AcpActivitySnapshot {
           activeWork == other.activeWork &&
           needsInput == other.needsInput &&
           planItemCount == other.planItemCount &&
-          completedPlanItemCount == other.completedPlanItemCount;
+          completedPlanItemCount == other.completedPlanItemCount &&
+          watchingCount == other.watchingCount &&
+          scheduledCount == other.scheduledCount;
 
   @override
   int get hashCode => Object.hash(
@@ -120,6 +144,8 @@ final class AcpActivitySnapshot {
     needsInput,
     planItemCount,
     completedPlanItemCount,
+    watchingCount,
+    scheduledCount,
   );
 }
 
@@ -248,6 +274,22 @@ AcpStatusDisplay acpActivitySnapshotDisplay(AcpActivitySnapshot snapshot) {
 
   switch (snapshot.promptStatus) {
     case AcpPromptStatus.idle when !snapshot.activeWork:
+      if (snapshot.watchingCount > 0) {
+        return const AcpStatusDisplay(
+          label: 'watching',
+          icon: Icons.visibility_outlined,
+          tone: AcpStatusTone.active,
+          isReady: true,
+        );
+      }
+      if (snapshot.scheduledCount > 0) {
+        return const AcpStatusDisplay(
+          label: 'scheduled',
+          icon: Icons.schedule_outlined,
+          tone: AcpStatusTone.active,
+          isReady: true,
+        );
+      }
       return acpStatusDisplay(AcpConnectionStatus.ready);
     case AcpPromptStatus.sending:
       return const AcpStatusDisplay(

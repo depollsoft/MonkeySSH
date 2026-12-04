@@ -114,6 +114,10 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                               ? Icons.account_tree_outlined
                               : first?.phase == AcpActivityPhase.plan
                               ? Icons.checklist_rounded
+                              : first?.phase == AcpActivityPhase.waiting
+                              ? (first?.kind == AcpActivityKind.schedule
+                                    ? Icons.schedule_outlined
+                                    : Icons.visibility_outlined)
                               : Icons.graphic_eq_rounded,
                           size: AcpCardMetrics.leadingExtent,
                           color: needsInput ? colors.error : colors.primary,
@@ -180,6 +184,7 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                     AcpActivityKind.checklist => Icons.checklist_rounded,
                     AcpActivityKind.background => Icons.terminal,
                     AcpActivityKind.watch => Icons.visibility_outlined,
+                    AcpActivityKind.schedule => Icons.schedule_outlined,
                   };
                   return InkWell(
                     onTap: () {
@@ -260,11 +265,13 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
   }
 }
 
-/// Appends the latest time an activity with no reported end can still run.
+/// Appends the latest time an activity with no reported end can still run, or
+/// when a scheduled wakeup fires.
 String _detailWithEnd(BuildContext context, AcpOngoingItem item) {
   final until = item.until;
   if (until == null) return item.detail;
   final time = MaterialLocalizations.of(context)
       .formatTimeOfDay(TimeOfDay.fromDateTime(until.toLocal()));
-  return '${item.detail} · Ends by $time';
+  final verb = item.kind == AcpActivityKind.schedule ? 'Fires at' : 'Ends by';
+  return '${item.detail} · $verb $time';
 }

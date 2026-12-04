@@ -267,6 +267,7 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
     return switch (widget.toolStatus) {
       AcpToolStatus.pending => Icons.schedule,
       AcpToolStatus.running => Icons.sync,
+      AcpToolStatus.paused => Icons.pause_circle_outline,
       AcpToolStatus.completed => Icons.check_circle_outline,
       AcpToolStatus.failed => Icons.error_outline,
       AcpToolStatus.cancelled => Icons.cancel_outlined,

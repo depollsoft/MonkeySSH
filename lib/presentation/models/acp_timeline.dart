@@ -272,6 +272,7 @@ final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
     AcpToolCallEntry(:final toolCall) => switch (toolCall.status) {
       AcpToolStatus.pending => 'Queued',
       AcpToolStatus.running => 'Running',
+      AcpToolStatus.paused => 'Paused',
       AcpToolStatus.completed => 'Completed',
       AcpToolStatus.failed => 'Failed',
       AcpToolStatus.cancelled => 'Cancelled',
@@ -695,6 +696,9 @@ enum AcpToolStatus {
 
   /// The tool call is currently executing.
   running,
+
+  /// The tool call started and is suspended until resumed.
+  paused,
 
   /// The tool call finished successfully.
   completed,
@@ -1278,6 +1282,7 @@ class AcpToolCall extends Equatable {
     this.updatedAt,
     this.completedAt,
     this.isStreaming = false,
+    this.backgroundStatusLabel,
     this.presentation,
     List<AcpToolLocation> locations = const [],
     List<AcpDiff> diffs = const [],
@@ -1346,6 +1351,10 @@ class AcpToolCall extends Equatable {
   /// Typed, structured presentation payload for rich rendering.
   final AcpToolPresentation? presentation;
 
+  /// Optional live background status label shown on the card while the tool's
+  /// detached work continues (e.g. `watching`, `scheduled`, `in background`).
+  final String? backgroundStatusLabel;
+
   /// Elapsed duration when both [startedAt] and [completedAt] are known.
   Duration? get duration => startedAt != null && completedAt != null
       ? completedAt!.difference(startedAt!)
@@ -1397,6 +1406,7 @@ class AcpToolCall extends Equatable {
     updatedAt,
     completedAt,
     isStreaming,
+    backgroundStatusLabel,
     presentation,
     locations,
     diffs,

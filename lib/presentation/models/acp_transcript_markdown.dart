@@ -394,6 +394,7 @@ final class _ExportWriter {
     final status = switch (call.status) {
       AcpToolStatus.pending => 'pending',
       AcpToolStatus.running => 'running',
+      AcpToolStatus.paused => 'paused',
       AcpToolStatus.completed => 'completed',
       AcpToolStatus.failed => 'failed',
       AcpToolStatus.cancelled => 'cancelled',

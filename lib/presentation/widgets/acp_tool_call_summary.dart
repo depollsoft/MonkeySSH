@@ -397,7 +397,7 @@ AcpToolGroupSummary acpSummarizeToolCallGroup(List<AcpToolCallEntry> entries) {
       case AcpToolStatus.running:
         runningCount += 1;
         firstRunningCall ??= call;
-      case AcpToolStatus.pending:
+      case AcpToolStatus.pending || AcpToolStatus.paused:
         pendingCount += 1;
         firstPendingCall ??= call;
       case AcpToolStatus.failed:

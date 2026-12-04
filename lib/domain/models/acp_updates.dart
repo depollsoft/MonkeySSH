@@ -477,6 +477,9 @@ extension type const AcpToolStatus(String value) {
   /// Currently executing.
   static const inProgress = AcpToolStatus('in_progress');
 
+  /// Started, suspended until resumed (ACP v2 background work).
+  static const paused = AcpToolStatus('paused');
+
   /// Completed successfully.
   static const completed = AcpToolStatus('completed');
 

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 
+import '../models/acp_background_work.dart';
 import '../models/acp_content.dart';
 import '../models/acp_handoff.dart';
 import '../models/acp_json.dart';
@@ -56,6 +57,9 @@ final class AcpClient {
     sync: true,
   );
   final _hostPrompts = StreamController<AcpHostPrompt>.broadcast(sync: true);
+  final _backgroundWorkSnapshots =
+      StreamController<AcpBackgroundWorkSnapshot>.broadcast(sync: true);
+  AcpBackgroundWorkSnapshot? _latestBackgroundWorkSnapshot;
   // Exactly one capability router answers provider-to-client requests. Keep a
   // small, bridge-bounded pre-listener queue because pending replay can arrive
   // as soon as the transport attaches, before that router has rebound. The
@@ -141,6 +145,16 @@ final class AcpClient {
 
   /// Prompts the bridge sent a session itself (`monkeyssh/host/prompt`).
   Stream<AcpHostPrompt> get hostPrompts => _hostPrompts.stream;
+
+  /// Live background-work snapshots primed by a running MonkeyMux bridge on
+  /// attach (`monkeyssh/background_work/snapshot`).
+  Stream<AcpBackgroundWorkSnapshot> get backgroundWorkSnapshots =>
+      _backgroundWorkSnapshots.stream;
+
+  /// Most recent bridge-primed background-work snapshot received on this
+  /// connection, retained so controllers subscribed after attach still see it.
+  AcpBackgroundWorkSnapshot? get latestBackgroundWorkSnapshot =>
+      _latestBackgroundWorkSnapshot;
 
   /// Tells the bridge how agents are started for a handoff. [config] is an
   /// [AcpHandoffConfig] in its wire form.
@@ -787,6 +801,7 @@ final class AcpClient {
     await _elicitationCompletions.close();
     await _mcpUiToolEvents.close();
     await _hostPrompts.close();
+    await _backgroundWorkSnapshots.close();
     await _authStatusUpdates.close();
   }
 
@@ -846,6 +861,16 @@ final class AcpClient {
             ? null
             : AcpHostPrompt.tryFromJson(params);
         if (prompt != null) _hostPrompts.add(prompt);
+        return;
+      case kAcpBackgroundWorkSnapshotMethod:
+        final params = AcpJson.object(notification.params);
+        final snapshot = params == null
+            ? null
+            : AcpBackgroundWorkSnapshot.tryFromJson(params);
+        if (snapshot != null) {
+          _latestBackgroundWorkSnapshot = snapshot;
+          _backgroundWorkSnapshots.add(snapshot);
+        }
         return;
       case 'session/update':
         break;

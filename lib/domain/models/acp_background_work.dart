@@ -8,16 +8,29 @@ import 'acp_json.dart';
 import 'acp_timeline.dart' show AcpToolCallEntry;
 import 'acp_updates.dart';
 
+/// Bridge-originated notification carrying live background commands and watches
+/// confirmed on a running MonkeyMux bridge when a client attaches.
+const kAcpBackgroundWorkSnapshotMethod = 'monkeyssh/background_work/snapshot';
+
+/// MonkeyMux bridge attach capability for receiving
+/// [kAcpBackgroundWorkSnapshotMethod] snapshots.
+const kAcpBackgroundWorkBridgeCapability = 'background_work';
+
 /// Characters of tool result text kept for recognizing background work.
 const _maxResultTextChars = 4096;
 
 /// Characters retained for one input field that background work reads.
 const _maxInputFieldChars = 1024;
 
-/// Input fields that say how a tool call runs in the background.
+/// Maximum commands or watches accepted from a bridge snapshot.
+const _maxSnapshotItems = 64;
+
+/// Input fields that say how a tool call runs or waits in the background.
 const _inputKeys = <String>[
   'run_in_background',
   'runInBackground',
+  'mode',
+  'detach',
   'description',
   'command',
   'timeout_ms',
@@ -25,7 +38,32 @@ const _inputKeys = <String>[
   'persistent',
   'task_id',
   'taskId',
+  'TaskId',
   'shell_id',
+  'shellId',
+  'id',
+  'job_id',
+  'jobId',
+  'delaySeconds',
+  'delay_seconds',
+  'DurationSeconds',
+  'durationSeconds',
+  'reason',
+  'prompt',
+  'Prompt',
+  'cron',
+  'CronExpression',
+  'cronExpression',
+  'recurring',
+  'durable',
+  'IsDaemon',
+  'isDaemon',
+  'TimerCondition',
+  'timerCondition',
+  'workflow_name',
+  'workflowName',
+  'Action',
+  'action',
 ];
 
 // Result texts that announce background work. They must open a result, so
@@ -40,18 +78,54 @@ final _watchStartedPattern = RegExp(
   r'\s*monitor started \(task ([A-Za-z0-9_-]+)',
   caseSensitive: false,
 );
-final _taskReferencePattern = RegExp(r'\btask ([A-Za-z0-9_-]+)');
-final _expiresInPattern = RegExp(
-  r'expires in (\d+)\s*(ms|s|m|h)\b',
+final _taskReferencePattern = RegExp(
+  r'\b(?:task|job|shell|timer|schedule)(?:\s+(?:id\s*)?[:#]?\s*|\s*[:#]\s*)([A-Za-z0-9_-]+)',
   caseSensitive: false,
 );
+final _idParenPattern = RegExp(
+  r'\((?:id|task|job)\s*[:=]?\s*([A-Za-z0-9_-]+)',
+  caseSensitive: false,
+);
+final _expiresInPattern = RegExp(
+  r'(?:expires|fires|wake\s*up|wakes?\s*up)\s+in\s+(\d+)\s*(ms|s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)\b',
+  caseSensitive: false,
+);
+
+/// Kind of passive watch, schedule, or workflow waiting in the background.
+enum AcpBackgroundWatchKind {
+  /// Event watcher such as Claude Code's `Monitor`.
+  monitor('monitor'),
+
+  /// Background multi-agent workflow such as Claude Code's `Workflow`.
+  workflow('workflow'),
+
+  /// One-shot scheduled wakeup or timer (`ScheduleWakeup`, `schedule`).
+  schedule('schedule'),
+
+  /// Recurring or session-scoped cron job (`CronCreate`, `schedule` cron).
+  cron('cron');
+
+  const AcpBackgroundWatchKind(this.wireName);
+
+  /// Stable wire name used in MonkeyMux bridge snapshots.
+  final String wireName;
+
+  /// Parses [value], defaulting to [monitor] for unknown values.
+  static AcpBackgroundWatchKind fromWireName(String? value) => switch (value) {
+    'workflow' => workflow,
+    'schedule' => schedule,
+    'cron' => cron,
+    _ => monitor,
+  };
+}
 
 /// A command an agent moved to the background, read from its tool call.
 ///
 /// Agents such as Claude Code return the call as soon as the command detaches,
 /// so the call completes while the command still runs. The call is backgrounded
-/// when its input sets `run_in_background`, or its result names a background
-/// id. It ends with `_meta.terminal_exit`, which may carry no exit code.
+/// when its input sets `run_in_background` (or `mode: "async"` / `detach`), or
+/// its result names a background id. It ends with `_meta.terminal_exit`, which
+/// may carry no exit code, or an explicit stop tool call.
 @immutable
 final class AcpBackgroundCommandFacts {
   /// Creates background command facts.
@@ -80,31 +154,47 @@ final class AcpBackgroundCommandFacts {
   final bool exited;
 }
 
-/// A watch an agent keeps running after its tool call returns, such as Claude
-/// Code's Monitor. Its events go only to the model, so nothing on the wire
-/// says when it stops: it ends at [timeout], on a stop request naming
-/// [taskId], or when the session closes.
+/// A watch, workflow, or scheduled wakeup an agent keeps waiting on after its
+/// tool call returns, such as Claude Code's `Monitor`, `ScheduleWakeup`,
+/// `CronCreate`, `Workflow`, or Antigravity's `schedule`.
 @immutable
 final class AcpBackgroundWatchFacts {
   /// Creates watch facts.
   const AcpBackgroundWatchFacts({
     required this.taskId,
+    this.kind = AcpBackgroundWatchKind.monitor,
     this.description,
+    this.scheduleExpression,
     this.timeout,
+    this.scheduledFor,
     this.persistent = false,
+    this.recurring = false,
   });
 
-  /// Agent task id that stop requests name.
+  /// Agent task id that stop requests name (falls back to the tool call id
+  /// when the tool does not return a separate id).
   final String taskId;
 
-  /// What the agent watches for (never logged).
+  /// Category of background wait.
+  final AcpBackgroundWatchKind kind;
+
+  /// What the agent watches or waits for (never logged).
   final String? description;
 
-  /// Longest time the watch runs, when known.
+  /// Cron expression for recurring or cron-scheduled jobs (never logged).
+  final String? scheduleExpression;
+
+  /// Longest time the watch or timer runs, when known.
   final Duration? timeout;
+
+  /// Exact target fire time when the agent reported one.
+  final DateTime? scheduledFor;
 
   /// Whether the watch runs until it is stopped.
   final bool persistent;
+
+  /// Whether a scheduled job repeats until deleted or session close.
+  final bool recurring;
 }
 
 /// The parts of one tool call that background work is recognized from.
@@ -115,6 +205,7 @@ final class AcpBackgroundWatchFacts {
 final class AcpBackgroundToolView {
   /// Creates a view.
   const AcpBackgroundToolView({
+    this.toolCallId,
     this.name,
     this.title,
     this.kind,
@@ -131,6 +222,7 @@ final class AcpBackgroundToolView {
   /// Reads a view from a merged timeline entry.
   factory AcpBackgroundToolView.fromEntry(AcpToolCallEntry entry) =>
       AcpBackgroundToolView(
+        toolCallId: entry.toolCallId,
         name: entry.name ?? _toolNameOf(entry.meta),
         title: entry.title,
         kind: entry.toolKind,
@@ -146,7 +238,11 @@ final class AcpBackgroundToolView {
         exited: acpToolTerminalExited(entry),
       );
 
-  /// Machine-readable tool name, such as `Bash` or `Monitor`.
+  /// Tool call identifier, used as a fallback task id for tools that do not
+  /// report a separate id.
+  final String? toolCallId;
+
+  /// Machine-readable tool name, such as `Bash`, `Monitor`, or `ScheduleWakeup`.
   final String? name;
 
   /// Latest tool title.
@@ -191,6 +287,7 @@ final class AcpBackgroundToolView {
     final chunk = output == null ? null : AcpJson.string(output, 'data');
     final content = update.content;
     return AcpBackgroundToolView(
+      toolCallId: update.toolCallId.isNotEmpty ? update.toolCallId : toolCallId,
       name: update.name ?? _toolNameOf(meta) ?? name,
       title: update.title ?? title,
       kind: update.toolKind ?? kind,
@@ -227,6 +324,14 @@ final class AcpBackgroundToolView {
     return null;
   }
 
+  String get _normalizedName => name?.trim().toLowerCase() ?? '';
+
+  AcpJsonMap get _responseOrJson =>
+      toolResponse ??
+      _jsonObject(rawOutputText) ??
+      _jsonObject(contentText) ??
+      const <String, Object?>{};
+
   bool get _isCommand =>
       kind == AcpToolKind.execute ||
       hasTerminal ||
@@ -236,16 +341,31 @@ final class AcpBackgroundToolView {
   AcpBackgroundCommandFacts? get backgroundCommand {
     if (!_isCommand || watch != null) return null;
     final text = _resultText;
+    final mode = AcpJson.string(input, 'mode')?.trim().toLowerCase();
     final flagged =
-        input['run_in_background'] == true || input['runInBackground'] == true;
-    final structuredId = AcpJson.identifier(
-      toolResponse ?? const {},
-      'backgroundTaskId',
-    );
+        input['run_in_background'] == true ||
+        input['runInBackground'] == true ||
+        input['detach'] == true ||
+        mode == 'async';
+    final response = _responseOrJson;
+    final structuredId =
+        AcpJson.identifier(response, 'backgroundTaskId') ??
+        (flagged
+            ? AcpJson.identifier(response, 'shellId') ??
+                  AcpJson.identifier(response, 'shell_id') ??
+                  AcpJson.identifier(response, 'taskId') ??
+                  AcpJson.identifier(response, 'task_id')
+            : null);
     final match = _leading(_backgroundIdPattern);
     if (!flagged && structuredId == null && match == null) return null;
     return AcpBackgroundCommandFacts(
-      taskId: structuredId ?? match?.group(1),
+      taskId:
+          structuredId ??
+          match?.group(1) ??
+          (flagged
+              ? AcpJson.identifier(input, 'shellId') ??
+                    AcpJson.identifier(input, 'shell_id')
+              : null),
       outputPath:
           _outputPath(text) ??
           AcpJson.string(toolResponse ?? const {}, 'outputFile'),
@@ -255,17 +375,26 @@ final class AcpBackgroundToolView {
     );
   }
 
-  /// The watch this call started, or `null`.
-  AcpBackgroundWatchFacts? get watch {
+  /// The watch, workflow, or scheduled wait this call started, or `null`.
+  AcpBackgroundWatchFacts? get watch =>
+      _monitorWatch ?? _scheduleWakeupWatch ?? _cronWatch ?? _workflowWatch;
+
+  AcpBackgroundWatchFacts? get _monitorWatch {
     final text = _resultText;
     final started = _leading(_watchStartedPattern);
-    final isWatchTool = name?.trim().toLowerCase() == 'monitor';
-    if (!isWatchTool && started == null) return null;
-    final response = toolResponse ?? const <String, Object?>{};
+    final trimmedTitle = title?.trim().toLowerCase() ?? '';
+    final isMonitorName = _normalizedName == 'monitor';
+    final isMonitorTitle =
+        _normalizedName.isEmpty &&
+        (trimmedTitle == 'monitor' || trimmedTitle.startsWith('monitor:'));
+    if (!isMonitorName && !isMonitorTitle && started == null) return null;
+    final response = _responseOrJson;
     final taskId =
         AcpJson.identifier(response, 'taskId') ??
+        AcpJson.identifier(response, 'task_id') ??
         started?.group(1) ??
-        _taskReferencePattern.firstMatch(text)?.group(1);
+        _taskReferencePattern.firstMatch(text)?.group(1) ??
+        (isMonitorName ? _nonBlank(toolCallId) : null);
     if (taskId == null) return null;
     final timeoutMs =
         _integer(input['timeout_ms']) ??
@@ -273,11 +402,153 @@ final class AcpBackgroundToolView {
         _integer(response['timeoutMs']);
     return AcpBackgroundWatchFacts(
       taskId: taskId,
-      description: _nonBlank(AcpJson.string(input, 'description')),
+      description:
+          _nonBlank(AcpJson.string(input, 'description')) ??
+          _nonBlank(AcpJson.string(input, 'command')),
       timeout: timeoutMs != null && timeoutMs > 0
           ? Duration(milliseconds: timeoutMs)
           : _expiresIn(text),
       persistent: response['persistent'] == true || input['persistent'] == true,
+    );
+  }
+
+  AcpBackgroundWatchFacts? get _scheduleWakeupWatch {
+    final tool = _normalizedName;
+    final isClaudeWakeup =
+        tool == 'schedulewakeup' || tool == 'schedule_wakeup';
+    final isGenericSchedule = tool == 'schedule';
+    if (!isClaudeWakeup && !isGenericSchedule) return null;
+    final response = _responseOrJson;
+    if (isGenericSchedule &&
+        (input['IsDaemon'] == true || input['isDaemon'] == true)) {
+      return null;
+    }
+    final cronExpr = _nonBlank(
+      AcpJson.string(input, 'CronExpression') ??
+          AcpJson.string(input, 'cronExpression') ??
+          AcpJson.string(input, 'cron') ??
+          AcpJson.string(response, 'cron'),
+    );
+    if (isGenericSchedule && cronExpr != null) {
+      // Handled by _cronWatch so recurring schedules display as Cron.
+      return null;
+    }
+    final delaySec =
+        _integer(input['delaySeconds']) ??
+        _integer(input['delay_seconds']) ??
+        _integer(input['DurationSeconds']) ??
+        _integer(input['durationSeconds']) ??
+        _integer(response['delaySeconds']) ??
+        _integer(response['delay_seconds']);
+    final scheduledFor = _epochDateTime(
+      response['scheduledFor'] ?? response['scheduled_for'],
+    );
+    final timeout = delaySec != null && delaySec > 0
+        ? Duration(seconds: delaySec)
+        : _expiresIn(_resultText);
+    if (isGenericSchedule && timeout == null && scheduledFor == null) {
+      return null;
+    }
+    final taskId =
+        AcpJson.identifier(response, 'taskId') ??
+        AcpJson.identifier(response, 'task_id') ??
+        AcpJson.identifier(response, 'TaskId') ??
+        AcpJson.identifier(response, 'id') ??
+        _idParenPattern.firstMatch(_resultText)?.group(1) ??
+        _taskReferencePattern.firstMatch(_resultText)?.group(1) ??
+        _nonBlank(toolCallId);
+    if (taskId == null) return null;
+    final description =
+        _nonBlank(AcpJson.string(input, 'reason')) ??
+        _nonBlank(AcpJson.string(input, 'description')) ??
+        _nonBlank(AcpJson.string(input, 'Prompt')) ??
+        _nonBlank(AcpJson.string(input, 'prompt'));
+    return AcpBackgroundWatchFacts(
+      taskId: taskId,
+      kind: AcpBackgroundWatchKind.schedule,
+      description: description,
+      timeout: timeout,
+      scheduledFor: scheduledFor,
+    );
+  }
+
+  AcpBackgroundWatchFacts? get _cronWatch {
+    final tool = _normalizedName;
+    final isCronCreate = tool == 'croncreate' || tool == 'cron_create';
+    final isScheduleCron =
+        tool == 'schedule' &&
+        _nonBlank(
+              AcpJson.string(input, 'CronExpression') ??
+                  AcpJson.string(input, 'cronExpression'),
+            ) !=
+            null;
+    if (!isCronCreate && !isScheduleCron) return null;
+    final response = _responseOrJson;
+    if (input['durable'] == true ||
+        response['durable'] == true ||
+        input['IsDaemon'] == true ||
+        input['isDaemon'] == true) {
+      return null;
+    }
+    final cronExpr = _nonBlank(
+      AcpJson.string(input, 'cron') ??
+          AcpJson.string(input, 'CronExpression') ??
+          AcpJson.string(input, 'cronExpression') ??
+          AcpJson.string(response, 'cron'),
+    );
+    final taskId =
+        AcpJson.identifier(response, 'id') ??
+        AcpJson.identifier(response, 'jobId') ??
+        AcpJson.identifier(response, 'job_id') ??
+        AcpJson.identifier(response, 'taskId') ??
+        AcpJson.identifier(response, 'task_id') ??
+        AcpJson.identifier(response, 'TaskId') ??
+        _idParenPattern.firstMatch(_resultText)?.group(1) ??
+        _taskReferencePattern.firstMatch(_resultText)?.group(1) ??
+        _nonBlank(toolCallId);
+    if (taskId == null) return null;
+    final recurring =
+        isScheduleCron ||
+        (input['recurring'] != false && response['recurring'] != false);
+    final description =
+        _nonBlank(AcpJson.string(input, 'prompt')) ??
+        _nonBlank(AcpJson.string(input, 'Prompt')) ??
+        _nonBlank(AcpJson.string(input, 'description'));
+    return AcpBackgroundWatchFacts(
+      taskId: taskId,
+      kind: AcpBackgroundWatchKind.cron,
+      description: description,
+      scheduleExpression: cronExpr,
+      timeout: recurring ? null : _expiresIn(_resultText),
+      persistent: recurring,
+      recurring: recurring,
+    );
+  }
+
+  AcpBackgroundWatchFacts? get _workflowWatch {
+    final tool = _normalizedName;
+    final response = _responseOrJson;
+    final workflowName = _nonBlank(
+      AcpJson.string(input, 'workflow_name') ??
+          AcpJson.string(input, 'workflowName') ??
+          AcpJson.string(response, 'workflowName') ??
+          AcpJson.string(response, 'workflow_name'),
+    );
+    if (tool != 'workflow' && workflowName == null) return null;
+    final taskId =
+        AcpJson.identifier(response, 'taskId') ??
+        AcpJson.identifier(response, 'task_id') ??
+        _taskReferencePattern.firstMatch(_resultText)?.group(1) ??
+        _nonBlank(toolCallId);
+    if (taskId == null) return null;
+    return AcpBackgroundWatchFacts(
+      taskId: taskId,
+      kind: AcpBackgroundWatchKind.workflow,
+      description:
+          _nonBlank(AcpJson.string(input, 'description')) ??
+          workflowName ??
+          _nonBlank(title),
+      persistent: true,
     );
   }
 
@@ -288,20 +559,42 @@ final class AcpBackgroundToolView {
   /// counts.
   String? get stoppedTaskId {
     if (status != AcpToolStatus.completed) return null;
-    final response =
-        toolResponse ??
-        _jsonObject(rawOutputText) ??
-        _jsonObject(contentText) ??
-        const <String, Object?>{};
+    final response = _responseOrJson;
+    final tool = _normalizedName;
+    final action =
+        (AcpJson.string(input, 'Action') ?? AcpJson.string(input, 'action'))
+            ?.trim()
+            .toLowerCase();
+    final stopTool =
+        tool == 'taskstop' ||
+        tool == 'killshell' ||
+        tool == 'killbash' ||
+        tool == 'stop_bash' ||
+        tool == 'stopbash' ||
+        tool == 'crondelete' ||
+        tool == 'cron_delete' ||
+        (tool == 'manage_task' && action == 'kill');
     final id =
         AcpJson.identifier(response, 'task_id') ??
         AcpJson.identifier(response, 'taskId') ??
-        AcpJson.identifier(response, 'shell_id');
+        AcpJson.identifier(response, 'TaskId') ??
+        AcpJson.identifier(response, 'shell_id') ??
+        AcpJson.identifier(response, 'shellId') ??
+        AcpJson.identifier(response, 'job_id') ??
+        AcpJson.identifier(response, 'jobId') ??
+        AcpJson.identifier(response, 'id') ??
+        (stopTool
+            ? AcpJson.identifier(input, 'task_id') ??
+                  AcpJson.identifier(input, 'taskId') ??
+                  AcpJson.identifier(input, 'TaskId') ??
+                  AcpJson.identifier(input, 'shell_id') ??
+                  AcpJson.identifier(input, 'shellId') ??
+                  AcpJson.identifier(input, 'job_id') ??
+                  AcpJson.identifier(input, 'jobId') ??
+                  AcpJson.identifier(input, 'id')
+            : null);
     if (id == null) return null;
-    final tool = name?.trim().toLowerCase() ?? '';
     final message = AcpJson.string(response, 'message')?.toLowerCase() ?? '';
-    final stopTool =
-        tool == 'taskstop' || tool == 'killshell' || tool == 'killbash';
     final stopMessage = message.contains('stopped') || message.contains('kill');
     return stopTool || stopMessage ? id : null;
   }
@@ -310,6 +603,7 @@ final class AcpBackgroundToolView {
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is AcpBackgroundToolView &&
+          toolCallId == other.toolCallId &&
           name == other.name &&
           title == other.title &&
           kind == other.kind &&
@@ -327,6 +621,7 @@ final class AcpBackgroundToolView {
 
   @override
   int get hashCode => Object.hash(
+    toolCallId,
     name,
     title,
     kind,
@@ -374,6 +669,21 @@ final class AcpLiveBackgroundCommand {
     this.outputPath,
   });
 
+  /// Parses one command item from a bridge snapshot.
+  static AcpLiveBackgroundCommand? tryFromJson(AcpJsonMap json) {
+    final sessionId = AcpJson.identifier(json, 'sessionId');
+    final title = _nonBlank(AcpJson.string(json, 'title'));
+    if (sessionId == null || title == null) return null;
+    return AcpLiveBackgroundCommand(
+      sessionId: sessionId,
+      title: _boundedField(title)!,
+      description: _boundedField(AcpJson.string(json, 'description')),
+      command: _boundedField(AcpJson.string(json, 'command')),
+      taskId: AcpJson.identifier(json, 'taskId'),
+      outputPath: _boundedField(AcpJson.string(json, 'outputPath')),
+    );
+  }
+
   /// ACP session that owns the command.
   final String sessionId;
 
@@ -407,20 +717,44 @@ final class AcpLiveBackgroundCommand {
       Object.hash(sessionId, title, description, command, taskId, outputPath);
 }
 
-/// A watch started on the current connection that may still be running.
+/// A watch, workflow, or scheduled timer started on the current connection
+/// that may still be running or waiting.
 ///
-/// Its end is approximate: the agent reports no end, so it is assumed to run
-/// until [expiresAt] unless a stop request names it first.
+/// Its end is approximate on ACP v1: the agent reports no end, so it is assumed
+/// to run until [expiresAt] unless a stop request names it first.
 @immutable
 final class AcpLiveBackgroundWatch {
-  /// Creates a live watch.
+  /// Creates a live watch or scheduled wait.
   const AcpLiveBackgroundWatch({
     required this.sessionId,
     required this.taskId,
     required this.startedAt,
+    this.kind = AcpBackgroundWatchKind.monitor,
     this.description,
+    this.scheduleExpression,
     this.expiresAt,
+    this.recurring = false,
   });
+
+  /// Parses one watch or schedule item from a bridge snapshot.
+  static AcpLiveBackgroundWatch? tryFromJson(AcpJsonMap json) {
+    final sessionId = AcpJson.identifier(json, 'sessionId');
+    final taskId = AcpJson.identifier(json, 'taskId');
+    final startedAt = _epochDateTime(json['startedAtMs']);
+    if (sessionId == null || taskId == null || startedAt == null) return null;
+    return AcpLiveBackgroundWatch(
+      sessionId: sessionId,
+      taskId: taskId,
+      startedAt: startedAt,
+      kind: AcpBackgroundWatchKind.fromWireName(AcpJson.string(json, 'kind')),
+      description: _boundedField(AcpJson.string(json, 'description')),
+      scheduleExpression: _boundedField(
+        AcpJson.string(json, 'scheduleExpression'),
+      ),
+      expiresAt: _epochDateTime(json['expiresAtMs']),
+      recurring: json['recurring'] == true,
+    );
+  }
 
   /// ACP session that owns the watch.
   final String sessionId;
@@ -428,27 +762,168 @@ final class AcpLiveBackgroundWatch {
   /// Agent task id.
   final String taskId;
 
-  /// What the agent watches for (never logged).
+  /// Category of watch or scheduled wait.
+  final AcpBackgroundWatchKind kind;
+
+  /// What the agent watches or waits for (never logged).
   final String? description;
+
+  /// Cron expression when [kind] is [AcpBackgroundWatchKind.cron] (never
+  /// logged).
+  final String? scheduleExpression;
 
   /// When the watch was confirmed started.
   final DateTime startedAt;
 
-  /// Latest time the watch can still run, or `null` until it is stopped.
+  /// Latest time the watch can still run or when a one-shot timer fires, or
+  /// `null` until it is stopped.
   final DateTime? expiresAt;
+
+  /// Whether this scheduled job repeats until stopped.
+  final bool recurring;
 
   @override
   bool operator ==(Object other) =>
       other is AcpLiveBackgroundWatch &&
       sessionId == other.sessionId &&
       taskId == other.taskId &&
+      kind == other.kind &&
       description == other.description &&
+      scheduleExpression == other.scheduleExpression &&
       startedAt == other.startedAt &&
-      expiresAt == other.expiresAt;
+      expiresAt == other.expiresAt &&
+      recurring == other.recurring;
 
   @override
-  int get hashCode =>
-      Object.hash(sessionId, taskId, description, startedAt, expiresAt);
+  int get hashCode => Object.hash(
+    sessionId,
+    taskId,
+    kind,
+    description,
+    scheduleExpression,
+    startedAt,
+    expiresAt,
+    recurring,
+  );
+}
+
+/// One background command entry inside an [AcpBackgroundWorkSnapshot].
+@immutable
+final class AcpBackgroundCommandSnapshotEntry {
+  /// Creates a snapshot entry for [toolCallId].
+  const AcpBackgroundCommandSnapshotEntry({
+    required this.toolCallId,
+    required this.command,
+  });
+
+  /// Unscoped wire `toolCallId` within [command.sessionId].
+  final String toolCallId;
+
+  /// Command metadata.
+  final AcpLiveBackgroundCommand command;
+
+  @override
+  bool operator ==(Object other) =>
+      other is AcpBackgroundCommandSnapshotEntry &&
+      toolCallId == other.toolCallId &&
+      command == other.command;
+
+  @override
+  int get hashCode => Object.hash(toolCallId, command);
+}
+
+/// One watch or scheduled-wait entry inside an [AcpBackgroundWorkSnapshot].
+@immutable
+final class AcpBackgroundWatchSnapshotEntry {
+  /// Creates a snapshot entry for [toolCallId].
+  const AcpBackgroundWatchSnapshotEntry({
+    required this.toolCallId,
+    required this.watch,
+  });
+
+  /// Unscoped wire `toolCallId` within [watch.sessionId].
+  final String toolCallId;
+
+  /// Watch or schedule metadata.
+  final AcpLiveBackgroundWatch watch;
+
+  @override
+  bool operator ==(Object other) =>
+      other is AcpBackgroundWatchSnapshotEntry &&
+      toolCallId == other.toolCallId &&
+      watch == other.watch;
+
+  @override
+  int get hashCode => Object.hash(toolCallId, watch);
+}
+
+/// Bridge-primed snapshot of background commands and watches still live on the
+/// provider process when a client attaches.
+@immutable
+final class AcpBackgroundWorkSnapshot {
+  /// Creates a bridge snapshot.
+  AcpBackgroundWorkSnapshot({
+    List<AcpBackgroundCommandSnapshotEntry> commands = const [],
+    List<AcpBackgroundWatchSnapshotEntry> watches = const [],
+  }) : commands = List.unmodifiable(commands),
+       watches = List.unmodifiable(watches);
+
+  /// Parses [kAcpBackgroundWorkSnapshotMethod] notification params.
+  static AcpBackgroundWorkSnapshot? tryFromJson(AcpJsonMap json) {
+    final commands = <AcpBackgroundCommandSnapshotEntry>[];
+    final rawCommands = AcpJson.listField(json, 'commands');
+    if (rawCommands != null) {
+      for (final raw in rawCommands) {
+        if (commands.length >= _maxSnapshotItems) break;
+        final object = AcpJson.object(raw);
+        if (object == null) continue;
+        final toolCallId = AcpJson.identifier(object, 'toolCallId');
+        final item = toolCallId == null
+            ? null
+            : AcpLiveBackgroundCommand.tryFromJson(object);
+        if (toolCallId != null && item != null) {
+          commands.add(
+            AcpBackgroundCommandSnapshotEntry(
+              toolCallId: toolCallId,
+              command: item,
+            ),
+          );
+        }
+      }
+    }
+    final watches = <AcpBackgroundWatchSnapshotEntry>[];
+    final rawWatches = AcpJson.listField(json, 'watches');
+    if (rawWatches != null) {
+      for (final raw in rawWatches) {
+        if (watches.length >= _maxSnapshotItems) break;
+        final object = AcpJson.object(raw);
+        if (object == null) continue;
+        final toolCallId = AcpJson.identifier(object, 'toolCallId');
+        final item = toolCallId == null
+            ? null
+            : AcpLiveBackgroundWatch.tryFromJson(object);
+        if (toolCallId != null && item != null) {
+          watches.add(
+            AcpBackgroundWatchSnapshotEntry(
+              toolCallId: toolCallId,
+              watch: item,
+            ),
+          );
+        }
+      }
+    }
+    if (rawCommands == null && rawWatches == null) return null;
+    return AcpBackgroundWorkSnapshot(commands: commands, watches: watches);
+  }
+
+  /// Live background commands reported by the bridge.
+  final List<AcpBackgroundCommandSnapshotEntry> commands;
+
+  /// Live watches and scheduled waits reported by the bridge.
+  final List<AcpBackgroundWatchSnapshotEntry> watches;
+
+  /// Whether the snapshot carries no live items.
+  bool get isEmpty => commands.isEmpty && watches.isEmpty;
 }
 
 /// Work the agent does outside a prompt turn, confirmed on this connection.
@@ -473,7 +948,8 @@ final class AcpBackgroundWork {
   /// Running background commands, keyed by scoped tool call id.
   final Map<String, AcpLiveBackgroundCommand> commands;
 
-  /// Watches that may still run, keyed by scoped tool call id.
+  /// Watches, workflows, and scheduled waits that may still run, keyed by
+  /// scoped tool call id.
   final Map<String, AcpLiveBackgroundWatch> watches;
 
   /// Whether the root agent is producing output with no prompt open, as when
@@ -521,10 +997,23 @@ AcpJsonMap? _toolResponseOf(AcpJsonMap meta) {
       'backgroundTaskId',
       'outputFile',
       'taskId',
-      'timeoutMs',
-      'persistent',
       'task_id',
+      'id',
+      'jobId',
+      'job_id',
+      'shellId',
       'shell_id',
+      'timeoutMs',
+      'delaySeconds',
+      'delay_seconds',
+      'scheduledFor',
+      'scheduled_for',
+      'persistent',
+      'recurring',
+      'durable',
+      'cron',
+      'workflowName',
+      'workflow_name',
       'message',
     ])
       key: ?_slimValue(response[key]),
@@ -586,12 +1075,17 @@ Duration? _expiresIn(String text) {
   if (match == null) return null;
   final value = int.tryParse(match.group(1)!);
   if (value == null || value <= 0) return null;
-  return switch (match.group(2)!.toLowerCase()) {
-    'ms' => Duration(milliseconds: value),
-    's' => Duration(seconds: value),
-    'm' => Duration(minutes: value),
-    _ => Duration(hours: value),
-  };
+  final unit = match.group(2)!.toLowerCase();
+  if (unit == 'ms') return Duration(milliseconds: value);
+  if (unit.startsWith('s')) return Duration(seconds: value);
+  if (unit.startsWith('m')) return Duration(minutes: value);
+  return Duration(hours: value);
+}
+
+DateTime? _epochDateTime(Object? value) {
+  final ms = _integer(value);
+  if (ms == null || ms <= 0) return null;
+  return DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true);
 }
 
 int? _integer(Object? value) => switch (value) {
@@ -603,6 +1097,12 @@ int? _integer(Object? value) => switch (value) {
 String? _nonBlank(String? value) {
   final trimmed = value?.trim();
   return trimmed == null || trimmed.isEmpty ? null : trimmed;
+}
+
+String? _boundedField(String? value) {
+  final trimmed = _nonBlank(value);
+  if (trimmed == null) return null;
+  return trimmed.length > 512 ? '${trimmed.substring(0, 511)}…' : trimmed;
 }
 
 AcpJsonMap? _jsonObject(String text) {

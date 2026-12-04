@@ -179,5 +179,202 @@ void registerDomainModelsAcpBackgroundWorkTests() {
         hasLength(1),
       );
     });
+
+    test('recognizes Monitor fallback id, ScheduleWakeup, CronCreate, '
+        'Workflow, Antigravity schedule, and Copilot async bash', () {
+      final monitorFallback = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_mon_fb',
+          'name': 'Monitor',
+          'rawInput': {'description': 'deploy logs', 'timeout_ms': 90000},
+          'status': 'completed',
+          'rawOutput': 'Started watching',
+        },
+      ]).watch!;
+      expect(monitorFallback.kind, AcpBackgroundWatchKind.monitor);
+      expect(monitorFallback.taskId, 'call_mon_fb');
+      expect(monitorFallback.description, 'deploy logs');
+      expect(monitorFallback.timeout, const Duration(seconds: 90));
+
+      final wakeup = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_wake',
+          'name': 'ScheduleWakeup',
+          'rawInput': {'delaySeconds': 180, 'reason': 'Check CI status'},
+          'status': 'completed',
+        },
+      ]).watch!;
+      expect(wakeup.kind, AcpBackgroundWatchKind.schedule);
+      expect(wakeup.taskId, 'call_wake');
+      expect(wakeup.description, 'Check CI status');
+      expect(wakeup.timeout, const Duration(minutes: 3));
+
+      final cron = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_cron',
+          'name': 'CronCreate',
+          'rawInput': {
+            'cron': '*/5 * * * *',
+            'prompt': 'Check PR comments',
+            'recurring': true,
+          },
+          'status': 'completed',
+          'rawOutput': '{"id":"job42"}',
+        },
+      ]).watch!;
+      expect(cron.kind, AcpBackgroundWatchKind.cron);
+      expect(cron.taskId, 'job42');
+      expect(cron.scheduleExpression, '*/5 * * * *');
+      expect(cron.recurring, isTrue);
+      expect(cron.persistent, isTrue);
+
+      final durableCron = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_durable',
+          'name': 'CronCreate',
+          'rawInput': {'cron': '0 9 * * *', 'prompt': 'Daily', 'durable': true},
+          'status': 'completed',
+        },
+      ]).watch;
+      expect(durableCron, isNull);
+
+      final agyTimer = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_agy',
+          'name': 'schedule',
+          'rawInput': {'DurationSeconds': 120, 'Prompt': 'Verify rollout'},
+          'status': 'completed',
+          'rawOutput': '{"TaskId":"t99"}',
+        },
+      ]).watch!;
+      expect(agyTimer.kind, AcpBackgroundWatchKind.schedule);
+      expect(agyTimer.taskId, 't99');
+      expect(agyTimer.timeout, const Duration(minutes: 2));
+
+      final agyDaemon = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_daemon',
+          'name': 'schedule',
+          'rawInput': {
+            'CronExpression': '*/10 * * * *',
+            'Prompt': 'Standing',
+            'IsDaemon': true,
+          },
+          'status': 'completed',
+        },
+      ]).watch;
+      expect(agyDaemon, isNull);
+
+      final workflow = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_wf',
+          'name': 'Workflow',
+          'rawInput': {'description': 'Run review pipeline'},
+          'status': 'completed',
+        },
+      ]).watch!;
+      expect(workflow.kind, AcpBackgroundWatchKind.workflow);
+      expect(workflow.persistent, isTrue);
+
+      final copilotAsync = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_bash',
+          'name': 'bash',
+          'kind': 'execute',
+          'rawInput': {
+            'command': 'npm test',
+            'mode': 'async',
+            'shellId': 'sh7',
+          },
+          'status': 'completed',
+        },
+      ]).backgroundCommand!;
+      expect(copilotAsync.taskId, 'sh7');
+      expect(copilotAsync.command, 'npm test');
+
+      expect(
+        _view([
+          {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'stop1',
+            'name': 'CronDelete',
+            'rawInput': {'id': 'job42'},
+            'status': 'completed',
+          },
+        ]).stoppedTaskId,
+        'job42',
+      );
+      expect(
+        _view([
+          {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'stop2',
+            'name': 'stop_bash',
+            'rawInput': {'shellId': 'sh7'},
+            'status': 'completed',
+          },
+        ]).stoppedTaskId,
+        'sh7',
+      );
+      expect(
+        _view([
+          {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'stop3',
+            'name': 'manage_task',
+            'rawInput': {'Action': 'kill', 'TaskId': 't99'},
+            'status': 'completed',
+          },
+        ]).stoppedTaskId,
+        't99',
+      );
+    });
+
+    test('parses bridge-primed background work snapshots', () {
+      final started = DateTime.utc(2026, 12, 4, 12);
+      final expires = started.add(const Duration(minutes: 5));
+      final snapshot = AcpBackgroundWorkSnapshot.tryFromJson({
+        'commands': [
+          {
+            'sessionId': 'root',
+            'toolCallId': 'toolu_bg',
+            'title': 'npm run dev',
+            'description': 'Dev server',
+            'command': 'npm run dev',
+            'taskId': 'bk1',
+            'outputPath': '/tmp/bk1.output',
+          },
+        ],
+        'watches': [
+          {
+            'sessionId': 'root',
+            'toolCallId': 'toolu_mon',
+            'taskId': 'mt1',
+            'kind': 'monitor',
+            'description': 'CI checks',
+            'startedAtMs': started.millisecondsSinceEpoch,
+            'expiresAtMs': expires.millisecondsSinceEpoch,
+          },
+        ],
+      })!;
+      expect(snapshot.commands, hasLength(1));
+      expect(snapshot.commands.single.toolCallId, 'toolu_bg');
+      expect(snapshot.commands.single.command.taskId, 'bk1');
+      expect(snapshot.watches, hasLength(1));
+      expect(
+        snapshot.watches.single.watch.kind,
+        AcpBackgroundWatchKind.monitor,
+      );
+      expect(snapshot.watches.single.watch.startedAt, started);
+      expect(snapshot.watches.single.watch.expiresAt, expires);
+    });
   });
 }
