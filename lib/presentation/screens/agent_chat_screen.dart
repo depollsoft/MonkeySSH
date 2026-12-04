@@ -195,6 +195,58 @@ const double kAgentChatSearchFoldsComposerBelow = 520;
 /// two do not fit together.
 const double kAgentChatComposerFoldsSearchBelow = 300;
 
+/// Target clearance from the bottom screen edge to the floating bottom card
+/// surface on home-indicator and gesture-bar displays.
+///
+/// Clears the iOS home indicator (8–13 px from the bottom edge) and Android's
+/// gesture pill (~10 dp from the bottom) with comfortable breathing room while
+/// pulling the floating dock close to the bottom of the display.
+const double _kFloatingGestureBarBottomClearance = FluttyTheme.spacingMd;
+
+/// Upper bound of standard home-indicator / gesture-bar safe-area insets
+/// (Face ID iPhone / iPhone Duo = 34 px, landscape iPhone = 21 px, iPad =
+/// 20 px, Android gesture navigation = 16–24 dp).
+const double _kFloatingGestureBarMaxInset = 36;
+
+/// Resolves the bottom [SafeArea] inset reserved beneath the floating chat dock
+/// when the dock itself already adds [dockBottomPadding] below its bottom card.
+///
+/// On iOS home-indicator screens and Android gesture-navigation screens, adding
+/// the full system bottom safe area on top of the composer's margin leaves a
+/// wide empty gap (42 px on Face ID iPhones). Trimming the excess air pulls the
+/// floating controls near the bottom edge (16 px total clearance) while
+/// staying clear of the home/gesture bar, riding smoothly with the keyboard
+/// during reveal/dismissal, and keeping full clearance above Android's opaque
+/// 3-button navigation bar.
+@visibleForTesting
+double resolveFloatingChatBottomSafeInset(
+  MediaQueryData mediaQuery, {
+  required TargetPlatform platform,
+  double dockBottomPadding = FluttyTheme.spacingSm,
+}) {
+  final safeBottom = mediaQuery.padding.bottom;
+  if (safeBottom <= 0) return 0;
+  final fullBottom = math.max(mediaQuery.viewPadding.bottom, safeBottom);
+
+  final isIosHomeIndicator = platform == TargetPlatform.iOS;
+  final isAndroidGestureBar =
+      platform == TargetPlatform.android &&
+      ((mediaQuery.systemGestureInsets.left > 0 &&
+              fullBottom <= _kFloatingGestureBarMaxInset) ||
+          fullBottom <= 28);
+  if (!isIosHomeIndicator && !isAndroidGestureBar) {
+    return safeBottom;
+  }
+
+  const maxTrim = 34 - _kFloatingGestureBarBottomClearance;
+  final baseTarget = fullBottom <= _kFloatingGestureBarMaxInset
+      ? math.min(fullBottom, _kFloatingGestureBarBottomClearance)
+      : fullBottom - maxTrim;
+  final trim = math.max(0, fullBottom - baseTarget);
+  final remaining = math.max(0, safeBottom - trim);
+  return math.max(0, remaining - dockBottomPadding);
+}
+
 /// Clamps native agent text to the same supported range as terminal text.
 double clampAgentChatFontSize(num size) => clampFontSize(size);
 
@@ -2242,200 +2294,228 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                                 _search.fieldFocusPending) &&
                             constraints.maxHeight <
                                 kAgentChatSearchFoldsComposerBelow);
-                    final floatingBottomControls = SafeArea(
-                      top: false,
-                      bottom: !widget.embedded && !showStandaloneInlineToolbar,
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          // Search steers the scroll position while it is open,
-                          // and a short chat has no room for both bars; the
-                          // digest comes back when search closes.
-                          if (unread != null &&
-                              !_unread.digestDismissed &&
-                              !_search.isOpen)
-                            Padding(
-                              padding: EdgeInsets.symmetric(horizontal: gutter),
-                              child: AcpUnreadDigestBar(
-                                state: unread,
-                                onJump: () => setState(_unread.jumpToDivider),
-                                onDismiss: () =>
-                                    setState(_unread.dismissDigest),
+                    final applyBottomSafeArea =
+                        !widget.embedded && !showStandaloneInlineToolbar;
+                    final mediaQuery = MediaQuery.of(context);
+                    final floatingSafeBottom = applyBottomSafeArea
+                        ? resolveFloatingChatBottomSafeInset(
+                            mediaQuery,
+                            platform: Theme.of(context).platform,
+                          )
+                        : 0.0;
+                    final floatingBottomControls = MediaQuery(
+                      data: applyBottomSafeArea
+                          ? mediaQuery.copyWith(
+                              padding: mediaQuery.padding.copyWith(
+                                bottom: floatingSafeBottom,
                               ),
-                            ),
-                          // Mounted even when empty (it then has no
-                          // height): the elicitation surface must outlive its
-                          // last request to report how that request ended.
-                          _buildPendingPanel(
-                            session,
-                            prompts,
-                            toolTitles,
-                            gutter: gutter,
-                          ),
-                          // Search sits just above the composer, in thumb reach.
-                          // In a short chat (a phone with its keyboard up) the
-                          // composer folds away while the search field has
-                          // focus, to leave the transcript room. In a very short
-                          // one (a phone in landscape) the bar folds too while
-                          // the composer has focus, since both would not fit.
-                          // Both stay mounted and focusable: the terminal
-                          // shell's keyboard, extra keys and paste still reach
-                          // the composer, opening search again reaches the
-                          // field, and focusing either brings it back. A tall
-                          // chat keeps both, so the layout holds still as focus
-                          // moves between them. Keyed, so the bar appearing
-                          // above the composer never takes over the composer's
-                          // element and remounts it.
-                          if (_search.isOpen)
-                            Visibility(
-                              key: const ValueKey('acp-chat-search-slot'),
-                              visible:
-                                  !(_composerFocused &&
-                                      !_search.fieldFocusPending &&
-                                      constraints.maxHeight <
-                                          kAgentChatComposerFoldsSearchBelow),
-                              maintainState: true,
-                              maintainFocusability: true,
-                              child: AcpTranscriptSearchBar(
-                                controller: _search,
-                                gutter: gutter,
-                                bottomPadding: composerVisible
-                                    ? 0
-                                    : FluttyTheme.spacingSm,
-                              ),
-                            ),
-                          // The take-over sits on the composer it unlocks, in
-                          // thumb reach, and folds away with it.
-                          if (_resumingSessionTitle case final title?)
-                            _ResumeProgressBar(
-                              key: const ValueKey('acp-chat-resume-progress'),
-                              text: 'loading $title',
-                              gutter: gutter,
                             )
-                          else if (_handingOffTo case final agent?)
-                            _ResumeProgressBar(
-                              key: const ValueKey('acp-chat-handoff-progress'),
-                              text: 'handing off to $agent',
-                              gutter: gutter,
-                            ),
-                          if (session.remoteWriter case final writer?
-                              when composerVisible)
-                            AcpWriterLeaseBanner(
-                              key: const ValueKey(
-                                'acp-chat-writer-lease-banner',
-                              ),
-                              writer: writer,
-                              gutter: gutter,
-                              busy: _takingOver,
-                              failed: _takeOverFailed,
-                              onTakeOver: () => unawaited(_takeOver()),
-                              onRefresh: () => ref
-                                  .read(acpSessionManagerProvider)
-                                  .refreshHeldSession(_key),
-                            ),
-                          AnimatedSize(
-                            duration:
-                                MediaQuery.maybeDisableAnimationsOf(context) ??
-                                    false
-                                ? Duration.zero
-                                : const Duration(milliseconds: 160),
-                            curve: Curves.easeOutCubic,
-                            alignment: Alignment.bottomCenter,
-                            child:
-                                session.mcpUiModelContexts.isNotEmpty &&
-                                    composerVisible
-                                ? Padding(
-                                    padding: EdgeInsets.symmetric(
-                                      horizontal: gutter,
-                                    ),
-                                    child: AcpMcpUiModelContextBar(
-                                      contexts: session.mcpUiModelContexts,
-                                      onClear: () => ref
-                                          .read(acpSessionManagerProvider)
-                                          .clearMcpUiModelContext(_key),
-                                    ),
-                                  )
-                                : const SizedBox.shrink(),
-                          ),
-                          if (!_search.isOpen &&
-                              composerVisible &&
-                              constraints.maxHeight >= 220 &&
-                              !hasVisiblePendingCard)
-                            Padding(
-                              // The transcript cards' edges, which the
-                              // composer below shares.
-                              padding: EdgeInsets.symmetric(
-                                horizontal:
-                                    gutter + kAcpMessageThreadPadding.left,
-                              ),
-                              child: _buildOngoingActivity(
-                                session,
-                                entries,
-                                constraints.maxHeight * .24,
-                              ),
-                            ),
-                          if (hasTerminalDisconnect &&
-                              composerVisible &&
-                              constraints.maxHeight >= 260)
-                            Padding(
-                              padding: EdgeInsets.fromLTRB(
-                                gutter + FluttyTheme.spacingMd,
-                                FluttyTheme.spacingXs,
-                                gutter + FluttyTheme.spacingMd,
-                                FluttyTheme.spacingXs,
-                              ),
-                              child: _DisconnectRecoveryCard(
-                                message: _disconnectRecoveryMessage(
-                                  session,
-                                  entries,
-                                ),
-                                onReconnect: _ensureConnected,
-                              ),
-                            ),
-                          if (composerVisible && session.remoteWriter == null)
-                            AcpPromptSuggestionsBar(
-                              key: const ValueKey('acp-chat-suggestions-slot'),
-                              suggestions: session.promptSuggestions,
-                              composer: _composer,
-                              gutter: gutter + FluttyTheme.spacingSm,
-                              onSelected: (_) =>
-                                  (widget.composerFocusController ??
-                                          _ownComposerFocusController)
-                                      .requestFocus(),
-                            ),
-                          Visibility(
-                            key: const ValueKey('acp-chat-composer-slot'),
-                            visible: composerVisible,
-                            maintainState: true,
-                            maintainFocusability: true,
-                            child: Focus(
-                              canRequestFocus: false,
-                              skipTraversal: true,
-                              onFocusChange: (focused) {
-                                if (focused != _composerFocused) {
-                                  setState(() => _composerFocused = focused);
-                                }
-                              },
-                              child: Padding(
+                          : mediaQuery,
+                      child: SafeArea(
+                        top: false,
+                        bottom: applyBottomSafeArea,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            // Search steers the scroll position while it is open,
+                            // and a short chat has no room for both bars; the
+                            // digest comes back when search closes.
+                            if (unread != null &&
+                                !_unread.digestDismissed &&
+                                !_search.isOpen)
+                              Padding(
                                 padding: EdgeInsets.symmetric(
                                   horizontal: gutter,
                                 ),
-                                child: AcpComposer(
-                                  controller: _composer,
-                                  attachmentActions: _attachmentActions(
+                                child: AcpUnreadDigestBar(
+                                  state: unread,
+                                  onJump: () => setState(_unread.jumpToDivider),
+                                  onDismiss: () =>
+                                      setState(_unread.dismissDigest),
+                                ),
+                              ),
+                            // Mounted even when empty (it then has no
+                            // height): the elicitation surface must outlive its
+                            // last request to report how that request ended.
+                            _buildPendingPanel(
+                              session,
+                              prompts,
+                              toolTitles,
+                              gutter: gutter,
+                            ),
+                            // Search sits just above the composer, in thumb reach.
+                            // In a short chat (a phone with its keyboard up) the
+                            // composer folds away while the search field has
+                            // focus, to leave the transcript room. In a very short
+                            // one (a phone in landscape) the bar folds too while
+                            // the composer has focus, since both would not fit.
+                            // Both stay mounted and focusable: the terminal
+                            // shell's keyboard, extra keys and paste still reach
+                            // the composer, opening search again reaches the
+                            // field, and focusing either brings it back. A tall
+                            // chat keeps both, so the layout holds still as focus
+                            // moves between them. Keyed, so the bar appearing
+                            // above the composer never takes over the composer's
+                            // element and remounts it.
+                            if (_search.isOpen)
+                              Visibility(
+                                key: const ValueKey('acp-chat-search-slot'),
+                                visible:
+                                    !(_composerFocused &&
+                                        !_search.fieldFocusPending &&
+                                        constraints.maxHeight <
+                                            kAgentChatComposerFoldsSearchBelow),
+                                maintainState: true,
+                                maintainFocusability: true,
+                                child: AcpTranscriptSearchBar(
+                                  controller: _search,
+                                  gutter: gutter,
+                                  bottomPadding: composerVisible
+                                      ? 0
+                                      : FluttyTheme.spacingSm,
+                                ),
+                              ),
+                            // The take-over sits on the composer it unlocks, in
+                            // thumb reach, and folds away with it.
+                            if (_resumingSessionTitle case final title?)
+                              _ResumeProgressBar(
+                                key: const ValueKey('acp-chat-resume-progress'),
+                                text: 'loading $title',
+                                gutter: gutter,
+                              )
+                            else if (_handingOffTo case final agent?)
+                              _ResumeProgressBar(
+                                key: const ValueKey(
+                                  'acp-chat-handoff-progress',
+                                ),
+                                text: 'handing off to $agent',
+                                gutter: gutter,
+                              ),
+                            if (session.remoteWriter case final writer?
+                                when composerVisible)
+                              AcpWriterLeaseBanner(
+                                key: const ValueKey(
+                                  'acp-chat-writer-lease-banner',
+                                ),
+                                writer: writer,
+                                gutter: gutter,
+                                busy: _takingOver,
+                                failed: _takeOverFailed,
+                                onTakeOver: () => unawaited(_takeOver()),
+                                onRefresh: () => ref
+                                    .read(acpSessionManagerProvider)
+                                    .refreshHeldSession(_key),
+                              ),
+                            AnimatedSize(
+                              duration:
+                                  MediaQuery.maybeDisableAnimationsOf(
+                                        context,
+                                      ) ??
+                                      false
+                                  ? Duration.zero
+                                  : const Duration(milliseconds: 160),
+                              curve: Curves.easeOutCubic,
+                              alignment: Alignment.bottomCenter,
+                              child:
+                                  session.mcpUiModelContexts.isNotEmpty &&
+                                      composerVisible
+                                  ? Padding(
+                                      padding: EdgeInsets.symmetric(
+                                        horizontal: gutter,
+                                      ),
+                                      child: AcpMcpUiModelContextBar(
+                                        contexts: session.mcpUiModelContexts,
+                                        onClear: () => ref
+                                            .read(acpSessionManagerProvider)
+                                            .clearMcpUiModelContext(_key),
+                                      ),
+                                    )
+                                  : const SizedBox.shrink(),
+                            ),
+                            if (!_search.isOpen &&
+                                composerVisible &&
+                                constraints.maxHeight >= 220 &&
+                                !hasVisiblePendingCard)
+                              Padding(
+                                // The transcript cards' edges, which the
+                                // composer below shares.
+                                padding: EdgeInsets.symmetric(
+                                  horizontal:
+                                      gutter + kAcpMessageThreadPadding.left,
+                                ),
+                                child: _buildOngoingActivity(
+                                  session,
+                                  entries,
+                                  constraints.maxHeight * .24,
+                                ),
+                              ),
+                            if (hasTerminalDisconnect &&
+                                composerVisible &&
+                                constraints.maxHeight >= 260)
+                              Padding(
+                                padding: EdgeInsets.fromLTRB(
+                                  gutter + FluttyTheme.spacingMd,
+                                  FluttyTheme.spacingXs,
+                                  gutter + FluttyTheme.spacingMd,
+                                  FluttyTheme.spacingXs,
+                                ),
+                                child: _DisconnectRecoveryCard(
+                                  message: _disconnectRecoveryMessage(
                                     session,
+                                    entries,
                                   ),
-                                  focusController:
-                                      widget.composerFocusController ??
-                                      _ownComposerFocusController,
-                                  controls: _buildQuickConfigControls(session),
-                                  useBottomSafeArea: false,
+                                  onReconnect: _ensureConnected,
+                                ),
+                              ),
+                            if (composerVisible && session.remoteWriter == null)
+                              AcpPromptSuggestionsBar(
+                                key: const ValueKey(
+                                  'acp-chat-suggestions-slot',
+                                ),
+                                suggestions: session.promptSuggestions,
+                                composer: _composer,
+                                gutter: gutter + FluttyTheme.spacingSm,
+                                onSelected: (_) =>
+                                    (widget.composerFocusController ??
+                                            _ownComposerFocusController)
+                                        .requestFocus(),
+                              ),
+                            Visibility(
+                              key: const ValueKey('acp-chat-composer-slot'),
+                              visible: composerVisible,
+                              maintainState: true,
+                              maintainFocusability: true,
+                              child: Focus(
+                                canRequestFocus: false,
+                                skipTraversal: true,
+                                onFocusChange: (focused) {
+                                  if (focused != _composerFocused) {
+                                    setState(() => _composerFocused = focused);
+                                  }
+                                },
+                                child: Padding(
+                                  padding: EdgeInsets.symmetric(
+                                    horizontal: gutter,
+                                  ),
+                                  child: AcpComposer(
+                                    controller: _composer,
+                                    attachmentActions: _attachmentActions(
+                                      session,
+                                    ),
+                                    focusController:
+                                        widget.composerFocusController ??
+                                        _ownComposerFocusController,
+                                    controls: _buildQuickConfigControls(
+                                      session,
+                                    ),
+                                    useBottomSafeArea: false,
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     );
                     return Column(

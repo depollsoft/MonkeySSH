@@ -4771,5 +4771,171 @@ void main() {
         expect(find.text('Hidden tool output 24'), findsNothing);
       },
     );
+
+    test(
+      'resolveFloatingChatBottomSafeInset hugs iOS home indicator and Android '
+      'gesture bar while preserving 3-button navigation clearance',
+      () {
+        // Face ID iPhone / iPhone Duo portrait (34 pt) → 8 pt SafeArea + 8 pt
+        // composer margin = 16 pt total clearance from the bottom edge.
+        expect(
+          resolveFloatingChatBottomSafeInset(
+            const MediaQueryData(
+              padding: EdgeInsets.only(bottom: 34),
+              viewPadding: EdgeInsets.only(bottom: 34),
+            ),
+            platform: TargetPlatform.iOS,
+          ),
+          8,
+        );
+        // iOS landscape (21 pt) and iPad (20 pt) stay at 16 pt total too.
+        for (final inset in [20.0, 21.0]) {
+          expect(
+            resolveFloatingChatBottomSafeInset(
+              MediaQueryData(
+                padding: EdgeInsets.only(bottom: inset),
+                viewPadding: EdgeInsets.only(bottom: inset),
+              ),
+              platform: TargetPlatform.iOS,
+            ),
+            8,
+          );
+        }
+        // Keyboard reveal rides smoothly: composer stays at 16 pt while the
+        // keyboard climbs the bottom 8 pt, then lifts 1:1 with 8 pt gap.
+        expect(
+          resolveFloatingChatBottomSafeInset(
+            const MediaQueryData(
+              padding: EdgeInsets.only(bottom: 30),
+              viewPadding: EdgeInsets.only(bottom: 34),
+            ),
+            platform: TargetPlatform.iOS,
+          ),
+          4,
+        );
+        expect(
+          resolveFloatingChatBottomSafeInset(
+            const MediaQueryData(
+              padding: EdgeInsets.only(bottom: 26),
+              viewPadding: EdgeInsets.only(bottom: 34),
+            ),
+            platform: TargetPlatform.iOS,
+          ),
+          0,
+        );
+        expect(
+          resolveFloatingChatBottomSafeInset(
+            const MediaQueryData(viewPadding: EdgeInsets.only(bottom: 34)),
+            platform: TargetPlatform.iOS,
+          ),
+          0,
+        );
+
+        // Android gesture navigation (24 dp with edge back-gesture insets)
+        // trims to 16 dp total clearance.
+        expect(
+          resolveFloatingChatBottomSafeInset(
+            const MediaQueryData(
+              padding: EdgeInsets.only(bottom: 24),
+              viewPadding: EdgeInsets.only(bottom: 24),
+              systemGestureInsets: EdgeInsets.fromLTRB(24, 0, 24, 32),
+            ),
+            platform: TargetPlatform.android,
+          ),
+          8,
+        );
+
+        // Android 3-button navigation keeps full system bar clearance even
+        // mid-keyboard-animation when padding.bottom drops temporarily.
+        expect(
+          resolveFloatingChatBottomSafeInset(
+            const MediaQueryData(
+              padding: EdgeInsets.only(bottom: 48),
+              viewPadding: EdgeInsets.only(bottom: 48),
+            ),
+            platform: TargetPlatform.android,
+          ),
+          48,
+        );
+        expect(
+          resolveFloatingChatBottomSafeInset(
+            const MediaQueryData(
+              padding: EdgeInsets.only(bottom: 18),
+              viewPadding: EdgeInsets.only(bottom: 48),
+            ),
+            platform: TargetPlatform.android,
+          ),
+          18,
+        );
+      },
+    );
+
+    testWidgets(
+      'standalone iOS chat tucks floating composer 16 pt from the bottom edge '
+      'above the home indicator and preserves focus when the keyboard opens',
+      (tester) async {
+        const size = Size(390, 800);
+        tester.view
+          ..physicalSize = size
+          ..devicePixelRatio = 1;
+        final manager = FakeAcpSessionManager(
+          sessions: [longSessionWithActivity()],
+        );
+        final keyboardInset = ValueNotifier<double>(0);
+        addTearDown(() {
+          keyboardInset.dispose();
+          tester.view
+            ..resetPhysicalSize()
+            ..resetDevicePixelRatio();
+          manager.dispose();
+        });
+
+        await tester.pumpWidget(
+          _wrap(
+            manager,
+            theme: ThemeData(platform: TargetPlatform.iOS),
+            mediaPadding: const EdgeInsets.only(bottom: 34),
+            keyboardInset: keyboardInset,
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump();
+
+        final composerSurface = tester.getRect(
+          find.byKey(const ValueKey('acp-composer-surface')),
+        );
+        final activityRect = tester.getRect(find.byType(AcpOngoingActivityBar));
+        expect(size.height - composerSurface.bottom, closeTo(16, 0.5));
+        expect(composerSurface.left, closeTo(12, 0.5));
+        final newest = find
+            .textContaining('Floating transcript entry 29', findRichText: true)
+            .last;
+        expect(
+          tester.getRect(newest).bottom,
+          lessThanOrEqualTo(activityRect.top),
+        );
+
+        // Focusing the composer and opening the keyboard drives padding.bottom
+        // from 34 -> 0; the composer must stay mounted, focused, and sit 8 pt
+        // above the keyboard.
+        await _openComposer(tester);
+        await tester.enterText(find.byType(TextField), 'Keep focus');
+        await tester.pump();
+        keyboardInset.value = 300;
+        await tester.pumpAndSettle();
+
+        final field = tester.widget<TextField>(find.byType(TextField));
+        expect(field.focusNode?.hasFocus, isTrue);
+        expect(find.text('Keep focus'), findsOneWidget);
+        final liftedSurface = tester.getRect(
+          find.byKey(const ValueKey('acp-composer-surface')),
+        );
+        expect(
+          size.height - 300 - liftedSurface.bottom,
+          closeTo(FluttyTheme.spacingSm, 0.5),
+        );
+      },
+    );
   });
 }
