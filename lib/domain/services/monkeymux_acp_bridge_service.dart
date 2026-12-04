@@ -1054,7 +1054,10 @@ final class _SshAcpBridgeChannel implements _AcpBridgeChannel {
   @override
   void close() {
     unawaited(_stderr.cancel());
-    _session.close();
+    unawaited(
+      closeAbandonedSshExec(_session)
+          .then<void>((_) {}, onError: (Object _) {}),
+    );
   }
 }
 
@@ -1204,13 +1207,14 @@ final class MonkeyMuxAcpTransport
   // ignore: cancel_subscriptions
   StreamSubscription<MonkeyMuxControlChannelReadyEvent>? _controlReadySub;
   int? _lastHostId;
-  int? _lastConnectionId;
+  String? _lastWorkspace;
   Timer? _reconnectTimer;
   Timer? _handshakeTimer;
   Future<void>? _closeFuture;
   Future<void>? _releaseFuture;
   var _generation = 0;
   var _reconnectAttempt = 0;
+  var _retryImmediatelyOnFailure = false;
   late int _lastDeliveredSequence;
   late bool _freshBaselineEstablished;
   var _skippedHistoricalReplay = false;
@@ -1270,30 +1274,42 @@ final class MonkeyMuxAcpTransport
   /// its backoff timer.
   ///
   /// When [resetAttempts] is `true` (an explicit user retry), the backoff
-  /// counter resets and any in-flight open or handshake attempt is replaced
-  /// immediately so a stalled attempt cannot keep the chat stuck reconnecting.
+  /// counter resets: a sleeping backoff timer wakes immediately, an already
+  /// open channel stalled waiting on its hello reply is dropped and replaced,
+  /// and an in-flight channel open is allowed to finish (skipping backoff on
+  /// failure) rather than issuing duplicate concurrent open requests.
   bool reconnectNow({bool resetAttempts = false}) {
     if (_closed || _terminalFailure || _connected) return false;
     final hadTimer = _reconnectTimer != null;
+    final hasOpenChannel = _channel != null;
     if (!hadTimer && !resetAttempts) return false;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     if (resetAttempts) {
       _reconnectAttempt = 0;
-      _replayComplete = false;
-      _statusRequested = false;
-      _stopHeartbeat();
-      _discardWireInput();
-      _handshakeHighWaterSequence = null;
-      _replayWindowRetainedFrom = null;
-      _replayWindowHighWaterSequence = null;
-      _handshakeTimer?.cancel();
-      _handshakeTimer = null;
-      final channel = _channel;
-      _channel = null;
-      unawaited(_stdoutSubscription?.cancel());
-      _stdoutSubscription = null;
-      channel?.close();
+    }
+    if (!hadTimer && !hasOpenChannel) {
+      // An open attempt is already in flight before any channel exists. Keep
+      // it so we neither orphan a shared control-channel request nor queue a
+      // duplicate SSH open, and retry immediately if it fails.
+      _retryImmediatelyOnFailure = true;
+      _diagnostics.info(
+        'acp.transport',
+        'reconnect_nudged',
+        fields: {
+          'providerHash': _providerHash,
+          'bridgeId': _bridgeId,
+          'attempt': _reconnectAttempt,
+          'resetAttempts': resetAttempts,
+          'cancelledBackoff': false,
+          'coalescedInFlightOpen': true,
+        },
+      );
+      return true;
+    }
+    _retryImmediatelyOnFailure = false;
+    if (hasOpenChannel) {
+      _dropChannel();
     }
     _diagnostics.info(
       'acp.transport',
@@ -1304,6 +1320,7 @@ final class MonkeyMuxAcpTransport
         'attempt': _reconnectAttempt,
         'resetAttempts': resetAttempts,
         'cancelledBackoff': hadTimer,
+        'coalescedInFlightOpen': false,
       },
     );
     unawaited(_openChannel());
@@ -1312,11 +1329,12 @@ final class MonkeyMuxAcpTransport
 
   void _onControlChannelReady(MonkeyMuxControlChannelReadyEvent event) {
     if (_closed || _terminalFailure || _connected) return;
-    if (_reconnectTimer == null) return;
-    final matchesHost = _lastHostId != null && event.hostId == _lastHostId;
-    final matchesConnection =
-        _lastConnectionId != null && event.connectionId == _lastConnectionId;
-    if (_lastHostId != null && !matchesHost && !matchesConnection) return;
+    if (_lastHostId == null ||
+        _lastWorkspace == null ||
+        event.hostId != _lastHostId ||
+        event.sessionName != _lastWorkspace) {
+      return;
+    }
     reconnectNow();
   }
 
@@ -1501,8 +1519,9 @@ final class MonkeyMuxAcpTransport
     _AcpBridgeChannel? channel;
     try {
       session = await _sessionProvider();
+      if (_closed || _terminalFailure || generation != _generation) return;
       _lastHostId = session.hostId;
-      _lastConnectionId = session.connectionId;
+      _lastWorkspace = MonkeyMuxService.workspaceName(session);
       final installation = await _installer.ensureInstalled(
         session,
         priority: SshExecPriority.normal,
@@ -2339,6 +2358,7 @@ final class MonkeyMuxAcpTransport
     _handshakeTimer = null;
     _connected = true;
     _reconnectAttempt = 0;
+    _retryImmediatelyOnFailure = false;
     _heldWriterLease = true;
     _lastWriterGeneration = _generation;
     final clientId = message['clientId'];
@@ -3116,8 +3136,7 @@ final class MonkeyMuxAcpTransport
     channel.write(_encodeWire(message));
   }
 
-  void _handleChannelLoss(int generation, Object? error) {
-    if (generation != _generation || _closed || _terminalFailure) return;
+  void _dropChannel() {
     _connected = false;
     _replayComplete = false;
     _statusRequested = false;
@@ -3133,11 +3152,18 @@ final class MonkeyMuxAcpTransport
     unawaited(_stdoutSubscription?.cancel());
     _stdoutSubscription = null;
     channel?.close();
+  }
+
+  void _handleChannelLoss(int generation, Object? error) {
+    if (generation != _generation || _closed || _terminalFailure) return;
+    _dropChannel();
     _scheduleReconnect(error);
   }
 
   void _scheduleReconnect(Object? error) {
     if (_closed || _terminalFailure || _reconnectTimer != null) return;
+    final retryImmediately = _retryImmediatelyOnFailure;
+    _retryImmediatelyOnFailure = false;
     if (_reconnectBackoff.isEmpty ||
         _reconnectAttempt >= _reconnectBackoff.length) {
       final kind =
@@ -3156,7 +3182,9 @@ final class MonkeyMuxAcpTransport
       );
       return;
     }
-    final delay = _reconnectBackoff[_reconnectAttempt];
+    final delay = retryImmediately
+        ? Duration.zero
+        : _reconnectBackoff[_reconnectAttempt];
     _reconnectAttempt += 1;
     _emitState(
       MonkeyMuxAcpTransportStatus.reconnecting,

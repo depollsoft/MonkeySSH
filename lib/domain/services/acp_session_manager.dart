@@ -4860,7 +4860,11 @@ class _SessionController {
       _syncAllowedRoots();
       _update(
         (s) => s.copyWith(
-          status: AcpConnectionStatus.ready,
+          status:
+              s.status == AcpConnectionStatus.connecting ||
+                  s.status == AcpConnectionStatus.initializing
+              ? AcpConnectionStatus.ready
+              : s.status,
           promptStatus: reattachingActiveTurn
               ? AcpPromptStatus.streaming
               : AcpPromptStatus.idle,
@@ -6552,6 +6556,21 @@ class _SessionController {
     _manager._emit();
   }
 
+  /// Publishes connection status changes while replayed history is still held.
+  /// Leaving `reconnecting` hidden behind the held transcript would stop the
+  /// UI, window switcher, and foreground lifecycle hook from nudging recovery.
+  void _publishConnectionStatusDuringReplay() {
+    if (_disposed || !_manager._controllers.containsValue(this)) return;
+    _publishedState = publishedState.copyWith(
+      status: _state.status,
+      attached: _state.attached,
+      transportState: _state.transportState,
+      error: _state.error,
+      clearError: _state.error == null,
+    );
+    _manager._emit();
+  }
+
   /// Upserts the tool call described by a permission request into the
   /// timeline, once per request.
   ///
@@ -7519,7 +7538,11 @@ class _SessionController {
       _setupStatus = null;
       _update(
         (s) => s.copyWith(
-          status: AcpConnectionStatus.ready,
+          status:
+              s.status == AcpConnectionStatus.connecting ||
+                  s.status == AcpConnectionStatus.initializing
+              ? AcpConnectionStatus.ready
+              : s.status,
           promptStatus: detachedTurnRunning
               ? AcpPromptStatus.streaming
               : AcpPromptStatus.idle,
@@ -7535,7 +7558,6 @@ class _SessionController {
       }
       _manager._telemetry.reconnectOutcome(succeeded: true);
     } on Object catch (error) {
-      _setupStatus = null;
       _backgroundIngest = false;
       final mapped = error is _LaunchException
           ? error.error
@@ -7688,6 +7710,9 @@ class _SessionController {
       if (recoveredStatus == AcpConnectionStatus.ready) {
         unawaited(_drainPromptQueue());
       }
+      if (_historyReplayPublicationHeld) {
+        _publishConnectionStatusDuringReplay();
+      }
       return true;
     }
     return attachment.reconnectNow(resetAttempts: resetAttempts);
@@ -7752,6 +7777,9 @@ class _SessionController {
       }
       return next;
     });
+    if (_historyReplayPublicationHeld) {
+      _publishConnectionStatusDuringReplay();
+    }
     switch (transportState.status) {
       case MonkeyMuxAcpTransportStatus.heldElsewhere:
         _returnQueuedPromptsHeldElsewhere();

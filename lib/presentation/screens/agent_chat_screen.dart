@@ -1004,7 +1004,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           _key,
           resetAttempts: forceReconnect,
         );
-        if (nudged || !forceReconnect) {
+        if (nudged || !forceReconnect || _key.acpSessionId.isEmpty) {
           unawaited(manager.selectSession(_key));
           unawaited(_ensureSftpClient());
           return;

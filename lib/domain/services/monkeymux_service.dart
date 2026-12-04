@@ -698,7 +698,7 @@ class MonkeyMuxService implements RemoteMultiplexerService {
         // not have heard this client's visibility, or may hold an old one: the
         // observer outlives reconnections and server replacements.
         _syncClientVisibility(session, sessionName, state);
-        if (status.supportsAcpStreams && !_controlChannelReady.isClosed) {
+        if (status.supportsAcpStreams) {
           _controlChannelReady.add((
             hostId: session.hostId,
             connectionId: session.connectionId,
@@ -2617,16 +2617,15 @@ class _MonkeyMuxWindowChangeObserver {
       );
     }
     final request = _MonkeyMuxControlRequest(command, priority: priority);
-    // Arm a deadline before the channel is negotiated so a wedged open cannot
-    // leave the caller awaiting forever. While the control session is still
-    // opening, give the open its full [_channelOpenTimeout] instead of
-    // aborting an in-flight SSH exec at the shorter response deadline; once
-    // written in [_drainCommands], the timer resets to the response deadline.
+    // Arm a deadline before the channel is negotiated so a wedged install or
+    // dropped queue entry cannot leave the caller awaiting forever. While the
+    // control session is still opening, let `openSshExec` own the
+    // `_channelOpenTimeout` deadline so helper preparation does not cut into
+    // the SSH open budget and two equal timers cannot race; once written in
+    // [_drainCommands], this resets to the response deadline.
     final responseTimeout = _responseTimeoutFor(request);
-    final openTimeout = _channelOpenTimeout;
-    final initialTimeout =
-        _controlSession == null && openTimeout > responseTimeout
-        ? openTimeout
+    final initialTimeout = _controlSession == null
+        ? _channelOpenTimeout + responseTimeout
         : responseTimeout;
     request.scheduleTimeout(
       initialTimeout,
@@ -2698,7 +2697,7 @@ class _MonkeyMuxWindowChangeObserver {
         _channelOpenTimeout,
       );
       if (_disposed || generation != _startGeneration) {
-        await _closeControlSession(controlSession, operation: 'start_disposed');
+        await closeAbandonedSshExec(controlSession, grace: Duration.zero);
         return;
       }
       _controlSession = controlSession;
@@ -2830,15 +2829,17 @@ class _MonkeyMuxWindowChangeObserver {
     final lastLineAt = _lastLineAt;
     final channelSilent =
         armedAt == null || lastLineAt == null || lastLineAt.isBefore(armedAt);
-    // The server runs every `run_command` asynchronously, so a slow shell
-    // command proves nothing about the channel while other lines keep arriving.
-    // A non-shell normal-priority stall, an unsent request, or a channel that
-    // stayed silent for the whole window means it is wedged: fail the in-flight
-    // requests and recycle it so the next command runs on a fresh session
-    // instead of leaving the UI stuck on a perpetual spinner.
-    final isAsyncShellCommand = request.payload['type'] == 'run_command';
+    // The server runs `run_command` and `start_acp_bridge` asynchronously, so a
+    // slow command proves nothing about the channel while other lines keep
+    // arriving. A synchronous normal-priority stall, an unsent request, or a
+    // channel that stayed silent for the whole window means it is wedged: fail
+    // the in-flight requests and recycle it so the next command runs on a fresh
+    // session instead of leaving the UI stuck on a perpetual spinner.
+    final requestType = request.payload['type'];
+    final isAsyncServerCommand =
+        requestType == 'run_command' || requestType == 'start_acp_bridge';
     final recycle =
-        (!isAsyncShellCommand && request.priority == SshExecPriority.normal) ||
+        (!isAsyncServerCommand && request.priority == SshExecPriority.normal) ||
         !sent ||
         channelSilent;
     DiagnosticsLogService.instance.warning(

@@ -2173,6 +2173,61 @@ void registerDomainServicesMonkeymuxServiceTests() {
         },
       );
 
+      testWidgets(
+        'delayed helper preparation does not cut into the SSH open deadline',
+        (tester) async {
+          final client = MockSshClient();
+          final installer = _MockMonkeyMuxInstaller();
+          final session = _buildSession(client, connectionId: 909);
+          final installGate = Completer<MonkeyMuxInstallation>();
+          final opening = Completer<SSHSession>();
+          final stdoutController = StreamController<Uint8List>();
+          final controlSession = _buildSilentControlSession(stdoutController);
+          final requests = <Map<String, Object?>>[];
+
+          when(() => installer.ensureInstalled(session))
+              .thenAnswer((_) => installGate.future);
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((_) => opening.future);
+          when(() => controlSession.write(any())).thenAnswer((invocation) {
+            final data = invocation.positionalArguments.single as List<int>;
+            requests.add(jsonDecode(utf8.decode(data)) as Map<String, Object?>);
+          });
+
+          // Response timeout is 100ms, so _channelOpenTimeout is 200ms and the
+          // outer backstop is 300ms.
+          final service = MonkeyMuxService(
+            installer: installer,
+            agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+            controlResponseTimeout: const Duration(milliseconds: 100),
+          )..watchWindowChanges(session, 'work');
+
+          final windowsFuture = service.listWindows(session, 'work');
+          // Helper preparation takes 70ms, then SSH open takes 170ms (< 200ms
+          // open timeout, total 240ms > 200ms).
+          await tester.pump(const Duration(milliseconds: 70));
+          installGate.complete(_fakeInstallation);
+          await tester.pump(const Duration(milliseconds: 170));
+          expect(requests, isEmpty);
+
+          opening.complete(controlSession);
+          await tester.pump();
+          expect(requests, hasLength(1));
+
+          _respondToWindowListRequest(
+            stdoutController,
+            requests.single,
+            terminalBracketedPasteMode: false,
+          );
+          expect(await windowsFuture, hasLength(1));
+
+          await tester.runAsync(() async {
+            await stdoutController.close();
+            await service.clearCache(909);
+          });
+        },
+      );
+
       test(
         'normal-priority run_command timeout keeps a live control channel and '
         'active ACP streams',
