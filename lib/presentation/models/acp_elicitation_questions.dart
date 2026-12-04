@@ -115,12 +115,18 @@ final class AcpElicitationQuestionnaire {
       if (named == null) headerTitled.add(target);
     }
     final consumed = {for (final field in companions.values) field.name};
-    // A field the agent links through `_meta` is a note (Codex's
-    // `user_note`); Claude Code's "Other" box answers or annotates by the
-    // kind of question it sits beside.
+    // A field the agent links through `_meta` (such as Codex's `user_note`) is
+    // a note, while inferred "Other"/"Custom" companions (`<id>__other`,
+    // `<id>_other`, OpenCode `qN_custom`, Antigravity `qN_other`, and Claude
+    // Code `question_N_custom`) answer or annotate by the kind of question
+    // they sit beside.
     AcpCompanionRole? roleFor(AcpElicitationField field) {
-      if (!companions.containsKey(field.name)) return null;
-      if (!headerTitled.contains(field.name)) return AcpCompanionRole.note;
+      final companion = companions[field.name];
+      if (companion == null) return null;
+      if (!headerTitled.contains(field.name) &&
+          !_isOtherCompanion(field, companion)) {
+        return AcpCompanionRole.note;
+      }
       return switch (field) {
         AcpMultiSelectElicitationField() => AcpCompanionRole.otherAnswer,
         _ when !field.isRequired => AcpCompanionRole.otherOrNote,
@@ -206,9 +212,27 @@ final class AcpElicitationQuestionnaire {
 
   static final _claudeCustomField = RegExp(r'^(question_\d+)_custom$');
   static final _claudeQuestionField = RegExp(r'^question_\d+$');
+  static final _numberedQuestionField = RegExp(r'^q\d+$');
 
   /// Longest description read as a short header.
   static const _tagLimit = 32;
+
+  static bool _isOtherCompanion(
+    AcpElicitationField primary,
+    AcpStringElicitationField companion,
+  ) {
+    final name = companion.name;
+    final target = primary.name;
+    if (name == '${target}__other' || name == '${target}_other') {
+      return _isChoice(primary);
+    }
+    if (name == '${target}_custom') {
+      return _isChoice(primary) &&
+          (_claudeQuestionField.hasMatch(target) ||
+              _numberedQuestionField.hasMatch(target));
+    }
+    return false;
+  }
 
   static bool _isChoice(AcpElicitationField field) => switch (field) {
     AcpStringElicitationField(options: _?) => true,

@@ -307,7 +307,8 @@ func validMcpUiResourceURI(uri string) bool {
 }
 
 // hasMcpUiClientCapability reports whether ACP initialize params advertise
-// clientCapabilities._meta["io.modelcontextprotocol/ui"].
+// clientCapabilities._meta["io.modelcontextprotocol/ui"] (v1/hybrid) or
+// capabilities._meta["io.modelcontextprotocol/ui"] (v2).
 func hasMcpUiClientCapability(params json.RawMessage) bool {
 	if len(params) == 0 {
 		return false
@@ -316,20 +317,31 @@ func hasMcpUiClientCapability(params json.RawMessage) bool {
 		ClientCapabilities struct {
 			Meta map[string]json.RawMessage `json:"_meta"`
 		} `json:"clientCapabilities"`
+		Capabilities struct {
+			Meta map[string]json.RawMessage `json:"_meta"`
+		} `json:"capabilities"`
 	}
 	if err := json.Unmarshal(params, &parsed); err != nil {
 		return false
 	}
-	raw, ok := parsed.ClientCapabilities.Meta[mcpUiExtensionID]
-	if !ok {
-		return false
+	for _, meta := range []map[string]json.RawMessage{
+		parsed.ClientCapabilities.Meta,
+		parsed.Capabilities.Meta,
+	} {
+		raw, ok := meta[mcpUiExtensionID]
+		if !ok {
+			continue
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			continue
+		}
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(trimmed, &obj) == nil {
+			return true
+		}
 	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return false
-	}
-	var obj map[string]json.RawMessage
-	return json.Unmarshal(trimmed, &obj) == nil
+	return false
 }
 
 // injectMcpUiInitializeCapability injects capabilities.extensions["io.modelcontextprotocol/ui"]
@@ -1351,13 +1363,17 @@ func (b *acpBridge) wrapSingleMcpServer(raw json.RawMessage) (json.RawMessage, *
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return raw, nil, false
 	}
-	if isHandoffMcpServer(fields) {
-		// MonkeyMux's own server: it has no UI resources to proxy.
-		return raw, nil, false
-	}
 	var transportType string
 	if rawType, ok := fields["type"]; ok {
 		_ = json.Unmarshal(rawType, &transportType)
+	}
+	if transportType == "acp" {
+		// Pass MCP-over-ACP servers through untouched (client-hosted over ACP).
+		return raw, nil, false
+	}
+	if isHandoffMcpServer(fields) {
+		// MonkeyMux's own server: it has no UI resources to proxy.
+		return raw, nil, false
 	}
 	var name string
 	if rawName, ok := fields["name"]; ok {

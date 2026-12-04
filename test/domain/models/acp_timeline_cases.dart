@@ -1711,6 +1711,172 @@ void registerDomainModelsAcpTimelineTests() {
         expect(fitEntry.streamedTerminalSignal, 'SIGTERM');
       });
     });
+
+    group('ACP v2 updates and plan file support', () {
+      test('handles plan_update type file with uri cleanly', () {
+        final builder = AcpTimelineBuilder()
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'plan_update',
+              'plan': {
+                'type': 'file',
+                'planId': 'plan-file-1',
+                'uri': 'file:///workspace/docs/plan.md',
+              },
+            }),
+          );
+        final record = builder.snapshot().entries.single as AcpActivityRecord;
+        expect(record.kind, 'plan');
+        expect(record.id, 'plan-file-1');
+        expect(record.fields['type'], 'file');
+        expect(record.fields['uri'], 'file:///workspace/docs/plan.md');
+        expect(record.fields['path'], '/workspace/docs/plan.md');
+        expect(
+          (record.body.content.single as AcpTextContent).text,
+          'Plan file: file:///workspace/docs/plan.md',
+        );
+      });
+
+      test('applies v2 whole-message upserts keyed by (role, messageId) with 3-state semantics', () {
+        final builder = AcpTimelineBuilder()
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_thought',
+              'messageId': 'shared-id',
+              'content': [
+                {'type': 'text', 'text': 'Reasoning'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message',
+              'messageId': 'shared-id',
+              'content': [
+                {'type': 'text', 'text': 'Draft'},
+              ],
+            }),
+          )
+          // Omitted content leaves existing content unchanged.
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message',
+              'messageId': 'shared-id',
+            }),
+          );
+        var entries = builder.snapshot().entries.cast<AcpMessageEntry>();
+        expect(entries, hasLength(2));
+        expect(entries.first.role, AcpMessageRole.thought);
+        expect((entries.last.content.single as AcpTextContent).text, 'Draft');
+
+        // Concrete list replaces content in place.
+        builder.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_message',
+            'messageId': 'shared-id',
+            'content': [
+              {'type': 'text', 'text': 'Final answer'},
+            ],
+          }),
+        );
+        entries = builder.snapshot().entries.cast<AcpMessageEntry>();
+        expect(
+          (entries.last.content.single as AcpTextContent).text,
+          'Final answer',
+        );
+
+        // Explicit null clears content while keeping order.
+        builder.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_message',
+            'messageId': 'shared-id',
+            'content': null,
+          }),
+        );
+        entries = builder.snapshot().entries.cast<AcpMessageEntry>();
+        expect(entries, hasLength(2));
+        expect(entries.last.content, isEmpty);
+      });
+
+      test('applies v2 tool_call_content_chunk and terminal_update/terminal_output_chunk with split UTF-8', () {
+        final builder = AcpTimelineBuilder();
+        // Emoji "😀" is 4 UTF-8 bytes: [0xF0, 0x9F, 0x98, 0x80].
+        final emojiBytes = utf8.encode('Hi 😀\n');
+        final firstHalf = base64Encode(emojiBytes.sublist(0, 5));
+        final secondHalf = base64Encode(emojiBytes.sublist(5));
+
+        // Terminal updates arrive before the tool call references it.
+        builder
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'terminal_update',
+              'terminalId': 'term_1',
+              'command': 'cargo test',
+              'cwd': '/workspace',
+              'size': {'cols': 120, 'rows': 40},
+              'capabilities': {'cancel': <String, Object?>{}},
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'terminal_output_chunk',
+              'terminalId': 'term_1',
+              'data': firstHalf,
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'terminal_output_chunk',
+              'terminalId': 'term_1',
+              'data': secondHalf,
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'tool_call_update',
+              'toolCallId': 'call_1',
+              'title': 'Run tests',
+              'kind': 'execute',
+              'status': 'in_progress',
+              'capabilities': {'cancel': <String, Object?>{}},
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'tool_call_content_chunk',
+              'toolCallId': 'call_1',
+              'content': {'type': 'terminal', 'terminalId': 'term_1'},
+            }),
+          );
+
+        var timeline = builder.snapshot();
+        var tool = timeline.entries.single as AcpToolCallEntry;
+        expect(tool.canCancel, isTrue);
+        expect(tool.content.single, isA<AcpToolTerminal>());
+        expect(tool.streamedTerminalId, 'term_1');
+        expect(tool.streamedTerminalCwd, '/workspace');
+        expect(tool.streamedTerminalOutput, 'Hi 😀\n');
+        expect(timeline.terminals['term_1']?.command, 'cargo test');
+        expect(timeline.terminals['term_1']?.canCancel, isTrue);
+
+        // Full snapshot replacement + exitStatus updates both terminal & tool.
+        builder.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'terminal_update',
+            'terminalId': 'term_1',
+            'output': {'data': base64Encode(utf8.encode('done\n'))},
+            'exitStatus': {'exitCode': 0},
+            'capabilities': {'cancel': null},
+          }),
+        );
+        timeline = builder.snapshot();
+        tool = timeline.entries.single as AcpToolCallEntry;
+        expect(tool.streamedTerminalOutput, 'done\n');
+        expect(tool.streamedTerminalExitCode, 0);
+        expect(timeline.terminals['term_1']?.canCancel, isFalse);
+        expect(timeline.terminals['term_1']?.exitStatus?.exitCode, 0);
+      });
+    });
   });
 }
 

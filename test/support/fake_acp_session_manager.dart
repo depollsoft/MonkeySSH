@@ -8,6 +8,7 @@ import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
 import 'package:monkeyssh/domain/models/acp_mcp_server.dart';
+import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
@@ -285,6 +286,8 @@ class FakeAcpSessionManager extends AcpSessionManager {
   Completer<void>? startSetupGate;
   final List<AcpLaunchCommand?> startLaunchOverrides = <AcpLaunchCommand?>[];
   final List<bool> startAutoApprovePermissions = <bool>[];
+  final List<AcpPermissionPolicy> startPermissionPolicies =
+      <AcpPermissionPolicy>[];
   final List<AcpSessionWorkspaceOptions?> startWorkspaces =
       <AcpSessionWorkspaceOptions?>[];
   final List<AcpSessionWorkspaceOptions?> reconnectWorkspaces =
@@ -402,7 +405,13 @@ class FakeAcpSessionManager extends AcpSessionManager {
   /// Terminal login returned by [terminalAuthenticationLaunch].
   AcpTerminalAuthLaunch? terminalLaunch;
   final List<bool> autoApprovePermissionSets = <bool>[];
+  final List<AcpPermissionPolicy> permissionPolicySets =
+      <AcpPermissionPolicy>[];
   final List<String> modeSets = <String>[];
+  final List<(AcpSessionKey, String)> cancelledToolCalls =
+      <(AcpSessionKey, String)>[];
+  final List<(AcpSessionKey, String)> cancelledTerminals =
+      <(AcpSessionKey, String)>[];
 
   void emit(AcpSessionManagerState state) {
     _current = state;
@@ -549,6 +558,20 @@ class FakeAcpSessionManager extends AcpSessionManager {
   Completer<void>? resumeInPlaceGate;
 
   @override
+  Future<AcpSessionListResult> listStoredSessionsPage(
+    AcpSessionKey key, {
+    String? cwd,
+    String? cursor,
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    final sessions = storedSessions;
+    if (sessions == null) {
+      throw const AcpUnsupportedCapabilityException('session/list');
+    }
+    return AcpSessionListResult(sessions: sessions);
+  }
+
+  @override
   Future<List<AcpSessionInfo>> listStoredSessions(
     AcpSessionKey key, {
     required int max,
@@ -626,8 +649,12 @@ class FakeAcpSessionManager extends AcpSessionManager {
     AcpSessionWorkspaceOptions? workspace,
     ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
+    final resolvedPolicy = autoApprovePermissions
+        ? AcpPermissionPolicy.yolo
+        : AcpPermissionPolicy.ask;
     starts.add((hostId: hostId, providerId: providerId, cwd: cwd));
     startLaunchOverrides.add(launchCommandOverride);
+    startPermissionPolicies.add(resolvedPolicy);
     startAutoApprovePermissions.add(autoApprovePermissions);
     startWorkspaces.add(workspace);
     startChoosers.add(chooseAuthentication);
@@ -765,6 +792,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
           source: s.timeline.source,
           cursors: s.timeline.cursors,
           childLabels: s.timeline.childLabels,
+          terminals: s.timeline.terminals,
         ),
       ),
     );
@@ -842,6 +870,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
           source: s.timeline.source,
           cursors: s.timeline.cursors,
           childLabels: s.timeline.childLabels,
+          terminals: s.timeline.terminals,
         ),
       ),
     );
@@ -849,11 +878,31 @@ class FakeAcpSessionManager extends AcpSessionManager {
   }
 
   @override
+  Future<void> setPermissionPolicy(
+    AcpSessionKey key,
+    AcpPermissionPolicy policy,
+  ) async {
+    permissionPolicySets.add(policy);
+    autoApprovePermissionSets.add(policy == AcpPermissionPolicy.yolo);
+  }
+
+  @override
   Future<void> setAutoApprovePermissions(
     AcpSessionKey key, {
     required bool enabled,
-  }) async {
-    autoApprovePermissionSets.add(enabled);
+  }) => setPermissionPolicy(
+    key,
+    enabled ? AcpPermissionPolicy.yolo : AcpPermissionPolicy.ask,
+  );
+
+  @override
+  Future<void> cancelToolCall(AcpSessionKey key, String toolCallId) async {
+    cancelledToolCalls.add((key, toolCallId));
+  }
+
+  @override
+  Future<void> cancelTerminal(AcpSessionKey key, String terminalId) async {
+    cancelledTerminals.add((key, terminalId));
   }
 
   @override

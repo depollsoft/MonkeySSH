@@ -39,6 +39,10 @@ type acpBridgePushSignals struct {
 	// prompts maps in-flight client session/prompt request ids to their
 	// session ids.
 	prompts map[string]string
+	// activeTurns holds sessions whose async ACP v2 turn is running (acked by
+	// session/prompt or reported active by state_update) and will complete on
+	// state_update { state: "idle" }.
+	activeTurns map[string]struct{}
 	// heldTurns holds the sessions whose prompt turn ended while their
 	// subagents still worked. Each counts as one completed turn once none of
 	// its subagents works and no prompt of the session is in flight.
@@ -142,6 +146,66 @@ func (p *acpBridgePushSignals) observeProviderResponseLocked(id string, busy fun
 	p.completeTurnLocked(sessionID)
 }
 
+// observeAsyncPromptAckLocked handles the immediate insertion response to an
+// async ACP v2 session/prompt request. A successful ack transitions the
+// session into activeTurns so completion counts when state_update reports
+// idle; a pre-insertion error clears the prompt without counting a turn.
+func (p *acpBridgePushSignals) observeAsyncPromptAckLocked(id string, succeeded bool) {
+	sessionID, ok := p.prompts[id]
+	if !ok {
+		return
+	}
+	delete(p.prompts, id)
+	if !succeeded || sessionID == "" {
+		return
+	}
+	if p.activeTurns == nil {
+		p.activeTurns = map[string]struct{}{}
+	}
+	p.activeTurns[sessionID] = struct{}{}
+}
+
+// observeStateUpdateLocked tracks ACP v2 state_update transitions for push
+// turn-completion signals. Only a session that was actively running counts a
+// completed turn when transitioning to idle, so initial idle snapshots (such
+// as on session/resume) do not trigger spurious notifications.
+func (p *acpBridgePushSignals) observeStateUpdateLocked(
+	sessionID string,
+	state string,
+	busy func(sessionID string) bool,
+) {
+	if sessionID == "" {
+		return
+	}
+	switch state {
+	case "running", "requires_action":
+		if p.activeTurns == nil {
+			p.activeTurns = map[string]struct{}{}
+		}
+		p.activeTurns[sessionID] = struct{}{}
+	case "idle":
+		if _, active := p.activeTurns[sessionID]; !active {
+			return
+		}
+		delete(p.activeTurns, sessionID)
+		if busy != nil && busy(sessionID) {
+			if p.heldTurns == nil {
+				p.heldTurns = map[string]struct{}{}
+			}
+			p.heldTurns[sessionID] = struct{}{}
+			return
+		}
+		delete(p.heldTurns, sessionID)
+		p.completeTurnLocked(sessionID)
+	case "unknown":
+		delete(p.activeTurns, sessionID)
+	}
+}
+
+func (p *acpBridgePushSignals) clearActiveTurnsLocked() {
+	p.activeTurns = nil
+}
+
 func (p *acpBridgePushSignals) completeTurnLocked(sessionID string) {
 	sessionRef := acpPushSessionIDRef(sessionID)
 	p.completedTurns++
@@ -169,6 +233,9 @@ func (p *acpBridgePushSignals) settleHeldTurnsLocked(busy func(sessionID string)
 }
 
 func (p *acpBridgePushSignals) promptInFlightLocked(sessionID string) bool {
+	if _, active := p.activeTurns[sessionID]; active {
+		return true
+	}
 	for _, prompt := range p.prompts {
 		if prompt == sessionID {
 			return true

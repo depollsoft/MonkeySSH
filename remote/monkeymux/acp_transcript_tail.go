@@ -257,7 +257,7 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 	inLoad := b.childInLoadLocked(sessionID)
 	if !inLoad {
 		switch kind {
-		case "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update":
+		case "agent_message_chunk", "agent_thought_chunk", "agent_message", "agent_thought", "tool_call", "tool_call_update":
 			// Output the client saw live, even one too large to keep here,
 			// means the prompt ran.
 			for _, prompt := range b.transcript.prompts {
@@ -349,8 +349,11 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 // conversation a load replays.
 func acpConversationKind(kind string) bool {
 	switch kind {
-	case "user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call",
-		"tool_call_update", "compaction_update", "compaction_summary_chunk", "session_message",
+	case "user_message_chunk", "agent_message_chunk", "agent_thought_chunk",
+		"user_message", "agent_message", "agent_thought",
+		"tool_call", "tool_call_update", "tool_call_content_chunk",
+		"terminal_update", "terminal_output_chunk",
+		"compaction_update", "compaction_summary_chunk", "session_message",
 		"session_message_chunk":
 		return true
 	}

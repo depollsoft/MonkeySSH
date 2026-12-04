@@ -60,6 +60,12 @@ const (
 	acpProviderInputMaxBytes  = acpMaxFrameBytes + 1024*1024
 	acpCancelRequestMethod    = "$/cancel_request"
 	acpRequestCancelledCode   = -32800
+
+	acpMcpConnectMethod         = "mcp/connect"
+	acpMcpMessageMethod         = "mcp/message"
+	acpMcpDisconnectMethod      = "mcp/disconnect"
+	acpMcpServerUnavailableCode = -33001
+	acpMcpDetachedErrorMessage  = "MCP-over-ACP server unavailable while detached"
 )
 
 var acpBridgeIDPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
@@ -1066,6 +1072,7 @@ func (b *acpBridge) waitForProvider() {
 	b.cancelledRequests = nil
 	b.cancelledOrder = nil
 	b.inFlightTurns = map[string]struct{}{}
+	b.push.clearActiveTurnsLocked()
 	b.forgetSubagentsLocked()
 	b.forgetBackgroundWorkLocked()
 	b.releaseAllPendingReplayLocked()
@@ -1340,7 +1347,10 @@ func classifySessionUpdate(envelope acpEnvelope) (child *acpChildAssociation, tr
 		return nil, "", ""
 	}
 	switch association.Update.Kind {
-	case "user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update",
+	case "user_message_chunk", "agent_message_chunk", "agent_thought_chunk",
+		"user_message", "agent_message", "agent_thought",
+		"tool_call", "tool_call_update", "tool_call_content_chunk",
+		"terminal_update", "terminal_output_chunk",
 		"plan", "plan_update", "plan_removed", "compaction_update", "compaction_summary_chunk",
 		"session_message", "session_message_chunk":
 		return nil, association.Update.Kind, association.Parent
@@ -1609,13 +1619,14 @@ func (b *acpBridge) trackClientRequest(envelope acpEnvelope) (string, bool) {
 			b.setTitleRequests[id] = req
 		}
 	}
-	if envelope.method == "session/load" {
+	replayingLoad := isAcpReplayingLoadRequest(envelope.method, envelope.Params)
+	if replayingLoad {
 		if b.loadingSessions == nil {
 			b.loadingSessions = make(map[string]string)
 		}
 		b.loadingSessions[id] = acpSessionID(envelope.Params)
 	}
-	if envelope.method == "session/load" || envelope.method == "session/new" {
+	if replayingLoad || envelope.method == "session/new" {
 		b.startTranscriptLoadLocked(id, envelope.method, envelope.Params)
 	}
 	if envelope.method == "session/prompt" || envelope.method == "_session/steering" {
@@ -1823,6 +1834,126 @@ func isAcpSessionSetupMethod(method string) bool {
 	}
 }
 
+// isAcpReplayingLoadRequest reports whether a client session request replays
+// conversation history before its response: v1 session/load always replays,
+// and v2 session/resume replays when params.replayFrom is a non-null value.
+func isAcpReplayingLoadRequest(method string, params json.RawMessage) bool {
+	if method == "session/load" {
+		return true
+	}
+	if method != "session/resume" || len(params) == 0 {
+		return false
+	}
+	var parsed struct {
+		ReplayFrom json.RawMessage `json:"replayFrom"`
+	}
+	if json.Unmarshal(params, &parsed) != nil {
+		return false
+	}
+	trimmed := bytes.TrimSpace(parsed.ReplayFrom)
+	return len(trimmed) > 0 && string(trimmed) != "null"
+}
+
+// isAcpV2InitializeResult reports whether raw is an ACP v2 initialize
+// response, identified by a JSON object under "info" (protocolVersion alone is
+// insufficient because some v1-shaped agents report version 2).
+func isAcpV2InitializeResult(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var parsed struct {
+		Info json.RawMessage `json:"info"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil {
+		return false
+	}
+	trimmed := bytes.TrimSpace(parsed.Info)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var obj map[string]json.RawMessage
+	return json.Unmarshal(trimmed, &obj) == nil
+}
+
+func (b *acpBridge) isAcpV2Locked() bool {
+	return isAcpV2InitializeResult(b.initializeResult)
+}
+
+func (b *acpBridge) isAcpV2() bool {
+	b.mu.Lock()
+	result := b.initializeResult
+	b.mu.Unlock()
+	return isAcpV2InitializeResult(result)
+}
+
+func isAcpMcpOverAcpRequestMethod(method string) bool {
+	switch method {
+	case acpMcpConnectMethod, acpMcpMessageMethod, acpMcpDisconnectMethod:
+		return true
+	default:
+		return false
+	}
+}
+
+func buildAcpDetachedMcpErrorResponse(id json.RawMessage) json.RawMessage {
+	response, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"error": map[string]any{
+			"code":    acpMcpServerUnavailableCode,
+			"message": acpMcpDetachedErrorMessage,
+		},
+	})
+	if err != nil {
+		return nil
+	}
+	return response
+}
+
+type acpStateUpdate struct {
+	SessionID  string
+	State      string
+	StopReason string
+	Error      json.RawMessage
+}
+
+func parseAcpStateUpdate(envelope acpEnvelope) (acpStateUpdate, bool) {
+	if envelope.method != "session/update" || len(envelope.ID) != 0 {
+		return acpStateUpdate{}, false
+	}
+	var payload struct {
+		SessionID string `json:"sessionId"`
+		Update    struct {
+			Kind       string          `json:"sessionUpdate"`
+			State      string          `json:"state"`
+			StopReason string          `json:"stopReason"`
+			Error      json.RawMessage `json:"error"`
+		} `json:"update"`
+	}
+	if json.Unmarshal(envelope.Params, &payload) != nil ||
+		!validAcpSessionID(payload.SessionID) ||
+		payload.Update.Kind != "state_update" ||
+		payload.Update.State == "" {
+		return acpStateUpdate{}, false
+	}
+	return acpStateUpdate{
+		SessionID:  payload.SessionID,
+		State:      payload.Update.State,
+		StopReason: payload.Update.StopReason,
+		Error:      payload.Update.Error,
+	}, true
+}
+
+func acpResultHasStopReason(raw json.RawMessage) bool {
+	if len(raw) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+		return false
+	}
+	var result struct {
+		StopReason string `json:"stopReason"`
+	}
+	return json.Unmarshal(raw, &result) == nil && result.StopReason != ""
+}
+
 func validAcpSessionID(sessionID string) bool {
 	return sessionID != "" && len(sessionID) <= 4096 &&
 		!strings.ContainsRune(sessionID, 0)
@@ -1865,12 +1996,27 @@ func (b *acpBridge) publish(
 		return false
 	}
 	child, transcriptKind, transcriptSession := classifySessionUpdate(envelope)
+	stateUpdate, isStateUpdate := parseAcpStateUpdate(envelope)
 	messageBytes := len(data) + acpReplayEventOverheadBytes
 	if providerResponseID != "" && len(envelope.Error) == 0 {
 		// A load is about to end: what it could not replay goes first.
 		b.replayHostChildrenForLoad(providerResponseID)
 	}
 	b.mu.Lock()
+	if pendingID != "" && isAcpMcpOverAcpRequestMethod(envelope.method) && len(b.clients) == 0 {
+		// No client is attached to serve MCP-over-ACP requests; fail fast so
+		// the agent degrades gracefully instead of blocking indefinitely.
+		delete(b.claimedRequests, pendingID)
+		b.forgetCancelledRequestLocked(pendingID)
+		b.lastActivity = time.Now()
+		b.mu.Unlock()
+		if response := buildAcpDetachedMcpErrorResponse(envelope.ID); response != nil {
+			if errors.Is(b.queueProviderInput(response, nil), errAcpProviderInputFull) {
+				return false
+			}
+		}
+		return true
+	}
 	loadID := ""
 	if child != nil {
 		loadID = b.childLoadIDLocked(child.Parent)
@@ -1971,9 +2117,13 @@ func (b *acpBridge) publish(
 		delete(b.inFlightTurns, providerResponseID)
 		b.finishTranscriptRequestLocked(providerResponseID, envelope)
 		b.finishLoadingSessionLocked(providerResponseID)
-		b.push.observeProviderResponseLocked(providerResponseID, func(sessionID string) bool {
-			return b.subagentsBusyLocked(sessionID, now)
-		})
+		if b.isAcpV2Locked() && !acpResultHasStopReason(envelope.Result) {
+			b.push.observeAsyncPromptAckLocked(providerResponseID, len(envelope.Error) == 0 || string(bytes.TrimSpace(envelope.Error)) == "null")
+		} else {
+			b.push.observeProviderResponseLocked(providerResponseID, func(sessionID string) bool {
+				return b.subagentsBusyLocked(sessionID, now)
+			})
+		}
 		if _, ok := b.initializeRequestIDs[providerResponseID]; ok {
 			if len(envelope.Error) == 0 && len(envelope.Result) > 0 && string(envelope.Result) != "null" {
 				b.initializeResult = envelope.Result
@@ -2030,6 +2180,16 @@ func (b *acpBridge) publish(
 		ExitCode:          exitCode,
 	}
 	b.appendReplayLocked(message, pendingID)
+	if isStateUpdate && !b.childInLoadLocked(stateUpdate.SessionID) {
+		if _, isChild := b.childIndex[stateUpdate.SessionID]; !isChild {
+			b.push.observeStateUpdateLocked(stateUpdate.SessionID, stateUpdate.State, func(sessionID string) bool {
+				return b.subagentsBusyLocked(sessionID, now)
+			})
+		}
+		if turn := b.hostTurns[stateUpdate.SessionID]; turn != nil {
+			turn.observeState(stateUpdate)
+		}
+	}
 	if transcriptKind != "" {
 		if transcriptKind == "session_info_update" {
 			if hasTitle, title := parseAcpSessionInfoTitlePatch(envelope.Params); hasTitle {
@@ -3052,7 +3212,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 		State:          b.state,
 		ClientCount:    len(b.clients),
 		PendingRequest: len(b.pendingRequests),
-		InFlightTurn:   len(b.inFlightTurns),
+		InFlightTurn:   len(b.inFlightTurns) + len(b.push.activeTurns),
 		LastActivity:   b.lastActivity.Unix(),
 		StartedAt:      b.startedAt.Unix(),
 		NextSequence:   b.nextSequence,
@@ -3076,7 +3236,7 @@ func (b *acpBridge) shouldIdleShutdown(now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return len(b.clients) == 0 && len(b.pendingRequests) == 0 &&
-		len(b.inFlightTurns) == 0 && b.activeSubagentCountLocked(now) == 0 &&
+		len(b.inFlightTurns) == 0 && len(b.push.activeTurns) == 0 && b.activeSubagentCountLocked(now) == 0 &&
 		now.Sub(b.lastActivity) >= acpIdleTimeout
 }
 

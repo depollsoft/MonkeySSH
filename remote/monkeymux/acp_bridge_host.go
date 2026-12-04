@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -57,6 +58,7 @@ type acpHostTurn struct {
 	current   strings.Builder
 	previous  string
 	messageID string
+	idle      chan acpStateUpdate
 }
 
 func (t *acpHostTurn) rotate() {
@@ -68,7 +70,7 @@ func (t *acpHostTurn) rotate() {
 
 func (t *acpHostTurn) observe(kind string, data json.RawMessage) {
 	switch kind {
-	case "tool_call":
+	case "tool_call", "tool_call_update":
 		t.rotate()
 	case "agent_message_chunk":
 		chunk := parseAcpTextChunk(data)
@@ -83,6 +85,64 @@ func (t *acpHostTurn) observe(kind string, data json.RawMessage) {
 		if t.current.Len() < acpHostMessageMaxBytes {
 			t.current.WriteString(chunk.text.String())
 		}
+	case "agent_message":
+		t.observeWholeMessage(data)
+	}
+}
+
+func (t *acpHostTurn) observeWholeMessage(data json.RawMessage) {
+	var envelope struct {
+		Params struct {
+			Update map[string]json.RawMessage `json:"update"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(data, &envelope) != nil {
+		return
+	}
+	rawContent, hasContent := envelope.Params.Update["content"]
+	if !hasContent {
+		return
+	}
+	messageID := string(envelope.Params.Update["messageId"])
+	if messageID != t.messageID {
+		t.rotate()
+		t.messageID = messageID
+	}
+	t.current.Reset()
+	trimmed := bytes.TrimSpace(rawContent)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(trimmed, &blocks) != nil {
+		return
+	}
+	for _, block := range blocks {
+		if block.Type != "text" || block.Text == "" {
+			continue
+		}
+		remaining := acpHostMessageMaxBytes - t.current.Len()
+		if remaining <= 0 {
+			break
+		}
+		if len(block.Text) > remaining {
+			t.current.WriteString(block.Text[:remaining])
+			break
+		}
+		t.current.WriteString(block.Text)
+	}
+}
+
+func (t *acpHostTurn) observeState(update acpStateUpdate) {
+	if update.State != "idle" || t.idle == nil {
+		return
+	}
+	select {
+	case t.idle <- update:
+	default:
 	}
 }
 
@@ -270,7 +330,7 @@ func (b *acpBridge) hostPromptWhen(
 		"method":  acpHostPromptMethod,
 		"params":  map[string]any{"sessionId": sessionID, "prompt": prompt},
 	})
-	turn := &acpHostTurn{}
+	turn := &acpHostTurn{idle: make(chan acpStateUpdate, 1)}
 	b.mu.Lock()
 	if b.state != "running" {
 		b.mu.Unlock()
@@ -329,17 +389,56 @@ func (b *acpBridge) hostPromptWhen(
 		return acpHostTurnResult{}, err
 	}
 	result, err := b.hostAwait(ctx, key, waiter)
-	b.mu.Lock()
-	message := turn.message()
-	b.mu.Unlock()
 	if err != nil {
+		b.mu.Lock()
+		message := turn.message()
+		b.mu.Unlock()
 		return acpHostTurnResult{message: message}, err
 	}
 	var outcome struct {
 		StopReason string `json:"stopReason"`
 	}
 	_ = json.Unmarshal(result, &outcome)
+	if outcome.StopReason == "" && b.isAcpV2() {
+		update, idleErr := b.hostAwaitIdle(ctx, turn.idle)
+		b.mu.Lock()
+		message := turn.message()
+		b.mu.Unlock()
+		if idleErr != nil {
+			return acpHostTurnResult{message: message}, idleErr
+		}
+		if update.StopReason == "error" || (len(update.Error) > 0 && string(bytes.TrimSpace(update.Error)) != "null") {
+			rpcError := &acpHostRPCError{}
+			if json.Unmarshal(update.Error, rpcError) != nil || rpcError.Message == "" {
+				rpcError.Message = "the agent reported an error"
+			}
+			return acpHostTurnResult{stopReason: update.StopReason, message: message}, rpcError
+		}
+		return acpHostTurnResult{stopReason: update.StopReason, message: message}, nil
+	}
+	b.mu.Lock()
+	message := turn.message()
+	b.mu.Unlock()
 	return acpHostTurnResult{stopReason: outcome.StopReason, message: message}, nil
+}
+
+func (b *acpBridge) hostAwaitIdle(ctx context.Context, idle <-chan acpStateUpdate) (acpStateUpdate, error) {
+	select {
+	case update := <-idle:
+		return update, nil
+	case <-ctx.Done():
+		return acpStateUpdate{}, ctx.Err()
+	case <-b.providerDone:
+	case <-b.done:
+	}
+	grace := time.NewTimer(acpHostExitGrace)
+	defer grace.Stop()
+	select {
+	case update := <-idle:
+		return update, nil
+	case <-grace.C:
+		return acpStateUpdate{}, errAcpHostProviderGone
+	}
 }
 
 // notifyClients sends every attached client a frame outside the replay
