@@ -1661,7 +1661,9 @@ void main() {
     for (final theme in themes) {
       await tester.pumpWidget(
         _wrap(
-          FakeAcpSessionManager(sessions: [session]),
+          FakeAcpSessionManager(
+            sessions: [session.copyWith(autoApprovePermissions: true)],
+          ),
           embedded: true,
           theme: theme,
         ),
@@ -1671,6 +1673,24 @@ void main() {
       final pill = theme.colorScheme.surfaceContainerHighest;
       expect(
         contrastRatio(Color.alphaBlend(caption.style!.color!, pill), pill),
+        greaterThanOrEqualTo(4.5),
+      );
+      final permissionCaption = tester.widget<Text>(find.text('permission'));
+      final permissionFill =
+          (tester
+                      .widget<Ink>(
+                        find.byKey(
+                          const ValueKey('acp-quick-selector-pill-Permission'),
+                        ),
+                      )
+                      .decoration!
+                  as BoxDecoration)
+              .color!;
+      expect(
+        contrastRatio(
+          Color.alphaBlend(permissionCaption.style!.color!, permissionFill),
+          permissionFill,
+        ),
         greaterThanOrEqualTo(4.5),
       );
     }

@@ -269,9 +269,7 @@ class _AcpEntryCornerToggleState extends State<AcpEntryCornerToggle> {
             ),
           );
     final body = ConstrainedBox(
-      constraints: corner.hasActions
-          ? BoxConstraints(minWidth: 44, minHeight: label == null ? 44 : 32)
-          : const BoxConstraints(minWidth: 32, minHeight: 32),
+      constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 6),
         child: Center(widthFactor: 1, child: visual),

@@ -289,10 +289,6 @@ class _SessionEntriesListState extends ConsumerState<_SessionEntriesList> {
     // A session that ends while the list is open becomes a recent entry.
     if (sessions.length < _trackedCount) _recents = _loadRecents();
     _trackedCount = sessions.length;
-    final hosts = ref.watch(allHostsProvider.exists)
-        ? ref.watch(allHostsProvider).asData?.value ?? const <Host>[]
-        : const <Host>[];
-    final hostLabels = {for (final host in hosts) host.id: host.label};
     final list = FutureBuilder<List<AcpRecentSessionRef>>(
       future: _recents,
       builder: (context, snapshot) {
@@ -306,7 +302,7 @@ class _SessionEntriesListState extends ConsumerState<_SessionEntriesList> {
             entry.session?.key.hostId ?? entry.recent!.hostId,
         };
         final showHost = distinctHosts.length > 1;
-        return ListView(
+        Widget buildList(Map<int, String> hostLabels) => ListView(
           shrinkWrap: widget.shrinkWrap,
           children: [
             for (final entry in entries)
@@ -326,6 +322,17 @@ class _SessionEntriesListState extends ConsumerState<_SessionEntriesList> {
                     widget.onOpen(entry.session?.key ?? entry.recent!.key),
               ),
           ],
+        );
+        if (!showHost) return buildList(const <int, String>{});
+        // Watch allHostsProvider directly when multiple hosts are present so
+        // direct deep-links into a standalone agent chat still initialize the
+        // host stream and resolve host labels.
+        return Consumer(
+          builder: (context, ref, _) {
+            final hosts =
+                ref.watch(allHostsProvider).asData?.value ?? const <Host>[];
+            return buildList({for (final host in hosts) host.id: host.label});
+          },
         );
       },
     );

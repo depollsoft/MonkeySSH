@@ -190,7 +190,16 @@ void registerAcpPermissionSurfaceTests() {
           onSelect: (_) async {},
           onCancel: () async {},
         );
-        await _pump(tester, [prompt]);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 340,
+                child: AcpPermissionSurface(prompts: [prompt]),
+              ),
+            ),
+          ),
+        );
 
         expect(find.text('mac-studio · …/MonkeySSH'), findsOneWidget);
         expect(find.text('Show full command'), findsOneWidget);
@@ -436,7 +445,16 @@ void registerAcpPermissionSurfaceTests() {
           onSelect: (_) async {},
           onCancel: () async {},
         );
-        await _pump(tester, [prompt]);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 340,
+                child: AcpPermissionSurface(prompts: [prompt]),
+              ),
+            ),
+          ),
+        );
 
         expect(find.text('echo step 1 …'), findsOneWidget);
         expect(find.text('Show full command'), findsOneWidget);
@@ -487,6 +505,55 @@ void registerAcpPermissionSurfaceTests() {
         await tester.tap(find.text('Always allow'));
         await tester.pumpAndSettle();
         expect(selected, ['allow-always']);
+      },
+    );
+
+    testWidgets(
+      'offers disclosure when a title-duplicated command overflows a narrow width',
+      (tester) async {
+        const command =
+            'git push origin fix/ssh-reconnect-backoff --force-with-lease --verbose';
+        final pending = session.AcpPendingPermission(
+          requestKey: 'req-narrow-title',
+          sessionId: 'sess',
+          toolCallId: 'tool-narrow',
+          options: const [
+            AcpPermissionOption(
+              id: 'allow-once',
+              name: 'Allow once',
+              kind: AcpPermissionOptionKind.allowOnce,
+            ),
+          ],
+          requestedAt: DateTime(2026),
+          title: command,
+          toolKind: AcpToolKind.execute,
+          subject: command,
+          fullSubject: command,
+        );
+        final prompt = acpToolPromptFromSession(
+          pending,
+          onSelect: (_) async {},
+          onCancel: () async {},
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 240,
+                child: AcpPermissionSurface(prompts: [prompt]),
+              ),
+            ),
+          ),
+        );
+
+        expect(find.text('Show full command'), findsOneWidget);
+        await tester.tap(find.text('Show full command'));
+        await tester.pumpAndSettle();
+        expect(find.byType(SelectableText), findsOneWidget);
+        expect(
+          tester.widget<SelectableText>(find.byType(SelectableText)).data,
+          command,
+        );
       },
     );
   });

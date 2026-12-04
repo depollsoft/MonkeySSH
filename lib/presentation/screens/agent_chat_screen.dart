@@ -2474,7 +2474,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                                 constraints.maxHeight * .24,
                               ),
                             ),
-                          if (hasTerminalDisconnect && composerVisible)
+                          if (hasTerminalDisconnect &&
+                              composerVisible &&
+                              constraints.maxHeight >= 260)
                             Padding(
                               padding: EdgeInsets.fromLTRB(
                                 gutter + FluttyTheme.spacingMd,
@@ -4608,6 +4610,18 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
     final scheme = theme.colorScheme;
     final value = _AcpQuickSelector._labelOf(selector);
     final disabledColor = scheme.onSurface.withValues(alpha: 0.38);
+    final pillFill = widget.cautionHighlight
+        ? Color.alphaBlend(
+            scheme.tertiary.withValues(alpha: 0.16),
+            scheme.surfaceContainerHighest,
+          )
+        : scheme.surfaceContainerHighest;
+    final cautionCaptionColor = widget.cautionHighlight
+        ? legibleColor(scheme.onSurfaceVariant, background: pillFill)
+        : null;
+    final cautionValueColor = widget.cautionHighlight
+        ? legibleColor(scheme.onSurface, background: pillFill)
+        : null;
     return Semantics(
       button: true,
       enabled: selector.enabled,
@@ -4629,12 +4643,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
                 child: Ink(
                   key: ValueKey('acp-quick-selector-pill-${selector.label}'),
                   decoration: BoxDecoration(
-                    color: widget.cautionHighlight
-                        ? Color.alphaBlend(
-                            scheme.tertiary.withValues(alpha: 0.16),
-                            scheme.surfaceContainerHighest,
-                          )
-                        : scheme.surfaceContainerHighest,
+                    color: pillFill,
                     border: widget.cautionHighlight
                         ? Border.all(
                             color: legibleColor(
@@ -4666,7 +4675,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
                               style: _AcpQuickSelector._captionStyle(theme)
                                   .copyWith(
                                     color: selector.enabled
-                                        ? null
+                                        ? cautionCaptionColor
                                         : disabledColor,
                                   ),
                             ),
@@ -4677,7 +4686,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
                               style: _AcpQuickSelector._labelStyle(theme)
                                   ?.copyWith(
                                     color: selector.enabled
-                                        ? null
+                                        ? cautionValueColor
                                         : disabledColor,
                                   ),
                             ),
@@ -4689,7 +4698,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
                         Icons.keyboard_arrow_down_rounded,
                         size: _AcpQuickSelector._chevronSize,
                         color: selector.enabled
-                            ? scheme.onSurfaceVariant
+                            ? (cautionCaptionColor ?? scheme.onSurfaceVariant)
                             : disabledColor,
                       ),
                     ],

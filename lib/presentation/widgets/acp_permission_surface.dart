@@ -167,9 +167,10 @@ AcpToolPermissionPrompt acpToolPromptFromSession(
     title: [?owner, headline].join(' · '),
     toolLine: toolLine,
     contextLine: subject != null && subject != title ? subject : null,
-    fullContextLine: fullSubject != null && fullSubject != title
-        ? fullSubject
-        : null,
+    // Keep the unabridged command independently of title deduplication so
+    // providers that echo the command in the title remain inspectable when
+    // ellipsized on narrow viewports or at large text sizes.
+    fullContextLine: fullSubject,
     locationLine: nonEmpty(locationLine),
     options: pending.options,
     onSelect: onSelect,
@@ -338,6 +339,26 @@ class _PermissionCardState extends State<_PermissionCard> {
     return (primary, overflow);
   }
 
+  static bool _exceedsMaxLines(
+    String text, {
+    required TextStyle? style,
+    required int maxLines,
+    required double maxWidth,
+    required TextScaler textScaler,
+    required TextDirection textDirection,
+  }) {
+    if (maxWidth <= 0 || !maxWidth.isFinite) return false;
+    final painter = TextPainter(
+      text: TextSpan(text: text, style: style),
+      maxLines: maxLines,
+      textDirection: textDirection,
+      textScaler: textScaler,
+    )..layout(maxWidth: maxWidth);
+    final exceeded = painter.didExceedMaxLines;
+    painter.dispose();
+    return exceeded;
+  }
+
   Widget _buildTool(BuildContext context, AcpToolPermissionPrompt prompt) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
@@ -347,114 +368,167 @@ class _PermissionCardState extends State<_PermissionCard> {
       background: scheme.surfaceContainerHigh,
       minimumContrast: 3,
     );
-    final contextText = prompt.contextLine ?? prompt.fullContextLine;
-    final fullContextText = prompt.fullContextLine ?? contextText;
-    final canExpandContext =
-        contextText != null &&
-        ((fullContextText != null && fullContextText != contextText) ||
-            contextText.length > 60 ||
-            contextText.contains('\n'));
+    final previewStyle = mono.copyWith(
+      color: scheme.onSurfaceVariant,
+      fontSize: 12,
+    );
+    final toolLineStyle = mono.copyWith(
+      color: scheme.onSurface,
+      fontSize: 12.5,
+    );
     final (primaryOptions, overflowOptions) = _splitOptions(prompt.options);
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Row(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxWidth = constraints.maxWidth;
+        final textScaler = MediaQuery.textScalerOf(context);
+        final textDirection = Directionality.of(context);
+        final previewText = prompt.contextLine;
+        final fullText = prompt.fullContextLine ?? previewText;
+        final bool canExpand;
+        if (previewText != null) {
+          canExpand =
+              (fullText != null && fullText != previewText) ||
+              previewText.contains('\n') ||
+              _exceedsMaxLines(
+                previewText,
+                style: previewStyle,
+                maxLines: 2,
+                maxWidth: maxWidth,
+                textScaler: textScaler,
+                textDirection: textDirection,
+              );
+        } else if (fullText != null) {
+          final displayedTool = prompt.toolLine;
+          canExpand =
+              fullText.contains('\n') ||
+              (displayedTool != null
+                  ? fullText != displayedTool ||
+                        _exceedsMaxLines(
+                          displayedTool,
+                          style: toolLineStyle,
+                          maxLines: 3,
+                          maxWidth: maxWidth,
+                          textScaler: textScaler,
+                          textDirection: textDirection,
+                        )
+                  : fullText.length > kAcpPermissionTitleMaxCharacters ||
+                        _exceedsMaxLines(
+                          prompt.title,
+                          style: theme.textTheme.titleSmall,
+                          maxLines: 3,
+                          maxWidth: maxWidth - 28,
+                          textScaler: textScaler,
+                          textDirection: textDirection,
+                        ));
+        } else {
+          canExpand = false;
+        }
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.shield_outlined, size: 20, color: iconColor),
-            const SizedBox(width: FluttyTheme.spacingSm),
-            Expanded(
-              child: Text(
-                prompt.title,
+            Row(
+              children: [
+                Icon(Icons.shield_outlined, size: 20, color: iconColor),
+                const SizedBox(width: FluttyTheme.spacingSm),
+                Expanded(
+                  child: Text(
+                    prompt.title,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.titleSmall,
+                  ),
+                ),
+              ],
+            ),
+            if (prompt.locationLine case final location?) ...[
+              const SizedBox(height: 2),
+              Text(
+                location,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: mono.copyWith(
+                  color: scheme.onSurfaceVariant,
+                  fontSize: 11.5,
+                ),
+              ),
+            ],
+            if (prompt.toolLine case final toolLine?) ...[
+              const SizedBox(height: FluttyTheme.spacingXs),
+              Text(
+                toolLine,
                 maxLines: 3,
                 overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.titleSmall,
+                style: toolLineStyle,
               ),
-            ),
-          ],
-        ),
-        if (prompt.locationLine case final location?) ...[
-          const SizedBox(height: 2),
-          Text(
-            location,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: mono.copyWith(
-              color: scheme.onSurfaceVariant,
-              fontSize: 11.5,
-            ),
-          ),
-        ],
-        if (prompt.toolLine case final toolLine?) ...[
-          const SizedBox(height: FluttyTheme.spacingXs),
-          Text(
-            toolLine,
-            maxLines: 3,
-            overflow: TextOverflow.ellipsis,
-            style: mono.copyWith(color: scheme.onSurface, fontSize: 12.5),
-          ),
-        ],
-        if (contextText != null) ...[
-          const SizedBox(height: FluttyTheme.spacingXs),
-          if (_expandedContext)
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 160),
-              child: SingleChildScrollView(
-                child: SelectableText(
-                  fullContextText ?? contextText,
-                  style: mono.copyWith(color: scheme.onSurface, fontSize: 12),
-                ),
-              ),
-            )
-          else
-            Text(
-              contextText,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: mono.copyWith(
-                color: scheme.onSurfaceVariant,
-                fontSize: 12,
-              ),
-            ),
-          if (canExpandContext)
-            Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton(
-                style: TextButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 4,
-                    vertical: 2,
+            ],
+            if (previewText != null ||
+                (_expandedContext && fullText != null)) ...[
+              const SizedBox(height: FluttyTheme.spacingXs),
+              if (_expandedContext && fullText != null)
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 160),
+                  child: SingleChildScrollView(
+                    child: SelectableText(
+                      fullText,
+                      style: mono.copyWith(
+                        color: scheme.onSurface,
+                        fontSize: 12,
+                      ),
+                    ),
                   ),
-                  minimumSize: const Size(44, 32),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                )
+              else if (previewText != null)
+                Text(
+                  previewText,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: previewStyle,
                 ),
-                onPressed: () =>
-                    setState(() => _expandedContext = !_expandedContext),
-                child: Text(
-                  _expandedContext ? 'Hide full command' : 'Show full command',
+            ],
+            if (canExpand && fullText != null)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 2,
+                    ),
+                    minimumSize: const Size(44, 32),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () =>
+                      setState(() => _expandedContext = !_expandedContext),
+                  child: Text(
+                    _expandedContext
+                        ? 'Hide full command'
+                        : 'Show full command',
+                  ),
                 ),
               ),
+            const SizedBox(height: FluttyTheme.spacingSm),
+            Wrap(
+              spacing: FluttyTheme.spacingSm,
+              runSpacing: FluttyTheme.spacingXs,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                for (final option in primaryOptions)
+                  _optionButton(
+                    context,
+                    option: option,
+                    onPressed: busy
+                        ? null
+                        : () => onResolve(() => prompt.onSelect(option.id)),
+                  ),
+                _buildOverflowMenu(context, prompt, overflowOptions),
+              ],
             ),
-        ],
-        const SizedBox(height: FluttyTheme.spacingSm),
-        Wrap(
-          spacing: FluttyTheme.spacingSm,
-          runSpacing: FluttyTheme.spacingXs,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            for (final option in primaryOptions)
-              _optionButton(
-                context,
-                option: option,
-                onPressed: busy
-                    ? null
-                    : () => onResolve(() => prompt.onSelect(option.id)),
-              ),
-            _buildOverflowMenu(context, prompt, overflowOptions),
           ],
-        ),
-      ],
+        );
+      },
     );
   }
 
@@ -504,13 +578,13 @@ class _PermissionCardState extends State<_PermissionCard> {
                 ),
                 if (option.kind == AcpPermissionOptionKind.allowAlways)
                   Text(
-                    'Approve similar requests in this session',
+                    'Approve similar requests automatically',
                     style: Theme.of(context).textTheme.bodySmall
                         ?.copyWith(color: scheme.onSurfaceVariant),
                   )
                 else if (option.kind == AcpPermissionOptionKind.rejectAlways)
                   Text(
-                    'Deny similar requests in this session',
+                    'Deny similar requests automatically',
                     style: Theme.of(context).textTheme.bodySmall
                         ?.copyWith(color: scheme.onSurfaceVariant),
                   ),
