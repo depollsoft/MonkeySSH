@@ -534,18 +534,20 @@ final class AcpInitializeResult implements AcpExtensible {
   }
 
   /// Whether this adapter supports steering with host-owned idle fallback.
-  /// Older adapters advertise steering too, but can start an untracked turn.
+  /// Older Codex and Claude adapters advertise steering too, but can start an
+  /// untracked turn when idle.
   bool get supportsSteering {
-    if (meta['steering'] case {'supported': true}) {
+    final steering = meta['steering'] ?? agentCapabilities.meta['steering'];
+    if (steering case {'supported': true} || true) {
       final agent = AcpJson.objectField(extensions, 'agentInfo');
       final minimum = switch (agent?['name']) {
         '@agentclientprotocol/codex-acp' => '2.4.0',
         '@agentclientprotocol/claude-agent-acp' => '0.64.0',
         _ => null,
       };
+      if (minimum == null) return true;
       final version = agent?['version'];
-      return minimum != null &&
-          version is String &&
+      return version is String &&
           parseAgentVersion(version) == version &&
           compareAgentVersions(version, minimum) >= 0;
     }

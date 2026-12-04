@@ -41,6 +41,8 @@ class _FakeAcpServer implements AcpTransport {
   _FakeAcpServer({
     this.supportsResume = true,
     this.supportsSteering = false,
+    this.steeringAgentInfo,
+    this.requireSteeringNegotiation = false,
     this.supportsLoad = true,
     this.authMethods = const <Map<String, Object?>>[],
     this.failNewSession = false,
@@ -89,6 +91,8 @@ class _FakeAcpServer implements AcpTransport {
 
   final bool supportsResume;
   final bool supportsSteering;
+  final Map<String, Object?>? steeringAgentInfo;
+  final bool requireSteeringNegotiation;
   Completer<void>? promptWriteGate;
   final steeringGate = Completer<String>();
   final steeringRequests = <Map<String, Object?>>[];
@@ -225,14 +229,25 @@ class _FakeAcpServer implements AcpTransport {
           _replyError(id, -32602, 'Invalid params');
           break;
         }
+        final clientMeta =
+            (initializeParams?['clientCapabilities'] as Map?)?['_meta'] as Map?;
+        final clientSteeringNegotiated = switch (clientMeta?['steering']) {
+          {'supported': true} || true => true,
+          _ => false,
+        };
+        final advertiseSteering =
+            supportsSteering &&
+            (!requireSteeringNegotiation || clientSteeringNegotiated);
         _reply(id, {
           'protocolVersion': 1,
-          if (supportsSteering)
+          if (steeringAgentInfo != null)
+            'agentInfo': steeringAgentInfo
+          else if (supportsSteering)
             'agentInfo': {
               'name': '@agentclientprotocol/codex-acp',
               'version': '2.4.0',
             },
-          if (supportsSteering)
+          if (advertiseSteering)
             '_meta': {
               'steering': {'supported': true},
             },
@@ -3600,6 +3615,50 @@ void registerDomainServicesAcpSessionManagerTests() {
           );
         },
       );
+
+      test('enables steering for OpenCode and client-negotiated adapters like Muse Code', () async {
+        for (final (providerId, agentInfo, requireNegotiation) in [
+          (
+            AcpBuiltinProviderIds.openCode,
+            const {'name': 'OpenCode', 'version': '2.4.4'},
+            false,
+          ),
+          (
+            AcpBuiltinProviderIds.museCode,
+            const {'name': '@bex-co/muse-code-acp', 'version': '0.11.0'},
+            true,
+          ),
+        ]) {
+          final server = _FakeAcpServer(
+            supportsSteering: true,
+            steeringAgentInfo: agentInfo,
+            requireSteeringNegotiation: requireNegotiation,
+          )..holdPrompts = true;
+          final local = buildManagerWith(
+            _FakeConnector(serverFactory: (_, _) => server),
+          );
+          final launch = await local.startNewSession(
+            hostId: 1,
+            providerId: providerId,
+            cwd: '/repo',
+          );
+          final key = (launch as AcpSessionLaunchStarted).key;
+          final active = local.prompt(key, const [AcpTextContent('active')]);
+          final queued = local.prompt(key, const [AcpTextContent('adjust')]);
+          final state = local.state.byKeyValue(key.value)!;
+          expect(state.initialization?.supportsSteering, isTrue);
+          expect(state.canSteerQueuedPrompt, isTrue);
+          final id = state.timeline.queuedPrompts.last.messageId!;
+          server.steeringGate.complete('injected');
+          expect(
+            await local.steerQueuedPrompt(key, id),
+            AcpSteeringOutcome.injected,
+          );
+          server.completeNextPrompt();
+          await Future.wait([active, queued]);
+          expect(server.steeringRequests, hasLength(1));
+        }
+      });
 
       test(
         'an injected steer stays consumed when the original prompt is refused',
