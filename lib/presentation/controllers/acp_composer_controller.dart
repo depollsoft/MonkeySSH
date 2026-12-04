@@ -16,6 +16,7 @@ import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/acp_updates.dart';
 import '../../domain/models/acp_writer_lease.dart';
+import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/services/acp_attachment_service.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../models/acp_slash_command.dart';
@@ -535,16 +536,39 @@ class AcpComposerController extends ChangeNotifier {
     _turnRecovery = recovery;
     var editingChanged = false;
     final editingId = _editingQueuedMessageId;
-    if (editingId != null &&
-        _sendState == _SendState.idle &&
-        !_queuedSubmissions.containsKey(editingId)) {
+    if (editingId != null && !_queuedSubmissions.containsKey(editingId)) {
       final stillQueued =
           session != null &&
           session.timeline.queuedPrompts.any(
             (prompt) => prompt.messageId == editingId,
           );
-      if (!stillQueued) {
-        _exitEditingQueuedPrompt(restoreStashedDraft: true);
+      final heldElsewhere =
+          session?.transportState?.status ==
+          MonkeyMuxAcpTransportStatus.heldElsewhere;
+      if (!stillQueued && (heldElsewhere || _sendState == _SendState.idle)) {
+        if (heldElsewhere) {
+          // Another device took input while editing a queued prompt created
+          // before this composer existed: preserve the user's edits alongside
+          // the stashed draft instead of discarding them.
+          final editedText = _text;
+          final editedAttachments = List<AcpComposerAttachment>.of(
+            _attachments,
+          );
+          _exitEditingQueuedPrompt(
+            restoreStashedDraft: true,
+            expectedMessageId: editingId,
+          );
+          if (_error == null || _error == _sendFailedError) {
+            _error = _heldElsewhereError;
+          }
+          _noteRestoreRetryable(true);
+          _restoreInSendOrder(editedText, editedAttachments, ++_submissions);
+        } else {
+          _exitEditingQueuedPrompt(
+            restoreStashedDraft: true,
+            expectedMessageId: editingId,
+          );
+        }
         _recomputeSlash();
         editingChanged = true;
       }

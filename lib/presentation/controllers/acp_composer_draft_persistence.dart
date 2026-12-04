@@ -5,6 +5,7 @@ import 'dart:async';
 
 import 'package:flutter/widgets.dart';
 
+import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_composer_draft.dart';
 import '../../domain/services/acp_composer_draft_store.dart';
 import 'acp_composer_controller.dart';
@@ -56,8 +57,7 @@ class AcpComposerDraftPersistence {
   var _disposed = false;
   String? _lastText;
   int? _lastCaret;
-  List<AcpComposerAttachment> _lastAttachments =
-      const <AcpComposerAttachment>[];
+  List<AcpAttachmentDraft> _lastAttachments = const <AcpAttachmentDraft>[];
   AcpRestoredDraftNotice? _lastNotice;
 
   /// Whether the saved draft has been read and applied, so edits are saved.
@@ -136,7 +136,7 @@ class AcpComposerDraftPersistence {
       return;
     }
     if (!_ready) {
-      if (!_controller.isEditingQueuedPrompt && _controller.hasContent) {
+      if (!_controller.draftSnapshot.isEmpty) {
         _changedBeforeReady = true;
       }
       _applyPendingRestore();
@@ -173,32 +173,28 @@ class AcpComposerDraftPersistence {
       unawaited(_store.move(_identity, identity, draft));
       _identity = identity;
     }
-    if (_controller.isEditingQueuedPrompt) {
-      return;
+    if (!_controller.isEditingQueuedPrompt) {
+      final notice = _controller.restoredDraftNotice;
+      if (_lastNotice != null && notice == null) {
+        // Sent, emptied or dismissed: no other composer should show it again.
+        _store.acknowledgeRestore(_identity);
+      }
+      _lastNotice = notice;
     }
-    final notice = _controller.restoredDraftNotice;
-    if (_lastNotice != null && notice == null) {
-      // Sent, emptied or dismissed: no other composer should show it again.
-      _store.acknowledgeRestore(_identity);
-    }
-    _lastNotice = notice;
-    final text = _controller.text;
-    final caret = _controller.caret;
-    final attachments = _controller.attachments;
+    final draft = _controller.draftSnapshot;
     if (!rekeyed &&
-        text == _lastText &&
-        caret == _lastCaret &&
-        _sameAttachments(attachments)) {
+        draft.text == _lastText &&
+        draft.caret == _lastCaret &&
+        _sameAttachments(draft.attachments)) {
       return;
     }
-    _lastText = text;
-    _lastCaret = caret;
-    _lastAttachments = attachments;
+    _lastText = draft.text;
+    _lastCaret = draft.caret;
+    _lastAttachments = draft.attachments;
     // The move above already remembered and saved this draft.
     if (rekeyed) {
       return;
     }
-    final draft = _controller.draftSnapshot;
     _store.remember(_identity, draft);
     if (!save) {
       return;
@@ -215,14 +211,15 @@ class AcpComposerDraftPersistence {
     _saveTimer = Timer(saveDelay, () => unawaited(flush()));
   }
 
-  bool _sameAttachments(List<AcpComposerAttachment> attachments) {
+  bool _sameAttachments(List<AcpAttachmentDraft> attachments) {
     if (attachments.length != _lastAttachments.length) {
       return false;
     }
     for (var i = 0; i < attachments.length; i++) {
       final current = attachments[i];
       final previous = _lastAttachments[i];
-      if (current.id != previous.id || current.fallback != previous.fallback) {
+      if (!identical(current.candidate, previous.candidate) ||
+          current.fallback != previous.fallback) {
         return false;
       }
     }

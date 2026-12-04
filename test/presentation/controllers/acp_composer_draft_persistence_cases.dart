@@ -8,11 +8,13 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
 import 'package:monkeyssh/domain/models/acp_composer_draft.dart';
+import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/services/acp_attachment_service.dart';
 import 'package:monkeyssh/domain/services/acp_composer_draft_store.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_draft_persistence.dart';
@@ -898,6 +900,74 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
           await tester.pump(kAcpComposerDraftSaveDelay);
           expect(controller.text, 'real unsent draft');
           expect(_savedText(settings), 'real unsent draft');
+        },
+      );
+
+      testWidgets(
+        'persists a refused prompt restored into the stashed draft while '
+        'editing a queued prompt without dismissing a restored-draft notice',
+        (tester) async {
+          final settings = MemorySettingsService();
+          await _store(settings)
+              .save(_identity, AcpComposerDraftSnapshot(text: 'saved earlier'));
+          // Reopen via a fresh store so the saved draft carries a notice.
+          final freshStore = _store(settings);
+          final manager = QueuedAcpSessionManager();
+          final controller = _controller(manager);
+          final persistence = AcpComposerDraftPersistence(
+            controller: controller,
+            store: freshStore,
+          )..start();
+          addTearDown(() {
+            persistence.dispose();
+            controller.dispose();
+          });
+          await tester.pump();
+          expect(controller.restoredDraftNotice, isNotNull);
+          expect(freshStore.peek(_identity)?.notice, isNotNull);
+
+          // Queue A and B directly while keeping the earlier draft & notice.
+          const externalB = 'monkeyssh-user-b';
+          manager.queued[externalB] = (
+            content: const [],
+            completer: Completer<AcpPromptResult>(),
+          );
+
+          // Entering edit mode hides the notice in the composer but must NOT
+          // acknowledge/dismiss it in the store.
+          expect(controller.beginEditingQueuedPrompt(externalB), isTrue);
+          controller.setText('edited B');
+          await tester.pump(kAcpComposerDraftSaveDelay);
+          expect(_savedText(settings), 'saved earlier');
+          expect(freshStore.peek(_identity)?.notice, isNotNull);
+
+          controller.cancelEditingQueuedPrompt();
+          expect(controller.restoredDraftNotice, isNotNull);
+          expect(controller.text, 'saved earlier');
+
+          // Now send A and B, type a draft, edit B, and refuse A while editing.
+          controller.setText('active A');
+          expect(await controller.send(), isTrue);
+          final idA = manager.queued.keys.last;
+          controller.setText('queued B');
+          expect(await controller.send(), isTrue);
+          final idB = manager.queued.keys.last;
+          controller.setText('stashed draft');
+          await tester.pump(kAcpComposerDraftSaveDelay);
+          expect(_savedText(settings), 'stashed draft');
+
+          expect(controller.beginEditingQueuedPrompt(idB), isTrue);
+          controller.setText('queued B edited');
+          manager.queued
+              .remove(idA)!
+              .completer
+              .completeError(const AcpPromptNotSentException());
+          await tester.pump();
+
+          // Even if the chat closes before exiting edit mode, A is flushed.
+          persistence.dispose();
+          await tester.pump();
+          expect(_savedText(settings), 'active A\n\nstashed draft');
         },
       );
     });

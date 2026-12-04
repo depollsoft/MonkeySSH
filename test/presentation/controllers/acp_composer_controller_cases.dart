@@ -11,6 +11,7 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/acp_writer_lease.dart';
+import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_attachment_service.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -2025,6 +2026,43 @@ void registerPresentationControllersAcpComposerControllerTests() {
         expect(controller.text, 'edited B\n\nstashed draft');
         expect(controller.attachments.map((a) => a.name), ['report.bin']);
         expect(controller.error?.message, contains('Another device'));
+      });
+
+      test('writer takeover preserves edits for an untracked queued prompt '
+          'from a reopened chat', () async {
+        final manager = QueuedAcpSessionManager();
+        const externalId = 'monkeyssh-user-reopened';
+        manager.queued[externalId] = (
+          content: const [AcpTextContent('from previous composer')],
+          completer: Completer<AcpPromptResult>(),
+        );
+        final controller = _controller(
+          manager,
+          session: _session(promptStatus: AcpPromptStatus.streaming),
+        )..setText('stashed draft');
+        addTearDown(controller.dispose);
+
+        expect(controller.beginEditingQueuedPrompt(externalId), isTrue);
+        controller.setText('edited after reopen');
+
+        // Another device takes input, removing the queued prompt from the
+        // session timeline.
+        manager.queued.remove(externalId);
+        controller.updateSession(
+          _session(status: AcpConnectionStatus.detached).copyWith(
+            attached: false,
+            transportState: const MonkeyMuxAcpTransportState(
+              bridgeId: 'bridge',
+              status: MonkeyMuxAcpTransportStatus.heldElsewhere,
+              lastDeliveredSequence: 0,
+            ),
+          ),
+        );
+
+        expect(controller.isEditingQueuedPrompt, isFalse);
+        expect(controller.text, 'edited after reopen\n\nstashed draft');
+        expect(controller.error?.message, contains('Another device'));
+        expect(controller.canRetryFailedPrompt, isFalse);
       });
     });
   });
