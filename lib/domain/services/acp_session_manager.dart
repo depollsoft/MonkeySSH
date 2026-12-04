@@ -56,6 +56,7 @@ import 'monetization_service.dart';
 import 'monkeymux_acp_bridge_service.dart';
 import 'monkeymux_installer_service.dart';
 import 'monkeymux_service.dart';
+import 'remote_file_service.dart';
 import 'serial_task_queue.dart';
 import 'ssh_service.dart';
 import 'telemetry_service.dart';
@@ -452,6 +453,7 @@ class AcpSessionManager {
     AcpPermissionPolicy? permissionPolicy,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
+    bool unarchiveFirst = false,
     ValueChanged<AcpSessionKey>? onSessionPublished,
   }) => _launchProviderSession(
     hostId: hostId,
@@ -469,6 +471,7 @@ class AcpSessionManager {
     replace: replace,
     existingSessionId: acpSessionId,
     workspace: workspace,
+    unarchiveFirst: unarchiveFirst,
     onSessionPublished: onSessionPublished,
   );
 
@@ -484,6 +487,7 @@ class AcpSessionManager {
     String? providerLabelOverride,
     String? existingSessionId,
     AcpSessionWorkspaceOptions? workspace,
+    bool unarchiveFirst = false,
     ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     if (_disposed) throw const AcpConnectionClosedException();
@@ -528,6 +532,7 @@ class AcpSessionManager {
       confirmInstall: confirmInstall,
       chooseAuthentication: chooseAuthentication,
       replace: replace,
+      unarchiveFirst: unarchiveFirst,
       onSessionPublished: onSessionPublished,
     );
   }
@@ -545,6 +550,7 @@ class AcpSessionManager {
     required AcpAuthenticationChooser? chooseAuthentication,
     required List<AcpSessionKey> replace,
     required ValueChanged<AcpSessionKey>? onSessionPublished,
+    bool unarchiveFirst = false,
   }) async {
     try {
       await _stopSessions(replace);
@@ -571,6 +577,7 @@ class AcpSessionManager {
                 confirmInstall: confirmInstall,
                 chooseAuthentication: chooseAuthentication,
                 replace: const <AcpSessionKey>[],
+                unarchiveFirst: unarchiveFirst,
                 onSessionPublished: onSessionPublished,
               ),
             ),
@@ -592,6 +599,7 @@ class AcpSessionManager {
             existingSessionId: existingSessionId,
             permissionPolicy: permissionPolicy,
             workspace: workspace,
+            unarchiveFirst: unarchiveFirst,
             onSessionPublished: onSessionPublished,
             reservation: _reserveSlot(),
           ),
@@ -1492,12 +1500,19 @@ class AcpSessionManager {
     );
   }
 
-  /// Dismisses the notice the user saw, even if another arrives during a tap.
+  /// Dismisses the notice the user saw, revealing the next queued notice if
+  /// any, without disturbing notices that arrived during the tap.
   void dismissNotice(AcpSessionKey key, AcpNoticeUpdate notice) {
     final controller = _controllerFor(key);
-    if (controller != null && identical(controller.state.notice, notice)) {
-      controller._update((s) => s.copyWith(clearNotice: true));
+    if (controller == null) return;
+    final current = controller.state.notices;
+    var index = current.indexWhere((item) => identical(item, notice));
+    if (index < 0) {
+      index = current.indexOf(notice);
     }
+    if (index < 0) return;
+    final remaining = List<AcpNoticeUpdate>.of(current)..removeAt(index);
+    controller._update((s) => s.copyWith(notices: remaining));
   }
 
   /// Returns a pending write body for explicit in-memory review only.
@@ -2088,6 +2103,225 @@ class AcpSessionManager {
     }).whenComplete(() => _releaseDispatch(held));
   }
 
+  /// Archives [key]'s active session on the remote agent (unstable
+  /// `session/archive`), closes the local live session cleanly, and removes it
+  /// from recent sessions.
+  ///
+  /// Throws [AcpUnsupportedCapabilityException] if the agent does not
+  /// advertise `sessionCapabilities.archive`. A remote `-32002` (session not
+  /// found) is logged and still cleans up local tracking.
+  Future<void> archiveSession(AcpSessionKey key) {
+    final held = _holdDispatch([key]);
+    return _runOnBridges<void>([key.bridge], () async {
+      final current = _currentKey(key);
+      final controller = _controllers[current.value];
+      final archiving = () async {
+        _forgetSessionFromPageCaches(
+          hostId: current.hostId,
+          providerId: current.providerId,
+          acpSessionId: current.acpSessionId,
+        );
+        await controller?.archiveRemoteSession();
+        await _stopAll([current]);
+        if (current.acpSessionId.isNotEmpty) {
+          await _removeRecentsForSessionId(
+            hostId: current.hostId,
+            providerId: current.providerId,
+            acpSessionId: current.acpSessionId,
+          );
+        } else {
+          await _recentSessions.remove(current);
+        }
+      }();
+      _trackBridgeWork(current.bridge, archiving);
+      return _Continue(archiving);
+    }).whenComplete(() => _releaseDispatch(held));
+  }
+
+  /// Archives a stored or active session [acpSessionId] through [key]'s live
+  /// agent connection (unstable `session/archive`).
+  ///
+  /// Returns `null` on success or a safe [AcpSessionError] (including for
+  /// `-32002` when the session is unknown/deleted/expired). Never throws.
+  Future<AcpSessionError?> archiveRemoteSession(
+    AcpSessionKey key,
+    String acpSessionId, {
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    final controller = _controllerFor(key);
+    if (controller == null) return _untrackedSessionError;
+    if (!(controller._knownInitialization?.agentCapabilities.session.archive ??
+        false)) {
+      return const AcpSessionError(
+        kind: AcpSessionErrorKind.unsupportedCapability,
+        message: 'This agent does not support archiving sessions.',
+      );
+    }
+    if (!controller.state.isLive || controller.attachment.isTerminated) {
+      return const AcpSessionError(
+        kind: AcpSessionErrorKind.transport,
+        message: 'The agent connection closed.',
+        retryable: true,
+      );
+    }
+    try {
+      await controller.attachment.client.archiveSession(
+        acpSessionId,
+        timeout: timeout,
+      );
+      _forgetSessionFromPageCaches(
+        hostId: key.hostId,
+        providerId: key.providerId,
+        acpSessionId: acpSessionId,
+      );
+      _diagnostics.info('acp.session', 'session_archived');
+      final matchingKeys = [
+        for (final candidate in _controllers.values)
+          if (candidate.state.key.hostId == key.hostId &&
+              candidate.state.key.providerId == key.providerId &&
+              candidate.state.key.acpSessionId == acpSessionId)
+            candidate.state.key,
+      ];
+      if (matchingKeys.isNotEmpty) {
+        await _stopSessions(matchingKeys);
+      }
+      await _removeRecentsForSessionId(
+        hostId: key.hostId,
+        providerId: key.providerId,
+        acpSessionId: acpSessionId,
+      );
+      return null;
+    } on AcpRemoteException catch (error) {
+      if (error.code == -32002) {
+        _diagnostics.info(
+          'acp.session',
+          'archive_not_found',
+          fields: {'errorCode': error.code},
+        );
+        return const AcpSessionError(
+          kind: AcpSessionErrorKind.protocol,
+          message: 'This session is no longer available.',
+        );
+      }
+      _diagnostics.warning(
+        'acp.session',
+        'archive_failed',
+        fields: {'errorType': error.runtimeType, 'errorCode': error.code},
+      );
+      return controller._mapClientError(error);
+    } on Object catch (error) {
+      _diagnostics.warning(
+        'acp.session',
+        'archive_failed',
+        fields: {'errorType': error.runtimeType},
+      );
+      return controller._mapClientError(error);
+    }
+  }
+
+  /// Restores an archived session [acpSessionId] to unarchived status through
+  /// [key]'s live agent connection (unstable `session/unarchive`).
+  ///
+  /// Never loads or resumes the session. Returns `null` on success or a safe
+  /// [AcpSessionError] (including for `-32002`). Never throws.
+  Future<AcpSessionError?> unarchiveRemoteSession(
+    AcpSessionKey key,
+    String acpSessionId, {
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    final controller = _controllerFor(key);
+    if (controller == null) return _untrackedSessionError;
+    if (!(controller._knownInitialization?.agentCapabilities.session.archive ??
+        false)) {
+      return const AcpSessionError(
+        kind: AcpSessionErrorKind.unsupportedCapability,
+        message: 'This agent does not support archiving sessions.',
+      );
+    }
+    if (!controller.state.isLive || controller.attachment.isTerminated) {
+      return const AcpSessionError(
+        kind: AcpSessionErrorKind.transport,
+        message: 'The agent connection closed.',
+        retryable: true,
+      );
+    }
+    try {
+      await controller.attachment.client.unarchiveSession(
+        acpSessionId,
+        timeout: timeout,
+      );
+      _forgetSessionFromPageCaches(
+        hostId: key.hostId,
+        providerId: key.providerId,
+        acpSessionId: acpSessionId,
+      );
+      _diagnostics.info('acp.session', 'session_unarchived');
+      return null;
+    } on AcpRemoteException catch (error) {
+      if (error.code == -32002) {
+        _diagnostics.info(
+          'acp.session',
+          'unarchive_not_found',
+          fields: {'errorCode': error.code},
+        );
+        return const AcpSessionError(
+          kind: AcpSessionErrorKind.protocol,
+          message: 'This session is no longer available.',
+        );
+      }
+      _diagnostics.warning(
+        'acp.session',
+        'unarchive_failed',
+        fields: {'errorType': error.runtimeType, 'errorCode': error.code},
+      );
+      return controller._mapClientError(error);
+    } on Object catch (error) {
+      _diagnostics.warning(
+        'acp.session',
+        'unarchive_failed',
+        fields: {'errorType': error.runtimeType},
+      );
+      return controller._mapClientError(error);
+    }
+  }
+
+  void _forgetSessionFromPageCaches({
+    required int hostId,
+    required String providerId,
+    required String acpSessionId,
+  }) {
+    if (acpSessionId.isEmpty) return;
+    for (final attachment in _attachments.values) {
+      if (attachment.bridgeKey.host.hostId == hostId &&
+          attachment.providerId == providerId) {
+        attachment.sessionPageCache.forgetSession(acpSessionId);
+      }
+    }
+  }
+
+  Future<void> _removeRecentsForSessionId({
+    required int hostId,
+    required String providerId,
+    required String acpSessionId,
+  }) async {
+    try {
+      final recents = await _recentSessions.list();
+      for (final ref in recents) {
+        if (ref.hostId == hostId &&
+            ref.providerId == providerId &&
+            ref.acpSessionId == acpSessionId) {
+          await _recentSessions.remove(ref.key);
+        }
+      }
+    } on Object catch (error) {
+      _diagnostics.warning(
+        'acp.manager',
+        'recent_remove_failed',
+        fields: {'errorType': error.runtimeType},
+      );
+    }
+  }
+
   /// Forks [key] into a new ACP session on the same bridge, when supported.
   ///
   /// Returns the new session's launch result. The original session is not
@@ -2197,12 +2431,25 @@ class AcpSessionManager {
     AcpSessionKey key, {
     required int max,
     String? cwd,
+    AcpSessionArchiveFilter? archived,
     Duration timeout = const Duration(seconds: 8),
   }) async {
     final controller = _controllerFor(key);
     if (controller == null || !controller.state.isLive) {
       throw StateError('Session is not attached.');
     }
+    final supportsArchive =
+        controller
+            .attachment
+            .initialization
+            ?.agentCapabilities
+            .session
+            .archive ??
+        false;
+    if (archived == AcpSessionArchiveFilter.only && !supportsArchive) {
+      return const <AcpSessionInfo>[];
+    }
+    final effectiveArchived = supportsArchive ? archived : null;
     final client = controller.attachment.client;
     final pageCache = controller.attachment.sessionPageCache;
     Future<List<AcpSessionInfo>> read(String? scope) async {
@@ -2214,8 +2461,12 @@ class AcpSessionManager {
         final result = await pageCache.fetchPage(
           cwd: scope,
           cursor: cursor,
-          fetchFromAgent: ({cwd, cursor}) =>
-              client.listSessions(cwd: cwd, cursor: cursor, timeout: timeout),
+          fetchFromAgent: ({cwd, cursor}) => client.listSessions(
+            cwd: cwd,
+            cursor: cursor,
+            archived: effectiveArchived,
+            timeout: timeout,
+          ),
         );
         for (final session in result.sessions) {
           if (seen.add(session.sessionId)) sessions.add(session);
@@ -2357,6 +2608,7 @@ class AcpSessionManager {
     String? cwd,
     List<String>? additionalDirectories,
     String? title,
+    bool unarchiveFirst = false,
   }) => _runOnBridges(
     [key.bridge],
     // The session may have been named while its setup was awaited.
@@ -2366,6 +2618,7 @@ class AcpSessionManager {
       cwd: cwd,
       additionalDirectories: additionalDirectories,
       title: title,
+      unarchiveFirst: unarchiveFirst,
     ),
   );
 
@@ -2375,6 +2628,7 @@ class AcpSessionManager {
     String? cwd,
     List<String>? additionalDirectories,
     String? title,
+    bool unarchiveFirst = false,
   }) async {
     final current = _controllers[key.value];
     if (current == null) {
@@ -2406,6 +2660,7 @@ class AcpSessionManager {
             cwd: cwd,
             additionalDirectories: additionalDirectories,
             title: title,
+            unarchiveFirst: unarchiveFirst,
           ),
         ),
       );
@@ -2433,6 +2688,7 @@ class AcpSessionManager {
             cwd: cwd,
             additionalDirectories: additionalDirectories,
             title: title,
+            unarchiveFirst: unarchiveFirst,
           ),
         ),
       );
@@ -2521,6 +2777,7 @@ class AcpSessionManager {
           workspace: workspace.value!,
           replacing: current,
           loadStoredSession: true,
+          unarchiveFirst: unarchiveFirst,
           selectionBaseline: selectionBaseline,
         );
       } finally {
@@ -2629,6 +2886,7 @@ class AcpSessionManager {
     required String? existingSessionId,
     required AcpPermissionPolicy permissionPolicy,
     required _ResolvedWorkspace workspace,
+    bool unarchiveFirst = false,
     AcpAuthenticationChooser? chooseAuthentication,
     ValueChanged<AcpSessionKey>? onSessionPublished,
     _SlotReservation? reservation,
@@ -2642,6 +2900,7 @@ class AcpSessionManager {
         existingSessionId: existingSessionId,
         permissionPolicy: permissionPolicy,
         workspace: workspace,
+        unarchiveFirst: unarchiveFirst,
         chooseAuthentication: chooseAuthentication,
         onSessionPublished: onSessionPublished,
         reservation: reservation,
@@ -2659,6 +2918,7 @@ class AcpSessionManager {
     required String? existingSessionId,
     required AcpPermissionPolicy permissionPolicy,
     required _ResolvedWorkspace workspace,
+    required bool unarchiveFirst,
     required AcpAuthenticationChooser? chooseAuthentication,
     required ValueChanged<AcpSessionKey>? onSessionPublished,
     required _SlotReservation? reservation,
@@ -2718,6 +2978,7 @@ class AcpSessionManager {
       bridgeStartedAt: startedAt,
       permissionPolicy: permissionPolicy,
       workspace: workspace,
+      unarchiveFirst: unarchiveFirst,
       onSessionPublished: onSessionPublished,
       reservation: reservation,
     );
@@ -2740,6 +3001,7 @@ class AcpSessionManager {
     bool takeOver = false,
     _SessionController? replacing,
     bool loadStoredSession = false,
+    bool unarchiveFirst = false,
     ValueChanged<AcpSessionKey>? onSessionPublished,
     _SlotReservation? reservation,
     ({String? value})? selectionBaseline,
@@ -2788,6 +3050,7 @@ class AcpSessionManager {
       // A stored session the running agent does not own yet needs the same
       // history load as one opened on a new bridge.
       freshBridge: startedBridge || loadStoredSession,
+      unarchiveBeforeEstablish: unarchiveFirst,
       detachedTurnPollInterval: _detachedTurnPollInterval,
       openedByUser: selectOnSuccess,
     ).._acquireLease(attachment);
@@ -2959,6 +3222,7 @@ class AcpSessionManager {
       // A custom agent starts again only with the command its definition
       // approves now, from a folder it allows, as a new launch would.
       final builtin = isAcpAppDefinedProviderId(launch.providerId);
+      final pendingUnarchive = controller.needsUnarchiveBeforeEstablish;
       _setupFailures
         ..remove(value)
         ..[value] = _FailedSetup(
@@ -2984,6 +3248,7 @@ class AcpSessionManager {
                         confirmInstall: null,
                         chooseAuthentication: chooseAuthentication,
                         replace: replace,
+                        unarchiveFirst: pendingUnarchive,
                         onSessionPublished: onSessionPublished,
                       )
                     : _launchProviderSession(
@@ -2995,6 +3260,7 @@ class AcpSessionManager {
                         chooseAuthentication: chooseAuthentication,
                         existingSessionId: existingSessionId,
                         workspace: workspace.options,
+                        unarchiveFirst: pendingUnarchive,
                         onSessionPublished: onSessionPublished,
                       )
               : ({
@@ -3384,10 +3650,43 @@ class AcpSessionManager {
   }
 
   /// Loads the saved instructions for the folder chosen in the launch sheet.
-  Future<String?> loadWorkspaceInstructions(int hostId, String cwd) async {
+  Future<String?> loadWorkspaceInstructions(int hostId, String cwd) async =>
+      (await loadWorkspaceInstructionsEntry(hostId, cwd))?.text;
+
+  /// Loads the saved instructions and mode for the folder chosen in the launch
+  /// sheet.
+  Future<AcpWorkspaceInstructions?> loadWorkspaceInstructionsEntry(
+    int hostId,
+    String cwd,
+  ) async {
     final folder = await _resolveWorkingDirectory(hostId, cwd);
     if (folder.value == null) throw const AcpWorkingDirectoryException();
-    return _workspaceInstructions?.read(hostId, folder.value!);
+    return _workspaceInstructions?.readEntry(hostId, folder.value!);
+  }
+
+  /// Reads the locally saved instructions entry for [hostId] and [cwd] without
+  /// contacting the remote host when [cwd] is already an absolute path.
+  ///
+  /// Returns `null` when [cwd] is not absolute, no entry is saved, or storage
+  /// cannot be read.
+  Future<AcpWorkspaceInstructions?> peekSavedWorkspaceInstructionsEntry(
+    int hostId,
+    String cwd,
+  ) async {
+    final store = _workspaceInstructions;
+    if (store == null) return null;
+    final knownAbsolute = normalizeSftpAbsolutePath(cwd);
+    if (knownAbsolute == null) return null;
+    final root = sftpPathRoot(knownAbsolute);
+    final resolved = remoteShellPathForSftpPath(
+      knownAbsolute,
+      windows: root != null && root != '/',
+    );
+    try {
+      return await store.readEntry(hostId, resolved);
+    } on Object {
+      return null;
+    }
   }
 
   /// Resolves requested workspace options into the concrete MCP server
@@ -3475,8 +3774,10 @@ class AcpSessionManager {
       if (directories.length >= kAcpMaxAdditionalDirectories) break;
     }
     String? instructions;
+    var systemPromptMode = AcpSystemPromptMode.append;
     try {
       final edited = options?.instructions;
+      final explicitMode = options?.systemPromptMode;
       if (edited != null) {
         if (edited.length > kAcpWorkspaceInstructionsMaxLength) {
           throw const FormatException(
@@ -3484,9 +3785,28 @@ class AcpSessionManager {
           );
         }
         instructions = edited.trim().isEmpty ? null : edited.trim();
-        await _workspaceInstructions?.write(hostId, cwd, instructions);
+        systemPromptMode = explicitMode ?? AcpSystemPromptMode.append;
+        await _workspaceInstructions?.write(
+          hostId,
+          cwd,
+          instructions,
+          mode: systemPromptMode,
+        );
       } else {
-        instructions = await _workspaceInstructions?.read(hostId, cwd);
+        final saved = await _workspaceInstructions?.readEntry(hostId, cwd);
+        instructions = saved?.text;
+        systemPromptMode =
+            explicitMode ?? saved?.mode ?? AcpSystemPromptMode.append;
+        if (explicitMode != null &&
+            saved != null &&
+            saved.mode != explicitMode) {
+          await _workspaceInstructions?.write(
+            hostId,
+            cwd,
+            saved.text,
+            mode: explicitMode,
+          );
+        }
       }
     } on Object {
       return (
@@ -3502,6 +3822,7 @@ class AcpSessionManager {
       error: null,
       value: _ResolvedWorkspace(
         instructions: instructions,
+        systemPromptMode: systemPromptMode,
         mcpServerIds: selectedIds,
         mcpServers: selectedServers,
         additionalDirectories: directories,
@@ -4393,6 +4714,7 @@ class _SessionController {
     required AcpPermissionPolicy permissionPolicy,
     required bool freshBridge,
     required Duration detachedTurnPollInterval,
+    bool unarchiveBeforeEstablish = false,
     this.openedByUser = true,
   }) : _manager = manager,
        _providerLabel = providerLabel,
@@ -4403,6 +4725,7 @@ class _SessionController {
        _diagnostics = diagnostics,
        _permissionPolicy = permissionPolicy,
        _freshBridge = freshBridge,
+       _unarchiveBeforeEstablish = unarchiveBeforeEstablish,
        _detachedTurnPollInterval = detachedTurnPollInterval;
 
   final AcpSessionManager _manager;
@@ -4436,6 +4759,11 @@ class _SessionController {
   bool get _autoApprovePermissions =>
       _permissionPolicy == AcpPermissionPolicy.yolo;
   bool _freshBridge;
+  bool _unarchiveBeforeEstablish;
+
+  /// Whether this controller still needs `session/unarchive` before
+  /// establishing its stored session.
+  bool get needsUnarchiveBeforeEstablish => _unarchiveBeforeEstablish;
   // A new controller has no local prompts, even after a complete bridge replay:
   // providers can omit prompt echoes and return only setup from session/resume.
   bool _needsInitialHistory = false;
@@ -4687,6 +5015,7 @@ class _SessionController {
         _supportsAntigravitySystemPromptAppend(capabilities);
     final setup = planAcpSessionWorkspaceSetup(
       instructions: useAntigravitySystemPrompt ? null : _workspace.instructions,
+      systemPromptMode: _workspace.systemPromptMode,
       mcpServers: _workspace.mcpServers,
       additionalDirectories: _workspace.additionalDirectories,
       capabilities: capabilities,
@@ -4838,10 +5167,12 @@ class _SessionController {
       _liveActivityAttachment = target;
       if (previous != null &&
           (_state.childStates.isNotEmpty ||
+              _state.childUsages.isNotEmpty ||
               _state.liveTools.isNotEmpty ||
               _state.promptSuggestions.isNotEmpty)) {
         _state = _state.copyWith(
           childStates: const {},
+          childUsages: const {},
           liveTools: const {},
           promptSuggestions: const <AcpPromptSuggestion>[],
         );
@@ -5452,6 +5783,7 @@ class _SessionController {
           cwd: _cwd,
           mcpServers: workspace.mcpServers,
           instructions: workspace.instructions,
+          systemPromptMode: workspace.systemPromptMode,
           additionalDirectories: workspace.additionalDirectories,
           initialConfigOptions: caps.session.options
               ? picks
@@ -5476,6 +5808,11 @@ class _SessionController {
           );
         }
         return id;
+      }
+      if (_unarchiveBeforeEstablish && caps.session.archive) {
+        await attachment.client.unarchiveSession(existingSessionId);
+        _unarchiveBeforeEstablish = false;
+        _diagnostics.info('acp.session', 'unarchive_before_resume');
       }
       // A newly opened view needs the provider's stored conversation. A live
       // bridge replays provider output, which can omit user prompts, and a
@@ -5507,6 +5844,7 @@ class _SessionController {
                 cwd: _cwd,
                 mcpServers: workspace.mcpServers,
                 instructions: workspace.instructions,
+                systemPromptMode: workspace.systemPromptMode,
                 additionalDirectories: workspace.additionalDirectories,
               );
               _applySetupResult(resumed);
@@ -5530,6 +5868,7 @@ class _SessionController {
           cwd: _cwd,
           mcpServers: workspace.mcpServers,
           instructions: workspace.instructions,
+          systemPromptMode: workspace.systemPromptMode,
           additionalDirectories: workspace.additionalDirectories,
         );
         _applySetupResult(result);
@@ -5686,6 +6025,7 @@ class _SessionController {
         cwd: _cwd,
         mcpServers: workspace.mcpServers,
         instructions: workspace.instructions,
+        systemPromptMode: workspace.systemPromptMode,
         additionalDirectories: workspace.additionalDirectories,
       );
       // The replay is most of what a load costs, and nothing reads the
@@ -6431,6 +6771,9 @@ class _SessionController {
           );
           unawaited(attachment.capabilityService?.cancelSessionRequests(child));
         }
+        final idleUsage = state == 'idle'
+            ? AcpTokenUsage.tryFromJson(reported?['usage'])
+            : null;
         final status = !fields.containsKey('state')
             ? previous?.status ?? 'unknown'
             : switch (state) {
@@ -6457,6 +6800,9 @@ class _SessionController {
                   (previous?.stopping ?? false) && _isChildWorking(status),
             ),
           },
+          childUsages: idleUsage == null
+              ? null
+              : {..._state.childUsages, child: idleUsage},
         );
       }
       if (!historical && fields.containsKey('cwd')) {
@@ -6956,7 +7302,12 @@ class _SessionController {
       var next = s.copyWith(lastActivityAt: _clock());
       if (update is AcpNoticeUpdate) {
         if (update.title.trim().isNotEmpty) {
-          next = next.copyWith(notice: update);
+          final updated = <AcpNoticeUpdate>[...next.notices, update];
+          next = next.copyWith(
+            notices: updated.length <= _maxNotices
+                ? updated
+                : updated.sublist(updated.length - _maxNotices),
+          );
         }
         return next;
       }
@@ -7008,11 +7359,24 @@ class _SessionController {
               ),
             );
           }
-        case AcpSessionInfoUpdate(:final hasTitle, :final title):
+        case AcpSessionInfoUpdate(
+          :final hasTitle,
+          :final title,
+          :final hasUpdatedAt,
+          :final updatedAt,
+        ):
+          var changed = false;
           if (hasTitle) {
             next = title == null
                 ? next.copyWith(clearTitle: true)
                 : next.copyWith(title: title);
+            changed = true;
+          }
+          if (hasUpdatedAt && updatedAt != null) {
+            next = next.copyWith(lastActivityAt: updatedAt);
+            changed = true;
+          }
+          if (changed) {
             _scheduleRecentPersistence();
           }
         // A replayed or reloaded list is stale: a loaded session starts with
@@ -7044,7 +7408,9 @@ class _SessionController {
           :final background,
         ):
           next = next.copyWith(
-            lastTurnUsage: usage ?? next.lastTurnUsage,
+            lastTurnUsage: usage,
+            clearLastTurnUsage:
+                state == AcpSessionExecutionState.idle && usage == null,
             v2BackgroundWork: background == null
                 ? next.v2BackgroundWork
                 : _bounded(background, _maxSessionListEntries),
@@ -7057,6 +7423,7 @@ class _SessionController {
     }, notifyManager: false);
   }
 
+  static const _maxNotices = 5;
   static const _maxPromptSuggestions = 8;
   static const _maxHistoryLoadLateWrites = 1024;
 
@@ -7645,7 +8012,8 @@ class _SessionController {
               timeline: endedTimeline,
               promptStatus: AcpPromptStatus.idle,
               lastStopReason: result.stopReason,
-              lastTurnUsage: result.usage ?? s.lastTurnUsage,
+              lastTurnUsage: result.usage,
+              clearLastTurnUsage: result.usage == null,
               lastActivityAt: _clock(),
             ),
           );
@@ -7975,6 +8343,35 @@ class _SessionController {
     }
   }
 
+  Future<void> archiveRemoteSession() async {
+    try {
+      await attachment.client.archiveSession(_key.acpSessionId);
+      _diagnostics.info('acp.session', 'session_archived');
+    } on AcpRemoteException catch (error) {
+      if (error.code == -32002) {
+        _diagnostics.info(
+          'acp.session',
+          'archive_not_found',
+          fields: {'errorCode': error.code},
+        );
+        return;
+      }
+      _diagnostics.warning(
+        'acp.session',
+        'archive_failed',
+        fields: {'errorType': error.runtimeType, 'errorCode': error.code},
+      );
+      rethrow;
+    } on Object catch (error) {
+      _diagnostics.warning(
+        'acp.session',
+        'archive_failed',
+        fields: {'errorType': error.runtimeType},
+      );
+      rethrow;
+    }
+  }
+
   Future<AcpSessionLaunchResult> fork({String? cursorId}) async {
     // The fork runs outside the lifecycle queue: a session selected while it
     // ran stays selected.
@@ -7985,6 +8382,8 @@ class _SessionController {
         sessionId: _key.acpSessionId,
         cwd: _cwd,
         cursorId: cursorId,
+        instructions: workspace.instructions,
+        systemPromptMode: workspace.systemPromptMode,
         mcpServers: workspace.mcpServers,
         additionalDirectories: workspace.additionalDirectories,
       );
@@ -8986,6 +9385,7 @@ class _LaunchException implements Exception {
 final class _ResolvedWorkspace {
   const _ResolvedWorkspace({
     this.instructions,
+    this.systemPromptMode = AcpSystemPromptMode.append,
     this.mcpServerIds = const <String>[],
     this.mcpServers = const <AcpMcpServerConfig>[],
     this.additionalDirectories = const <String>[],
@@ -8994,6 +9394,7 @@ final class _ResolvedWorkspace {
 
   /// Selected server ids to persist, or `null` when defaults are unresolved.
   final String? instructions;
+  final AcpSystemPromptMode systemPromptMode;
   final List<String>? mcpServerIds;
   final List<AcpMcpServerConfig> mcpServers;
   final List<String> additionalDirectories;
@@ -9002,6 +9403,7 @@ final class _ResolvedWorkspace {
   final Map<String, Object> initialConfigOptions;
 
   AcpSessionWorkspaceOptions get options => AcpSessionWorkspaceOptions(
+    systemPromptMode: systemPromptMode,
     mcpServerIds: mcpServerIds,
     additionalDirectories: additionalDirectories,
   );

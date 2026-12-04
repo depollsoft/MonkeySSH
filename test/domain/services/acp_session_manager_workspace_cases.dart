@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/acp_mcp_server.dart';
+import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
@@ -63,6 +64,7 @@ class _Connector extends FakeAcpBridgeConnector {
   _Connector({
     bool http = false,
     bool systemPrompt = false,
+    bool systemPromptOverride = false,
     bool announceDuringSetup = false,
     void Function(FakeAcpTransport, Object)? onLoad,
     bool additionalDirectories = true,
@@ -115,7 +117,14 @@ class _Connector extends FakeAcpBridgeConnector {
              'loadSession': true,
              'mcpCapabilities': <String, Object?>{'http': http, 'sse': false},
              'sessionCapabilities': <String, Object?>{
-               if (systemPrompt) 'systemPrompt': <String, Object?>{},
+               if (systemPrompt || systemPromptOverride)
+                 'systemPrompt': systemPromptOverride
+                     ? <String, Object?>{
+                         'mode': <String, Object?>{
+                           'override': <String, Object?>{},
+                         },
+                       }
+                     : <String, Object?>{},
                'resume': <String, Object?>{},
                'fork': <String, Object?>{},
                if (additionalDirectories)
@@ -825,5 +834,182 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       );
       expect(agent.responses[extraRead]!.containsKey('error'), isTrue);
     });
+
+    test('persists systemPrompt override mode, forks with instructions, and '
+        'downgrades safely when override is unsupported', () async {
+      // Legacy plain-string write still decodes as append mode.
+      await instructions.write(1, '/legacy', 'Legacy text.');
+      expect(
+        await instructions.readEntry(1, '/legacy'),
+        const AcpWorkspaceInstructions(text: 'Legacy text.'),
+      );
+
+      final overrideConnector = _Connector(systemPromptOverride: true);
+      final manager = build(overrideConnector);
+      final key = await start(
+        manager,
+        workspace: AcpSessionWorkspaceOptions(
+          instructions: 'Replace default.',
+          systemPromptMode: AcpSystemPromptMode.override,
+        ),
+      );
+      expect(
+        await manager.loadWorkspaceInstructionsEntry(1, '/repo'),
+        const AcpWorkspaceInstructions(
+          text: 'Replace default.',
+          mode: AcpSystemPromptMode.override,
+        ),
+      );
+      expect(
+        overrideConnector.transports[key.bridgeId]!
+            .paramsFor('session/new')
+            .single['systemPrompt'],
+        {
+          'mode': 'override',
+          'content': [
+            {'type': 'text', 'text': 'Replace default.'},
+          ],
+        },
+      );
+
+      // Forking preserves workspace instructions and override mode.
+      final forkResult = await manager.forkSession(key);
+      expect(forkResult, isA<AcpSessionLaunchStarted>());
+      expect(
+        overrideConnector.transports[key.bridgeId]!
+            .paramsFor('session/fork')
+            .single['systemPrompt'],
+        {
+          'mode': 'override',
+          'content': [
+            {'type': 'text', 'text': 'Replace default.'},
+          ],
+        },
+      );
+
+      // An append-only agent downgrades saved override instructions safely
+      // instead of sending mode: 'override'.
+      final appendOnlyConnector = _Connector(systemPrompt: true);
+      final appendManager = build(appendOnlyConnector);
+      final appendKey = await start(appendManager);
+      expect(
+        appendOnlyConnector.transports[appendKey.bridgeId]!
+            .paramsFor('session/new')
+            .single['systemPrompt'],
+        {
+          'mode': 'append',
+          'content': [
+            {'type': 'text', 'text': 'Replace default.'},
+          ],
+        },
+      );
+      expect(
+        appendManager.state.byKeyValue(appendKey.value)!.warning?.message,
+        contains('appended instead'),
+      );
+    });
+
+    test(
+      'applies explicit systemPromptMode choice to saved instructions even '
+      'when instructions text is untouched and peeks saved mode locally',
+      () async {
+        await instructions.write(1, '/repo', 'Saved instructions.');
+        final connector = _Connector(systemPromptOverride: true);
+        final manager = build(connector);
+
+        expect(
+          await manager.peekSavedWorkspaceInstructionsEntry(1, '/repo'),
+          const AcpWorkspaceInstructions(text: 'Saved instructions.'),
+        );
+        expect(
+          await manager.peekSavedWorkspaceInstructionsEntry(1, '~'),
+          isNull,
+        );
+
+        // Explicit Replace with untouched text applies override to saved text
+        // and persists the updated mode.
+        final key = await start(
+          manager,
+          workspace: AcpSessionWorkspaceOptions(
+            systemPromptMode: AcpSystemPromptMode.override,
+          ),
+        );
+        expect(
+          connector.transports[key.bridgeId]!
+              .paramsFor('session/new')
+              .single['systemPrompt'],
+          {
+            'mode': 'override',
+            'content': [
+              {'type': 'text', 'text': 'Saved instructions.'},
+            ],
+          },
+        );
+        expect(
+          await manager.peekSavedWorkspaceInstructionsEntry(1, '/repo'),
+          const AcpWorkspaceInstructions(
+            text: 'Saved instructions.',
+            mode: AcpSystemPromptMode.override,
+          ),
+        );
+
+        // Omitting systemPromptMode inherits the saved override mode.
+        final inheritedKey = await start(
+          manager,
+          workspace: AcpSessionWorkspaceOptions(),
+        );
+        expect(
+          connector.transports[inheritedKey.bridgeId]!
+              .paramsFor('session/new')
+              .single['systemPrompt'],
+          {
+            'mode': 'override',
+            'content': [
+              {'type': 'text', 'text': 'Saved instructions.'},
+            ],
+          },
+        );
+      },
+    );
+
+    test(
+      'queues concurrent notices, reveals next on dismiss, and caps at 5',
+      () async {
+        final connector = _Connector();
+        final manager = build(connector);
+        final key = await start(manager);
+        final transport = connector.transports[key.bridgeId]!;
+        AcpSessionState state() => manager.state.byKeyValue(key.value)!;
+
+        for (var i = 1; i <= 6; i++) {
+          transport.notify('session/update', {
+            'sessionId': key.acpSessionId,
+            'update': {
+              'sessionUpdate': 'notice',
+              'severity': 'info',
+              'title': 'Notice $i',
+            },
+          });
+        }
+        await _pump();
+        expect(state().notices.map((n) => n.title), [
+          'Notice 2',
+          'Notice 3',
+          'Notice 4',
+          'Notice 5',
+          'Notice 6',
+        ]);
+        expect(state().notice?.title, 'Notice 2');
+
+        final first = state().notice!;
+        manager.dismissNotice(key, first);
+        expect(state().notice?.title, 'Notice 3');
+        expect(state().notices, hasLength(4));
+
+        // Dismissing an already-dismissed notice is a no-op.
+        manager.dismissNotice(key, first);
+        expect(state().notice?.title, 'Notice 3');
+      },
+    );
   });
 }

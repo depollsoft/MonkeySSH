@@ -1,9 +1,13 @@
+import 'package:collection/collection.dart';
+import 'package:flutter/foundation.dart';
+
 import 'acp_json.dart';
 import 'acp_updates.dart' show AcpAvailableCommand;
 import 'agent_catalog.dart';
 import 'agent_version.dart';
 
 /// Information identifying an ACP implementation.
+@immutable
 final class AcpImplementation implements AcpExtensible {
   /// Creates implementation information.
   const AcpImplementation({
@@ -46,6 +50,25 @@ final class AcpImplementation implements AcpExtensible {
     if (meta.isNotEmpty) '_meta': meta,
     ...extensions,
   };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpImplementation &&
+          name == other.name &&
+          title == other.title &&
+          version == other.version &&
+          const DeepCollectionEquality().equals(meta, other.meta) &&
+          const DeepCollectionEquality().equals(extensions, other.extensions);
+
+  @override
+  int get hashCode => Object.hash(
+    name,
+    title,
+    version,
+    const DeepCollectionEquality().hash(meta),
+    const DeepCollectionEquality().hash(extensions),
+  );
 }
 
 /// File-system methods offered by an ACP client.
@@ -249,16 +272,54 @@ final class AcpPromptCapabilities implements AcpExtensible {
   final AcpJsonMap extensions;
 }
 
+/// Filter controlling whether `session/list` includes archived sessions
+/// (unstable `sessionCapabilities.archive`).
+enum AcpSessionArchiveFilter {
+  /// Return only unarchived sessions (default when omitted).
+  exclude('exclude'),
+
+  /// Return both archived and unarchived sessions.
+  include('include'),
+
+  /// Return only archived sessions.
+  only('only');
+
+  const AcpSessionArchiveFilter(this.wireValue);
+
+  /// Wire string sent in `session/list` params.
+  final String wireValue;
+}
+
+/// How `systemPrompt` instructions are applied to an agent's system prompt.
+enum AcpSystemPromptMode {
+  /// Appends instructions after the agent's default system prompt.
+  append('append'),
+
+  /// Replaces the agent's default system prompt (requires
+  /// `sessionCapabilities.systemPrompt.mode.override`).
+  override('override');
+
+  const AcpSystemPromptMode(this.wireValue);
+
+  /// Wire string sent in `systemPrompt.mode`.
+  final String wireValue;
+
+  /// Parses a wire value, defaulting unrecognized values to [append].
+  static AcpSystemPromptMode fromWire(String? value) =>
+      value == 'override' ? override : append;
+}
+
 /// Optional session lifecycle operations advertised by an ACP agent.
 final class AcpSessionCapabilities implements AcpExtensible {
   /// Creates session capabilities.
   const AcpSessionCapabilities({
     this.list = false,
     this.delete = false,
+    this.archive = false,
     this.additionalDirectories = false,
     this.systemPrompt = false,
+    this.systemPromptOverride = false,
     this.fork = false,
-    this.archive = false,
     this.resume = false,
     this.close = false,
     this.title = false,
@@ -269,73 +330,71 @@ final class AcpSessionCapabilities implements AcpExtensible {
   });
 
   /// Parses v1 session capabilities using capability-object presence semantics.
-  factory AcpSessionCapabilities.fromJson(AcpJsonMap json) =>
-      AcpSessionCapabilities(
-        systemPrompt: json['systemPrompt'] is Map,
-        list: _supportsCapability(json, 'list'),
-        delete: _supportsCapability(json, 'delete'),
-        additionalDirectories: _supportsCapability(
-          json,
-          'additionalDirectories',
-        ),
-        fork: _supportsCapability(json, 'fork'),
-        archive: _supportsCapability(json, 'archive'),
-        resume: _supportsCapability(json, 'resume'),
-        close: _supportsCapability(json, 'close'),
-        title: _supportsCapability(json, 'title'),
-        options: _supportsCapability(json, 'options'),
-        status: _supportsCapability(json, 'status'),
-        meta: AcpJson.meta(json),
-        extensions: AcpJson.extensions(json, const [
-          'list',
-          'delete',
-          'additionalDirectories',
-          'systemPrompt',
-          'fork',
-          'archive',
-          'resume',
-          'close',
-          'title',
-          'options',
-          'status',
-        ]),
-      );
+  factory AcpSessionCapabilities.fromJson(
+    AcpJsonMap json,
+  ) => AcpSessionCapabilities(
+    systemPrompt: json['systemPrompt'] is Map,
+    systemPromptOverride: _supportsSystemPromptOverride(json['systemPrompt']),
+    list: _supportsCapability(json, 'list'),
+    delete: _supportsCapability(json, 'delete'),
+    archive: json['archive'] is Map,
+    additionalDirectories: _supportsCapability(json, 'additionalDirectories'),
+    fork: _supportsCapability(json, 'fork'),
+    resume: _supportsCapability(json, 'resume'),
+    close: _supportsCapability(json, 'close'),
+    title: _supportsCapability(json, 'title'),
+    options: _supportsCapability(json, 'options'),
+    status: _supportsCapability(json, 'status'),
+    meta: AcpJson.meta(json),
+    extensions: AcpJson.extensions(json, const [
+      'list',
+      'delete',
+      'archive',
+      'additionalDirectories',
+      'systemPrompt',
+      'fork',
+      'resume',
+      'close',
+      'title',
+      'options',
+      'status',
+    ]),
+  );
 
   /// Parses v2 `capabilities.session`. Presence of the session capability
   /// object guarantees baseline `list`, `resume`, and `close`.
-  factory AcpSessionCapabilities.fromV2Json(AcpJsonMap json) =>
-      AcpSessionCapabilities(
-        list: true,
-        resume: true,
-        close: true,
-        delete: _supportsCapability(json, 'delete'),
-        additionalDirectories: _supportsCapability(
-          json,
-          'additionalDirectories',
-        ),
-        systemPrompt: json['systemPrompt'] is Map,
-        fork: _supportsCapability(json, 'fork'),
-        archive: _supportsCapability(json, 'archive'),
-        title: _supportsCapability(json, 'title'),
-        options: _supportsCapability(json, 'options'),
-        status: _supportsCapability(json, 'status'),
-        meta: AcpJson.meta(json),
-        extensions: AcpJson.extensions(json, const [
-          'prompt',
-          'mcp',
-          'list',
-          'delete',
-          'additionalDirectories',
-          'systemPrompt',
-          'fork',
-          'archive',
-          'resume',
-          'close',
-          'title',
-          'options',
-          'status',
-        ]),
-      );
+  factory AcpSessionCapabilities.fromV2Json(
+    AcpJsonMap json,
+  ) => AcpSessionCapabilities(
+    list: true,
+    resume: true,
+    close: true,
+    delete: _supportsCapability(json, 'delete'),
+    additionalDirectories: _supportsCapability(json, 'additionalDirectories'),
+    systemPrompt: json['systemPrompt'] is Map,
+    systemPromptOverride: _supportsSystemPromptOverride(json['systemPrompt']),
+    fork: _supportsCapability(json, 'fork'),
+    archive: json['archive'] is Map,
+    title: _supportsCapability(json, 'title'),
+    options: _supportsCapability(json, 'options'),
+    status: _supportsCapability(json, 'status'),
+    meta: AcpJson.meta(json),
+    extensions: AcpJson.extensions(json, const [
+      'prompt',
+      'mcp',
+      'list',
+      'delete',
+      'additionalDirectories',
+      'systemPrompt',
+      'fork',
+      'archive',
+      'resume',
+      'close',
+      'title',
+      'options',
+      'status',
+    ]),
+  );
 
   /// Whether `session/list` is supported.
   final bool list;
@@ -343,17 +402,21 @@ final class AcpSessionCapabilities implements AcpExtensible {
   /// Whether `session/delete` is supported.
   final bool delete;
 
+  /// Whether unstable `session/archive`, `session/unarchive`, and the
+  /// `session/list` `archived` filter are supported.
+  final bool archive;
+
   /// Whether the agent accepts appended system instructions.
   final bool systemPrompt;
+
+  /// Whether the agent supports `systemPrompt.mode = "override"`.
+  final bool systemPromptOverride;
 
   /// Whether additional workspace directories are supported.
   final bool additionalDirectories;
 
   /// Whether the unstable `session/fork` operation is supported.
   final bool fork;
-
-  /// Whether the unstable `session/archive` operation is supported (ACP v2).
-  final bool archive;
 
   /// Whether `session/resume` is supported.
   final bool resume;
@@ -375,6 +438,29 @@ final class AcpSessionCapabilities implements AcpExtensible {
 
   @override
   final AcpJsonMap extensions;
+
+  /// Encodes these session capabilities.
+  AcpJsonMap toJson() => <String, Object?>{
+    if (list) 'list': const <String, Object?>{},
+    if (delete) 'delete': const <String, Object?>{},
+    if (archive) 'archive': const <String, Object?>{},
+    if (additionalDirectories)
+      'additionalDirectories': const <String, Object?>{},
+    if (systemPrompt || systemPromptOverride)
+      'systemPrompt': systemPromptOverride
+          ? const <String, Object?>{
+              'mode': <String, Object?>{'override': <String, Object?>{}},
+            }
+          : const <String, Object?>{},
+    if (fork) 'fork': const <String, Object?>{},
+    if (resume) 'resume': const <String, Object?>{},
+    if (close) 'close': const <String, Object?>{},
+    if (title) 'title': const <String, Object?>{},
+    if (options) 'options': const <String, Object?>{},
+    if (status) 'status': const <String, Object?>{},
+    if (meta.isNotEmpty) '_meta': meta,
+    ...extensions,
+  };
 }
 
 /// MCP transport capabilities advertised by an ACP agent.
@@ -882,6 +968,7 @@ final class AcpInitializeResult implements AcpExtensible {
 }
 
 /// Summary of a resumable ACP session.
+@immutable
 final class AcpSessionInfo implements AcpExtensible {
   /// Creates session information.
   const AcpSessionInfo({
@@ -890,6 +977,7 @@ final class AcpSessionInfo implements AcpExtensible {
     this.additionalDirectories = const <String>[],
     this.title,
     this.updatedAt,
+    this.archived,
     this.meta = const <String, Object?>{},
     this.extensions = const <String, Object?>{},
   });
@@ -910,6 +998,7 @@ final class AcpSessionInfo implements AcpExtensible {
     updatedAt: _timestampValue(
       json['updatedAt'] ?? json['updated_at'] ?? json['updated'],
     ),
+    archived: AcpJson.boolean(json, 'archived'),
     meta: AcpJson.meta(json),
     extensions: AcpJson.extensions(json, const [
       'sessionId',
@@ -923,6 +1012,7 @@ final class AcpSessionInfo implements AcpExtensible {
       'updatedAt',
       'updated_at',
       'updated',
+      'archived',
     ]),
   );
 
@@ -941,11 +1031,80 @@ final class AcpSessionInfo implements AcpExtensible {
   /// ISO-8601 update timestamp or a legacy epoch-millisecond value.
   final Object? updatedAt;
 
+  /// Whether this session is archived, or `null` when not reported by the
+  /// agent (unstable `sessionCapabilities.archive`).
+  final bool? archived;
+
   @override
   final AcpJsonMap meta;
 
   @override
   final AcpJsonMap extensions;
+
+  /// Encodes this session summary.
+  AcpJsonMap toJson() => <String, Object?>{
+    'sessionId': sessionId,
+    'cwd': cwd,
+    if (additionalDirectories.isNotEmpty)
+      'additionalDirectories': additionalDirectories,
+    if (title != null) 'title': title,
+    if (updatedAt != null) 'updatedAt': updatedAt,
+    if (archived != null) 'archived': archived,
+    if (meta.isNotEmpty) '_meta': meta,
+    ...extensions,
+  };
+
+  /// Returns a copy with selected fields replaced.
+  AcpSessionInfo copyWith({
+    String? sessionId,
+    String? cwd,
+    List<String>? additionalDirectories,
+    String? title,
+    bool clearTitle = false,
+    Object? updatedAt,
+    bool clearUpdatedAt = false,
+    bool? archived,
+    bool clearArchived = false,
+    AcpJsonMap? meta,
+    AcpJsonMap? extensions,
+  }) => AcpSessionInfo(
+    sessionId: sessionId ?? this.sessionId,
+    cwd: cwd ?? this.cwd,
+    additionalDirectories: additionalDirectories ?? this.additionalDirectories,
+    title: clearTitle ? null : (title ?? this.title),
+    updatedAt: clearUpdatedAt ? null : (updatedAt ?? this.updatedAt),
+    archived: clearArchived ? null : (archived ?? this.archived),
+    meta: meta ?? this.meta,
+    extensions: extensions ?? this.extensions,
+  );
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpSessionInfo &&
+          sessionId == other.sessionId &&
+          cwd == other.cwd &&
+          const ListEquality<String>().equals(
+            additionalDirectories,
+            other.additionalDirectories,
+          ) &&
+          title == other.title &&
+          updatedAt == other.updatedAt &&
+          archived == other.archived &&
+          const DeepCollectionEquality().equals(meta, other.meta) &&
+          const DeepCollectionEquality().equals(extensions, other.extensions);
+
+  @override
+  int get hashCode => Object.hash(
+    sessionId,
+    cwd,
+    const ListEquality<String>().hash(additionalDirectories),
+    title,
+    updatedAt,
+    archived,
+    const DeepCollectionEquality().hash(meta),
+    const DeepCollectionEquality().hash(extensions),
+  );
 }
 
 /// A session mode offered by an ACP agent.
@@ -1873,9 +2032,11 @@ extension type const AcpStopReason(String value) {
   static const pending = AcpStopReason('pending');
 }
 
-/// Token consumption summary reported on prompt completion or `state_update`.
+/// Token usage reported for a completed prompt turn, `state_update`, or
+/// subagent idle state.
+@immutable
 final class AcpTokenUsage implements AcpExtensible {
-  /// Creates a token usage summary.
+  /// Creates token usage counts.
   const AcpTokenUsage({
     required this.totalTokens,
     required this.inputTokens,
@@ -1887,7 +2048,7 @@ final class AcpTokenUsage implements AcpExtensible {
     this.extensions = const <String, Object?>{},
   });
 
-  /// Parses token usage.
+  /// Parses token usage, defaulting missing required counts to `0`.
   factory AcpTokenUsage.fromJson(AcpJsonMap json) => AcpTokenUsage(
     totalTokens: AcpJson.integer(json, 'totalTokens') ?? 0,
     inputTokens: AcpJson.integer(json, 'inputTokens') ?? 0,
@@ -1906,16 +2067,44 @@ final class AcpTokenUsage implements AcpExtensible {
     ]),
   );
 
-  /// Total tokens consumed for the turn.
+  /// Parses token usage, returning `null` when any required non-negative count
+  /// (`totalTokens`, `inputTokens`, `outputTokens`) is missing or malformed.
+  static AcpTokenUsage? tryFromJson(Object? raw) {
+    final json = AcpJson.object(raw);
+    if (json == null) return null;
+    final total = _nonNegativeInt(json, 'totalTokens');
+    final input = _nonNegativeInt(json, 'inputTokens');
+    final output = _nonNegativeInt(json, 'outputTokens');
+    if (total == null || input == null || output == null) return null;
+    return AcpTokenUsage(
+      totalTokens: total,
+      inputTokens: input,
+      outputTokens: output,
+      thoughtTokens: _nonNegativeInt(json, 'thoughtTokens'),
+      cachedReadTokens: _nonNegativeInt(json, 'cachedReadTokens'),
+      cachedWriteTokens: _nonNegativeInt(json, 'cachedWriteTokens'),
+      meta: AcpJson.meta(json),
+      extensions: AcpJson.extensions(json, const [
+        'totalTokens',
+        'inputTokens',
+        'outputTokens',
+        'thoughtTokens',
+        'cachedReadTokens',
+        'cachedWriteTokens',
+      ]),
+    );
+  }
+
+  /// Total tokens consumed in the turn.
   final int totalTokens;
 
-  /// Input prompt tokens consumed.
+  /// Input prompt tokens.
   final int inputTokens;
 
-  /// Output completion tokens consumed.
+  /// Output completion tokens.
   final int outputTokens;
 
-  /// Optional reasoning/thought tokens consumed.
+  /// Optional reasoning/thought tokens.
   final int? thoughtTokens;
 
   /// Optional tokens read from prompt cache.
@@ -1929,6 +2118,43 @@ final class AcpTokenUsage implements AcpExtensible {
 
   @override
   final AcpJsonMap extensions;
+
+  /// Encodes this token usage summary.
+  AcpJsonMap toJson() => <String, Object?>{
+    'totalTokens': totalTokens,
+    'inputTokens': inputTokens,
+    'outputTokens': outputTokens,
+    if (thoughtTokens != null) 'thoughtTokens': thoughtTokens,
+    if (cachedReadTokens != null) 'cachedReadTokens': cachedReadTokens,
+    if (cachedWriteTokens != null) 'cachedWriteTokens': cachedWriteTokens,
+    if (meta.isNotEmpty) '_meta': meta,
+    ...extensions,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpTokenUsage &&
+          totalTokens == other.totalTokens &&
+          inputTokens == other.inputTokens &&
+          outputTokens == other.outputTokens &&
+          thoughtTokens == other.thoughtTokens &&
+          cachedReadTokens == other.cachedReadTokens &&
+          cachedWriteTokens == other.cachedWriteTokens &&
+          const DeepCollectionEquality().equals(meta, other.meta) &&
+          const DeepCollectionEquality().equals(extensions, other.extensions);
+
+  @override
+  int get hashCode => Object.hash(
+    totalTokens,
+    inputTokens,
+    outputTokens,
+    thoughtTokens,
+    cachedReadTokens,
+    cachedWriteTokens,
+    const DeepCollectionEquality().hash(meta),
+    const DeepCollectionEquality().hash(extensions),
+  );
 }
 
 /// Result of a prompt turn (blocking in v1, async insertion ack in v2).
@@ -1951,7 +2177,6 @@ final class AcpPromptResult implements AcpExtensible {
   /// answers synchronously with a `stopReason`, [isAsyncAck] is `false` so the
   /// turn completes immediately.
   factory AcpPromptResult.fromJson(AcpJsonMap json, {bool isV2 = false}) {
-    final rawUsage = AcpJson.objectField(json, 'usage');
     final rawStopReason = AcpJson.string(json, 'stopReason');
     final hasStopReason = rawStopReason != null && rawStopReason.isNotEmpty;
     final isAsyncAck = isV2 && !hasStopReason;
@@ -1963,7 +2188,7 @@ final class AcpPromptResult implements AcpExtensible {
       ),
       isAsyncAck: isAsyncAck,
       messageId: AcpJson.identifier(json, 'messageId'),
-      usage: rawUsage == null ? null : AcpTokenUsage.fromJson(rawUsage),
+      usage: AcpTokenUsage.tryFromJson(json['usage']),
       meta: AcpJson.meta(json),
       extensions: AcpJson.extensions(json, const [
         'stopReason',
@@ -1984,7 +2209,7 @@ final class AcpPromptResult implements AcpExtensible {
   /// Inserted user message identifier returned by ACP v2 `session/prompt`.
   final String? messageId;
 
-  /// Optional token usage summary reported with the prompt result.
+  /// Optional per-turn token usage summary reported with the prompt result.
   final AcpTokenUsage? usage;
 
   @override
@@ -1996,6 +2221,17 @@ final class AcpPromptResult implements AcpExtensible {
 
 bool _supportsCapability(AcpJsonMap json, String key) =>
     json.containsKey(key) && json[key] != null && json[key] != false;
+
+bool _supportsSystemPromptOverride(Object? value) {
+  if (value is! Map) return false;
+  final mode = value['mode'];
+  return mode is Map && mode['override'] is Map;
+}
+
+int? _nonNegativeInt(AcpJsonMap json, String key) {
+  final value = AcpJson.integer(json, key);
+  return value != null && value >= 0 ? value : null;
+}
 
 Object? _timestampValue(Object? value) =>
     value is String || value is int ? value : null;

@@ -270,6 +270,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   _lastResolvedLaunch;
   late final Future<List<AcpRecentSessionRef>> _recents;
   late final AcpSessionWorkspaceController _workspace;
+  (int, String)? _lastSyncedModeTarget;
+  int _savedModeSyncGeneration = 0;
+  bool _lastSupportsSystemPromptOverride = false;
 
   /// Settings each agent would start a new session with, read at most once
   /// per host and provider while the sheet is open.
@@ -356,6 +359,40 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     });
   }
 
+  String get _instructionsTargetCwd {
+    final selected =
+        _selectedAgentSession?.cwd ??
+        _selectedRecent?.cwd ??
+        (_providerStartsInHome ? '~' : _cwd.text.trim());
+    return selected.isEmpty ? '~' : selected;
+  }
+
+  void _syncSavedSystemPromptMode({
+    required bool supportsSystemPromptOverride,
+  }) {
+    final hostId = _hostId;
+    if (!supportsSystemPromptOverride || hostId == null || _startsInWorktree) {
+      _lastSyncedModeTarget = null;
+      _savedModeSyncGeneration++;
+      return;
+    }
+    final target = (hostId, _instructionsTargetCwd);
+    if (_lastSyncedModeTarget == target) return;
+    _lastSyncedModeTarget = target;
+    final generation = ++_savedModeSyncGeneration;
+    final revision = _workspace.instructionsRevision;
+    unawaited(() async {
+      final saved = await ref
+          .read(acpSessionManagerProvider)
+          .peekSavedWorkspaceInstructionsEntry(target.$1, target.$2);
+      if (!mounted || generation != _savedModeSyncGeneration) return;
+      _workspace.applySavedSystemPromptMode(
+        saved?.mode,
+        expectedRevision: revision,
+      );
+    }());
+  }
+
   /// The workspace for a new session, with the settings picked here.
   AcpSessionWorkspaceOptions _newSessionWorkspace(
     int hostId,
@@ -368,6 +405,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     if (picks.isEmpty) return options;
     return AcpSessionWorkspaceOptions(
       instructions: options.instructions,
+      systemPromptMode: options.systemPromptMode,
       mcpServerIds: options.mcpServerIds,
       additionalDirectories: options.additionalDirectories,
       initialConfigOptions: picks,
@@ -591,6 +629,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     _workspace
       ..clearRecent()
       ..resetInstructions();
+    _lastSyncedModeTarget = null;
     final host = hosts.where((candidate) => candidate.id == hostId).firstOrNull;
     if (host == null) {
       setState(() => _loadingDefaults = false);
@@ -818,6 +857,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         // Re-send the roots the agent reported for this session alongside
         // the ones chosen here.
         workspace: _withListedDirectories(_workspace.options, agentSession),
+        unarchiveFirst: agentSession.archived ?? false,
         onSessionPublished: onSessionPublished,
       );
     }
@@ -874,6 +914,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     AcpSessionInfo session,
   ) => AcpSessionWorkspaceOptions(
     instructions: options.instructions,
+    systemPromptMode: options.systemPromptMode,
     mcpServerIds: options.mcpServerIds,
     additionalDirectories: <String>{
       ...options.additionalDirectories,
@@ -1136,6 +1177,26 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         ?.whereType<AcpCustomProviderDefinition>()
         .firstWhereOrNull((provider) => provider.id == _providerId);
     final sessionOptions = _selectedSessionOptions();
+    final supportsSystemPromptOverride =
+        _hostId != null &&
+        _providerId != null &&
+        ref.watch(
+          acpSessionManagerStateProvider.select((stateAsync) {
+            final sessions = stateAsync.asData?.value.sessions;
+            if (sessions == null) return false;
+            return sessions.any(
+              (session) =>
+                  session.key.hostId == _hostId &&
+                  session.key.providerId == _providerId &&
+                  session.isLive &&
+                  session.capabilities.session.systemPromptOverride,
+            );
+          }),
+        );
+    _lastSupportsSystemPromptOverride = supportsSystemPromptOverride;
+    _syncSavedSystemPromptMode(
+      supportsSystemPromptOverride: supportsSystemPromptOverride,
+    );
 
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
     return PopScope(
@@ -1278,22 +1339,17 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                     _buildPresetOptions(context, disabled: controlsDisabled),
                     AcpSessionWorkspaceSection(
                       controller: _workspace,
-                      loadInstructions: _hostId == null || _startsInWorktree
+                      supportsSystemPromptOverride:
+                          supportsSystemPromptOverride,
+                      loadInstructionsEntry:
+                          _hostId == null || _startsInWorktree
                           ? null
-                          : () {
-                              final selected =
-                                  _selectedAgentSession?.cwd ??
-                                  _selectedRecent?.cwd ??
-                                  (_providerStartsInHome
-                                      ? '~'
-                                      : _cwd.text.trim());
-                              return ref
-                                  .read(acpSessionManagerProvider)
-                                  .loadWorkspaceInstructions(
-                                    _hostId!,
-                                    selected.isEmpty ? '~' : selected,
-                                  );
-                            },
+                          : () => ref
+                                .read(acpSessionManagerProvider)
+                                .loadWorkspaceInstructionsEntry(
+                                  _hostId!,
+                                  _instructionsTargetCwd,
+                                ),
                       enabled: !controlsDisabled,
                     ),
                     if (sessionOptions != null)
@@ -1320,6 +1376,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                             if (session != null) _selectedRecent = null;
                           });
                           _workspace.resetInstructions();
+                          _lastSyncedModeTarget = null;
                           if (session != null) _workspace.clearRecent();
                         },
                         loadSessions: () =>
@@ -1434,6 +1491,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
           onChanged: (_) {
             _cwdEdited = true;
             _workspace.resetInstructions();
+            _lastSyncedModeTarget = null;
+            _syncSavedSystemPromptMode(
+              supportsSystemPromptOverride: _lastSupportsSystemPromptOverride,
+            );
           },
           decoration: const InputDecoration(hintText: '~'),
         ),
@@ -1503,6 +1564,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                 : (value) {
                     setState(() => _useWorktree = value);
                     _workspace.resetInstructions();
+                    _lastSyncedModeTarget = null;
                   },
           ),
         if (prompt.isNotEmpty)
@@ -1580,6 +1642,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                         _workspace
                           ..clearRecent()
                           ..resetInstructions();
+                        _lastSyncedModeTarget = null;
                       },
               ),
           ],
@@ -1682,6 +1745,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                 } else {
                   _workspace.applyRecent(recent.workspace);
                 }
+                _lastSyncedModeTarget = null;
               },
               child: Column(
                 children: [

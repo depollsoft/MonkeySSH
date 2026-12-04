@@ -249,5 +249,106 @@ void registerAcpConfigOptionControlsTests() {
       expect(calls, isEmpty);
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets(
+      'orders and labels standard v1 categories and formats unknown categories',
+      (tester) async {
+        await _pump(
+          tester,
+          AcpConfigOptionControls(
+            options: const [
+              AcpBooleanConfigOption(
+                id: 'perm',
+                name: 'Auto-approve',
+                category: 'permission',
+                currentValue: false,
+              ),
+              AcpSelectConfigOption(
+                id: 'mode',
+                name: 'Session mode',
+                category: 'mode',
+                currentValue: 'code',
+                options: [AcpConfigValue(value: 'code', name: 'Code')],
+              ),
+              AcpSelectConfigOption(
+                id: 'thinking',
+                name: 'Thinking level',
+                category: 'thought_level',
+                currentValue: 'high',
+                options: [AcpConfigValue(value: 'high', name: 'High')],
+              ),
+              AcpBooleanConfigOption(
+                id: 'fast',
+                name: 'Fast mode',
+                category: 'speed',
+                currentValue: true,
+              ),
+              AcpSelectConfigOption(
+                id: 'ctx',
+                name: 'Context window',
+                category: 'model_config',
+                currentValue: '200k',
+                options: [AcpConfigValue(value: '200k', name: '200k')],
+              ),
+              AcpSelectConfigOption(
+                id: 'model',
+                name: 'Primary model',
+                category: 'model',
+                currentValue: 'opus',
+                options: [AcpConfigValue(value: 'opus', name: 'Opus')],
+              ),
+              AcpBooleanConfigOption(
+                id: 'custom',
+                name: 'Verbose trace',
+                category: '_custom_trace',
+                currentValue: false,
+              ),
+              AcpBooleanConfigOption(
+                id: 'blank',
+                name: 'Uncategorized',
+                category: '   ',
+                currentValue: false,
+              ),
+            ],
+            onSetConfigOption: (_, _) async {},
+          ),
+          size: const Size(400, 1400),
+        );
+
+        final orderedHeadings = [
+          'Model',
+          'Model settings',
+          'Speed',
+          'Thinking',
+          'Mode',
+          'Permissions',
+          'Custom trace',
+          'Other',
+        ];
+        for (final heading in orderedHeadings) {
+          expect(
+            find.text(heading),
+            findsOneWidget,
+            reason: 'expected heading "$heading"',
+          );
+        }
+        expect(find.text('Thought_level'), findsNothing);
+        expect(find.text('Model_config'), findsNothing);
+        expect(find.text('_custom_trace'), findsNothing);
+
+        final tops = [
+          for (final heading in orderedHeadings)
+            tester.getTopLeft(find.text(heading)).dy,
+        ];
+        for (var i = 1; i < tops.length; i++) {
+          expect(
+            tops[i],
+            greaterThan(tops[i - 1]),
+            reason:
+                '${orderedHeadings[i]} should appear below ${orderedHeadings[i - 1]}',
+          );
+        }
+      },
+    );
   });
 }

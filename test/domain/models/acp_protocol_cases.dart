@@ -5,6 +5,7 @@ import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_mcp_server.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
+import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 
 class _UnreadableMap extends MapBase<String, Object?> {
@@ -765,6 +766,7 @@ void registerAcpProtocolTests() {
       expect(v2.agentCapabilities.session.delete, isTrue);
       expect(v2.agentCapabilities.session.additionalDirectories, isTrue);
       expect(v2.agentCapabilities.session.systemPrompt, isTrue);
+      expect(v2.agentCapabilities.session.systemPromptOverride, isTrue);
       expect(v2.agentCapabilities.session.fork, isTrue);
       expect(v2.agentCapabilities.session.archive, isTrue);
       expect(v2.agentCapabilities.session.status, isTrue);
@@ -1008,6 +1010,258 @@ void registerAcpProtocolTests() {
       expect(validate('javascript:alert(1)'), isNull);
       expect(validate(''), isNull);
       expect(validate(null), isNull);
+    });
+
+    test('parses archive and systemPrompt override session capabilities', () {
+      final full = AcpSessionCapabilities.fromJson({
+        'list': <String, Object?>{},
+        'archive': <String, Object?>{},
+        'systemPrompt': {
+          'mode': {'override': <String, Object?>{}},
+        },
+        'futureCap': true,
+      });
+      expect(full.list, isTrue);
+      expect(full.archive, isTrue);
+      expect(full.systemPrompt, isTrue);
+      expect(full.systemPromptOverride, isTrue);
+      expect(full.extensions, {'futureCap': true});
+      expect(full.toJson(), {
+        'list': <String, Object?>{},
+        'archive': <String, Object?>{},
+        'systemPrompt': {
+          'mode': {'override': <String, Object?>{}},
+        },
+        'futureCap': true,
+      });
+
+      final appendOnly = AcpSessionCapabilities.fromJson({
+        'archive': true, // Must be a Map capability object, not a bare bool.
+        'systemPrompt': <String, Object?>{},
+      });
+      expect(appendOnly.archive, isFalse);
+      expect(appendOnly.systemPrompt, isTrue);
+      expect(appendOnly.systemPromptOverride, isFalse);
+      expect(appendOnly.toJson(), {'systemPrompt': <String, Object?>{}});
+
+      expect(AcpSessionArchiveFilter.exclude.wireValue, 'exclude');
+      expect(AcpSessionArchiveFilter.include.wireValue, 'include');
+      expect(AcpSessionArchiveFilter.only.wireValue, 'only');
+      expect(AcpSystemPromptMode.append.wireValue, 'append');
+      expect(AcpSystemPromptMode.override.wireValue, 'override');
+      expect(
+        AcpSystemPromptMode.fromWire('override'),
+        AcpSystemPromptMode.override,
+      );
+      expect(AcpSystemPromptMode.fromWire('other'), AcpSystemPromptMode.append);
+      expect(AcpSystemPromptMode.fromWire(null), AcpSystemPromptMode.append);
+    });
+
+    test('parses AcpSessionInfo.archived with toJson, copyWith, equality', () {
+      final parsed = AcpSessionInfo.fromJson(const {
+        'sessionId': 's1',
+        'cwd': '/repo',
+        'title': 'Fix bug',
+        'updatedAt': '2026-11-01T10:00:00Z',
+        'archived': true,
+        'extra': 42,
+      });
+      expect(parsed.archived, isTrue);
+      expect(parsed.extensions, {'extra': 42});
+      expect(parsed.toJson(), {
+        'sessionId': 's1',
+        'cwd': '/repo',
+        'title': 'Fix bug',
+        'updatedAt': '2026-11-01T10:00:00Z',
+        'archived': true,
+        'extra': 42,
+      });
+
+      final unarchived = parsed.copyWith(archived: false);
+      expect(unarchived.archived, isFalse);
+      expect(unarchived, isNot(equals(parsed)));
+      final cleared = parsed.copyWith(clearArchived: true);
+      expect(cleared.archived, isNull);
+      expect(cleared.toJson().containsKey('archived'), isFalse);
+
+      final clone = AcpSessionInfo.fromJson(parsed.toJson());
+      expect(clone, equals(parsed));
+      expect(clone.hashCode, equals(parsed.hashCode));
+    });
+
+    test('parses typed AcpInitializeResult.agentInfo without duplicating in '
+        'extensions', () {
+      final result = AcpInitializeResult.fromJson({
+        'protocolVersion': 1,
+        'agentInfo': {
+          'name': '@agentclientprotocol/codex-acp',
+          'title': 'Codex',
+          'version': '2.5.0',
+        },
+        '_meta': {
+          'steering': {'supported': true},
+        },
+      });
+      expect(
+        result.agentInfo,
+        const AcpImplementation(
+          name: '@agentclientprotocol/codex-acp',
+          title: 'Codex',
+          version: '2.5.0',
+        ),
+      );
+      expect(result.extensions.containsKey('agentInfo'), isFalse);
+      expect(result.supportsSteering, isTrue);
+    });
+
+    test('parses AcpTokenUsage and AcpPromptResult.usage defensively', () {
+      final prompt = AcpPromptResult.fromJson({
+        'stopReason': 'end_turn',
+        'usage': {
+          'totalTokens': 53000,
+          'inputTokens': 35000,
+          'outputTokens': 12000,
+          'thoughtTokens': 5000,
+          'cachedReadTokens': 4000,
+          'cachedWriteTokens': 1000,
+          '_meta': {'provider': 'test'},
+          'customMetric': 7,
+        },
+        'extraField': 'kept',
+      });
+      expect(prompt.stopReason, AcpStopReason.endTurn);
+      expect(prompt.extensions, {'extraField': 'kept'});
+      expect(
+        prompt.usage,
+        const AcpTokenUsage(
+          totalTokens: 53000,
+          inputTokens: 35000,
+          outputTokens: 12000,
+          thoughtTokens: 5000,
+          cachedReadTokens: 4000,
+          cachedWriteTokens: 1000,
+          meta: {'provider': 'test'},
+          extensions: {'customMetric': 7},
+        ),
+      );
+      expect(AcpTokenUsage.tryFromJson(prompt.usage!.toJson()), prompt.usage);
+
+      // Missing required fields or negative values fail softly to null.
+      expect(
+        AcpTokenUsage.tryFromJson({'totalTokens': 10, 'inputTokens': 5}),
+        isNull,
+      );
+      expect(
+        AcpTokenUsage.tryFromJson({
+          'totalTokens': -1,
+          'inputTokens': 0,
+          'outputTokens': 0,
+        }),
+        isNull,
+      );
+      expect(AcpTokenUsage.tryFromJson('invalid'), isNull);
+      // Negative optional counts are ignored without failing the valid usage.
+      final partial = AcpTokenUsage.tryFromJson({
+        'totalTokens': 10,
+        'inputTokens': 6,
+        'outputTokens': 4,
+        'thoughtTokens': -5,
+      });
+      expect(partial, isNotNull);
+      expect(partial!.thoughtTokens, isNull);
+    });
+
+    test(
+      'parses AcpSessionInfoUpdate.updatedAt and AcpNoticeUpdate extensions',
+      () {
+        final withTime = AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'session_info_update',
+          'title': 'Updated',
+          'updatedAt': '2026-11-05T12:30:00.000Z',
+          'extra': 1,
+        }) as AcpSessionInfoUpdate;
+        expect(withTime.hasTitle, isTrue);
+        expect(withTime.title, 'Updated');
+        expect(withTime.hasUpdatedAt, isTrue);
+        expect(withTime.updatedAt, DateTime.utc(2026, 11, 5, 12, 30));
+        expect(withTime.extensions, {'extra': 1});
+
+        final cleared = AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'session_info_update',
+          'updatedAt': null,
+        }) as AcpSessionInfoUpdate;
+        expect(cleared.hasTitle, isFalse);
+        expect(cleared.hasUpdatedAt, isTrue);
+        expect(cleared.updatedAt, isNull);
+
+        final omitted = AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'session_info_update',
+        }) as AcpSessionInfoUpdate;
+        expect(omitted.hasUpdatedAt, isFalse);
+        expect(omitted.updatedAt, isNull);
+
+        final notice = AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'notice',
+          'title': 'Rate limit',
+          'severity': 'warning',
+          'description': 'Slow down',
+          'retryAfterSeconds': 30,
+        }) as AcpNoticeUpdate;
+        expect(notice.title, 'Rate limit');
+        expect(notice.severity, 'warning');
+        expect(notice.description, 'Slow down');
+        expect(notice.extensions, {'retryAfterSeconds': 30});
+      },
+    );
+
+    test('planAcpSessionWorkspaceSetup gates systemPrompt override mode', () {
+      const appendOnlyCaps = AcpAgentCapabilities(
+        session: AcpSessionCapabilities(systemPrompt: true),
+      );
+      const overrideCaps = AcpAgentCapabilities(
+        session: AcpSessionCapabilities(
+          systemPrompt: true,
+          systemPromptOverride: true,
+        ),
+      );
+      const noPromptCaps = AcpAgentCapabilities();
+
+      final downgraded = planAcpSessionWorkspaceSetup(
+        mcpServers: const [],
+        additionalDirectories: const [],
+        capabilities: appendOnlyCaps,
+        instructions: 'Be concise.',
+        systemPromptMode: AcpSystemPromptMode.override,
+      );
+      expect(downgraded.instructions, 'Be concise.');
+      expect(downgraded.systemPromptMode, AcpSystemPromptMode.append);
+      expect(downgraded.instructionsUnsupported, isFalse);
+      expect(downgraded.instructionsOverrideUnsupported, isTrue);
+      expect(downgraded.notice, contains('appended instead'));
+
+      final overridden = planAcpSessionWorkspaceSetup(
+        mcpServers: const [],
+        additionalDirectories: const [],
+        capabilities: overrideCaps,
+        instructions: 'Be concise.',
+        systemPromptMode: AcpSystemPromptMode.override,
+      );
+      expect(overridden.instructions, 'Be concise.');
+      expect(overridden.systemPromptMode, AcpSystemPromptMode.override);
+      expect(overridden.instructionsOverrideUnsupported, isFalse);
+      expect(overridden.notice, isNull);
+
+      final unsupported = planAcpSessionWorkspaceSetup(
+        mcpServers: const [],
+        additionalDirectories: const [],
+        capabilities: noPromptCaps,
+        instructions: 'Be concise.',
+        systemPromptMode: AcpSystemPromptMode.override,
+      );
+      expect(unsupported.instructions, isNull);
+      expect(unsupported.systemPromptMode, AcpSystemPromptMode.append);
+      expect(unsupported.instructionsUnsupported, isTrue);
+      expect(unsupported.instructionsOverrideUnsupported, isFalse);
     });
   });
 }
