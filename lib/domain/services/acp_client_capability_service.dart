@@ -646,6 +646,7 @@ final class AcpClientCapabilityService {
     cursors: true,
     terminalAuth: true,
     meta: const <String, Object?>{
+      'steering': <String, Object?>{'supported': true},
       'subagent-transcript': true,
       'terminal-auth': true,
       'terminal_output': true,

@@ -419,6 +419,23 @@ func (t *anyItems) missed(backend *anyBackend) []anyNumbered {
 	return missed
 }
 
+// advanceSeen returns the furthest frame cursor backend can safely move to
+// from deliveredTo (the frame count when its handoff note was built), walking
+// past only items belonging to backend so a late item from another agent is
+// never skipped.
+func (t *anyItems) advanceSeen(backend *anyBackend, deliveredTo int) int {
+	cursor := max(backend.seen, deliveredTo)
+	for _, item := range t.items {
+		if item.frame < cursor {
+			continue
+		}
+		if item.via != backend && item.body(anyToolOutputBytes) != "" {
+			return item.frame
+		}
+	}
+	return max(cursor, t.frames)
+}
+
 // wroteSince reports whether backend added to the conversation after the
 // session held frames updates.
 func (t *anyItems) wroteSince(backend *anyBackend, frames int) bool {

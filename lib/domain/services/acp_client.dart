@@ -164,6 +164,7 @@ final class AcpClient {
   /// The capabilities [initialize] announces when given none.
   static const defaultCapabilities = AcpClientCapabilities(
     meta: <String, Object?>{
+      'steering': <String, Object?>{'supported': true},
       'subagent-transcript': true,
       'terminal_output': true,
       kMcpUiExtensionId: <String, Object?>{

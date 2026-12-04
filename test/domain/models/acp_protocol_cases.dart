@@ -22,32 +22,75 @@ class _UnreadableMap extends MapBase<String, Object?> {
 
 void registerAcpProtocolTests() {
   group('acp_protocol', () {
-    test(
-      'steering requires an adapter that honors host-owned idle fallback',
-      () {
-        bool supports(String name, String? version, {bool advertised = true}) =>
-            AcpInitializeResult.fromJson({
-              'protocolVersion': 1,
-              'agentInfo': {
-                'name': '@agentclientprotocol/$name',
-                'version': version,
-              },
-              '_meta': {
-                'steering': {'supported': advertised},
-              },
-            }).supportsSteering;
-        expect(supports('codex-acp', '2.3.9'), isFalse);
-        expect(supports('codex-acp', '2.4.0-rc.1'), isFalse);
-        expect(supports('codex-acp', '2.4.0'), isTrue);
-        expect(supports('codex-acp', '2.12.1'), isTrue);
-        expect(supports('claude-agent-acp', '0.63.9'), isFalse);
-        expect(supports('claude-agent-acp', '0.64.0'), isTrue);
-        expect(supports('codex-acp', null), isFalse);
-        expect(supports('codex-acp', 'unknown'), isFalse);
-        expect(supports('custom', '9.0.0'), isFalse);
-        expect(supports('codex-acp', '2.4.0', advertised: false), isFalse);
-      },
-    );
+    test('steering rejects legacy Codex and Claude versions but allows other advertising adapters', () {
+      bool supports(
+        String? name,
+        String? version, {
+        Object? steering = const {'supported': true},
+        bool inCapabilities = false,
+      }) => AcpInitializeResult.fromJson({
+        'protocolVersion': 1,
+        if (name != null) 'agentInfo': {'name': name, 'version': version},
+        if (inCapabilities)
+          'agentCapabilities': {
+            '_meta': {'steering': steering},
+          }
+        else if (steering != null)
+          '_meta': {'steering': steering},
+      }).supportsSteering;
+
+      // Legacy Codex and Claude adapters can start an untracked turn on idle.
+      expect(supports('@agentclientprotocol/codex-acp', '2.3.9'), isFalse);
+      expect(supports('@agentclientprotocol/codex-acp', '2.4.0-rc.1'), isFalse);
+      expect(supports('@agentclientprotocol/codex-acp', '2.4.0'), isTrue);
+      expect(supports('@agentclientprotocol/codex-acp', '2.12.1'), isTrue);
+      expect(
+        supports('@agentclientprotocol/claude-agent-acp', '0.63.9'),
+        isFalse,
+      );
+      expect(
+        supports('@agentclientprotocol/claude-agent-acp', '0.64.0-rc.1'),
+        isFalse,
+      );
+      expect(
+        supports('@agentclientprotocol/claude-agent-acp', '0.64.0'),
+        isTrue,
+      );
+      expect(supports('@agentclientprotocol/codex-acp', null), isFalse);
+      expect(supports('@agentclientprotocol/codex-acp', 'unknown'), isFalse);
+
+      // Other adapters advertising steering are allowed.
+      expect(supports('OpenCode', '2.4.4'), isTrue);
+      expect(
+        supports(
+          '@bex-co/muse-code-acp',
+          '0.11.0',
+          steering: const {
+            'supported': true,
+            'idle': 'reject',
+            'targeting': 'active-at-admission',
+          },
+        ),
+        isTrue,
+      );
+      expect(supports('monkeymux-any-agent', '0.1.0'), isTrue);
+      expect(supports('custom', '1.0.0'), isTrue);
+      expect(supports(null, null), isTrue);
+      expect(supports('OpenCode', '2.4.4', steering: true), isTrue);
+      expect(supports('OpenCode', '2.4.4', inCapabilities: true), isTrue);
+
+      // Unadvertised or disabled steering stays off.
+      expect(
+        supports(
+          '@agentclientprotocol/codex-acp',
+          '2.4.0',
+          steering: const {'supported': false},
+        ),
+        isFalse,
+      );
+      expect(supports('OpenCode', '2.4.4', steering: null), isFalse);
+      expect(supports('OpenCode', '2.4.4', steering: false), isFalse);
+    });
 
     test('parses capabilities and preserves unknown extensions', () {
       final result = AcpInitializeResult.fromJson({

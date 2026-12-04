@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -25,6 +26,24 @@ type anyTestAgent struct {
 	signedOut bool
 	// caps is the body of the agent's capabilities.
 	caps string
+	// initExtra is appended inside the agent's initialize result object.
+	initExtra string
+	// holdPrompt pauses prompt responses until closed, when non-nil.
+	holdPrompt chan struct{}
+	// promptStarted receives a signal when a prompt arrives, when non-nil.
+	promptStarted chan struct{}
+	// steerOutcome overrides the default "injected" steering outcome.
+	steerOutcome string
+	// steerReceived receives a signal when _session/steering arrives, when non-nil.
+	steerReceived chan struct{}
+	// holdSteer pauses _session/steering responses until closed, when non-nil.
+	holdSteer chan struct{}
+	// exitOnSteer closes the backend stdout immediately after receiving a steer.
+	exitOnSteer bool
+	// steerAfterReply is sent as an agent_message_chunk immediately after the steer reply.
+	steerAfterReply string
+	// blockInputAfterPrompt pauses reading from the agent's stdin pipe after a prompt arrives.
+	blockInputAfterPrompt chan struct{}
 	// commands are the agent's own commands, instead of one named after it.
 	commands []string
 	// history is what the agent replays when it loads a session: updates
@@ -39,9 +58,11 @@ type anyTestAgent struct {
 
 	mu sync.Mutex
 	// refuse makes the agent refuse that many prompts.
-	refuse  int
-	starts  int
-	prompts []string
+	refuse   int
+	starts   int
+	prompts  []string
+	steers   []string
+	steerRaw []string
 	// opened lists the sessions the agent was asked for: the method and,
 	// for a stored one, its id.
 	opened []string
@@ -125,7 +146,7 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 			}
 			switch message.Method {
 			case "initialize":
-				write(`{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{%s}}}`, message.ID, a.caps)
+				write(`{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{%s}%s}}`, message.ID, a.caps, a.initExtra)
 			case "session/new":
 				a.mu.Lock()
 				a.opened = append(a.opened, "new")
@@ -166,6 +187,9 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 				if refused {
 					a.refuse--
 				}
+				promptStarted := a.promptStarted
+				holdPrompt := a.holdPrompt
+				blockInput := a.blockInputAfterPrompt
 				a.mu.Unlock()
 				id, session := message.ID, session
 				if refused {
@@ -173,6 +197,15 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 					continue
 				}
 				go func() {
+					if promptStarted != nil {
+						select {
+						case promptStarted <- struct{}{}:
+						default:
+						}
+					}
+					if holdPrompt != nil {
+						<-holdPrompt
+					}
 					if a.ask {
 						write(`{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":%q,"options":[]}}`, session)
 						answer += " after " + <-replies
@@ -183,6 +216,44 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 					}
 					update(session, fmt.Sprintf(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%q}}`, answer))
 					write(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`, id)
+				}()
+				if blockInput != nil {
+					<-blockInput
+				}
+			case "_session/steering":
+				var texts []string
+				for _, block := range message.Params.Prompt {
+					texts = append(texts, block.Text)
+				}
+				a.mu.Lock()
+				a.steers = append(a.steers, strings.Join(texts, "\n<block>\n"))
+				a.steerRaw = append(a.steerRaw, strings.TrimSpace(string(line)))
+				outcome := cmp.Or(a.steerOutcome, "injected")
+				afterReply := a.steerAfterReply
+				exitOnSteer := a.exitOnSteer
+				steerReceived := a.steerReceived
+				holdSteer := a.holdSteer
+				a.mu.Unlock()
+				if steerReceived != nil {
+					select {
+					case steerReceived <- struct{}{}:
+					default:
+					}
+				}
+				if exitOnSteer {
+					return
+				}
+				id, session := message.ID, session
+				go func() {
+					if holdSteer != nil {
+						<-holdSteer
+					}
+					writeMu.Lock()
+					_, _ = fmt.Fprintf(outWrite, `{"jsonrpc":"2.0","id":%s,"result":{"outcome":%q}}`+"\n", id, outcome)
+					if afterReply != "" {
+						_, _ = fmt.Fprintf(outWrite, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":%q,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%q}}}}`+"\n", session, afterReply)
+					}
+					writeMu.Unlock()
 				}()
 			case "":
 				replies <- string(message.Result)
@@ -957,4 +1028,576 @@ func TestAnyAgentAdoptReplaysSessionTitle(t *testing.T) {
 	anyTestContains(t, strings.Join(updates, "\n"),
 		`"sessionUpdate":"session_info_update"`,
 		`"title":"Adopted Conversation Title"`)
+}
+
+func TestAnyBackendSupportsSteering(t *testing.T) {
+	cases := []struct {
+		name    string
+		meta    string
+		capMeta string
+		agent   string
+		version string
+		want    bool
+	}{
+		{"codex legacy", `{"steering":{"supported":true}}`, "", "@agentclientprotocol/codex-acp", "2.3.9", false},
+		{"codex prerelease cutoff", `{"steering":{"supported":true}}`, "", "@agentclientprotocol/codex-acp", "2.4.0-rc.1", false},
+		{"codex missing version", `{"steering":{"supported":true}}`, "", "@agentclientprotocol/codex-acp", "", false},
+		{"codex supported", `{"steering":{"supported":true}}`, "", "@agentclientprotocol/codex-acp", "2.4.0", true},
+		{"codex newer prerelease", `{"steering":{"supported":true}}`, "", "@agentclientprotocol/codex-acp", "2.14.0-rc.1", true},
+		{"claude legacy", `{"steering":{"supported":true}}`, "", "@agentclientprotocol/claude-agent-acp", "0.63.9", false},
+		{"claude supported", `{"steering":{"supported":true}}`, "", "@agentclientprotocol/claude-agent-acp", "0.64.0", true},
+		{"opencode", `{"steering":{"supported":true}}`, "", "OpenCode", "2.4.4", true},
+		{"muse code", `{"steering":{"supported":true,"idle":"reject"}}`, "", "@bex-co/muse-code-acp", "0.11.0", true},
+		{"cap meta steering", "", `{"steering":{"supported":true}}`, "OpenCode", "2.4.4", true},
+		{"bool steering", `{"steering":true}`, "", "custom", "1.0.0", true},
+		{"disabled", `{"steering":{"supported":false}}`, "", "OpenCode", "2.4.4", false},
+		{"absent", `{}`, "", "Copilot", "1.0.121", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := anyBackendSupportsSteering(json.RawMessage(tc.meta), json.RawMessage(tc.capMeta), tc.agent, tc.version)
+			if got != tc.want {
+				t.Fatalf("anyBackendSupportsSteering(%q, %q) = %v, want %v", tc.agent, tc.version, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAnyAgentInitializeAdvertisesSteering(t *testing.T) {
+	dir := t.TempDir()
+	store, err := newAnyStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inRead, inWrite := io.Pipe()
+	outRead, outWrite := io.Pipe()
+	router := newAnyAgentRouter(outWrite, store, func(handoffAgent, string) (*anyBackendProcess, error) {
+		return nil, errors.New("unused")
+	})
+	done := make(chan struct{})
+	go func() {
+		router.serve(inRead)
+		_ = outWrite.Close()
+		close(done)
+	}()
+	t.Cleanup(func() {
+		_ = inWrite.Close()
+		<-done
+	})
+	_, _ = fmt.Fprintln(inWrite, `{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":1}}`)
+	line, err := bufio.NewReader(outRead).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	anyTestContains(t, line, `"monkeymux-any-agent"`, `"steering":{"supported":true}`)
+}
+
+func TestAnyAgentSteeringTargetsActiveTurnAndRecordsHistory(t *testing.T) {
+	dir := t.TempDir()
+	hold := make(chan struct{})
+	started := make(chan struct{}, 1)
+	alpha := &anyTestAgent{
+		id:            "alpha",
+		setup:         anyTestAlphaSetup,
+		initExtra:     `,"agentInfo":{"name":"OpenCode","version":"2.4.4"},"_meta":{"steering":{"supported":true}}`,
+		holdPrompt:    hold,
+		promptStarted: started,
+	}
+	beta := &anyTestAgent{id: "beta", setup: anyTestBetaSetup}
+	rig := newAnyTestRig(t, dir, alpha, beta)
+	created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+	var createdResult struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+		t.Fatal(err)
+	}
+	sessionID := createdResult.SessionID
+
+	// Steering while idle returns promptRequired without calling the backend.
+	idleResp, _ := rig.request("_session/steering", fmt.Sprintf(
+		`{"sessionId":%q,"prompt":[{"type":"text","text":"too early"}]}`, sessionID))
+	anyTestContains(t, string(idleResp.Result), `"outcome":"promptRequired"`, `"reason":"noRunningTurn"`)
+
+	// Start a turn on alpha and hold it open.
+	rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"start work"}]}}`, sessionID)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("alpha did not receive prompt")
+	}
+
+	// Switch the model picker to beta while alpha's turn is still running.
+	rig.send(`{"jsonrpc":"2.0","id":"sw","method":"session/set_config_option","params":{"sessionId":%q,"configId":%q,"value":"beta/b1"}}`, sessionID, anyAgentModelOption)
+	rig.answer("sw")
+
+	// Steer mid-turn with text and an image alpha cannot read.
+	rig.send(`{"jsonrpc":"2.0","id":"st1","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"focus on tests"},{"type":"image","mimeType":"image/png","data":"AA=="}]}}`, sessionID)
+	steerAnswer := rig.answer("st1")
+	anyTestContains(t, string(steerAnswer.Result), `"outcome":"injected"`)
+
+	alpha.mu.Lock()
+	if len(alpha.steers) != 1 {
+		alpha.mu.Unlock()
+		t.Fatalf("alpha steers = %d, want 1", len(alpha.steers))
+	}
+	steerText := alpha.steers[0]
+	steerRaw := alpha.steerRaw[0]
+	alpha.mu.Unlock()
+	anyTestContains(t, steerText, "focus on tests", "[The user attached an image, which Alpha cannot read.]")
+	anyTestContains(t, steerRaw, `"sessionId":"alpha-own-1"`, `"idleBehavior":"promptRequired"`)
+
+	beta.mu.Lock()
+	if len(beta.steers) != 0 {
+		beta.mu.Unlock()
+		t.Fatalf("beta unexpectedly received steer: %v", beta.steers)
+	}
+	beta.mu.Unlock()
+
+	close(hold)
+	rig.answer("p1")
+
+	// The next turn goes to beta, which should see the steered message in its handoff context.
+	rig.request("session/prompt", fmt.Sprintf(`{"sessionId":%q,"prompt":[{"type":"text","text":"continue"}]}`, sessionID))
+	anyTestContains(t, beta.prompt(0), "focus on tests", "start work")
+}
+
+func TestAnyAgentSteeringDeclinesUnsupportedAndLegacyBackends(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		initExtra string
+	}{
+		{"unsupported", `,"agentInfo":{"name":"Copilot","version":"1.0.121"}`},
+		{"legacy codex", `,"agentInfo":{"name":"@agentclientprotocol/codex-acp","version":"2.3.9"},"_meta":{"steering":{"supported":true}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			hold := make(chan struct{})
+			started := make(chan struct{}, 1)
+			alpha := &anyTestAgent{
+				id:            "alpha",
+				setup:         anyTestAlphaSetup,
+				initExtra:     tc.initExtra,
+				holdPrompt:    hold,
+				promptStarted: started,
+			}
+			rig := newAnyTestRig(t, dir, alpha)
+			created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+			var createdResult struct {
+				SessionID string `json:"sessionId"`
+			}
+			if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+				t.Fatal(err)
+			}
+			rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"work"}]}}`, createdResult.SessionID)
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("alpha did not receive prompt")
+			}
+			rig.send(`{"jsonrpc":"2.0","id":"st1","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"nudge"}]}}`, createdResult.SessionID)
+			steerAnswer := rig.answer("st1")
+			anyTestContains(t, string(steerAnswer.Result), `"outcome":"promptRequired"`, `"reason":"unsupported"`)
+			alpha.mu.Lock()
+			gotSteers := len(alpha.steers)
+			alpha.mu.Unlock()
+			if gotSteers != 0 {
+				t.Fatalf("backend received %d steers, want 0", gotSteers)
+			}
+			close(hold)
+			rig.answer("p1")
+		})
+	}
+}
+
+func TestAnyAgentSteeringHonorsCancelAndTimeout(t *testing.T) {
+	dir := t.TempDir()
+	holdPrompt := make(chan struct{})
+	promptStarted := make(chan struct{}, 1)
+	holdSteer := make(chan struct{})
+	steerReceived := make(chan struct{}, 2)
+	alpha := &anyTestAgent{
+		id:            "alpha",
+		setup:         anyTestAlphaSetup,
+		initExtra:     `,"agentInfo":{"name":"OpenCode","version":"2.4.4"},"_meta":{"steering":{"supported":true}}`,
+		holdPrompt:    holdPrompt,
+		promptStarted: promptStarted,
+		holdSteer:     holdSteer,
+		steerReceived: steerReceived,
+	}
+	rig := newAnyTestRig(t, dir, alpha)
+	created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+	var createdResult struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+		t.Fatal(err)
+	}
+	sessionID := createdResult.SessionID
+
+	rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"work"}]}}`, sessionID)
+	<-promptStarted
+
+	// Client cancellation unblocks the wait and reports -32800 (no auto-retry).
+	rig.send(`{"jsonrpc":"2.0","id":"st-cancel","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"nudge 1"}]}}`, sessionID)
+	<-steerReceived
+	rig.send(`{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"st-cancel"}}`)
+	cancelled := rig.answer("st-cancel")
+	if cancelled.Error == nil || cancelled.Error.Code != -32800 {
+		t.Fatalf("cancelled steer = %+v, want error code -32800", cancelled)
+	}
+
+	// Timeout bounds an unacknowledged steer and reports -32800.
+	savedWait := anyAgentSteerWait
+	anyAgentSteerWait = 40 * time.Millisecond
+	t.Cleanup(func() { anyAgentSteerWait = savedWait })
+	rig.send(`{"jsonrpc":"2.0","id":"st-timeout","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"nudge 2"}]}}`, sessionID)
+	timedOut := rig.answer("st-timeout")
+	if timedOut.Error == nil || timedOut.Error.Code != -32800 {
+		t.Fatalf("timed-out steer = %+v, want error code -32800", timedOut)
+	}
+
+	close(holdSteer)
+	close(holdPrompt)
+	rig.answer("p1")
+}
+
+func TestAnyAgentSteeringReportsBackendExitAsCancelled(t *testing.T) {
+	dir := t.TempDir()
+	holdPrompt := make(chan struct{})
+	promptStarted := make(chan struct{}, 1)
+	alpha := &anyTestAgent{
+		id:            "alpha",
+		setup:         anyTestAlphaSetup,
+		initExtra:     `,"agentInfo":{"name":"OpenCode","version":"2.4.4"},"_meta":{"steering":{"supported":true}}`,
+		holdPrompt:    holdPrompt,
+		promptStarted: promptStarted,
+		exitOnSteer:   true,
+	}
+	rig := newAnyTestRig(t, dir, alpha)
+	created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+	var createdResult struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+		t.Fatal(err)
+	}
+	rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"work"}]}}`, createdResult.SessionID)
+	<-promptStarted
+
+	rig.send(`{"jsonrpc":"2.0","id":"st1","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"nudge"}]}}`, createdResult.SessionID)
+	resp := rig.answer("st1")
+	if resp.Error == nil || resp.Error.Code != -32800 {
+		t.Fatalf("stopped steer = %+v, want error code -32800", resp)
+	}
+	close(holdPrompt)
+	rig.answer("p1")
+}
+
+func TestAnyAgentSteeringStoresBlocksBeforeFollowingOutput(t *testing.T) {
+	dir := t.TempDir()
+	holdPrompt := make(chan struct{})
+	promptStarted := make(chan struct{}, 1)
+	alpha := &anyTestAgent{
+		id:              "alpha",
+		setup:           anyTestAlphaSetup,
+		initExtra:       `,"agentInfo":{"name":"OpenCode","version":"2.4.4"},"_meta":{"steering":{"supported":true}}`,
+		holdPrompt:      holdPrompt,
+		promptStarted:   promptStarted,
+		steerAfterReply: "output after steer",
+	}
+	rig := newAnyTestRig(t, dir, alpha)
+	created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+	var createdResult struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+		t.Fatal(err)
+	}
+	sessionID := createdResult.SessionID
+
+	rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"start"}]}}`, sessionID)
+	<-promptStarted
+
+	rig.send(`{"jsonrpc":"2.0","id":"st1","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"steer part 1"},{"type":"text","text":"steer part 2"}]}}`, sessionID)
+	resp := rig.answer("st1")
+	anyTestContains(t, string(resp.Result), `"outcome":"injected"`)
+
+	close(holdPrompt)
+	rig.answer("p1")
+
+	// Reopen the stored session and check that both steered blocks appear
+	// contiguously before the agent output that followed the injected reply.
+	reopened := newAnyTestRig(t, dir, &anyTestAgent{id: "alpha", setup: anyTestAlphaSetup})
+	_, updates := reopened.request("session/load", fmt.Sprintf(`{"sessionId":%q,"cwd":"/repo","mcpServers":[]}`, sessionID))
+	joined := strings.Join(updates, "\n")
+	i1 := strings.Index(joined, "steer part 1")
+	i2 := strings.Index(joined, "steer part 2")
+	iOut := strings.Index(joined, "output after steer")
+	if i1 < 0 || i2 < 0 || iOut < 0 || !(i1 < i2 && i2 < iOut) {
+		t.Fatalf("unexpected replay order (part1=%d part2=%d out=%d):\n%s", i1, i2, iOut, joined)
+	}
+}
+
+func TestAnyAgentSteeringDoesNotAdvanceSeenPastUndeliveredContext(t *testing.T) {
+	dir := t.TempDir()
+	holdPrompt := make(chan struct{})
+	promptStarted := make(chan struct{}, 1)
+	alpha := &anyTestAgent{
+		id:        "alpha",
+		setup:     anyTestAlphaSetup,
+		initExtra: `,"agentInfo":{"name":"OpenCode","version":"2.4.4"},"_meta":{"steering":{"supported":true}}`,
+		commands:  []string{"status"},
+	}
+	beta := &anyTestAgent{id: "beta", setup: anyTestBetaSetup, answer: "beta did important work"}
+	rig := newAnyTestRig(t, dir, alpha, beta)
+	created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+	var createdResult struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+		t.Fatal(err)
+	}
+	sessionID := createdResult.SessionID
+
+	// Beta runs the first turn while alpha has not joined yet.
+	rig.request("session/set_config_option", fmt.Sprintf(`{"sessionId":%q,"configId":%q,"value":"beta/b1"}`, sessionID, anyAgentModelOption))
+	rig.request("session/prompt", fmt.Sprintf(`{"sessionId":%q,"prompt":[{"type":"text","text":"beta prompt"}]}`, sessionID))
+
+	// Switch to alpha and run a slash-command turn (which skips the handoff note)
+	// with a mid-turn steer.
+	rig.request("session/set_config_option", fmt.Sprintf(`{"sessionId":%q,"configId":%q,"value":"alpha/a1"}`, sessionID, anyAgentModelOption))
+	alpha.mu.Lock()
+	alpha.holdPrompt = holdPrompt
+	alpha.promptStarted = promptStarted
+	alpha.mu.Unlock()
+
+	rig.send(`{"jsonrpc":"2.0","id":"p-cmd","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"/status"}]}}`, sessionID)
+	<-promptStarted
+	rig.send(`{"jsonrpc":"2.0","id":"st1","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"steer during command"}]}}`, sessionID)
+	anyTestContains(t, string(rig.answer("st1").Result), `"outcome":"injected"`)
+	close(holdPrompt)
+	rig.answer("p-cmd")
+
+	// On the next normal prompt, alpha must still receive beta's earlier turn
+	// in its handoff note, without re-receiving its own steered message.
+	alpha.mu.Lock()
+	alpha.holdPrompt = nil
+	alpha.promptStarted = nil
+	alpha.mu.Unlock()
+	rig.request("session/prompt", fmt.Sprintf(`{"sessionId":%q,"prompt":[{"type":"text","text":"now continue"}]}`, sessionID))
+	got := alpha.prompt(1)
+	anyTestContains(t, got, "beta prompt", "beta did important work")
+	if strings.Contains(got, "steer during command") {
+		t.Fatalf("alpha handoff note unexpectedly repeated its own steer:\n%s", got)
+	}
+}
+
+func TestAnyAgentSteeringCancelsBlockedWrite(t *testing.T) {
+	dir := t.TempDir()
+	holdPrompt := make(chan struct{})
+	promptStarted := make(chan struct{}, 1)
+	blockInput := make(chan struct{})
+	t.Cleanup(func() { close(blockInput) })
+	alpha := &anyTestAgent{
+		id:                    "alpha",
+		setup:                 anyTestAlphaSetup,
+		initExtra:             `,"agentInfo":{"name":"OpenCode","version":"2.4.4"},"_meta":{"steering":{"supported":true}}`,
+		holdPrompt:            holdPrompt,
+		promptStarted:         promptStarted,
+		blockInputAfterPrompt: blockInput,
+	}
+	rig := newAnyTestRig(t, dir, alpha)
+	created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+	var createdResult struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+		t.Fatal(err)
+	}
+	sessionID := createdResult.SessionID
+
+	rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"work"}]}}`, sessionID)
+	<-promptStarted
+
+	// The backend stopped reading its stdin pipe, so writing the steer blocks.
+	// Client cancellation must still return -32800 promptly and close the stalled stream.
+	savedWait := anyAgentSteerWait
+	anyAgentSteerWait = 60 * time.Millisecond
+	t.Cleanup(func() { anyAgentSteerWait = savedWait })
+	rig.send(`{"jsonrpc":"2.0","id":"st-blocked","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"blocked write"}]}}`, sessionID)
+	resp := rig.answer("st-blocked")
+	if resp.Error == nil || resp.Error.Code != -32800 {
+		t.Fatalf("blocked-write steer = %+v, want error code -32800", resp)
+	}
+	close(holdPrompt)
+	rig.answer("p1")
+}
+
+func TestAnyAgentSteeringRecordsLateConfirmedInjection(t *testing.T) {
+	dir := t.TempDir()
+	holdPrompt := make(chan struct{})
+	promptStarted := make(chan struct{}, 1)
+	holdSteer := make(chan struct{})
+	steerReceived := make(chan struct{}, 1)
+	alpha := &anyTestAgent{
+		id:              "alpha",
+		setup:           anyTestAlphaSetup,
+		initExtra:       `,"agentInfo":{"name":"OpenCode","version":"2.4.4"},"_meta":{"steering":{"supported":true}}`,
+		holdPrompt:      holdPrompt,
+		promptStarted:   promptStarted,
+		holdSteer:       holdSteer,
+		steerReceived:   steerReceived,
+		steerAfterReply: "applied late steer",
+	}
+	beta := &anyTestAgent{id: "beta", setup: anyTestBetaSetup}
+	rig := newAnyTestRig(t, dir, alpha, beta)
+	created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+	var createdResult struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+		t.Fatal(err)
+	}
+	sessionID := createdResult.SessionID
+
+	rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"start"}]}}`, sessionID)
+	<-promptStarted
+
+	// Cancel the client wait after the backend already received the steer.
+	rig.send(`{"jsonrpc":"2.0","id":"st-late","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"late instruction"}]}}`, sessionID)
+	<-steerReceived
+	rig.send(`{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"st-late"}}`)
+	cancelled := rig.answer("st-late")
+	if cancelled.Error == nil || cancelled.Error.Code != -32800 {
+		t.Fatalf("cancelled steer = %+v, want error code -32800", cancelled)
+	}
+
+	// Backend later confirms the injection and emits output, then finishes the turn.
+	// The router must forward the late-confirmed steer to the live client as a
+	// user_message_chunk before the following output, without a second response.
+	close(holdSteer)
+	var liveUpdates []string
+	rig.read(func(frame anyFrame) bool {
+		if frame.Method == "" && string(frame.ID) == `"st-late"` {
+			t.Fatalf("unexpected second client response for st-late: %+v", frame)
+		}
+		if frame.Method == "session/update" {
+			liveUpdates = append(liveUpdates, string(frame.Params))
+			return strings.Contains(string(frame.Params), "applied late steer")
+		}
+		return false
+	})
+	liveJoined := strings.Join(liveUpdates, "\n")
+	liveSteer := strings.Index(liveJoined, "late instruction")
+	liveOut := strings.Index(liveJoined, "applied late steer")
+	if liveSteer < 0 || liveOut < 0 || liveSteer >= liveOut {
+		t.Fatalf("expected live client user_message_chunk before output (steer=%d out=%d):\n%s", liveSteer, liveOut, liveJoined)
+	}
+	close(holdPrompt)
+	rig.answer("p1")
+
+	// Handoff to beta must include the late-confirmed steer in context, and
+	// no second client response for st-late should have been sent.
+	rig.request("session/set_config_option", fmt.Sprintf(`{"sessionId":%q,"configId":%q,"value":"beta/b1"}`, sessionID, anyAgentModelOption))
+	rig.request("session/prompt", fmt.Sprintf(`{"sessionId":%q,"prompt":[{"type":"text","text":"next"}]}`, sessionID))
+	anyTestContains(t, beta.prompt(0), "late instruction", "applied late steer")
+
+	// Reopening the stored session also replays the late-confirmed steer before the output.
+	reopened := newAnyTestRig(t, dir, &anyTestAgent{id: "alpha", setup: anyTestAlphaSetup})
+	_, updates := reopened.request("session/load", fmt.Sprintf(`{"sessionId":%q,"cwd":"/repo","mcpServers":[]}`, sessionID))
+	joined := strings.Join(updates, "\n")
+	iSteer := strings.Index(joined, "late instruction")
+	iOut := strings.Index(joined, "applied late steer")
+	if iSteer < 0 || iOut < 0 || iSteer >= iOut {
+		t.Fatalf("unexpected late-steer replay order (steer=%d out=%d):\n%s", iSteer, iOut, joined)
+	}
+}
+
+func TestAnyConnLateCallbackBudgetAndClose(t *testing.T) {
+	inRead, inWrite := io.Pipe()
+	outRead, outWrite := io.Pipe()
+	conn := newAnyConn(inWrite)
+	go func() {
+		// Drain written frames without answering.
+		_, _ = io.Copy(io.Discard, inRead)
+	}()
+	done := make(chan struct{})
+	go func() {
+		conn.read(outRead, func(anyFrame, []byte) {}, func(anyFrame, []byte) {}, nil)
+		close(done)
+	}()
+
+	// Retain two 5 MiB late callbacks against the 8 MiB budget: the second must
+	// evict the first so retained bytes stay within anyMaxLateBytes.
+	for range 2 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+		_, _ = conn.callFirstOpts(ctx, "_session/steering", map[string]any{},
+			func(json.RawMessage, bool) {}, 5*1024*1024, true, nil, nil)
+		cancel()
+	}
+	conn.mu.Lock()
+	gotPending, gotBytes := len(conn.pending), conn.lateBytes
+	conn.mu.Unlock()
+	if gotPending != 1 || gotBytes != 5*1024*1024 {
+		t.Fatalf("after eviction: pending=%d bytes=%d, want 1 and %d", gotPending, gotBytes, 5*1024*1024)
+	}
+
+	// Closing the stream clears all retained callbacks and resets the budget.
+	_ = outWrite.Close()
+	_ = inWrite.Close()
+	<-done
+	conn.mu.Lock()
+	afterPending, afterBytes, afterIDs := len(conn.pending), conn.lateBytes, len(conn.lateIDs)
+	conn.mu.Unlock()
+	if afterPending != 0 || afterBytes != 0 || afterIDs != 0 {
+		t.Fatalf("after close: pending=%d bytes=%d lateIDs=%d, want all 0", afterPending, afterBytes, afterIDs)
+	}
+}
+
+func TestAnyItemsAdvanceSeenStopsAtOtherAgentsItem(t *testing.T) {
+	alpha := &anyBackend{agent: handoffAgent{ID: "alpha", Label: "Alpha"}}
+	beta := &anyBackend{agent: handoffAgent{ID: "beta", Label: "Beta"}}
+	var items anyItems
+	items.add(anyUpdateFrame("s", "user_message_chunk", "u1", anyTextBlock("first")), "s", alpha)
+	items.add(anyUpdateFrame("s", "agent_message_chunk", "a1", anyTextBlock("alpha reply")), "s", alpha)
+	handoffEnd := items.frames // beta built its handoff through frame 2
+
+	// Beta adds its own turn items, interleaved with a late steer recorded on alpha.
+	items.add(anyUpdateFrame("s", "user_message_chunk", "u2", anyTextBlock("beta prompt")), "s", beta)
+	items.add(anyUpdateFrame("s", "user_message_chunk", "u-late", anyTextBlock("alpha late steer")), "s", alpha)
+	items.add(anyUpdateFrame("s", "agent_message_chunk", "a2", anyTextBlock("beta reply")), "s", beta)
+
+	beta.seen = items.advanceSeen(beta, handoffEnd)
+	if beta.seen != 3 {
+		t.Fatalf("beta.seen = %d, want 3 (before alpha late steer)", beta.seen)
+	}
+	missed := items.missed(beta)
+	if len(missed) != 1 || missed[0].item.body(anyToolOutputBytes) != "alpha late steer" {
+		t.Fatalf("beta missed = %d items, want only alpha late steer", len(missed))
+	}
+}
+
+func TestAnyConnQueuedWriteCancelSkipsWriteAndKeepsStream(t *testing.T) {
+	var buf strings.Builder
+	conn := newAnyConn(&buf)
+	// Hold the write semaphore to simulate another write in progress.
+	<-conn.writeSem
+	stopped := false
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, failure := conn.callFirstOpts(ctx, "_session/steering", map[string]any{"x": 1},
+		func(json.RawMessage, bool) {}, 16, true, nil, func() { stopped = true })
+	// Release the semaphore after the cancelled call returns; nothing should be written.
+	conn.writeSem <- struct{}{}
+	time.Sleep(10 * time.Millisecond)
+	if failure == nil || failure.Code != -32800 {
+		t.Fatalf("failure = %+v, want -32800", failure)
+	}
+	if stopped {
+		t.Fatal("onBlockedWrite called for a queued write that never started")
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("cancelled queued write still wrote %q", buf.String())
+	}
 }
