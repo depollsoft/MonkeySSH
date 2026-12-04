@@ -208,3 +208,104 @@ func TestAcpBackgroundWorkTitleOnlyOneShotObjectOutputRetractAndSessionScope(t *
 		t.Fatalf("expected cron_once removed by CronDelete, got %+v", watches)
 	}
 }
+
+func TestAcpBackgroundWorkBroadcastsLiveChangesAfterMidLaunchAttach(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	bridge := &acpBridge{
+		id:        "bg-live",
+		state:     "running",
+		clients:   map[string]*acpBridgeClient{},
+		done:      make(chan struct{}),
+		startedAt: now,
+		now:       func() time.Time { return now },
+	}
+	t.Cleanup(func() { close(bridge.done) })
+
+	// Launch a background command that has not detached yet.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"bg_mid","name":"Bash","kind":"execute","status":"in_progress","title":"Dev server","rawInput":{"command":"npm run dev","description":"Start dev server","run_in_background":true}}}}`)
+
+	// Client attaches mid-launch with background_work capability (pending-only).
+	// No snapshot is primed yet because the command has not detached.
+	peer, reader := attachTestClient(t, bridge, acpWireMessage{
+		ReplayMode:   "pending",
+		Capabilities: []string{acpBackgroundWorkCapability},
+	})
+	defer peer.Close()
+	if hello := readTestAcpFrame(t, reader, peer); hello.Type != "hello" {
+		t.Fatalf("expected hello, got %+v", hello)
+	}
+	if end := readTestAcpFrame(t, reader, peer); end.Type != "replay_end" {
+		t.Fatalf("expected replay_end before detachment, got %+v", end)
+	}
+
+	// Second client attaches without background_work capability.
+	peerNoCap, readerNoCap := attachTestClient(t, bridge, acpWireMessage{
+		ReplayMode: "pending",
+	})
+	defer peerNoCap.Close()
+	_ = readTestAcpFrame(t, readerNoCap, peerNoCap) // hello
+	_ = readTestAcpFrame(t, readerNoCap, peerNoCap) // replay_end
+
+	// Provider sends a sparse completion delta without command or rawInput.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"bg_mid","status":"completed"}}}`)
+
+	// Capable client gets the sequenced tool_call_update followed immediately by
+	// an authoritative unsequenced background_work snapshot with full command facts.
+	updateFrame := readTestAcpFrame(t, reader, peer)
+	if updateFrame.Type != "output" || updateFrame.Sequence == 0 {
+		t.Fatalf("expected sequenced tool_call_update, got %+v", updateFrame)
+	}
+	snapFrame := readTestAcpFrame(t, reader, peer)
+	if snapFrame.Type != "output" || snapFrame.Sequence != 0 {
+		t.Fatalf("expected unsequenced live snapshot frame, got %+v", snapFrame)
+	}
+	var rpc struct {
+		Method string `json:"method"`
+		Params struct {
+			Commands []acpBackgroundCommandItem `json:"commands"`
+			Watches  []acpBackgroundWatchItem   `json:"watches"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(snapFrame.Data, &rpc); err != nil {
+		t.Fatalf("unmarshal live snapshot: %v", err)
+	}
+	if rpc.Method != acpBackgroundWorkSnapshotMethod {
+		t.Fatalf("method = %q, want %q", rpc.Method, acpBackgroundWorkSnapshotMethod)
+	}
+	if len(rpc.Params.Commands) != 1 || rpc.Params.Commands[0].ToolCallID != "bg_mid" ||
+		rpc.Params.Commands[0].Command != "npm run dev" || rpc.Params.Commands[0].Description != "Start dev server" {
+		t.Fatalf("unexpected live snapshot commands: %+v", rpc.Params.Commands)
+	}
+
+	// Non-capable client only gets the sequenced tool_call_update.
+	noCapUpdate := readTestAcpFrame(t, readerNoCap, peerNoCap)
+	if noCapUpdate.Type != "output" || noCapUpdate.Sequence != updateFrame.Sequence {
+		t.Fatalf("expected sequenced tool_call_update for non-capable client, got %+v", noCapUpdate)
+	}
+
+	// Terminal exit broadcasts an empty authoritative snapshot so clients clear it.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"bg_mid","_meta":{"terminal_exit":{"terminal_id":"bg_mid","exit_code":0}}}}}`)
+	exitUpdate := readTestAcpFrame(t, reader, peer)
+	if exitUpdate.Type != "output" || exitUpdate.Sequence == 0 {
+		t.Fatalf("expected sequenced exit update, got %+v", exitUpdate)
+	}
+	clearSnap := readTestAcpFrame(t, reader, peer)
+	if clearSnap.Type != "output" || clearSnap.Sequence != 0 {
+		t.Fatalf("expected unsequenced clearing snapshot frame, got %+v", clearSnap)
+	}
+	rpc.Params.Commands = nil
+	rpc.Params.Watches = nil
+	if err := json.Unmarshal(clearSnap.Data, &rpc); err != nil {
+		t.Fatalf("unmarshal clearing snapshot: %v", err)
+	}
+	if rpc.Method != acpBackgroundWorkSnapshotMethod || len(rpc.Params.Commands) != 0 || len(rpc.Params.Watches) != 0 {
+		t.Fatalf("expected empty clearing snapshot, got %+v", rpc)
+	}
+
+	// Non-capable client receives the exit update directly next (no snapshot in between).
+	noCapExit := readTestAcpFrame(t, readerNoCap, peerNoCap)
+	if noCapExit.Type != "output" || noCapExit.Sequence != exitUpdate.Sequence {
+		t.Fatalf("expected exit update directly for non-capable client, got %+v", noCapExit)
+	}
+}

@@ -211,6 +211,7 @@ type acpBridgeClient struct {
 	label          string
 	token          string
 	leaseAware     bool
+	backgroundWork bool
 	lastSeen       time.Time
 	acceptedInputs uint64
 	ackedSequence  uint64
@@ -1908,8 +1909,10 @@ func (b *acpBridge) publish(
 	if retainedChild && !historicalChild {
 		b.observeSubagentLocked(child, now)
 	}
-	if eventType == "output" {
-		b.observeBackgroundUpdateLocked(envelope, now)
+	var bgSnapshotFrame acpWireMessage
+	hasBgSnapshot := false
+	if eventType == "output" && b.observeBackgroundUpdateLocked(envelope, now) && b.state == "running" {
+		bgSnapshotFrame, hasBgSnapshot = b.backgroundWorkSnapshotFrameLocked(now, true)
 	}
 	if pendingID != "" {
 		b.pendingRequests[pendingID] = struct{}{}
@@ -2058,15 +2061,15 @@ func (b *acpBridge) publish(
 	}
 	detached := make([]*acpBridgeClient, 0)
 	for clientID, client := range b.clients {
-		if tryEnqueueAcpClient(client, message) {
-			continue
+		if !tryEnqueueAcpClient(client, message) ||
+			(hasBgSnapshot && client.backgroundWork && !tryEnqueueAcpClient(client, bgSnapshotFrame)) {
+			b.rememberAcceptedInputsLocked(client)
+			delete(b.clients, clientID)
+			if b.writerClientID == clientID {
+				b.writerClientID = ""
+			}
+			detached = append(detached, client)
 		}
-		b.rememberAcceptedInputsLocked(client)
-		delete(b.clients, clientID)
-		if b.writerClientID == clientID {
-			b.writerClientID = ""
-		}
-		detached = append(detached, client)
 	}
 	b.mu.Unlock()
 	for _, entry := range failedMcpUiEntries {
@@ -2301,15 +2304,16 @@ func (b *acpBridge) handleAttach(
 	lease := acpLeaseRequestFromHello(hello)
 	now := b.clock()
 	client := &acpBridgeClient{
-		id:         clientID,
-		conn:       conn,
-		send:       make(chan acpWireMessage, acpClientLiveQueueCapacity),
-		done:       make(chan struct{}),
-		label:      lease.label,
-		token:      lease.token,
-		leaseAware: lease.aware,
-		lastSeen:   now,
-		displaced:  make(chan struct{}),
+		id:             clientID,
+		conn:           conn,
+		send:           make(chan acpWireMessage, acpClientLiveQueueCapacity),
+		done:           make(chan struct{}),
+		label:          lease.label,
+		token:          lease.token,
+		leaseAware:     lease.aware,
+		backgroundWork: slices.Contains(hello.Capabilities, acpBackgroundWorkCapability),
+		lastSeen:       now,
+		displaced:      make(chan struct{}),
 	}
 	b.mu.Lock()
 	// A connection accepted before stop may not send its hello until afterward.
@@ -2395,7 +2399,7 @@ func (b *acpBridge) handleAttach(
 				Type: "output", BridgeID: b.id, Data: data})
 		}
 	}
-	if b.state == "running" && slices.Contains(hello.Capabilities, acpBackgroundWorkCapability) {
+	if b.state == "running" && client.backgroundWork {
 		if bgFrame, ok := b.primedBackgroundWorkLocked(now); ok {
 			primed = append(primed, bgFrame)
 		}

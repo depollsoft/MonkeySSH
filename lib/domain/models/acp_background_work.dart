@@ -169,6 +169,9 @@ final class AcpBackgroundWatchFacts {
     this.scheduledFor,
     this.persistent = false,
     this.recurring = false,
+    this.hasExplicitTaskId = true,
+    this.hasExplicitPersistence = false,
+    this.hasExplicitRecurring = false,
   });
 
   /// Agent task id that stop requests name (falls back to the tool call id
@@ -195,6 +198,18 @@ final class AcpBackgroundWatchFacts {
 
   /// Whether a scheduled job repeats until deleted or session close.
   final bool recurring;
+
+  /// Whether [taskId] came from structured metadata or output text rather than
+  /// falling back to the tool call id.
+  final bool hasExplicitTaskId;
+
+  /// Whether [persistent] was explicitly stated by the tool's metadata or kind
+  /// rather than inferred from absent fields.
+  final bool hasExplicitPersistence;
+
+  /// Whether [recurring] was explicitly stated by the tool's metadata or kind
+  /// rather than defaulted.
+  final bool hasExplicitRecurring;
 }
 
 /// The parts of one tool call that background work is recognized from.
@@ -384,6 +399,17 @@ final class AcpBackgroundToolView {
     );
   }
 
+  /// Whether merged metadata explicitly disqualifies this call from being
+  /// tracked as a session-scoped live watch (for example durable cron jobs or
+  /// daemon schedules that outlive the session).
+  bool get isDisqualifiedWatch {
+    final response = _responseOrJson;
+    return input['durable'] == true ||
+        response['durable'] == true ||
+        input['IsDaemon'] == true ||
+        input['isDaemon'] == true;
+  }
+
   /// The watch, workflow, or scheduled wait this call started, or `null`.
   AcpBackgroundWatchFacts? get watch =>
       _monitorWatch ?? _scheduleWakeupWatch ?? _cronWatch ?? _workflowWatch;
@@ -398,11 +424,13 @@ final class AcpBackgroundToolView {
         (trimmedTitle == 'monitor' || trimmedTitle.startsWith('monitor:'));
     if (!isMonitorName && !isMonitorTitle && started == null) return null;
     final response = _responseOrJson;
-    final taskId =
+    final explicitTaskId =
         AcpJson.identifier(response, 'taskId') ??
         AcpJson.identifier(response, 'task_id') ??
         started?.group(1) ??
-        _taskReferencePattern.firstMatch(text)?.group(1) ??
+        _taskReferencePattern.firstMatch(text)?.group(1);
+    final taskId =
+        explicitTaskId ??
         (isMonitorName || isMonitorTitle ? _nonBlank(toolCallId) : null);
     if (taskId == null) return null;
     final timeoutMs =
@@ -418,6 +446,9 @@ final class AcpBackgroundToolView {
           ? Duration(milliseconds: timeoutMs)
           : _expiresIn(text),
       persistent: response['persistent'] == true || input['persistent'] == true,
+      hasExplicitTaskId: explicitTaskId != null,
+      hasExplicitPersistence:
+          response['persistent'] is bool || input['persistent'] is bool,
     );
   }
 
@@ -458,14 +489,14 @@ final class AcpBackgroundToolView {
     if (isGenericSchedule && timeout == null && scheduledFor == null) {
       return null;
     }
-    final taskId =
+    final explicitTaskId =
         AcpJson.identifier(response, 'taskId') ??
         AcpJson.identifier(response, 'task_id') ??
         AcpJson.identifier(response, 'TaskId') ??
         AcpJson.identifier(response, 'id') ??
         _idParenPattern.firstMatch(_resultText)?.group(1) ??
-        _taskReferencePattern.firstMatch(_resultText)?.group(1) ??
-        _nonBlank(toolCallId);
+        _taskReferencePattern.firstMatch(_resultText)?.group(1);
+    final taskId = explicitTaskId ?? _nonBlank(toolCallId);
     if (taskId == null) return null;
     final description =
         _nonBlank(AcpJson.string(input, 'reason')) ??
@@ -478,6 +509,7 @@ final class AcpBackgroundToolView {
       description: description,
       timeout: timeout,
       scheduledFor: scheduledFor,
+      hasExplicitTaskId: explicitTaskId != null,
     );
   }
 
@@ -505,7 +537,7 @@ final class AcpBackgroundToolView {
           AcpJson.string(input, 'cronExpression') ??
           AcpJson.string(response, 'cron'),
     );
-    final taskId =
+    final explicitTaskId =
         AcpJson.identifier(response, 'id') ??
         AcpJson.identifier(response, 'jobId') ??
         AcpJson.identifier(response, 'job_id') ??
@@ -513,9 +545,13 @@ final class AcpBackgroundToolView {
         AcpJson.identifier(response, 'task_id') ??
         AcpJson.identifier(response, 'TaskId') ??
         _idParenPattern.firstMatch(_resultText)?.group(1) ??
-        _taskReferencePattern.firstMatch(_resultText)?.group(1) ??
-        _nonBlank(toolCallId);
+        _taskReferencePattern.firstMatch(_resultText)?.group(1);
+    final taskId = explicitTaskId ?? _nonBlank(toolCallId);
     if (taskId == null) return null;
+    final explicitRecurring =
+        isScheduleCron ||
+        input['recurring'] is bool ||
+        response['recurring'] is bool;
     final recurring =
         isScheduleCron ||
         (input['recurring'] != false && response['recurring'] != false);
@@ -532,6 +568,9 @@ final class AcpBackgroundToolView {
       timeout: timeout,
       persistent: recurring || timeout == null,
       recurring: recurring,
+      hasExplicitTaskId: explicitTaskId != null,
+      hasExplicitPersistence: explicitRecurring,
+      hasExplicitRecurring: explicitRecurring,
     );
   }
 
@@ -545,11 +584,11 @@ final class AcpBackgroundToolView {
           AcpJson.string(response, 'workflow_name'),
     );
     if (tool != 'workflow' && workflowName == null) return null;
-    final taskId =
+    final explicitTaskId =
         AcpJson.identifier(response, 'taskId') ??
         AcpJson.identifier(response, 'task_id') ??
-        _taskReferencePattern.firstMatch(_resultText)?.group(1) ??
-        _nonBlank(toolCallId);
+        _taskReferencePattern.firstMatch(_resultText)?.group(1);
+    final taskId = explicitTaskId ?? _nonBlank(toolCallId);
     if (taskId == null) return null;
     return AcpBackgroundWatchFacts(
       taskId: taskId,
@@ -559,6 +598,8 @@ final class AcpBackgroundToolView {
           workflowName ??
           _nonBlank(title),
       persistent: true,
+      hasExplicitTaskId: explicitTaskId != null,
+      hasExplicitPersistence: true,
     );
   }
 

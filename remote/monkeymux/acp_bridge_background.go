@@ -113,9 +113,9 @@ func (b *acpBridge) rootSessionIDLocked(sessionID string) string {
 	return sessionID
 }
 
-func (b *acpBridge) observeBackgroundUpdateLocked(envelope acpEnvelope, now time.Time) {
+func (b *acpBridge) observeBackgroundUpdateLocked(envelope acpEnvelope, now time.Time) bool {
 	if envelope.method != "session/update" || len(envelope.Params) == 0 {
-		return
+		return false
 	}
 	var params struct {
 		SessionID string `json:"sessionId"`
@@ -133,19 +133,19 @@ func (b *acpBridge) observeBackgroundUpdateLocked(envelope acpEnvelope, now time
 		} `json:"update"`
 	}
 	if json.Unmarshal(envelope.Params, &params) != nil {
-		return
+		return false
 	}
 	if !validAcpSessionID(params.SessionID) || params.Update.ToolCallID == "" {
-		return
+		return false
 	}
 	if params.Update.SessionUpdate != "tool_call" && params.Update.SessionUpdate != "tool_call_update" {
-		return
+		return false
 	}
 	if b.sessionInAnyLoadLocked(params.SessionID) {
-		return
+		return false
 	}
 	originRoot := b.rootSessionIDLocked(params.SessionID)
-	b.background.observeTool(
+	return b.background.observeTool(
 		params.SessionID,
 		params.Update.ToolCallID,
 		params.Update.Name,
@@ -168,8 +168,12 @@ func (b *acpBridge) forgetBackgroundWorkLocked() {
 }
 
 func (b *acpBridge) primedBackgroundWorkLocked(now time.Time) (acpWireMessage, bool) {
+	return b.backgroundWorkSnapshotFrameLocked(now, false)
+}
+
+func (b *acpBridge) backgroundWorkSnapshotFrameLocked(now time.Time, includeEmpty bool) (acpWireMessage, bool) {
 	commands, watches := b.background.snapshot(now)
-	if len(commands) == 0 && len(watches) == 0 {
+	if !includeEmpty && len(commands) == 0 && len(watches) == 0 {
 		return acpWireMessage{}, false
 	}
 	payload, err := json.Marshal(struct {
@@ -193,12 +197,16 @@ func (b *acpBridge) primedBackgroundWorkLocked(now time.Time) (acpWireMessage, b
 	if err != nil {
 		return acpWireMessage{}, false
 	}
-	return acpWireMessage{
+	frame := acpWireMessage{
 		Version:  acpBridgeProtocolVersion,
 		Type:     "output",
 		BridgeID: b.id,
 		Data:     payload,
-	}, true
+	}
+	if !acpWireFrameFits(frame) {
+		return acpWireMessage{}, false
+	}
+	return frame, true
 }
 
 func (t *acpBackgroundTracker) reset() {
@@ -240,8 +248,8 @@ func (t *acpBackgroundTracker) observeTool(
 	meta map[string]any,
 	now time.Time,
 	sameScope func(itemSessionID string) bool,
-) {
-	t.pruneExpired(now)
+) bool {
+	changed := t.pruneExpired(now)
 	key := acpBackgroundKey{sessionID: sessionID, toolCallID: toolCallID}
 	view := t.calls[key]
 	if view == nil {
@@ -252,9 +260,11 @@ func (t *acpBackgroundTracker) observeTool(
 	finished := view.status == "completed" || view.status == "failed" || view.status == "cancelled"
 
 	if cmd, ok := view.backgroundCommand(); view.exited || (finished && view.status != "completed") {
-		t.removeCommand(key)
+		if t.removeCommand(key) {
+			changed = true
+		}
 	} else if ok && view.status == "completed" {
-		t.putCommand(key, acpBackgroundCommandItem{
+		if t.putCommand(key, acpBackgroundCommandItem{
 			SessionID:   sessionID,
 			ToolCallID:  toolCallID,
 			Title:       acpBoundedText(view.title, "Background command"),
@@ -262,7 +272,9 @@ func (t *acpBackgroundTracker) observeTool(
 			Command:     acpBoundedOptionalText(cmd.command),
 			TaskID:      cmd.taskID,
 			OutputPath:  acpBoundedOptionalText(cmd.outputPath),
-		})
+		}) {
+			changed = true
+		}
 	}
 
 	if watch, ok := view.watch(); ok && (view.status == "completed" || view.status == "in_progress" || view.status == "paused") {
@@ -293,7 +305,7 @@ func (t *acpBackgroundTracker) observeTool(
 			if expr == "" && hasExisting {
 				expr = existing.ScheduleExpression
 			}
-			t.putWatch(key, acpBackgroundWatchItem{
+			if t.putWatch(key, acpBackgroundWatchItem{
 				SessionID:          sessionID,
 				ToolCallID:         toolCallID,
 				TaskID:             watch.taskID,
@@ -303,18 +315,24 @@ func (t *acpBackgroundTracker) observeTool(
 				StartedAtMs:        startedAt.UnixMilli(),
 				ExpiresAtMs:        expiresAtMs,
 				Recurring:          watch.recurring,
-			})
-		} else {
-			t.removeWatch(key)
+			}) {
+				changed = true
+			}
+		} else if t.removeWatch(key) {
+			changed = true
 		}
 	} else {
 		// Retract any provisional watch if the call failed/cancelled or merged
 		// metadata disqualified it (for example durable: true or IsDaemon: true).
-		t.removeWatch(key)
+		if t.removeWatch(key) {
+			changed = true
+		}
 	}
 
 	if stopped := view.stoppedTaskID(); stopped != "" {
-		t.removeByTaskID(stopped, sameScope)
+		if t.removeByTaskID(stopped, sameScope) {
+			changed = true
+		}
 	}
 
 	_, hasCmd := t.commands[key]
@@ -324,14 +342,16 @@ func (t *acpBackgroundTracker) observeTool(
 	} else {
 		t.removeCall(key)
 	}
+	return changed
 }
 
-func (t *acpBackgroundTracker) pruneExpired(now time.Time) {
+func (t *acpBackgroundTracker) pruneExpired(now time.Time) bool {
 	if len(t.watches) == 0 {
-		return
+		return false
 	}
 	nowMs := now.UTC().UnixMilli()
 	kept := t.watchOrder[:0]
+	pruned := false
 	for _, key := range t.watchOrder {
 		item, ok := t.watches[key]
 		if !ok {
@@ -339,11 +359,13 @@ func (t *acpBackgroundTracker) pruneExpired(now time.Time) {
 		}
 		if item.ExpiresAtMs > 0 && nowMs >= item.ExpiresAtMs {
 			delete(t.watches, key)
+			pruned = true
 			continue
 		}
 		kept = append(kept, key)
 	}
 	t.watchOrder = kept
+	return pruned
 }
 
 func (t *acpBackgroundTracker) putCall(key acpBackgroundKey, view *acpBackgroundToolView) {
@@ -379,11 +401,14 @@ func (t *acpBackgroundTracker) removeCallOrder(key acpBackgroundKey) {
 	}
 }
 
-func (t *acpBackgroundTracker) putCommand(key acpBackgroundKey, item acpBackgroundCommandItem) {
+func (t *acpBackgroundTracker) putCommand(key acpBackgroundKey, item acpBackgroundCommandItem) bool {
 	if t.commands == nil {
 		t.commands = make(map[acpBackgroundKey]acpBackgroundCommandItem)
 	}
-	if _, exists := t.commands[key]; exists {
+	if prev, exists := t.commands[key]; exists {
+		if prev == item {
+			return false
+		}
 		t.removeCommandOrder(key)
 	}
 	t.commands[key] = item
@@ -393,14 +418,16 @@ func (t *acpBackgroundTracker) putCommand(key acpBackgroundKey, item acpBackgrou
 		t.commandOrder = t.commandOrder[1:]
 		delete(t.commands, oldest)
 	}
+	return true
 }
 
-func (t *acpBackgroundTracker) removeCommand(key acpBackgroundKey) {
+func (t *acpBackgroundTracker) removeCommand(key acpBackgroundKey) bool {
 	if _, exists := t.commands[key]; !exists {
-		return
+		return false
 	}
 	delete(t.commands, key)
 	t.removeCommandOrder(key)
+	return true
 }
 
 func (t *acpBackgroundTracker) removeCommandOrder(key acpBackgroundKey) {
@@ -412,11 +439,14 @@ func (t *acpBackgroundTracker) removeCommandOrder(key acpBackgroundKey) {
 	}
 }
 
-func (t *acpBackgroundTracker) putWatch(key acpBackgroundKey, item acpBackgroundWatchItem) {
+func (t *acpBackgroundTracker) putWatch(key acpBackgroundKey, item acpBackgroundWatchItem) bool {
 	if t.watches == nil {
 		t.watches = make(map[acpBackgroundKey]acpBackgroundWatchItem)
 	}
-	if _, exists := t.watches[key]; exists {
+	if prev, exists := t.watches[key]; exists {
+		if prev == item {
+			return false
+		}
 		t.removeWatchOrder(key)
 	}
 	t.watches[key] = item
@@ -426,14 +456,16 @@ func (t *acpBackgroundTracker) putWatch(key acpBackgroundKey, item acpBackground
 		t.watchOrder = t.watchOrder[1:]
 		delete(t.watches, oldest)
 	}
+	return true
 }
 
-func (t *acpBackgroundTracker) removeWatch(key acpBackgroundKey) {
+func (t *acpBackgroundTracker) removeWatch(key acpBackgroundKey) bool {
 	if _, exists := t.watches[key]; !exists {
-		return
+		return false
 	}
 	delete(t.watches, key)
 	t.removeWatchOrder(key)
+	return true
 }
 
 func (t *acpBackgroundTracker) removeWatchOrder(key acpBackgroundKey) {
@@ -445,13 +477,15 @@ func (t *acpBackgroundTracker) removeWatchOrder(key acpBackgroundKey) {
 	}
 }
 
-func (t *acpBackgroundTracker) removeByTaskID(taskID string, sameScope func(itemSessionID string) bool) {
+func (t *acpBackgroundTracker) removeByTaskID(taskID string, sameScope func(itemSessionID string) bool) bool {
+	removed := false
 	if len(t.commands) > 0 {
 		kept := t.commandOrder[:0]
 		for _, key := range t.commandOrder {
 			if item, ok := t.commands[key]; ok && item.TaskID == taskID &&
 				(sameScope == nil || sameScope(item.SessionID)) {
 				delete(t.commands, key)
+				removed = true
 				continue
 			}
 			kept = append(kept, key)
@@ -464,12 +498,14 @@ func (t *acpBackgroundTracker) removeByTaskID(taskID string, sameScope func(item
 			if item, ok := t.watches[key]; ok && item.TaskID == taskID &&
 				(sameScope == nil || sameScope(item.SessionID)) {
 				delete(t.watches, key)
+				removed = true
 				continue
 			}
 			kept = append(kept, key)
 		}
 		t.watchOrder = kept
 	}
+	return removed
 }
 
 func (v *acpBackgroundToolView) merge(
