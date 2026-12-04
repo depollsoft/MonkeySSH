@@ -197,7 +197,9 @@ void main() {
 
     await tester.tap(find.text('Skip'));
     await tester.pump();
-    await tester.tap(findTooltip('Cancel request').last);
+    await tester.tap(findTooltip('More actions').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel request'));
     await tester.pump();
     expect(calls.log, ['decline:s:form', 'cancel:s:url']);
   });

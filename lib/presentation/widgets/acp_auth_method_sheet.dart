@@ -326,7 +326,7 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
           onPressed: () =>
               Navigator.of(context).pop(const AcpAuthProviderCommandChosen()),
           icon: const Icon(Icons.terminal),
-          label: const Text('Copy CLI sign-in command'),
+          label: const Text('Copy command & open terminal'),
         ),
         const SizedBox(height: FluttyTheme.spacingSm),
       ],
@@ -462,6 +462,18 @@ class _AuthMethodTile extends StatelessWidget {
                           ),
                         ),
                       ],
+                      const SizedBox(height: 2),
+                      Text(
+                        terminal
+                            ? 'Opens sign-in terminal on this device'
+                            : 'Runs on remote host (browser opens there)',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: FluttyTheme.monoStyle.copyWith(
+                          color: scheme.onSurfaceVariant,
+                          fontSize: 11,
+                        ),
+                      ),
                     ],
                   ),
                 ),

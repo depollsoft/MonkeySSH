@@ -7,6 +7,7 @@ import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_content.dart';
 import '../../domain/models/acp_updates.dart';
 import '../controllers/acp_composer_controller.dart';
+import 'scroll_edge_fade.dart';
 
 /// Most suggestions offered at once; the agent orders them most likely first.
 const kAcpMaxOfferedPromptSuggestions = 3;
@@ -189,41 +190,48 @@ class AcpPromptSuggestionsBar extends StatelessWidget {
 
       return Padding(
         key: const ValueKey('acp-prompt-suggestions'),
-        padding: EdgeInsets.fromLTRB(gutter, 0, gutter, FluttyTheme.spacingXs),
+        padding: const EdgeInsets.only(bottom: FluttyTheme.spacingXs),
         child: LayoutBuilder(
           builder: (context, constraints) {
             // One suggestion may use the whole row; several share it, and
             // the row scrolls when they do not fit.
+            final innerWidth = math.max<double>(
+              0,
+              constraints.maxWidth - gutter * 2,
+            );
             final maxChipWidth = offered.length == 1
-                ? constraints.maxWidth
-                : math.min<double>(320, constraints.maxWidth * .8);
-            return SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  for (var i = 0; i < offered.length; i++) ...[
-                    if (i > 0) const SizedBox(width: FluttyTheme.spacingSm),
-                    ConstrainedBox(
-                      constraints: BoxConstraints(maxWidth: maxChipWidth),
-                      child: Semantics(
-                        button: true,
-                        label: 'Suggested prompt: ${offered[i].text}',
-                        excludeSemantics: true,
-                        // Excluding the chip's own semantics drops its tap
-                        // action, so expose the same selection here.
-                        onTap: () => select(offered[i]),
-                        child: ActionChip(
-                          label: Text(
-                            offered[i].text.replaceAll(RegExp(r'\s+'), ' '),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                ? innerWidth
+                : math.min<double>(320, innerWidth * .8);
+            return ScrollEdgeFade(
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: EdgeInsets.symmetric(horizontal: gutter),
+                child: Row(
+                  children: [
+                    for (var i = 0; i < offered.length; i++) ...[
+                      if (i > 0) const SizedBox(width: FluttyTheme.spacingSm),
+                      ConstrainedBox(
+                        constraints: BoxConstraints(maxWidth: maxChipWidth),
+                        child: Semantics(
+                          button: true,
+                          label: 'Suggested prompt: ${offered[i].text}',
+                          excludeSemantics: true,
+                          // Excluding the chip's own semantics drops its tap
+                          // action, so expose the same selection here.
+                          onTap: () => select(offered[i]),
+                          child: ActionChip(
+                            label: Text(
+                              offered[i].text.replaceAll(RegExp(r'\s+'), ' '),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            onPressed: () => select(offered[i]),
                           ),
-                          onPressed: () => select(offered[i]),
                         ),
                       ),
-                    ),
+                    ],
                   ],
-                ],
+                ),
               ),
             );
           },

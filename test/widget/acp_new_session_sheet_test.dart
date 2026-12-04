@@ -925,7 +925,7 @@ void main() {
       expect(find.text('Terminal login'), findsOneWidget);
       expect(find.text('terminal'), findsOneWidget);
       expect(find.text('agent'), findsOneWidget);
-      expect(find.text('Copy CLI sign-in command'), findsOneWidget);
+      expect(find.text('Copy command & open terminal'), findsOneWidget);
 
       await tester.tap(find.text('Not now'));
       await tester.pumpAndSettle();

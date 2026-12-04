@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../app/theme.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
 import 'acp_code_block.dart';
@@ -166,12 +167,19 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
       height: 1.45,
     );
     final body = machineContent ? mono() : prose();
-    // Links inherit the surrounding prose/code face but always retain their
-    // underline, even when the configured terminal style clears decorations.
+    // Links inherit the surrounding prose/code face and lift to WCAG AA
+    // against dark cards and inline-code fills while keeping underline cues.
+    final linkSurface = theme.brightness == Brightness.dark
+        ? Color.alphaBlend(
+            scheme.outlineVariant,
+            scheme.surfaceContainerHighest,
+          )
+        : scheme.surface;
+    final linkColor = legibleColor(scheme.primary, background: linkSurface);
     final link = TextStyle(
-      color: scheme.primary,
+      color: linkColor,
       decoration: TextDecoration.underline,
-      decorationColor: scheme.primary,
+      decorationColor: linkColor,
     );
     final styleSheet = base.copyWith(
       blockSpacing: FluttyTheme.spacingSm,

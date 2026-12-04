@@ -4,7 +4,9 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../domain/models/acp_session_state.dart' as session;
 import '../../domain/models/acp_updates.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import 'acp_chat_typography.dart';
+import 'terminal_menu_style.dart';
 
 /// A user-decision surface abstracting both the session-manager permission
 /// requests and the client-capability service's pending permissions/writes.
@@ -32,6 +34,8 @@ final class AcpToolPermissionPrompt extends AcpPermissionPrompt {
     required this.onCancel,
     this.toolLine,
     this.contextLine,
+    this.fullContextLine,
+    this.locationLine,
   });
 
   @override
@@ -49,8 +53,15 @@ final class AcpToolPermissionPrompt extends AcpPermissionPrompt {
   /// A short safe tool/path context line.
   final String? contextLine;
 
+  /// Unabridged command or path revealed when the user expands the prompt.
+  final String? fullContextLine;
+
+  /// Optional host and working-directory context (e.g. `mac-studio · …/app`).
+  final String? locationLine;
+
   @override
-  String get semanticsLabel => [title, ?toolLine, ?contextLine].join(', ');
+  String get semanticsLabel =>
+      [title, ?locationLine, ?toolLine, ?contextLine].join(', ');
 
   /// The exact options offered by the agent.
   final List<AcpPermissionOption> options;
@@ -132,6 +143,7 @@ AcpToolPermissionPrompt acpToolPromptFromSession(
   String? toolTitle,
   String? reason,
   String? owner,
+  String? locationLine,
 }) {
   String? nonEmpty(String? value) {
     final trimmed = value?.trim();
@@ -149,11 +161,17 @@ AcpToolPermissionPrompt acpToolPromptFromSession(
       : 'Allow $title?';
   final toolLine = why != null && why != title ? title : null;
   final subject = nonEmpty(pending.subject);
+  final fullSubject = nonEmpty(pending.fullSubject);
   return AcpToolPermissionPrompt(
     stableKey: 'session:${pending.sessionId}:${pending.requestKey}',
     title: [?owner, headline].join(' · '),
     toolLine: toolLine,
     contextLine: subject != null && subject != title ? subject : null,
+    // Keep the unabridged command independently of title deduplication so
+    // providers that echo the command in the title remain inspectable when
+    // ellipsized on narrow viewports or at large text sizes.
+    fullContextLine: fullSubject,
+    locationLine: nonEmpty(locationLine),
     options: pending.options,
     onSelect: onSelect,
     onCancel: onCancel,
@@ -242,7 +260,7 @@ class _AcpPermissionSurfaceState extends State<AcpPermissionSurface> {
   }
 }
 
-class _PermissionCard extends StatelessWidget {
+class _PermissionCard extends StatefulWidget {
   const _PermissionCard({
     super.key,
     required this.prompt,
@@ -253,6 +271,18 @@ class _PermissionCard extends StatelessWidget {
   final AcpPermissionPrompt prompt;
   final bool busy;
   final void Function(Future<void> Function() action) onResolve;
+
+  @override
+  State<_PermissionCard> createState() => _PermissionCardState();
+}
+
+class _PermissionCardState extends State<_PermissionCard> {
+  var _expandedContext = false;
+
+  AcpPermissionPrompt get prompt => widget.prompt;
+  bool get busy => widget.busy;
+  void Function(Future<void> Function() action) get onResolve =>
+      widget.onResolve;
 
   @override
   Widget build(BuildContext context) {
@@ -285,76 +315,321 @@ class _PermissionCard extends StatelessWidget {
     );
   }
 
+  /// Splits permission options into one-time primary actions (at most one
+  /// allow-once and one reject-once) and overflow actions (persistent rules
+  /// such as Always allow / Always reject, plus any extra options).
+  static (List<AcpPermissionOption>, List<AcpPermissionOption>) _splitOptions(
+    List<AcpPermissionOption> options,
+  ) {
+    AcpPermissionOption? allowOnce;
+    AcpPermissionOption? rejectOnce;
+    final overflow = <AcpPermissionOption>[];
+    for (final option in options) {
+      if (allowOnce == null &&
+          option.kind == AcpPermissionOptionKind.allowOnce) {
+        allowOnce = option;
+      } else if (rejectOnce == null &&
+          option.kind == AcpPermissionOptionKind.rejectOnce) {
+        rejectOnce = option;
+      } else {
+        overflow.add(option);
+      }
+    }
+    final primary = <AcpPermissionOption>[?allowOnce, ?rejectOnce];
+    return (primary, overflow);
+  }
+
+  static bool _exceedsMaxLines(
+    String text, {
+    required TextStyle? style,
+    required int maxLines,
+    required double maxWidth,
+    required TextScaler textScaler,
+    required TextDirection textDirection,
+  }) {
+    if (maxWidth <= 0 || !maxWidth.isFinite) return false;
+    final painter = TextPainter(
+      text: TextSpan(text: text, style: style),
+      maxLines: maxLines,
+      textDirection: textDirection,
+      textScaler: textScaler,
+    )..layout(maxWidth: maxWidth);
+    final exceeded = painter.didExceedMaxLines;
+    painter.dispose();
+    return exceeded;
+  }
+
   Widget _buildTool(BuildContext context, AcpToolPermissionPrompt prompt) {
     final theme = Theme.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Row(
+    final scheme = theme.colorScheme;
+    final mono = AcpChatTypography.monoStyleOf(context);
+    final iconColor = legibleColor(
+      scheme.primary,
+      background: scheme.surfaceContainerHigh,
+      minimumContrast: 3,
+    );
+    final previewStyle = mono.copyWith(
+      color: scheme.onSurfaceVariant,
+      fontSize: 12,
+    );
+    final toolLineStyle = mono.copyWith(
+      color: scheme.onSurface,
+      fontSize: 12.5,
+    );
+    final (primaryOptions, overflowOptions) = _splitOptions(prompt.options);
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxWidth = constraints.maxWidth;
+        final textScaler = MediaQuery.textScalerOf(context);
+        final textDirection = Directionality.of(context);
+        final previewText = prompt.contextLine;
+        final fullText = prompt.fullContextLine ?? previewText;
+        final bool canExpand;
+        if (previewText != null) {
+          canExpand =
+              (fullText != null && fullText != previewText) ||
+              previewText.contains('\n') ||
+              _exceedsMaxLines(
+                previewText,
+                style: previewStyle,
+                maxLines: 2,
+                maxWidth: maxWidth,
+                textScaler: textScaler,
+                textDirection: textDirection,
+              );
+        } else if (fullText != null) {
+          final displayedTool = prompt.toolLine;
+          canExpand =
+              fullText.contains('\n') ||
+              (displayedTool != null
+                  ? fullText != displayedTool ||
+                        _exceedsMaxLines(
+                          displayedTool,
+                          style: toolLineStyle,
+                          maxLines: 3,
+                          maxWidth: maxWidth,
+                          textScaler: textScaler,
+                          textDirection: textDirection,
+                        )
+                  : fullText.length > kAcpPermissionTitleMaxCharacters ||
+                        _exceedsMaxLines(
+                          prompt.title,
+                          style: theme.textTheme.titleSmall,
+                          maxLines: 3,
+                          maxWidth: maxWidth - 28,
+                          textScaler: textScaler,
+                          textDirection: textDirection,
+                        ));
+        } else {
+          canExpand = false;
+        }
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(
-              Icons.shield_outlined,
-              size: 20,
-              color: theme.colorScheme.primary,
+            Row(
+              children: [
+                Icon(Icons.shield_outlined, size: 20, color: iconColor),
+                const SizedBox(width: FluttyTheme.spacingSm),
+                Expanded(
+                  child: Text(
+                    prompt.title,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.titleSmall,
+                  ),
+                ),
+              ],
             ),
-            const SizedBox(width: FluttyTheme.spacingSm),
-            Expanded(
-              child: Text(
-                prompt.title,
+            if (prompt.locationLine case final location?) ...[
+              const SizedBox(height: 2),
+              Text(
+                location,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: mono.copyWith(
+                  color: scheme.onSurfaceVariant,
+                  fontSize: 11.5,
+                ),
+              ),
+            ],
+            if (prompt.toolLine case final toolLine?) ...[
+              const SizedBox(height: FluttyTheme.spacingXs),
+              Text(
+                toolLine,
                 maxLines: 3,
                 overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.titleSmall,
+                style: toolLineStyle,
               ),
+            ],
+            if (previewText != null ||
+                (_expandedContext && fullText != null)) ...[
+              const SizedBox(height: FluttyTheme.spacingXs),
+              if (_expandedContext && fullText != null)
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 160),
+                  child: SingleChildScrollView(
+                    child: SelectableText(
+                      fullText,
+                      style: mono.copyWith(
+                        color: scheme.onSurface,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                )
+              else if (previewText != null)
+                Text(
+                  previewText,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: previewStyle,
+                ),
+            ],
+            if (canExpand && fullText != null)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 2,
+                    ),
+                    minimumSize: const Size(44, 32),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () =>
+                      setState(() => _expandedContext = !_expandedContext),
+                  child: Text(
+                    _expandedContext
+                        ? 'Hide full command'
+                        : 'Show full command',
+                  ),
+                ),
+              ),
+            const SizedBox(height: FluttyTheme.spacingSm),
+            Wrap(
+              spacing: FluttyTheme.spacingSm,
+              runSpacing: FluttyTheme.spacingXs,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                for (final option in primaryOptions)
+                  _optionButton(
+                    context,
+                    option: option,
+                    onPressed: busy
+                        ? null
+                        : () => onResolve(() => prompt.onSelect(option.id)),
+                  ),
+                _buildOverflowMenu(context, prompt, overflowOptions),
+              ],
             ),
           ],
-        ),
-        if (prompt.toolLine case final toolLine?) ...[
-          const SizedBox(height: FluttyTheme.spacingXs),
-          Text(
-            toolLine,
-            maxLines: 3,
-            overflow: TextOverflow.ellipsis,
-            style: AcpChatTypography.monoStyleOf(context)
-                .copyWith(color: theme.colorScheme.onSurface, fontSize: 12.5),
-          ),
-        ],
-        if (prompt.contextLine != null) ...[
-          const SizedBox(height: FluttyTheme.spacingXs),
-          Text(
-            prompt.contextLine!,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: AcpChatTypography.monoStyleOf(
-              context,
-            ).copyWith(color: theme.colorScheme.onSurfaceVariant, fontSize: 12),
-          ),
-        ],
-        const SizedBox(height: FluttyTheme.spacingSm),
-        Wrap(
-          spacing: FluttyTheme.spacingSm,
-          runSpacing: FluttyTheme.spacingXs,
-          children: [
-            for (final option in prompt.options)
-              _optionButton(
-                context,
-                option: option,
-                onPressed: busy
-                    ? null
-                    : () => onResolve(() => prompt.onSelect(option.id)),
-              ),
-            TextButton(
-              // Neutral like the elicitation cards' Dismiss: the allow option
-              // stays the card's only accent.
-              style: TextButton.styleFrom(
-                foregroundColor: Theme.of(context).colorScheme.onSurface,
-              ),
-              onPressed: busy ? null : () => onResolve(prompt.onCancel),
-              child: const Text('Cancel request'),
+        );
+      },
+    );
+  }
+
+  Widget _buildOverflowMenu(
+    BuildContext context,
+    AcpToolPermissionPrompt prompt,
+    List<AcpPermissionOption> overflowOptions,
+  ) {
+    final scheme = Theme.of(context).colorScheme;
+    final style = TerminalMenuStyles.menuStyle(context);
+    return MenuAnchor(
+      childFocusNode: TerminalMenuStyles.anchorFocusNode,
+      style: style,
+      menuChildren: [
+        for (final option in overflowOptions)
+          MenuItemButton(
+            leadingIcon: Icon(
+              switch (option.kind) {
+                AcpPermissionOptionKind.allowAlways => Icons.all_inclusive,
+                AcpPermissionOptionKind.rejectAlways ||
+                AcpPermissionOptionKind.rejectOnce => Icons.block,
+                _ => Icons.check_circle_outline,
+              },
+              size: 18,
+              color:
+                  option.kind == AcpPermissionOptionKind.rejectAlways ||
+                      option.kind == AcpPermissionOptionKind.rejectOnce
+                  ? scheme.error
+                  : scheme.onSurface,
             ),
-          ],
+            onPressed: busy
+                ? null
+                : () => onResolve(() => prompt.onSelect(option.id)),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  option.name.isEmpty ? option.id : option.name,
+                  style: TextStyle(
+                    color:
+                        option.kind == AcpPermissionOptionKind.rejectAlways ||
+                            option.kind == AcpPermissionOptionKind.rejectOnce
+                        ? scheme.error
+                        : scheme.onSurface,
+                  ),
+                ),
+                if (option.kind == AcpPermissionOptionKind.allowAlways)
+                  Text(
+                    'Approve similar requests automatically',
+                    style: Theme.of(context).textTheme.bodySmall
+                        ?.copyWith(color: scheme.onSurfaceVariant),
+                  )
+                else if (option.kind == AcpPermissionOptionKind.rejectAlways)
+                  Text(
+                    'Deny similar requests automatically',
+                    style: Theme.of(context).textTheme.bodySmall
+                        ?.copyWith(color: scheme.onSurfaceVariant),
+                  ),
+              ],
+            ),
+          ),
+        if (overflowOptions.isNotEmpty) const Divider(height: 1),
+        MenuItemButton(
+          leadingIcon: Icon(
+            Icons.close_rounded,
+            size: 18,
+            color: scheme.onSurfaceVariant,
+          ),
+          onPressed: busy ? null : () => onResolve(prompt.onCancel),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text('Cancel request', style: TextStyle(color: scheme.onSurface)),
+              Text(
+                'Dismiss without answering',
+                style: Theme.of(context).textTheme.bodySmall
+                    ?.copyWith(color: scheme.onSurfaceVariant),
+              ),
+            ],
+          ),
         ),
       ],
+      builder: (context, controller, child) => OutlinedButton.icon(
+        style: OutlinedButton.styleFrom(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          minimumSize: const Size(44, 44),
+        ),
+        onPressed: busy
+            ? null
+            : () {
+                if (controller.isOpen) {
+                  controller.close();
+                } else {
+                  controller.open();
+                }
+              },
+        icon: const Icon(Icons.more_horiz, size: 18),
+        label: const Text('More'),
+      ),
     );
   }
 
@@ -363,43 +638,67 @@ class _PermissionCard extends StatelessWidget {
     required AcpPermissionOption option,
     required VoidCallback? onPressed,
   }) {
+    final scheme = Theme.of(context).colorScheme;
     final label = Text(option.name.isEmpty ? option.id : option.name);
     if (option.kind == AcpPermissionOptionKind.allowOnce) {
-      return FilledButton(onPressed: onPressed, child: label);
-    }
-    if (option.kind == AcpPermissionOptionKind.allowAlways) {
-      return OutlinedButton.icon(
-        onPressed: onPressed,
-        icon: const Icon(Icons.all_inclusive, size: 16),
-        label: label,
-      );
-    }
-    if (option.kind == AcpPermissionOptionKind.rejectOnce ||
-        option.kind == AcpPermissionOptionKind.rejectAlways) {
-      return TextButton(
-        style: TextButton.styleFrom(
-          foregroundColor: Theme.of(context).colorScheme.error,
+      return FilledButton(
+        style: FilledButton.styleFrom(
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+          minimumSize: const Size(44, 44),
         ),
         onPressed: onPressed,
         child: label,
       );
     }
-    return OutlinedButton(onPressed: onPressed, child: label);
+    if (option.kind == AcpPermissionOptionKind.rejectOnce ||
+        option.kind == AcpPermissionOptionKind.rejectAlways) {
+      return OutlinedButton(
+        style: OutlinedButton.styleFrom(
+          foregroundColor: scheme.error,
+          side: BorderSide(color: scheme.error.withValues(alpha: 0.6)),
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+          minimumSize: const Size(44, 44),
+        ),
+        onPressed: onPressed,
+        child: label,
+      );
+    }
+    if (option.kind == AcpPermissionOptionKind.allowAlways) {
+      return OutlinedButton.icon(
+        style: OutlinedButton.styleFrom(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          minimumSize: const Size(44, 44),
+        ),
+        onPressed: onPressed,
+        icon: const Icon(Icons.all_inclusive, size: 16),
+        label: label,
+      );
+    }
+    return OutlinedButton(
+      style: OutlinedButton.styleFrom(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        minimumSize: const Size(44, 44),
+      ),
+      onPressed: onPressed,
+      child: label,
+    );
   }
 
   Widget _buildWrite(BuildContext context, AcpWritePermissionPrompt prompt) {
     final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final iconColor = legibleColor(
+      scheme.primary,
+      background: scheme.surfaceContainerHigh,
+      minimumContrast: 3,
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
         Row(
           children: [
-            Icon(
-              Icons.edit_outlined,
-              size: 20,
-              color: theme.colorScheme.primary,
-            ),
+            Icon(Icons.edit_outlined, size: 20, color: iconColor),
             const SizedBox(width: FluttyTheme.spacingSm),
             Expanded(
               child: Text(

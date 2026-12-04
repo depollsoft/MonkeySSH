@@ -130,7 +130,7 @@ abstract final class FluttyTheme {
         (isDark ? _backgroundDark : _backgroundLight);
     final textPrimary =
         terminalTheme?.foreground ?? (isDark ? _textPrimary : Colors.black87);
-    final textSecondary = terminalTheme == null
+    final rawTextSecondary = terminalTheme == null
         ? (isDark ? _textSecondary : Colors.black54)
         : _blend(background, textPrimary, isDark ? 0.62 : 0.84);
     final surface =
@@ -183,6 +183,17 @@ abstract final class FluttyTheme {
         : terminalTheme == null
         ? _recessedLight
         : _blend(background, textPrimary, 0.06);
+    // Keep muted text at WCAG AA (4.5:1) on the highest-contrast surface it
+    // sits on (raised cards on dark, recessed fills on light).
+    final textSecondary = legibleColor(
+      rawTextSecondary,
+      background: isDark ? card : recessed,
+    );
+    final primaryText = legibleColor(
+      primary,
+      background: isDark ? card : surface,
+    );
+    final onSelectedChip = _readableTextColor(primarySoft);
 
     final colorScheme = ColorScheme(
       brightness: brightness,
@@ -196,6 +207,7 @@ abstract final class FluttyTheme {
       onError: onError,
       surface: surface,
       onSurface: textPrimary,
+      onSurfaceVariant: textSecondary,
       surfaceContainerLowest: isDark ? surface : card,
       surfaceContainerLow: recessed,
       surfaceContainer: recessed,
@@ -331,7 +343,7 @@ abstract final class FluttyTheme {
           vertical: 16,
         ),
         labelStyle: TextStyle(color: textSecondary),
-        hintStyle: TextStyle(color: textSecondary.withAlpha(150)),
+        hintStyle: TextStyle(color: textSecondary),
         prefixIconColor: textSecondary,
       ),
 
@@ -377,7 +389,7 @@ abstract final class FluttyTheme {
 
       textButtonTheme: TextButtonThemeData(
         style: TextButton.styleFrom(
-          foregroundColor: colorScheme.primary,
+          foregroundColor: primaryText,
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
           textStyle: _inter(fontSize: 14, fontWeight: FontWeight.w600),
         ),
@@ -406,12 +418,23 @@ abstract final class FluttyTheme {
       chipTheme: ChipThemeData(
         backgroundColor: card,
         selectedColor: primarySoft,
+        checkmarkColor: onSelectedChip,
         labelStyle: _inter(
           fontSize: 13,
           fontWeight: FontWeight.w500,
           // Material 3 InputChip leaves the label transparent if labelStyle
-          // is supplied without a color, so pin one here.
-          color: textPrimary,
+          // is supplied without a color; resolve against selection so Soft
+          // Teal fills always pair with WCAG-AA ink.
+          color: WidgetStateColor.resolveWith(
+            (states) => states.contains(WidgetState.selected)
+                ? onSelectedChip
+                : textPrimary,
+          ),
+        ),
+        secondaryLabelStyle: _inter(
+          fontSize: 13,
+          fontWeight: FontWeight.w600,
+          color: onSelectedChip,
         ),
         side: BorderSide(color: border),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),

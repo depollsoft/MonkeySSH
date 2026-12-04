@@ -11,6 +11,7 @@ import 'acp_chat_typography.dart';
 import 'acp_elicitation_form_sheet.dart';
 import 'acp_elicitation_url_sheet.dart';
 import 'cursor_block.dart';
+import 'terminal_menu_style.dart';
 
 /// Sends a form submission (or URL consent, with `null` content).
 typedef AcpElicitationAccept = Future<void> Function(
@@ -570,12 +571,46 @@ class _ElicitationCard extends StatelessWidget {
                   ),
                 ),
               ),
-              IconButton(
-                tooltip: 'Cancel request',
-                icon: const Icon(Icons.close, size: 20),
-                color: scheme.onSurfaceVariant,
-                visualDensity: VisualDensity.compact,
-                onPressed: busy ? null : onCancel,
+              MenuAnchor(
+                childFocusNode: TerminalMenuStyles.anchorFocusNode,
+                style: TerminalMenuStyles.menuStyle(context),
+                menuChildren: [
+                  MenuItemButton(
+                    leadingIcon: Icon(
+                      Icons.close_rounded,
+                      size: 18,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                    onPressed: busy ? null : onCancel,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Text('Cancel request'),
+                        Text(
+                          'Dismiss without answering',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                builder: (context, controller, child) => IconButton(
+                  tooltip: 'More actions',
+                  icon: const Icon(Icons.more_horiz, size: 20),
+                  color: scheme.onSurfaceVariant,
+                  onPressed: busy
+                      ? null
+                      : () {
+                          if (controller.isOpen) {
+                            controller.close();
+                          } else {
+                            controller.open();
+                          }
+                        },
+                ),
               ),
             ],
           ),

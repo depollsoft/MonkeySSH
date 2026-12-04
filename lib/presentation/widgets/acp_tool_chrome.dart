@@ -224,7 +224,8 @@ class AcpCardFrame extends StatelessWidget {
 
 /// Formats a tool-call duration in a compact, terminal-native mono string.
 ///
-/// Examples: `84ms`, `1.4s`, `18s`, `1m 04s`. Negative durations clamp to `0ms`.
+/// Examples: `84ms`, `1.4s`, `18s`, `1m 04s`, `2h 15m`, `>1d`. Negative
+/// durations clamp to `0ms`.
 String formatAcpToolDuration(Duration duration) {
   final ms = duration.inMilliseconds;
   if (ms <= 0) return '0ms';
@@ -235,9 +236,17 @@ String formatAcpToolDuration(Duration duration) {
   }
   final totalSeconds = ms ~/ 1000;
   if (totalSeconds < 60) return '${totalSeconds}s';
-  final minutes = totalSeconds ~/ 60;
-  final seconds = totalSeconds % 60;
-  return '${minutes}m ${seconds.toString().padLeft(2, '0')}s';
+  final totalMinutes = totalSeconds ~/ 60;
+  if (totalMinutes < 60) {
+    final seconds = totalSeconds % 60;
+    return '${totalMinutes}m ${seconds.toString().padLeft(2, '0')}s';
+  }
+  final totalHours = totalMinutes ~/ 60;
+  if (totalHours < 24) {
+    final minutes = totalMinutes % 60;
+    return '${totalHours}h ${minutes.toString().padLeft(2, '0')}m';
+  }
+  return '>1d';
 }
 
 /// Displays a tool call's elapsed or completed duration in JetBrains Mono.

@@ -255,9 +255,8 @@ class _AcpEntryCornerToggleState extends State<AcpEntryCornerToggle> {
         ? Icon(
             Icons.more_horiz,
             key: const ValueKey('acp-entry-marker'),
-            size: 14,
-            // Quieter than the time it stands in for.
-            color: muted.withValues(alpha: .55),
+            size: 16,
+            color: muted,
           )
         : Text(
             label,

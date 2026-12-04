@@ -63,5 +63,54 @@ void registerAcpSlashCommandPickerTests() {
       await tester.pump();
       expect(highlighted, 1);
     });
+
+    testWidgets(
+      'scrolls highlighted command into view when wrapping down and moving up',
+      (tester) async {
+        final commands = [
+          for (var i = 0; i < 20; i++)
+            AcpAvailableCommand(
+              name: 'cmd-$i',
+              description:
+                  'Long multi-word description for command $i that wraps across multiple lines in the picker.',
+            ),
+        ];
+
+        Widget buildPicker(int highlightedIndex) => MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 320,
+              child: AcpSlashCommandPicker(
+                commands: commands,
+                highlightedIndex: highlightedIndex,
+                onSelected: (_) {},
+              ),
+            ),
+          ),
+        );
+
+        await tester.pumpWidget(buildPicker(0));
+        await tester.pumpAndSettle();
+        expect(find.text('/cmd-0'), findsOneWidget);
+
+        // Wrap directly from the first command to the last command.
+        await tester.pumpWidget(buildPicker(commands.length - 1));
+        await tester.pumpAndSettle();
+        final pickerRect = tester.getRect(find.byType(AcpSlashCommandPicker));
+        final lastFinder = find.text('/cmd-${commands.length - 1}');
+        expect(lastFinder, findsOneWidget);
+        final lastRect = tester.getRect(lastFinder);
+        expect(lastRect.bottom, lessThanOrEqualTo(pickerRect.bottom));
+
+        // Move back up to a row above the viewport and ensure it scrolls into view.
+        await tester.pumpWidget(buildPicker(2));
+        await tester.pumpAndSettle();
+        final upperFinder = find.text('/cmd-2');
+        expect(upperFinder, findsOneWidget);
+        final upperRect = tester.getRect(upperFinder);
+        expect(upperRect.top, greaterThanOrEqualTo(pickerRect.top));
+        expect(upperRect.bottom, lessThanOrEqualTo(pickerRect.bottom));
+      },
+    );
   });
 }

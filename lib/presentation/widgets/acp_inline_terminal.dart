@@ -501,30 +501,11 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
                             AcpInlineTerminalPhase.starting) ...[
                           CursorBlock(color: accentOnHeader, size: 10),
                           const SizedBox(width: 4),
-                        ] else if (interactive) ...[
-                          if (focused)
-                            _FocusedBadge(
-                              surface: surfaces.header,
-                              accent: scheme.tertiary,
-                            )
-                          else
-                            GestureDetector(
-                              onTap: _focusTerminal,
-                              behavior: HitTestBehavior.opaque,
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 4,
-                                  vertical: 6,
-                                ),
-                                child: Text(
-                                  'Tap to type',
-                                  style: mono.copyWith(
-                                    fontSize: 10.5,
-                                    color: surfaces.mutedText,
-                                  ),
-                                ),
-                              ),
-                            ),
+                        ] else if (interactive && focused) ...[
+                          _FocusedBadge(
+                            surface: surfaces.header,
+                            accent: scheme.tertiary,
+                          ),
                         ] else if (exitBadge != null)
                           _InlineExitPill(
                             exit: exitBadge,
@@ -614,7 +595,48 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
                   ),
                 )
               else if (viewport != null)
-                viewport
+                Stack(
+                  children: [
+                    viewport,
+                    if (interactive && !focused)
+                      Positioned(
+                        right: 8,
+                        bottom: 6,
+                        child: Semantics(
+                          button: true,
+                          label: 'Tap to type in terminal',
+                          excludeSemantics: true,
+                          onTap: _focusTerminal,
+                          child: GestureDetector(
+                            onTap: _focusTerminal,
+                            behavior: HitTestBehavior.opaque,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: surfaces.header.withValues(alpha: 0.92),
+                                borderRadius: BorderRadius.circular(
+                                  FluttyTheme.radiusSm,
+                                ),
+                                border: Border.all(color: surfaces.divider),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 4,
+                                ),
+                                child: Text(
+                                  'Tap to type',
+                                  style: mono.copyWith(
+                                    fontSize: 10.5,
+                                    color: surfaces.mutedText,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                )
               else
                 Padding(
                   padding: const EdgeInsets.symmetric(

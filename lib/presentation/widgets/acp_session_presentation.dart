@@ -11,6 +11,7 @@ import '../../domain/models/acp_session_activity.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/acp_updates.dart';
 import '../../domain/models/terminal_progress.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 
 /// A short, mono status label plus a color role for an ACP connection status.
 @immutable
@@ -139,12 +140,22 @@ enum AcpStatusTone {
 
 /// Resolves a [tone] to a concrete color from [scheme], never using color as
 /// the only signal (labels and icons always accompany it).
-Color acpStatusColor(ColorScheme scheme, AcpStatusTone tone) => switch (tone) {
-  AcpStatusTone.active => scheme.primary,
-  AcpStatusTone.neutral => scheme.onSurfaceVariant,
-  AcpStatusTone.warning => scheme.tertiary,
-  AcpStatusTone.error => scheme.error,
-};
+///
+/// When [background] is supplied, the color is lifted to WCAG AA (4.5:1)
+/// against that surface so dark-mode status labels remain legible.
+Color acpStatusColor(
+  ColorScheme scheme,
+  AcpStatusTone tone, {
+  Color? background,
+}) {
+  final raw = switch (tone) {
+    AcpStatusTone.active => scheme.primary,
+    AcpStatusTone.neutral => scheme.onSurfaceVariant,
+    AcpStatusTone.warning => scheme.tertiary,
+    AcpStatusTone.error => scheme.error,
+  };
+  return background == null ? raw : legibleColor(raw, background: background);
+}
 
 /// Maps a coarse [status] onto a display descriptor.
 AcpStatusDisplay acpStatusDisplay(AcpConnectionStatus status) =>
@@ -230,7 +241,7 @@ AcpStatusDisplay acpActivitySnapshotDisplay(AcpActivitySnapshot snapshot) {
     return const AcpStatusDisplay(
       label: 'waiting for input',
       icon: Icons.pending_actions,
-      tone: AcpStatusTone.warning,
+      tone: AcpStatusTone.error,
       needsInput: true,
     );
   }

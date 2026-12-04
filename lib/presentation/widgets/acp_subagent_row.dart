@@ -1,11 +1,13 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
 import 'acp_live_tool_ticker.dart';
 import 'acp_subagent_controls.dart';
 import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
+import 'cursor_block.dart';
 
 /// Opens a child conversation and previews its current tool activity.
 class AcpSubagentRow extends StatelessWidget {
@@ -57,6 +59,29 @@ class AcpSubagentRow extends StatelessWidget {
     AcpSubagentToolActivity? activity,
   ) {
     final description = agent.description;
+    final lowerStatus = agent.statusLabel.trim().toLowerCase();
+    final isRunning =
+        (activity?.running ?? false) ||
+        lowerStatus == 'running' ||
+        lowerStatus == 'working';
+    final isFailed = lowerStatus == 'failed' || lowerStatus == 'error';
+    final isCompleted = lowerStatus == 'completed' || lowerStatus == 'done';
+    final statusColor = isRunning
+        ? legibleColor(colors.primary, background: colors.surface)
+        : isFailed
+        ? legibleColor(colors.error, background: colors.surface)
+        : colors.onSurfaceVariant;
+    final leading = isRunning
+        ? CursorBlock(color: statusColor, size: 10)
+        : Icon(
+            isFailed
+                ? Icons.error_outline
+                : isCompleted
+                ? Icons.check_circle_outline
+                : Icons.account_tree_outlined,
+            size: AcpCardMetrics.leadingExtent,
+            color: statusColor,
+          );
     return Semantics(
       button: true,
       label: [
@@ -88,13 +113,7 @@ class AcpSubagentRow extends StatelessWidget {
                 child: LayoutBuilder(
                   builder: (context, constraints) => Row(
                     children: [
-                      AcpCardLeading(
-                        child: Icon(
-                          Icons.account_tree_outlined,
-                          size: AcpCardMetrics.leadingExtent,
-                          color: colors.onSurfaceVariant,
-                        ),
-                      ),
+                      AcpCardLeading(child: leading),
                       const SizedBox(width: AcpCardMetrics.leadingGap),
                       Expanded(
                         child: Column(
@@ -131,7 +150,10 @@ class AcpSubagentRow extends StatelessWidget {
                           style: AcpChatTypography.monoStyleOf(context)
                               .copyWith(
                                 fontSize: 12,
-                                color: colors.onSurfaceVariant,
+                                fontWeight: isRunning || isFailed
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
+                                color: statusColor,
                               ),
                         ),
                       ),

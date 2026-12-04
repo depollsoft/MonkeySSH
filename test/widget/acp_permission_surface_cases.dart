@@ -5,6 +5,7 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart' as session;
+import 'package:monkeyssh/domain/models/acp_tool_subject.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
 
@@ -53,8 +54,9 @@ void registerAcpPermissionSurfaceTests() {
       await _pump(tester, [prompt]);
 
       expect(find.text('Allow'), findsOneWidget);
-      expect(find.text('Always allow'), findsOneWidget);
       expect(find.text('Reject'), findsOneWidget);
+      expect(find.text('More'), findsOneWidget);
+      expect(find.text('Always allow'), findsNothing);
       expect(
         find.ancestor(
           of: find.text('Allow'),
@@ -64,18 +66,21 @@ void registerAcpPermissionSurfaceTests() {
       );
       expect(
         find.ancestor(
-          of: find.text('Always allow'),
+          of: find.text('Reject'),
           matching: find.byType(OutlinedButton),
         ),
         findsOneWidget,
       );
-      expect(
-        find.ancestor(
-          of: find.text('Reject'),
-          matching: find.byType(TextButton),
-        ),
-        findsOneWidget,
-      );
+
+      // Persistent permission options live behind More to prevent accidental
+      // thumb slips next to Allow once.
+      await tester.tap(find.text('More'));
+      await tester.pumpAndSettle();
+      expect(find.text('Always allow'), findsOneWidget);
+      expect(find.text('Cancel request'), findsOneWidget);
+      // Close the menu before tapping Allow.
+      await tester.tapAt(const Offset(5, 5));
+      await tester.pumpAndSettle();
 
       await tester.tap(find.text('Allow'));
       await tester.pump();
@@ -159,6 +164,51 @@ void registerAcpPermissionSurfaceTests() {
         isNotNull,
       );
     });
+
+    testWidgets(
+      'expands long commands so users inspect full text before approval',
+      (tester) async {
+        const longCommand =
+            'git push origin fix/ssh-reconnect-backoff-and-verify-remote-session-id-before-reattach --force-with-lease';
+        final prompt = AcpToolPermissionPrompt(
+          stableKey: 'long-cmd',
+          title: 'Allow Run shell command?',
+          locationLine: 'mac-studio · …/MonkeySSH',
+          contextLine: longCommand,
+          options: const [
+            AcpPermissionOption(
+              id: 'opt-allow',
+              name: 'Allow once',
+              kind: AcpPermissionOptionKind.allowOnce,
+            ),
+            AcpPermissionOption(
+              id: 'opt-reject',
+              name: 'Reject once',
+              kind: AcpPermissionOptionKind.rejectOnce,
+            ),
+          ],
+          onSelect: (_) async {},
+          onCancel: () async {},
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 340,
+                child: AcpPermissionSurface(prompts: [prompt]),
+              ),
+            ),
+          ),
+        );
+
+        expect(find.text('mac-studio · …/MonkeySSH'), findsOneWidget);
+        expect(find.text('Show full command'), findsOneWidget);
+        await tester.tap(find.text('Show full command'));
+        await tester.pump();
+        expect(find.text('Hide full command'), findsOneWidget);
+        expect(find.byType(SelectableText), findsOneWidget);
+      },
+    );
 
     testWidgets('write prompt shows metadata but hides content by default', (
       tester,
@@ -361,5 +411,150 @@ void registerAcpPermissionSurfaceTests() {
         isTrue,
       );
     });
+
+    testWidgets(
+      'expands unabridged multiline command carried through acpToolPromptFromSession',
+      (tester) async {
+        const fullCommand =
+            'echo step 1\nrm -rf /tmp/staging\ncurl -X POST https://example.test/deploy';
+        const toolCall = AcpToolCallUpdate(
+          toolCallId: 'tool-multi',
+          title: 'Run shell command',
+          toolKind: AcpToolKind.execute,
+          rawInput: {'command': fullCommand},
+        );
+        final pending = session.AcpPendingPermission(
+          requestKey: 'req-multi',
+          sessionId: 'sess',
+          toolCallId: 'tool-multi',
+          options: const [
+            AcpPermissionOption(
+              id: 'allow-once',
+              name: 'Allow once',
+              kind: AcpPermissionOptionKind.allowOnce,
+            ),
+          ],
+          requestedAt: DateTime(2026),
+          title: toolCall.title,
+          toolKind: toolCall.toolKind,
+          subject: acpToolCallSubject(toolCall),
+          fullSubject: acpToolCallFullSubject(toolCall),
+        );
+        final prompt = acpToolPromptFromSession(
+          pending,
+          onSelect: (_) async {},
+          onCancel: () async {},
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 340,
+                child: AcpPermissionSurface(prompts: [prompt]),
+              ),
+            ),
+          ),
+        );
+
+        expect(find.text('echo step 1 …'), findsOneWidget);
+        expect(find.text('Show full command'), findsOneWidget);
+
+        await tester.tap(find.text('Show full command'));
+        await tester.pumpAndSettle();
+
+        expect(find.text(fullCommand), findsOneWidget);
+        expect(find.text('Hide full command'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'keeps persistent-only rules inside More instead of promoting them',
+      (tester) async {
+        final selected = <String>[];
+        await _pump(tester, [
+          AcpToolPermissionPrompt(
+            stableKey: 'session:s:persist-only',
+            title: 'Allow Run shell command?',
+            options: const [
+              AcpPermissionOption(
+                id: 'allow-always',
+                name: 'Always allow',
+                kind: AcpPermissionOptionKind.allowAlways,
+              ),
+              AcpPermissionOption(
+                id: 'reject-always',
+                name: 'Always reject',
+                kind: AcpPermissionOptionKind.rejectAlways,
+              ),
+            ],
+            onSelect: (id) async => selected.add(id),
+            onCancel: () async {},
+          ),
+        ]);
+
+        // Neither persistent rule should be promoted onto the primary row.
+        expect(find.text('Always allow'), findsNothing);
+        expect(find.text('Always reject'), findsNothing);
+        expect(find.text('More'), findsOneWidget);
+
+        await tester.tap(find.text('More'));
+        await tester.pumpAndSettle();
+        expect(find.text('Always allow'), findsOneWidget);
+        expect(find.text('Always reject'), findsOneWidget);
+
+        await tester.tap(find.text('Always allow'));
+        await tester.pumpAndSettle();
+        expect(selected, ['allow-always']);
+      },
+    );
+
+    testWidgets(
+      'offers disclosure when a title-duplicated command overflows a narrow width',
+      (tester) async {
+        const command =
+            'git push origin fix/ssh-reconnect-backoff --force-with-lease --verbose';
+        final pending = session.AcpPendingPermission(
+          requestKey: 'req-narrow-title',
+          sessionId: 'sess',
+          toolCallId: 'tool-narrow',
+          options: const [
+            AcpPermissionOption(
+              id: 'allow-once',
+              name: 'Allow once',
+              kind: AcpPermissionOptionKind.allowOnce,
+            ),
+          ],
+          requestedAt: DateTime(2026),
+          title: command,
+          toolKind: AcpToolKind.execute,
+          subject: command,
+          fullSubject: command,
+        );
+        final prompt = acpToolPromptFromSession(
+          pending,
+          onSelect: (_) async {},
+          onCancel: () async {},
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 240,
+                child: AcpPermissionSurface(prompts: [prompt]),
+              ),
+            ),
+          ),
+        );
+
+        expect(find.text('Show full command'), findsOneWidget);
+        await tester.tap(find.text('Show full command'));
+        await tester.pumpAndSettle();
+        expect(find.byType(SelectableText), findsOneWidget);
+        expect(
+          tester.widget<SelectableText>(find.byType(SelectableText)).data,
+          command,
+        );
+      },
+    );
   });
 }

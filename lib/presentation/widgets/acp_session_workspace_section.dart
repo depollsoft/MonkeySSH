@@ -302,7 +302,14 @@ class AcpSessionWorkspaceSection extends StatelessWidget {
                 ),
               ),
             ),
-          const SizedBox(height: FluttyTheme.spacingSm),
+          const SizedBox(height: FluttyTheme.spacingMd),
+          Padding(
+            padding: const EdgeInsets.only(bottom: FluttyTheme.spacingXs),
+            child: Text(
+              'Workspace instructions',
+              style: Theme.of(context).textTheme.labelLarge,
+            ),
+          ),
           _InstructionsField(
             key: ObjectKey(controller.instructions),
             controller: controller,
@@ -373,13 +380,12 @@ class _InstructionsFieldState extends State<_InstructionsField> {
     maxLines: 5,
     maxLength: kAcpWorkspaceInstructionsMaxLength,
     decoration: InputDecoration(
-      labelText: 'Workspace instructions',
-      hintText: 'Use saved instructions for this folder',
+      hintText: 'Optional instructions for this host and folder',
       helperText: _error ?? 'Saved on this device for this host and folder.',
       helperMaxLines: 2,
       suffixIcon: IconButton(
         tooltip: 'Load saved instructions',
-        icon: const Icon(Icons.folder_open_outlined),
+        icon: const Icon(Icons.description_outlined),
         onPressed:
             !widget.enabled ||
                 _loading ||
