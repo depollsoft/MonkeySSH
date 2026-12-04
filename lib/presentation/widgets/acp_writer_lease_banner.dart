@@ -192,7 +192,7 @@ class _AcpWriterLeaseBannerState extends State<AcpWriterLeaseBanner>
           label: liveLabel.toString(),
           excludeSemantics: true,
           child: Text(
-            'controlled by $device',
+            'controlled by $device · read-only',
             style: mono.copyWith(
               color: scheme.onSurface,
               fontSize: 12,

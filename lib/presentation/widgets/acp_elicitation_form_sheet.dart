@@ -6,11 +6,11 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_elicitation.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_elicitation_draft.dart';
 import '../models/acp_elicitation_questions.dart';
 import 'acp_elicitation_choices.dart';
 import 'acp_elicitation_sheet_parts.dart';
-import 'cursor_block.dart';
 
 /// How the user answered a form-mode elicitation sheet.
 sealed class AcpElicitationFormOutcome {
@@ -1037,10 +1037,6 @@ class _SheetHeader extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(FluttyTheme.spacingLg, 0, 8, 4),
       child: Row(
         children: [
-          ExcludeSemantics(
-            child: CursorBlock(color: scheme.onSurface, size: 9),
-          ),
-          const SizedBox(width: 10),
           Expanded(
             child: Semantics(
               header: true,
@@ -1065,7 +1061,7 @@ class _SheetHeader extends StatelessWidget {
           ),
           IconButton(
             tooltip: 'Answer later',
-            icon: const Icon(Icons.close),
+            icon: const Icon(Icons.keyboard_arrow_down_rounded),
             color: scheme.onSurfaceVariant,
             onPressed: onClose,
           ),
@@ -1365,9 +1361,18 @@ class _FieldLabel extends StatelessWidget {
             TextSpan(
               text: field.label,
               children: [
-                // Only the minority is marked: optional fields, when some
-                // are required.
-                if (markOptional && !field.isRequired)
+                if (markOptional && field.isRequired)
+                  TextSpan(
+                    text: '  required',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: legibleColor(
+                        scheme.primary,
+                        background: scheme.surface,
+                      ),
+                      fontWeight: FontWeight.w600,
+                    ),
+                  )
+                else if (markOptional && !field.isRequired)
                   TextSpan(
                     text: '  optional',
                     style: theme.textTheme.bodySmall?.copyWith(

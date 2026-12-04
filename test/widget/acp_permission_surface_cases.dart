@@ -53,8 +53,9 @@ void registerAcpPermissionSurfaceTests() {
       await _pump(tester, [prompt]);
 
       expect(find.text('Allow'), findsOneWidget);
-      expect(find.text('Always allow'), findsOneWidget);
       expect(find.text('Reject'), findsOneWidget);
+      expect(find.text('More'), findsOneWidget);
+      expect(find.text('Always allow'), findsNothing);
       expect(
         find.ancestor(
           of: find.text('Allow'),
@@ -64,18 +65,21 @@ void registerAcpPermissionSurfaceTests() {
       );
       expect(
         find.ancestor(
-          of: find.text('Always allow'),
+          of: find.text('Reject'),
           matching: find.byType(OutlinedButton),
         ),
         findsOneWidget,
       );
-      expect(
-        find.ancestor(
-          of: find.text('Reject'),
-          matching: find.byType(TextButton),
-        ),
-        findsOneWidget,
-      );
+
+      // Persistent permission options live behind More to prevent accidental
+      // thumb slips next to Allow once.
+      await tester.tap(find.text('More'));
+      await tester.pumpAndSettle();
+      expect(find.text('Always allow'), findsOneWidget);
+      expect(find.text('Cancel request'), findsOneWidget);
+      // Close the menu before tapping Allow.
+      await tester.tapAt(const Offset(5, 5));
+      await tester.pumpAndSettle();
 
       await tester.tap(find.text('Allow'));
       await tester.pump();
@@ -159,6 +163,42 @@ void registerAcpPermissionSurfaceTests() {
         isNotNull,
       );
     });
+
+    testWidgets(
+      'expands long commands so users inspect full text before approval',
+      (tester) async {
+        const longCommand =
+            'git push origin fix/ssh-reconnect-backoff-and-verify-remote-session-id-before-reattach --force-with-lease';
+        final prompt = AcpToolPermissionPrompt(
+          stableKey: 'long-cmd',
+          title: 'Allow Run shell command?',
+          locationLine: 'mac-studio · …/MonkeySSH',
+          contextLine: longCommand,
+          options: const [
+            AcpPermissionOption(
+              id: 'opt-allow',
+              name: 'Allow once',
+              kind: AcpPermissionOptionKind.allowOnce,
+            ),
+            AcpPermissionOption(
+              id: 'opt-reject',
+              name: 'Reject once',
+              kind: AcpPermissionOptionKind.rejectOnce,
+            ),
+          ],
+          onSelect: (_) async {},
+          onCancel: () async {},
+        );
+        await _pump(tester, [prompt]);
+
+        expect(find.text('mac-studio · …/MonkeySSH'), findsOneWidget);
+        expect(find.text('Show full command'), findsOneWidget);
+        await tester.tap(find.text('Show full command'));
+        await tester.pump();
+        expect(find.text('Hide full command'), findsOneWidget);
+        expect(find.byType(SelectableText), findsOneWidget);
+      },
+    );
 
     testWidgets('write prompt shows metadata but hides content by default', (
       tester,
