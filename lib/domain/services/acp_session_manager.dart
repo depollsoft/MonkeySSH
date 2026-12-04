@@ -660,7 +660,7 @@ class AcpSessionManager {
   /// Returns `true` when the session was reconciled or an immediate retry was
   /// started.
   bool retryReconnect(AcpSessionKey key, {bool resetAttempts = false}) {
-    if (_disposed) return false;
+    if (_disposed || _appLocked) return false;
     final controller = _controllerFor(key);
     if (controller == null) return false;
     return controller.retryReconnect(resetAttempts: resetAttempts);
@@ -3944,6 +3944,10 @@ class _BridgeAttachment {
   StreamSubscription<AcpBackgroundWorkSnapshot>? _backgroundSnapshotsSub;
   StreamSubscription<AcpSessionNotification>? _backgroundUpdatesSub;
   StreamSubscription<MonkeyMuxAcpTransportState>? _backgroundTransportSub;
+  MonkeyMuxAcpTransportState? _latestTransportState;
+
+  /// Latest transport state observed on this shared attachment, if any.
+  MonkeyMuxAcpTransportState? get latestTransportState => _latestTransportState;
 
   /// Fires whenever attachment-scoped live background commands or watches
   /// change (from a bridge snapshot, live tool update, expiry, or disconnect).
@@ -4020,6 +4024,7 @@ class _BridgeAttachment {
   }
 
   void _onBackgroundTransportState(MonkeyMuxAcpTransportState state) {
+    _latestTransportState = state;
     if (state.status != MonkeyMuxAcpTransportStatus.connected &&
         state.status != MonkeyMuxAcpTransportStatus.connecting &&
         _backgroundWork.reset()) {
@@ -5699,6 +5704,14 @@ class _SessionController {
     _transportSub = attachment.transportStates.listen(_onTransportState);
     _transportErrorSub = attachment.transportErrors.listen(_onTransportError);
     _subscribeAuthStatus();
+    // Seed from a shared attachment that already entered reconnect backoff
+    // before this controller subscribed, so setup completion does not promote
+    // a disconnected session to ready.
+    final latest = attachment.latestTransportState;
+    if (latest != null &&
+        latest.status == MonkeyMuxAcpTransportStatus.reconnecting) {
+      _onTransportState(latest);
+    }
   }
 
   void _subscribeSessionStreams() {
@@ -7536,20 +7549,19 @@ class _SessionController {
         }
       }
       _setupStatus = null;
-      _update(
-        (s) => s.copyWith(
-          status:
-              s.status == AcpConnectionStatus.connecting ||
-                  s.status == AcpConnectionStatus.initializing
-              ? AcpConnectionStatus.ready
-              : s.status,
+      _update((s) {
+        final promoted =
+            s.status == AcpConnectionStatus.connecting ||
+            s.status == AcpConnectionStatus.initializing;
+        return s.copyWith(
+          status: promoted ? AcpConnectionStatus.ready : s.status,
           promptStatus: detachedTurnRunning
               ? AcpPromptStatus.streaming
               : AcpPromptStatus.idle,
-          clearError: true,
-          clearDetachReason: true,
-        ),
-      );
+          clearError: promoted,
+          clearDetachReason: promoted,
+        );
+      });
       if (_backgroundIngest) setBackgroundIngest(background: false);
       if (detachedTurnRunning) {
         _startDetachedTurnMonitor();

@@ -4228,6 +4228,12 @@ void registerDomainServicesAcpSessionManagerTests() {
           AcpConnectionStatus.reconnecting,
         );
 
+        // When app is locked, retryReconnect does not wake the transport.
+        manager.setAppLocked(locked: true);
+        expect(manager.retryReconnect(key), isFalse);
+        expect(connector.reconnectNowCalls, isEmpty);
+        manager.setAppLocked(locked: false);
+
         // When transport is still disconnected, retryReconnect delegates to
         // transport.reconnectNow.
         expect(manager.retryReconnect(key, resetAttempts: true), isTrue);
