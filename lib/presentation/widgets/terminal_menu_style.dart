@@ -1,5 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../app/theme.dart';
+
 /// Shared visual styling for terminal menus.
 class TerminalMenuStyles {
   const TerminalMenuStyles._();
@@ -22,8 +24,11 @@ class TerminalMenuStyles {
   /// Gap between a terminal menu icon and its label.
   static const iconLabelGap = 12.0;
 
-  /// Elevation shared by terminal menu surfaces.
+  /// Elevation shared by floating terminal toolbar menus.
   static const elevation = 8.0;
+
+  /// Vertical padding inside the overflow menu container.
+  static const overflowMenuVerticalPadding = 6.0;
 
   /// Radius shared by terminal menu surfaces.
   static const borderRadius = 12.0;
@@ -77,6 +82,44 @@ class TerminalMenuStyles {
         : WidgetStatePropertyAll<Size>(maximumSize),
   );
 
+  /// Returns the hairline-bordered [MenuStyle] used by the terminal overflow
+  /// menu and its cascading submenus.
+  ///
+  /// On dark themes depth comes from the Raised Slate surface and 1px hairline
+  /// border at elevation 0; light themes keep restrained elevation alongside
+  /// the same hairline border.
+  static MenuStyle overflowMenuStyle(
+    BuildContext context, {
+    Size? minimumSize,
+    Size? maximumSize,
+  }) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    return MenuStyle(
+      backgroundColor: WidgetStatePropertyAll<Color>(surfaceColor(context)),
+      elevation: WidgetStatePropertyAll<double>(isDark ? 0 : 1),
+      shadowColor: WidgetStatePropertyAll<Color>(
+        isDark ? Colors.transparent : theme.shadowColor.withAlpha(32),
+      ),
+      shape: WidgetStatePropertyAll<OutlinedBorder>(
+        RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(borderRadius),
+          side: BorderSide(color: colorScheme.outline),
+        ),
+      ),
+      padding: const WidgetStatePropertyAll<EdgeInsetsGeometry>(
+        EdgeInsets.symmetric(vertical: overflowMenuVerticalPadding),
+      ),
+      minimumSize: minimumSize == null
+          ? null
+          : WidgetStatePropertyAll<Size>(minimumSize),
+      maximumSize: maximumSize == null
+          ? null
+          : WidgetStatePropertyAll<Size>(maximumSize),
+    );
+  }
+
   /// Returns the shared terminal menu button style.
   static ButtonStyle itemButtonStyle(BuildContext context) => ButtonStyle(
     minimumSize: const WidgetStatePropertyAll<Size>(Size(0, itemHeight)),
@@ -92,6 +135,90 @@ class TerminalMenuStyles {
     }),
     iconSize: const WidgetStatePropertyAll<double>(iconSize),
     textStyle: WidgetStatePropertyAll<TextStyle?>(itemTextStyle(context)),
+  );
+
+  /// Returns the button style for terminal overflow menu rows.
+  ///
+  /// Primary labels use [ColorScheme.onSurface] while resting icons step back
+  /// to [ColorScheme.onSurfaceVariant]. Destructive actions pair
+  /// [ColorScheme.error] ink with an explicit icon.
+  static ButtonStyle overflowItemButtonStyle(
+    BuildContext context, {
+    bool destructive = false,
+  }) => ButtonStyle(
+    minimumSize: const WidgetStatePropertyAll<Size>(Size(0, itemHeight)),
+    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+    padding: const WidgetStatePropertyAll<EdgeInsetsGeometry>(
+      EdgeInsets.symmetric(horizontal: itemHorizontalPadding),
+    ),
+    foregroundColor: WidgetStateProperty.resolveWith<Color?>((states) {
+      final colorScheme = Theme.of(context).colorScheme;
+      final base = destructive ? colorScheme.error : colorScheme.onSurface;
+      if (states.contains(WidgetState.disabled)) {
+        return base.withAlpha(112);
+      }
+      return base;
+    }),
+    iconColor: WidgetStateProperty.resolveWith<Color?>((states) {
+      final colorScheme = Theme.of(context).colorScheme;
+      final base = destructive
+          ? colorScheme.error
+          : colorScheme.onSurfaceVariant;
+      if (states.contains(WidgetState.disabled)) {
+        return base.withAlpha(112);
+      }
+      return base;
+    }),
+    iconSize: const WidgetStatePropertyAll<double>(iconSize),
+    textStyle: WidgetStatePropertyAll<TextStyle?>(itemTextStyle(context)),
+  );
+
+  /// Builds a lowercase display-mono section header for overflow menu groups.
+  static Widget sectionHeader(
+    BuildContext context,
+    String title, {
+    bool first = false,
+  }) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return ExcludeFocus(
+      child: Semantics(
+        header: true,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            itemHorizontalPadding,
+            first ? 4 : 8,
+            itemHorizontalPadding,
+            2,
+          ),
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              softWrap: false,
+              style: FluttyTheme.displayMono(
+                fontSize: 11,
+                color: colorScheme.onSurfaceVariant,
+                letterSpacing: 0.4,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Builds a subtle inset hairline divider between overflow menu sections.
+  static Widget sectionDivider(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 4),
+    child: Divider(
+      height: 1,
+      thickness: 1,
+      indent: itemHorizontalPadding,
+      endIndent: itemHorizontalPadding,
+      color: Theme.of(context).colorScheme.outlineVariant,
+    ),
   );
 
   /// Wraps custom menu content in the shared terminal menu surface.
