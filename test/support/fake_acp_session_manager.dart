@@ -50,8 +50,9 @@ class RecordingAcpSessionManager extends AcpSessionManager {
   @override
   Future<AcpPromptResult> prompt(
     AcpSessionKey key,
-    List<AcpContentBlock> content,
-  ) async {
+    List<AcpContentBlock> content, {
+    void Function(String localMessageId)? onQueued,
+  }) async {
     prompts.add(List<AcpContentBlock>.of(content));
     final gate = promptGate;
     if (gate != null) {
@@ -68,6 +69,103 @@ class RecordingAcpSessionManager extends AcpSessionManager {
   @override
   Future<void> cancelPrompt(AcpSessionKey key) async {
     cancelCount++;
+  }
+}
+
+/// A [RecordingAcpSessionManager] that simulates a local FIFO prompt queue so
+/// composer and persistence tests can exercise cancel and in-place edit flows.
+class QueuedAcpSessionManager extends RecordingAcpSessionManager {
+  var _nextLocalId = 1;
+
+  /// Queued prompts by local message id, in FIFO order.
+  final Map<
+    String,
+    ({List<AcpContentBlock> content, Completer<AcpPromptResult> completer})
+  >
+  queued =
+      <
+        String,
+        ({List<AcpContentBlock> content, Completer<AcpPromptResult> completer})
+      >{};
+
+  /// The local message id currently held for editing, if any.
+  String? editingId;
+
+  /// Calls made to [endEditingQueuedPrompt].
+  final List<String> endedEditingIds = <String>[];
+
+  /// Calls made to [replaceQueuedPrompt], in order.
+  final List<({String id, List<AcpContentBlock> content})> replacements =
+      <({String id, List<AcpContentBlock> content})>[];
+
+  /// Optional error thrown synchronously by [replaceQueuedPrompt].
+  Object? throwOnReplace;
+
+  @override
+  Future<AcpPromptResult> prompt(
+    AcpSessionKey key,
+    List<AcpContentBlock> content, {
+    void Function(String localMessageId)? onQueued,
+  }) {
+    final snapshot = List<AcpContentBlock>.of(content);
+    prompts.add(snapshot);
+    final id = 'local-user-${_nextLocalId++}';
+    final completer = Completer<AcpPromptResult>();
+    queued[id] = (content: snapshot, completer: completer);
+    onQueued?.call(id);
+    return completer.future;
+  }
+
+  @override
+  bool cancelQueuedPrompt(AcpSessionKey key, String localMessageId) {
+    final removed = queued.remove(localMessageId);
+    if (removed == null) return false;
+    if (editingId == localMessageId) editingId = null;
+    if (!removed.completer.isCompleted) {
+      removed.completer.completeError(
+        const AcpQueuedPromptCancelledException(),
+      );
+    }
+    return true;
+  }
+
+  @override
+  List<AcpContentBlock>? beginEditingQueuedPrompt(
+    AcpSessionKey key,
+    String localMessageId,
+  ) {
+    final entry = queued[localMessageId];
+    if (entry == null) return null;
+    editingId = localMessageId;
+    return entry.content;
+  }
+
+  @override
+  void endEditingQueuedPrompt(AcpSessionKey key, String localMessageId) {
+    endedEditingIds.add(localMessageId);
+    if (editingId == localMessageId) {
+      editingId = null;
+    }
+  }
+
+  @override
+  bool replaceQueuedPrompt(
+    AcpSessionKey key,
+    String localMessageId,
+    List<AcpContentBlock> content,
+  ) {
+    final existing = queued[localMessageId];
+    if (existing == null) return false;
+    final error = throwOnReplace;
+    if (error != null) {
+      // ignore: only_throw_errors
+      throw error;
+    }
+    final snapshot = List<AcpContentBlock>.of(content);
+    queued[localMessageId] = (content: snapshot, completer: existing.completer);
+    replacements.add((id: localMessageId, content: snapshot));
+    if (editingId == localMessageId) editingId = null;
+    return true;
   }
 }
 
@@ -592,8 +690,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
   @override
   Future<AcpPromptResult> prompt(
     AcpSessionKey key,
-    List<AcpContentBlock> content,
-  ) async {
+    List<AcpContentBlock> content, {
+    void Function(String localMessageId)? onQueued,
+  }) async {
     sentPrompts.add(List<AcpContentBlock>.of(content));
     sentPromptKeys.add(key);
     final error = promptError;
@@ -602,6 +701,133 @@ class FakeAcpSessionManager extends AcpSessionManager {
       throw error;
     }
     return AcpPromptResult(stopReason: promptStopReason);
+  }
+
+  /// Calls to [cancelQueuedPrompt], in order.
+  final List<String> cancelledQueuedIds = <String>[];
+
+  /// Calls to [replaceQueuedPrompt], in order.
+  final List<({String id, List<AcpContentBlock> content})> replacedQueued =
+      <({String id, List<AcpContentBlock> content})>[];
+
+  void _updateSession(
+    AcpSessionKey key,
+    AcpSessionState Function(AcpSessionState current) transform,
+  ) {
+    final sessions = [
+      for (final session in _current.sessions)
+        if (session.key == key) transform(session) else session,
+    ];
+    emit(
+      AcpSessionManagerState(
+        sessions: sessions,
+        selectedKey: _current.selectedKey,
+      ),
+    );
+  }
+
+  @override
+  bool cancelQueuedPrompt(AcpSessionKey key, String localMessageId) {
+    final session = _current.byKeyValue(key.value);
+    if (session == null) return false;
+    final remaining = [
+      for (final prompt in session.timeline.queuedPrompts)
+        if (prompt.messageId != localMessageId) prompt,
+    ];
+    if (remaining.length == session.timeline.queuedPrompts.length) return false;
+    cancelledQueuedIds.add(localMessageId);
+    _updateSession(
+      key,
+      (s) => s.copyWith(
+        clearEditingQueuedMessageId: s.editingQueuedMessageId == localMessageId,
+        timeline: AcpTimeline(
+          entries: s.timeline.entries,
+          queuedPrompts: remaining,
+          overflowed: s.timeline.overflowed,
+          source: s.timeline.source,
+          cursors: s.timeline.cursors,
+          childLabels: s.timeline.childLabels,
+        ),
+      ),
+    );
+    return true;
+  }
+
+  @override
+  List<AcpContentBlock>? beginEditingQueuedPrompt(
+    AcpSessionKey key,
+    String localMessageId,
+  ) {
+    final session = _current.byKeyValue(key.value);
+    if (session == null) return null;
+    AcpMessageEntry? target;
+    for (final prompt in session.timeline.queuedPrompts) {
+      if (prompt.messageId == localMessageId) {
+        target = prompt;
+        break;
+      }
+    }
+    if (target == null) return null;
+    _updateSession(
+      key,
+      (s) => s.copyWith(editingQueuedMessageId: localMessageId),
+    );
+    return target.content;
+  }
+
+  @override
+  void endEditingQueuedPrompt(AcpSessionKey key, String localMessageId) {
+    final session = _current.byKeyValue(key.value);
+    if (session == null || session.editingQueuedMessageId != localMessageId) {
+      return;
+    }
+    _updateSession(key, (s) => s.copyWith(clearEditingQueuedMessageId: true));
+  }
+
+  @override
+  bool replaceQueuedPrompt(
+    AcpSessionKey key,
+    String localMessageId,
+    List<AcpContentBlock> content,
+  ) {
+    final session = _current.byKeyValue(key.value);
+    if (session == null) return false;
+    var found = false;
+    final snapshot = List<AcpContentBlock>.of(content);
+    final updated = [
+      for (final prompt in session.timeline.queuedPrompts)
+        if (prompt.messageId == localMessageId)
+          () {
+            found = true;
+            return AcpMessageEntry(
+              role: prompt.role,
+              order: prompt.order,
+              messageId: prompt.messageId,
+              queued: true,
+              startedAt: prompt.startedAt,
+              content: snapshot,
+            );
+          }()
+        else
+          prompt,
+    ];
+    if (!found) return false;
+    replacedQueued.add((id: localMessageId, content: snapshot));
+    _updateSession(
+      key,
+      (s) => s.copyWith(
+        clearEditingQueuedMessageId: s.editingQueuedMessageId == localMessageId,
+        timeline: AcpTimeline(
+          entries: s.timeline.entries,
+          queuedPrompts: updated,
+          overflowed: s.timeline.overflowed,
+          source: s.timeline.source,
+          cursors: s.timeline.cursors,
+          childLabels: s.timeline.childLabels,
+        ),
+      ),
+    );
+    return true;
   }
 
   @override

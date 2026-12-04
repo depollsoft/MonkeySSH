@@ -364,6 +364,7 @@ class _AcpComposerState extends State<AcpComposer>
   var _highlightedSlash = 0;
   var _lastSlashActive = false;
   late String _lastText;
+  String? _lastEditingQueuedMessageId;
   var _hadFocus = false;
   var _expanded = true;
   var _reduceMotion = false;
@@ -400,6 +401,7 @@ class _AcpComposerState extends State<AcpComposer>
     super.initState();
     _text = TextEditingController(text: _controller.text);
     _lastText = _controller.text;
+    _lastEditingQueuedMessageId = _controller.editingQueuedMessageId;
     _focusNode = FocusNode(onKeyEvent: _handleKey);
     _expanded = _wantsExpanded;
     _expansion = AnimationController(
@@ -457,6 +459,7 @@ class _AcpComposerState extends State<AcpComposer>
       _highlightedSlash = 0;
       _lastSlashActive = widget.controller.isSlashActive;
       _lastText = widget.controller.text;
+      _lastEditingQueuedMessageId = widget.controller.editingQueuedMessageId;
       // Re-sync the field to the newly bound controller's text/caret.
       _syncFieldFromController();
       _clampHighlight();
@@ -661,11 +664,21 @@ class _AcpComposerState extends State<AcpComposer>
     // session update while a slash query sits in the field does not undo a
     // deliberate keyboard dismissal.
     final slashActive = _controller.isSlashActive;
+    final editingId = _controller.editingQueuedMessageId;
+    final startedEditing =
+        editingId != null && editingId != _lastEditingQueuedMessageId;
     final userEdit =
         (slashActive && !_lastSlashActive) || _controller.text != _lastText;
     _lastSlashActive = slashActive;
     _lastText = _controller.text;
-    if (slashActive && userEdit) {
+    _lastEditingQueuedMessageId = editingId;
+    if (startedEditing) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _controller.isEditingQueuedPrompt) {
+          _showKeyboard();
+        }
+      });
+    } else if (slashActive && userEdit) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _controller.isSlashActive && !_focusNode.hasFocus) {
           _focusNode.requestFocus();
@@ -724,9 +737,15 @@ class _AcpComposerState extends State<AcpComposer>
       LogicalKeyboardKey.escape => _SlashKey.dismiss,
       _ => null,
     };
-    return slashKey != null && _handleSlashKey(slashKey)
-        ? KeyEventResult.handled
-        : KeyEventResult.ignored;
+    if (slashKey != null && _handleSlashKey(slashKey)) {
+      return KeyEventResult.handled;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.escape &&
+        _controller.isEditingQueuedPrompt) {
+      _controller.cancelEditingQueuedPrompt();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
   }
 
   /// Moves through, accepts or closes the open slash picker, and reports
@@ -832,7 +851,11 @@ class _AcpComposerState extends State<AcpComposer>
     final caret = _controller.caret.clamp(0, _controller.text.length);
     switch (key) {
       case TerminalKey.escape:
-        _controller.dismissSlash();
+        if (_controller.isSlashActive) {
+          _controller.dismissSlash();
+        } else if (_controller.isEditingQueuedPrompt) {
+          _controller.cancelEditingQueuedPrompt();
+        }
         _focusNode.unfocus();
       case TerminalKey.tab:
         _insertExternalText('\t');
@@ -1019,7 +1042,9 @@ class _AcpComposerState extends State<AcpComposer>
         _clampHighlight();
         final busy = _controller.activity != AcpComposerActivity.idle;
         final shellMode = _controller.isShellCommandMode;
-        final queueing = busy && (_controller.canSend || shellMode);
+        final editingQueued = _controller.isEditingQueuedPrompt;
+        final queueing =
+            busy && (_controller.canSend || shellMode || editingQueued);
         final isDark = theme.brightness == Brightness.dark;
         final composerSurface = shellMode
             ? Color.lerp(
@@ -1097,7 +1122,15 @@ class _AcpComposerState extends State<AcpComposer>
                         ),
                       ),
                     ),
-                  if (_controller.turnRecovery case final recovery?)
+                  if (editingQueued)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: _EditingQueuedPromptBanner(
+                        onCancel: _controller.cancelEditingQueuedPrompt,
+                      ),
+                    ),
+                  if (_controller.turnRecovery case final recovery?
+                      when !editingQueued)
                     Padding(
                       padding: const EdgeInsets.only(bottom: 6),
                       child: AcpTurnRecoveryBanner(
@@ -1128,7 +1161,8 @@ class _AcpComposerState extends State<AcpComposer>
                         ),
                       ),
                     ),
-                  if (_controller.restoredDraftNotice case final notice?)
+                  if (_controller.restoredDraftNotice case final notice?
+                      when !editingQueued)
                     KeyedSubtree(
                       key: const ValueKey('acp-restored-draft-banner'),
                       child: Padding(
@@ -1408,6 +1442,7 @@ class _AcpComposerState extends State<AcpComposer>
                                         queuesUntilReady:
                                             _controller.queuesUntilReady,
                                         shellMode: shellMode,
+                                        editingQueued: editingQueued,
                                         onSend: _handlePrimaryAction,
                                         onStop: _stopActiveTurn,
                                       ),
@@ -1907,6 +1942,71 @@ class _ShellModeIndicator extends StatelessWidget {
   }
 }
 
+class _EditingQueuedPromptBanner extends StatelessWidget {
+  const _EditingQueuedPromptBanner({required this.onCancel});
+
+  final VoidCallback onCancel;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final accent = legibleColor(
+      scheme.primary,
+      background: scheme.surfaceContainerHighest,
+    );
+    return Semantics(
+      container: true,
+      liveRegion: true,
+      child: Container(
+        key: const ValueKey('acp-editing-queued-banner'),
+        width: double.infinity,
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+          border: Border.all(color: scheme.outlineVariant),
+        ),
+        padding: const EdgeInsetsDirectional.only(
+          start: FluttyTheme.spacingMd,
+          end: FluttyTheme.spacingXs,
+        ),
+        child: Row(
+          children: [
+            ExcludeSemantics(
+              child: Icon(Icons.edit_outlined, size: 18, color: accent),
+            ),
+            const SizedBox(width: FluttyTheme.spacingSm),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  vertical: FluttyTheme.spacingSm,
+                ),
+                child: Text(
+                  'Editing queued message',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurface,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
+            IconButton(
+              key: const ValueKey('acp-editing-queued-cancel'),
+              tooltip: 'Cancel edit',
+              visualDensity: VisualDensity.compact,
+              constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+              icon: Icon(Icons.close, size: 18, color: scheme.onSurfaceVariant),
+              onPressed: onCancel,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _PrimaryActionButton extends StatelessWidget {
   const _PrimaryActionButton({
     required this.activity,
@@ -1914,6 +2014,7 @@ class _PrimaryActionButton extends StatelessWidget {
     required this.canCancel,
     required this.queuesUntilReady,
     required this.shellMode,
+    required this.editingQueued,
     required this.onSend,
     required this.onStop,
   });
@@ -1927,6 +2028,9 @@ class _PrimaryActionButton extends StatelessWidget {
 
   /// Whether the draft starts with `!` to run directly in an inline terminal.
   final bool shellMode;
+
+  /// Whether submitting replaces an existing queued prompt in-place.
+  final bool editingQueued;
   final VoidCallback onSend;
   final VoidCallback onStop;
 
@@ -1934,28 +2038,38 @@ class _PrimaryActionButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final busy = activity != AcpComposerActivity.idle;
-    final queueing = busy && (canSend || shellMode);
+    final queueing = busy && (canSend || shellMode || editingQueued);
     final stopping = busy && !queueing;
     final enabled = stopping ? canCancel : canSend;
-    final label = shellMode
+    final label = editingQueued
+        ? 'Save edit'
+        : shellMode
         ? 'Run command'
         : stopping
         ? 'Stop active turn'
         : (queueing || queuesUntilReady ? 'Queue message' : 'Send');
-    final backgroundColor = shellMode
+    final backgroundColor = editingQueued
+        ? scheme.primary
+        : shellMode
         ? scheme.tertiary
         : (stopping ? scheme.surfaceContainerHighest : scheme.primary);
-    final foregroundColor = shellMode
+    final foregroundColor = editingQueued
+        ? scheme.onPrimary
+        : shellMode
         ? scheme.onTertiary
         : (stopping ? scheme.error : scheme.onPrimary);
-    final icon = shellMode
+    final icon = editingQueued
+        ? Icons.check_rounded
+        : shellMode
         ? Icons.play_arrow_rounded
         : stopping
         ? Icons.stop_rounded
         : (queueing || queuesUntilReady)
         ? Icons.schedule_send_rounded
         : Icons.arrow_upward_rounded;
-    final iconSize = shellMode
+    final iconSize = editingQueued
+        ? 20.0
+        : shellMode
         ? 21.0
         : stopping
         ? 18.0

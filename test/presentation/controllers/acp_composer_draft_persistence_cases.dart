@@ -863,6 +863,43 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
         expect(await controller.send(), isTrue);
         expect(controller.restoredDraftNotice, isNull);
       });
+
+      testWidgets(
+        'editing a queued prompt does not overwrite the saved draft',
+        (tester) async {
+          final settings = MemorySettingsService();
+          final store = _store(settings);
+          final manager = QueuedAcpSessionManager();
+          final controller = _controller(manager);
+          final persistence = AcpComposerDraftPersistence(
+            controller: controller,
+            store: store,
+          )..start();
+          addTearDown(() {
+            persistence.dispose();
+            controller.dispose();
+          });
+          await tester.pump();
+
+          controller.setText('queued message');
+          expect(await controller.send(), isTrue);
+          final queuedId = manager.queued.keys.single;
+
+          controller.setText('real unsent draft');
+          await tester.pump(kAcpComposerDraftSaveDelay);
+          expect(_savedText(settings), 'real unsent draft');
+
+          expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
+          controller.setText('edited queued message');
+          await tester.pump(kAcpComposerDraftSaveDelay);
+          expect(_savedText(settings), 'real unsent draft');
+
+          expect(await controller.send(), isTrue);
+          await tester.pump(kAcpComposerDraftSaveDelay);
+          expect(controller.text, 'real unsent draft');
+          expect(_savedText(settings), 'real unsent draft');
+        },
+      );
     });
   });
 }

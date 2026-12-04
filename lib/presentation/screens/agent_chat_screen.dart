@@ -2792,6 +2792,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                   : null,
               canSteerQueuedPrompt: session.canSteerQueuedPrompt,
               steeringMessageId: session.steeringMessageId,
+              editingQueuedMessageId: session.editingQueuedMessageId,
+              onEditQueuedPrompt: (id) {
+                if (_composer.beginEditingQueuedPrompt(id)) {
+                  widget.composerFocusController?.showKeyboard();
+                }
+              },
+              onCancelQueuedPrompt: _composer.cancelQueuedPrompt,
               controller: _scroll,
               maxContentWidth: measure,
               followTail: _autoScroll,

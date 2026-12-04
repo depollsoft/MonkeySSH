@@ -248,6 +248,12 @@ class AcpComposerController extends ChangeNotifier {
   var _maybeSentRestored = false;
   AcpTurnRecovery? _turnRecovery;
 
+  final Map<String, _QueuedSubmission> _queuedSubmissions =
+      <String, _QueuedSubmission>{};
+  String? _editingQueuedMessageId;
+  _StashedDraft? _stashedDraft;
+  List<AcpContentBlock> _editingPreservedBlocks = const <AcpContentBlock>[];
+
   AcpRestoredDraftNotice? _restoredDraftNotice;
 
   var _disposed = false;
@@ -283,18 +289,31 @@ class AcpComposerController extends ChangeNotifier {
   /// emptied, or dismissed.
   AcpRestoredDraftNotice? get restoredDraftNotice => _restoredDraftNotice;
 
+  /// The local message id of the queued prompt currently being edited, or
+  /// `null` when composing a new message.
+  String? get editingQueuedMessageId => _editingQueuedMessageId;
+
+  /// Whether the composer is editing an existing queued prompt in-place.
+  bool get isEditingQueuedPrompt => _editingQueuedMessageId != null;
+
   /// The current text and attachments, for saving the draft.
-  AcpComposerDraftSnapshot get draftSnapshot => AcpComposerDraftSnapshot(
-    text: _text,
-    caret: _caret,
-    attachments: [
-      for (final attachment in _attachments)
-        AcpAttachmentDraft(
-          candidate: attachment.candidate,
-          fallback: attachment.fallback,
-        ),
-    ],
-  );
+  ///
+  /// While editing a queued prompt, this returns the unsent draft stashed
+  /// before editing began so draft persistence never overwrites it with the
+  /// queued message's text.
+  AcpComposerDraftSnapshot get draftSnapshot =>
+      _stashedDraft?.toSnapshot() ??
+      AcpComposerDraftSnapshot(
+        text: _text,
+        caret: _caret,
+        attachments: [
+          for (final attachment in _attachments)
+            AcpAttachmentDraft(
+              candidate: attachment.candidate,
+              fallback: attachment.fallback,
+            ),
+        ],
+      );
 
   /// The ranked slash-command matches for the active query.
   List<AcpAvailableCommand> get slashCommands => _slashCommands;
@@ -308,7 +327,9 @@ class AcpComposerController extends ChangeNotifier {
   /// Whether the draft currently has a leading `!` to run a command directly
   /// in an inline terminal rather than prompting the agent.
   bool get isShellCommandMode =>
-      _onShellCommand != null && _text.startsWith('!');
+      !isEditingQueuedPrompt &&
+      _onShellCommand != null &&
+      _text.startsWith('!');
 
   /// The shell command text after the leading `!`, trimmed, or empty when not
   /// in shell command mode or nothing follows `!`.
@@ -342,7 +363,10 @@ class AcpComposerController extends ChangeNotifier {
   bool get isBusy => activity != AcpComposerActivity.idle;
 
   /// Whether the composer currently holds text or attachments to send.
-  bool get hasContent => _text.trim().isNotEmpty || _attachments.isNotEmpty;
+  bool get hasContent =>
+      _text.trim().isNotEmpty ||
+      _attachments.isNotEmpty ||
+      _editingPreservedBlocks.isNotEmpty;
 
   /// Whether the session is connected and ready to accept a prompt.
   bool get isSessionReady => _session?.status == AcpConnectionStatus.ready;
@@ -422,7 +446,7 @@ class AcpComposerController extends ChangeNotifier {
     AcpComposerDraftSnapshot draft, {
     AcpRestoredDraftNotice? notice,
   }) {
-    if (!isEditable) {
+    if (!isEditable || isEditingQueuedPrompt) {
       return false;
     }
     if (draft.text.trim().isNotEmpty) {
@@ -509,7 +533,24 @@ class AcpComposerController extends ChangeNotifier {
     );
     final recoveryChanged = !identical(recovery, _turnRecovery);
     _turnRecovery = recovery;
-    return recoveryChanged ||
+    var editingChanged = false;
+    final editingId = _editingQueuedMessageId;
+    if (editingId != null &&
+        _sendState == _SendState.idle &&
+        !_queuedSubmissions.containsKey(editingId)) {
+      final stillQueued =
+          session != null &&
+          session.timeline.queuedPrompts.any(
+            (prompt) => prompt.messageId == editingId,
+          );
+      if (!stillQueued) {
+        _exitEditingQueuedPrompt(restoreStashedDraft: true);
+        _recomputeSlash();
+        editingChanged = true;
+      }
+    }
+    return editingChanged ||
+        recoveryChanged ||
         commandsChanged ||
         previous?.status != session?.status ||
         (previous?.initialization == null) !=
@@ -734,6 +775,129 @@ class AcpComposerController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Loads a queued prompt into the composer so saving replaces it in-place
+  /// instead of queueing a second copy.
+  ///
+  /// Returns `false` when the composer is preparing a send or the prompt is no
+  /// longer queued (or is currently steering).
+  bool beginEditingQueuedPrompt(String localMessageId) {
+    if (!isEditable) {
+      return false;
+    }
+    if (_editingQueuedMessageId == localMessageId) {
+      return true;
+    }
+    final content = _manager.beginEditingQueuedPrompt(
+      sessionKey,
+      localMessageId,
+    );
+    if (content == null) {
+      return false;
+    }
+    _stashedDraft ??= _StashedDraft(
+      text: _text,
+      caret: _caret,
+      attachments: List<AcpComposerAttachment>.of(_attachments),
+      restoredDraftNotice: _restoredDraftNotice,
+    );
+    _editingQueuedMessageId = localMessageId;
+    _restoredDraftNotice = null;
+    _error = null;
+    _retryableFailure = false;
+    _maybeSentRestored = false;
+    _attachments.clear();
+
+    final tracked = _queuedSubmissions[localMessageId];
+    if (tracked != null) {
+      _text = tracked.text;
+      _caret = _text.length;
+      _attachments.addAll(
+        tracked.attachments.map(
+          (attachment) => attachment.copyWith(
+            status: AcpComposerAttachmentStatus.ready,
+            clearProgress: true,
+            clearError: true,
+          ),
+        ),
+      );
+      _editingPreservedBlocks = const <AcpContentBlock>[];
+    } else {
+      final textParts = <String>[];
+      final preserved = <AcpContentBlock>[];
+      for (final block in content) {
+        final audience = block.annotations?.audience ?? const <String>[];
+        final assistantOnly =
+            audience.contains('assistant') && !audience.contains('user');
+        if (assistantOnly) continue;
+        if (block case AcpTextContent(:final text)) {
+          if (text.isNotEmpty) textParts.add(text);
+        } else {
+          preserved.add(block);
+        }
+      }
+      _text = textParts.join('\n\n');
+      _caret = _text.length;
+      _editingPreservedBlocks = List<AcpContentBlock>.unmodifiable(preserved);
+    }
+    _recomputeSlash();
+    notifyListeners();
+    return true;
+  }
+
+  /// Leaves queued-message edit mode without modifying the queued prompt and
+  /// restores whatever unsent draft was in the composer beforehand.
+  void cancelEditingQueuedPrompt() {
+    final messageId = _editingQueuedMessageId;
+    if (messageId == null || !isEditable) {
+      return;
+    }
+    _exitEditingQueuedPrompt(restoreStashedDraft: true);
+    _manager.endEditingQueuedPrompt(sessionKey, messageId);
+    _recomputeSlash();
+    notifyListeners();
+  }
+
+  /// Cancels one queued prompt so it is removed from the queue and never sent.
+  bool cancelQueuedPrompt(String localMessageId) {
+    if (_disposed) {
+      return false;
+    }
+    final editingThis = _editingQueuedMessageId == localMessageId;
+    if (editingThis && _sendState == _SendState.preparing) {
+      _cancellation?.cancel();
+    }
+    final cancelled = _manager.cancelQueuedPrompt(sessionKey, localMessageId);
+    if (cancelled && editingThis && isEditable) {
+      _exitEditingQueuedPrompt(restoreStashedDraft: true);
+      _recomputeSlash();
+      notifyListeners();
+    }
+    return cancelled;
+  }
+
+  void _exitEditingQueuedPrompt({required bool restoreStashedDraft}) {
+    final stashed = _stashedDraft;
+    _editingQueuedMessageId = null;
+    _stashedDraft = null;
+    _editingPreservedBlocks = const <AcpContentBlock>[];
+    if (!restoreStashedDraft) {
+      return;
+    }
+    if (stashed != null) {
+      _text = stashed.text;
+      _caret = stashed.caret.clamp(0, _text.length);
+      _attachments
+        ..clear()
+        ..addAll(stashed.attachments);
+      _restoredDraftNotice = stashed.restoredDraftNotice;
+    } else {
+      _text = '';
+      _caret = 0;
+      _attachments.clear();
+      _restoredDraftNotice = null;
+    }
+  }
+
   /// Clears the current error.
   void clearError() {
     if (_error == null) {
@@ -752,28 +916,32 @@ class AcpComposerController extends ChangeNotifier {
     if (!canSend) {
       return false;
     }
+    final editingMessageId = _editingQueuedMessageId;
+    final preservedBlocks = _editingPreservedBlocks;
     // Before attachments are prepared: an app-owned command never reaches
     // the agent, and its attachments stay in the draft for the next prompt.
-    if (isShellCommandMode) {
-      final command = shellCommandText;
-      final handler = _onShellCommand;
-      if (command.isEmpty || handler == null) {
-        return false;
+    if (editingMessageId == null) {
+      if (isShellCommandMode) {
+        final command = shellCommandText;
+        final handler = _onShellCommand;
+        if (command.isEmpty || handler == null) {
+          return false;
+        }
+        if (!handler(command) || _disposed) {
+          return false;
+        }
+        _text = '';
+        _caret = 0;
+        _error = null;
+        _clearRestoredNoticeWhenEmpty();
+        _recomputeSlash();
+        notifyListeners();
+        return true;
       }
-      if (!handler(command) || _disposed) {
-        return false;
+      if (_clientCommandForDraft() case final command?) {
+        _runClientCommand(command);
+        return true;
       }
-      _text = '';
-      _caret = 0;
-      _error = null;
-      _clearRestoredNoticeWhenEmpty();
-      _recomputeSlash();
-      notifyListeners();
-      return true;
-    }
-    if (_clientCommandForDraft() case final command?) {
-      _runClientCommand(command);
-      return true;
     }
 
     final snapshotText = _text.trim();
@@ -798,13 +966,18 @@ class AcpComposerController extends ChangeNotifier {
 
     List<AcpContentBlock> content;
     try {
-      content = await _preparationService.prepare(
-        draft: draft,
-        capabilities: promptCapabilities,
-        uploader: _uploaderBuilder?.call(),
-        cancellationToken: cancellation,
-        onUploadProgress: _onUploadProgress,
-      );
+      final prepared = draft.items.isEmpty
+          ? const <AcpContentBlock>[]
+          : await _preparationService.prepare(
+              draft: draft,
+              capabilities: promptCapabilities,
+              uploader: _uploaderBuilder?.call(),
+              cancellationToken: cancellation,
+              onUploadProgress: _onUploadProgress,
+            );
+      content = preservedBlocks.isEmpty
+          ? prepared
+          : <AcpContentBlock>[...prepared, ...preservedBlocks];
     } on AcpAttachmentException catch (exception) {
       if (_disposed) {
         return false;
@@ -812,6 +985,14 @@ class AcpComposerController extends ChangeNotifier {
       _cancellation = null;
       _sendState = _SendState.idle;
       _applyAttachmentFailure(exception);
+      if (editingMessageId != null &&
+          _session != null &&
+          !_session!.timeline.queuedPrompts.any(
+            (prompt) => prompt.messageId == editingMessageId,
+          )) {
+        _exitEditingQueuedPrompt(restoreStashedDraft: true);
+        _recomputeSlash();
+      }
       _applyPendingRestore();
       notifyListeners();
       return false;
@@ -838,9 +1019,63 @@ class AcpComposerController extends ChangeNotifier {
     _sendState = _SendState.idle;
     _markAttachments(AcpComposerAttachmentStatus.ready, clearProgress: true);
 
+    if (editingMessageId != null) {
+      final bool replaced;
+      try {
+        replaced = _manager.replaceQueuedPromptWithMcpUiModelContext(
+          sessionKey,
+          editingMessageId,
+          content,
+        );
+      } on AcpPromptQueueFullException {
+        if (_disposed) {
+          return false;
+        }
+        _error = _queueFullEditError;
+        _applyPendingRestore();
+        notifyListeners();
+        return false;
+      } on Object {
+        if (_disposed) {
+          return false;
+        }
+        _error = _sendFailedError;
+        _applyPendingRestore();
+        notifyListeners();
+        return false;
+      }
+      if (_disposed) {
+        return replaced;
+      }
+      if (!replaced) {
+        _exitEditingQueuedPrompt(restoreStashedDraft: true);
+        _applyPendingRestore();
+        _recomputeSlash();
+        notifyListeners();
+        return false;
+      }
+      final tracked = _queuedSubmissions[editingMessageId];
+      if (tracked != null) {
+        tracked
+          ..text = snapshotText
+          ..attachments = snapshotAttachments;
+      }
+      _exitEditingQueuedPrompt(restoreStashedDraft: true);
+      _error = null;
+      _applyPendingRestore();
+      _recomputeSlash();
+      notifyListeners();
+      return true;
+    }
+
+    String? queuedMessageId;
     final Future<AcpPromptResult> promptFuture;
     try {
-      promptFuture = _manager.promptWithMcpUiModelContext(sessionKey, content);
+      promptFuture = _manager.promptWithMcpUiModelContext(
+        sessionKey,
+        content,
+        onQueued: (id) => queuedMessageId = id,
+      );
     } on Object {
       if (_disposed) {
         return false;
@@ -863,12 +1098,19 @@ class AcpComposerController extends ChangeNotifier {
     _applyPendingRestore();
     _recomputeSlash();
     notifyListeners();
+    final submission = _QueuedSubmission(
+      text: snapshotText,
+      attachments: snapshotAttachments,
+      submission: ++_submissions,
+    );
+    if (queuedMessageId != null) {
+      _queuedSubmissions[queuedMessageId!] = submission;
+    }
     unawaited(
       _observePromptResult(
         promptFuture,
-        snapshotText,
-        snapshotAttachments,
-        ++_submissions,
+        submission,
+        localMessageId: queuedMessageId,
       ),
     );
     return true;
@@ -876,15 +1118,14 @@ class AcpComposerController extends ChangeNotifier {
 
   Future<void> _observePromptResult(
     Future<AcpPromptResult> promptFuture,
-    String snapshotText,
-    List<AcpComposerAttachment> snapshotAttachments,
-    int submission,
-  ) async {
+    _QueuedSubmission submission, {
+    String? localMessageId,
+  }) async {
     try {
       final result = await promptFuture;
       if (!_disposed &&
           result.stopReason == AcpStopReason.cancelled &&
-          submission == _submissions) {
+          submission.submission == _submissions) {
         // An earlier lost or failed prompt still on offer keeps its more
         // cautious wording, with the stopped prompt added after it.
         final previous = _turnRecovery;
@@ -894,9 +1135,9 @@ class AcpComposerController extends ChangeNotifier {
           drafts: _inSendOrder([
             if (keepPrevious) ...previous.drafts,
             (
-              text: snapshotText,
-              attachments: snapshotAttachments,
-              submission: submission,
+              text: submission.text,
+              attachments: submission.attachments,
+              submission: submission.submission,
             ),
           ]),
           submission: _submissions,
@@ -904,6 +1145,19 @@ class AcpComposerController extends ChangeNotifier {
         notifyListeners();
       }
     } on Object catch (error) {
+      // A queued prompt the user explicitly cancelled must disappear quietly
+      // without restoring text or showing an error.
+      if (error is AcpQueuedPromptCancelledException) {
+        if (!_disposed &&
+            localMessageId != null &&
+            _editingQueuedMessageId == localMessageId &&
+            isEditable) {
+          _exitEditingQueuedPrompt(restoreStashedDraft: true);
+          _recomputeSlash();
+          notifyListeners();
+        }
+        return;
+      }
       // A prompt that reached the agent keeps running after another device
       // takes the chat; restoring it would invite sending it twice. One
       // queued during a setup that failed comes back here, attachments and
@@ -937,9 +1191,9 @@ class AcpComposerController extends ChangeNotifier {
               if (previous != null && !previous.withdrawnBySend)
                 ...previous.drafts,
               (
-                text: snapshotText,
-                attachments: snapshotAttachments,
-                submission: submission,
+                text: submission.text,
+                attachments: submission.attachments,
+                submission: submission.submission,
               ),
             ]),
             submission: _submissions,
@@ -950,14 +1204,39 @@ class AcpComposerController extends ChangeNotifier {
         reason = null;
         retryable = true;
       }
+      if (localMessageId != null && _editingQueuedMessageId == localMessageId) {
+        // The prompt the user was actively editing came back (e.g. writer
+        // takeover or setup failure). Keep their in-progress edits in the
+        // composer instead of duplicating the pre-edit snapshot on top.
+        final stashed = _stashedDraft;
+        _exitEditingQueuedPrompt(restoreStashedDraft: false);
+        if (stashed != null) {
+          if (stashed.text.trim().isNotEmpty) {
+            _text = _text.trim().isEmpty
+                ? stashed.text
+                : '$_text\n\n${stashed.text}';
+            _caret = _text.length;
+          }
+          final currentIds = _attachments.map((a) => a.id).toSet();
+          _attachments.addAll(
+            stashed.attachments.where((a) => !currentIds.contains(a.id)),
+          );
+        }
+        _error = reason;
+        _noteRestoreRetryable(retryable);
+        _reportRestore();
+        _recomputeSlash();
+        notifyListeners();
+        return;
+      }
       if (_sendState != _SendState.idle) {
         // A newer send is still preparing and will clear the draft when it
         // finishes; restore after that so the rejected draft survives.
         _pendingRestores.add((
           draft: (
-            text: snapshotText,
-            attachments: snapshotAttachments,
-            submission: submission,
+            text: submission.text,
+            attachments: submission.attachments,
+            submission: submission.submission,
           ),
           error: reason,
           retryable: retryable,
@@ -966,9 +1245,17 @@ class AcpComposerController extends ChangeNotifier {
       }
       _error = reason;
       _noteRestoreRetryable(retryable);
-      _restoreInSendOrder(snapshotText, snapshotAttachments, submission);
+      _restoreInSendOrder(
+        submission.text,
+        submission.attachments,
+        submission.submission,
+      );
       _recomputeSlash();
       notifyListeners();
+    } finally {
+      if (localMessageId != null) {
+        _queuedSubmissions.remove(localMessageId);
+      }
     }
   }
 
@@ -1004,6 +1291,12 @@ class AcpComposerController extends ChangeNotifier {
     'Your message could not be sent. Try again.',
   );
 
+  static const _queueFullEditError = AcpComposerError(
+    AcpComposerErrorKind.send,
+    'Your edited message is too large for the queue. Remove some attachments '
+    'or shorten it.',
+  );
+
   static const _restoreOverLimitError = AcpComposerError(
     AcpComposerErrorKind.attachment,
     'Your messages could not be sent, and together they have too many '
@@ -1029,6 +1322,9 @@ class AcpComposerController extends ChangeNotifier {
     final recovery = _turnRecovery;
     if (recovery == null || !isEditable) {
       return;
+    }
+    if (isEditingQueuedPrompt) {
+      cancelEditingQueuedPrompt();
     }
     var room = limits.maxCount - _attachments.length;
     final restored = <AcpSubmittedDraft>[];
@@ -1260,13 +1556,59 @@ class AcpComposerController extends ChangeNotifier {
 
   @override
   void dispose() {
+    final editingMessageId = _editingQueuedMessageId;
+    _editingQueuedMessageId = null;
+    _stashedDraft = null;
+    _editingPreservedBlocks = const <AcpContentBlock>[];
+    _queuedSubmissions.clear();
     _disposed = true;
     _cancellation?.cancel();
+    if (editingMessageId != null) {
+      _manager.endEditingQueuedPrompt(_sessionKey, editingMessageId);
+    }
     super.dispose();
   }
 }
 
 enum _SendState { idle, preparing }
+
+final class _QueuedSubmission {
+  _QueuedSubmission({
+    required this.text,
+    required this.attachments,
+    required this.submission,
+  });
+
+  String text;
+  List<AcpComposerAttachment> attachments;
+  final int submission;
+}
+
+final class _StashedDraft {
+  const _StashedDraft({
+    required this.text,
+    required this.caret,
+    required this.attachments,
+    required this.restoredDraftNotice,
+  });
+
+  final String text;
+  final int caret;
+  final List<AcpComposerAttachment> attachments;
+  final AcpRestoredDraftNotice? restoredDraftNotice;
+
+  AcpComposerDraftSnapshot toSnapshot() => AcpComposerDraftSnapshot(
+    text: text,
+    caret: caret,
+    attachments: [
+      for (final attachment in attachments)
+        AcpAttachmentDraft(
+          candidate: attachment.candidate,
+          fallback: attachment.fallback,
+        ),
+    ],
+  );
+}
 
 /// A refused prompt restored into the draft: its send number, its text and
 /// the attachments it added back.

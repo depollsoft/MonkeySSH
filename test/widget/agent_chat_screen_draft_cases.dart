@@ -34,8 +34,9 @@ class _PromptRecordingManager extends FakeAcpSessionManager {
   @override
   Future<AcpPromptResult> prompt(
     AcpSessionKey key,
-    List<AcpContentBlock> content,
-  ) async {
+    List<AcpContentBlock> content, {
+    void Function(String localMessageId)? onQueued,
+  }) async {
     prompts.add(List<AcpContentBlock>.of(content));
     return const AcpPromptResult(stopReason: AcpStopReason.endTurn);
   }

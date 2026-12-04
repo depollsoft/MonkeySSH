@@ -4349,4 +4349,65 @@ void main() {
       expect(tester.getSize(surface).height, 55);
     },
   );
+
+  testWidgets('queued messages can be edited in-place and cancelled from the '
+      'chat screen', (tester) async {
+    final builder = AcpTimelineBuilder()
+      ..appendLocalUserPrompt(const [AcpTextContent('active prompt')]);
+    final firstId = builder.appendLocalUserPrompt(const [
+      AcpTextContent('first queued'),
+    ], queued: true);
+    final secondId = builder.appendLocalUserPrompt(const [
+      AcpTextContent('second queued'),
+    ], queued: true);
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(
+          promptStatus: AcpPromptStatus.streaming,
+          timeline: builder.snapshot(),
+        ),
+      ],
+    );
+    await tester.pumpWidget(_wrap(manager));
+    await tester.pumpAndSettle();
+
+    expect(find.text('first queued'), findsOneWidget);
+    expect(find.text('second queued'), findsOneWidget);
+
+    // Edit the first queued message in-place.
+    await tester.tap(findTooltip('Edit queued message').first);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Editing queued message'), findsOneWidget);
+    expect(find.text('editing'), findsOneWidget);
+    final composerField = find.descendant(
+      of: find.byType(AcpComposer),
+      matching: find.byType(TextField),
+    );
+    expect(
+      tester.widget<TextField>(composerField).controller!.text,
+      'first queued',
+    );
+
+    await tester.enterText(composerField, 'first queued updated');
+    await tester.pump();
+    await tester.tap(findTooltip('Save edit'));
+    await tester.pumpAndSettle();
+
+    // Replaced in-place without sending a second copy.
+    expect(manager.sentPrompts, isEmpty);
+    expect(manager.replacedQueued, hasLength(1));
+    expect(manager.replacedQueued.single.id, firstId);
+    expect(find.text('first queued'), findsNothing);
+    expect(find.text('first queued updated'), findsOneWidget);
+    expect(find.text('second queued'), findsOneWidget);
+    expect(find.text('Editing queued message'), findsNothing);
+
+    // Cancel the second queued message.
+    await tester.tap(findTooltip('Cancel queued message').last);
+    await tester.pumpAndSettle();
+    expect(manager.cancelledQueuedIds, [secondId]);
+    expect(find.text('second queued'), findsNothing);
+    expect(find.text('first queued updated'), findsOneWidget);
+  });
 }

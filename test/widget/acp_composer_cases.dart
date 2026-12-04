@@ -21,6 +21,7 @@ import 'package:monkeyssh/presentation/widgets/terminal_menu_style.dart';
 import 'package:xterm/xterm.dart';
 
 import '../helpers/tooltip_finder.dart';
+import '../support/fake_acp_session_manager.dart';
 
 class _FakeConnector extends Fake implements AcpBridgeConnector {}
 
@@ -41,8 +42,9 @@ class _RecordingManager extends AcpSessionManager {
   @override
   Future<AcpPromptResult> prompt(
     AcpSessionKey key,
-    List<AcpContentBlock> content,
-  ) async {
+    List<AcpContentBlock> content, {
+    void Function(String localMessageId)? onQueued,
+  }) async {
     promptCount++;
     lastPrompt = List<AcpContentBlock>.of(content);
     return const AcpPromptResult(stopReason: AcpStopReason.endTurn);
@@ -884,6 +886,76 @@ void registerWidgetAcpComposerTests() {
       expect(findTooltip('Add to prompt'), findsOneWidget);
       expect(findTooltip('Queue message'), findsOneWidget);
       expect(findTooltip('Stop active turn'), findsOneWidget);
+    });
+
+    testWidgets('shows editing queued message banner and saves in-place', (
+      tester,
+    ) async {
+      final manager = QueuedAcpSessionManager();
+      final controller = AcpComposerController(
+        manager: manager,
+        sessionKey: _key(),
+        initialSession: _session(promptStatus: AcpPromptStatus.streaming),
+      )..setText('first queued');
+      addTearDown(controller.dispose);
+      expect(await controller.send(), isTrue);
+      final queuedId = manager.queued.keys.single;
+      controller.setText('stashed draft');
+
+      await _pump(tester, controller);
+      expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
+      await tester.pump();
+
+      expect(find.text('Editing queued message'), findsOneWidget);
+      expect(findTooltip('Cancel edit'), findsOneWidget);
+      expect(findTooltip('Save edit'), findsOneWidget);
+      expect(findTooltip('Stop active turn'), findsOneWidget);
+      expect(find.text('first queued'), findsOneWidget);
+
+      // Clearing text while editing keeps Save edit (disabled) instead of
+      // turning the primary button into Stop active turn.
+      await tester.enterText(find.byType(TextField), '');
+      await tester.pump();
+      expect(findTooltip('Save edit'), findsOneWidget);
+      expect(findTooltip('Stop active turn'), findsOneWidget);
+
+      await tester.enterText(find.byType(TextField), 'replaced queued');
+      await tester.pump();
+      await tester.tap(findTooltip('Save edit'));
+      await tester.pump();
+
+      expect(find.text('Editing queued message'), findsNothing);
+      expect(manager.promptCount, 1);
+      expect(manager.replacements, hasLength(1));
+      expect(
+        (manager.replacements.single.content.single as AcpTextContent).text,
+        'replaced queued',
+      );
+      expect(controller.text, 'stashed draft');
+    });
+
+    testWidgets('Escape cancels editing a queued message', (tester) async {
+      final manager = QueuedAcpSessionManager();
+      final controller = AcpComposerController(
+        manager: manager,
+        sessionKey: _key(),
+        initialSession: _session(promptStatus: AcpPromptStatus.streaming),
+      )..setText('queued msg');
+      addTearDown(controller.dispose);
+      expect(await controller.send(), isTrue);
+      final queuedId = manager.queued.keys.single;
+      controller.setText('unsent');
+
+      await _pump(tester, controller);
+      expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
+      await tester.pump();
+      expect(find.text('Editing queued message'), findsOneWidget);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      expect(find.text('Editing queued message'), findsNothing);
+      expect(controller.isEditingQueuedPrompt, isFalse);
+      expect(controller.text, 'unsent');
     });
 
     testWidgets('adds no extra keyboard inset padding under a Scaffold', (

@@ -136,7 +136,7 @@ class AcpComposerDraftPersistence {
       return;
     }
     if (!_ready) {
-      if (_controller.hasContent) {
+      if (!_controller.isEditingQueuedPrompt && _controller.hasContent) {
         _changedBeforeReady = true;
       }
       _applyPendingRestore();
@@ -172,6 +172,9 @@ class AcpComposerDraftPersistence {
       // the old rows are deleted.
       unawaited(_store.move(_identity, identity, draft));
       _identity = identity;
+    }
+    if (_controller.isEditingQueuedPrompt) {
+      return;
     }
     final notice = _controller.restoredDraftNotice;
     if (_lastNotice != null && notice == null) {
@@ -263,7 +266,7 @@ class AcpComposerDraftPersistence {
     }
     if (_ready) {
       unawaited(flush());
-    } else if (_started && _controller.hasContent) {
+    } else if (_started && !_controller.draftSnapshot.isEmpty) {
       // The saved draft has not been read yet: hand what was typed to the
       // store, which merges it after the saved draft for every composer
       // waiting on that read.

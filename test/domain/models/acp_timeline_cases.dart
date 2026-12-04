@@ -381,6 +381,48 @@ void registerDomainModelsAcpTimelineTests() {
         );
       });
 
+      test('replaceQueuedUserPrompt updates content in-place and keeps FIFO '
+          'order', () {
+        final builder = AcpTimelineBuilder();
+        final firstId = builder.appendLocalUserPrompt(const [
+          AcpTextContent('first'),
+        ], queued: true);
+        final secondId = builder.appendLocalUserPrompt(const [
+          AcpTextContent('second'),
+        ], queued: true);
+
+        final updated = builder.replaceQueuedUserPrompt(firstId, const [
+          AcpTextContent('first edited'),
+        ]);
+        expect(updated, isNotNull);
+        expect(updated!.queuedPrompts.map((entry) => entry.messageId), [
+          firstId,
+          secondId,
+        ]);
+        expect(
+          (updated.queuedPrompts.first.content.single as AcpTextContent).text,
+          'first edited',
+        );
+        expect(updated.queuedPrompts.first.queued, isTrue);
+
+        // Once dispatched, replacing returns null.
+        builder.markLocalUserPromptDispatched(firstId, const [
+          AcpTextContent('first edited'),
+        ]);
+        expect(
+          builder.replaceQueuedUserPrompt(firstId, const [
+            AcpTextContent('too late'),
+          ]),
+          isNull,
+        );
+        expect(
+          builder.replaceQueuedUserPrompt('missing', const [
+            AcpTextContent('nope'),
+          ]),
+          isNull,
+        );
+      });
+
       test('shows a local prompt and suppresses the provider echo', () {
         final builder = AcpTimelineBuilder()
           ..appendLocalUserPrompt(const [AcpTextContent('hello')])

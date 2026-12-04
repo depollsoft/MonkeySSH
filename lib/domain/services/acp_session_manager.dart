@@ -1255,13 +1255,17 @@ class AcpSessionManager {
   }
 
   /// Sends a prompt turn on [key], snapshotting [content] atomically.
+  ///
+  /// When the prompt is accepted into the local queue, [onQueued] is invoked
+  /// synchronously with its local message identifier before dispatch begins.
   Future<AcpPromptResult> prompt(
     AcpSessionKey key,
-    List<AcpContentBlock> content,
-  ) {
+    List<AcpContentBlock> content, {
+    void Function(String localMessageId)? onQueued,
+  }) {
     _reportAttachmentTelemetry(content);
     final controller = _requireController(key);
-    return controller.prompt(content);
+    return controller.prompt(content, onQueued: onQueued);
   }
 
   /// Reports coarse, allowlisted attachment counts for one prompt turn.
@@ -1291,6 +1295,41 @@ class AcpSessionManager {
     AcpSessionKey key,
     String localMessageId,
   ) async => _controllerFor(key)?.steerQueuedPrompt(localMessageId);
+
+  /// Cancels one queued prompt before it reaches the agent.
+  ///
+  /// Returns `true` if the prompt was still queued and was removed, or `false`
+  /// when it had already been dispatched, was steering, or was no longer found.
+  bool cancelQueuedPrompt(AcpSessionKey key, String localMessageId) =>
+      _controllerFor(key)?.cancelQueuedPrompt(localMessageId) ?? false;
+
+  /// Marks [localMessageId] as being edited so it will not dispatch until
+  /// [replaceQueuedPrompt], [endEditingQueuedPrompt], or [cancelQueuedPrompt]
+  /// finishes. Returns the prompt's queued content blocks while it is still
+  /// queued and not steering, or `null` otherwise.
+  List<AcpContentBlock>? beginEditingQueuedPrompt(
+    AcpSessionKey key,
+    String localMessageId,
+  ) => _controllerFor(key)?.beginEditingQueuedPrompt(localMessageId);
+
+  /// Releases the edit hold on [localMessageId] without changing its content,
+  /// resuming queue dispatch if the session is idle.
+  void endEditingQueuedPrompt(AcpSessionKey key, String localMessageId) =>
+      _controllerFor(key)?.endEditingQueuedPrompt(localMessageId);
+
+  /// Replaces the content of a queued prompt in-place, preserving its queue
+  /// position and resuming dispatch when the session is idle.
+  ///
+  /// Returns `true` if replaced, or `false` when the prompt is no longer
+  /// queued or is currently steering. Throws [AcpPromptQueueFullException] if
+  /// the replacement exceeds the session's queued byte budget.
+  bool replaceQueuedPrompt(
+    AcpSessionKey key,
+    String localMessageId,
+    List<AcpContentBlock> content,
+  ) =>
+      _controllerFor(key)?.replaceQueuedPrompt(localMessageId, content) ??
+      false;
 
   /// Cancels the active prompt turn for [key].
   Future<void> cancelPrompt(AcpSessionKey key) =>
@@ -1510,13 +1549,28 @@ class AcpSessionManager {
   /// this entry point so app-triggered prompts include attached model context.
   Future<AcpPromptResult> promptWithMcpUiModelContext(
     AcpSessionKey key,
+    List<AcpContentBlock> content, {
+    void Function(String localMessageId)? onQueued,
+  }) {
+    final mcpContextBlocks = mcpUiModelContextPromptBlocks(key);
+    final promptContent = mcpContextBlocks.isEmpty
+        ? content
+        : <AcpContentBlock>[...mcpContextBlocks, ...content];
+    return prompt(key, promptContent, onQueued: onQueued);
+  }
+
+  /// Replaces a queued prompt's content on [key], prepending any active
+  /// assistant-only MCP UI model-context blocks stored for that session.
+  bool replaceQueuedPromptWithMcpUiModelContext(
+    AcpSessionKey key,
+    String localMessageId,
     List<AcpContentBlock> content,
   ) {
     final mcpContextBlocks = mcpUiModelContextPromptBlocks(key);
     final promptContent = mcpContextBlocks.isEmpty
         ? content
         : <AcpContentBlock>[...mcpContextBlocks, ...content];
-    return prompt(key, promptContent);
+    return replaceQueuedPrompt(key, localMessageId, promptContent);
   }
 
   bool _shouldHandleMcpUiEvent(
@@ -4001,6 +4055,16 @@ class AcpPromptNotSentException implements Exception {
   String toString() => 'The prompt was not sent.';
 }
 
+/// Raised for a queued prompt that the user explicitly cancelled before it was
+/// sent. It never reached the agent and must not be restored as a send failure.
+class AcpQueuedPromptCancelledException implements Exception {
+  /// Creates a cancelled queued-prompt outcome.
+  const AcpQueuedPromptCancelledException();
+
+  @override
+  String toString() => 'The queued prompt was cancelled.';
+}
+
 /// A session shown before its setup named it, and the key it continues
 /// under now that it has an id.
 typedef AcpSessionRekey = ({AcpSessionKey from, AcpSessionKey to});
@@ -4053,9 +4117,9 @@ class _QueuedAcpPrompt {
     required this.encodedBytes,
   });
 
-  final List<AcpContentBlock> content;
+  List<AcpContentBlock> content;
   final String localMessageId;
-  final int encodedBytes;
+  int encodedBytes;
   final Completer<AcpPromptResult> completer = Completer<AcpPromptResult>();
 }
 
@@ -6447,7 +6511,10 @@ class _SessionController {
     _manager._telemetry.permissionOutcome(outcome: 'write_rejected');
   }
 
-  Future<AcpPromptResult> prompt(List<AcpContentBlock> content) {
+  Future<AcpPromptResult> prompt(
+    List<AcpContentBlock> content, {
+    void Function(String localMessageId)? onQueued,
+  }) {
     if (_disposed || _replacementSessionId != null) {
       return Future<AcpPromptResult>.error(const AcpPromptNotSentException());
     }
@@ -6494,13 +6561,105 @@ class _SessionController {
         promptSuggestions: const <AcpPromptSuggestion>[],
       ),
     );
+    onQueued?.call(localMessageId);
     unawaited(_drainPromptQueue());
     return queued.completer.future;
+  }
+
+  bool cancelQueuedPrompt(String messageId) {
+    if (_disposed || _state.steeringMessageId == messageId) {
+      return false;
+    }
+    final queued = _promptQueue.firstWhereOrNull(
+      (p) => p.localMessageId == messageId,
+    );
+    if (queued == null) return false;
+    _promptQueue.remove(queued);
+    _queuedPromptBytes -= queued.encodedBytes;
+    final timeline = _timelineBuilder.removeLocalUserPrompt(messageId);
+    _update(
+      (s) => s.copyWith(
+        timeline: timeline,
+        clearEditingQueuedMessageId: s.editingQueuedMessageId == messageId,
+      ),
+    );
+    if (!queued.completer.isCompleted) {
+      queued.completer.completeError(const AcpQueuedPromptCancelledException());
+    }
+    unawaited(_drainPromptQueue());
+    return true;
+  }
+
+  List<AcpContentBlock>? beginEditingQueuedPrompt(String messageId) {
+    if (_disposed || _state.steeringMessageId == messageId) {
+      return null;
+    }
+    final queued = _promptQueue.firstWhereOrNull(
+      (p) => p.localMessageId == messageId,
+    );
+    if (queued == null) return null;
+    final previous = _state.editingQueuedMessageId;
+    if (previous != messageId) {
+      _update((s) => s.copyWith(editingQueuedMessageId: messageId));
+      if (previous != null) {
+        unawaited(_drainPromptQueue());
+      }
+    }
+    return queued.content;
+  }
+
+  void endEditingQueuedPrompt(String messageId) {
+    if (_disposed || _state.editingQueuedMessageId != messageId) {
+      return;
+    }
+    _update((s) => s.copyWith(clearEditingQueuedMessageId: true));
+    unawaited(_drainPromptQueue());
+  }
+
+  bool replaceQueuedPrompt(String messageId, List<AcpContentBlock> content) {
+    if (_disposed || _state.steeringMessageId == messageId) {
+      return false;
+    }
+    final existing = _promptQueue.firstWhereOrNull(
+      (p) => p.localMessageId == messageId,
+    );
+    if (existing == null) return false;
+
+    final snapshot = List<AcpContentBlock>.unmodifiable(content);
+    final encodedBytes = snapshot.fold<int>(
+      0,
+      (total, block) => total + approximateContentBlockBytes(block),
+    );
+    final nextQueuedBytes =
+        _queuedPromptBytes - existing.encodedBytes + encodedBytes;
+    if (nextQueuedBytes > acpPromptQueueMaxBytes) {
+      throw const AcpPromptQueueFullException();
+    }
+
+    existing
+      ..content = snapshot
+      ..encodedBytes = encodedBytes;
+    _queuedPromptBytes = nextQueuedBytes;
+
+    final timeline = _timelineBuilder.replaceQueuedUserPrompt(
+      messageId,
+      snapshot,
+    );
+    _update(
+      (s) => s.copyWith(
+        timeline: timeline,
+        lastActivityAt: _clock(),
+        clearEditingQueuedMessageId: s.editingQueuedMessageId == messageId,
+      ),
+    );
+    unawaited(_drainPromptQueue());
+    return true;
   }
 
   Future<AcpSteeringOutcome?> steerQueuedPrompt(String messageId) async {
     if (_disposed ||
         !_state.canSteerQueuedPrompt ||
+        _state.editingQueuedMessageId == messageId ||
         !_holdsAttachment ||
         _historyReplayPublicationHeld ||
         _replacementSessionId != null) {
@@ -6601,6 +6760,7 @@ class _SessionController {
       while (_promptQueue.isNotEmpty &&
           _dispatchHolds == 0 &&
           _state.steeringMessageId == null &&
+          _promptQueue.first.localMessageId != _state.editingQueuedMessageId &&
           !_disposed &&
           !_detachedTurnInFlight &&
           !_historyReplayPublicationHeld &&
@@ -7465,7 +7625,12 @@ class _SessionController {
     for (final queued in returned) {
       _timelineBuilder.removeLocalUserPrompt(queued.localMessageId);
     }
-    _update((s) => s.copyWith(timeline: _timelineBuilder.snapshot()));
+    _update(
+      (s) => s.copyWith(
+        timeline: _timelineBuilder.snapshot(),
+        clearEditingQueuedMessageId: true,
+      ),
+    );
     for (final queued in returned) {
       if (!queued.completer.isCompleted) {
         queued.completer.completeError(
@@ -7529,6 +7694,9 @@ class _SessionController {
       _queuedPromptBytes -= queued.encodedBytes;
       taken.add(queued);
     }
+    if (_state.editingQueuedMessageId != null) {
+      _state = _state.copyWith(clearEditingQueuedMessageId: true);
+    }
     return taken;
   }
 
@@ -7557,6 +7725,7 @@ class _SessionController {
       _state = _state.copyWith(
         status: AcpConnectionStatus.closed,
         attached: false,
+        clearEditingQueuedMessageId: true,
       );
     }
   }

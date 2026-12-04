@@ -232,6 +232,9 @@ class AcpMessageThread extends StatefulWidget {
     this.onSteerQueuedPrompt,
     this.canSteerQueuedPrompt = true,
     this.steeringMessageId,
+    this.onEditQueuedPrompt,
+    this.onCancelQueuedPrompt,
+    this.editingQueuedMessageId,
     this.imageResolver,
     this.onTapImage,
     this.onOpenResource,
@@ -295,6 +298,15 @@ class AcpMessageThread extends StatefulWidget {
 
   /// Prompt currently awaiting acknowledgement from the agent.
   final String? steeringMessageId;
+
+  /// Opens one local queued prompt in the composer to replace it in-place.
+  final ValueChanged<String>? onEditQueuedPrompt;
+
+  /// Cancels and removes one local queued prompt before it is sent.
+  final ValueChanged<String>? onCancelQueuedPrompt;
+
+  /// Local queued prompt currently open for editing in the composer.
+  final String? editingQueuedMessageId;
 
   /// Resolver for non-inline images.
   final AcpImageResolver? imageResolver;
@@ -1883,6 +1895,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           steering:
               widget.steeringMessageId != null &&
               widget.steeringMessageId == entry.localMessageId,
+          onEdit: widget.onEditQueuedPrompt,
+          onCancel: widget.onCancelQueuedPrompt,
+          editing:
+              widget.editingQueuedMessageId != null &&
+              widget.editingQueuedMessageId == entry.localMessageId,
           imageResolver: widget.imageResolver,
           onTapImage: widget.onTapImage,
           onOpenResource: widget.onOpenResource,
@@ -2029,6 +2046,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         steering:
             widget.steeringMessageId != null &&
             widget.steeringMessageId == entry.localMessageId,
+        onEdit: widget.onEditQueuedPrompt,
+        onCancel: widget.onCancelQueuedPrompt,
+        editing:
+            widget.editingQueuedMessageId != null &&
+            widget.editingQueuedMessageId == entry.localMessageId,
         parts: threadChild.userParts,
         segmentIndex: threadChild.userPartIndex,
         segmentCount: threadChild.userPartCount,
