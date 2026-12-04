@@ -2702,6 +2702,7 @@ void main() {
       required double width,
       double textScale = 1,
       String? steering,
+      bool withEditCancel = false,
     }) => MediaQuery(
       data: MediaQueryData(
         size: Size(width, 800),
@@ -2722,6 +2723,8 @@ void main() {
                 onSteerQueuedPrompt: (_) {},
                 canSteerQueuedPrompt: steering == null,
                 steeringMessageId: steering,
+                onEditQueuedPrompt: withEditCancel ? (_) {} : null,
+                onCancelQueuedPrompt: withEditCancel ? (_) {} : null,
               ),
             ),
           ),
@@ -2738,10 +2741,16 @@ void main() {
       WidgetTester tester, {
       required double width,
       double textScale = 1,
+      bool withEditCancel = false,
     }) async {
       final queued = tester.getRect(prompt);
       await tester.pumpWidget(
-        thread(width: width, textScale: textScale, steering: 'local'),
+        thread(
+          width: width,
+          textScale: textScale,
+          steering: 'local',
+          withEditCancel: withEditCancel,
+        ),
       );
       expect(find.text('steering…').hitTestable(), findsOneWidget);
       expect(find.text('Steer now').hitTestable(), findsNothing);
@@ -2763,6 +2772,23 @@ void main() {
       expect(wrapped(tester), isTrue);
       await expectSteadyWhenSteering(tester, width: 220, textScale: 2);
     });
+
+    testWidgets(
+      'when wrapped at a narrow width and large text with Edit and Cancel',
+      (tester) async {
+        await tester.pumpWidget(
+          thread(width: 220, textScale: 2, withEditCancel: true),
+        );
+        expect(tester.takeException(), isNull);
+        expect(wrapped(tester), isTrue);
+        await expectSteadyWhenSteering(
+          tester,
+          width: 220,
+          textScale: 2,
+          withEditCancel: true,
+        );
+      },
+    );
 
     testWidgets('when the queued header only just fits on one row', (
       tester,

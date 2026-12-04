@@ -245,8 +245,9 @@ class AcpUserPromptView extends StatelessWidget {
         ? null
         : (!hasTrailingIcon && steerButton != null)
         ? steerButton
-        : Row(
-            mainAxisSize: MainAxisSize.min,
+        : Wrap(
+            alignment: WrapAlignment.end,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               ?steerButton,
               if (hasEditSlot)

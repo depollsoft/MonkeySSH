@@ -1865,6 +1865,167 @@ void registerPresentationControllersAcpComposerControllerTests() {
           '!not a shell command',
         );
       });
+
+      test('client slash commands are excluded from the picker and blocked '
+          'while editing a queued prompt', () async {
+        final manager = QueuedAcpSessionManager();
+        var clientRan = false;
+        const resume = AcpAvailableCommand(
+          name: 'resume',
+          description: 'Resume session',
+        );
+        const review = AcpAvailableCommand(
+          name: 'review',
+          description: 'Review diff',
+        );
+        final controller =
+            _controller(
+                manager,
+                session: _session(
+                  promptStatus: AcpPromptStatus.streaming,
+                  commands: const [review],
+                ),
+              )
+              ..setClientCommands(const [resume], (_) => clientRan = true)
+              ..setText('queued one');
+        addTearDown(controller.dispose);
+        expect(await controller.send(), isTrue);
+        final queuedId = manager.queued.keys.single;
+
+        expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
+        controller.setText('/re');
+        expect(controller.slashCommands.map((c) => c.name), ['review']);
+
+        // Direct selection of a client command is also blocked in edit mode.
+        controller.selectSlashCommand(resume);
+        expect(clientRan, isFalse);
+        expect(controller.text, '/re');
+        expect(controller.isEditingQueuedPrompt, isTrue);
+
+        // Agent slash commands still insert normally.
+        controller.selectSlashCommand(review);
+        expect(controller.text, '/review ');
+        expect(controller.isEditingQueuedPrompt, isTrue);
+      });
+
+      test('an unrelated refused prompt restores into the stashed draft '
+          'without polluting the queued edit buffer', () async {
+        final manager = QueuedAcpSessionManager();
+        final controller = _controller(
+          manager,
+          session: _session(
+            promptStatus: AcpPromptStatus.streaming,
+            embeddedContext: true,
+          ),
+        );
+        addTearDown(controller.dispose);
+
+        final fileA = AcpAttachmentCandidate.memory(
+          name: 'a.txt',
+          bytes: Uint8List.fromList('alpha'.codeUnits),
+          mimeType: 'text/plain',
+        );
+        controller
+          ..setText('active A')
+          ..addAttachment(fileA);
+        expect(await controller.send(), isTrue);
+        final idA = manager.queued.keys.first;
+
+        controller.setText('queued B');
+        expect(await controller.send(), isTrue);
+        final idB = manager.queued.keys.last;
+
+        // User starts typing an unrelated draft, then edits queued B.
+        controller.setText('typed later');
+        expect(controller.beginEditingQueuedPrompt(idB), isTrue);
+        controller.setText('queued B edited');
+
+        // Active prompt A is refused while user is editing B.
+        manager.queued
+            .remove(idA)!
+            .completer
+            .completeError(const AcpPromptNotSentException());
+        await Future<void>.delayed(Duration.zero);
+
+        // B's edit buffer stays untouched; A is restored into the stashed
+        // draft ahead of the typed draft.
+        expect(controller.text, 'queued B edited');
+        expect(controller.attachments, isEmpty);
+        expect(controller.draftSnapshot.text, 'active A\n\ntyped later');
+        expect(
+          controller.draftSnapshot.attachments.map((a) => a.candidate.name),
+          ['a.txt'],
+        );
+
+        // Saving B replaces B cleanly and surfaces A + typed draft + retry.
+        expect(await controller.send(), isTrue);
+        expect(
+          (manager.replacements.single.content.single as AcpTextContent).text,
+          'queued B edited',
+        );
+        expect(controller.text, 'active A\n\ntyped later');
+        expect(controller.attachments.map((a) => a.name), ['a.txt']);
+        expect(controller.error?.kind, AcpComposerErrorKind.send);
+        expect(controller.canRetryFailedPrompt, isTrue);
+
+        // Re-editing B and cancelling still preserves A + typed draft.
+        expect(controller.beginEditingQueuedPrompt(idB), isTrue);
+        controller.cancelEditingQueuedPrompt();
+        expect(controller.text, 'active A\n\ntyped later');
+        expect(controller.attachments.map((a) => a.name), ['a.txt']);
+      });
+
+      test('writer takeover while Save edit prepares attachments retains the '
+          'recovered edits and stashed draft', () async {
+        final manager = QueuedAcpSessionManager();
+        final uploadGate = Completer<void>();
+        final controller = _controller(
+          manager,
+          session: _session(promptStatus: AcpPromptStatus.streaming),
+          uploaderBuilder: () => _GatedUploader(gate: uploadGate),
+        )..setText('queued B');
+        addTearDown(controller.dispose);
+        expect(await controller.send(), isTrue);
+        final idB = manager.queued.keys.single;
+
+        controller.setText('stashed draft');
+        expect(controller.beginEditingQueuedPrompt(idB), isTrue);
+        final file = AcpAttachmentCandidate.memory(
+          name: 'report.bin',
+          bytes: Uint8List.fromList([1, 2, 3, 4]),
+          mimeType: 'application/octet-stream',
+        );
+        controller
+          ..setText('edited B')
+          ..addAttachment(file)
+          ..enableRemoteUploadFallback();
+
+        final saveFuture = controller.send();
+        await Future<void>.delayed(Duration.zero);
+
+        // Another device takes the chat while Save edit awaits upload.
+        manager.queued
+            .remove(idB)!
+            .completer
+            .completeError(
+              const AcpInputHeldElsewhereException(
+                delivery: AcpInputDelivery.notSent,
+              ),
+            );
+        await Future<void>.delayed(Duration.zero);
+
+        expect(controller.isEditingQueuedPrompt, isFalse);
+        expect(controller.text, 'edited B\n\nstashed draft');
+        expect(controller.attachments.map((a) => a.name), ['report.bin']);
+        expect(controller.error?.message, contains('Another device'));
+
+        // Preparation now finishes; it must NOT clear the recovered draft.
+        uploadGate.complete();
+        expect(await saveFuture, isFalse);
+        expect(controller.text, 'edited B\n\nstashed draft');
+        expect(controller.attachments.map((a) => a.name), ['report.bin']);
+        expect(controller.error?.message, contains('Another device'));
+      });
     });
   });
 }

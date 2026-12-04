@@ -755,6 +755,9 @@ class AcpComposerController extends ChangeNotifier {
       return;
     }
     if (_clientCommands.contains(command)) {
+      if (isEditingQueuedPrompt) {
+        return;
+      }
       _runClientCommand(command);
       return;
     }
@@ -799,9 +802,14 @@ class AcpComposerController extends ChangeNotifier {
       caret: _caret,
       attachments: List<AcpComposerAttachment>.of(_attachments),
       restoredDraftNotice: _restoredDraftNotice,
+      lastRestore: _lastRestore,
+      error: _error,
+      retryableFailure: _retryableFailure,
+      maybeSentRestored: _maybeSentRestored,
     );
     _editingQueuedMessageId = localMessageId;
     _restoredDraftNotice = null;
+    _lastRestore = null;
     _error = null;
     _retryableFailure = false;
     _maybeSentRestored = false;
@@ -875,7 +883,15 @@ class AcpComposerController extends ChangeNotifier {
     return cancelled;
   }
 
-  void _exitEditingQueuedPrompt({required bool restoreStashedDraft}) {
+  void _exitEditingQueuedPrompt({
+    required bool restoreStashedDraft,
+    String? expectedMessageId,
+  }) {
+    if (_editingQueuedMessageId == null ||
+        (expectedMessageId != null &&
+            _editingQueuedMessageId != expectedMessageId)) {
+      return;
+    }
     final stashed = _stashedDraft;
     _editingQueuedMessageId = null;
     _stashedDraft = null;
@@ -890,11 +906,19 @@ class AcpComposerController extends ChangeNotifier {
         ..clear()
         ..addAll(stashed.attachments);
       _restoredDraftNotice = stashed.restoredDraftNotice;
+      _lastRestore = stashed.lastRestore;
+      _error = stashed.error;
+      _retryableFailure = stashed.retryableFailure;
+      _maybeSentRestored = stashed.maybeSentRestored;
     } else {
       _text = '';
       _caret = 0;
       _attachments.clear();
       _restoredDraftNotice = null;
+      _lastRestore = null;
+      _error = null;
+      _retryableFailure = false;
+      _maybeSentRestored = false;
     }
   }
 
@@ -984,13 +1008,22 @@ class AcpComposerController extends ChangeNotifier {
       }
       _cancellation = null;
       _sendState = _SendState.idle;
+      if (editingMessageId != null &&
+          _editingQueuedMessageId != editingMessageId) {
+        _applyPendingRestore();
+        notifyListeners();
+        return false;
+      }
       _applyAttachmentFailure(exception);
       if (editingMessageId != null &&
           _session != null &&
           !_session!.timeline.queuedPrompts.any(
             (prompt) => prompt.messageId == editingMessageId,
           )) {
-        _exitEditingQueuedPrompt(restoreStashedDraft: true);
+        _exitEditingQueuedPrompt(
+          restoreStashedDraft: true,
+          expectedMessageId: editingMessageId,
+        );
         _recomputeSlash();
       }
       _applyPendingRestore();
@@ -1002,6 +1035,12 @@ class AcpComposerController extends ChangeNotifier {
       }
       _cancellation = null;
       _sendState = _SendState.idle;
+      if (editingMessageId != null &&
+          _editingQueuedMessageId != editingMessageId) {
+        _applyPendingRestore();
+        notifyListeners();
+        return false;
+      }
       _markAttachments(AcpComposerAttachmentStatus.ready, clearProgress: true);
       _error = const AcpComposerError(
         AcpComposerErrorKind.send,
@@ -1017,9 +1056,14 @@ class AcpComposerController extends ChangeNotifier {
     }
     _cancellation = null;
     _sendState = _SendState.idle;
-    _markAttachments(AcpComposerAttachmentStatus.ready, clearProgress: true);
 
     if (editingMessageId != null) {
+      if (_editingQueuedMessageId != editingMessageId) {
+        _applyPendingRestore();
+        notifyListeners();
+        return false;
+      }
+      _markAttachments(AcpComposerAttachmentStatus.ready, clearProgress: true);
       final bool replaced;
       try {
         replaced = _manager.replaceQueuedPromptWithMcpUiModelContext(
@@ -1048,7 +1092,10 @@ class AcpComposerController extends ChangeNotifier {
         return replaced;
       }
       if (!replaced) {
-        _exitEditingQueuedPrompt(restoreStashedDraft: true);
+        _exitEditingQueuedPrompt(
+          restoreStashedDraft: true,
+          expectedMessageId: editingMessageId,
+        );
         _applyPendingRestore();
         _recomputeSlash();
         notifyListeners();
@@ -1060,13 +1107,17 @@ class AcpComposerController extends ChangeNotifier {
           ..text = snapshotText
           ..attachments = snapshotAttachments;
       }
-      _exitEditingQueuedPrompt(restoreStashedDraft: true);
-      _error = null;
+      _exitEditingQueuedPrompt(
+        restoreStashedDraft: true,
+        expectedMessageId: editingMessageId,
+      );
       _applyPendingRestore();
       _recomputeSlash();
       notifyListeners();
       return true;
     }
+
+    _markAttachments(AcpComposerAttachmentStatus.ready, clearProgress: true);
 
     String? queuedMessageId;
     final Future<AcpPromptResult> promptFuture;
@@ -1206,25 +1257,24 @@ class AcpComposerController extends ChangeNotifier {
       }
       if (localMessageId != null && _editingQueuedMessageId == localMessageId) {
         // The prompt the user was actively editing came back (e.g. writer
-        // takeover or setup failure). Keep their in-progress edits in the
-        // composer instead of duplicating the pre-edit snapshot on top.
-        final stashed = _stashedDraft;
-        _exitEditingQueuedPrompt(restoreStashedDraft: false);
-        if (stashed != null) {
-          if (stashed.text.trim().isNotEmpty) {
-            _text = _text.trim().isEmpty
-                ? stashed.text
-                : '$_text\n\n${stashed.text}';
-            _caret = _text.length;
-          }
-          final currentIds = _attachments.map((a) => a.id).toSet();
-          _attachments.addAll(
-            stashed.attachments.where((a) => !currentIds.contains(a.id)),
-          );
+        // takeover or setup failure). Restore the stashed draft (including any
+        // earlier refused prompts) and merge the user's in-progress edits in
+        // send order instead of duplicating the pre-edit snapshot.
+        final editedText = _text;
+        final editedAttachments = List<AcpComposerAttachment>.of(_attachments);
+        _exitEditingQueuedPrompt(
+          restoreStashedDraft: true,
+          expectedMessageId: localMessageId,
+        );
+        if (reason != null && (_error == null || _error == _sendFailedError)) {
+          _error = reason;
         }
-        _error = reason;
         _noteRestoreRetryable(retryable);
-        _reportRestore();
+        _restoreInSendOrder(
+          editedText,
+          editedAttachments,
+          submission.submission,
+        );
         _recomputeSlash();
         notifyListeners();
         return;
@@ -1241,6 +1291,17 @@ class AcpComposerController extends ChangeNotifier {
           error: reason,
           retryable: retryable,
         ));
+        return;
+      }
+      if (isEditingQueuedPrompt) {
+        _restoreIntoStashedDraft(
+          submission.text,
+          submission.attachments,
+          submission.submission,
+          error: reason,
+          retryable: retryable,
+        );
+        notifyListeners();
         return;
       }
       _error = reason;
@@ -1376,22 +1437,27 @@ class AcpComposerController extends ChangeNotifier {
   /// of them.
   ({String text, String typed, List<_RestoredPrompt> prompts})? _lastRestore;
 
-  /// Merges a refused prompt back into the draft. While the draft is
-  /// unchanged since the last restore, the refused prompts are kept in the
-  /// order they were sent, whatever order their failures arrive in: a queued
-  /// prompt refused at once can come back before an earlier prompt that
-  /// fails later. A failure the current send already reported stays
-  /// visible; otherwise the send error is shown.
-  void _restoreInSendOrder(
-    String snapshotText,
-    List<AcpComposerAttachment> snapshotAttachments,
-    int submission,
-  ) {
-    final last = _lastRestore;
-    final continuing = last != null && last.text == _text;
-    final prompts = continuing ? [...last.prompts] : <_RestoredPrompt>[];
-    final typed = continuing ? last.typed : _text;
-    final currentIds = _attachments.map((attachment) => attachment.id).toSet();
+  ({
+    String text,
+    int caret,
+    ({String text, String typed, List<_RestoredPrompt> prompts}) lastRestore,
+  })
+  _mergeInSendOrder({
+    required String currentText,
+    required int currentCaret,
+    required List<AcpComposerAttachment> currentAttachments,
+    required ({String text, String typed, List<_RestoredPrompt> prompts})?
+    lastRestore,
+    required String snapshotText,
+    required List<AcpComposerAttachment> snapshotAttachments,
+    required int submission,
+  }) {
+    final continuing = lastRestore != null && lastRestore.text == currentText;
+    final prompts = continuing ? [...lastRestore.prompts] : <_RestoredPrompt>[];
+    final typed = continuing ? lastRestore.typed : currentText;
+    final currentIds = currentAttachments
+        .map((attachment) => attachment.id)
+        .toSet();
     final added = [
       for (final attachment in snapshotAttachments)
         if (!currentIds.contains(attachment.id)) attachment,
@@ -1404,11 +1470,11 @@ class AcpComposerController extends ChangeNotifier {
       for (final prompt in prompts.take(position)) ...prompt.attachmentIds,
     };
     final insertAt =
-        _attachments.lastIndexWhere(
+        currentAttachments.lastIndexWhere(
           (attachment) => earlierIds.contains(attachment.id),
         ) +
         1;
-    _attachments.insertAll(insertAt, added);
+    currentAttachments.insertAll(insertAt, added);
     prompts.insert(position, (
       submission: submission,
       text: snapshotText,
@@ -1418,12 +1484,82 @@ class AcpComposerController extends ChangeNotifier {
       for (final prompt in prompts)
         if (prompt.text.isNotEmpty) prompt.text,
     ];
+    var nextText = currentText;
+    var nextCaret = currentCaret;
     if (texts.isNotEmpty) {
-      _text = [...texts, if (typed.trim().isNotEmpty) typed].join('\n\n');
-      _caret = _text.length;
+      nextText = [...texts, if (typed.trim().isNotEmpty) typed].join('\n\n');
+      nextCaret = nextText.length;
     }
+    return (
+      text: nextText,
+      caret: nextCaret,
+      lastRestore: (text: nextText, typed: typed, prompts: prompts),
+    );
+  }
+
+  /// Merges a refused prompt back into the draft. While the draft is
+  /// unchanged since the last restore, the refused prompts are kept in the
+  /// order they were sent, whatever order their failures arrive in: a queued
+  /// prompt refused at once can come back before an earlier prompt that
+  /// fails later. A failure the current send already reported stays
+  /// visible; otherwise the send error is shown.
+  void _restoreInSendOrder(
+    String snapshotText,
+    List<AcpComposerAttachment> snapshotAttachments,
+    int submission,
+  ) {
+    final merged = _mergeInSendOrder(
+      currentText: _text,
+      currentCaret: _caret,
+      currentAttachments: _attachments,
+      lastRestore: _lastRestore,
+      snapshotText: snapshotText,
+      snapshotAttachments: snapshotAttachments,
+      submission: submission,
+    );
+    _text = merged.text;
+    _caret = merged.caret;
     _reportRestore();
-    _lastRestore = (text: _text, typed: typed, prompts: prompts);
+    _lastRestore = merged.lastRestore;
+  }
+
+  /// Merges an unrelated refused prompt into the stashed unsent draft while
+  /// another queued prompt is being edited, keeping the edit buffer clean.
+  void _restoreIntoStashedDraft(
+    String snapshotText,
+    List<AcpComposerAttachment> snapshotAttachments,
+    int submission, {
+    required AcpComposerError? error,
+    required bool retryable,
+  }) {
+    final stashed = _stashedDraft ??= _StashedDraft(
+      text: '',
+      caret: 0,
+      attachments: <AcpComposerAttachment>[],
+      restoredDraftNotice: null,
+    );
+    if (error case final reason?
+        when stashed.error == null || stashed.error == _sendFailedError) {
+      stashed.error = reason;
+    }
+    if (!retryable) stashed.maybeSentRestored = true;
+    stashed.retryableFailure = !stashed.maybeSentRestored;
+    final merged = _mergeInSendOrder(
+      currentText: stashed.text,
+      currentCaret: stashed.caret,
+      currentAttachments: stashed.attachments,
+      lastRestore: stashed.lastRestore,
+      snapshotText: snapshotText,
+      snapshotAttachments: snapshotAttachments,
+      submission: submission,
+    );
+    stashed
+      ..text = merged.text
+      ..caret = merged.caret
+      ..lastRestore = merged.lastRestore
+      ..error = stashed.attachments.length > limits.maxCount
+          ? _restoreOverLimitError
+          : (stashed.error ?? _sendFailedError);
   }
 
   void _mergeDraft(
@@ -1452,6 +1588,16 @@ class AcpComposerController extends ChangeNotifier {
     final restores = List.of(_pendingRestores);
     _pendingRestores.clear();
     for (final restore in restores) {
+      if (isEditingQueuedPrompt) {
+        _restoreIntoStashedDraft(
+          restore.draft.text,
+          restore.draft.attachments,
+          restore.draft.submission,
+          error: restore.error,
+          retryable: restore.retryable,
+        );
+        continue;
+      }
       // A newer send's own failure stays; the generic send error gives way
       // to the reason another device took the chat.
       if (restore.error case final reason?
@@ -1540,9 +1686,12 @@ class AcpComposerController extends ChangeNotifier {
       _slashCommands = const <AcpAvailableCommand>[];
       return;
     }
-    final clientNames = {for (final command in _clientCommands) command.name};
+    final clientCommands = isEditingQueuedPrompt
+        ? const <AcpAvailableCommand>[]
+        : _clientCommands;
+    final clientNames = {for (final command in clientCommands) command.name};
     _slashCommands = matchSlashCommands(query.query, [
-      ..._clientCommands,
+      ...clientCommands,
       for (final command
           in _session?.availableCommands ?? const <AcpAvailableCommand>[])
         if (!clientNames.contains(command.name)) command,
@@ -1585,17 +1734,25 @@ final class _QueuedSubmission {
 }
 
 final class _StashedDraft {
-  const _StashedDraft({
+  _StashedDraft({
     required this.text,
     required this.caret,
     required this.attachments,
     required this.restoredDraftNotice,
+    this.lastRestore,
+    this.error,
+    this.retryableFailure = false,
+    this.maybeSentRestored = false,
   });
 
-  final String text;
-  final int caret;
+  String text;
+  int caret;
   final List<AcpComposerAttachment> attachments;
   final AcpRestoredDraftNotice? restoredDraftNotice;
+  ({String text, String typed, List<_RestoredPrompt> prompts})? lastRestore;
+  AcpComposerError? error;
+  bool retryableFailure;
+  bool maybeSentRestored;
 
   AcpComposerDraftSnapshot toSnapshot() => AcpComposerDraftSnapshot(
     text: text,
