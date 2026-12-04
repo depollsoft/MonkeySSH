@@ -1119,11 +1119,29 @@ Future<String> _runRemoteCommand(
     session.execute(_markRemoteCommandDone(command)),
     _monkeyMuxInstallTimeout,
   );
+  var finished = false;
   try {
     execSession.stderr.drain<void>().ignore();
-    return await _readStdoutUntilMarker(execSession);
+    final output = await _readStdoutUntilMarker(execSession);
+    finished = true;
+    return output;
   } finally {
-    execSession.close();
+    if (finished) {
+      execSession.close();
+    } else {
+      unawaited(
+        closeAbandonedSshExec(execSession, grace: Duration.zero).then<void>(
+          (_) {},
+          onError: (Object _, StackTrace _) {
+            try {
+              execSession.close();
+            } on Object {
+              // Best-effort teardown on synthetic mocks or closed peers.
+            }
+          },
+        ),
+      );
+    }
   }
 }, priority: priority);
 
@@ -1142,18 +1160,36 @@ Future<String> _runRawRemoteCommand(
   final chunks = StreamIterator(
     execSession.stdout.cast<List<int>>().transform(utf8.decoder),
   );
+  var finished = false;
   try {
     execSession.stderr.drain<void>().ignore();
-    return await (() async {
+    final output = await (() async {
       final output = StringBuffer();
       while (await chunks.moveNext()) {
         output.write(chunks.current);
       }
       return output.toString();
     })().timeout(_monkeyMuxInstallTimeout);
+    finished = true;
+    return output;
   } finally {
     chunks.cancel().ignore();
-    execSession.close();
+    if (finished) {
+      execSession.close();
+    } else {
+      unawaited(
+        closeAbandonedSshExec(execSession, grace: Duration.zero).then<void>(
+          (_) {},
+          onError: (Object _, StackTrace _) {
+            try {
+              execSession.close();
+            } on Object {
+              // Best-effort teardown on synthetic mocks or closed peers.
+            }
+          },
+        ),
+      );
+    }
   }
 }, priority: priority);
 

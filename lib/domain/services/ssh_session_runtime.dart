@@ -531,6 +531,7 @@ if(!$__flResolved){$__flResolved='cmd'}
       _windowsShellDetectionCommand,
     );
     SSHSession? detectionSession;
+    var finished = false;
     try {
       detectionSession = await openSshExec(
         _session.client.execute(command),
@@ -540,6 +541,7 @@ if(!$__flResolved){$__flResolved='cmd'}
           .bind(detectionSession.stdout)
           .join()
           .timeout(_windowsShellDetectionTimeout);
+      finished = true;
       return _parseWindowsShellKind(output);
     } on SSHChannelRequestError {
       DiagnosticsLogService.instance.warning(
@@ -562,7 +564,28 @@ if(!$__flResolved){$__flResolved='cmd'}
       );
       return _WindowsShellKind.cmd;
     } finally {
-      detectionSession?.close();
+      final sessionToClose = detectionSession;
+      if (sessionToClose != null) {
+        if (finished) {
+          sessionToClose.close();
+        } else {
+          unawaited(
+            closeAbandonedSshExec(
+              sessionToClose,
+              grace: Duration.zero,
+            ).then<void>(
+              (_) {},
+              onError: (Object _, StackTrace _) {
+                try {
+                  sessionToClose.close();
+                } on Object {
+                  // Best-effort teardown on synthetic mocks or closed peers.
+                }
+              },
+            ),
+          );
+        }
+      }
     }
   }
 

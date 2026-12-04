@@ -14,6 +14,7 @@ import '../models/tmux_flags.dart';
 import '../models/tmux_state.dart';
 import 'command_output_marker_reader.dart';
 import 'diagnostics_log_service.dart';
+import 'monkeymux_service.dart';
 import 'remote_multiplexer_service.dart';
 import 'shell_quoting.dart';
 import 'ssh_exec_queue.dart';
@@ -87,6 +88,7 @@ class TmuxService implements RemoteMultiplexerService {
     ),
     Duration windowSwitchActivityGracePeriod = const Duration(seconds: 1),
     bool Function() isAppForeground = isAppInForeground,
+    MonkeyMuxService? monkeyMux,
   }) : _execOpenTimeout = execOpenTimeout,
        _execOutputTimeout = execOutputTimeout,
        _now = now,
@@ -96,7 +98,8 @@ class TmuxService implements RemoteMultiplexerService {
        _agentSessionMetadataPeriodicRefreshInterval =
            agentSessionMetadataPeriodicRefreshInterval,
        _windowSwitchActivityGracePeriod = windowSwitchActivityGracePeriod,
-       _isAppForeground = isAppForeground;
+       _isAppForeground = isAppForeground,
+       _monkeyMux = monkeyMux;
 
   final Duration _execOpenTimeout;
   final Duration _execOutputTimeout;
@@ -106,6 +109,7 @@ class TmuxService implements RemoteMultiplexerService {
   final Duration _agentSessionMetadataPeriodicRefreshInterval;
   final Duration _windowSwitchActivityGracePeriod;
   final bool Function() _isAppForeground;
+  final MonkeyMuxService? _monkeyMux;
 
   static final _connectionStates = <int, _TmuxConnectionState>{};
 
@@ -449,17 +453,34 @@ class TmuxService implements RemoteMultiplexerService {
     );
     late final Future<Set<AgentLaunchTool>> request;
     request = () async {
-      final output = session.remoteIsWindows
-          ? await _execWindowsPowerShell(
-              session,
-              buildWindowsAgentToolDetectionScript(),
-              priority: priority,
-            )
-          : await _exec(
-              session,
-              buildAgentToolDetectionCommand(),
-              priority: priority,
-            );
+      final workspace = MonkeyMuxService.workspaceName(session);
+      final monkeyMux = _monkeyMux;
+      final String output;
+      if (monkeyMux != null && workspace != null) {
+        final command = session.remoteIsWindows
+            ? buildWindowsPowerShellCommand(
+                buildWindowsAgentToolDetectionScript(),
+              )
+            : buildAgentToolDetectionCommand();
+        output = (await monkeyMux.runClientCommand(
+          session,
+          workspace,
+          command,
+          priority: priority,
+        )).output;
+      } else {
+        output = session.remoteIsWindows
+            ? await _execWindowsPowerShell(
+                session,
+                buildWindowsAgentToolDetectionScript(),
+                priority: priority,
+              )
+            : await _exec(
+                session,
+                buildAgentToolDetectionCommand(),
+                priority: priority,
+              );
+      }
       final installed = parseInstalledAgentTools(output);
       if (_ownsState(session.connectionId, state) &&
           identical(state.installedAgentToolsRequest, request)) {
@@ -4349,7 +4370,9 @@ class _TmuxWindowSwitchActivitySuppression {
 }
 
 /// Provider for [TmuxService].
-final tmuxServiceProvider = Provider<TmuxService>((ref) => const TmuxService());
+final tmuxServiceProvider = Provider<TmuxService>(
+  (ref) => TmuxService(monkeyMux: ref.watch(monkeyMuxServiceProvider)),
+);
 
 /// Maps a binary's basename (e.g. `claude`) to the matching [AgentLaunchTool],
 /// or `null` if it does not correspond to a supported CLI.

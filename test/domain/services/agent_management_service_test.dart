@@ -14,8 +14,11 @@ import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_runtime_info.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/models/agent_usage_rings.dart';
+import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
+import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
@@ -28,11 +31,15 @@ class _MockExecSession extends Mock implements SSHSession {}
 
 class _MockDiscovery extends Mock implements AgentSessionDiscoveryService {}
 
+class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
+
 AgentManagementService _unlockedManagementService(
   AgentSessionDiscoveryService discovery, {
+  MonkeyMuxService? monkeyMux,
   AgentProbeTimeouts timeouts = const AgentProbeTimeouts(),
 }) => AgentManagementService(
   discovery,
+  monkeyMux: monkeyMux,
   canManageAgents: () async => true,
   timeouts: timeouts,
 );
@@ -4383,6 +4390,110 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
           r"elseif($__flProbeFailure -match ''postinstall (script )?(was )?not run|--ignore-scripts''){[void]$__flOut.AppendLine(''__monkeyssh_agent_repair__'')}",
         ),
       );
+    });
+  });
+
+  group('MonkeyMux control channel routing', () {
+    setUpAll(() {
+      registerFallbackValue(SshExecPriority.normal);
+    });
+
+    test('routes short inspect probes through MonkeyMux without opening an SSH channel', () async {
+      final client = MockSshClient();
+      final session = _remoteSession(client, connectionId: 910)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'work';
+      final monkeyMux = _MockMonkeyMuxService();
+      when(
+        () => monkeyMux.runClientCommand(
+          session,
+          'work',
+          any(),
+          priority: any(named: 'priority'),
+        ),
+      ).thenAnswer(
+        (_) async => const TerminalClientCommandResult(
+          output:
+              '__monkeyssh_agent_runtime__=cli:claude\n'
+              '__monkeyssh_agent_path__=/usr/local/bin/claude\n'
+              '__monkeyssh_agent_version__=2.1.0\n'
+              '__monkeyssh_agent_runtime_end__\n',
+          exitCode: 0,
+        ),
+      );
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenThrow(SSHChannelOpenError(2, 'open failed'));
+
+      final service = _unlockedManagementService(
+        _MockDiscovery(),
+        monkeyMux: monkeyMux,
+      );
+      final info = await service.inspect(
+        session,
+        agentCliRuntimeDefinitions.first,
+      );
+
+      expect(info.status, AgentRuntimeStatus.installed);
+      expect(info.executablePath, '/usr/local/bin/claude');
+      expect(info.installedVersion, '2.1.0');
+      // The initial 20s inspect probe goes straight to MonkeyMux; the 30s
+      // metadata probe tries SSH exec first and falls back to MonkeyMux on
+      // SSHChannelOpenError.
+      verify(() => monkeyMux.runClientCommand(session, 'work', any()))
+          .called(2);
+      verify(() => client.execute(any(), pty: any(named: 'pty'))).called(1);
+    });
+
+    test('falls back to MonkeyMux when Windows batch probe hits SSHChannelOpenError', () async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenThrow(SSHChannelOpenError(2, 'open failed'));
+
+      final session = _remoteSession(client, connectionId: 911)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'main';
+      final monkeyMux = _MockMonkeyMuxService();
+      final batchOutput = [
+        for (final def in agentRuntimeDefinitions) ...[
+          '__monkeyssh_agent_runtime__=${def.id}',
+          if (def.id == 'cli:claude') ...[
+            r'__monkeyssh_agent_path__=C:\Users\dev\.local\bin\claude.exe',
+            '__monkeyssh_agent_version__=2.1.1',
+          ],
+          '__monkeyssh_agent_runtime_end__',
+        ],
+      ].join('\n');
+      when(
+        () => monkeyMux.runClientCommand(
+          session,
+          'main',
+          any(),
+          priority: any(named: 'priority'),
+        ),
+      ).thenAnswer(
+        (_) async =>
+            TerminalClientCommandResult(output: batchOutput, exitCode: 0),
+      );
+
+      final service = _unlockedManagementService(
+        _MockDiscovery(),
+        monkeyMux: monkeyMux,
+      );
+      final runtimes = await service.refreshAll(session);
+
+      expect(
+        runtimes.any((r) => r.status == AgentRuntimeStatus.failed),
+        isFalse,
+      );
+      final claude = runtimes.firstWhere(
+        (r) => r.definition.id == 'cli:claude',
+      );
+      expect(claude.status, AgentRuntimeStatus.installed);
+      expect(claude.installedVersion, '2.1.1');
+      verify(() => monkeyMux.runClientCommand(session, 'main', any()))
+          .called(greaterThanOrEqualTo(1));
     });
   });
 }

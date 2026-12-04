@@ -2,10 +2,20 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
+import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
+import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
+import 'package:monkeyssh/domain/services/monkeymux_service.dart';
+import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
+import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
+
+import '../../helpers/mocks.dart';
+
+class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
 
 /// Registers tests from tmux_service_agent_detection_test.dart.
 void registerDomainServicesTmuxServiceAgentDetectionTests() {
@@ -743,6 +753,62 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
           ], existing),
           isFalse,
         );
+      });
+    });
+
+    group('detectInstalledAgentTools over MonkeyMux', () {
+      setUpAll(() {
+        registerFallbackValue(SshExecPriority.normal);
+      });
+
+      test('uses MonkeyMux control channel on Windows without opening an SSH exec channel', () async {
+        final client = MockSshClient();
+        when(() => client.remoteVersion)
+            .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+        final session =
+            SshSession(
+                connectionId: 881,
+                hostId: 1,
+                client: client,
+                config: const SshConnectionConfig(
+                  hostname: 'win.example.com',
+                  port: 22,
+                  username: 'dev',
+                ),
+              )
+              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+              ..remoteMuxSessionName = 'main';
+        final monkeyMux = _MockMonkeyMuxService();
+        final service = TmuxService(monkeyMux: monkeyMux);
+        addTearDown(() => service.clearCache(881));
+
+        when(
+          () => monkeyMux.runClientCommand(
+            session,
+            'main',
+            any(),
+            priority: any(named: 'priority'),
+          ),
+        ).thenAnswer(
+          (_) async => const TerminalClientCommandResult(
+            output:
+                'C:\\Users\\dev\\.local\\bin\\claude.exe\n'
+                'C:\\Program Files\\nodejs\\codex.cmd\n',
+            exitCode: 0,
+          ),
+        );
+
+        final tools = await service.detectInstalledAgentTools(session);
+
+        expect(tools, {AgentLaunchTool.claudeCode, AgentLaunchTool.codex});
+        verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+        verify(
+          () => monkeyMux.runClientCommand(
+            session,
+            'main',
+            any(that: startsWith('powershell ')),
+          ),
+        ).called(1);
       });
     });
   });

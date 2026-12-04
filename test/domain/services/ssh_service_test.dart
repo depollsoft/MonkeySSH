@@ -1380,11 +1380,12 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         session.buildAutomaticPortForwardWatcherCommand(),
       );
 
-      expect(script, contains('Start-Sleep -Milliseconds 500'));
+      expect(script, isNot(contains('Start-Sleep -Milliseconds 500')));
       expect(script, contains(_automaticPortWatcherSnapshotBeginMarker));
       expect(script, contains(_automaticPortWatcherSnapshotEndMarker));
       expect(script, contains(r'$__flStream.Flush()'));
-      expect(script, contains('OpenStandardInput().ReadAsync('));
+      expect(script, contains(r'$__flBuf=[byte[]]::new(2)'));
+      expect(script, contains(r'OpenStandardInput().ReadAsync($__flBuf,0,1)'));
       expect(script, contains(r'if($__flEnded.Wait(500)){break}'));
     });
 
@@ -2235,6 +2236,72 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       expect(session.activeTunnels.single.remotePort, 4898);
       expect(session.activeTunnels.single.isShellRelated, isTrue);
     });
+
+    test(
+      'does not restart Windows port watcher when mux process roots change',
+      () async {
+        final client = MockSshClient();
+        when(() => client.remoteVersion)
+            .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+        final stdoutController = StreamController<Uint8List>();
+        final doneCompleter = Completer<void>();
+        var watcherCount = 0;
+
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async {
+              watcherCount += 1;
+              final watcher = MockSessionWithChannel();
+              when(() => watcher.stdout)
+                  .thenAnswer((_) => stdoutController.stream);
+              when(() => watcher.stderr)
+                  .thenAnswer((_) => const Stream.empty());
+              when(() => watcher.done).thenAnswer((_) => doneCompleter.future);
+              when(watcher.close).thenReturn(null);
+              return watcher;
+            });
+
+        final session = _testSession(
+          client,
+          connectionId: 7,
+          hostname: 'dev.example.com',
+        );
+        addTearDown(() async {
+          if (!doneCompleter.isCompleted) {
+            doneCompleter.complete();
+          }
+          await session.configureAutomaticPortForwarding(enabled: false);
+          if (!stdoutController.isClosed) {
+            await stdoutController.close();
+          }
+        });
+
+        final configured = session.configureAutomaticPortForwarding(
+          enabled: true,
+          proxyHost: 'dev-box.localhost',
+        );
+        await _waitUntil(() => watcherCount == 1);
+        stdoutController.add(
+          Uint8List.fromList(
+            utf8.encode(
+              '$_automaticPortWatcherSnapshotBeginMarker\n'
+              'LISTEN 127.0.0.1:4898\n'
+              '$_automaticPortWatcherSnapshotEndMarker\n',
+            ),
+          ),
+        );
+        await configured;
+        await _waitUntil(() => session.activeTunnels.isNotEmpty);
+
+        // Windows listener discovery is host-level and ignores pane PIDs, so
+        // MonkeyMux window open/close updates must not tear down and restart
+        // the watcher channel.
+        await session.updateAutomaticPortForwardProcessRoots({7300});
+        await session.updateAutomaticPortForwardProcessRoots({7300, 7400});
+        await pumpEventQueue();
+
+        expect(watcherCount, 1);
+      },
+    );
 
     test('does not poll after watcher reports discovery unsupported', () async {
       final client = MockSshClient();
