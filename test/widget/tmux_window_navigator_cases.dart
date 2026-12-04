@@ -37,8 +37,12 @@ import 'package:monkeyssh/domain/services/terminal_notification.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 import 'package:monkeyssh/presentation/shortcuts/app_shortcuts.dart';
+import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart'
+    show kAcpMessageThreadPadding;
 import 'package:monkeyssh/presentation/widgets/acp_mux_window_status_badge.dart';
 import 'package:monkeyssh/presentation/widgets/acp_native_badge.dart';
+import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart'
+    show AcpCardMetrics;
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 import 'package:monkeyssh/presentation/widgets/mux_window_status_badge.dart';
 import 'package:monkeyssh/presentation/widgets/premium_badge.dart';
@@ -1564,6 +1568,57 @@ void registerTmuxWindowNavigatorTests() {
             buildWindowNotificationId(session.hostId, 'main', '@2'),
           );
         });
+
+        testWidgets(
+          'collapsed handle bar aligns its icon, label and chevron with chat '
+          'card columns',
+          (tester) async {
+            await pumpBar(tester);
+            final handle = find.byKey(const ValueKey('tmux-handle-bar'));
+            final bar = tester.getRect(handle);
+            final icon = tester.getRect(
+              find
+                  .descendant(
+                    of: handle,
+                    matching: find.byIcon(Icons.window_outlined),
+                  )
+                  .first,
+            );
+            final label = tester.getRect(
+              find.descendant(of: handle, matching: find.byType(Text)).first,
+            );
+            final chevron = tester.getRect(
+              find.descendant(
+                of: handle,
+                matching: find.byIcon(Icons.expand_less),
+              ),
+            );
+            final cardLeft =
+                bar.left + kAcpMessageThreadPadding.left + AcpCardMetrics.inset;
+            expect(
+              icon.center.dx,
+              moreOrLessEquals(cardLeft + AcpCardMetrics.leadingExtent / 2),
+            );
+            expect(
+              label.left,
+              moreOrLessEquals(cardLeft + AcpCardMetrics.textIndent),
+            );
+            expect(
+              chevron.width,
+              moreOrLessEquals(AcpCardMetrics.disclosureSize),
+            );
+            expect(
+              chevron.height,
+              moreOrLessEquals(AcpCardMetrics.disclosureSize),
+            );
+            expect(
+              bar.right - chevron.right,
+              moreOrLessEquals(
+                kAcpMessageThreadPadding.right + AcpCardMetrics.inset,
+              ),
+            );
+          },
+        );
 
         // While its program waits on the user, a window's bell goes to the
         // slot the push for that request uses (one notification on Android)

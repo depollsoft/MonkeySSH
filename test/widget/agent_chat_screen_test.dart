@@ -43,6 +43,7 @@ import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_open_chats.dart';
+import 'package:monkeyssh/presentation/controllers/acp_unread_tracker.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_chat_typography.dart';
@@ -2447,6 +2448,135 @@ void main() {
       expect(composer(tester).left, 12);
       expect(composer(tester).right, 378);
     });
+
+    testWidgets(
+      'stacked dock cards share edges, 6 pt gaps, and concentric composer '
+      'capsule controls',
+      (tester) async {
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await tester.binding.setSurfaceSize(const Size(427, 800));
+        final key = fakeAcpKey();
+        final source = Object();
+        final registry = AcpLastSeenRegistry();
+        final seen = [
+          AcpMessageEntry(
+            role: AcpMessageRole.user,
+            order: 1,
+            content: const [AcpTextContent('Check alignment')],
+          ),
+          AcpMessageEntry(
+            role: AcpMessageRole.agent,
+            order: 2,
+            content: const [AcpTextContent('Inspecting layout metrics.')],
+          ),
+        ];
+        final firstManager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              key: key,
+              promptStatus: AcpPromptStatus.streaming,
+              timeline: AcpTimeline(source: source, entries: seen),
+            ),
+          ],
+        );
+        addTearDown(firstManager.dispose);
+        await tester.pumpWidget(
+          _wrap(
+            firstManager,
+            size: const Size(427, 800),
+            embedded: true,
+            connectOnMount: false,
+            overrides: [
+              acpLastSeenRegistryProvider.overrideWithValue(registry),
+            ],
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Unmount to persist the last-seen anchor, then return with unread
+        // activity and a pending tool so both dock bars stack above composer.
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+
+        final secondManager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              key: key,
+              promptStatus: AcpPromptStatus.streaming,
+              timeline: AcpTimeline(
+                source: source,
+                entries: [
+                  ...seen,
+                  AcpMessageEntry(
+                    role: AcpMessageRole.agent,
+                    order: 3,
+                    content: const [AcpTextContent('New reply while away.')],
+                  ),
+                ],
+              ),
+            ).copyWith(
+              liveTools: {
+                'run-1': AcpLiveTool(
+                  sessionId: key.acpSessionId,
+                  status: 'pending',
+                  title: 'Run tests',
+                ),
+              },
+            ),
+          ],
+        );
+        addTearDown(secondManager.dispose);
+        await tester.pumpWidget(
+          _wrap(
+            secondManager,
+            size: const Size(427, 800),
+            embedded: true,
+            connectOnMount: false,
+            overrides: [
+              acpLastSeenRegistryProvider.overrideWithValue(registry),
+            ],
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final unread = tester.getRect(
+          find.byKey(const ValueKey('acp-unread-digest')),
+        );
+        final activity = tester.getRect(find.byType(AcpOngoingActivityBar));
+        final comp = composer(tester);
+
+        expect(unread.left, closeTo(12, 0.01));
+        expect(unread.right, closeTo(415, 0.01));
+        expect(activity.left, closeTo(unread.left, 0.01));
+        expect(activity.right, closeTo(unread.right, 0.01));
+        expect(comp.left, closeTo(unread.left, 0.01));
+        expect(comp.right, closeTo(unread.right, 0.01));
+        expect(activity.top - unread.bottom, closeTo(6, 0.01));
+        expect(comp.top - activity.bottom, closeTo(6, 0.01));
+
+        final addCircle = tester.getRect(
+          find.byKey(const ValueKey('acp-add-button-visual')),
+        );
+        final primaryCircle = tester.getRect(
+          find
+              .descendant(
+                of: find.byKey(const ValueKey('acp-primary-button-visual')),
+                matching: find.byType(Material),
+              )
+              .first,
+        );
+        final verticalInset = addCircle.top - comp.top;
+        expect(addCircle.size, const Size.square(38));
+        expect(primaryCircle.size, const Size.square(38));
+        expect(addCircle.left - comp.left, closeTo(verticalInset, 0.01));
+        expect(comp.right - primaryCircle.right, closeTo(verticalInset, 0.01));
+        expect(comp.bottom - addCircle.bottom, closeTo(verticalInset, 0.01));
+        expect(
+          comp.bottom - primaryCircle.bottom,
+          closeTo(verticalInset, 0.01),
+        );
+      },
+    );
 
     const longModel = 'Claude Sonnet 4.5 (1M context)';
     AcpSessionState modelSession({bool morePills = false, String? mode}) =>

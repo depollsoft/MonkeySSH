@@ -4,7 +4,10 @@ library;
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_unread.dart';
+import 'acp_message_thread.dart' show kAcpMessageThreadPadding;
+import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 
 /// Below this width the Jump action shows only its icon, giving the digest
 /// about 70 pt more room on a phone.
@@ -13,15 +16,16 @@ const double _narrowBarWidth = 400;
 /// Side of the square action buttons, the minimum touch target.
 const double _actionSize = 48;
 
-/// Leading padding, icon and gap before the digest text.
-const double _leadingWidth =
-    FluttyTheme.spacingMd - FluttyTheme.spacingXs + _iconSize + _iconGap;
+/// Start padding inside a 48 pt trailing icon button so its 18 pt icon lands
+/// at [AcpCardMetrics.inset] from the card edge, lining up with card chevrons.
+const double _trailingActionStartPadding =
+    _actionSize - AcpCardMetrics.disclosureSize - AcpCardMetrics.inset;
 
-const double _iconSize = 18;
+/// Leading padding, icon and gap before the digest text.
+const double _leadingWidth = AcpCardMetrics.inset + AcpCardMetrics.textIndent;
 
 /// The space after a count, as in "2 replies".
 final RegExp _countGap = RegExp(r'(\d) ');
-const double _iconGap = FluttyTheme.spacingSm;
 
 /// Summarises what arrived since the user left a chat, with a jump to the
 /// unread divider. It sits above the composer, in thumb reach.
@@ -107,18 +111,40 @@ class AcpUnreadDigestBar extends StatelessWidget {
           },
         );
 
-    final icon = Icon(
-      known ? Icons.mark_chat_unread_outlined : Icons.history_toggle_off,
-      size: _iconSize,
-      color: scheme.onSurfaceVariant,
+    final surface = scheme.surfaceContainerLow;
+    final jumpColor = legibleColor(scheme.primary, background: surface);
+    final jumpTextStyle = (theme.textTheme.labelLarge ?? const TextStyle())
+        .copyWith(fontSize: 13, fontWeight: FontWeight.w600);
+    final icon = AcpCardLeading(
+      child: Icon(
+        known ? Icons.mark_chat_unread_outlined : Icons.history_toggle_off,
+        size: AcpCardMetrics.leadingExtent,
+        color: scheme.onSurfaceVariant,
+      ),
     );
     final dismiss = IconButton(
       tooltip: 'Dismiss',
+      padding: const EdgeInsetsDirectional.only(
+        start: _trailingActionStartPadding,
+        end: AcpCardMetrics.inset,
+      ),
       constraints: const BoxConstraints(
         minWidth: _actionSize,
         minHeight: _actionSize,
       ),
-      icon: Icon(Icons.close, size: 18, color: scheme.onSurfaceVariant),
+      style: IconButton.styleFrom(
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        minimumSize: const Size(_actionSize, _actionSize),
+        padding: const EdgeInsetsDirectional.only(
+          start: _trailingActionStartPadding,
+          end: AcpCardMetrics.inset,
+        ),
+      ),
+      icon: Icon(
+        Icons.close,
+        size: AcpCardMetrics.disclosureSize,
+        color: scheme.onSurfaceVariant,
+      ),
       onPressed: onDismiss,
     );
     final labelledJump = Tooltip(
@@ -127,18 +153,22 @@ class AcpUnreadDigestBar extends StatelessWidget {
         key: const ValueKey('acp-unread-jump'),
         style: TextButton.styleFrom(
           minimumSize: const Size(_actionSize, _actionSize),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          padding: const EdgeInsetsDirectional.only(start: 10, end: 4),
+          foregroundColor: jumpColor,
+          textStyle: jumpTextStyle,
         ),
         onPressed: onJump,
-        icon: Icon(jumpIcon, size: 16),
+        icon: Icon(jumpIcon, size: 15),
         label: Text(jumpLabel),
       ),
     );
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(
-        FluttyTheme.spacingSm,
+      padding: EdgeInsets.fromLTRB(
+        kAcpMessageThreadPadding.left,
         6,
-        FluttyTheme.spacingSm,
+        kAcpMessageThreadPadding.right,
         0,
       ),
       // A live region announces the bar when it appears. The counts below
@@ -152,14 +182,14 @@ class AcpUnreadDigestBar extends StatelessWidget {
         label: known
             ? 'Unread since you left'
             : 'Earlier history not available',
-        // A tonal strip without a border, so it does not read as a second
-        // input stacked on the composer.
-        child: DecoratedBox(
+        child: Material(
           key: const ValueKey('acp-unread-digest'),
-          decoration: BoxDecoration(
-            color: scheme.surfaceContainer,
-            borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+          color: surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+            side: BorderSide(color: scheme.outlineVariant),
           ),
+          clipBehavior: Clip.antiAlias,
           child: LayoutBuilder(
             builder: (context, constraints) {
               final narrow = constraints.maxWidth < _narrowBarWidth;
@@ -167,7 +197,7 @@ class AcpUnreadDigestBar extends StatelessWidget {
                   ? 0.0
                   : narrow
                   ? _actionSize
-                  : _labelledJumpWidth(context, jumpLabel);
+                  : _labelledJumpWidth(context, jumpLabel, jumpTextStyle);
               final besideActions =
                   constraints.maxWidth -
                   _leadingWidth -
@@ -182,17 +212,17 @@ class AcpUnreadDigestBar extends StatelessWidget {
               );
               if (inline) {
                 return Padding(
-                  padding: const EdgeInsets.only(
-                    left: FluttyTheme.spacingMd - FluttyTheme.spacingXs,
+                  padding: const EdgeInsetsDirectional.only(
+                    start: AcpCardMetrics.inset,
                   ),
                   child: Row(
                     children: [
                       icon,
-                      const SizedBox(width: _iconGap),
+                      const SizedBox(width: AcpCardMetrics.leadingGap),
                       Expanded(
                         child: Padding(
                           padding: const EdgeInsets.symmetric(
-                            vertical: FluttyTheme.spacingXs,
+                            vertical: FluttyTheme.spacingSm,
                           ),
                           child: message(preferredLines: 2, maxLines: 3),
                         ),
@@ -202,14 +232,26 @@ class AcpUnreadDigestBar extends StatelessWidget {
                           IconButton(
                             key: const ValueKey('acp-unread-jump'),
                             tooltip: jumpTooltip,
+                            padding: const EdgeInsetsDirectional.only(
+                              start: _trailingActionStartPadding,
+                              end: AcpCardMetrics.inset,
+                            ),
                             constraints: const BoxConstraints(
                               minWidth: _actionSize,
                               minHeight: _actionSize,
                             ),
+                            style: IconButton.styleFrom(
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              minimumSize: const Size(_actionSize, _actionSize),
+                              padding: const EdgeInsetsDirectional.only(
+                                start: _trailingActionStartPadding,
+                                end: AcpCardMetrics.inset,
+                              ),
+                            ),
                             icon: Icon(
                               jumpIcon,
-                              size: 18,
-                              color: scheme.primary,
+                              size: AcpCardMetrics.disclosureSize,
+                              color: jumpColor,
                             ),
                             onPressed: onJump,
                           )
@@ -222,31 +264,32 @@ class AcpUnreadDigestBar extends StatelessWidget {
               }
               // Too little room beside the actions: the text takes the full
               // width and the actions sit on their own row below it.
-              return Padding(
-                padding: const EdgeInsets.only(
-                  left: FluttyTheme.spacingMd - FluttyTheme.spacingXs,
-                  top: FluttyTheme.spacingSm + FluttyTheme.spacingXs,
-                  right: FluttyTheme.spacingMd - FluttyTheme.spacingXs,
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Padding(
+                    padding: const EdgeInsetsDirectional.fromSTEB(
+                      AcpCardMetrics.inset,
+                      10,
+                      AcpCardMetrics.inset,
+                      0,
+                    ),
+                    child: Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         icon,
-                        const SizedBox(width: _iconGap),
+                        const SizedBox(width: AcpCardMetrics.leadingGap),
                         Expanded(
                           child: message(preferredLines: 3, maxLines: 8),
                         ),
                       ],
                     ),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.end,
-                      children: [if (jumpable) labelledJump, dismiss],
-                    ),
-                  ],
-                ),
+                  ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [if (jumpable) labelledJump, dismiss],
+                  ),
+                ],
               );
             },
           ),
@@ -276,17 +319,16 @@ bool _fits(
   return fits;
 }
 
-/// About how wide the labelled Jump button is: its label, a 16 pt icon, the
-/// gap between them and the button's side padding at their unscaled
-/// sizes, which only shrink as text grows.
-double _labelledJumpWidth(BuildContext context, String label) {
+/// About how wide the labelled Jump button is: its label, a 15 pt icon, the
+/// gap between them and the button's side padding at their unscaled sizes.
+double _labelledJumpWidth(BuildContext context, String label, TextStyle style) {
   final painter = TextPainter(
-    text: TextSpan(text: label, style: Theme.of(context).textTheme.labelLarge),
+    text: TextSpan(text: label, style: style),
     textDirection: Directionality.of(context),
     textScaler: MediaQuery.textScalerOf(context),
     maxLines: 1,
   )..layout();
-  final width = painter.width + 16 + 8 + 2 * 12;
+  final width = painter.width + 15 + 8 + 14;
   painter.dispose();
   return width < _actionSize ? _actionSize : width;
 }

@@ -3,24 +3,38 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/mcp_ui.dart';
+import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
+import 'package:monkeyssh/presentation/controllers/acp_turn_recovery.dart';
 import 'package:monkeyssh/presentation/models/acp_ongoing_activity.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
+import 'package:monkeyssh/presentation/models/acp_unread.dart';
+import 'package:monkeyssh/presentation/widgets/acp_mcp_app_card.dart';
+import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart'
+    show kAcpMessageThreadPadding;
 import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
+import 'package:monkeyssh/presentation/widgets/acp_restored_draft_banner.dart';
 import 'package:monkeyssh/presentation/widgets/acp_thought.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call_group.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
+import 'package:monkeyssh/presentation/widgets/acp_turn_recovery_banner.dart';
+import 'package:monkeyssh/presentation/widgets/acp_unread_digest_bar.dart';
 
-Widget _wrap(Widget child, {double textScale = 1}) => MaterialApp(
-  theme: FluttyTheme.dark,
-  home: MediaQuery(
-    data: MediaQueryData(
-      disableAnimations: true,
-      textScaler: TextScaler.linear(textScale),
-    ),
-    child: Scaffold(body: SizedBox(width: 360, child: child)),
-  ),
-);
+Widget _wrap(Widget child, {double width = 360, double textScale = 1}) =>
+    MaterialApp(
+      theme: FluttyTheme.dark,
+      home: MediaQuery(
+        data: MediaQueryData(
+          disableAnimations: true,
+          textScaler: TextScaler.linear(textScale),
+        ),
+        child: Scaffold(
+          body: SizedBox(width: width, child: child),
+        ),
+      ),
+    );
 
 AcpToolCall _command(
   String id, {
@@ -233,5 +247,165 @@ void main() {
     );
     expect(chevron.size, const Size.square(AcpCardMetrics.disclosureSize));
     expect(bar.right - chevron.right, moreOrLessEquals(AcpCardMetrics.inset));
+  });
+
+  testWidgets(
+    'unread digest bar shares card edges, border, and icon columns in wide '
+    'and narrow layouts',
+    (tester) async {
+      const state = AcpUnreadState(
+        dividerEntryIndex: 1,
+        earlierHistoryUnavailable: false,
+        digest: AcpUnreadDigest(
+          replies: 1,
+          toolCalls: {AcpToolKind.read: 24, AcpToolKind.execute: 2},
+        ),
+      );
+
+      for (final width in const [427.0, 390.0]) {
+        await tester.pumpWidget(
+          _wrap(
+            AcpUnreadDigestBar(state: state, onJump: () {}, onDismiss: () {}),
+            width: width,
+          ),
+        );
+        await tester.pump();
+
+        final surface = find.byKey(const ValueKey('acp-unread-digest'));
+        final card = tester.getRect(surface);
+        expect(card.left, moreOrLessEquals(kAcpMessageThreadPadding.left));
+        expect(
+          width - card.right,
+          moreOrLessEquals(kAcpMessageThreadPadding.right),
+        );
+
+        final shape =
+            tester.widget<Material>(surface).shape! as RoundedRectangleBorder;
+        expect(shape.borderRadius, BorderRadius.circular(FluttyTheme.radiusMd));
+        expect(shape.side.width, greaterThan(0));
+
+        final leading = _iconRect(
+          tester,
+          surface,
+          Icons.mark_chat_unread_outlined,
+        );
+        final text = tester.getRect(
+          find.byKey(const ValueKey('acp-unread-digest-text')),
+        );
+        final dismiss = _iconRect(tester, surface, Icons.close);
+
+        expect(
+          leading.center.dx - card.left,
+          moreOrLessEquals(
+            AcpCardMetrics.inset + AcpCardMetrics.leadingExtent / 2,
+          ),
+        );
+        expect(
+          text.left - card.left,
+          moreOrLessEquals(AcpCardMetrics.inset + AcpCardMetrics.textIndent),
+        );
+        expect(dismiss.size, const Size.square(AcpCardMetrics.disclosureSize));
+        expect(
+          card.right - dismiss.right,
+          moreOrLessEquals(AcpCardMetrics.inset),
+        );
+      }
+    },
+  );
+
+  testWidgets('dock banners share card icon, text and dismiss columns', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _wrap(
+        Column(
+          children: [
+            AcpMcpUiModelContextBar(
+              contexts: [
+                McpUiModelContext(
+                  appId: 'app-1',
+                  title: 'Inspector',
+                  content: const [AcpTextContent('hello')],
+                  updatedAt: DateTime(2026),
+                ),
+              ],
+              onClear: () {},
+            ),
+            Padding(
+              padding: kAcpMessageThreadPadding.copyWith(top: 6, bottom: 0),
+              child: AcpTurnRecoveryBanner(
+                recovery: AcpTurnRecovery(
+                  kind: AcpTurnRecoveryKind.cancelled,
+                  drafts: const [(text: 'hi', attachments: [], submission: 1)],
+                  submission: 1,
+                ),
+                onEdit: () {},
+                onDismiss: () {},
+              ),
+            ),
+            Padding(
+              padding: kAcpMessageThreadPadding.copyWith(top: 6, bottom: 0),
+              child: AcpRestoredDraftBanner(
+                notice: const AcpRestoredDraftNotice(),
+                onDismiss: () {},
+              ),
+            ),
+          ],
+        ),
+        width: 427,
+      ),
+    );
+    await tester.pump();
+
+    final mcpCard = find.byKey(const ValueKey('acp-mcp-ui-model-context-bar'));
+    final recoveryCard = find.byKey(const ValueKey('acp-turn-recovery-banner'));
+    final draftCard = find.byType(AcpRestoredDraftBanner);
+
+    final checks = [
+      (
+        card: mcpCard,
+        leading: Icons.widgets_outlined,
+        text: find.textContaining('MCP app context'),
+        close: Icons.close_rounded,
+      ),
+      (
+        card: recoveryCard,
+        leading: Icons.stop_circle_outlined,
+        text: find.text('Turn stopped.'),
+        close: Icons.close,
+      ),
+      (
+        card: draftCard,
+        leading: Icons.edit_note_rounded,
+        text: find.text(
+          AcpRestoredDraftBanner.headlineFor(const AcpRestoredDraftNotice()),
+        ),
+        close: Icons.close,
+      ),
+    ];
+
+    for (final entry in checks) {
+      final rect = tester.getRect(entry.card);
+      expect(rect.left, moreOrLessEquals(kAcpMessageThreadPadding.left));
+      expect(
+        427 - rect.right,
+        moreOrLessEquals(kAcpMessageThreadPadding.right),
+      );
+      final leading = _iconRect(tester, entry.card, entry.leading);
+      final text = tester.getRect(entry.text);
+      final close = _iconRect(tester, entry.card, entry.close);
+      expect(
+        leading.center.dx - rect.left,
+        moreOrLessEquals(
+          AcpCardMetrics.inset + AcpCardMetrics.leadingExtent / 2,
+        ),
+      );
+      expect(
+        text.left - rect.left,
+        moreOrLessEquals(AcpCardMetrics.inset + AcpCardMetrics.textIndent),
+      );
+      expect(close.size, const Size.square(AcpCardMetrics.disclosureSize));
+      expect(rect.right - close.right, moreOrLessEquals(AcpCardMetrics.inset));
+    }
   });
 }

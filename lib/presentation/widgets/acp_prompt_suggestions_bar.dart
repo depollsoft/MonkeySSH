@@ -190,7 +190,7 @@ class AcpPromptSuggestionsBar extends StatelessWidget {
 
       return Padding(
         key: const ValueKey('acp-prompt-suggestions'),
-        padding: const EdgeInsets.only(bottom: FluttyTheme.spacingXs),
+        padding: const EdgeInsets.only(top: 6),
         child: LayoutBuilder(
           builder: (context, constraints) {
             // One suggestion may use the whole row; several share it, and

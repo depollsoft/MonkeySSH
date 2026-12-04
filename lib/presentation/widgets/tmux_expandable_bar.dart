@@ -48,22 +48,21 @@ Widget buildNativeAcpHandleIcon({
   required AgentLaunchTool? tool,
 }) {
   final color = theme.colorScheme.primary;
-  return SizedBox(
-    width: 22,
-    height: 20,
+  return SizedBox.square(
+    dimension: AcpCardMetrics.leadingExtent,
     child: Stack(
       clipBehavior: Clip.none,
-      alignment: Alignment.centerLeft,
+      alignment: Alignment.center,
       children: [
         AgentToolIcon(
           key: const ValueKey('native-acp-handle-icon'),
           tool: tool,
-          size: 16,
+          size: AcpCardMetrics.leadingExtent,
           color: color,
         ),
         Positioned(
-          right: 0,
-          bottom: 0,
+          right: -3,
+          bottom: -2,
           child: AcpNativeBadge(
             key: const ValueKey('native-acp-handle-indicator'),
             color: color,
@@ -1807,11 +1806,14 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
           child: SizedBox(
             height: _TmuxExpandableBar.handleHeight,
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
+              padding: EdgeInsets.symmetric(
+                horizontal:
+                    kAcpMessageThreadPadding.left + AcpCardMetrics.inset,
+              ),
               child: Row(
                 children: [
                   presentation.icon,
-                  const SizedBox(width: 8),
+                  const SizedBox(width: AcpCardMetrics.leadingGap),
                   Expanded(
                     child: Text(
                       presentation.label,
@@ -1823,21 +1825,13 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                       ),
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: theme.colorScheme.onSurfaceVariant.withAlpha(110),
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: const SizedBox(width: 28, height: 4),
-                  ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: FluttyTheme.spacingSm),
                   AnimatedRotation(
                     duration: const Duration(milliseconds: 300),
                     turns: _expanded ? 0.5 : 0,
                     child: Icon(
-                      Icons.keyboard_arrow_up,
-                      size: 20,
+                      Icons.expand_less,
+                      size: AcpCardMetrics.disclosureSize,
                       color: theme.colorScheme.onSurfaceVariant,
                     ),
                   ),

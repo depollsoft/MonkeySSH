@@ -106,6 +106,7 @@ import '../widgets/acp_status_entry.dart';
 import '../widgets/acp_subagent_controls.dart';
 import '../widgets/acp_subagent_window.dart';
 import '../widgets/acp_terminal_output.dart';
+import '../widgets/acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 import '../widgets/acp_transcript_export_sheet.dart';
 import '../widgets/acp_transcript_search_bar.dart';
 import '../widgets/acp_unread_digest_bar.dart';
@@ -2431,28 +2432,21 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                               composerVisible &&
                               constraints.maxHeight >= 220 &&
                               !hasVisiblePendingCard)
-                            Padding(
-                              // The transcript cards' edges, which the
-                              // composer below shares.
-                              padding: EdgeInsets.symmetric(
-                                horizontal:
-                                    gutter + kAcpMessageThreadPadding.left,
-                              ),
-                              child: _buildOngoingActivity(
-                                session,
-                                entries,
-                                constraints.maxHeight * .24,
-                              ),
+                            _buildOngoingActivity(
+                              session,
+                              entries,
+                              constraints.maxHeight * .24,
+                              gutter: gutter,
                             ),
                           if (hasTerminalDisconnect &&
                               composerVisible &&
                               constraints.maxHeight >= 260)
                             Padding(
                               padding: EdgeInsets.fromLTRB(
-                                gutter + FluttyTheme.spacingMd,
-                                FluttyTheme.spacingXs,
-                                gutter + FluttyTheme.spacingMd,
-                                FluttyTheme.spacingXs,
+                                gutter + kAcpMessageThreadPadding.left,
+                                6,
+                                gutter + kAcpMessageThreadPadding.right,
+                                0,
                               ),
                               child: _DisconnectRecoveryCard(
                                 message: _disconnectRecoveryMessage(
@@ -2467,7 +2461,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                               key: const ValueKey('acp-chat-suggestions-slot'),
                               suggestions: session.promptSuggestions,
                               composer: _composer,
-                              gutter: gutter + FluttyTheme.spacingSm,
+                              gutter: gutter + kAcpMessageThreadPadding.left,
                               onSelected: (_) =>
                                   (widget.composerFocusController ??
                                           _ownComposerFocusController)
@@ -2955,22 +2949,39 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   Widget _buildOngoingActivity(
     AcpSessionState session,
     List<ui.AcpTimelineEntry> entries,
-    double height,
-  ) {
+    double height, {
+    required double gutter,
+  }) {
     final manager = ref.read(acpSessionManagerProvider);
-    Widget buildBar() => AcpOngoingActivityBar(
-      key: ValueKey(session.key),
-      agents: acpSessionSubagents(session, entries),
-      onOpenAgent: _openSubagent,
-      items: acpOngoingActivity(
+    Widget buildBar() {
+      final agents = acpSessionSubagents(session, entries);
+      final items = acpOngoingActivity(
         session,
         entries,
         manager.runningTerminals(session.key),
-      ),
-      maxDetailHeight: height,
-      onSelect: _selectActivity,
-      onStop: _stopSubagent,
-    );
+      );
+      if (items.isEmpty && agents.isEmpty) return const SizedBox.shrink();
+      return Padding(
+        // The transcript cards' edges, which the composer below shares, plus
+        // the dock's vertical gap so it never sits flush on a banner above.
+        padding: EdgeInsets.fromLTRB(
+          gutter + kAcpMessageThreadPadding.left,
+          6,
+          gutter + kAcpMessageThreadPadding.right,
+          0,
+        ),
+        child: AcpOngoingActivityBar(
+          key: ValueKey(session.key),
+          agents: agents,
+          onOpenAgent: _openSubagent,
+          items: items,
+          maxDetailHeight: height,
+          onSelect: _selectActivity,
+          onStop: _stopSubagent,
+        ),
+      );
+    }
+
     final changes = manager.terminalActivity(session.key);
     return changes == null
         ? buildBar()
@@ -3097,7 +3108,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       maxHeight: MediaQuery.sizeOf(context).height * 0.34,
     ),
     child: SingleChildScrollView(
-      padding: EdgeInsets.symmetric(horizontal: FluttyTheme.spacingMd + gutter),
+      padding: EdgeInsets.symmetric(
+        horizontal: kAcpMessageThreadPadding.left + gutter,
+      ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -4814,7 +4827,12 @@ class _DisconnectRecoveryCard extends StatelessWidget {
           border: Border.all(color: errorInk.withValues(alpha: 0.55)),
         ),
         child: Padding(
-          padding: const EdgeInsets.all(12),
+          padding: const EdgeInsets.fromLTRB(
+            AcpCardMetrics.inset,
+            12,
+            AcpCardMetrics.inset,
+            12,
+          ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
@@ -4822,8 +4840,14 @@ class _DisconnectRecoveryCard extends StatelessWidget {
               Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Icon(Icons.error_outline, size: 18, color: errorInk),
-                  const SizedBox(width: FluttyTheme.spacingSm),
+                  AcpCardLeading(
+                    child: Icon(
+                      Icons.error_outline,
+                      size: AcpCardMetrics.leadingExtent,
+                      color: errorInk,
+                    ),
+                  ),
+                  const SizedBox(width: AcpCardMetrics.leadingGap),
                   Expanded(
                     child: Text(
                       message,
