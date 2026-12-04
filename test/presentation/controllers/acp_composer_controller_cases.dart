@@ -2003,6 +2003,11 @@ void registerPresentationControllersAcpComposerControllerTests() {
 
         final saveFuture = controller.send();
         await Future<void>.delayed(Duration.zero);
+        expect(
+          controller.attachments.single.status,
+          AcpComposerAttachmentStatus.uploading,
+        );
+        expect(controller.attachments.single.progress, 0.5);
 
         // Another device takes the chat while Save edit awaits upload.
         manager.queued
@@ -2018,13 +2023,24 @@ void registerPresentationControllersAcpComposerControllerTests() {
         expect(controller.isEditingQueuedPrompt, isFalse);
         expect(controller.text, 'edited B\n\nstashed draft');
         expect(controller.attachments.map((a) => a.name), ['report.bin']);
+        expect(
+          controller.attachments.single.status,
+          AcpComposerAttachmentStatus.ready,
+        );
+        expect(controller.attachments.single.progress, isNull);
         expect(controller.error?.message, contains('Another device'));
 
-        // Preparation now finishes; it must NOT clear the recovered draft.
+        // Preparation now finishes; it must NOT clear the recovered draft or
+        // leave stale upload progress behind.
         uploadGate.complete();
         expect(await saveFuture, isFalse);
         expect(controller.text, 'edited B\n\nstashed draft');
         expect(controller.attachments.map((a) => a.name), ['report.bin']);
+        expect(
+          controller.attachments.single.status,
+          AcpComposerAttachmentStatus.ready,
+        );
+        expect(controller.attachments.single.progress, isNull);
         expect(controller.error?.message, contains('Another device'));
       });
 

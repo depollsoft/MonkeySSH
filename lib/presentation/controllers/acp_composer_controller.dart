@@ -551,9 +551,14 @@ class AcpComposerController extends ChangeNotifier {
           // before this composer existed: preserve the user's edits alongside
           // the stashed draft instead of discarding them.
           final editedText = _text;
-          final editedAttachments = List<AcpComposerAttachment>.of(
-            _attachments,
-          );
+          final editedAttachments = [
+            for (final attachment in _attachments)
+              attachment.copyWith(
+                status: AcpComposerAttachmentStatus.ready,
+                clearProgress: true,
+                clearError: true,
+              ),
+          ];
           _exitEditingQueuedPrompt(
             restoreStashedDraft: true,
             expectedMessageId: editingId,
@@ -1021,7 +1026,13 @@ class AcpComposerController extends ChangeNotifier {
               capabilities: promptCapabilities,
               uploader: _uploaderBuilder?.call(),
               cancellationToken: cancellation,
-              onUploadProgress: _onUploadProgress,
+              onUploadProgress: (progress) {
+                if (editingMessageId != null &&
+                    _editingQueuedMessageId != editingMessageId) {
+                  return;
+                }
+                _onUploadProgress(progress);
+              },
             );
       content = preservedBlocks.isEmpty
           ? prepared
@@ -1034,6 +1045,10 @@ class AcpComposerController extends ChangeNotifier {
       _sendState = _SendState.idle;
       if (editingMessageId != null &&
           _editingQueuedMessageId != editingMessageId) {
+        _markAttachments(
+          AcpComposerAttachmentStatus.ready,
+          clearProgress: true,
+        );
         _applyPendingRestore();
         notifyListeners();
         return false;
@@ -1061,6 +1076,10 @@ class AcpComposerController extends ChangeNotifier {
       _sendState = _SendState.idle;
       if (editingMessageId != null &&
           _editingQueuedMessageId != editingMessageId) {
+        _markAttachments(
+          AcpComposerAttachmentStatus.ready,
+          clearProgress: true,
+        );
         _applyPendingRestore();
         notifyListeners();
         return false;
@@ -1080,6 +1099,7 @@ class AcpComposerController extends ChangeNotifier {
     }
     _cancellation = null;
     _sendState = _SendState.idle;
+    _markAttachments(AcpComposerAttachmentStatus.ready, clearProgress: true);
 
     if (editingMessageId != null) {
       if (_editingQueuedMessageId != editingMessageId) {
@@ -1087,7 +1107,6 @@ class AcpComposerController extends ChangeNotifier {
         notifyListeners();
         return false;
       }
-      _markAttachments(AcpComposerAttachmentStatus.ready, clearProgress: true);
       final bool replaced;
       try {
         replaced = _manager.replaceQueuedPromptWithMcpUiModelContext(
@@ -1140,8 +1159,6 @@ class AcpComposerController extends ChangeNotifier {
       notifyListeners();
       return true;
     }
-
-    _markAttachments(AcpComposerAttachmentStatus.ready, clearProgress: true);
 
     String? queuedMessageId;
     final Future<AcpPromptResult> promptFuture;
@@ -1285,7 +1302,14 @@ class AcpComposerController extends ChangeNotifier {
         // earlier refused prompts) and merge the user's in-progress edits in
         // send order instead of duplicating the pre-edit snapshot.
         final editedText = _text;
-        final editedAttachments = List<AcpComposerAttachment>.of(_attachments);
+        final editedAttachments = [
+          for (final attachment in _attachments)
+            attachment.copyWith(
+              status: AcpComposerAttachmentStatus.ready,
+              clearProgress: true,
+              clearError: true,
+            ),
+        ];
         _exitEditingQueuedPrompt(
           restoreStashedDraft: true,
           expectedMessageId: localMessageId,
