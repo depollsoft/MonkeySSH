@@ -16,6 +16,7 @@ import '../../app/theme.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/services/acp_provider_service.dart';
 import '../widgets/brand_empty_state.dart';
+import '../widgets/brand_error_state.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/unsaved_changes_guard.dart';
@@ -134,8 +135,16 @@ class AcpCustomProvidersScreen extends ConsumerWidget {
         bottom: false,
         child: definitionsAsync.when(
           loading: () => const Center(child: CircularProgressIndicator()),
-          error: (_, _) =>
-              const Center(child: Text('Could not load custom agents.')),
+          error: (_, _) => Center(
+            child: Padding(
+              padding: const EdgeInsets.all(FluttyTheme.spacingLg),
+              child: BrandErrorState(
+                title: 'couldn’t load custom agents',
+                message: 'Could not load custom agents.',
+                onRetry: () => ref.invalidate(acpCustomProvidersProvider),
+              ),
+            ),
+          ),
           data: (definitions) => definitions.isEmpty
               ? Center(
                   child: SingleChildScrollView(
@@ -313,7 +322,7 @@ class _AgentTile extends StatelessWidget {
                 padding: const EdgeInsets.symmetric(
                   horizontal: FluttyTheme.spacingMd,
                 ),
-                minimumSize: const Size(0, 36),
+                minimumSize: const Size(44, 44),
               ),
               onPressed: onReview,
               child: const Text('Review'),

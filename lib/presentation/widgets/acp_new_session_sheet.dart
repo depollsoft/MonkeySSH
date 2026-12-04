@@ -58,6 +58,7 @@ import 'acp_new_session_options_section.dart';
 import 'acp_session_presentation.dart';
 import 'acp_session_status_badge.dart';
 import 'acp_session_workspace_section.dart';
+import 'agent_tool_icon.dart';
 import 'premium_access.dart';
 
 /// Opens the staged new-session sheet, returning the launched session key when
@@ -301,6 +302,8 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
           acpSessionId: recent.acpSessionId,
         );
   });
+
+  bool _showAllProviders = false;
 
   @override
   void initState() {
@@ -1132,196 +1135,267 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         .firstWhereOrNull((provider) => provider.id == _providerId);
     final sessionOptions = _selectedSessionOptions();
 
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
     return PopScope(
       // Block dismissal (back gesture / predictive pop) while a launch is in
       // flight so an in-progress connect/start can't be interrupted or leave
       // the sheet updating state after it is gone.
       canPop: !_busy,
       child: Padding(
-        padding: EdgeInsets.only(
-          left: FluttyTheme.spacingLg,
-          right: FluttyTheme.spacingLg,
-          bottom:
-              MediaQuery.viewInsetsOf(context).bottom + FluttyTheme.spacingLg,
-        ),
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                'new agent session',
-                style: FluttyTheme.displayMono(
-                  fontSize: 18,
-                  color: colorScheme.onSurface,
+        padding: EdgeInsets.only(bottom: bottomInset),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Flexible(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(
+                  FluttyTheme.spacingLg,
+                  0,
+                  FluttyTheme.spacingLg,
+                  FluttyTheme.spacingMd,
                 ),
-              ),
-              if (_loadingDefaults) ...[
-                const SizedBox(height: FluttyTheme.spacingSm),
-                const LinearProgressIndicator(),
-              ],
-              const SizedBox(height: FluttyTheme.spacingMd),
-              _sectionLabel(context, 'Host'),
-              hostsAsync.when(
-                data: (hosts) {
-                  if (hosts.isEmpty) {
-                    return const Padding(
-                      padding: EdgeInsets.symmetric(
-                        vertical: FluttyTheme.spacingSm,
-                      ),
-                      child: Text('Add a host first to launch an agent.'),
-                    );
-                  }
-                  if (widget.lockHost) {
-                    final host = hosts.firstWhereOrNull(
-                      (candidate) => candidate.id == _hostId,
-                    );
-                    return InputDecorator(
-                      decoration: const InputDecoration(
-                        prefixIcon: Icon(Icons.dns_outlined),
-                      ),
-                      child: Text(
-                        host?.label ?? 'Current MonkeyMux host',
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    );
-                  }
-                  return DropdownButtonFormField<int>(
-                    initialValue: _hostId,
-                    isExpanded: true,
-                    decoration: const InputDecoration(
-                      hintText: 'Choose a host',
-                    ),
-                    items: [
-                      for (final host in hosts)
-                        DropdownMenuItem<int>(
-                          value: host.id,
-                          child: Text(
-                            host.label,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                    ],
-                    onChanged: controlsDisabled
-                        ? null
-                        : (value) => unawaited(
-                            _selectHost(
-                              value,
-                              hosts,
-                              providers ?? const <AcpProvider>[],
-                            ),
-                          ),
-                  );
-                },
-                loading: () => const Padding(
-                  padding: EdgeInsets.all(FluttyTheme.spacingMd),
-                  child: LinearProgressIndicator(),
-                ),
-                error: (_, _) => const Text('Could not load hosts.'),
-              ),
-              const SizedBox(height: FluttyTheme.spacingMd),
-              _sectionLabel(context, 'Provider'),
-              providersAsync.when(
-                data: (providers) => widget.lockProvider
-                    ? _buildLockedProvider(providers)
-                    : _buildProviderPicker(providers),
-                loading: () => const Padding(
-                  padding: EdgeInsets.all(FluttyTheme.spacingMd),
-                  child: LinearProgressIndicator(),
-                ),
-                error: (_, _) => const Text('Could not load providers.'),
-              ),
-              const SizedBox(height: FluttyTheme.spacingMd),
-              ..._buildWorkingDirectory(context, disabled: controlsDisabled),
-              _buildPresetOptions(context, disabled: controlsDisabled),
-              AcpSessionWorkspaceSection(
-                controller: _workspace,
-                loadInstructions: _hostId == null || _startsInWorktree
-                    ? null
-                    : () {
-                        final selected =
-                            _selectedAgentSession?.cwd ??
-                            _selectedRecent?.cwd ??
-                            (_providerStartsInHome ? '~' : _cwd.text.trim());
-                        return ref
-                            .read(acpSessionManagerProvider)
-                            .loadWorkspaceInstructions(
-                              _hostId!,
-                              selected.isEmpty ? '~' : selected,
-                            );
-                      },
-                enabled: !controlsDisabled,
-              ),
-              if (sessionOptions != null)
-                AcpNewSessionOptionsSection(
-                  key: ValueKey(
-                    'acp-new-session-options-$_hostId-$_providerId',
-                  ),
-                  controller: sessionOptions,
-                  enabled: !controlsDisabled,
-                ),
-              _buildRecentSessions(),
-              if (selectedCustom != null && _hostId != null)
-                AcpCustomAgentSessions(
-                  key: ValueKey('custom-agent-sessions-${selectedCustom.id}'),
-                  definition: selectedCustom,
-                  hostId: _hostId!,
-                  enabled: !controlsDisabled,
-                  selected: _selectedAgentSession,
-                  onSelected: (session) {
-                    setState(() {
-                      _selectedAgentSession = session;
-                      if (session != null) _selectedRecent = null;
-                    });
-                    _workspace.resetInstructions();
-                    if (session != null) _workspace.clearRecent();
-                  },
-                  loadSessions: () => _listAgentSessions(selectedCustom.id),
-                ),
-              if (_error != null) ...[
-                const SizedBox(height: FluttyTheme.spacingMd),
-                Row(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Icon(
-                      Icons.error_outline,
-                      size: 18,
-                      color: colorScheme.error,
-                    ),
-                    const SizedBox(width: FluttyTheme.spacingSm),
-                    Expanded(
-                      child: Text(
-                        _error!,
-                        style: Theme.of(context).textTheme.bodySmall
-                            ?.copyWith(color: colorScheme.error),
+                    Text(
+                      'new agent session',
+                      style: FluttyTheme.displayMono(
+                        fontSize: 18,
+                        color: colorScheme.onSurface,
                       ),
                     ),
+                    if (_loadingDefaults) ...[
+                      const SizedBox(height: FluttyTheme.spacingSm),
+                      const LinearProgressIndicator(),
+                    ],
+                    const SizedBox(height: FluttyTheme.spacingMd),
+                    _sectionLabel(context, 'Host'),
+                    hostsAsync.when(
+                      data: (hosts) {
+                        if (hosts.isEmpty) {
+                          return const Padding(
+                            padding: EdgeInsets.symmetric(
+                              vertical: FluttyTheme.spacingSm,
+                            ),
+                            child: Text('Add a host first to launch an agent.'),
+                          );
+                        }
+                        if (widget.lockHost) {
+                          final host = hosts.firstWhereOrNull(
+                            (candidate) => candidate.id == _hostId,
+                          );
+                          return InputDecorator(
+                            decoration: const InputDecoration(
+                              prefixIcon: Icon(Icons.dns_outlined),
+                            ),
+                            child: Text(
+                              host?.label ?? 'Current MonkeyMux host',
+                              style: FluttyTheme.monoStyle.copyWith(
+                                fontSize: 14,
+                                color: colorScheme.onSurface,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          );
+                        }
+                        return DropdownButtonFormField<int>(
+                          initialValue: _hostId,
+                          isExpanded: true,
+                          decoration: const InputDecoration(
+                            hintText: 'Choose a host',
+                          ),
+                          items: [
+                            for (final host in hosts)
+                              DropdownMenuItem<int>(
+                                value: host.id,
+                                child: Text(
+                                  host.label,
+                                  style: FluttyTheme.monoStyle.copyWith(
+                                    fontSize: 14,
+                                    color: colorScheme.onSurface,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                          ],
+                          onChanged: controlsDisabled
+                              ? null
+                              : (value) => unawaited(
+                                  _selectHost(
+                                    value,
+                                    hosts,
+                                    providers ?? const <AcpProvider>[],
+                                  ),
+                                ),
+                        );
+                      },
+                      loading: () => const Padding(
+                        padding: EdgeInsets.all(FluttyTheme.spacingMd),
+                        child: LinearProgressIndicator(),
+                      ),
+                      error: (_, _) => Row(
+                        children: [
+                          const Expanded(child: Text('Could not load hosts.')),
+                          TextButton(
+                            onPressed: () => ref.invalidate(allHostsProvider),
+                            child: const Text('Retry'),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: FluttyTheme.spacingMd),
+                    _sectionLabel(context, 'Provider'),
+                    providersAsync.when(
+                      data: (providers) => widget.lockProvider
+                          ? _buildLockedProvider(providers)
+                          : _buildProviderPicker(providers),
+                      loading: () => const Padding(
+                        padding: EdgeInsets.all(FluttyTheme.spacingMd),
+                        child: LinearProgressIndicator(),
+                      ),
+                      error: (_, _) => Row(
+                        children: [
+                          const Expanded(
+                            child: Text('Could not load providers.'),
+                          ),
+                          TextButton(
+                            onPressed: () =>
+                                ref.invalidate(acpProvidersProvider),
+                            child: const Text('Retry'),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: FluttyTheme.spacingMd),
+                    ..._buildWorkingDirectory(
+                      context,
+                      disabled: controlsDisabled,
+                    ),
+                    _buildPresetOptions(context, disabled: controlsDisabled),
+                    AcpSessionWorkspaceSection(
+                      controller: _workspace,
+                      loadInstructions: _hostId == null || _startsInWorktree
+                          ? null
+                          : () {
+                              final selected =
+                                  _selectedAgentSession?.cwd ??
+                                  _selectedRecent?.cwd ??
+                                  (_providerStartsInHome
+                                      ? '~'
+                                      : _cwd.text.trim());
+                              return ref
+                                  .read(acpSessionManagerProvider)
+                                  .loadWorkspaceInstructions(
+                                    _hostId!,
+                                    selected.isEmpty ? '~' : selected,
+                                  );
+                            },
+                      enabled: !controlsDisabled,
+                    ),
+                    if (sessionOptions != null)
+                      AcpNewSessionOptionsSection(
+                        key: ValueKey(
+                          'acp-new-session-options-$_hostId-$_providerId',
+                        ),
+                        controller: sessionOptions,
+                        enabled: !controlsDisabled,
+                      ),
+                    _buildRecentSessions(),
+                    if (selectedCustom != null && _hostId != null)
+                      AcpCustomAgentSessions(
+                        key: ValueKey(
+                          'custom-agent-sessions-${selectedCustom.id}',
+                        ),
+                        definition: selectedCustom,
+                        hostId: _hostId!,
+                        enabled: !controlsDisabled,
+                        selected: _selectedAgentSession,
+                        onSelected: (session) {
+                          setState(() {
+                            _selectedAgentSession = session;
+                            if (session != null) _selectedRecent = null;
+                          });
+                          _workspace.resetInstructions();
+                          if (session != null) _workspace.clearRecent();
+                        },
+                        loadSessions: () =>
+                            _listAgentSessions(selectedCustom.id),
+                      ),
                   ],
                 ),
-              ],
-              const SizedBox(height: FluttyTheme.spacingLg),
-              FilledButton.icon(
-                onPressed:
-                    (controlsDisabled ||
-                        lockedContextUnavailable ||
-                        _hostId == null ||
-                        _providerId == null)
-                    ? null
-                    : _start,
-                icon: _busy
-                    ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.play_arrow_rounded),
-                label: Text(
-                  _selectedRecent != null || _selectedAgentSession != null
-                      ? 'Resume session'
-                      : 'Start session',
+              ),
+            ),
+            DecoratedBox(
+              decoration: BoxDecoration(
+                border: Border(
+                  top: BorderSide(color: colorScheme.outlineVariant),
                 ),
               ),
-            ],
-          ),
+              child: SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(
+                    FluttyTheme.spacingLg,
+                    FluttyTheme.spacingSm,
+                    FluttyTheme.spacingLg,
+                    FluttyTheme.spacingMd,
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (_error != null) ...[
+                        Row(
+                          children: [
+                            Icon(
+                              Icons.error_outline,
+                              size: 18,
+                              color: colorScheme.error,
+                            ),
+                            const SizedBox(width: FluttyTheme.spacingSm),
+                            Expanded(
+                              child: Text(
+                                _error!,
+                                style: Theme.of(context).textTheme.bodySmall
+                                    ?.copyWith(color: colorScheme.error),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: FluttyTheme.spacingSm),
+                      ],
+                      FilledButton.icon(
+                        onPressed:
+                            (controlsDisabled ||
+                                lockedContextUnavailable ||
+                                _hostId == null ||
+                                _providerId == null)
+                            ? null
+                            : _start,
+                        icon: _busy
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(Icons.play_arrow_rounded),
+                        label: Text(
+                          _selectedRecent != null ||
+                                  _selectedAgentSession != null
+                              ? 'Resume session'
+                              : 'Start session',
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -1464,30 +1538,79 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     );
   }
 
-  Widget _buildProviderPicker(List<AcpProvider> providers) => Wrap(
-    spacing: FluttyTheme.spacingSm,
-    runSpacing: FluttyTheme.spacingSm,
-    children: [
-      for (final provider in providers)
-        _ProviderChip(
-          key: ValueKey('provider-${provider.id}'),
-          provider: provider,
-          selected: provider.id == _providerId,
-          onSelected: (_busy || _loadingDefaults)
-              ? null
-              : () {
-                  setState(() {
-                    _providerId = provider.id;
-                    _selectedRecent = null;
-                    _selectedAgentSession = null;
-                  });
-                  _workspace
-                    ..clearRecent()
-                    ..resetInstructions();
-                },
+  static const _primaryProviderCount = 4;
+
+  Widget _buildProviderPicker(List<AcpProvider> providers) {
+    final visible = <AcpProvider>[];
+    final overflow = <AcpProvider>[];
+    for (var i = 0; i < providers.length; i++) {
+      final provider = providers[i];
+      if (_showAllProviders ||
+          i < _primaryProviderCount ||
+          provider.id == _providerId ||
+          provider.isCustom) {
+        visible.add(provider);
+      } else {
+        overflow.add(provider);
+      }
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Wrap(
+          spacing: FluttyTheme.spacingSm,
+          runSpacing: FluttyTheme.spacingSm,
+          children: [
+            for (final provider in visible)
+              _ProviderChip(
+                key: ValueKey('provider-${provider.id}'),
+                provider: provider,
+                selected: provider.id == _providerId,
+                onSelected: (_busy || _loadingDefaults)
+                    ? null
+                    : () {
+                        setState(() {
+                          _providerId = provider.id;
+                          _selectedRecent = null;
+                          _selectedAgentSession = null;
+                        });
+                        _workspace
+                          ..clearRecent()
+                          ..resetInstructions();
+                      },
+              ),
+          ],
         ),
-    ],
-  );
+        if (overflow.isNotEmpty ||
+            (_showAllProviders && providers.length > _primaryProviderCount))
+          Padding(
+            padding: const EdgeInsets.only(top: FluttyTheme.spacingXs),
+            child: TextButton.icon(
+              key: const ValueKey('acp-toggle-more-providers'),
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                minimumSize: const Size(44, 36),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              onPressed: () =>
+                  setState(() => _showAllProviders = !_showAllProviders),
+              icon: Icon(
+                _showAllProviders
+                    ? Icons.expand_less_rounded
+                    : Icons.expand_more_rounded,
+                size: 18,
+              ),
+              label: Text(
+                _showAllProviders
+                    ? 'Show fewer providers'
+                    : 'More providers (${overflow.length})',
+              ),
+            ),
+          ),
+      ],
+    );
+  }
 
   /// The folder a home-folder agent will use: home for a new session, the
   /// session's own folder for a resume, as [_launch] passes them.
@@ -1621,13 +1744,25 @@ class _ProviderChip extends StatelessWidget {
   final VoidCallback? onSelected;
 
   @override
-  Widget build(BuildContext context) => InputChip(
-    label: Text(provider.label),
-    selected: selected,
-    onSelected: onSelected == null ? null : (_) => onSelected!(),
-    avatar: Icon(
-      provider.isCustom ? Icons.terminal : Icons.smart_toy_outlined,
-      size: 18,
-    ),
-  );
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final selectedInk =
+        theme.chipTheme.secondaryLabelStyle?.color ?? scheme.onPrimary;
+    final iconColor = selected ? selectedInk : scheme.onSurfaceVariant;
+    return InputChip(
+      label: Text(provider.label),
+      selected: selected,
+      showCheckmark: false,
+      onSelected: onSelected == null ? null : (_) => onSelected!(),
+      avatar: AgentToolIcon(
+        toolName: provider.isCustom ? null : provider.label,
+        size: 18,
+        color: iconColor,
+        fallbackIcon: provider.isCustom
+            ? Icons.terminal
+            : Icons.smart_toy_outlined,
+      ),
+    );
+  }
 }

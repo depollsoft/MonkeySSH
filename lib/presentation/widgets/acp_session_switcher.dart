@@ -18,6 +18,7 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
+import '../../data/database/database.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_recent_session.dart';
 import '../../domain/models/acp_session_keys.dart';
@@ -27,9 +28,11 @@ import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/local_notification_service.dart';
 import '../controllers/acp_open_chats.dart';
 import '../providers/connection_attention_provider.dart';
+import '../providers/entity_list_providers.dart';
 import 'acp_new_session_sheet.dart';
 import 'acp_session_presentation.dart';
 import 'attention_presentation.dart';
+import 'cursor_block.dart';
 
 /// A switcher entry: either a tracked live/detached session or a recent ref.
 @immutable
@@ -120,20 +123,28 @@ List<AcpSwitcherEntry> buildAcpSwitcherEntries({
   });
 }
 
-/// Provider, working directory and recency for a switcher row.
+/// Provider, optional host alias, working directory and recency for a switcher
+/// row.
 ///
 /// A recent entry has no live session, so its provider label comes from the
 /// built-in provider catalogue by id.
-String acpSwitcherEntrySubtitle(AcpSwitcherEntry entry, {DateTime? now}) {
+String acpSwitcherEntrySubtitle(
+  AcpSwitcherEntry entry, {
+  String? hostLabel,
+  DateTime? now,
+  bool includeTime = true,
+}) {
   final session = entry.session;
   final recent = entry.recent;
   final provider =
       session?.providerLabel ?? acpAppDefinedProviderLabel(recent!.providerId);
   final activity = session?.lastActivityAt ?? recent!.lastActivityAt;
+  final trimmedHost = hostLabel?.trim();
   return [
+    if (trimmedHost != null && trimmedHost.isNotEmpty) trimmedHost,
     ?provider,
     acpCwdSummary(session?.cwd ?? recent?.cwd),
-    acpRelativeTime(activity, now: now),
+    if (includeTime) acpRelativeTime(activity, now: now),
   ].join(' · ');
 }
 
@@ -278,6 +289,10 @@ class _SessionEntriesListState extends ConsumerState<_SessionEntriesList> {
     // A session that ends while the list is open becomes a recent entry.
     if (sessions.length < _trackedCount) _recents = _loadRecents();
     _trackedCount = sessions.length;
+    final hosts = ref.watch(allHostsProvider.exists)
+        ? ref.watch(allHostsProvider).asData?.value ?? const <Host>[]
+        : const <Host>[];
+    final hostLabels = {for (final host in hosts) host.id: host.label};
     final list = FutureBuilder<List<AcpRecentSessionRef>>(
       future: _recents,
       builder: (context, snapshot) {
@@ -286,12 +301,21 @@ class _SessionEntriesListState extends ConsumerState<_SessionEntriesList> {
           recents: snapshot.data ?? const <AcpRecentSessionRef>[],
           bridges: bridges,
         );
+        final distinctHosts = {
+          for (final entry in entries)
+            entry.session?.key.hostId ?? entry.recent!.hostId,
+        };
+        final showHost = distinctHosts.length > 1;
         return ListView(
           shrinkWrap: widget.shrinkWrap,
           children: [
             for (final entry in entries)
               AcpSessionTile(
                 entry: entry,
+                hostLabel: showHost
+                    ? hostLabels[entry.session?.key.hostId ??
+                          entry.recent!.hostId]
+                    : null,
                 selected: entry.keyValue == widget.currentKey?.value,
                 waitingReason: acpSwitcherEntryWaitingReason(
                   entry,
@@ -340,6 +364,7 @@ class AcpSessionTile extends StatelessWidget {
   const AcpSessionTile({
     required this.entry,
     required this.onTap,
+    this.hostLabel,
     this.selected = false,
     this.waitingReason,
     super.key,
@@ -347,6 +372,9 @@ class AcpSessionTile extends StatelessWidget {
 
   /// The entry to render.
   final AcpSwitcherEntry entry;
+
+  /// Optional host alias displayed when entries span multiple hosts.
+  final String? hostLabel;
 
   /// Why the session waits on the user, shown in place of its activity.
   final AttentionReason? waitingReason;
@@ -376,29 +404,100 @@ class AcpSessionTile extends StatelessWidget {
             icon: Icons.history,
             tone: AcpStatusTone.neutral,
           );
+    final tileBackground = selected
+        ? Color.alphaBlend(
+            colorScheme.primary.withValues(alpha: 0.14),
+            colorScheme.surface,
+          )
+        : colorScheme.surface;
+    final statusTone = status.isReady && !status.needsInput
+        ? AcpStatusTone.neutral
+        : status.tone;
+    final statusColor = acpStatusColor(
+      colorScheme,
+      statusTone,
+      background: tileBackground,
+    );
+    final activity = session?.lastActivityAt ?? entry.recent!.lastActivityAt;
+    final relativeTime = acpRelativeTime(activity);
+    final locationSubtitle = acpSwitcherEntrySubtitle(
+      entry,
+      hostLabel: hostLabel,
+      includeTime: false,
+    );
     return Semantics(
       selected: selected,
       button: true,
       child: ListTile(
         selected: selected,
+        selectedColor: colorScheme.onSurface,
+        selectedTileColor: tileBackground,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+        ),
         onTap: onTap,
-        minVerticalPadding: 12,
-        leading: Icon(
-          status.icon,
-          color: acpStatusColor(colorScheme, status.tone),
-        ),
-        title: Text(entry.title, overflow: TextOverflow.ellipsis),
-        subtitle: Text(
-          acpSwitcherEntrySubtitle(entry),
-          style: FluttyTheme.monoStyle.copyWith(
-            color: colorScheme.onSurfaceVariant,
+        minVerticalPadding: 10,
+        leading: SizedBox(
+          width: 24,
+          child: Center(
+            child: selected
+                ? CursorBlock(
+                    blink: false,
+                    size: 12,
+                    color: acpStatusColor(
+                      colorScheme,
+                      AcpStatusTone.active,
+                      background: tileBackground,
+                    ),
+                  )
+                : Icon(status.icon, size: 20, color: statusColor),
           ),
-          overflow: TextOverflow.ellipsis,
         ),
-        trailing: Text(
-          status.label,
-          style: FluttyTheme.monoStyle.copyWith(
-            color: acpStatusColor(colorScheme, status.tone),
+        title: Text(
+          entry.title,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+            color: colorScheme.onSurface,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+          ),
+        ),
+        subtitle: Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                locationSubtitle,
+                style: FluttyTheme.monoStyle.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                  fontSize: 12,
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              const SizedBox(height: 2),
+              Row(
+                children: [
+                  Text(
+                    status.label,
+                    style: FluttyTheme.monoStyle.copyWith(
+                      color: statusColor,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  Text(
+                    ' · $relativeTime',
+                    style: FluttyTheme.monoStyle.copyWith(
+                      color: colorScheme.onSurfaceVariant,
+                      fontSize: 11.5,
+                    ),
+                  ),
+                ],
+              ),
+            ],
           ),
         ),
       ),
@@ -410,10 +509,13 @@ class AcpSessionTile extends StatelessWidget {
 /// layouts.
 class AcpSessionRail extends ConsumerStatefulWidget {
   /// Creates a session rail.
-  const AcpSessionRail({required this.currentKey, super.key});
+  const AcpSessionRail({required this.currentKey, this.width, super.key});
 
   /// The currently open session.
   final AcpSessionKey currentKey;
+
+  /// Explicit rail width (e.g. matching a foldable display's leading page).
+  final double? width;
 
   @override
   ConsumerState<AcpSessionRail> createState() => _AcpSessionRailState();
@@ -423,8 +525,10 @@ class _AcpSessionRailState extends ConsumerState<AcpSessionRail> {
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
+    final viewportWidth = MediaQuery.sizeOf(context).width;
+    final railWidth = widget.width ?? (viewportWidth >= 1000 ? 340.0 : 300.0);
     return Container(
-      width: 300,
+      width: railWidth,
       decoration: BoxDecoration(
         border: Border(
           right: BorderSide(color: colorScheme.outline.withValues(alpha: 0.24)),

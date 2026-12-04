@@ -12,6 +12,7 @@ import '../../app/theme.dart';
 import '../../domain/models/acp_mcp_server.dart';
 import '../../domain/services/acp_mcp_server_service.dart';
 import '../widgets/brand_empty_state.dart';
+import '../widgets/brand_error_state.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/unsaved_changes_guard.dart';
@@ -68,8 +69,16 @@ class AcpMcpServersScreen extends ConsumerWidget {
         bottom: false,
         child: serversAsync.when(
           loading: () => const Center(child: CircularProgressIndicator()),
-          error: (_, _) =>
-              const Center(child: Text('Could not load MCP servers.')),
+          error: (_, _) => Center(
+            child: Padding(
+              padding: const EdgeInsets.all(FluttyTheme.spacingLg),
+              child: BrandErrorState(
+                title: 'couldn’t load mcp servers',
+                message: 'Could not load MCP servers.',
+                onRetry: () => ref.invalidate(acpMcpServersProvider),
+              ),
+            ),
+          ),
           data: (servers) => servers.isEmpty
               ? Center(
                   child: Padding(
