@@ -651,6 +651,21 @@ class AcpSessionManager {
     return result.whenComplete(() => _backgroundAttaches.remove(background));
   }
 
+  /// Nudges a live session currently in [AcpConnectionStatus.reconnecting] to
+  /// retry transport recovery immediately (or reconciles its state when the
+  /// underlying transport already completed its handshake).
+  ///
+  /// When [resetAttempts] is `true` (an explicit user retry), the backoff
+  /// counter resets and any stalled open/handshake attempt is replaced.
+  /// Returns `true` when the session was reconciled or an immediate retry was
+  /// started.
+  bool retryReconnect(AcpSessionKey key, {bool resetAttempts = false}) {
+    if (_disposed || _appLocked) return false;
+    final controller = _controllerFor(key);
+    if (controller == null) return false;
+    return controller.retryReconnect(resetAttempts: resetAttempts);
+  }
+
   /// Body of [reconnectSession]. A [background] preload is one that does not
   /// select its session.
   Future<AcpSessionLaunchResult> _reconnectSession({
@@ -3929,6 +3944,10 @@ class _BridgeAttachment {
   StreamSubscription<AcpBackgroundWorkSnapshot>? _backgroundSnapshotsSub;
   StreamSubscription<AcpSessionNotification>? _backgroundUpdatesSub;
   StreamSubscription<MonkeyMuxAcpTransportState>? _backgroundTransportSub;
+  MonkeyMuxAcpTransportState? _latestTransportState;
+
+  /// Latest transport state observed on this shared attachment, if any.
+  MonkeyMuxAcpTransportState? get latestTransportState => _latestTransportState;
 
   /// Fires whenever attachment-scoped live background commands or watches
   /// change (from a bridge snapshot, live tool update, expiry, or disconnect).
@@ -4005,6 +4024,7 @@ class _BridgeAttachment {
   }
 
   void _onBackgroundTransportState(MonkeyMuxAcpTransportState state) {
+    _latestTransportState = state;
     if (state.status != MonkeyMuxAcpTransportStatus.connected &&
         state.status != MonkeyMuxAcpTransportStatus.connecting &&
         _backgroundWork.reset()) {
@@ -4048,7 +4068,10 @@ class _BridgeAttachment {
   AcpInitializeResult? get initialization => _initialization;
   bool get skippedHistoricalReplay => _session.skippedHistoricalReplay;
   bool get supportsAgentHandoff => _session.supportsAgentHandoff;
+  bool get isTransportConnected => _session.isTransportConnected;
   int get lastDeliveredSequence => _session.lastDeliveredSequence;
+  bool reconnectNow({bool resetAttempts = false}) =>
+      _session.reconnectNow(resetAttempts: resetAttempts);
   Future<void> waitForReplay() => _session.waitForReplay();
   Future<MonkeyMuxAcpBridgeMetadata> readStatus() => _session.readStatus();
   AcpInputDelivery promptDelivery(String sessionId) =>
@@ -4338,6 +4361,7 @@ class _SessionController {
   var _coalescingSessionUpdateNotifications = false;
   var _historyReplayPublicationHeld = false;
   var _historyRestoreUnavailable = false;
+  AcpConnectionStatus? _setupStatus;
   var _managerNotificationPending = false;
   final Queue<_QueuedAcpPrompt> _promptQueue = Queue<_QueuedAcpPrompt>();
   var _queuedPromptBytes = 0;
@@ -4724,139 +4748,149 @@ class _SessionController {
     if (existingSessionId == null) {
       attachment.client.holdRoutingForSessionSetup();
     }
-    _subscribeTransport();
-    if (reattachingLiveBridge) {
-      // The MonkeyMux writer handshake can immediately replay notifications.
-      // Subscribe before initialize so process-restart reattachment loses none.
-      _subscribeSessionNotifications();
-    }
-
-    AcpInitializeResult init;
-    final initialize = Stopwatch()..start();
+    _setupStatus = AcpConnectionStatus.initializing;
     try {
-      _update((s) => s.copyWith(status: AcpConnectionStatus.initializing));
-      init = await attachment.ensureInitialized();
-    } on Object catch (error) {
-      if (holdHistoryReplay) _historyReplayPublicationHeld = false;
-      throw _LaunchException(_key, _mapClientError(error));
-    }
-    unawaited(_configureHandoff());
-
-    _diagnostics.info(
-      'acp.session',
-      'initialize_complete',
-      fields: {
-        'durationMs': initialize.elapsedMilliseconds,
-        'reconnect': existingSessionId != null,
-      },
-    );
-    _update(
-      (s) => s.copyWith(initialization: init, authMethods: init.authMethods),
-    );
-    _noteAuthAndModelProviders();
-    _syncAllowedRoots();
-    if (reattachingLiveBridge) _subscribeCapabilityRequests();
-
-    // The capability service answers a session it has no policy for with the
-    // policy the bridge started with. Register this session's own choice
-    // before the load, which can ask for permission or write a file.
-    if (existingSessionId != null) {
-      attachment.capabilityService?.setSessionAutoApprovePermissions(
-        existingSessionId,
-        enabled: _autoApprovePermissions,
-      );
-    }
-
-    // For an existing session, the id is already known, so subscribe to session
-    // updates BEFORE issuing session/load or session/resume. History replay is
-    // emitted while the load RPC is still in flight; subscribing first ensures
-    // those replayed updates are retained rather than dropped.
-    if (existingSessionId != null && !reattachingLiveBridge) {
-      _subscribeSessionStreams();
-    }
-
-    // A provider can announce a child or a plan in the same transport read as
-    // the session/new response, before its Future publishes the new root ID.
-    final earlyUpdates = <(AcpSessionNotification, int)>[];
-    var earlyBytes = 0;
-    final earlySubscription = existingSessionId != null
-        ? null
-        : attachment.client.connection.notifications.listen((event) {
-            if (event.method != 'session/update' ||
-                earlyBytes > acpJsonRpcDefaultMaxFrameBytes) {
-              return;
-            }
-            final params = AcpJson.object(event.params);
-            if (params == null) return;
-            earlyBytes += utf8.encode(jsonEncode(params)).length;
-            if (earlyUpdates.length >= 256) {
-              earlyBytes = acpJsonRpcDefaultMaxFrameBytes + 1;
-            }
-            if (earlyBytes <= acpJsonRpcDefaultMaxFrameBytes) {
-              earlyUpdates.add((
-                AcpSessionNotification.fromJson(
-                  params,
-                  isReplay: event.isReplay,
-                ),
-                attachment.client.receivedRequestCount,
-              ));
-            }
-          });
-    late final String resolvedSessionId;
-    try {
-      resolvedSessionId = reattachingActiveTurn
-          ? existingSessionId
-          : await _establishSessionWithSignIn(
-              existingSessionId,
-              init,
-              chooseAuthentication,
-            );
-      if (holdHistoryReplay) {
-        await _drainHistoryReplayNotifications();
-        _applyHistoryUnavailableWarningIfNeeded();
+      _subscribeTransport();
+      if (reattachingLiveBridge) {
+        // The MonkeyMux writer handshake can immediately replay notifications.
+        // Subscribe before initialize so process-restart reattachment loses none.
+        _subscribeSessionNotifications();
       }
-      if (earlyBytes > acpJsonRpcDefaultMaxFrameBytes) {
-        throw const AcpProtocolException(
-          'Too much session activity during setup',
+
+      AcpInitializeResult init;
+      final initialize = Stopwatch()..start();
+      try {
+        _update((s) => s.copyWith(status: AcpConnectionStatus.initializing));
+        init = await attachment.ensureInitialized();
+      } on Object catch (error) {
+        if (holdHistoryReplay) _historyReplayPublicationHeld = false;
+        throw _LaunchException(_key, _mapClientError(error));
+      }
+      unawaited(_configureHandoff());
+
+      _diagnostics.info(
+        'acp.session',
+        'initialize_complete',
+        fields: {
+          'durationMs': initialize.elapsedMilliseconds,
+          'reconnect': existingSessionId != null,
+        },
+      );
+      _update(
+        (s) => s.copyWith(initialization: init, authMethods: init.authMethods),
+      );
+      _noteAuthAndModelProviders();
+      _syncAllowedRoots();
+      if (reattachingLiveBridge) _subscribeCapabilityRequests();
+
+      // The capability service answers a session it has no policy for with the
+      // policy the bridge started with. Register this session's own choice
+      // before the load, which can ask for permission or write a file.
+      if (existingSessionId != null) {
+        attachment.capabilityService?.setSessionAutoApprovePermissions(
+          existingSessionId,
+          enabled: _autoApprovePermissions,
         );
       }
-    } finally {
-      unawaited(earlySubscription?.cancel());
-      if (holdHistoryReplay) _finishHistoryReplayPublication();
-    }
-    _freshBridge = false;
-    _key = AcpSessionKey.of(
-      hostId: hostId,
-      providerId: providerId,
-      bridgeId: bridgeId,
-      acpSessionId: resolvedSessionId,
-    );
-    attachment.capabilityService?.setSessionAutoApprovePermissions(
-      resolvedSessionId,
-      enabled: _autoApprovePermissions,
-    );
-    _syncAllowedRoots();
-    _update(
-      (s) => s.copyWith(
-        status: AcpConnectionStatus.ready,
-        promptStatus: reattachingActiveTurn
-            ? AcpPromptStatus.streaming
-            : AcpPromptStatus.idle,
-        lastActivityAt: _clock(),
-      ),
-      key: _key,
-    );
 
-    // A brand-new session's id was unknown until session/new returned, so its
-    // update subscription is established here.
-    if (existingSessionId == null) {
-      for (final (event, receivedRequests) in earlyUpdates) {
-        if (_ownsSession(event.sessionId)) {
-          _onSessionUpdate(event, receivedRequests: receivedRequests);
-        }
+      // For an existing session, the id is already known, so subscribe to session
+      // updates BEFORE issuing session/load or session/resume. History replay is
+      // emitted while the load RPC is still in flight; subscribing first ensures
+      // those replayed updates are retained rather than dropped.
+      if (existingSessionId != null && !reattachingLiveBridge) {
+        _subscribeSessionStreams();
       }
-      _subscribeSessionStreams();
-      attachment.client.finishSessionRoutingSetup();
+
+      // A provider can announce a child or a plan in the same transport read as
+      // the session/new response, before its Future publishes the new root ID.
+      final earlyUpdates = <(AcpSessionNotification, int)>[];
+      var earlyBytes = 0;
+      final earlySubscription = existingSessionId != null
+          ? null
+          : attachment.client.connection.notifications.listen((event) {
+              if (event.method != 'session/update' ||
+                  earlyBytes > acpJsonRpcDefaultMaxFrameBytes) {
+                return;
+              }
+              final params = AcpJson.object(event.params);
+              if (params == null) return;
+              earlyBytes += utf8.encode(jsonEncode(params)).length;
+              if (earlyUpdates.length >= 256) {
+                earlyBytes = acpJsonRpcDefaultMaxFrameBytes + 1;
+              }
+              if (earlyBytes <= acpJsonRpcDefaultMaxFrameBytes) {
+                earlyUpdates.add((
+                  AcpSessionNotification.fromJson(
+                    params,
+                    isReplay: event.isReplay,
+                  ),
+                  attachment.client.receivedRequestCount,
+                ));
+              }
+            });
+      late final String resolvedSessionId;
+      try {
+        resolvedSessionId = reattachingActiveTurn
+            ? existingSessionId
+            : await _establishSessionWithSignIn(
+                existingSessionId,
+                init,
+                chooseAuthentication,
+              );
+        if (holdHistoryReplay) {
+          await _drainHistoryReplayNotifications();
+          _applyHistoryUnavailableWarningIfNeeded();
+        }
+        if (earlyBytes > acpJsonRpcDefaultMaxFrameBytes) {
+          throw const AcpProtocolException(
+            'Too much session activity during setup',
+          );
+        }
+      } finally {
+        unawaited(earlySubscription?.cancel());
+        if (holdHistoryReplay) _finishHistoryReplayPublication();
+      }
+      _setupStatus = null;
+      _freshBridge = false;
+      _key = AcpSessionKey.of(
+        hostId: hostId,
+        providerId: providerId,
+        bridgeId: bridgeId,
+        acpSessionId: resolvedSessionId,
+      );
+      attachment.capabilityService?.setSessionAutoApprovePermissions(
+        resolvedSessionId,
+        enabled: _autoApprovePermissions,
+      );
+      _syncAllowedRoots();
+      _update(
+        (s) => s.copyWith(
+          status:
+              s.status == AcpConnectionStatus.connecting ||
+                  s.status == AcpConnectionStatus.initializing
+              ? AcpConnectionStatus.ready
+              : s.status,
+          promptStatus: reattachingActiveTurn
+              ? AcpPromptStatus.streaming
+              : AcpPromptStatus.idle,
+          lastActivityAt: _clock(),
+        ),
+        key: _key,
+      );
+
+      // A brand-new session's id was unknown until session/new returned, so its
+      // update subscription is established here.
+      if (existingSessionId == null) {
+        for (final (event, receivedRequests) in earlyUpdates) {
+          if (_ownsSession(event.sessionId)) {
+            _onSessionUpdate(event, receivedRequests: receivedRequests);
+          }
+        }
+        _subscribeSessionStreams();
+        attachment.client.finishSessionRoutingSetup();
+      }
+    } finally {
+      _setupStatus = null;
     }
     if (reattachingActiveTurn) _startDetachedTurnMonitor();
     // SSH recovery may have restored readiness while history was still held,
@@ -5670,6 +5704,14 @@ class _SessionController {
     _transportSub = attachment.transportStates.listen(_onTransportState);
     _transportErrorSub = attachment.transportErrors.listen(_onTransportError);
     _subscribeAuthStatus();
+    // Seed from a shared attachment that already entered reconnect backoff
+    // before this controller subscribed, so setup completion does not promote
+    // a disconnected session to ready.
+    final latest = attachment.latestTransportState;
+    if (latest != null &&
+        latest.status == MonkeyMuxAcpTransportStatus.reconnecting) {
+      _onTransportState(latest);
+    }
   }
 
   void _subscribeSessionStreams() {
@@ -6523,6 +6565,21 @@ class _SessionController {
       pendingWrites: _state.pendingWrites,
       pendingElicitations: _state.pendingElicitations,
       awaitingElicitations: _state.awaitingElicitations,
+    );
+    _manager._emit();
+  }
+
+  /// Publishes connection status changes while replayed history is still held.
+  /// Leaving `reconnecting` hidden behind the held transcript would stop the
+  /// UI, window switcher, and foreground lifecycle hook from nudging recovery.
+  void _publishConnectionStatusDuringReplay() {
+    if (_disposed || !_manager._controllers.containsValue(this)) return;
+    _publishedState = publishedState.copyWith(
+      status: _state.status,
+      attached: _state.attached,
+      transportState: _state.transportState,
+      error: _state.error,
+      clearError: _state.error == null,
     );
     _manager._emit();
   }
@@ -7464,6 +7521,7 @@ class _SessionController {
         clearError: true,
       ),
     );
+    _setupStatus = AcpConnectionStatus.connecting;
     try {
       _subscribeTransport();
       _subscribeSessionNotifications();
@@ -7490,16 +7548,20 @@ class _SessionController {
           _finishHistoryReplayPublication();
         }
       }
-      _update(
-        (s) => s.copyWith(
-          status: AcpConnectionStatus.ready,
+      _setupStatus = null;
+      _update((s) {
+        final promoted =
+            s.status == AcpConnectionStatus.connecting ||
+            s.status == AcpConnectionStatus.initializing;
+        return s.copyWith(
+          status: promoted ? AcpConnectionStatus.ready : s.status,
           promptStatus: detachedTurnRunning
               ? AcpPromptStatus.streaming
               : AcpPromptStatus.idle,
-          clearError: true,
-          clearDetachReason: true,
-        ),
-      );
+          clearError: promoted,
+          clearDetachReason: promoted,
+        );
+      });
       if (_backgroundIngest) setBackgroundIngest(background: false);
       if (detachedTurnRunning) {
         _startDetachedTurnMonitor();
@@ -7540,6 +7602,8 @@ class _SessionController {
             ? error.terminalAuthentication
             : null,
       );
+    } finally {
+      _setupStatus = null;
     }
   }
 
@@ -7627,6 +7691,45 @@ class _SessionController {
     _detachedTurnStatusTimer = null;
   }
 
+  AcpConnectionStatus _connectedStatusFor(AcpSessionState state) =>
+      state.pendingAuthentication
+      ? AcpConnectionStatus.authenticationRequired
+      : _setupStatus ??
+            (_key.acpSessionId.isEmpty
+                ? AcpConnectionStatus.initializing
+                : AcpConnectionStatus.ready);
+
+  bool retryReconnect({bool resetAttempts = false}) {
+    if (_disposed || !_holdsAttachment) return false;
+    if (_state.status != AcpConnectionStatus.reconnecting) return false;
+    if (attachment.isTerminated) return false;
+    if (attachment.isTransportConnected) {
+      final recoveredStatus = _connectedStatusFor(_state);
+      _update((s) {
+        if (s.status != AcpConnectionStatus.reconnecting) return s;
+        return s.copyWith(
+          status: recoveredStatus,
+          transportState:
+              s.transportState?.status == MonkeyMuxAcpTransportStatus.connected
+              ? s.transportState
+              : MonkeyMuxAcpTransportState(
+                  status: MonkeyMuxAcpTransportStatus.connected,
+                  bridgeId: _key.bridgeId,
+                  lastDeliveredSequence: attachment.lastDeliveredSequence,
+                ),
+        );
+      });
+      if (recoveredStatus == AcpConnectionStatus.ready) {
+        unawaited(_drainPromptQueue());
+      }
+      if (_historyReplayPublicationHeld) {
+        _publishConnectionStatusDuringReplay();
+      }
+      return true;
+    }
+    return attachment.reconnectNow(resetAttempts: resetAttempts);
+  }
+
   void _onTransportState(MonkeyMuxAcpTransportState transportState) {
     _update((s) {
       var next = s.copyWith(transportState: transportState);
@@ -7636,15 +7739,9 @@ class _SessionController {
         case MonkeyMuxAcpTransportStatus.connected:
           if (s.status == AcpConnectionStatus.reconnecting) {
             // Transport recovery does not authenticate the agent. Preserve
-            // the sign-in requirement before retrying any queued input. A
-            // new session whose setup is still running goes back to it.
-            next = next.copyWith(
-              status: s.pendingAuthentication
-                  ? AcpConnectionStatus.authenticationRequired
-                  : _key.acpSessionId.isEmpty
-                  ? AcpConnectionStatus.initializing
-                  : AcpConnectionStatus.ready,
-            );
+            // the sign-in requirement or active setup state before marking the
+            // session ready and retrying queued input.
+            next = next.copyWith(status: _connectedStatusFor(s));
           }
         case MonkeyMuxAcpTransportStatus.reconnecting:
           if (s.attached) {
@@ -7692,6 +7789,9 @@ class _SessionController {
       }
       return next;
     });
+    if (_historyReplayPublicationHeld) {
+      _publishConnectionStatusDuringReplay();
+    }
     switch (transportState.status) {
       case MonkeyMuxAcpTransportStatus.heldElsewhere:
         _returnQueuedPromptsHeldElsewhere();

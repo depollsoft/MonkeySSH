@@ -141,9 +141,15 @@ class AcpLifecycleService {
 
   /// Call when the app returns to the foreground. Healthy attachments remain
   /// live across ordinary app backgrounding, so this never performs a bulk
-  /// reconnect sweep.
+  /// reconnect sweep, but any session currently waiting in reconnect backoff is
+  /// nudged to retry right away.
   Future<void> handleForeground() async {
     _isForeground = true;
+    for (final session in _sessionManager.state.sessions) {
+      if (session.status == AcpConnectionStatus.reconnecting) {
+        _sessionManager.retryReconnect(session.key);
+      }
+    }
   }
 
   /// Call when the app enters the background.

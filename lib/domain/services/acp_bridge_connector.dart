@@ -58,10 +58,14 @@ final class AcpBridgeSession {
     AcpInputDelivery Function(String sessionId)? promptDelivery,
     Future<void> Function()? waitForReplay,
     bool Function()? supportsAgentHandoff,
+    bool Function()? isTransportConnected,
+    bool Function({bool resetAttempts})? reconnectNow,
     void Function({required bool background})? setBackgroundIngest,
     this.beginHistoryLoad,
   }) : _onClose = onClose,
        _supportsAgentHandoff = supportsAgentHandoff,
+       _isTransportConnected = isTransportConnected,
+       _reconnectNow = reconnectNow,
        _skippedHistoricalReplay = skippedHistoricalReplay,
        _lastDeliveredSequence = lastDeliveredSequence,
        _promptDelivery = promptDelivery,
@@ -85,10 +89,19 @@ final class AcpBridgeSession {
   final AcpInputDelivery Function(String sessionId)? _promptDelivery;
   final Future<void> Function()? _waitForReplay;
   final bool Function()? _supportsAgentHandoff;
+  final bool Function()? _isTransportConnected;
+  final bool Function({bool resetAttempts})? _reconnectNow;
 
   /// Whether the bridge can serve the agent handoff tools to a session set
   /// up over this attachment. Known once the bridge has said hello.
   bool get supportsAgentHandoff => _supportsAgentHandoff?.call() ?? false;
+
+  /// Whether the underlying bridge transport currently has a live handshake.
+  bool get isTransportConnected => _isTransportConnected?.call() ?? false;
+
+  /// Nudges a reconnecting transport to retry immediately.
+  bool reconnectNow({bool resetAttempts = false}) =>
+      _reconnectNow?.call(resetAttempts: resetAttempts) ?? false;
 
   final void Function({required bool background})? _setBackgroundIngest;
 
@@ -333,6 +346,8 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
       waitForReplay: () =>
           transport.waitForReplay(timeout: defaultRequestTimeout),
       supportsAgentHandoff: () => transport.supportsAgentHandoff,
+      isTransportConnected: () => transport.isConnected,
+      reconnectNow: transport.reconnectNow,
       setBackgroundIngest: ({required background}) =>
           transport.backgroundIngest = background,
       beginHistoryLoad: transport.beginHistoryLoad,

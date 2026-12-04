@@ -194,6 +194,8 @@ class FakeAcpSessionManager extends AcpSessionManager {
   final List<String> detached = <String>[];
   final List<String> deleted = <String>[];
   final List<String> selected = <String>[];
+  final List<({String key, bool resetAttempts})> retryReconnectCalls = [];
+  bool retryReconnectResult = true;
   final List<({int hostId, String providerId, String cwd})> starts = [];
 
   /// Handed out by [takeReturnedPrompts], by session key value.
@@ -237,6 +239,12 @@ class FakeAcpSessionManager extends AcpSessionManager {
   /// When set, [retrySetup] ends with this once it has published
   /// [retrySetupState], instead of starting it.
   Completer<AcpSessionLaunchResult>? retrySetupOutcome;
+
+  @override
+  bool retryReconnect(AcpSessionKey key, {bool resetAttempts = false}) {
+    retryReconnectCalls.add((key: key.value, resetAttempts: resetAttempts));
+    return retryReconnectResult;
+  }
 
   @override
   AcpSetupFailure? setupFailure(AcpSessionKey key) => setupFailures[key.value];
