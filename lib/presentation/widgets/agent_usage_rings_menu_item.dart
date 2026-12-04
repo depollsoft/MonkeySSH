@@ -27,7 +27,7 @@ class AgentUsageRingsMenuItem extends ConsumerWidget {
     final notifier = ref.read(showUsageRingsNotifierProvider.notifier);
     return CheckboxMenuButton(
       key: const ValueKey('show-usage-rings-option'),
-      style: TerminalMenuStyles.itemButtonStyle(context),
+      style: TerminalMenuStyles.overflowItemButtonStyle(context),
       value: allowed && enabled,
       trailingIcon: allowed ? null : const PremiumBadge(),
       onChanged: (selected) async {
@@ -42,9 +42,11 @@ class AgentUsageRingsMenuItem extends ConsumerWidget {
         }
         await notifier.setEnabled(enabled: selected);
       },
-      child: Text(
+      child: const Text(
         'Show usage rings',
-        style: TerminalMenuStyles.itemTextStyle(context),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        softWrap: false,
       ),
     );
   }
