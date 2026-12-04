@@ -1885,14 +1885,25 @@ func (a *anyAgentRouter) steer(ctx context.Context, cancel context.CancelFunc, f
 		stored = append(stored, anyUpdateFrame(session.id, "user_message_chunk", messageID, block))
 	}
 
-	result, failure := backend.conn.callFirst(ctx, "_session/steering", params, func(result json.RawMessage) {
-		var answer struct {
-			Outcome string `json:"outcome"`
-		}
-		if json.Unmarshal(result, &answer) == nil && answer.Outcome == "injected" {
-			a.publishBatch(session, stored, backend, false)
-		}
-	})
+	result, failure := backend.conn.callFirstOpts(
+		ctx,
+		"_session/steering",
+		params,
+		func(result json.RawMessage) {
+			var answer struct {
+				Outcome string `json:"outcome"`
+			}
+			if json.Unmarshal(result, &answer) == nil && answer.Outcome == "injected" {
+				a.publishBatch(session, stored, backend, false)
+			}
+		},
+		true,
+		func() {
+			if backend.process != nil {
+				go backend.process.stop()
+			}
+		},
+	)
 	if failure != nil {
 		if ctx.Err() != nil {
 			a.client.respond(frame.ID, nil, anyError(-32800, "Steering acknowledgement was cancelled or timed out."))
