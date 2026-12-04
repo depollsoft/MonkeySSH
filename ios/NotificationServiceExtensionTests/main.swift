@@ -347,6 +347,184 @@ for malformed in [
   check(present(malformed) == nil, "malformed payload presented: \(malformed)")
 }
 
+// A silent `clear` push is never presented as a notification, and matches only
+// delivered notifications for the same host, session and window (at or before
+// its timestamp) plus local notifications for the window or its native bridge.
+check(
+  present(#"{"v":1,"hostRef":"h","window":"@3","sessionId":"dev","kind":"clear","ts":100}"#) == nil,
+  "clear push must not be presented"
+)
+do {
+  let bridge = "0123456789abcdef0123456789abcdef"
+  let clearJson =
+    #"{"v":1,"hostRef":"h","window":"@3","sessionId":"dev","bridgeId":"\#(bridge)","kind":"clear","ts":100}"#
+  let clearPayload = seal(clearJson, to: device.publicKey)
+  let contextJson =
+    #"{"v":1,"seed":"\#(encode(deviceSeed))","hosts":{"h":"Box"},"ids":{"h":4}}"#
+  let context = PushNotificationContext(json: Data(contextJson.utf8))!
+  equal(context.hostIds["h"], 4, "parsed hostIds from context json")
+
+  let delivered: [DeliveredNotificationCandidate] = [
+    DeliveredNotificationCandidate(
+      id: "matching-attention",
+      pushPayload: seal(
+        #"{"v":1,"hostRef":"h","window":"@3","sessionId":"dev","kind":"permission","ts":90}"#,
+        to: device.publicKey
+      ),
+      localPayload: nil
+    ),
+    DeliveredNotificationCandidate(
+      id: "matching-finished-same-ts",
+      pushPayload: seal(
+        #"{"v":1,"hostRef":"h","window":"@3","sessionId":"dev","kind":"finished","ts":100}"#,
+        to: device.publicKey
+      ),
+      localPayload: nil
+    ),
+    DeliveredNotificationCandidate(
+      id: "newer-push-same-window",
+      pushPayload: seal(
+        #"{"v":1,"hostRef":"h","window":"@3","sessionId":"dev","kind":"finished","ts":101}"#,
+        to: device.publicKey
+      ),
+      localPayload: nil
+    ),
+    DeliveredNotificationCandidate(
+      id: "other-window",
+      pushPayload: seal(
+        #"{"v":1,"hostRef":"h","window":"@2","sessionId":"dev","kind":"finished","ts":95}"#,
+        to: device.publicKey
+      ),
+      localPayload: nil
+    ),
+    DeliveredNotificationCandidate(
+      id: "other-session",
+      pushPayload: seal(
+        #"{"v":1,"hostRef":"h","window":"@3","sessionId":"other","kind":"finished","ts":95}"#,
+        to: device.publicKey
+      ),
+      localPayload: nil
+    ),
+    DeliveredNotificationCandidate(
+      id: "other-host",
+      pushPayload: seal(
+        #"{"v":1,"hostRef":"other","window":"@3","sessionId":"dev","kind":"finished","ts":95}"#,
+        to: device.publicKey
+      ),
+      localPayload: nil
+    ),
+    DeliveredNotificationCandidate(
+      id: "test-push",
+      pushPayload: seal(
+        #"{"v":1,"hostRef":"h","window":"@3","sessionId":"dev","kind":"test","ts":95}"#,
+        to: device.publicKey
+      ),
+      localPayload: nil
+    ),
+    DeliveredNotificationCandidate(
+      id: "local-bell",
+      pushPayload: nil,
+      localPayload:
+        #"{"type":"tmux-alert","version":1,"hostId":4,"connectionId":1,"tmuxSessionName":"dev","windowIndex":2,"windowId":"@3"}"#
+    ),
+    DeliveredNotificationCandidate(
+      id: "local-terminal",
+      pushPayload: nil,
+      localPayload:
+        #"{"type":"terminal-notification","version":4,"hostId":4,"connectionId":1,"tmuxSessionName":"dev","tmuxWindowId":"@3"}"#
+    ),
+    DeliveredNotificationCandidate(
+      id: "local-acp",
+      pushPayload: nil,
+      localPayload:
+        #"{"type":"acp-notification","version":1,"kind":"completion","hostId":4,"providerId":"claude","bridgeId":"\#(bridge)","acpSessionId":"s1"}"#
+    ),
+    DeliveredNotificationCandidate(
+      id: "local-other-acp",
+      pushPayload: nil,
+      localPayload:
+        #"{"type":"acp-notification","version":1,"kind":"completion","hostId":4,"providerId":"claude","bridgeId":"otherbridge","acpSessionId":"s1"}"#
+    ),
+  ]
+
+  equal(
+    PushNotificationClear.matchingIdentifiers(
+      clearPayload: clearPayload,
+      context: context,
+      delivered: delivered
+    ),
+    [
+      "matching-attention",
+      "matching-finished-same-ts",
+      "local-bell",
+      "local-terminal",
+      "local-acp",
+    ],
+    "clear push matches only the closed window's notifications"
+  )
+
+  let nonClearPayload = seal(
+    #"{"v":1,"hostRef":"h","window":"@3","sessionId":"dev","kind":"finished","ts":100}"#,
+    to: device.publicKey
+  )
+  equal(
+    PushNotificationClear.matchingIdentifiers(
+      clearPayload: nonClearPayload,
+      context: context,
+      delivered: delivered
+    ),
+    [],
+    "non-clear payload matches nothing"
+  )
+
+  // Local ACP notifications carrying session/window identity also clear even
+  // when the clear payload omits bridgeId.
+  let clearWithoutBridge = seal(
+    #"{"v":1,"hostRef":"h","window":"@3","sessionId":"dev","kind":"clear","ts":100}"#,
+    to: device.publicKey
+  )
+  let acpWithWindow = DeliveredNotificationCandidate(
+    id: "local-acp-with-window",
+    pushPayload: nil,
+    localPayload:
+      #"{"type":"acp-notification","version":1,"kind":"completion","hostId":4,"providerId":"claude","bridgeId":"otherbridge","acpSessionId":"s1","tmuxSessionName":"dev","tmuxWindowId":"@3"}"#
+  )
+  equal(
+    PushNotificationClear.matchingIdentifiers(
+      clearPayload: clearWithoutBridge,
+      context: context,
+      delivered: [acpWithWindow]
+    ),
+    ["local-acp-with-window"],
+    "clear without bridgeId still matches ACP notification by session/window"
+  )
+
+  // Revalidation skips an identifier whose payload was replaced meanwhile.
+  let original = DeliveredNotificationCandidate(
+    id: "slot-1",
+    pushPayload: "old-payload",
+    localPayload: nil
+  )
+  let unchanged = DeliveredNotificationCandidate(
+    id: "slot-2",
+    pushPayload: "unchanged-payload",
+    localPayload: nil
+  )
+  let replaced = DeliveredNotificationCandidate(
+    id: "slot-1",
+    pushPayload: "newer-payload",
+    localPayload: nil
+  )
+  equal(
+    PushNotificationClear.confirmedIdentifiers(
+      expected: ["slot-1": original, "slot-2": unchanged],
+      current: [replaced, unchanged]
+    ),
+    ["slot-2"],
+    "revalidation drops replaced notification and keeps unchanged match"
+  )
+}
+
 if failures > 0 {
   print("\(failures) check(s) failed")
   exit(1)

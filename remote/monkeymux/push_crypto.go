@@ -106,13 +106,16 @@ func pushSessionKey(salt []byte, session string) string {
 }
 
 // pushCollapseKey derives the opaque collapse key for a device, window and
-// kind group: approvals and questions are one group and everything else the
-// other, so a newer push replaces an older one of its group but a routine
-// one never replaces a request still waiting on the user.
+// kind group: approvals and questions are one group, window-close clears are
+// another, and everything else is the update group, so a newer push replaces
+// an older one of its group without colliding across groups.
 func pushCollapseKey(salt []byte, deviceID string, session string, windowID string, kind string) string {
 	group := "update"
-	if kind == pushKindPermission || kind == pushKindInput {
+	switch kind {
+	case pushKindPermission, pushKindInput:
 		group = "attention"
+	case pushKindClear:
+		group = "clear"
 	}
 	mac := hmac.New(sha256.New, salt)
 	mac.Write([]byte(deviceID))

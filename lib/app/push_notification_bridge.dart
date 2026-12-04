@@ -8,6 +8,7 @@ import '../domain/models/host_notifications.dart';
 import '../domain/services/auth_service.dart';
 import '../domain/services/host_notification_prefs_reader.dart';
 import '../domain/services/local_notification_service.dart';
+import '../domain/services/monkeymux_service.dart';
 import '../domain/services/push/push_event.dart';
 import '../domain/services/push/push_messaging_gateway.dart';
 import '../domain/services/push/push_notification_service.dart';
@@ -73,12 +74,15 @@ String pushForegroundMessage(PushEventKind kind) => switch (kind) {
   PushEventKind.finished => 'An agent finished its turn.',
   PushEventKind.alert => 'A terminal window wants your attention.',
   PushEventKind.test => 'Test notification received. Push is working.',
+  PushEventKind.clear => '',
 };
 
 /// Whether [focus], the page on screen, shows exactly what the push for
 /// [target] was about: its window, or its native chat.
 bool pushFocusShowsTarget(PushPageFocus focus, PushNavigationTarget target) {
-  if (target.kind == PushEventKind.test || focus.hostId != target.hostId) {
+  if (target.kind == PushEventKind.test ||
+      target.kind == PushEventKind.clear ||
+      focus.hostId != target.hostId) {
     return false;
   }
   // A chat covers its page's terminal, whose window the page still names.
@@ -126,6 +130,59 @@ bool pushFocusShowsLocalNotification(PushPageFocus focus, String payload) {
   return false;
 }
 
+/// Whether [state] indicates that the MonkeyMux window or native agent bridge
+/// named by [target] has been closed.
+bool pushClosedStateMatchesTarget(
+  MonkeyMuxSessionWindowState state,
+  PushNavigationTarget target,
+) {
+  if (target.kind == PushEventKind.test ||
+      target.kind == PushEventKind.clear ||
+      target.hostId != state.hostId) {
+    return false;
+  }
+  if (state.maxTimestamp != null &&
+      target.timestamp != null &&
+      target.timestamp!.isAfter(state.maxTimestamp!)) {
+    return false;
+  }
+  if (target.bridgeId != null &&
+      state.closedBridgeIds.contains(target.bridgeId)) {
+    return true;
+  }
+  return target.hasWindow &&
+      target.sessionName == state.sessionName &&
+      state.isWindowClosed(target.windowId!);
+}
+
+/// Whether [state] indicates that the MonkeyMux window or native agent bridge
+/// behind a local notification [payload] has been closed.
+bool pushClosedStateMatchesLocalNotification(
+  MonkeyMuxSessionWindowState state,
+  String payload,
+) {
+  if (AcpNotificationPayload.decode(payload) case final chat?) {
+    if (chat.hostId != state.hostId) return false;
+    if (state.closedBridgeIds.contains(chat.bridgeId)) return true;
+    return chat.tmuxSessionName == state.sessionName &&
+        chat.tmuxWindowId != null &&
+        state.isWindowClosed(chat.tmuxWindowId!);
+  }
+  if (TmuxAlertNotificationPayload.decode(payload) case final alert?) {
+    return alert.hostId == state.hostId &&
+        alert.tmuxSessionName == state.sessionName &&
+        alert.windowId != null &&
+        state.isWindowClosed(alert.windowId!);
+  }
+  if (TerminalNotificationPayload.decode(payload) case final notice?) {
+    return notice.hostId == state.hostId &&
+        notice.tmuxSessionName == state.sessionName &&
+        notice.tmuxWindowId != null &&
+        state.isWindowClosed(notice.tmuxWindowId!);
+  }
+  return false;
+}
+
 @immutable
 class _PushTap {
   const _PushTap(this.target);
@@ -154,12 +211,23 @@ class _PushNotificationBridgeState
   StreamSubscription<PushRemoteMessage>? _foregroundMessages;
   StreamSubscription<PushRemoteMessage>? _openedMessages;
   StreamSubscription<String>? _localPushTaps;
+  StreamSubscription<MonkeyMuxSessionWindowState>? _windowStates;
   ProviderSubscription<AuthState>? _authSubscription;
   ProviderSubscription<GoRouter>? _routerSubscription;
   GoRouter? _router;
   LocalKey? _focusPage;
   ProviderSubscription<PushPageFocus?>? _focus;
   final _notices = <_ViewableNotice>{};
+  final _pendingClosedStates = <MonkeyMuxSessionWindowState>[];
+
+  /// Recent explicit window/bridge closes retained so a foreground alert
+  /// resolved or arriving right after a close does not show a stale snackbar.
+  final _closedStates = <MonkeyMuxSessionWindowState>[];
+
+  /// Per-in-flight foreground message logs of window states that arrived while
+  /// the message was awaiting decryption or preference reads.
+  final _inFlightForeground = <List<MonkeyMuxSessionWindowState>>[];
+  static const _maxClosedStates = 64;
   bool _active = false;
   bool _foreground = true;
 
@@ -211,6 +279,9 @@ class _PushNotificationBridgeState
       (previous, next) => _followRouter(next, report: previous != null),
       fireImmediately: true,
     );
+    _windowStates = ref
+        .read(monkeyMuxSessionWindowStatesProvider)
+        .listen(_handleWindowState);
     WidgetsBinding.instance.addPostFrameCallback((_) => _reportVisibility());
     if (!ref.read(pushNotificationsAvailableProvider)) return;
     _active = true;
@@ -239,6 +310,7 @@ class _PushNotificationBridgeState
     _routerSubscription?.close();
     _focus?.close();
     _router?.routerDelegate.removeListener(_reportVisibility);
+    unawaited(_windowStates?.cancel());
     if (_active) {
       unawaited(_foregroundMessages?.cancel());
       unawaited(_openedMessages?.cancel());
@@ -359,18 +431,104 @@ class _PushNotificationBridgeState
       return;
     }
     _sweptFocus = focus;
+    _startSweep();
+  }
+
+  /// Dismisses foreground banners and removes delivered notifications for
+  /// MonkeyMux windows that closed.
+  void _handleWindowState(MonkeyMuxSessionWindowState state) {
+    if (!mounted) return;
+    _recordClosedState(state);
+    for (final inFlight in _inFlightForeground) {
+      inFlight.add(state);
+    }
+    for (final notice in _notices) {
+      if (pushClosedStateMatchesTarget(state, notice.target)) {
+        notice.value = true;
+      }
+    }
+    _pendingClosedStates.add(state);
+    if (_sweeping) {
+      _sweepAgain = true;
+      return;
+    }
+    _startSweep();
+  }
+
+  void _recordClosedState(MonkeyMuxSessionWindowState state) {
+    if (state.liveWindowIds case final Set<String> live) {
+      for (var i = _closedStates.length - 1; i >= 0; i--) {
+        final existing = _closedStates[i];
+        if (existing.hostId != state.hostId ||
+            existing.sessionName != state.sessionName) {
+          continue;
+        }
+        final remainingClosed = {
+          for (final id in existing.closedWindowIds)
+            if (!live.contains(id)) id,
+        };
+        if (remainingClosed.isEmpty && existing.closedBridgeIds.isEmpty) {
+          _closedStates.removeAt(i);
+        } else {
+          _closedStates[i] = MonkeyMuxSessionWindowState(
+            hostId: existing.hostId,
+            sessionName: existing.sessionName,
+            closedWindowIds: remainingClosed,
+            closedBridgeIds: existing.closedBridgeIds,
+            maxTimestamp: existing.maxTimestamp,
+          );
+        }
+      }
+    }
+    if (state.closedWindowIds.isEmpty && state.closedBridgeIds.isEmpty) return;
+    _closedStates.add(
+      MonkeyMuxSessionWindowState(
+        hostId: state.hostId,
+        sessionName: state.sessionName,
+        closedWindowIds: state.closedWindowIds,
+        closedBridgeIds: state.closedBridgeIds,
+        maxTimestamp: state.maxTimestamp,
+      ),
+    );
+    if (_closedStates.length > _maxClosedStates) {
+      _closedStates.removeRange(0, _closedStates.length - _maxClosedStates);
+    }
+  }
+
+  bool _isClosedTarget(
+    PushNavigationTarget target,
+    List<MonkeyMuxSessionWindowState> arrivedDuringAwait,
+  ) =>
+      _closedStates.any(
+        (state) => pushClosedStateMatchesTarget(state, target),
+      ) ||
+      arrivedDuringAwait.any(
+        (state) => pushClosedStateMatchesTarget(state, target),
+      );
+
+  void _startSweep() {
     _sweeping = true;
     unawaited(
-      _removeViewedNotifications().whenComplete(() {
+      _removeDeliveredNotifications().whenComplete(() {
         _sweeping = false;
         if (!_sweepAgain || !mounted) return;
         _sweepAgain = false;
-        _sweepViewedNotifications();
+        if (_pendingClosedStates.isNotEmpty) {
+          final focus = _viewedFocus();
+          if (focus != null) _sweptFocus = focus;
+          _startSweep();
+        } else {
+          _sweepViewedNotifications();
+        }
       }),
     );
   }
 
-  Future<void> _removeViewedNotifications() async {
+  Future<void> _removeDeliveredNotifications() async {
+    final closedStates = List<MonkeyMuxSessionWindowState>.of(
+      _pendingClosedStates,
+    );
+    _pendingClosedStates.clear();
     final notifications = ref.read(localNotificationServiceProvider);
     try {
       final delivered = await notifications.deliveredNotifications();
@@ -394,23 +552,34 @@ class _PushNotificationBridgeState
       }
       // The user may have moved on while the pushes were opened.
       final focus = _viewedFocus();
-      if (focus == null) return;
-      final viewed = [
+      if (focus == null && closedStates.isEmpty) return;
+      final removable = [
         for (final notification in delivered)
           if (switch (notification) {
             DeliveredNotification(:final String pushPayload) =>
               switch (_deliveredTargets[pushPayload]) {
-                final target? => pushFocusShowsTarget(focus, target),
+                final target? =>
+                  (focus != null && pushFocusShowsTarget(focus, target)) ||
+                      closedStates.any(
+                        (state) => pushClosedStateMatchesTarget(state, target),
+                      ),
                 null => false,
               },
             DeliveredNotification(:final String payload) =>
-              pushFocusShowsLocalNotification(focus, payload),
+              (focus != null &&
+                      pushFocusShowsLocalNotification(focus, payload)) ||
+                  closedStates.any(
+                    (state) =>
+                        pushClosedStateMatchesLocalNotification(state, payload),
+                  ),
             _ => false,
           })
             notification,
       ];
-      if (viewed.isEmpty) return;
-      final removed = await notifications.removeDeliveredNotifications(viewed);
+      if (removable.isEmpty) return;
+      final removed = await notifications.removeDeliveredNotifications(
+        removable,
+      );
       if (!mounted) return;
       // A program must not be told its notification still shows. Only for
       // what was removed: one replaced meanwhile keeps its own expiry.
@@ -489,37 +658,64 @@ class _PushNotificationBridgeState
     final target = await ref
         .read(pushNotificationControllerProvider.notifier)
         .resolve(message);
-    if (!mounted) return;
+    if (!mounted || target?.kind == PushEventKind.clear) return;
     _navigation.add(_PushTap(target));
   }
 
   Future<void> _handleForegroundMessage(PushRemoteMessage message) async {
     if (message.encryptedPayload == null) return;
-    final controller = ref.read(pushNotificationControllerProvider.notifier);
-    final target = await controller.resolve(message);
-    if (!mounted || target == null) return;
-    if (_shouldSuppress(controller, target)) return;
-    // A registration can lag a change to the host's kinds until the host is
-    // reached again; what the user turned off does not show here either.
-    final prefs = await ref.read(hostNotificationPrefsReaderProvider)(
-      target.hostId,
-    );
-    if (!mounted) return;
-    // The app-wide switch for program notifications turns them off for
-    // every host, as it does for registrations.
-    final effective = ref.read(terminalNotificationsNotifierProvider)
-        ? prefs
-        : prefs.withKind(
-            HostNotificationKind.shellNotifications,
-            enabled: false,
+    final arrivedDuringAwait = <MonkeyMuxSessionWindowState>[];
+    _inFlightForeground.add(arrivedDuringAwait);
+    final PushNavigationTarget? target;
+    final HostNotificationPrefs prefs;
+    final PushNotificationController controller;
+    try {
+      controller = ref.read(pushNotificationControllerProvider.notifier);
+      target = await controller.resolve(message);
+      if (!mounted || target == null) return;
+      if (target.kind == PushEventKind.clear) {
+        if (target.hasWindow) {
+          _handleWindowState(
+            MonkeyMuxSessionWindowState(
+              hostId: target.hostId,
+              sessionName: target.sessionName!,
+              closedWindowIds: {target.windowId!},
+              closedBridgeIds: {?target.bridgeId},
+              maxTimestamp: target.timestamp,
+            ),
           );
-    if (_shouldSuppress(controller, target) ||
-        !pushKindAllowedByHost(
-          target.kind,
-          effective,
-          alertCategories: target.alertCategories,
-        )) {
-      return;
+        }
+        return;
+      }
+      if (_shouldSuppress(controller, target) ||
+          _isClosedTarget(target, arrivedDuringAwait)) {
+        return;
+      }
+      // A registration can lag a change to the host's kinds until the host is
+      // reached again; what the user turned off does not show here either.
+      prefs = await ref.read(hostNotificationPrefsReaderProvider)(
+        target.hostId,
+      );
+      if (!mounted) return;
+      // The app-wide switch for program notifications turns them off for
+      // every host, as it does for registrations.
+      final effective = ref.read(terminalNotificationsNotifierProvider)
+          ? prefs
+          : prefs.withKind(
+              HostNotificationKind.shellNotifications,
+              enabled: false,
+            );
+      if (_shouldSuppress(controller, target) ||
+          _isClosedTarget(target, arrivedDuringAwait) ||
+          !pushKindAllowedByHost(
+            target.kind,
+            effective,
+            alertCategories: target.alertCategories,
+          )) {
+        return;
+      }
+    } finally {
+      _inFlightForeground.remove(arrivedDuringAwait);
     }
     final navigatorContext = ref
         .read(routerProvider)

@@ -59,11 +59,10 @@ vectors include a non-canonical ticket that every implementation must refuse.
 - **Collapse key.** Chosen by the host so repeated events for one window replace
   each other on the device: the first 32 hex characters of
   `HMAC-SHA256(hostSalt, deviceId + "\n" + session + "\n" + window + "\n" + group)`,
-  where `group` is `attention` for `permission` and `input` and `update` for
-  every other kind (since 0.1.237), so a routine event never replaces a request
-  still waiting on the user, and `hostSalt` is 32 random bytes kept in the
-  host's registration file. Accepted
-  pattern: `^[A-Za-z0-9_-]{1,64}$`.
+  where `group` is `attention` for `permission` and `input`, `clear` for `clear`,
+  and `update` for every other kind (since 0.1.237), so a routine event never
+  replaces a request still waiting on the user, and `hostSalt` is 32 random bytes
+  kept in the host's registration file. Accepted pattern: `^[A-Za-z0-9_-]{1,64}$`.
 - **Session key.** Names a MonkeyMux session in the host's registration file
   without writing the name there: the first 32 hex characters of
   `HMAC-SHA256(hostSalt, "session\n" + session)`. The server that receives
@@ -165,6 +164,7 @@ clear-text one.
 | `finished` | A native `session/prompt` turn ended, or a terminal program's status went from `working` to `done` or `idle` | "Agent finished" / "An agent finished its turn." | normal |
 | `alert` | A bell, an OSC 9 text notification, an OSC 777 `notify`, or an OSC 99 notification (not a `p=?` query or `p=close`) in a window. Shell-integration OSC 777 marks such as `precmd` do not count | "Terminal alert" / "A terminal window wants your attention." | normal |
 | `test` | `push_test` from the app | "MonkeySSH" / "Push notifications are working." | high |
+| `clear` | A MonkeyMux window closed after at least one push was sent for it | Silent (removes delivered notifications for that window) | normal / background |
 
 All signals are generic. There are no per-agent detectors.
 
@@ -269,10 +269,10 @@ header before reading the body, would close it.
 
 ### Rate limits and cost
 
-- In-memory token buckets keyed by a hash of the ticket's FID (or token) and split three
-  ways: `permission` and `input`; `finished` and `alert`; and `test`. Each is
-  burst 5, refilled at 30 per hour. Routine events and test taps can never use
-  up the allowance approval requests need. A send that FCM could not take
+- In-memory token buckets keyed by a hash of the ticket's FID (or token) and split four
+  ways: `permission` and `input`; `finished` and `alert`; `test`; and `clear`. Each is
+  burst 5, refilled at 30 per hour. Routine events, test taps and window-close clears can
+  never use up the allowance approval requests need. A send that FCM could not take
   (5xx) refunds its token, so retries are free. Each function instance keeps
   its own buckets, so the real ceiling is that limit times the instance count.
 - `maxInstances` in the global options is the hard bound on cost and abuse.
@@ -280,6 +280,12 @@ header before reading the body, would close it.
   alerts; it does not stop spending, so `maxInstances` is the actual limit.
 
 ### FCM message
+
+A `clear` event always goes as a silent message with no `notification` block,
+so older app builds that do not recognize `clear` ignore it without showing an
+alert. Android tickets get a normal-priority data message; iOS tickets get a
+background push (`apns-push-type: background`, `apns-priority: 5`,
+`content-available: 1`).
 
 An Android ticket with `a` (see "Ticket") gets a data-only message. The app
 decrypts `p` and posts the notification itself (see "Notification text" under
@@ -555,11 +561,19 @@ second notification beside the status one. From 0.1.243:
 
 - One event per device, window and kind in any 30-second window. A push that
   never arrived (refused or failed) does not hold the next one back.
-- Three budgets per device, each at most 20 events an hour: urgent
-  (`permission`, `input`), routine (`finished`, `alert`) and `test`. They are
+- Four budgets per device, each at most 20 events an hour: urgent
+  (`permission`, `input`), routine (`finished`, `alert`), `test` and `clear`. They are
   kept by each MonkeyMux server, and every session has its own server, so a
   device attached to several sessions gets a budget per session. The
   function's per-token buckets bound the total across sessions and hosts.
+- When a window closes (`close_window` or process/bridge exit, since 0.1.282),
+  MonkeyMux drops any queued, held or deferred alerts for that window and sends
+  a `clear` push (carrying `bridgeId` when the closed window ran a native agent,
+  and the recorded close timestamp) for each `(device, hostRef)` that received a
+  push or was covered locally for that window. If an in-flight push lands after
+  its window closed, MonkeyMux sends a follow-up `clear` with that same close
+  timestamp. Closing the last window drains the `clear` push before the server
+  exits.
 - A 429 suspends that device's budget for `Retry-After` seconds (60 if absent,
   at most an hour); the other budget keeps sending.
 - A 5xx or network error is retried twice, after 1 and 3 seconds, then dropped;
@@ -797,6 +811,22 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   clears it too, except in a request slot, where it may stand in for the
   request's push it replaced; a later bar clears that once the request is
   resolved or the window is viewed.
+- **Closing a window:** when a MonkeyMux window closes, the phone removes
+  delivered notifications for that window (and its native bridge when known)
+  and dismisses any foreground snackbar for it:
+  - While the app is closed or backgrounded, a `clear` push wakes Android in
+    `handlePushBackgroundMessage` and iOS in
+    `AppDelegate.application(_:didReceiveRemoteNotification:fetchCompletionHandler:)`
+    (using `UIBackgroundModes: remote-notification` and the shared keychain
+    context, without starting a Dart isolate). Both compare decrypted push
+    timestamps (`item.ts <= clear.ts`) so a late `clear` never removes a newer
+    push from a recreated session reusing the same window id, and also remove
+    local notifications for that window or native bridge.
+  - While connected to MonkeyMux, `MonkeyMuxService` broadcasts closed windows
+    (on `killWindow`, `window_removed`, and any authoritative `window_list`
+    where previously open or stale window ids are absent), and
+    `PushNotificationBridge` sweeps matching delivered notifications and
+    foreground snackbars in builds with and without push.
 - **Opening it without tapping:** when the app is in the foreground and the
   page on screen reports a MonkeyMux window or a native chat
   (`pushPageFocusProvider`), `PushNotificationBridge` lists the delivered

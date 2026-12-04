@@ -41,7 +41,7 @@ PushNotificationText genericPushNotificationText(PushEventKind kind) =>
         title: 'Terminal alert',
         body: 'A terminal window wants your attention.',
       ),
-      PushEventKind.test => (
+      PushEventKind.test || PushEventKind.clear => (
         title: 'MonkeySSH',
         body: 'Push notifications are working.',
       ),
@@ -62,7 +62,9 @@ PushNotificationText pushNotificationText(
     PushEventKind.finished when agent != null => '$agent finished',
     _ => generic.title,
   };
-  if (event.kind == PushEventKind.test) return generic;
+  if (event.kind == PushEventKind.test || event.kind == PushEventKind.clear) {
+    return generic;
+  }
   final label = hostLabel?.trim() ?? '';
   final parts = <String>[];
   // A session is named after its host by default, so each part shows once.

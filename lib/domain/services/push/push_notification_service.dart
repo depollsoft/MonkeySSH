@@ -1762,6 +1762,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       acpSessionRef: event.acpSessionRef,
       connectionId: connectionId,
       alertCategories: event.alertCategories,
+      timestamp: event.timestamp,
     );
   }
 
@@ -1770,7 +1771,10 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   /// window alert from the session on screen, whose window bar already
   /// raised it.
   bool shouldSuppressInForeground(PushNavigationTarget target) {
-    if (target.kind == PushEventKind.test) return false;
+    if (target.kind == PushEventKind.test ||
+        target.kind == PushEventKind.clear) {
+      return false;
+    }
     final links = _links();
     for (final link in links) {
       if (link.hostId != target.hostId || !_isViewed(link, links)) continue;
