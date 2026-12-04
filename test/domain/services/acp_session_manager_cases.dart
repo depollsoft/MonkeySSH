@@ -3921,6 +3921,186 @@ void registerDomainServicesAcpSessionManagerTests() {
         },
       );
 
+      test('cancelQueuedPrompt removes one queued message without affecting '
+          'siblings or the active turn', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!..holdPrompts = true;
+
+        final first = manager.prompt(key, const [AcpTextContent('first')]);
+        await _pump();
+        String? secondId;
+        final second = manager.prompt(key, const [
+          AcpTextContent('cancel me'),
+        ], onQueued: (id) => secondId = id);
+        final secondCancelled = expectLater(
+          second,
+          throwsA(isA<AcpQueuedPromptCancelledException>()),
+        );
+        final third = manager.prompt(key, const [AcpTextContent('third')]);
+        await _pump();
+
+        expect(secondId, isNotNull);
+        expect(manager.cancelQueuedPrompt(key, secondId!), isTrue);
+        // Cancelling twice or cancelling an unknown ID is a no-op.
+        expect(manager.cancelQueuedPrompt(key, secondId!), isFalse);
+        expect(manager.cancelQueuedPrompt(key, 'unknown-id'), isFalse);
+        await secondCancelled;
+
+        final queuedTexts = manager.state
+            .byKeyValue(key.value)!
+            .timeline
+            .queuedPrompts
+            .map((entry) => (entry.content.single as AcpTextContent).text)
+            .toList();
+        expect(queuedTexts, ['third']);
+
+        server.completeNextPrompt();
+        await first;
+        await _pump();
+        expect(server.promptInputs, [
+          [const AcpTextContent('first').toJson()],
+          [const AcpTextContent('third').toJson()],
+        ]);
+
+        server.completeNextPrompt();
+        await third;
+      });
+
+      test(
+        'editing a queued prompt holds its dispatch and replaces it in-place',
+        () async {
+          final key = await startCopilot();
+          final server = connector.servers[key.bridgeId]!..holdPrompts = true;
+
+          final first = manager.prompt(key, const [AcpTextContent('active')]);
+          await _pump();
+          String? secondId;
+          final second = manager.prompt(key, const [
+            AcpTextContent('old second'),
+          ], onQueued: (id) => secondId = id);
+          String? thirdId;
+          final third = manager.prompt(key, const [
+            AcpTextContent('third'),
+          ], onQueued: (id) => thirdId = id);
+          await _pump();
+
+          final editingContent = manager.beginEditingQueuedPrompt(
+            key,
+            secondId!,
+          );
+          expect(editingContent, isNotNull);
+          expect((editingContent!.single as AcpTextContent).text, 'old second');
+          expect(
+            manager.state.byKeyValue(key.value)!.editingQueuedMessageId,
+            secondId,
+          );
+
+          // The active turn finishes while the user is still editing second.
+          // Neither second nor third may dispatch until editing finishes.
+          server.completeNextPrompt();
+          await first;
+          await _pump();
+          expect(server.promptInputs, hasLength(1));
+          expect(
+            manager.state
+                .byKeyValue(key.value)!
+                .timeline
+                .queuedPrompts
+                .map((entry) => entry.messageId),
+            [secondId, thirdId],
+          );
+
+          // Replacing updates the queued entry in-place and immediately
+          // dispatches the updated prompt now that the session is idle.
+          expect(
+            manager.replaceQueuedPrompt(key, secondId!, const [
+              AcpTextContent('new second'),
+            ]),
+            isTrue,
+          );
+          expect(
+            manager.state.byKeyValue(key.value)!.editingQueuedMessageId,
+            isNull,
+          );
+          await _pump();
+          expect(server.promptInputs, [
+            [const AcpTextContent('active').toJson()],
+            [const AcpTextContent('new second').toJson()],
+          ]);
+
+          server.completeNextPrompt();
+          await second;
+          await _pump();
+          expect(server.promptInputs, [
+            [const AcpTextContent('active').toJson()],
+            [const AcpTextContent('new second').toJson()],
+            [const AcpTextContent('third').toJson()],
+          ]);
+
+          server.completeNextPrompt();
+          await third;
+        },
+      );
+
+      test(
+        'endEditingQueuedPrompt resumes dispatch and steering refuses edited '
+        'or steering prompts',
+        () async {
+          final server = _FakeAcpServer(supportsSteering: true)
+            ..holdPrompts = true;
+          final local = buildManagerWith(
+            _FakeConnector(serverFactory: (_, _) => server),
+          );
+          final started = await local.startNewSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.codex,
+            cwd: '/workspace/app',
+          );
+          final key = (started as AcpSessionLaunchStarted).key;
+
+          final first = local.prompt(key, const [AcpTextContent('active')]);
+          await _pump();
+          String? waitingId;
+          final waiting = local.prompt(key, const [
+            AcpTextContent('follow up'),
+          ], onQueued: (id) => waitingId = id);
+          await _pump();
+
+          // While editing, steer is declined / ignored.
+          expect(local.beginEditingQueuedPrompt(key, waitingId!), isNotNull);
+          expect(await local.steerQueuedPrompt(key, waitingId!), isNull);
+          expect(server.steeringRequests, isEmpty);
+
+          // Ending edit allows steering again, and while steering is in flight,
+          // edit and cancel are both refused.
+          local.endEditingQueuedPrompt(key, waitingId!);
+          expect(
+            local.state.byKeyValue(key.value)!.editingQueuedMessageId,
+            isNull,
+          );
+          final steer = local.steerQueuedPrompt(key, waitingId!);
+          await _pump();
+          expect(local.beginEditingQueuedPrompt(key, waitingId!), isNull);
+          expect(local.cancelQueuedPrompt(key, waitingId!), isFalse);
+
+          server.steeringGate.complete('promptRequired');
+          expect(await steer, AcpSteeringOutcome.declined);
+
+          // Now hold edit again, finish active turn, then end edit to resume.
+          expect(local.beginEditingQueuedPrompt(key, waitingId!), isNotNull);
+          server.completeNextPrompt();
+          await first;
+          await _pump();
+          expect(server.promptInputs, hasLength(1));
+
+          local.endEditingQueuedPrompt(key, waitingId!);
+          await _pump();
+          expect(server.promptInputs, hasLength(2));
+          server.completeNextPrompt();
+          await waiting;
+        },
+      );
+
       test(
         'a queued prompt starts its own reply after the previous turn tail',
         () async {

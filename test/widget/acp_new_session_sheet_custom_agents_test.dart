@@ -116,8 +116,9 @@ class _PromptingManager extends _ResumingManager {
   @override
   Future<AcpPromptResult> prompt(
     AcpSessionKey key,
-    List<AcpContentBlock> content,
-  ) async {
+    List<AcpContentBlock> content, {
+    void Function(String localMessageId)? onQueued,
+  }) async {
     prompts.add(content);
     return const AcpPromptResult(stopReason: AcpStopReason.endTurn);
   }

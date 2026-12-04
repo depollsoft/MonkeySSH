@@ -1319,6 +1319,27 @@ class AcpTimelineBuilder {
     return snapshot();
   }
 
+  /// Replaces the content of a queued local prompt in-place, preserving its
+  /// queue order. Returns `null` when [messageId] is no longer queued.
+  AcpTimeline? replaceQueuedUserPrompt(
+    String messageId,
+    List<AcpContentBlock> content,
+  ) {
+    final existing = _queuedPrompts[messageId];
+    if (existing == null) return null;
+    _queuedPrompts[messageId] = _boundedMessageEntry(
+      AcpMessageEntry(
+        role: existing.role,
+        order: existing.order,
+        messageId: messageId,
+        queued: true,
+        startedAt: existing.startedAt,
+        content: content,
+      ),
+    );
+    return snapshot();
+  }
+
   /// Removes the optimistic prompt identified by [messageId] after submission
   /// fails, preserving any unrelated streamed entries.
   AcpTimeline removeLocalUserPrompt(String messageId) {

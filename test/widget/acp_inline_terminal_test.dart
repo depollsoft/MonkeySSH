@@ -51,8 +51,9 @@ class _RecordingManager extends AcpSessionManager {
   @override
   Future<AcpPromptResult> prompt(
     AcpSessionKey key,
-    List<AcpContentBlock> content,
-  ) async {
+    List<AcpContentBlock> content, {
+    void Function(String localMessageId)? onQueued,
+  }) async {
     promptCount++;
     return const AcpPromptResult(stopReason: AcpStopReason.endTurn);
   }

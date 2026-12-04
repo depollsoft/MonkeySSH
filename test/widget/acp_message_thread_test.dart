@@ -26,6 +26,7 @@ import 'package:monkeyssh/presentation/widgets/viewport_end_anchored_scroll_phys
 
 import '../helpers/tap_selectable_text.dart';
 import '../helpers/test_png.dart';
+import '../helpers/tooltip_finder.dart';
 
 // A tiny valid 1x1 PNG.
 final _pngBytes = Uint8List.fromList([
@@ -2701,6 +2702,7 @@ void main() {
       required double width,
       double textScale = 1,
       String? steering,
+      bool withEditCancel = false,
     }) => MediaQuery(
       data: MediaQueryData(
         size: Size(width, 800),
@@ -2721,6 +2723,8 @@ void main() {
                 onSteerQueuedPrompt: (_) {},
                 canSteerQueuedPrompt: steering == null,
                 steeringMessageId: steering,
+                onEditQueuedPrompt: withEditCancel ? (_) {} : null,
+                onCancelQueuedPrompt: withEditCancel ? (_) {} : null,
               ),
             ),
           ),
@@ -2737,10 +2741,16 @@ void main() {
       WidgetTester tester, {
       required double width,
       double textScale = 1,
+      bool withEditCancel = false,
     }) async {
       final queued = tester.getRect(prompt);
       await tester.pumpWidget(
-        thread(width: width, textScale: textScale, steering: 'local'),
+        thread(
+          width: width,
+          textScale: textScale,
+          steering: 'local',
+          withEditCancel: withEditCancel,
+        ),
       );
       expect(find.text('steering…').hitTestable(), findsOneWidget);
       expect(find.text('Steer now').hitTestable(), findsNothing);
@@ -2762,6 +2772,23 @@ void main() {
       expect(wrapped(tester), isTrue);
       await expectSteadyWhenSteering(tester, width: 220, textScale: 2);
     });
+
+    testWidgets(
+      'when wrapped at a narrow width and large text with Edit and Cancel',
+      (tester) async {
+        await tester.pumpWidget(
+          thread(width: 220, textScale: 2, withEditCancel: true),
+        );
+        expect(tester.takeException(), isNull);
+        expect(wrapped(tester), isTrue);
+        await expectSteadyWhenSteering(
+          tester,
+          width: 220,
+          textScale: 2,
+          withEditCancel: true,
+        );
+      },
+    );
 
     testWidgets('when the queued header only just fits on one row', (
       tester,
@@ -2811,6 +2838,98 @@ void main() {
       findsOneWidget,
     );
     expect(tester.getRect(other).height, before.height);
+  });
+
+  testWidgets('queued message offers Edit and Cancel actions even without '
+      'steering', (tester) async {
+    String? edited;
+    String? cancelled;
+    final entries = [
+      AcpUserPromptEntry(
+        id: 'msg-1',
+        localMessageId: 'local-1',
+        queued: true,
+        parts: const [AcpTextPart('follow up')],
+      ),
+    ];
+    await tester.pumpWidget(
+      wrap(
+        AcpMessageThread(
+          entries: entries,
+          onEditQueuedPrompt: (id) => edited = id,
+          onCancelQueuedPrompt: (id) => cancelled = id,
+        ),
+      ),
+    );
+
+    expect(find.text('queued'), findsOneWidget);
+    expect(find.text('Steer now'), findsNothing);
+    final editButton = findTooltip('Edit queued message');
+    final cancelButton = findTooltip('Cancel queued message');
+    expect(editButton, findsOneWidget);
+    expect(cancelButton, findsOneWidget);
+
+    await tester.tap(editButton);
+    expect(edited, 'local-1');
+    await tester.tap(cancelButton);
+    expect(cancelled, 'local-1');
+  });
+
+  testWidgets('queued message highlights editing state and hides all actions '
+      'while steering without jumping height', (tester) async {
+    final entries = [
+      AcpUserPromptEntry(
+        id: 'msg-1',
+        localMessageId: 'local-1',
+        queued: true,
+        parts: const [AcpTextPart('follow up')],
+      ),
+    ];
+    Widget buildThread({String? editing, String? steering}) => wrap(
+      AcpMessageThread(
+        entries: entries,
+        onSteerQueuedPrompt: (_) {},
+        canSteerQueuedPrompt: steering == null,
+        steeringMessageId: steering,
+        onEditQueuedPrompt: (_) {},
+        onCancelQueuedPrompt: (_) {},
+        editingQueuedMessageId: editing,
+      ),
+    );
+
+    await tester.pumpWidget(buildThread());
+    final initialHeight = tester.getRect(find.byType(AcpUserPromptView)).height;
+
+    await tester.pumpWidget(buildThread(editing: 'local-1'));
+    expect(find.text('editing'), findsOneWidget);
+    final steerButton = tester.widget<TextButton>(
+      find.widgetWithText(TextButton, 'Steer now'),
+    );
+    expect(steerButton.onPressed, isNull);
+    final editIcon = tester.widget<IconButton>(
+      find.byKey(const ValueKey('acp-queued-edit')),
+    );
+    expect(editIcon.onPressed, isNull);
+    final cancelIcon = tester.widget<IconButton>(
+      find.byKey(const ValueKey('acp-queued-cancel')),
+    );
+    expect(cancelIcon.onPressed, isNotNull);
+
+    await tester.pumpWidget(buildThread(steering: 'local-1'));
+    expect(find.text('steering…').hitTestable(), findsOneWidget);
+    expect(find.text('Steer now').hitTestable(), findsNothing);
+    expect(
+      find.byKey(const ValueKey('acp-queued-edit')).hitTestable(),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey('acp-queued-cancel')).hitTestable(),
+      findsNothing,
+    );
+    expect(
+      tester.getRect(find.byType(AcpUserPromptView)).height,
+      moreOrLessEquals(initialHeight, epsilon: 1),
+    );
   });
 
   testWidgets('dispatches each entry type', (tester) async {

@@ -11,6 +11,7 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/acp_writer_lease.dart';
+import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_attachment_service.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -93,11 +94,12 @@ class _StoppingAcpSessionManager extends RecordingAcpSessionManager {
   @override
   Future<AcpPromptResult> prompt(
     AcpSessionKey key,
-    List<AcpContentBlock> content,
-  ) async {
+    List<AcpContentBlock> content, {
+    void Function(String localMessageId)? onQueued,
+  }) async {
     final reason = stopReasons[_calls.clamp(0, stopReasons.length - 1)];
     _calls++;
-    await super.prompt(key, content);
+    await super.prompt(key, content, onQueued: onQueued);
     return AcpPromptResult(stopReason: reason);
   }
 }
@@ -109,8 +111,9 @@ class _HeldPromptsAcpSessionManager extends RecordingAcpSessionManager {
   @override
   Future<AcpPromptResult> prompt(
     AcpSessionKey key,
-    List<AcpContentBlock> content,
-  ) {
+    List<AcpContentBlock> content, {
+    void Function(String localMessageId)? onQueued,
+  }) {
     prompts.add(List<AcpContentBlock>.of(content));
     final turn = Completer<AcpPromptResult>();
     turns.add(turn);
@@ -1657,6 +1660,425 @@ void registerPresentationControllersAcpComposerControllerTests() {
           'lost one',
           'stopped one',
         ]);
+      });
+    });
+
+    group('queued prompt cancel and in-place edit', () {
+      test('cancelling a queued prompt removes it quietly without error or '
+          'restoring text', () async {
+        final manager = QueuedAcpSessionManager();
+        final controller = _controller(
+          manager,
+          session: _session(promptStatus: AcpPromptStatus.streaming),
+        )..setText('queued follow up');
+        addTearDown(controller.dispose);
+
+        expect(await controller.send(), isTrue);
+        final queuedId = manager.queued.keys.single;
+        controller.setText('typing next draft');
+
+        expect(controller.cancelQueuedPrompt(queuedId), isTrue);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(manager.queued, isEmpty);
+        expect(controller.text, 'typing next draft');
+        expect(controller.error, isNull);
+        expect(controller.turnRecovery, isNull);
+      });
+
+      test('editing a queued prompt replaces it in-place, stashes and restores '
+          'the unsent draft, and updates turn recovery', () async {
+        final manager = QueuedAcpSessionManager();
+        final controller = _controller(
+          manager,
+          session: _session(
+            promptStatus: AcpPromptStatus.streaming,
+            embeddedContext: true,
+          ),
+        );
+        addTearDown(controller.dispose);
+
+        final att = AcpAttachmentCandidate.memory(
+          name: 'spec.txt',
+          bytes: Uint8List.fromList('hello'.codeUnits),
+          mimeType: 'text/plain',
+        );
+        controller
+          ..setText('original queued')
+          ..addAttachment(att);
+        expect(await controller.send(), isTrue);
+        final queuedId = manager.queued.keys.single;
+        expect(manager.promptCount, 1);
+
+        // User starts typing another unsent draft before deciding to edit.
+        controller.setText('unrelated draft');
+        expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
+        expect(controller.isEditingQueuedPrompt, isTrue);
+        expect(controller.editingQueuedMessageId, queuedId);
+        expect(manager.editingId, queuedId);
+        expect(controller.text, 'original queued');
+        expect(controller.attachments.map((a) => a.name), ['spec.txt']);
+        // draftSnapshot still exposes the stashed unsent draft.
+        expect(controller.draftSnapshot.text, 'unrelated draft');
+
+        // Edit the queued text and save; it replaces the old queued message
+        // instead of calling prompt() again.
+        controller.setText('edited queued');
+        expect(await controller.send(), isTrue);
+        expect(manager.promptCount, 1);
+        expect(manager.replacements, hasLength(1));
+        expect(manager.replacements.single.id, queuedId);
+        expect(
+          manager.replacements.single.content
+              .whereType<AcpTextContent>()
+              .single
+              .text,
+          'edited queued',
+        );
+        expect(controller.isEditingQueuedPrompt, isFalse);
+        expect(manager.editingId, isNull);
+        // The stashed draft is restored cleanly.
+        expect(controller.text, 'unrelated draft');
+        expect(controller.attachments, isEmpty);
+
+        // If the replaced prompt later ends as cancelled mid-turn, recovery
+        // offers the edited text, not the stale original.
+        manager.queued[queuedId]!.completer.complete(
+          const AcpPromptResult(stopReason: AcpStopReason.cancelled),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.turnRecovery?.drafts.single.text, 'edited queued');
+      });
+
+      test('cancelling edit restores the stashed draft and releases the edit '
+          'hold', () async {
+        final manager = QueuedAcpSessionManager();
+        final controller = _controller(
+          manager,
+          session: _session(promptStatus: AcpPromptStatus.streaming),
+        )..setText('queued one');
+        addTearDown(controller.dispose);
+        expect(await controller.send(), isTrue);
+        final queuedId = manager.queued.keys.single;
+
+        controller.setText('my draft');
+        expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
+        controller
+          ..setText('discarded edit')
+          ..cancelEditingQueuedPrompt();
+
+        expect(controller.isEditingQueuedPrompt, isFalse);
+        expect(manager.editingId, isNull);
+        expect(manager.endedEditingIds, [queuedId]);
+        expect(manager.replacements, isEmpty);
+        expect(controller.text, 'my draft');
+      });
+
+      test('cancelling the queued prompt being edited exits edit mode and '
+          'restores the stashed draft', () async {
+        final manager = QueuedAcpSessionManager();
+        final controller = _controller(
+          manager,
+          session: _session(promptStatus: AcpPromptStatus.streaming),
+        )..setText('queued one');
+        addTearDown(controller.dispose);
+        expect(await controller.send(), isTrue);
+        final queuedId = manager.queued.keys.single;
+
+        controller.setText('my draft');
+        expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
+        expect(controller.cancelQueuedPrompt(queuedId), isTrue);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(controller.isEditingQueuedPrompt, isFalse);
+        expect(controller.text, 'my draft');
+        expect(controller.error, isNull);
+      });
+
+      test('disposing while editing releases the edit hold', () async {
+        final manager = QueuedAcpSessionManager();
+        final controller = _controller(
+          manager,
+          session: _session(promptStatus: AcpPromptStatus.streaming),
+        )..setText('queued one');
+        expect(await controller.send(), isTrue);
+        final queuedId = manager.queued.keys.single;
+
+        expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
+        controller.dispose();
+        expect(manager.editingId, isNull);
+        expect(manager.endedEditingIds, [queuedId]);
+      });
+
+      test('editing a queued prompt not sent by this composer preserves '
+          'non-text blocks', () async {
+        final manager = QueuedAcpSessionManager();
+        const image = AcpImageContent(data: 'AQ==', mimeType: 'image/png');
+        const externalId = 'local-user-external';
+        manager.queued[externalId] = (
+          content: const [AcpTextContent('from elsewhere'), image],
+          completer: Completer<AcpPromptResult>(),
+        );
+        final controller = _controller(
+          manager,
+          session: _session(promptStatus: AcpPromptStatus.streaming),
+        );
+        addTearDown(controller.dispose);
+
+        expect(controller.beginEditingQueuedPrompt(externalId), isTrue);
+        expect(controller.text, 'from elsewhere');
+        controller.setText('updated text');
+        expect(await controller.send(), isTrue);
+
+        expect(manager.replacements, hasLength(1));
+        expect(manager.replacements.single.content, hasLength(2));
+        expect(
+          (manager.replacements.single.content[0] as AcpTextContent).text,
+          'updated text',
+        );
+        expect(manager.replacements.single.content[1], same(image));
+      });
+
+      test('leading ! does not trigger shell mode while editing a queued '
+          'prompt', () async {
+        final manager = QueuedAcpSessionManager();
+        var shellRan = false;
+        final controller = AcpComposerController(
+          manager: manager,
+          sessionKey: _key(),
+          initialSession: _session(promptStatus: AcpPromptStatus.streaming),
+          onShellCommand: (_) {
+            shellRan = true;
+            return true;
+          },
+        )..setText('queued one');
+        addTearDown(controller.dispose);
+        expect(await controller.send(), isTrue);
+        final queuedId = manager.queued.keys.single;
+
+        expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
+        controller.setText('!not a shell command');
+        expect(controller.isShellCommandMode, isFalse);
+        expect(await controller.send(), isTrue);
+        expect(shellRan, isFalse);
+        expect(
+          (manager.replacements.single.content.single as AcpTextContent).text,
+          '!not a shell command',
+        );
+      });
+
+      test('client slash commands are excluded from the picker and blocked '
+          'while editing a queued prompt', () async {
+        final manager = QueuedAcpSessionManager();
+        var clientRan = false;
+        const resume = AcpAvailableCommand(
+          name: 'resume',
+          description: 'Resume session',
+        );
+        const review = AcpAvailableCommand(
+          name: 'review',
+          description: 'Review diff',
+        );
+        final controller =
+            _controller(
+                manager,
+                session: _session(
+                  promptStatus: AcpPromptStatus.streaming,
+                  commands: const [review],
+                ),
+              )
+              ..setClientCommands(const [resume], (_) => clientRan = true)
+              ..setText('queued one');
+        addTearDown(controller.dispose);
+        expect(await controller.send(), isTrue);
+        final queuedId = manager.queued.keys.single;
+
+        expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
+        controller.setText('/re');
+        expect(controller.slashCommands.map((c) => c.name), ['review']);
+
+        // Direct selection of a client command is also blocked in edit mode.
+        controller.selectSlashCommand(resume);
+        expect(clientRan, isFalse);
+        expect(controller.text, '/re');
+        expect(controller.isEditingQueuedPrompt, isTrue);
+
+        // Agent slash commands still insert normally.
+        controller.selectSlashCommand(review);
+        expect(controller.text, '/review ');
+        expect(controller.isEditingQueuedPrompt, isTrue);
+      });
+
+      test('an unrelated refused prompt restores into the stashed draft '
+          'without polluting the queued edit buffer', () async {
+        final manager = QueuedAcpSessionManager();
+        final controller = _controller(
+          manager,
+          session: _session(
+            promptStatus: AcpPromptStatus.streaming,
+            embeddedContext: true,
+          ),
+        );
+        addTearDown(controller.dispose);
+
+        final fileA = AcpAttachmentCandidate.memory(
+          name: 'a.txt',
+          bytes: Uint8List.fromList('alpha'.codeUnits),
+          mimeType: 'text/plain',
+        );
+        controller
+          ..setText('active A')
+          ..addAttachment(fileA);
+        expect(await controller.send(), isTrue);
+        final idA = manager.queued.keys.first;
+
+        controller.setText('queued B');
+        expect(await controller.send(), isTrue);
+        final idB = manager.queued.keys.last;
+
+        // User starts typing an unrelated draft, then edits queued B.
+        controller.setText('typed later');
+        expect(controller.beginEditingQueuedPrompt(idB), isTrue);
+        controller.setText('queued B edited');
+
+        // Active prompt A is refused while user is editing B.
+        manager.queued
+            .remove(idA)!
+            .completer
+            .completeError(const AcpPromptNotSentException());
+        await Future<void>.delayed(Duration.zero);
+
+        // B's edit buffer stays untouched; A is restored into the stashed
+        // draft ahead of the typed draft.
+        expect(controller.text, 'queued B edited');
+        expect(controller.attachments, isEmpty);
+        expect(controller.draftSnapshot.text, 'active A\n\ntyped later');
+        expect(
+          controller.draftSnapshot.attachments.map((a) => a.candidate.name),
+          ['a.txt'],
+        );
+
+        // Saving B replaces B cleanly and surfaces A + typed draft + retry.
+        expect(await controller.send(), isTrue);
+        expect(
+          (manager.replacements.single.content.single as AcpTextContent).text,
+          'queued B edited',
+        );
+        expect(controller.text, 'active A\n\ntyped later');
+        expect(controller.attachments.map((a) => a.name), ['a.txt']);
+        expect(controller.error?.kind, AcpComposerErrorKind.send);
+        expect(controller.canRetryFailedPrompt, isTrue);
+
+        // Re-editing B and cancelling still preserves A + typed draft.
+        expect(controller.beginEditingQueuedPrompt(idB), isTrue);
+        controller.cancelEditingQueuedPrompt();
+        expect(controller.text, 'active A\n\ntyped later');
+        expect(controller.attachments.map((a) => a.name), ['a.txt']);
+      });
+
+      test('writer takeover while Save edit prepares attachments retains the '
+          'recovered edits and stashed draft', () async {
+        final manager = QueuedAcpSessionManager();
+        final uploadGate = Completer<void>();
+        final controller = _controller(
+          manager,
+          session: _session(promptStatus: AcpPromptStatus.streaming),
+          uploaderBuilder: () => _GatedUploader(gate: uploadGate),
+        )..setText('queued B');
+        addTearDown(controller.dispose);
+        expect(await controller.send(), isTrue);
+        final idB = manager.queued.keys.single;
+
+        controller.setText('stashed draft');
+        expect(controller.beginEditingQueuedPrompt(idB), isTrue);
+        final file = AcpAttachmentCandidate.memory(
+          name: 'report.bin',
+          bytes: Uint8List.fromList([1, 2, 3, 4]),
+          mimeType: 'application/octet-stream',
+        );
+        controller
+          ..setText('edited B')
+          ..addAttachment(file)
+          ..enableRemoteUploadFallback();
+
+        final saveFuture = controller.send();
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          controller.attachments.single.status,
+          AcpComposerAttachmentStatus.uploading,
+        );
+        expect(controller.attachments.single.progress, 0.5);
+
+        // Another device takes the chat while Save edit awaits upload.
+        manager.queued
+            .remove(idB)!
+            .completer
+            .completeError(
+              const AcpInputHeldElsewhereException(
+                delivery: AcpInputDelivery.notSent,
+              ),
+            );
+        await Future<void>.delayed(Duration.zero);
+
+        expect(controller.isEditingQueuedPrompt, isFalse);
+        expect(controller.text, 'edited B\n\nstashed draft');
+        expect(controller.attachments.map((a) => a.name), ['report.bin']);
+        expect(
+          controller.attachments.single.status,
+          AcpComposerAttachmentStatus.ready,
+        );
+        expect(controller.attachments.single.progress, isNull);
+        expect(controller.error?.message, contains('Another device'));
+
+        // Preparation now finishes; it must NOT clear the recovered draft or
+        // leave stale upload progress behind.
+        uploadGate.complete();
+        expect(await saveFuture, isFalse);
+        expect(controller.text, 'edited B\n\nstashed draft');
+        expect(controller.attachments.map((a) => a.name), ['report.bin']);
+        expect(
+          controller.attachments.single.status,
+          AcpComposerAttachmentStatus.ready,
+        );
+        expect(controller.attachments.single.progress, isNull);
+        expect(controller.error?.message, contains('Another device'));
+      });
+
+      test('writer takeover preserves edits for an untracked queued prompt '
+          'from a reopened chat', () async {
+        final manager = QueuedAcpSessionManager();
+        const externalId = 'monkeyssh-user-reopened';
+        manager.queued[externalId] = (
+          content: const [AcpTextContent('from previous composer')],
+          completer: Completer<AcpPromptResult>(),
+        );
+        final controller = _controller(
+          manager,
+          session: _session(promptStatus: AcpPromptStatus.streaming),
+        )..setText('stashed draft');
+        addTearDown(controller.dispose);
+
+        expect(controller.beginEditingQueuedPrompt(externalId), isTrue);
+        controller.setText('edited after reopen');
+
+        // Another device takes input, removing the queued prompt from the
+        // session timeline.
+        manager.queued.remove(externalId);
+        controller.updateSession(
+          _session(status: AcpConnectionStatus.detached).copyWith(
+            attached: false,
+            transportState: const MonkeyMuxAcpTransportState(
+              bridgeId: 'bridge',
+              status: MonkeyMuxAcpTransportStatus.heldElsewhere,
+              lastDeliveredSequence: 0,
+            ),
+          ),
+        );
+
+        expect(controller.isEditingQueuedPrompt, isFalse);
+        expect(controller.text, 'edited after reopen\n\nstashed draft');
+        expect(controller.error?.message, contains('Another device'));
+        expect(controller.canRetryFailedPrompt, isFalse);
       });
     });
   });

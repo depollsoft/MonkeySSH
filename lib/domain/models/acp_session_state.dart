@@ -387,6 +387,7 @@ final class AcpSessionState {
     this.backgroundWork = AcpBackgroundWork.none,
     this.lastStopReason,
     this.steeringMessageId,
+    this.editingQueuedMessageId,
     this.promptStatus = AcpPromptStatus.idle,
     List<AcpPendingPermission> pendingPermissions =
         const <AcpPendingPermission>[],
@@ -513,6 +514,9 @@ final class AcpSessionState {
 
   /// Local prompt awaiting a steering acknowledgement, if any.
   final String? steeringMessageId;
+
+  /// Local queued prompt currently open for editing in the composer, if any.
+  final String? editingQueuedMessageId;
 
   /// Whether a queued message can be offered to this turn.
   bool get canSteerQueuedPrompt =>
@@ -663,6 +667,8 @@ final class AcpSessionState {
     AcpPromptStatus? promptStatus,
     String? steeringMessageId,
     bool clearSteeringMessageId = false,
+    String? editingQueuedMessageId,
+    bool clearEditingQueuedMessageId = false,
     List<AcpPendingPermission>? pendingPermissions,
     List<AcpPendingWrite>? pendingWrites,
     List<AcpSessionElicitation>? pendingElicitations,
@@ -710,6 +716,9 @@ final class AcpSessionState {
     steeringMessageId: clearSteeringMessageId
         ? null
         : steeringMessageId ?? this.steeringMessageId,
+    editingQueuedMessageId: clearEditingQueuedMessageId
+        ? null
+        : editingQueuedMessageId ?? this.editingQueuedMessageId,
     pendingPermissions: pendingPermissions ?? this.pendingPermissions,
     pendingWrites: pendingWrites ?? this.pendingWrites,
     pendingElicitations: pendingElicitations ?? this.pendingElicitations,
@@ -754,6 +763,7 @@ final class AcpSessionState {
           lastStopReason == other.lastStopReason &&
           promptStatus == other.promptStatus &&
           steeringMessageId == other.steeringMessageId &&
+          editingQueuedMessageId == other.editingQueuedMessageId &&
           transportState == other.transportState &&
           error == other.error &&
           warning == other.warning &&
@@ -809,7 +819,7 @@ final class AcpSessionState {
     initialization,
     pendingAuthentication,
     autoApprovePermissions,
-    Object.hash(promptStatus, steeringMessageId),
+    Object.hash(promptStatus, steeringMessageId, editingQueuedMessageId),
     usage,
     lastStopReason,
     transportState,

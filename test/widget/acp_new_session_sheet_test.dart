@@ -104,8 +104,9 @@ class _PromptRecordingManager extends FakeAcpSessionManager {
   @override
   Future<AcpPromptResult> prompt(
     AcpSessionKey key,
-    List<AcpContentBlock> content,
-  ) {
+    List<AcpContentBlock> content, {
+    void Function(String localMessageId)? onQueued,
+  }) {
     if (promptThrows) throw StateError('Session is not tracked.');
     prompts.add(content);
     return Future.value(
