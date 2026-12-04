@@ -1271,8 +1271,8 @@ func (s *muxServer) deliverPushWindowClosed(closed pushClosedWindow) {
 	}
 	chat := pushNativeChat{BridgeID: closed.bridgeID}
 	type clearTarget struct {
-		device         pushDeviceRecord
-		distinctAlias  bool
+		device        pushDeviceRecord
+		distinctAlias bool
 	}
 	admitted := make([]clearTarget, 0, len(pushedRefs))
 	notifier.mu.Lock()
