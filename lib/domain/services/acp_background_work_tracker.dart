@@ -325,14 +325,19 @@ class AcpBackgroundWorkTracker {
       final now = _clock();
       final startedAt = existingWatch?.startedAt ?? now;
       final DateTime? expiresAt;
-      if (watch.scheduledFor != null) {
+      if (watch.persistent &&
+          (watch.hasExplicitPersistence || !snapshotBackedWatch)) {
+        expiresAt = null;
+      } else if (snapshotBackedWatch &&
+          existingWatch.expiresAt == null &&
+          !watch.hasExplicitPersistence) {
+        expiresAt = null;
+      } else if (watch.scheduledFor != null) {
         expiresAt = watch.scheduledFor;
       } else if (watch.timeout != null) {
         expiresAt = startedAt.add(watch.timeout!);
       } else if (snapshotBackedWatch && !watch.hasExplicitPersistence) {
         expiresAt = existingWatch.expiresAt;
-      } else if (watch.persistent) {
-        expiresAt = null;
       } else {
         expiresAt =
             existingWatch?.expiresAt ?? startedAt.add(defaultWatchTimeout);

@@ -541,6 +541,44 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
         scopeFor: (id) => id == 'root' ? null : id,
       );
       expect(projected.watches.containsKey('mon_live'), isFalse);
+
+      // Persistent monitor with timeout_ms stays persistent both locally and
+      // when a sparse update after a snapshot carries timeoutMs.
+      harness.tracker.replaceSnapshot(snapshot);
+      harness.tracker.observe(
+        scope: 'root',
+        sessionId: 'root',
+        update: AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'mon_live',
+          'name': 'Monitor',
+          '_meta': {
+            'claudeCode': {
+              'toolResponse': {'timeoutMs': 120000},
+            },
+          },
+          'status': 'completed',
+        }),
+        promptOpen: true,
+      );
+      harness.tracker.observe(
+        scope: 'root',
+        sessionId: 'root',
+        update: AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'mon_persist_local',
+          'name': 'Monitor',
+          'rawInput': {'persistent': true, 'timeout_ms': 120000},
+          'status': 'completed',
+        }),
+        promptOpen: true,
+      );
+      projected = harness.tracker.project(
+        ownsSession: (id) => id == 'root',
+        scopeFor: (id) => id == 'root' ? null : id,
+      );
+      expect(projected.watches['mon_live']?.expiresAt, isNull);
+      expect(projected.watches['mon_persist_local']?.expiresAt, isNull);
     });
   });
 }
