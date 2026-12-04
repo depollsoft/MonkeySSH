@@ -157,7 +157,8 @@ class SecurityPrivacySettingsBody extends ConsumerWidget {
                 value: state.isEnabled && state.canAuthenticateWithBiometrics,
                 onChanged:
                     state.canAuthenticateWithBiometrics && isAuthConfigured
-                    ? (value) => unawaited(_toggleBiometric(ref, value))
+                    ? (value) =>
+                          unawaited(_toggleBiometric(context, ref, value))
                     : null,
               ),
             ),
@@ -251,9 +252,15 @@ class SecurityPrivacySettingsBody extends ConsumerWidget {
     );
   }
 
-  Future<void> _toggleBiometric(WidgetRef ref, bool value) async {
-    await ref.read(authServiceProvider).setBiometricEnabled(enabled: value);
-    ref.invalidate(_biometricSettingsStateProvider);
+  Future<void> _toggleBiometric(
+    BuildContext context,
+    WidgetRef ref,
+    bool value,
+  ) async {
+    final container = ProviderScope.containerOf(context, listen: false);
+    final authService = ref.read(authServiceProvider);
+    await authService.setBiometricEnabled(enabled: value);
+    container.invalidate(_biometricSettingsStateProvider);
   }
 
   void _showAutoLockDialog(

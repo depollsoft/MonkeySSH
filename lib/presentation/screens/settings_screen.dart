@@ -334,8 +334,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final fold = resolveDisplayFold(MediaQuery.of(context));
     final parentNavigator = Navigator.maybeOf(context);
     final canPopParent = parentNavigator?.canPop() ?? false;
-    final hasBackDispatcher =
-        Router.maybeOf(context)?.backButtonDispatcher != null;
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -500,19 +498,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           ],
         );
 
-        if (!hasBackDispatcher) {
-          return navigator;
-        }
-        return BackButtonListener(
-          onBackButtonPressed: () async {
-            if (!(ModalRoute.of(context)?.isCurrent ?? true)) {
-              return false;
-            }
-            final nav = _settingsNavigatorKey.currentState;
-            if (nav != null && nav.canPop()) {
-              return nav.maybePop();
-            }
-            return false;
+        return NavigatorPopHandler(
+          enabled: !isTwoPane && activeCategory != null,
+          onPopWithResult: (_) {
+            _settingsNavigatorKey.currentState?.maybePop();
           },
           child: navigator,
         );

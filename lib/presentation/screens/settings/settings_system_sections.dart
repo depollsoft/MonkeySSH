@@ -123,10 +123,13 @@ class TransferSettingsBody extends ConsumerWidget {
     if (!hasAccess || !context.mounted) {
       return;
     }
+    final container = ProviderScope.containerOf(context, listen: false);
     final isAuthorized = await authorizeSensitiveTransferExport(
       context: context,
       authService: ref.read(authServiceProvider),
-      readAuthState: () => ref.read(authStateProvider),
+      readAuthState: () => context.mounted
+          ? container.read(authStateProvider)
+          : AuthState.locked,
       reason: 'Authenticate to export app data',
     );
     if (!context.mounted) {
@@ -195,10 +198,13 @@ class TransferSettingsBody extends ConsumerWidget {
     if (!hasAccess || !context.mounted) {
       return;
     }
+    final container = ProviderScope.containerOf(context, listen: false);
     final isAuthorized = await authorizeSensitiveTransferExport(
       context: context,
       authService: ref.read(authServiceProvider),
-      readAuthState: () => ref.read(authStateProvider),
+      readAuthState: () => context.mounted
+          ? container.read(authStateProvider)
+          : AuthState.locked,
       reason: 'Authenticate to import app data',
     );
     if (!context.mounted) {
@@ -224,7 +230,6 @@ class TransferSettingsBody extends ConsumerWidget {
       return;
     }
 
-    final container = ProviderScope.containerOf(context, listen: false);
     try {
       final transferService = ref.read(secureTransferServiceProvider);
       final sessionsNotifier = ref.read(activeSessionsProvider.notifier);

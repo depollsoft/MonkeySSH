@@ -13,6 +13,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/app_metadata.dart';
 import 'package:monkeyssh/app/routes.dart';
+import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
@@ -522,6 +523,96 @@ void main() {
 
         expect(find.byKey(SettingsCategory.appearance.hubKey), findsOneWidget);
       },
+    );
+
+    testWidgets(
+      'predictive back gesture returns to hub instead of dismissing Settings',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final router = GoRouter(
+          initialLocation: '/settings',
+          routes: [
+            GoRoute(
+              path: '/',
+              builder: (context, state) =>
+                  const Scaffold(body: Text('Home destination')),
+              routes: [
+                GoRoute(
+                  path: 'settings',
+                  builder: (context, state) => const SettingsScreen(),
+                ),
+              ],
+            ),
+          ],
+        );
+        addTearDown(router.dispose);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              databaseProvider.overrideWithValue(db),
+              authServiceProvider.overrideWithValue(FakeAuthService()),
+              authStateProvider.overrideWith(MockAuthStateNotifier.new),
+            ],
+            child: MaterialApp.router(
+              theme: FluttyTheme.dark,
+              routerConfig: router,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await _openCategory(tester, SettingsCategory.appearance);
+        expect(find.byKey(SettingsCategory.appearance.hubKey), findsNothing);
+
+        // Start and commit an Android predictive back gesture via the platform
+        // backGesture channel.
+        Future<Object?> sendBackGesture(String method, [Object? args]) async {
+          final completer = Completer<Object?>();
+          await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+            SystemChannels.backGesture.name,
+            const StandardMethodCodec().encodeMethodCall(
+              MethodCall(method, args),
+            ),
+            (data) {
+              completer.complete(
+                data == null
+                    ? null
+                    : const StandardMethodCodec().decodeEnvelope(data),
+              );
+            },
+          );
+          return completer.future;
+        }
+
+        final handled = await sendBackGesture(
+          'startBackGesture',
+          <String, Object?>{
+            'touchOffset': <double>[10, 300],
+            'progress': 0.0,
+            'swipeEdge': 0,
+          },
+        );
+        expect(handled, isTrue);
+        await sendBackGesture('updateBackGestureProgress', <String, Object?>{
+          'touchOffset': <double>[140, 300],
+          'progress': 0.5,
+          'swipeEdge': 0,
+        });
+        await tester.pump();
+        await sendBackGesture('commitBackGesture');
+        await tester.pumpAndSettle();
+
+        // Returns to Settings hub rather than popping all the way to Home.
+        expect(find.byKey(SettingsCategory.appearance.hubKey), findsOneWidget);
+        expect(find.text('Home destination'), findsNothing);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
     );
 
     testWidgets('splits hub and detail across a vertical display fold', (
