@@ -394,7 +394,10 @@ class _AcpComposerState extends State<AcpComposer>
   }
 
   bool get _wantsExpanded =>
-      !_collapsible || _focusEngaged || (_expanded && _openSelectorCount > 0);
+      !_collapsible ||
+      _focusEngaged ||
+      _controller.isEditingQueuedPrompt ||
+      (_expanded && _openSelectorCount > 0);
 
   @override
   void initState() {
@@ -672,6 +675,9 @@ class _AcpComposerState extends State<AcpComposer>
     _lastSlashActive = slashActive;
     _lastText = _controller.text;
     _lastEditingQueuedMessageId = editingId;
+    if (_syncExpansion() && mounted) {
+      setState(() {});
+    }
     if (startedEditing) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _controller.isEditingQueuedPrompt) {

@@ -267,12 +267,6 @@ class AcpUserPromptView extends StatelessWidget {
                   ),
                   iconSize: 18,
                   color: scheme.onSurfaceVariant,
-                  disabledColor: editing
-                      ? legibleColor(
-                          scheme.primary,
-                          background: scheme.surfaceContainerHighest,
-                        )
-                      : null,
                   icon: const Icon(Icons.edit_outlined),
                 ),
               if (hasCancelSlot)
