@@ -136,6 +136,7 @@ void registerPresentationWidgetsAcpSessionPresentationTests() {
         );
 
         expect(display.label, 'waiting for input');
+        expect(display.tone, AcpStatusTone.error);
         expect(display.needsInput, isTrue);
         expect(display.indeterminate, isFalse);
       });

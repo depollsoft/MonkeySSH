@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
+import 'package:monkeyssh/domain/models/terminal_theme.dart' show contrastRatio;
 import 'package:monkeyssh/presentation/widgets/acp_chat_typography.dart';
 import 'package:monkeyssh/presentation/widgets/acp_code_block.dart';
 import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
@@ -246,7 +247,13 @@ void main() {
             link.style?.decoration?.contains(TextDecoration.underline),
             isTrue,
           );
-          expect(link.style?.color, FluttyTheme.dark.colorScheme.primary);
+          expect(
+            contrastRatio(
+              link.style!.color!,
+              FluttyTheme.dark.colorScheme.surfaceContainerHighest,
+            ),
+            greaterThanOrEqualTo(4.5),
+          );
         }
         expect(links.last.style?.fontFamily, 'test-mono');
         expect(tester.takeException(), isNull);

@@ -2,6 +2,8 @@ import 'package:flutter/gestures.dart';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../../domain/models/terminal_theme.dart' show legibleColor;
+
 import 'acp_markdown_paths.dart';
 
 /// Selectable literal text with underlined remote paths, without Markdown parsing.
@@ -96,7 +98,15 @@ class _AcpPathTextState extends State<AcpPathText> {
         TextSpan(style: widget.style, children: spans),
       );
     }
-    final color = Theme.of(context).colorScheme.primary;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final linkSurface = theme.brightness == Brightness.dark
+        ? Color.alphaBlend(
+            scheme.outlineVariant,
+            scheme.surfaceContainerHighest,
+          )
+        : scheme.surface;
+    final color = legibleColor(scheme.primary, background: linkSurface);
     final linked = <TextSpan>[];
     var offset = 0;
     var pathIndex = 0;

@@ -383,6 +383,56 @@ void registerThemeTests() {
           contains(theme.colorScheme.primary),
         );
       });
+
+      test(
+        'meets WCAG AA contrast on muted, hint, link-button, and chip text',
+        () {
+          for (final theme in [FluttyTheme.dark, FluttyTheme.light]) {
+            final scheme = theme.colorScheme;
+            final card = scheme.surfaceContainerHighest;
+            final recessed = scheme.surfaceContainer;
+            // onSurfaceVariant must be distinctly muted and >= 4.5:1.
+            expect(scheme.onSurfaceVariant, isNot(scheme.onSurface));
+            expect(
+              contrastRatio(
+                Color.alphaBlend(scheme.onSurfaceVariant, card),
+                card,
+              ),
+              greaterThanOrEqualTo(4.5),
+            );
+            expect(
+              contrastRatio(
+                Color.alphaBlend(scheme.onSurfaceVariant, recessed),
+                recessed,
+              ),
+              greaterThanOrEqualTo(4.5),
+            );
+            // Input hint must clear 4.5:1 on cards.
+            final hintColor = theme.inputDecorationTheme.hintStyle!.color!;
+            expect(
+              contrastRatio(Color.alphaBlend(hintColor, card), card),
+              greaterThanOrEqualTo(4.5),
+            );
+            // TextButton foreground must clear 4.5:1 on cards.
+            final textButtonFg = theme.textButtonTheme.style!.foregroundColor!
+                .resolve(const <WidgetState>{})!;
+            expect(
+              contrastRatio(Color.alphaBlend(textButtonFg, card), card),
+              greaterThanOrEqualTo(4.5),
+            );
+            // Selected chip label must clear 4.5:1 on selectedColor.
+            final selectedFill = theme.chipTheme.selectedColor!;
+            final selectedInk = theme.chipTheme.secondaryLabelStyle!.color!;
+            expect(
+              contrastRatio(
+                Color.alphaBlend(selectedInk, selectedFill),
+                selectedFill,
+              ),
+              greaterThanOrEqualTo(4.5),
+            );
+          }
+        },
+      );
     });
   });
 }
