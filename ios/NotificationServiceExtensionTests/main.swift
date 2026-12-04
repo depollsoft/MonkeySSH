@@ -476,6 +476,53 @@ do {
     [],
     "non-clear payload matches nothing"
   )
+
+  // Local ACP notifications carrying session/window identity also clear even
+  // when the clear payload omits bridgeId.
+  let clearWithoutBridge = seal(
+    #"{"v":1,"hostRef":"h","window":"@3","sessionId":"dev","kind":"clear","ts":100}"#,
+    to: device.publicKey
+  )
+  let acpWithWindow = DeliveredNotificationCandidate(
+    id: "local-acp-with-window",
+    pushPayload: nil,
+    localPayload:
+      #"{"type":"acp-notification","version":1,"kind":"completion","hostId":4,"providerId":"claude","bridgeId":"otherbridge","acpSessionId":"s1","tmuxSessionName":"dev","tmuxWindowId":"@3"}"#
+  )
+  equal(
+    PushNotificationClear.matchingIdentifiers(
+      clearPayload: clearWithoutBridge,
+      context: context,
+      delivered: [acpWithWindow]
+    ),
+    ["local-acp-with-window"],
+    "clear without bridgeId still matches ACP notification by session/window"
+  )
+
+  // Revalidation skips an identifier whose payload was replaced meanwhile.
+  let original = DeliveredNotificationCandidate(
+    id: "slot-1",
+    pushPayload: "old-payload",
+    localPayload: nil
+  )
+  let unchanged = DeliveredNotificationCandidate(
+    id: "slot-2",
+    pushPayload: "unchanged-payload",
+    localPayload: nil
+  )
+  let replaced = DeliveredNotificationCandidate(
+    id: "slot-1",
+    pushPayload: "newer-payload",
+    localPayload: nil
+  )
+  equal(
+    PushNotificationClear.confirmedIdentifiers(
+      expected: ["slot-1": original, "slot-2": unchanged],
+      current: [replaced, unchanged]
+    ),
+    ["slot-2"],
+    "revalidation drops replaced notification and keeps unchanged match"
+  )
 }
 
 if failures > 0 {

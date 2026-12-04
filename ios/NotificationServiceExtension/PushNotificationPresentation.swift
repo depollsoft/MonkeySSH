@@ -389,7 +389,7 @@ enum PushJSON {
 }
 
 /// A delivered notification inspected when handling a silent `clear` push.
-struct DeliveredNotificationCandidate {
+struct DeliveredNotificationCandidate: Equatable {
   let id: String
   let pushPayload: String?
   let localPayload: String?
@@ -468,12 +468,28 @@ enum PushNotificationClear {
       return (root["tmuxSessionName"] as? String) == sessionId
         && (root["tmuxWindowId"] as? String) == window
     case "acp-notification":
-      guard let bridgeId else {
-        return false
+      if let bridgeId, (root["bridgeId"] as? String) == bridgeId {
+        return true
       }
-      return (root["bridgeId"] as? String) == bridgeId
+      return (root["tmuxSessionName"] as? String) == sessionId
+        && (root["tmuxWindowId"] as? String) == window
     default:
       return false
+    }
+  }
+
+  /// Revalidates matched candidates against a fresh delivered-notification
+  /// snapshot so a newer notification that replaced the same identifier while
+  /// payloads were being decrypted is never removed.
+  static func confirmedIdentifiers(
+    expected: [String: DeliveredNotificationCandidate],
+    current: [DeliveredNotificationCandidate]
+  ) -> [String] {
+    current.compactMap { candidate in
+      guard expected[candidate.id] == candidate else {
+        return nil
+      }
+      return candidate.id
     }
   }
 }

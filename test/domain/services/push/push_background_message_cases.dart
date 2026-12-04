@@ -607,6 +607,44 @@ void registerDomainServicesPushPushBackgroundMessageTests() {
           request,
         );
         expect([for (final item in matched) item.id], [1, 5, 6, 7]);
+
+        // An ACP local notification carrying session/window identity also
+        // matches when the clear payload omits bridgeId.
+        final acpWithWindow = ActiveNotification(
+          id: 9,
+          payload: const AcpNotificationPayload(
+            kind: AcpNotificationKind.completion,
+            hostId: 4,
+            providerId: 'claude',
+            bridgeId: 'fedcba9876543210fedcba9876543210',
+            acpSessionId: 'chat-3',
+            tmuxSessionName: 'MonkeySSH',
+            tmuxWindowId: '@3',
+          ).encode(),
+        );
+        final clearWithoutBridge = PushNotificationClearRequest(
+          hostRef: request.hostRef,
+          sessionName: request.sessionName,
+          windowId: request.windowId,
+          timestamp: request.timestamp,
+          seed: request.seed,
+          hostId: request.hostId,
+        );
+        final matchedByWindow = await matchingActiveNotificationsForClear([
+          acpWithWindow,
+        ], clearWithoutBridge);
+        expect([for (final item in matchedByWindow) item.id], [9]);
+
+        // Revalidation skips an (id, tag) slot replaced by a newer payload.
+        final current = <ActiveNotification>[
+          ActiveNotification(id: 1, payload: pushTapPayload(newerPush)),
+          active[4],
+        ];
+        final confirmed = confirmedActiveNotificationsForClear(
+          matched,
+          current,
+        );
+        expect([for (final item in confirmed) item.id], [5]);
       },
     );
   });

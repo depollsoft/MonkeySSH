@@ -397,6 +397,30 @@ class MonkeyMuxService implements RemoteMultiplexerService {
   static Stream<MonkeyMuxSessionWindowState> get sessionWindowStates =>
       _sessionWindowStates.stream;
 
+  /// Returns the cached MonkeyMux `(sessionName, windowId)` that owns
+  /// [bridgeId] on any of [connectionIds], or null when not cached.
+  static ({String sessionName, String windowId})? cachedWindowForAcpBridge(
+    Iterable<int> connectionIds,
+    String bridgeId,
+  ) {
+    final allowed = connectionIds.toSet();
+    if (allowed.isEmpty || bridgeId.isEmpty) return null;
+    for (final MapEntry(:key, :value) in _states.entries) {
+      if (!allowed.contains(key.connectionId)) continue;
+      final windows = value.windows;
+      if (windows == null) continue;
+      for (final window in windows) {
+        if (window.nativeAcpBridgeId == bridgeId) {
+          final id = window.id?.trim();
+          if (id != null && id.isNotEmpty) {
+            return (sessionName: key.sessionName, windowId: id);
+          }
+        }
+      }
+    }
+    return null;
+  }
+
   static _MonkeyMuxSessionState _stateFor(_MonkeyMuxWatchKey key) =>
       _states.putIfAbsent(key, _MonkeyMuxSessionState.new);
 
@@ -1953,7 +1977,9 @@ class MonkeyMuxService implements RemoteMultiplexerService {
       }
     }
     final shouldEmit =
-        (liveIds != null && state.lastReportedLiveWindowIds == null) ||
+        (liveIds != null &&
+            (previousWindows == null ||
+                state.lastReportedLiveWindowIds == null)) ||
         closedIds.isNotEmpty ||
         closedBridges.isNotEmpty;
     if (liveIds != null) {
@@ -2064,6 +2090,7 @@ class _MonkeyMuxSessionState {
     agentMetadataLastPanePids = null;
     agentMetadataUnchangedCount = 0;
     windows = null;
+    lastReportedLiveWindowIds = null;
     serverStatus = null;
     windowListRequest = null;
     agentMetadataRequest = null;

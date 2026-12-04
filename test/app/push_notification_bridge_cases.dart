@@ -1076,6 +1076,105 @@ void registerAppPushNotificationBridgeTests() {
           expect(notifications.delivered, [otherBell]);
         },
       );
+
+      testWidgets(
+        'closing a window while awaiting preferences suppresses the foreground snackbar',
+        (tester) async {
+          final windowStates =
+              StreamController<MonkeyMuxSessionWindowState>.broadcast();
+          addTearDown(windowStates.close);
+          final read = Completer<HostNotificationPrefs>();
+          final (gateway, controller, _) = await _pump(
+            tester,
+            target: target,
+            readPrefs: (_) => read.future,
+            windowStates: windowStates.stream,
+          );
+          gateway.messages.add(_message);
+          await tester.pump();
+          windowStates.add(
+            const MonkeyMuxSessionWindowState(
+              hostId: 4,
+              sessionName: 'main',
+              closedWindowIds: {'@3'},
+            ),
+          );
+          await tester.pump();
+          read.complete(const HostNotificationPrefs());
+          await tester.pumpAndSettle();
+          expect(find.byType(SnackBar), findsNothing);
+
+          // Once a recreated session reports @3 live again, new alerts show.
+          windowStates.add(
+            const MonkeyMuxSessionWindowState(
+              hostId: 4,
+              sessionName: 'main',
+              liveWindowIds: {'@3'},
+            ),
+          );
+          await tester.pump();
+          controller.target = const PushNavigationTarget(
+            hostId: 4,
+            kind: PushEventKind.finished,
+            sessionName: 'main',
+            windowId: '@3',
+          );
+          gateway.messages.add(_message);
+          await tester.pumpAndSettle();
+          expect(find.byType(SnackBar), findsOneWidget);
+        },
+      );
+
+      testWidgets(
+        'reconnect authoritative window list clears stale local ACP notifications carrying window identity',
+        (tester) async {
+          final windowStates =
+              StreamController<MonkeyMuxSessionWindowState>.broadcast();
+          addTearDown(windowStates.close);
+          final staleChat = DeliveredNotification.local(
+            9,
+            payload: const AcpNotificationPayload(
+              kind: AcpNotificationKind.completion,
+              hostId: 4,
+              providerId: 'claude',
+              bridgeId: bridge,
+              acpSessionId: 'chat-a',
+              tmuxSessionName: 'main',
+              tmuxWindowId: '@3',
+            ).encode(),
+          );
+          final liveChat = DeliveredNotification.local(
+            10,
+            payload: const AcpNotificationPayload(
+              kind: AcpNotificationKind.completion,
+              hostId: 4,
+              providerId: 'claude',
+              bridgeId: 'fedcba9876543210fedcba9876543210',
+              acpSessionId: 'chat-b',
+              tmuxSessionName: 'main',
+              tmuxWindowId: '@1',
+            ).encode(),
+          );
+          final notifications = _ActivityNotifications()
+            ..delivered = [staleChat, liveChat];
+          addTearDown(notifications.dispose);
+          await _pump(
+            tester,
+            notifications: notifications,
+            windowStates: windowStates.stream,
+          );
+          windowStates.add(
+            const MonkeyMuxSessionWindowState(
+              hostId: 4,
+              sessionName: 'main',
+              liveWindowIds: {'@1'},
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(notifications.removed, [staleChat]);
+          expect(notifications.delivered, [liveChat]);
+        },
+      );
     });
 
     test('a page shows only its own notifications', () {

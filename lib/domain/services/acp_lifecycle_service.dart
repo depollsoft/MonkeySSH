@@ -15,6 +15,7 @@ import 'auth_service.dart';
 import 'diagnostics_log_service.dart';
 import 'host_notification_prefs_reader.dart';
 import 'local_notification_service.dart';
+import 'monkeymux_service.dart';
 import 'ssh_service.dart';
 
 /// Generic, privacy-safe display label used for any provider id this
@@ -53,12 +54,18 @@ class AcpLifecycleService {
     Future<String?> Function(int hostId)? resolveHostLabel,
     Future<HostNotificationPrefs> Function(int hostId)?
     resolveNotificationPrefs,
+    ({String sessionName, String windowId})? Function(
+      int hostId,
+      String bridgeId,
+    )?
+    resolveMuxWindow,
     DiagnosticsLogger? diagnostics,
   }) : _sessionManager = sessionManager,
        _hasActiveSshSession = hasActiveSshSession,
        _notificationService = notificationService,
        _resolveHostLabel = resolveHostLabel,
        _resolveNotificationPrefs = resolveNotificationPrefs,
+       _resolveMuxWindow = resolveMuxWindow,
        _diagnostics = diagnostics ?? DiagnosticsLogService.instance;
 
   final AcpSessionManager _sessionManager;
@@ -70,6 +77,14 @@ class AcpLifecycleService {
   /// Looks up which notifications the host allows; null allows everything.
   final Future<HostNotificationPrefs> Function(int hostId)?
   _resolveNotificationPrefs;
+
+  /// Looks up the MonkeyMux session and window id owning a native bridge so
+  /// reconnect sweeps can remove stale ACP notifications after the app restarts.
+  final ({String sessionName, String windowId})? Function(
+    int hostId,
+    String bridgeId,
+  )?
+  _resolveMuxWindow;
   final LocalNotificationService _notificationService;
 
   final DiagnosticsLogger _diagnostics;
@@ -375,13 +390,21 @@ class AcpLifecycleService {
   AcpNotificationPayload _payload(
     AcpSessionState session,
     AcpNotificationKind kind,
-  ) => AcpNotificationPayload(
-    kind: kind,
-    hostId: session.key.hostId,
-    providerId: session.key.providerId,
-    bridgeId: session.key.bridgeId,
-    acpSessionId: session.key.acpSessionId,
-  );
+  ) {
+    final muxWindow = _resolveMuxWindow?.call(
+      session.key.hostId,
+      session.key.bridgeId,
+    );
+    return AcpNotificationPayload(
+      kind: kind,
+      hostId: session.key.hostId,
+      providerId: session.key.providerId,
+      bridgeId: session.key.bridgeId,
+      acpSessionId: session.key.acpSessionId,
+      tmuxSessionName: muxWindow?.sessionName,
+      tmuxWindowId: muxWindow?.windowId,
+    );
+  }
 }
 
 final class _AcpNotificationSnapshot {
@@ -421,6 +444,13 @@ final acpLifecycleServiceProvider = Provider<AcpLifecycleService>((ref) {
     resolveHostLabel: (hostId) async =>
         (await hostRepository.getById(hostId))?.label,
     resolveNotificationPrefs: ref.watch(hostNotificationPrefsReaderProvider),
+    resolveMuxWindow: (hostId, bridgeId) =>
+        MonkeyMuxService.cachedWindowForAcpBridge(
+          sshService
+              .getSessionsForHost(hostId)
+              .map((session) => session.connectionId),
+          bridgeId,
+        ),
   )..start();
   ref.onDispose(() => unawaited(service.dispose()));
   return service;

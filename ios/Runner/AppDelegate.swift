@@ -144,8 +144,8 @@ import UserNotifications
         return
       }
       let center = UNUserNotificationCenter.current()
-      center.getDeliveredNotifications { notifications in
-        let candidates = notifications.map { notification -> DeliveredNotificationCandidate in
+      func toCandidates(_ notifications: [UNNotification]) -> [DeliveredNotificationCandidate] {
+        notifications.map { notification in
           let request = notification.request
           let info = request.content.userInfo
           let pushPayload =
@@ -157,16 +157,37 @@ import UserNotifications
             localPayload: localPayload
           )
         }
-        let ids = PushNotificationClear.matchingIdentifiers(
-          clearPayload: clearPayload,
-          context: context,
-          delivered: candidates
+      }
+      center.getDeliveredNotifications { notifications in
+        let candidates = toCandidates(notifications)
+        let ids = Set(
+          PushNotificationClear.matchingIdentifiers(
+            clearPayload: clearPayload,
+            context: context,
+            delivered: candidates
+          )
         )
-        if !ids.isEmpty {
-          center.removeDeliveredNotifications(withIdentifiers: ids)
+        guard !ids.isEmpty else {
+          DispatchQueue.main.async { completionHandler(.noData) }
+          return
         }
-        DispatchQueue.main.async {
-          completionHandler(ids.isEmpty ? .noData : .newData)
+        var expected: [String: DeliveredNotificationCandidate] = [:]
+        for candidate in candidates where ids.contains(candidate.id) {
+          expected[candidate.id] = candidate
+        }
+        // Revalidate immediately before removal so a newer push that replaced
+        // the same identifier while payloads were opened stays.
+        center.getDeliveredNotifications { latest in
+          let confirmed = PushNotificationClear.confirmedIdentifiers(
+            expected: expected,
+            current: toCandidates(latest)
+          )
+          if !confirmed.isEmpty {
+            center.removeDeliveredNotifications(withIdentifiers: confirmed)
+          }
+          DispatchQueue.main.async {
+            completionHandler(confirmed.isEmpty ? .noData : .newData)
+          }
         }
       }
     }

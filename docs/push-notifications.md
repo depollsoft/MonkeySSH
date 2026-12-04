@@ -566,12 +566,14 @@ second notification beside the status one. From 0.1.243:
   kept by each MonkeyMux server, and every session has its own server, so a
   device attached to several sessions gets a budget per session. The
   function's per-token buckets bound the total across sessions and hosts.
-- When a window closes (`close_window` or process/bridge exit), MonkeyMux drops
-  any queued, held or deferred alerts for that window and sends a `clear` push
-  to each device that already received a push for it (carrying `bridgeId` when
-  the closed window ran a native agent). If an in-flight push lands after its
-  window closed, MonkeyMux sends a follow-up `clear` right away. Closing the
-  last window drains the `clear` push before the server exits.
+- When a window closes (`close_window` or process/bridge exit, since 0.1.282),
+  MonkeyMux drops any queued, held or deferred alerts for that window and sends
+  a `clear` push (carrying `bridgeId` when the closed window ran a native agent,
+  and the recorded close timestamp) for each `(device, hostRef)` that received a
+  push or was covered locally for that window. If an in-flight push lands after
+  its window closed, MonkeyMux sends a follow-up `clear` with that same close
+  timestamp. Closing the last window drains the `clear` push before the server
+  exits.
 - A 429 suspends that device's budget for `Retry-After` seconds (60 if absent,
   at most an hour); the other budget keeps sending.
 - A 5xx or network error is retried twice, after 1 and 3 seconds, then dropped;

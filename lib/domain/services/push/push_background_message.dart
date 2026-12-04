@@ -282,15 +282,33 @@ Future<List<ActiveNotification>> matchingActiveNotificationsForClear(
       continue;
     }
     if (AcpNotificationPayload.decode(payload) case final chat?) {
-      if (request.bridgeId != null &&
-          chat.hostId == hostId &&
-          chat.bridgeId == request.bridgeId) {
+      if (chat.hostId == hostId &&
+          ((request.bridgeId != null && chat.bridgeId == request.bridgeId) ||
+              (chat.tmuxSessionName == request.sessionName &&
+                  chat.tmuxWindowId == request.windowId))) {
         matched.add(notification);
       }
     }
   }
   return matched;
 }
+
+/// Filters [matched] to only the notifications that still occupy the same
+/// `(id, tag)` with the same payload in [current], so a newer notification
+/// that replaced a slot while payloads were being decrypted is never cancelled.
+List<ActiveNotification> confirmedActiveNotificationsForClear(
+  Iterable<ActiveNotification> matched,
+  Iterable<ActiveNotification> current,
+) => [
+  for (final notification in matched)
+    if (current.any(
+      (active) =>
+          active.id == notification.id &&
+          active.tag == notification.tag &&
+          active.payload == notification.payload,
+    ))
+      notification,
+];
 
 Future<void> _clearWithPlugin(PushNotificationClearRequest request) async {
   try {
@@ -301,9 +319,14 @@ Future<void> _clearWithPlugin(PushNotificationClearRequest request) async {
       ),
     );
     final active = await plugin.getActiveNotifications();
-    for (final notification in await matchingActiveNotificationsForClear(
-      active,
-      request,
+    final matched = await matchingActiveNotificationsForClear(active, request);
+    if (matched.isEmpty) return;
+    // Revalidate immediately before cancelling each notification so a newer
+    // push that took the same (id, tag) during decryption stays.
+    final latest = await plugin.getActiveNotifications();
+    for (final notification in confirmedActiveNotificationsForClear(
+      matched,
+      latest,
     )) {
       await plugin.cancel(id: notification.id!, tag: notification.tag);
     }

@@ -2894,6 +2894,53 @@ void registerDomainServicesMonkeymuxServiceTests() {
         expect(states.last.liveWindowIds, {'@1', '@3'});
         expect(states.last.closedWindowIds, {'@2'});
         expect(states.last.closedBridgeIds, {bridge});
+
+        // cachedWindowForAcpBridge resolves a cached native window, and
+        // resetServerRuntime clears lastReportedLiveWindowIds so the
+        // replacement server's first window list triggers a sweep.
+        send({
+          'type': 'window_list',
+          'status': 'ok',
+          'windows': [
+            {
+              ..._fakeWindowJson,
+              'id': '@4',
+              'index': 0,
+              'nativeAcpBridgeId': bridge,
+            },
+          ],
+        });
+        await pumpEventQueue();
+        expect(
+          MonkeyMuxService.cachedWindowForAcpBridge([
+            session.connectionId,
+          ], bridge),
+          (sessionName: 'work', windowId: '@4'),
+        );
+
+        final stdoutController2 = StreamController<Uint8List>();
+        final control2 = _buildSilentControlSession(stdoutController2);
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => control2);
+        final countBeforeReset = states.length;
+        await service.resetServerRuntime(session.connectionId, 'work');
+        await pumpEventQueue();
+        stdoutController2.add(
+          Uint8List.fromList(
+            utf8.encode(
+              '${jsonEncode({
+                'type': 'window_list',
+                'status': 'ok',
+                'windows': [
+                  {..._fakeWindowJson, 'id': '@1', 'index': 0},
+                ],
+              })}\n',
+            ),
+          ),
+        );
+        await pumpEventQueue();
+        expect(states.length, countBeforeReset + 1);
+        expect(states.last.liveWindowIds, {'@1'});
       });
     });
   });

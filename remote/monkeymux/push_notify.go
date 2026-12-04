@@ -366,6 +366,7 @@ type pushServerView struct {
 // pushJob is one event addressed to one device.
 type pushJob struct {
 	deviceID string
+	hostRef  string
 	ticket   string
 	kind     string
 	collapse string
@@ -378,10 +379,21 @@ type pushJob struct {
 	admittedAt time.Time
 }
 
+// pushDeviceWindowHost records one receipt of a push (or local notification)
+// for a device, window, and saved-host reference, so a later clear targets the
+// exact hostRef the notification carries even if another saved-host alias
+// registers more recently.
+type pushDeviceWindowHost struct {
+	deviceID string
+	windowID string
+	hostRef  string
+}
+
 // pushClosedWindow is a closed window waiting for its clear pushes to be sent.
 type pushClosedWindow struct {
 	windowID string
 	bridgeID string
+	closedAt time.Time
 }
 
 type pushClosedWindowInfo struct {
@@ -433,9 +445,10 @@ type pushNotifier struct {
 	// their way.
 	statusSent    map[pushDeviceWindow]pushStatusSent
 	statusPosting map[string]int
-	// pushedWindows records each (device, window) that received a push so
-	// closing the window sends a silent clear push only to those devices.
-	pushedWindows map[pushDeviceWindow]time.Time
+	// pushedWindows records each (device, window, hostRef) that received a push
+	// or was covered locally so closing the window sends a silent clear push
+	// for those host references using the device's current registration.
+	pushedWindows map[pushDeviceWindowHost]time.Time
 	// closedWindows records windows closed in this server, so queued events
 	// are dropped and an in-flight push that lands afterward triggers a clear.
 	closedWindows map[string]pushClosedWindowInfo
@@ -472,7 +485,7 @@ func newPushNotifier() *pushNotifier {
 		pending:       map[pushPendingKey]pushPendingSighting{},
 		statusSent:    map[pushDeviceWindow]pushStatusSent{},
 		statusPosting: map[string]int{},
-		pushedWindows: map[pushDeviceWindow]time.Time{},
+		pushedWindows: map[pushDeviceWindowHost]time.Time{},
 		closedWindows: map[string]pushClosedWindowInfo{},
 	}
 	notifier.store.now = func() time.Time { return notifier.now() }
@@ -1103,12 +1116,13 @@ type pushStatusSent struct {
 // maxPushStatusSent bounds statusSent; the oldest record goes first.
 const maxPushStatusSent = 256
 
-// noteWindowPushedLocked records that a non-clear push for windowID reached
-// deviceID, so closing windowID later sends a silent clear push to deviceID.
-func (n *pushNotifier) noteWindowPushedLocked(deviceID string, windowID string, now time.Time) {
-	key := pushDeviceWindow{deviceID: deviceID, windowID: windowID}
+// noteWindowPushedLocked records that a non-clear push or locally covered
+// notification for windowID under hostRef reached deviceID, so closing
+// windowID later sends a silent clear push for that hostRef.
+func (n *pushNotifier) noteWindowPushedLocked(deviceID string, windowID string, hostRef string, now time.Time) {
+	key := pushDeviceWindowHost{deviceID: deviceID, windowID: windowID, hostRef: hostRef}
 	if _, ok := n.pushedWindows[key]; !ok && len(n.pushedWindows) >= maxPushStatusSent {
-		var oldest pushDeviceWindow
+		var oldest pushDeviceWindowHost
 		var oldestAt time.Time
 		for candidate, at := range n.pushedWindows {
 			if oldestAt.IsZero() || at.Before(oldestAt) {
@@ -1203,6 +1217,7 @@ func (s *muxServer) notePushWindowClosed(windowID string, bridgeID string) {
 		notifier.pendingCloses = append(notifier.pendingCloses, pushClosedWindow{
 			windowID: windowID,
 			bridgeID: bridgeID,
+			closedAt: now,
 		})
 		notifier.queued.Add(1)
 		select {
@@ -1234,15 +1249,15 @@ func (s *muxServer) consumePushWindowCloses() {
 func (s *muxServer) deliverPushWindowClosed(closed pushClosedWindow) {
 	notifier := s.pushNotifier()
 	notifier.mu.Lock()
-	pushed := map[string]bool{}
+	pushedRefs := map[string][]string{}
 	for key := range notifier.pushedWindows {
 		if key.windowID == closed.windowID {
-			pushed[key.deviceID] = true
+			pushedRefs[key.deviceID] = append(pushedRefs[key.deviceID], key.hostRef)
 			delete(notifier.pushedWindows, key)
 		}
 	}
 	notifier.mu.Unlock()
-	if len(pushed) == 0 {
+	if len(pushedRefs) == 0 {
 		return
 	}
 	devices, salt := notifier.store.snapshotFor(s.session)
@@ -1250,24 +1265,48 @@ func (s *muxServer) deliverPushWindowClosed(closed pushClosedWindow) {
 		return
 	}
 	now := notifier.now()
+	closedAt := closed.closedAt
+	if closedAt.IsZero() {
+		closedAt = now
+	}
 	chat := pushNativeChat{BridgeID: closed.bridgeID}
-	admitted := make([]pushDeviceRecord, 0, len(pushed))
+	type clearTarget struct {
+		device         pushDeviceRecord
+		distinctAlias  bool
+	}
+	admitted := make([]clearTarget, 0, len(pushedRefs))
 	notifier.mu.Lock()
 	for _, device := range pushDevicesByID(devices) {
-		if !pushed[device.DeviceID] {
+		refs := pushedRefs[device.DeviceID]
+		if len(refs) == 0 {
 			continue
 		}
-		key := pushCoalesceKey{deviceID: device.DeviceID, windowID: closed.windowID, kind: pushKindClear}
-		if notifier.admitLocked(key, now, false) != "" {
-			continue
+		slices.Sort(refs)
+		for _, hostRef := range refs {
+			key := pushCoalesceKey{deviceID: device.DeviceID, windowID: closed.windowID, kind: pushKindClear}
+			if notifier.admitLocked(key, now, false) != "" {
+				break
+			}
+			record := device
+			if hostRef != "" {
+				record.HostRef = hostRef
+			}
+			admitted = append(admitted, clearTarget{
+				device:        record,
+				distinctAlias: len(refs) > 1,
+			})
 		}
-		admitted = append(admitted, device)
 	}
 	notifier.mu.Unlock()
-	for _, device := range admitted {
-		job, err := buildPushJob(device, salt, s.session, closed.windowID, chat, "", "", pushKindClear, 0, false, now)
+	for _, target := range admitted {
+		job, err := buildPushJob(target.device, salt, s.session, closed.windowID, chat, "", "", pushKindClear, 0, false, closedAt)
 		if err != nil {
 			continue
+		}
+		if target.distinctAlias {
+			// Give each saved-host alias its own collapse key so FCM/APNs does
+			// not drop one alias's clear when replacing the other.
+			job.collapse = pushCollapseKey(salt, target.device.DeviceID, s.session, closed.windowID+"\n"+target.device.HostRef, pushKindClear)
 		}
 		notifier.post(job, nil)
 	}
@@ -1276,7 +1315,14 @@ func (s *muxServer) deliverPushWindowClosed(closed pushClosedWindow) {
 // sendClearSync delivers a silent clear push inline on the caller's goroutine
 // (used when an in-flight push lands after its window already closed, so the
 // caller's inflight wait group and post slot cover the follow-up clear).
-func (n *pushNotifier) sendClearSync(deviceID string, session string, windowID string, bridgeID string) {
+func (n *pushNotifier) sendClearSync(
+	deviceID string,
+	hostRef string,
+	session string,
+	windowID string,
+	bridgeID string,
+	closedAt time.Time,
+) {
 	if deviceID == "" || session == "" || windowID == "" {
 		return
 	}
@@ -1285,6 +1331,9 @@ func (n *pushNotifier) sendClearSync(deviceID string, session string, windowID s
 	for _, device := range pushDevicesByID(devices) {
 		if device.DeviceID == deviceID {
 			copyDevice := device
+			if hostRef != "" {
+				copyDevice.HostRef = hostRef
+			}
 			target = &copyDevice
 			break
 		}
@@ -1293,13 +1342,16 @@ func (n *pushNotifier) sendClearSync(deviceID string, session string, windowID s
 		return
 	}
 	now := n.now()
+	if closedAt.IsZero() {
+		closedAt = now
+	}
 	n.mu.Lock()
 	refused := n.admitLocked(pushCoalesceKey{deviceID: deviceID, windowID: windowID, kind: pushKindClear}, now, false)
 	n.mu.Unlock()
 	if refused != "" {
 		return
 	}
-	job, err := buildPushJob(*target, salt, session, windowID, pushNativeChat{BridgeID: bridgeID}, "", "", pushKindClear, 0, false, now)
+	job, err := buildPushJob(*target, salt, session, windowID, pushNativeChat{BridgeID: bridgeID}, "", "", pushKindClear, 0, false, closedAt)
 	if err != nil {
 		return
 	}
@@ -1464,6 +1516,7 @@ func (s *muxServer) raisePush(windowID string, kind string, chat pushNativeChat,
 		}
 		wanted := device.wantedAlerts(alerts)
 		if notifier.coveredLocallyLocked(device.DeviceID, kind, chat.BridgeID, wanted, view, now) {
+			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
 			notifier.deferLocked(pushDeferred{
 				deviceID: device.DeviceID,
 				windowID: windowID,
@@ -1539,8 +1592,11 @@ func (s *muxServer) raisePushAttention(
 			notifier.delivered[key] = previous
 			continue
 		}
-		if notifier.attendingLocked(device.DeviceID, windowID, chat, view, now) ||
-			notifier.coveredLocallyLocked(device.DeviceID, kind, chat.BridgeID, 0, view, now) {
+		if notifier.attendingLocked(device.DeviceID, windowID, chat, view, now) {
+			continue
+		}
+		if notifier.coveredLocallyLocked(device.DeviceID, kind, chat.BridgeID, 0, view, now) {
+			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
 			continue
 		}
 		coalesceKey := pushCoalesceKey{deviceID: device.DeviceID, windowID: windowID, kind: kind}
@@ -1840,6 +1896,7 @@ func buildPushJob(
 	}
 	return pushJob{
 		deviceID: device.DeviceID,
+		hostRef:  device.HostRef,
 		ticket:   device.Ticket,
 		kind:     kind,
 		collapse: pushCollapseKey(salt, device.DeviceID, session, windowID, kind),
@@ -1888,7 +1945,7 @@ func (n *pushNotifier) deliverWithRetries(job pushJob, retryDelays []time.Durati
 					copyInfo := info
 					closedInfo = &copyInfo
 				} else {
-					n.noteWindowPushedLocked(job.deviceID, job.windowID, now)
+					n.noteWindowPushedLocked(job.deviceID, job.windowID, job.hostRef, now)
 					switch job.kind {
 					case pushKindPermission, pushKindInput, pushKindFinished:
 						n.noteStatusSentLocked(job.deviceID, job.windowID, job.kind, now)
@@ -1896,7 +1953,7 @@ func (n *pushNotifier) deliverWithRetries(job pushJob, retryDelays []time.Durati
 				}
 				n.mu.Unlock()
 				if closedInfo != nil {
-					n.sendClearSync(job.deviceID, job.session, job.windowID, closedInfo.bridgeID)
+					n.sendClearSync(job.deviceID, job.hostRef, job.session, job.windowID, closedInfo.bridgeID, closedInfo.at)
 				}
 			}
 			return pushResultSent
