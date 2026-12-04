@@ -4398,18 +4398,23 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       registerFallbackValue(SshExecPriority.normal);
     });
 
-    test('routes short inspect probes through MonkeyMux without opening an SSH channel', () async {
+    test('routes short inspect probes through MonkeyMux and falls back on older helper', () async {
       final client = MockSshClient();
       final session = _remoteSession(client, connectionId: 910)
         ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
         ..remoteMuxSessionName = 'work';
       final monkeyMux = _MockMonkeyMuxService();
+      when(() => monkeyMux.supportsRunCommandOptions(session, 'work'))
+          .thenAnswer((_) async => false);
       when(
         () => monkeyMux.runClientCommand(
           session,
           'work',
           any(),
           priority: any(named: 'priority'),
+          stdin: any(named: 'stdin'),
+          timeout: any(named: 'timeout'),
+          keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
         ),
       ).thenAnswer(
         (_) async => const TerminalClientCommandResult(
@@ -4436,15 +4441,93 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       expect(info.status, AgentRuntimeStatus.installed);
       expect(info.executablePath, '/usr/local/bin/claude');
       expect(info.installedVersion, '2.1.0');
-      // The initial 20s inspect probe goes straight to MonkeyMux; the 30s
-      // metadata probe tries SSH exec first and falls back to MonkeyMux on
-      // SSHChannelOpenError.
+      // On an older helper without run-command-options-v1, the 20s inspect
+      // probe goes straight to MonkeyMux while the 30s metadata probe tries
+      // SSH exec first and falls back to MonkeyMux on SSHChannelOpenError.
       verify(() => monkeyMux.runClientCommand(session, 'work', any()))
           .called(2);
       verify(() => client.execute(any(), pty: any(named: 'pty'))).called(1);
     });
 
-    test('falls back to MonkeyMux when Windows batch probe hits SSHChannelOpenError', () async {
+    test('routes Windows batch, metadata, and stdin usage probes straight through MonkeyMux when supported', () async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final session = _remoteSession(client, connectionId: 912)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'main';
+      final monkeyMux = _MockMonkeyMuxService();
+      when(() => monkeyMux.supportsRunCommandOptions(session, 'main'))
+          .thenAnswer((_) async => true);
+
+      final batchOutput = [
+        for (final def in agentRuntimeDefinitions) ...[
+          '__monkeyssh_agent_runtime__=${def.id}',
+          if (def.id == 'cli:claude') ...[
+            r'__monkeyssh_agent_path__=C:\Users\dev\.local\bin\claude.exe',
+            '__monkeyssh_agent_version__=2.1.1',
+          ],
+          '__monkeyssh_agent_runtime_end__',
+        ],
+      ].join('\n');
+      final capturedStdin = <String?>[];
+      final capturedTimeouts = <Duration?>[];
+      final capturedKeepPartial = <bool>[];
+      when(
+        () => monkeyMux.runClientCommand(
+          session,
+          'main',
+          any(),
+          priority: any(named: 'priority'),
+          stdin: any(named: 'stdin'),
+          timeout: any(named: 'timeout'),
+          keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
+        ),
+      ).thenAnswer((invocation) async {
+        final stdin = invocation.namedArguments[#stdin] as String?;
+        capturedStdin.add(stdin);
+        capturedTimeouts.add(invocation.namedArguments[#timeout] as Duration?);
+        capturedKeepPartial.add(
+          invocation.namedArguments[#keepPartialOutputOnTimeout] as bool,
+        );
+        if (stdin != null) {
+          return const TerminalClientCommandResult(
+            output: '__monkeyssh_usage__={"id":"claude","status":"available","windows":[{"label":"5h","usedPercent":12}]}',
+            exitCode: 0,
+          );
+        }
+        return TerminalClientCommandResult(output: batchOutput, exitCode: 0);
+      });
+
+      final service = _unlockedManagementService(
+        _MockDiscovery(),
+        monkeyMux: monkeyMux,
+      );
+      final runtimes = await service.refreshAll(session);
+      final claude = runtimes.firstWhere(
+        (r) => r.definition.id == 'cli:claude',
+      );
+      expect(claude.status, AgentRuntimeStatus.installed);
+      expect(claude.installedVersion, '2.1.1');
+
+      final usage = await service.readUsage(session, [claude]);
+      expect(usage['cli:claude']?.status, AgentUsageStatus.available);
+      expect(
+        capturedStdin.any((value) => value != null && value.isNotEmpty),
+        isTrue,
+      );
+      expect(
+        capturedTimeouts.any(
+          (duration) =>
+              duration != null && duration > const Duration(seconds: 20),
+        ),
+        isTrue,
+      );
+      expect(capturedKeepPartial, contains(true));
+      verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+    });
+
+    test('falls back to MonkeyMux when Windows batch probe hits SSHChannelOpenError on older helper', () async {
       final client = MockSshClient();
       when(() => client.remoteVersion)
           .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
@@ -4455,6 +4538,8 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
         ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
         ..remoteMuxSessionName = 'main';
       final monkeyMux = _MockMonkeyMuxService();
+      when(() => monkeyMux.supportsRunCommandOptions(session, 'main'))
+          .thenAnswer((_) async => false);
       final batchOutput = [
         for (final def in agentRuntimeDefinitions) ...[
           '__monkeyssh_agent_runtime__=${def.id}',
@@ -4471,6 +4556,9 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
           'main',
           any(),
           priority: any(named: 'priority'),
+          stdin: any(named: 'stdin'),
+          timeout: any(named: 'timeout'),
+          keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
         ),
       ).thenAnswer(
         (_) async =>

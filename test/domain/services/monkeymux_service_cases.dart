@@ -2114,6 +2114,95 @@ void registerDomainServicesMonkeymuxServiceTests() {
         await service.clearCache(906);
       });
 
+      test('runClientCommand forwards stdin, timeoutMs, and keepPartialOutput and reports timedOut', () async {
+        final client = MockSshClient();
+        final installer = _MockMonkeyMuxInstaller();
+        final session = _buildSession(client, connectionId: 912)
+          ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+          ..remoteMuxSessionName = 'work';
+        final stdoutController = StreamController<Uint8List>();
+        final controlSession = _buildSilentControlSession(stdoutController);
+        final writes = <Map<String, Object?>>[];
+        when(() => controlSession.write(any())).thenAnswer((invocation) {
+          final data = invocation.positionalArguments.single as List<int>;
+          final request = jsonDecode(utf8.decode(data)) as Map<String, Object?>;
+          writes.add(request);
+          final response = switch (request['type']) {
+            'ping' => {'id': request['id'], 'type': 'pong', 'status': 'ok'},
+            'run_command' => {
+              'id': request['id'],
+              'type': 'command_output',
+              'status': 'ok',
+              'data': 'partial-line\n',
+              'timedOut': true,
+            },
+            _ => {
+              'id': request['id'],
+              'type': 'window_list',
+              'status': 'ok',
+              'windows': const <Object?>[],
+            },
+          };
+          scheduleMicrotask(
+            () => stdoutController.add(
+              Uint8List.fromList(utf8.encode('${jsonEncode(response)}\n')),
+            ),
+          );
+        });
+        when(() => installer.ensureInstalled(session))
+            .thenAnswer((_) async => _fakeInstallation);
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async {
+              scheduleMicrotask(
+                () => stdoutController.add(
+                  Uint8List.fromList(
+                    utf8.encode(
+                      '${jsonEncode({
+                        'type': 'hello',
+                        'status': 'ok',
+                        'version': '0.1.283',
+                        'capabilities': [monkeyMuxRunCommandOptionsCapability],
+                      })}\n',
+                    ),
+                  ),
+                ),
+              );
+              return controlSession;
+            });
+
+        final service = MonkeyMuxService(
+          installer: installer,
+          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+        );
+        expect(
+          await service.supportsRunCommandOptions(session, 'work'),
+          isTrue,
+        );
+
+        final result = await service.runClientCommand(
+          session,
+          'work',
+          'node -e probe',
+          stdin: 'payload\n',
+          timeout: const Duration(seconds: 38),
+          keepPartialOutputOnTimeout: true,
+        );
+
+        expect(result.output, 'partial-line\n');
+        expect(result.timedOut, isTrue);
+        expect(result.exitCode, isNull);
+        expect(result.succeeded, isFalse);
+        final runWrite = writes.singleWhere(
+          (entry) => entry['type'] == 'run_command',
+        );
+        expect(runWrite['stdin'], 'payload\n');
+        expect(runWrite['timeoutMs'], 38000);
+        expect(runWrite['keepPartialOutput'], isTrue);
+
+        await stdoutController.close();
+        await service.clearCache(912);
+      });
+
       test('periodic agent metadata probe pauses while backgrounded', () async {
         final client = MockSshClient();
         final installer = _MockMonkeyMuxInstaller();

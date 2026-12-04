@@ -1992,8 +1992,10 @@ class AgentManagementService {
     String command, {
     required Duration timeout,
     required SshExecPriority priority,
+    String? stdin,
     ValueChanged<String>? onOutput,
     bool keepPartialOutputOnTimeout = false,
+    bool useServerOptions = false,
     bool Function()? shouldContinue,
   }) async {
     if (shouldContinue != null &&
@@ -2001,15 +2003,32 @@ class AgentManagementService {
       throw const _UsageReadCancelled();
     }
     try {
+      // When the server enforces [timeout], allow headroom so its reply (and
+      // any partial output) can arrive before the client times out locally.
+      final clientTimeout = useServerOptions
+          ? timeout + const Duration(seconds: 5)
+          : timeout;
       final result = await _monkeyMux!
-          .runClientCommand(session, workspace, command, priority: priority)
-          .timeout(timeout);
+          .runClientCommand(
+            session,
+            workspace,
+            command,
+            priority: priority,
+            stdin: useServerOptions ? stdin : null,
+            timeout: useServerOptions ? timeout : null,
+            keepPartialOutputOnTimeout:
+                useServerOptions && keepPartialOutputOnTimeout,
+          )
+          .timeout(clientTimeout);
+      if (result.timedOut && !keepPartialOutputOnTimeout) {
+        throw TimeoutException('MonkeyMux command timed out', timeout);
+      }
       if (onOutput != null && result.output.isNotEmpty) {
         onOutput(result.output);
       }
       final exitCode = result.exitCode;
       return AgentRuntimeActionResult(
-        succeeded: exitCode == null || exitCode == 0,
+        succeeded: !result.timedOut && (exitCode == null || exitCode == 0),
         output: result.output.trim(),
         exitCode: exitCode,
       );
@@ -2018,6 +2037,19 @@ class AgentManagementService {
         return const AgentRuntimeActionResult(succeeded: false, output: '');
       }
       rethrow;
+    }
+  }
+
+  Future<bool> _supportsMonkeyMuxRunOptions(
+    SshSession session,
+    String workspace,
+  ) async {
+    final monkeyMux = _monkeyMux;
+    if (monkeyMux == null) return false;
+    try {
+      return await monkeyMux.supportsRunCommandOptions(session, workspace);
+    } on Object {
+      return false;
     }
   }
 
@@ -2036,26 +2068,40 @@ class AgentManagementService {
         ? null
         : timeout ?? _timeouts.defaultRun;
     final workspace = MonkeyMuxService.workspaceName(session);
-    final canUseMonkeyMux =
-        _monkeyMux != null &&
-        workspace != null &&
-        input == null &&
-        runTimeout != null;
-    final preferMonkeyMux =
-        canUseMonkeyMux &&
-        onOutput == null &&
-        !keepPartialOutputOnTimeout &&
-        runTimeout <= _monkeyMuxRunCommandTimeout;
-    if (preferMonkeyMux) {
-      return _runViaMonkeyMux(
-        session,
-        workspace,
-        command,
-        timeout: runTimeout,
-        priority: priority,
-        shouldContinue: shouldContinue,
-      );
+    final hasMonkeyMux =
+        _monkeyMux != null && workspace != null && runTimeout != null;
+    final needsRunOptions =
+        input != null ||
+        keepPartialOutputOnTimeout ||
+        (runTimeout != null && runTimeout > _monkeyMuxRunCommandTimeout);
+    if (hasMonkeyMux && onOutput == null) {
+      if (!needsRunOptions) {
+        return _runViaMonkeyMux(
+          session,
+          workspace,
+          command,
+          timeout: runTimeout,
+          priority: priority,
+          shouldContinue: shouldContinue,
+        );
+      }
+      if (await _supportsMonkeyMuxRunOptions(session, workspace)) {
+        return _runViaMonkeyMux(
+          session,
+          workspace,
+          command,
+          timeout: runTimeout,
+          priority: priority,
+          stdin: input != null
+              ? utf8.decode(input, allowMalformed: true)
+              : null,
+          keepPartialOutputOnTimeout: keepPartialOutputOnTimeout,
+          useServerOptions: true,
+          shouldContinue: shouldContinue,
+        );
+      }
     }
+    final canFallbackToLegacyMonkeyMux = hasMonkeyMux && input == null;
     try {
       return await session.runQueuedExec(() async {
         if (shouldContinue != null &&
@@ -2119,7 +2165,7 @@ class AgentManagementService {
         }
       }, priority: priority);
     } on SSHChannelOpenError {
-      if (!canUseMonkeyMux) rethrow;
+      if (!canFallbackToLegacyMonkeyMux) rethrow;
       DiagnosticsLogService.instance.debug(
         'agent.management',
         'exec_fallback_monkeymux',

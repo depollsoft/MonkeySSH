@@ -40,7 +40,11 @@ class TerminalBackendCapabilities {
 @immutable
 class TerminalClientCommandResult {
   /// Creates a client command result.
-  const TerminalClientCommandResult({required this.output, this.exitCode});
+  const TerminalClientCommandResult({
+    required this.output,
+    this.exitCode,
+    this.timedOut = false,
+  });
 
   /// Combined output returned by the backend.
   final String output;
@@ -48,8 +52,11 @@ class TerminalClientCommandResult {
   /// Remote process exit code when the backend can report one.
   final int? exitCode;
 
+  /// Whether the command reached its timeout before exiting.
+  final bool timedOut;
+
   /// Whether the command reported a successful exit.
-  bool get succeeded => exitCode == null || exitCode == 0;
+  bool get succeeded => !timedOut && (exitCode == null || exitCode == 0);
 }
 
 /// Returns [value] trimmed, or null when it is null or blank.

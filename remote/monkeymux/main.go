@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.282"
+	monkeyMuxVersion                  = "0.1.283"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -94,6 +94,8 @@ const (
 	agentSessionTitleRefreshInterval  = 2 * time.Second
 	runCommandOutputMaxBytes          = 8 * 1024 * 1024
 	runCommandTimeout                 = 20 * time.Second
+	maxRunCommandTimeout              = 120 * time.Second
+	runCommandOptionsCapability       = "run-command-options-v1"
 	socketTimeout                     = 2 * time.Second
 	attachWriteTimeout                = time.Second
 	attachTransitionTimeout           = 3 * time.Second
@@ -383,6 +385,7 @@ var capabilities = []string{
 	"active-window-replay",
 	attachOutputDeliveryCapability,
 	acpControlStreamCapability,
+	runCommandOptionsCapability,
 }
 
 var (
@@ -699,6 +702,12 @@ type controlMessage struct {
 	Stream   string `json:"stream,omitempty"`
 	BridgeID string `json:"bridgeId,omitempty"`
 	Bytes    int    `json:"bytes,omitempty"`
+
+	// Stdin, TimeoutMs, and KeepPartialOutput configure run_command
+	// (run-command-options-v1).
+	Stdin             string `json:"stdin,omitempty"`
+	TimeoutMs         int    `json:"timeoutMs,omitempty"`
+	KeepPartialOutput bool   `json:"keepPartialOutput,omitempty"`
 }
 
 type controlResponse struct {
@@ -715,6 +724,7 @@ type controlResponse struct {
 	CurrentCommand     string           `json:"currentCommand,omitempty"`
 	Data               string           `json:"data,omitempty"`
 	ExitCode           int              `json:"exitCode,omitempty"`
+	TimedOut           bool             `json:"timedOut,omitempty"`
 	HasAttach          bool             `json:"hasForegroundClient,omitempty"`
 	AttachCount        int              `json:"foregroundClientCount,omitempty"`
 	ImageIDs           []string         `json:"imageIds,omitempty"`
@@ -11297,10 +11307,32 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 	}()
 }
 
+type runCommandOptions struct {
+	stdin             string
+	timeout           time.Duration
+	keepPartialOutput bool
+}
+
+func resolveRunCommandTimeout(timeoutMs int) time.Duration {
+	if timeoutMs <= 0 {
+		return runCommandTimeout
+	}
+	timeout := time.Duration(timeoutMs) * time.Millisecond
+	if timeout > maxRunCommandTimeout {
+		return maxRunCommandTimeout
+	}
+	return timeout
+}
+
 func (c *controlClient) runShellCommandAsync(s *muxServer, request controlMessage) {
 	commandKey := fmt.Sprintf("%s/%d", request.ID, time.Now().UnixNano())
+	opts := runCommandOptions{
+		stdin:             request.Stdin,
+		timeout:           resolveRunCommandTimeout(request.TimeoutMs),
+		keepPartialOutput: request.KeepPartialOutput,
+	}
 	go func() {
-		output, exitCode, err := c.runShellCommand(s, commandKey, request.Command)
+		output, exitCode, timedOut, err := c.runShellCommandWithOptions(s, commandKey, request.Command, opts)
 		if err != nil {
 			c.sendError(request, err)
 			return
@@ -11312,6 +11344,7 @@ func (c *controlClient) runShellCommandAsync(s *muxServer, request controlMessag
 			Session:  s.session,
 			Data:     output,
 			ExitCode: exitCode,
+			TimedOut: timedOut,
 		})
 	}()
 }
@@ -11321,14 +11354,33 @@ func (c *controlClient) runShellCommand(
 	commandKey string,
 	command string,
 ) (string, int, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), runCommandTimeout)
+	output, exitCode, _, err := c.runShellCommandWithOptions(
+		s,
+		commandKey,
+		command,
+		runCommandOptions{timeout: runCommandTimeout},
+	)
+	return output, exitCode, err
+}
+
+func (c *controlClient) runShellCommandWithOptions(
+	s *muxServer,
+	commandKey string,
+	command string,
+	opts runCommandOptions,
+) (string, int, bool, error) {
+	timeout := opts.timeout
+	if timeout <= 0 {
+		timeout = runCommandTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	if !c.trackCommand(commandKey, cancel) {
 		cancel()
-		return "", 0, errRunCommandClientClosed
+		return "", 0, false, errRunCommandClientClosed
 	}
 	defer c.untrackCommand(commandKey)
 	defer cancel()
-	return s.runShellCommandContext(ctx, command)
+	return s.runShellCommandContextWithOptions(ctx, command, opts)
 }
 
 func (s *muxServer) broadcast(response controlResponse) {
@@ -11581,6 +11633,19 @@ func (s *muxServer) runShellCommandContext(
 	ctx context.Context,
 	command string,
 ) (string, int, error) {
+	output, exitCode, _, err := s.runShellCommandContextWithOptions(
+		ctx,
+		command,
+		runCommandOptions{},
+	)
+	return output, exitCode, err
+}
+
+func (s *muxServer) runShellCommandContextWithOptions(
+	ctx context.Context,
+	command string,
+	opts runCommandOptions,
+) (string, int, bool, error) {
 	s.mu.Lock()
 	cwd := ""
 	if window := s.windowByIDLocked(s.activeID); window != nil {
@@ -11597,10 +11662,13 @@ func (s *muxServer) runShellCommandContext(
 		cmd.Dir = cwd
 	}
 	cmd.Env = slices.Clone(os.Environ())
+	if opts.stdin != "" {
+		cmd.Stdin = strings.NewReader(opts.stdin)
+	}
 	cmd.Stdout = output
 	cmd.Stderr = output
 	if err := cmd.Start(); err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
 
 	waitCh := make(chan error, 1)
@@ -11617,23 +11685,26 @@ func (s *muxServer) runShellCommandContext(
 	}
 
 	if output.exceeded() {
-		return output.String(), 0, errRunCommandOutputLimit
+		return output.String(), 0, false, errRunCommandOutputLimit
 	}
 	if ctx.Err() == context.DeadlineExceeded {
-		return output.String(), 0, errRunCommandTimeout
+		if opts.keepPartialOutput {
+			return output.String(), 0, true, nil
+		}
+		return output.String(), 0, false, errRunCommandTimeout
 	}
 	if ctx.Err() == context.Canceled {
-		return output.String(), 0, errRunCommandCanceled
+		return output.String(), 0, false, errRunCommandCanceled
 	}
 	exitCode := 0
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			exitCode = exitErr.ExitCode()
 		} else {
-			return "", 0, err
+			return "", 0, false, err
 		}
 	}
-	return output.String(), exitCode, nil
+	return output.String(), exitCode, false, nil
 }
 
 type boundedCommandOutput struct {

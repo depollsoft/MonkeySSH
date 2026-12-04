@@ -47,6 +47,13 @@ const _windowListWatchdogTimeout = Duration(seconds: 30);
 ///
 /// An SSH channel open carries no deadline of its own, so a wedged open would
 /// otherwise leave every later command awaiting the same dead start attempt.
+/// Capability advertised by MonkeyMux servers whose `run_command` handler
+/// accepts `stdin`, `timeoutMs`, and `keepPartialOutput`.
+const monkeyMuxRunCommandOptionsCapability = 'run-command-options-v1';
+
+/// Maximum per-command timeout accepted by MonkeyMux `run_command`.
+const monkeyMuxMaxRunCommandTimeout = Duration(seconds: 120);
+
 const _controlChannelOpenTimeout = Duration(seconds: 20);
 
 var _controlRequestSequence = 0;
@@ -208,6 +215,10 @@ class MonkeyMuxServerStatus {
   /// Whether native chats can attach over the workspace control connection.
   bool get supportsAcpStreams =>
       capabilities.contains(monkeyMuxAcpStreamCapability);
+
+  /// Whether `run_command` accepts `stdin`, `timeoutMs`, and `keepPartialOutput`.
+  bool get supportsRunCommandOptions =>
+      capabilities.contains(monkeyMuxRunCommandOptionsCapability);
 
   /// Whether this server differs from the app-bundled helper version.
   bool needsUpdate(String bundledVersion) {
@@ -1371,13 +1382,34 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     return observer.openAcpStream(bridgeId);
   }
 
+  /// Whether [session]'s workspace server supports `run_command` options
+  /// (`stdin`, `timeoutMs`, and `keepPartialOutput`).
+  Future<bool> supportsRunCommandOptions(
+    SshSession session,
+    String sessionName,
+  ) async {
+    if (isAppReviewDemoSession(session)) return false;
+    final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
+    final observer = _resolveObserver(session, sessionName, key);
+    final status = await observer.ensureConnectionStatus();
+    return status?.supportsRunCommandOptions ?? false;
+  }
+
   /// Runs a short-lived command through the MonkeyMux control client.
+  ///
+  /// When the server advertises [monkeyMuxRunCommandOptionsCapability],
+  /// [stdin], [timeout] (up to [monkeyMuxMaxRunCommandTimeout]), and
+  /// [keepPartialOutputOnTimeout] are forwarded to the remote `run_command`
+  /// handler.
   @override
   Future<TerminalClientCommandResult> runClientCommand(
     SshSession session,
     String sessionName,
     String command, {
     SshExecPriority priority = SshExecPriority.normal,
+    String? stdin,
+    Duration? timeout,
+    bool keepPartialOutputOnTimeout = false,
   }) async {
     if (isAppReviewDemoSession(session)) {
       return TerminalClientCommandResult(
@@ -1388,15 +1420,23 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     final response = await _runControlCommand(
       session,
       sessionName,
-      {'type': 'run_command', 'command': command},
+      <String, Object?>{
+        'type': 'run_command',
+        'command': command,
+        if (stdin != null && stdin.isNotEmpty) 'stdin': stdin,
+        if (timeout != null && timeout > Duration.zero)
+          'timeoutMs': timeout.inMilliseconds,
+        if (keepPartialOutputOnTimeout) 'keepPartialOutput': true,
+      },
       priority: priority,
       useWorkspaceChannel: true,
     );
     return TerminalClientCommandResult(
       output: response.data ?? '',
       // The server omits a zero exit code (`omitempty`), so a reply without
-      // one is a success, not an unknown status.
-      exitCode: response.exitCode ?? 0,
+      // one is a success unless the command timed out.
+      exitCode: response.timedOut ? null : (response.exitCode ?? 0),
+      timedOut: response.timedOut,
     );
   }
 
@@ -2200,12 +2240,28 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
   }
 }
 
-Duration _oneShotResponseTimeout(Map<String, Object?> request) =>
-    request['type'] == 'run_command' ||
-        request['type'] == 'start_acp_bridge' ||
-        request['type'] == 'push_test'
-    ? _oneShotRunCommandResponseTimeout
-    : _oneShotControlResponseTimeout;
+Duration _oneShotResponseTimeout(Map<String, Object?> request) {
+  if (request['type'] == 'run_command') {
+    final timeoutMs = request['timeoutMs'];
+    if (timeoutMs is int && timeoutMs > 0) {
+      final clampedMs = timeoutMs.clamp(
+        1,
+        monkeyMuxMaxRunCommandTimeout.inMilliseconds,
+      );
+      // Allow transport headroom beyond the server-side command deadline so a
+      // timed-out command can still return its reply (or partial output).
+      final requested =
+          Duration(milliseconds: clampedMs) + const Duration(seconds: 5);
+      return requested > _oneShotRunCommandResponseTimeout
+          ? requested
+          : _oneShotRunCommandResponseTimeout;
+    }
+    return _oneShotRunCommandResponseTimeout;
+  }
+  return request['type'] == 'start_acp_bridge' || request['type'] == 'push_test'
+      ? _oneShotRunCommandResponseTimeout
+      : _oneShotControlResponseTimeout;
+}
 
 Future<T?> _readHelperLines<T>(
   SshSession session,
@@ -3036,6 +3092,7 @@ class _MonkeyMuxControlResponse {
     this.currentCommand,
     this.data,
     this.exitCode,
+    this.timedOut = false,
     this.version,
     this.capabilities = const [],
     this.hasForegroundClient = false,
@@ -3067,6 +3124,7 @@ class _MonkeyMuxControlResponse {
         currentCommand: json['currentCommand'] as String?,
         data: json['data'] as String?,
         exitCode: json['exitCode'] as int?,
+        timedOut: json['timedOut'] == true,
         version: json['version'] as String?,
         capabilities: switch (json['capabilities']) {
           final List<Object?> capabilities =>
@@ -3117,6 +3175,7 @@ class _MonkeyMuxControlResponse {
   final String? currentCommand;
   final String? data;
   final int? exitCode;
+  final bool timedOut;
   final String? version;
   final List<String> capabilities;
   final bool hasForegroundClient;
