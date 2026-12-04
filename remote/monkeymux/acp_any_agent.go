@@ -1904,6 +1904,18 @@ func (a *anyAgentRouter) steer(ctx context.Context, cancel context.CancelFunc, f
 		},
 		storedBytes,
 		true,
+		func(retain func() bool) bool {
+			// Hold session.emit while converting to a late callback and writing
+			// -32800 so the cancellation response always precedes any late
+			// user_message_chunk update on the wire.
+			session.emit.Lock()
+			defer session.emit.Unlock()
+			if !retain() {
+				return false
+			}
+			a.client.respond(frame.ID, nil, anyError(-32800, "Steering acknowledgement was cancelled or timed out."))
+			return true
+		},
 		func() {
 			if backend.process != nil {
 				go backend.process.stop()
@@ -1911,6 +1923,9 @@ func (a *anyAgentRouter) steer(ctx context.Context, cancel context.CancelFunc, f
 		},
 	)
 	if failure != nil {
+		if failure == errAnyLateResponded {
+			return
+		}
 		if ctx.Err() != nil {
 			a.client.respond(frame.ID, nil, anyError(-32800, "Steering acknowledgement was cancelled or timed out."))
 			return

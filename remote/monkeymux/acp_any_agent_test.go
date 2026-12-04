@@ -1533,7 +1533,7 @@ func TestAnyConnLateCallbackBudgetAndClose(t *testing.T) {
 	for range 2 {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
 		_, _ = conn.callFirstOpts(ctx, "_session/steering", map[string]any{},
-			func(json.RawMessage, bool) {}, 5*1024*1024, true, nil)
+			func(json.RawMessage, bool) {}, 5*1024*1024, true, nil, nil)
 		cancel()
 	}
 	conn.mu.Lock()
@@ -1575,5 +1575,29 @@ func TestAnyItemsAdvanceSeenStopsAtOtherAgentsItem(t *testing.T) {
 	missed := items.missed(beta)
 	if len(missed) != 1 || missed[0].item.body(anyToolOutputBytes) != "alpha late steer" {
 		t.Fatalf("beta missed = %d items, want only alpha late steer", len(missed))
+	}
+}
+
+func TestAnyConnQueuedWriteCancelSkipsWriteAndKeepsStream(t *testing.T) {
+	var buf strings.Builder
+	conn := newAnyConn(&buf)
+	// Hold the write semaphore to simulate another write in progress.
+	<-conn.writeSem
+	stopped := false
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, failure := conn.callFirstOpts(ctx, "_session/steering", map[string]any{"x": 1},
+		func(json.RawMessage, bool) {}, 16, true, nil, func() { stopped = true })
+	// Release the semaphore after the cancelled call returns; nothing should be written.
+	conn.writeSem <- struct{}{}
+	time.Sleep(10 * time.Millisecond)
+	if failure == nil || failure.Code != -32800 {
+		t.Fatalf("failure = %+v, want -32800", failure)
+	}
+	if stopped {
+		t.Fatal("onBlockedWrite called for a queued write that never started")
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("cancelled queued write still wrote %q", buf.String())
 	}
 }

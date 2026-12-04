@@ -37,8 +37,8 @@ func anyError(code int, format string, args ...any) *anyRPCError {
 // anyConn is one end of a newline-delimited JSON-RPC stream: the client the
 // any-agent router answers, or an agent it drives.
 type anyConn struct {
-	writeMu sync.Mutex
-	w       io.Writer
+	writeSem chan struct{}
+	w        io.Writer
 
 	mu        sync.Mutex
 	next      int
@@ -68,7 +68,9 @@ type anyPending struct {
 }
 
 func newAnyConn(w io.Writer) *anyConn {
-	return &anyConn{w: w, pending: map[string]anyPending{}, done: make(chan struct{})}
+	sem := make(chan struct{}, 1)
+	sem <- struct{}{}
+	return &anyConn{writeSem: sem, w: w, pending: map[string]anyPending{}, done: make(chan struct{})}
 }
 
 func (c *anyConn) closed() bool {
@@ -81,8 +83,8 @@ func (c *anyConn) closed() bool {
 }
 
 func (c *anyConn) writeRaw(data []byte) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	<-c.writeSem
+	defer func() { c.writeSem <- struct{}{} }()
 	if _, err := c.w.Write(data); err != nil {
 		return err
 	}
@@ -101,6 +103,7 @@ func (c *anyConn) write(frame map[string]any) error {
 
 const (
 	anyWriteQueued int32 = iota
+	anyWriteCancelled
 	anyWriteInProgress
 	anyWriteSent
 )
@@ -111,12 +114,15 @@ func (c *anyConn) writeCtx(ctx context.Context, frame map[string]any, state *ato
 	if err != nil {
 		return err
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	if ctx.Err() != nil {
+	select {
+	case <-c.writeSem:
+	case <-ctx.Done():
 		return ctx.Err()
 	}
-	state.Store(anyWriteInProgress)
+	defer func() { c.writeSem <- struct{}{} }()
+	if !state.CompareAndSwap(anyWriteQueued, anyWriteInProgress) {
+		return ctx.Err()
+	}
 	if _, err := c.w.Write(data); err != nil {
 		return err
 	}
@@ -142,7 +148,10 @@ func (c *anyConn) respond(id json.RawMessage, result any, failure *anyRPCError) 
 	_ = c.write(map[string]any{"id": id, "result": result})
 }
 
-var errAnyAgentStopped = anyError(-32000, "The agent stopped.")
+var (
+	errAnyAgentStopped  = anyError(-32000, "The agent stopped.")
+	errAnyLateResponded = anyError(-32800, "The request was cancelled after sending.")
+)
 
 // call sends a request and waits for its answer, the end of the stream or
 // ctx, whichever comes first.
@@ -162,15 +171,17 @@ func (c *anyConn) callFirst(
 	if first != nil {
 		wrapped = func(result json.RawMessage, _ bool) { first(result) }
 	}
-	return c.callFirstOpts(ctx, method, params, wrapped, 0, false, nil)
+	return c.callFirstOpts(ctx, method, params, wrapped, 0, false, nil, nil)
 }
 
 // callFirstOpts sends a request whose write and wait both honor ctx. When
 // keepLateFirst is true and ctx ends after the write completed, first stays
 // registered (bounded by anyMaxLatePending and anyMaxLateBytes) so a late reply
 // still runs it with late=true without sending another response to the caller.
-// If ctx ends while bytes are actively being written, onBlockedWrite is called
-// to close the stalled stream.
+// When onLate is non-nil, it wraps retainLate() so the caller can emit its
+// cancellation response under the same ordering lock before any late callback
+// publishes updates. If ctx ends while bytes are actively being written,
+// onBlockedWrite is called to close the stalled stream.
 func (c *anyConn) callFirstOpts(
 	ctx context.Context,
 	method string,
@@ -178,6 +189,7 @@ func (c *anyConn) callFirstOpts(
 	first func(result json.RawMessage, late bool),
 	lateBytes int,
 	keepLateFirst bool,
+	onLate func(retain func() bool) bool,
 	onBlockedWrite func(),
 ) (json.RawMessage, *anyRPCError) {
 	if ctx.Err() != nil {
@@ -211,15 +223,15 @@ func (c *anyConn) callFirstOpts(
 			return nil, nil, false
 		}
 	}
-	retainLate := func() {
+	retainLate := func() bool {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if _, ok := c.pending[id]; !ok {
-			return
+			return false
 		}
 		if !keepLateFirst || first == nil || lateBytes > anyMaxLateBytes {
 			delete(c.pending, id)
-			return
+			return true
 		}
 		for len(c.lateIDs) > 0 && (len(c.lateIDs) >= anyMaxLatePending || c.lateBytes+lateBytes > anyMaxLateBytes) {
 			evict := c.lateIDs[0]
@@ -232,6 +244,29 @@ func (c *anyConn) callFirstOpts(
 		c.pending[id] = anyPending{first: first, bytes: lateBytes}
 		c.lateIDs = append(c.lateIDs, id)
 		c.lateBytes += lateBytes
+		return true
+	}
+	abandonAfterSend := func() (json.RawMessage, *anyRPCError) {
+		if onLate != nil {
+			if onLate(retainLate) {
+				return nil, errAnyLateResponded
+			}
+		} else if retainLate() {
+			return nil, anyError(-32000, "The agent did not answer in time.")
+		}
+		// The reply had already been popped from c.pending before retainLate locked c.mu.
+		select {
+		case frame := <-reply:
+			if frame.Error != nil {
+				return nil, frame.Error
+			}
+			return frame.Result, nil
+		case <-c.done:
+			if result, failure, ok := bufferedReply(); ok {
+				return result, failure
+			}
+			return nil, errAnyAgentStopped
+		}
 	}
 	payload := map[string]any{"id": id, "method": method, "params": params}
 	if onBlockedWrite == nil {
@@ -264,17 +299,15 @@ func (c *anyConn) callFirstOpts(
 			if result, failure, ok := bufferedReply(); ok {
 				return result, failure
 			}
-			switch writeState.Load() {
-			case anyWriteQueued:
-				// Write has not acquired writeMu or checked ctx.Err() yet; it will
-				// abort without writing once unblocked.
+			if writeState.CompareAndSwap(anyWriteQueued, anyWriteCancelled) {
+				// Won the CAS before writeCtx started writing; writeCtx will exit
+				// without sending any bytes and without touching the stream.
 				forget()
 				return nil, anyError(-32800, "The request was cancelled before it was sent.")
+			}
+			switch writeState.Load() {
 			case anyWriteSent:
-				// The frame was written before ctx ended; retain the late callback
-				// instead of tearing down the backend.
-				retainLate()
-				return nil, anyError(-32800, "The request was cancelled after sending.")
+				return abandonAfterSend()
 			default:
 				forget()
 				onBlockedWrite()
@@ -307,8 +340,7 @@ func (c *anyConn) callFirstOpts(
 		if result, failure, ok := bufferedReply(); ok {
 			return result, failure
 		}
-		retainLate()
-		return nil, anyError(-32000, "The agent did not answer in time.")
+		return abandonAfterSend()
 	}
 }
 
