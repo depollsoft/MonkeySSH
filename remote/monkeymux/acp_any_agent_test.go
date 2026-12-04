@@ -1474,14 +1474,26 @@ func TestAnyAgentSteeringRecordsLateConfirmedInjection(t *testing.T) {
 	}
 
 	// Backend later confirms the injection and emits output, then finishes the turn.
+	// The router must forward the late-confirmed steer to the live client as a
+	// user_message_chunk before the following output, without a second response.
 	close(holdSteer)
-	sawLateOutput := rig.read(func(frame anyFrame) bool {
+	var liveUpdates []string
+	rig.read(func(frame anyFrame) bool {
 		if frame.Method == "" && string(frame.ID) == `"st-late"` {
 			t.Fatalf("unexpected second client response for st-late: %+v", frame)
 		}
-		return frame.Method == "session/update" && strings.Contains(string(frame.Params), "applied late steer")
+		if frame.Method == "session/update" {
+			liveUpdates = append(liveUpdates, string(frame.Params))
+			return strings.Contains(string(frame.Params), "applied late steer")
+		}
+		return false
 	})
-	anyTestContains(t, string(sawLateOutput.Params), "applied late steer")
+	liveJoined := strings.Join(liveUpdates, "\n")
+	liveSteer := strings.Index(liveJoined, "late instruction")
+	liveOut := strings.Index(liveJoined, "applied late steer")
+	if liveSteer < 0 || liveOut < 0 || liveSteer >= liveOut {
+		t.Fatalf("expected live client user_message_chunk before output (steer=%d out=%d):\n%s", liveSteer, liveOut, liveJoined)
+	}
 	close(holdPrompt)
 	rig.answer("p1")
 
@@ -1499,5 +1511,69 @@ func TestAnyAgentSteeringRecordsLateConfirmedInjection(t *testing.T) {
 	iOut := strings.Index(joined, "applied late steer")
 	if iSteer < 0 || iOut < 0 || iSteer >= iOut {
 		t.Fatalf("unexpected late-steer replay order (steer=%d out=%d):\n%s", iSteer, iOut, joined)
+	}
+}
+
+func TestAnyConnLateCallbackBudgetAndClose(t *testing.T) {
+	inRead, inWrite := io.Pipe()
+	outRead, outWrite := io.Pipe()
+	conn := newAnyConn(inWrite)
+	go func() {
+		// Drain written frames without answering.
+		_, _ = io.Copy(io.Discard, inRead)
+	}()
+	done := make(chan struct{})
+	go func() {
+		conn.read(outRead, func(anyFrame, []byte) {}, func(anyFrame, []byte) {}, nil)
+		close(done)
+	}()
+
+	// Retain two 5 MiB late callbacks against the 8 MiB budget: the second must
+	// evict the first so retained bytes stay within anyMaxLateBytes.
+	for range 2 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+		_, _ = conn.callFirstOpts(ctx, "_session/steering", map[string]any{},
+			func(json.RawMessage, bool) {}, 5*1024*1024, true, nil)
+		cancel()
+	}
+	conn.mu.Lock()
+	gotPending, gotBytes := len(conn.pending), conn.lateBytes
+	conn.mu.Unlock()
+	if gotPending != 1 || gotBytes != 5*1024*1024 {
+		t.Fatalf("after eviction: pending=%d bytes=%d, want 1 and %d", gotPending, gotBytes, 5*1024*1024)
+	}
+
+	// Closing the stream clears all retained callbacks and resets the budget.
+	_ = outWrite.Close()
+	_ = inWrite.Close()
+	<-done
+	conn.mu.Lock()
+	afterPending, afterBytes, afterIDs := len(conn.pending), conn.lateBytes, len(conn.lateIDs)
+	conn.mu.Unlock()
+	if afterPending != 0 || afterBytes != 0 || afterIDs != 0 {
+		t.Fatalf("after close: pending=%d bytes=%d lateIDs=%d, want all 0", afterPending, afterBytes, afterIDs)
+	}
+}
+
+func TestAnyItemsAdvanceSeenStopsAtOtherAgentsItem(t *testing.T) {
+	alpha := &anyBackend{agent: handoffAgent{ID: "alpha", Label: "Alpha"}}
+	beta := &anyBackend{agent: handoffAgent{ID: "beta", Label: "Beta"}}
+	var items anyItems
+	items.add(anyUpdateFrame("s", "user_message_chunk", "u1", anyTextBlock("first")), "s", alpha)
+	items.add(anyUpdateFrame("s", "agent_message_chunk", "a1", anyTextBlock("alpha reply")), "s", alpha)
+	handoffEnd := items.frames // beta built its handoff through frame 2
+
+	// Beta adds its own turn items, interleaved with a late steer recorded on alpha.
+	items.add(anyUpdateFrame("s", "user_message_chunk", "u2", anyTextBlock("beta prompt")), "s", beta)
+	items.add(anyUpdateFrame("s", "user_message_chunk", "u-late", anyTextBlock("alpha late steer")), "s", alpha)
+	items.add(anyUpdateFrame("s", "agent_message_chunk", "a2", anyTextBlock("beta reply")), "s", beta)
+
+	beta.seen = items.advanceSeen(beta, handoffEnd)
+	if beta.seen != 3 {
+		t.Fatalf("beta.seen = %d, want 3 (before alpha late steer)", beta.seen)
+	}
+	missed := items.missed(beta)
+	if len(missed) != 1 || missed[0].item.body(anyToolOutputBytes) != "alpha late steer" {
+		t.Fatalf("beta missed = %d items, want only alpha late steer", len(missed))
 	}
 }

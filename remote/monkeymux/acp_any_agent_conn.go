@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 )
 
 // anyFrame is one JSON-RPC message of an ACP stream.
@@ -39,23 +40,31 @@ type anyConn struct {
 	writeMu sync.Mutex
 	w       io.Writer
 
-	mu      sync.Mutex
-	next    int
-	pending map[string]anyPending
-	lateIDs []string
-	done    chan struct{}
+	mu        sync.Mutex
+	next      int
+	pending   map[string]anyPending
+	lateIDs   []string
+	lateBytes int
+	done      chan struct{}
 }
 
-// anyMaxLatePending bounds how many timed-out or cancelled requests keep a
-// late-reply callback to record backend state changes without leaking memory.
-const anyMaxLatePending = 32
+// anyMaxLatePending and anyMaxLateBytes bound how many timed-out or cancelled
+// requests keep a late-reply callback to record backend state changes without
+// leaking memory.
+const (
+	anyMaxLatePending = 32
+	anyMaxLateBytes   = 8 * 1024 * 1024
+)
 
 // anyPending is a request waiting for its answer.
 type anyPending struct {
 	reply chan anyFrame
 	// first, when set, takes a successful result on the reading goroutine,
-	// before any frame that follows the answer is handed over.
-	first func(result json.RawMessage)
+	// before any frame that follows the answer is handed over. late is true
+	// when the caller already stopped waiting (cancelled or timed out).
+	first func(result json.RawMessage, late bool)
+	// bytes is the payload budget held while this entry stays as a late callback.
+	bytes int
 }
 
 func newAnyConn(w io.Writer) *anyConn {
@@ -90,7 +99,13 @@ func (c *anyConn) write(frame map[string]any) error {
 	return c.writeRaw(data)
 }
 
-func (c *anyConn) writeCtx(ctx context.Context, frame map[string]any) error {
+const (
+	anyWriteQueued int32 = iota
+	anyWriteInProgress
+	anyWriteSent
+)
+
+func (c *anyConn) writeCtx(ctx context.Context, frame map[string]any, state *atomic.Int32) error {
 	frame["jsonrpc"] = "2.0"
 	data, err := json.Marshal(frame)
 	if err != nil {
@@ -101,11 +116,15 @@ func (c *anyConn) writeCtx(ctx context.Context, frame map[string]any) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	state.Store(anyWriteInProgress)
 	if _, err := c.w.Write(data); err != nil {
 		return err
 	}
-	_, err = c.w.Write([]byte{'\n'})
-	return err
+	if _, err := c.w.Write([]byte{'\n'}); err != nil {
+		return err
+	}
+	state.Store(anyWriteSent)
+	return nil
 }
 
 func (c *anyConn) notify(method string, params any) {
@@ -139,19 +158,25 @@ func (c *anyConn) callFirst(
 	params any,
 	first func(result json.RawMessage),
 ) (json.RawMessage, *anyRPCError) {
-	return c.callFirstOpts(ctx, method, params, first, false, nil)
+	var wrapped func(json.RawMessage, bool)
+	if first != nil {
+		wrapped = func(result json.RawMessage, _ bool) { first(result) }
+	}
+	return c.callFirstOpts(ctx, method, params, wrapped, 0, false, nil)
 }
 
 // callFirstOpts sends a request whose write and wait both honor ctx. When
-// keepLateFirst is true and ctx ends after the write began, first stays
-// registered (bounded by anyMaxLatePending) so a late reply still runs it
-// without sending another response to the caller. If ctx ends while the write
-// itself is blocked, onBlockedWrite is called to close the stalled stream.
+// keepLateFirst is true and ctx ends after the write completed, first stays
+// registered (bounded by anyMaxLatePending and anyMaxLateBytes) so a late reply
+// still runs it with late=true without sending another response to the caller.
+// If ctx ends while bytes are actively being written, onBlockedWrite is called
+// to close the stalled stream.
 func (c *anyConn) callFirstOpts(
 	ctx context.Context,
 	method string,
 	params any,
-	first func(result json.RawMessage),
+	first func(result json.RawMessage, late bool),
+	lateBytes int,
 	keepLateFirst bool,
 	onBlockedWrite func(),
 ) (json.RawMessage, *anyRPCError) {
@@ -175,39 +200,60 @@ func (c *anyConn) callFirstOpts(
 		delete(c.pending, id)
 		c.mu.Unlock()
 	}
+	bufferedReply := func() (json.RawMessage, *anyRPCError, bool) {
+		select {
+		case frame := <-reply:
+			if frame.Error != nil {
+				return nil, frame.Error, true
+			}
+			return frame.Result, nil, true
+		default:
+			return nil, nil, false
+		}
+	}
 	retainLate := func() {
 		c.mu.Lock()
-		if _, ok := c.pending[id]; ok {
-			if keepLateFirst && first != nil {
-				c.pending[id] = anyPending{first: first}
-				c.lateIDs = append(c.lateIDs, id)
-				for len(c.lateIDs) > anyMaxLatePending {
-					evict := c.lateIDs[0]
-					c.lateIDs = c.lateIDs[1:]
-					if entry, exists := c.pending[evict]; exists && entry.reply == nil {
-						delete(c.pending, evict)
-					}
-				}
-			} else {
-				delete(c.pending, id)
+		defer c.mu.Unlock()
+		if _, ok := c.pending[id]; !ok {
+			return
+		}
+		if !keepLateFirst || first == nil || lateBytes > anyMaxLateBytes {
+			delete(c.pending, id)
+			return
+		}
+		for len(c.lateIDs) > 0 && (len(c.lateIDs) >= anyMaxLatePending || c.lateBytes+lateBytes > anyMaxLateBytes) {
+			evict := c.lateIDs[0]
+			c.lateIDs = c.lateIDs[1:]
+			if entry, exists := c.pending[evict]; exists && entry.reply == nil {
+				c.lateBytes -= entry.bytes
+				delete(c.pending, evict)
 			}
 		}
-		c.mu.Unlock()
+		c.pending[id] = anyPending{first: first, bytes: lateBytes}
+		c.lateIDs = append(c.lateIDs, id)
+		c.lateBytes += lateBytes
 	}
 	payload := map[string]any{"id": id, "method": method, "params": params}
 	if onBlockedWrite == nil {
 		if err := c.write(payload); err != nil {
+			if result, failure, ok := bufferedReply(); ok {
+				return result, failure
+			}
 			forget()
 			return nil, errAnyAgentStopped
 		}
 	} else {
+		var writeState atomic.Int32
 		writeDone := make(chan error, 1)
 		go func() {
-			writeDone <- c.writeCtx(ctx, payload)
+			writeDone <- c.writeCtx(ctx, payload, &writeState)
 		}()
 		select {
 		case err := <-writeDone:
 			if err != nil {
+				if result, failure, ok := bufferedReply(); ok {
+					return result, failure
+				}
 				forget()
 				if ctx.Err() != nil {
 					return nil, anyError(-32800, "The request was cancelled before it was sent.")
@@ -215,23 +261,29 @@ func (c *anyConn) callFirstOpts(
 				return nil, errAnyAgentStopped
 			}
 		case <-ctx.Done():
-			select {
-			case err := <-writeDone:
-				if err != nil {
-					forget()
-					if ctx.Err() != nil {
-						return nil, anyError(-32800, "The request was cancelled before it was sent.")
-					}
-					return nil, errAnyAgentStopped
-				}
+			if result, failure, ok := bufferedReply(); ok {
+				return result, failure
+			}
+			switch writeState.Load() {
+			case anyWriteQueued:
+				// Write has not acquired writeMu or checked ctx.Err() yet; it will
+				// abort without writing once unblocked.
+				forget()
+				return nil, anyError(-32800, "The request was cancelled before it was sent.")
+			case anyWriteSent:
+				// The frame was written before ctx ended; retain the late callback
+				// instead of tearing down the backend.
 				retainLate()
 				return nil, anyError(-32800, "The request was cancelled after sending.")
 			default:
+				forget()
+				onBlockedWrite()
+				return nil, anyError(-32800, "The request was cancelled while sending.")
 			}
-			forget()
-			onBlockedWrite()
-			return nil, anyError(-32800, "The request was cancelled while sending.")
 		case <-c.done:
+			if result, failure, ok := bufferedReply(); ok {
+				return result, failure
+			}
 			forget()
 			return nil, errAnyAgentStopped
 		}
@@ -245,25 +297,15 @@ func (c *anyConn) callFirstOpts(
 	case <-c.done:
 		// If the agent wrote its reply and immediately closed stdout, both
 		// channels can be ready; prefer the buffered reply over EOF.
-		select {
-		case frame := <-reply:
-			if frame.Error != nil {
-				return nil, frame.Error
-			}
-			return frame.Result, nil
-		default:
+		if result, failure, ok := bufferedReply(); ok {
+			return result, failure
 		}
 		forget()
 		return nil, errAnyAgentStopped
 	case <-ctx.Done():
 		// If the reply already arrived while ctx ended, prefer it over cancelling.
-		select {
-		case frame := <-reply:
-			if frame.Error != nil {
-				return nil, frame.Error
-			}
-			return frame.Result, nil
-		default:
+		if result, failure, ok := bufferedReply(); ok {
+			return result, failure
 		}
 		retainLate()
 		return nil, anyError(-32000, "The agent did not answer in time.")
@@ -298,12 +340,15 @@ func (c *anyConn) read(
 					if json.Unmarshal(frame.ID, &id) == nil {
 						c.mu.Lock()
 						waiting = c.pending[id]
+						if waiting.reply == nil && waiting.bytes > 0 {
+							c.lateBytes -= waiting.bytes
+						}
 						delete(c.pending, id)
 						c.mu.Unlock()
 					}
 					if waiting.reply != nil || waiting.first != nil {
 						if waiting.first != nil && frame.Error == nil {
-							waiting.first(frame.Result)
+							waiting.first(frame.Result, waiting.reply == nil)
 						}
 						if waiting.reply != nil {
 							waiting.reply <- frame
@@ -319,6 +364,9 @@ func (c *anyConn) read(
 		}
 	}
 	c.mu.Lock()
+	clear(c.pending)
+	c.lateIDs = nil
+	c.lateBytes = 0
 	close(c.done)
 	c.mu.Unlock()
 }

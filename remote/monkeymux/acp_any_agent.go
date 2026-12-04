@@ -1881,22 +1881,28 @@ func (a *anyAgentRouter) steer(ctx context.Context, cancel context.CancelFunc, f
 	stamp := time.Now().UnixNano()
 	messageID := fmt.Sprintf("monkeymux-any-user-%d", stamp)
 	stored := make([][]byte, 0, len(blocks))
+	storedBytes := 0
 	for _, block := range blocks {
-		stored = append(stored, anyUpdateFrame(session.id, "user_message_chunk", messageID, block))
+		encoded := anyUpdateFrame(session.id, "user_message_chunk", messageID, block)
+		stored = append(stored, encoded)
+		storedBytes += len(encoded)
 	}
 
 	result, failure := backend.conn.callFirstOpts(
 		ctx,
 		"_session/steering",
 		params,
-		func(result json.RawMessage) {
+		func(result json.RawMessage, late bool) {
 			var answer struct {
 				Outcome string `json:"outcome"`
 			}
 			if json.Unmarshal(result, &answer) == nil && answer.Outcome == "injected" {
-				a.publishBatch(session, stored, backend, false)
+				// Forward late-confirmed steers to live clients (whose wait already
+				// ended with -32800 and removed the local queued prompt).
+				a.publishBatch(session, stored, backend, late)
 			}
 		},
+		storedBytes,
 		true,
 		func() {
 			if backend.process != nil {
@@ -2008,6 +2014,7 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 	// A fresh start the agent has no command for is the router's to do.
 	own := fresh && !backend.offersLocked(name)
 	seen := backend.seen
+	handoffEnd := session.items.frames
 	var note, plain, transcript string
 	var missed []anyNumbered
 	refers := false
@@ -2053,7 +2060,7 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 	// advance seen so a later turn can still deliver it.
 	undeliveredContext := len(missed) > 0 && note == ""
 	if !command && !undeliveredContext {
-		backend.seen = sentAt
+		backend.seen = session.items.advanceSeen(backend, handoffEnd)
 	}
 	sent := anyUsableBlocks(blocks, backend)
 	if note != "" {
@@ -2068,9 +2075,9 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 	if failure == nil || session.items.wroteSince(backend, sentAt) {
 		backend.joined = true
 		if !command && !undeliveredContext {
-			// What the turn added is the agent's own, which a chat opened
-			// again cannot tell from the other agents' by who wrote it.
-			backend.seen = max(backend.seen, session.items.frames)
+			// Advance only through delivered handoff context and this agent's
+			// own items so a late steer from another agent is never skipped.
+			backend.seen = session.items.advanceSeen(backend, handoffEnd)
 		}
 	} else if !command {
 		// An agent that refused the prompt and wrote nothing did not take
