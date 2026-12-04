@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -93,6 +94,7 @@ type anyBackend struct {
 	embedded     bool
 	mcpHTTP      bool
 	mcpSSE       bool
+	steering     bool
 	models       []anyModel
 	currentModel string
 	// modelOption is the id of the agent's own model option, or "" when it
@@ -349,6 +351,9 @@ func (a *anyAgentRouter) clientRequest(frame anyFrame, _ []byte) {
 				"name": "monkeymux-any-agent", "title": "Any agent", "version": monkeyMuxVersion,
 			},
 			"authMethods": []any{},
+			"_meta": map[string]any{
+				"steering": map[string]any{"supported": true},
+			},
 		}, nil)
 	case "session/new":
 		go a.newSession(frame)
@@ -356,6 +361,8 @@ func (a *anyAgentRouter) clientRequest(frame anyFrame, _ []byte) {
 		go a.loadSession(frame)
 	case "session/prompt":
 		go a.prompt(frame)
+	case "_session/steering":
+		go a.steer(frame)
 	case "session/set_config_option":
 		a.setConfigOption(frame)
 	default:
@@ -818,7 +825,13 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 		return
 	}
 	var initialized struct {
+		AgentInfo struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"agentInfo"`
+		Meta         json.RawMessage `json:"_meta"`
 		Capabilities struct {
+			Meta        json.RawMessage            `json:"_meta"`
 			LoadSession bool                       `json:"loadSession"`
 			Session     map[string]json.RawMessage `json:"sessionCapabilities"`
 			Prompt      struct {
@@ -838,6 +851,12 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 	backend.embedded = initialized.Capabilities.Prompt.Embedded
 	backend.mcpHTTP = initialized.Capabilities.MCP.HTTP
 	backend.mcpSSE = initialized.Capabilities.MCP.SSE
+	backend.steering = anyBackendSupportsSteering(
+		initialized.Meta,
+		initialized.Capabilities.Meta,
+		initialized.AgentInfo.Name,
+		initialized.AgentInfo.Version,
+	)
 
 	setup := map[string]json.RawMessage{}
 	for key, value := range session.setup {
@@ -982,6 +1001,160 @@ func (a *anyAgentRouter) openStored(
 func anySupports(raw json.RawMessage) bool {
 	value := strings.TrimSpace(string(raw))
 	return value != "" && value != "null" && value != "false"
+}
+
+func anySteeringAdvertised(meta json.RawMessage) bool {
+	if len(meta) == 0 {
+		return false
+	}
+	var wrapper struct {
+		Steering json.RawMessage `json:"steering"`
+	}
+	if json.Unmarshal(meta, &wrapper) != nil || len(wrapper.Steering) == 0 {
+		return false
+	}
+	var flag bool
+	if json.Unmarshal(wrapper.Steering, &flag) == nil {
+		return flag
+	}
+	var object struct {
+		Supported bool `json:"supported"`
+	}
+	return json.Unmarshal(wrapper.Steering, &object) == nil && object.Supported
+}
+
+// anyBackendSupportsSteering reports whether a backend accepts mid-turn
+// steering with host-owned idle fallback. Older Codex and Claude adapters
+// advertise steering too, but can start an untracked turn when idle.
+func anyBackendSupportsSteering(meta, capMeta json.RawMessage, agentName, agentVersion string) bool {
+	if !anySteeringAdvertised(meta) && !anySteeringAdvertised(capMeta) {
+		return false
+	}
+	var minimum string
+	switch agentName {
+	case "@agentclientprotocol/codex-acp":
+		minimum = "2.4.0"
+	case "@agentclientprotocol/claude-agent-acp":
+		minimum = "0.64.0"
+	default:
+		return true
+	}
+	return anyVersionAtLeast(agentVersion, minimum)
+}
+
+type anySemver struct {
+	numbers []int
+	pre     []string
+}
+
+func parseAnySemver(value string) (anySemver, bool) {
+	if value == "" {
+		return anySemver{}, false
+	}
+	coreAndPre := value
+	if before, after, ok := strings.Cut(value, "+"); ok {
+		if !validAnySemverSuffix(after) {
+			return anySemver{}, false
+		}
+		coreAndPre = before
+	}
+	core := coreAndPre
+	var pre []string
+	if before, after, ok := strings.Cut(coreAndPre, "-"); ok {
+		if !validAnySemverSuffix(after) {
+			return anySemver{}, false
+		}
+		core = before
+		pre = strings.Split(after, ".")
+	}
+	parts := strings.Split(core, ".")
+	if len(parts) < 2 || len(parts) > 4 {
+		return anySemver{}, false
+	}
+	numbers := make([]int, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return anySemver{}, false
+		}
+		for j := 0; j < len(part); j++ {
+			if part[j] < '0' || part[j] > '9' {
+				return anySemver{}, false
+			}
+		}
+		n, err := strconv.Atoi(part)
+		if err != nil {
+			return anySemver{}, false
+		}
+		numbers[i] = n
+	}
+	return anySemver{numbers: numbers, pre: pre}, true
+}
+
+func validAnySemverSuffix(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, part := range strings.Split(value, ".") {
+		if part == "" {
+			return false
+		}
+		for i := 0; i < len(part); i++ {
+			c := part[i]
+			if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func anyVersionAtLeast(version, minimum string) bool {
+	a, ok := parseAnySemver(version)
+	if !ok {
+		return false
+	}
+	b, ok := parseAnySemver(minimum)
+	if !ok {
+		return false
+	}
+	count := max(len(a.numbers), len(b.numbers))
+	for i := 0; i < count; i++ {
+		av, bv := 0, 0
+		if i < len(a.numbers) {
+			av = a.numbers[i]
+		}
+		if i < len(b.numbers) {
+			bv = b.numbers[i]
+		}
+		if av != bv {
+			return av > bv
+		}
+	}
+	if len(a.pre) == 0 {
+		return true
+	}
+	if len(b.pre) == 0 {
+		return false
+	}
+	for i := 0; i < len(a.pre) && i < len(b.pre); i++ {
+		av, bv := a.pre[i], b.pre[i]
+		if av == bv {
+			continue
+		}
+		an, aErr := strconv.Atoi(av)
+		bn, bErr := strconv.Atoi(bv)
+		if aErr == nil && bErr == nil {
+			return an > bn
+		}
+		if aErr == nil {
+			return false
+		}
+		if bErr == nil {
+			return true
+		}
+		return av > bv
+	}
+	return len(a.pre) >= len(b.pre)
 }
 
 // bylineLocked names the agent and the model it answers with.
@@ -1609,6 +1782,88 @@ func (a *anyAgentRouter) leaveTurn(session *anySession, backend *anyBackend) {
 		session.turnDone.Broadcast()
 	}
 	a.mu.Unlock()
+}
+
+func (a *anyAgentRouter) steer(frame anyFrame) {
+	session := a.session(frame.Params)
+	if session == nil {
+		a.client.respond(frame.ID, nil, anyError(-32602, "Unknown session."))
+		return
+	}
+	var params map[string]json.RawMessage
+	if json.Unmarshal(frame.Params, &params) != nil {
+		a.client.respond(frame.ID, nil, anyError(-32602, "Invalid steering parameters."))
+		return
+	}
+	var blocks []json.RawMessage
+	if rawPrompt, ok := params["prompt"]; ok {
+		_ = json.Unmarshal(rawPrompt, &blocks)
+	}
+	a.mu.Lock()
+	backend := session.turn
+	if backend == nil || backend.sessionID == "" {
+		a.mu.Unlock()
+		a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": "noRunningTurn"}, nil)
+		return
+	}
+	if !backend.steering {
+		a.mu.Unlock()
+		a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": "unsupported"}, nil)
+		return
+	}
+	nativeSessionID := backend.sessionID
+	sent := anyUsableBlocks(blocks, backend)
+	a.mu.Unlock()
+
+	params["sessionId"], _ = json.Marshal(nativeSessionID)
+	params["prompt"], _ = json.Marshal(sent)
+	params["_meta"] = anySteeringMeta(params["_meta"])
+
+	result, failure := backend.conn.call(context.Background(), "_session/steering", params)
+	if failure != nil {
+		if failure == errAnyAgentStopped {
+			a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": "noRunningTurn"}, nil)
+			return
+		}
+		a.client.respond(frame.ID, nil, failure)
+		return
+	}
+	var answer struct {
+		Outcome string `json:"outcome"`
+	}
+	if json.Unmarshal(result, &answer) == nil && answer.Outcome == "injected" {
+		stamp := time.Now().UnixNano()
+		for _, block := range blocks {
+			a.publish(session, anyUpdateFrame(session.id, "user_message_chunk",
+				fmt.Sprintf("monkeymux-any-user-%d", stamp), block), backend, false)
+		}
+		a.mu.Lock()
+		if session.turn == backend {
+			backend.seen = max(backend.seen, session.items.frames)
+		}
+		a.mu.Unlock()
+	}
+	a.client.respond(frame.ID, result, nil)
+}
+
+func anySteeringMeta(raw json.RawMessage) json.RawMessage {
+	var meta map[string]any
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &meta)
+	}
+	if meta == nil {
+		meta = map[string]any{}
+	}
+	var steering map[string]any
+	if existing, ok := meta["steering"].(map[string]any); ok {
+		steering = maps.Clone(existing)
+	} else {
+		steering = map[string]any{}
+	}
+	steering["idleBehavior"] = "promptRequired"
+	meta["steering"] = steering
+	data, _ := json.Marshal(meta)
+	return data
 }
 
 func (a *anyAgentRouter) prompt(frame anyFrame) {
