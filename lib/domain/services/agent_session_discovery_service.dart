@@ -5226,6 +5226,7 @@ class AgentSessionDiscoveryService {
         session.execute(_markCommandDone(command)),
         _execOutputTimeout,
       );
+      var finished = false;
       try {
         execSession.stderr.drain<void>().ignore();
         var timedOut = false;
@@ -5233,9 +5234,25 @@ class AgentSessionDiscoveryService {
           execSession,
           onTimeout: () => timedOut = true,
         );
+        finished = !timedOut;
         return (output: output, timedOut: timedOut);
       } finally {
-        execSession.close();
+        if (finished) {
+          execSession.close();
+        } else {
+          unawaited(
+            closeAbandonedSshExec(execSession, grace: Duration.zero).then<void>(
+              (_) {},
+              onError: (Object _, StackTrace _) {
+                try {
+                  execSession.close();
+                } on Object {
+                  // Best-effort teardown on synthetic mocks or closed peers.
+                }
+              },
+            ),
+          );
+        }
       }
     }, priority: SshExecPriority.low);
   }
@@ -5502,6 +5519,7 @@ class AgentSessionDiscoveryService {
       max: max,
       workingDirectories: listWorkingDirectories,
       continueOnListError: true,
+      destroyAbandonedExec: true,
       requestIdFactory: () => nextRequestId++,
     );
     if (!outcome.supported) {

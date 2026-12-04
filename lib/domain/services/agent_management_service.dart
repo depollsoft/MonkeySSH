@@ -5,6 +5,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
+import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -20,6 +21,7 @@ import 'agent_usage_posix_command.dart';
 import 'agent_usage_windows_command.dart';
 import 'diagnostics_log_service.dart';
 import 'monetization_service.dart';
+import 'monkeymux_service.dart';
 import 'shell_quoting.dart';
 import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
@@ -788,16 +790,25 @@ class AgentManagementService {
   AgentManagementService(
     this._discovery, {
     required Future<bool> Function() canManageAgents,
+    MonkeyMuxService? monkeyMux,
     DateTime Function()? now,
     AgentProbeTimeouts timeouts = const AgentProbeTimeouts(),
   }) : _timeouts = timeouts,
        _canManageAgents = canManageAgents,
+       _monkeyMux = monkeyMux,
        _now = now ?? DateTime.now;
 
   final AgentProbeTimeouts _timeouts;
   final Future<bool> Function() _canManageAgents;
+  final MonkeyMuxService? _monkeyMux;
   final DateTime Function() _now;
   final _runningInstallations = Expando<Set<String>>();
+
+  // Matches MonkeyMux's server-side runCommandTimeout (20s). Short probes fit
+  // on the workspace control channel directly without opening an SSH session;
+  // longer or partial-output probes stay on SSH exec and fall back to
+  // MonkeyMux only if the SSH server refuses another session channel.
+  static const _monkeyMuxRunCommandTimeout = Duration(seconds: 20);
 
   static const _updateCheckTtl = Duration(minutes: 15);
   static const _maxRuntimeCacheEntries = 32;
@@ -1975,6 +1986,73 @@ class AgentManagementService {
     return result;
   }
 
+  Future<AgentRuntimeActionResult> _runViaMonkeyMux(
+    SshSession session,
+    String workspace,
+    String command, {
+    required Duration timeout,
+    required SshExecPriority priority,
+    String? stdin,
+    ValueChanged<String>? onOutput,
+    bool keepPartialOutputOnTimeout = false,
+    bool useServerOptions = false,
+    bool Function()? shouldContinue,
+  }) async {
+    if (shouldContinue != null &&
+        (!shouldContinue() || !await _canManageAgents() || !shouldContinue())) {
+      throw const _UsageReadCancelled();
+    }
+    try {
+      // When the server enforces [timeout], allow headroom so its reply (and
+      // any partial output) can arrive before the client times out locally.
+      final clientTimeout = useServerOptions
+          ? timeout + const Duration(seconds: 5)
+          : timeout;
+      final result = await _monkeyMux!
+          .runClientCommand(
+            session,
+            workspace,
+            command,
+            priority: priority,
+            stdin: useServerOptions ? stdin : null,
+            timeout: useServerOptions ? timeout : null,
+            keepPartialOutputOnTimeout:
+                useServerOptions && keepPartialOutputOnTimeout,
+          )
+          .timeout(clientTimeout);
+      if (result.timedOut && !keepPartialOutputOnTimeout) {
+        throw TimeoutException('MonkeyMux command timed out', timeout);
+      }
+      if (onOutput != null && result.output.isNotEmpty) {
+        onOutput(result.output);
+      }
+      final exitCode = result.exitCode;
+      return AgentRuntimeActionResult(
+        succeeded: !result.timedOut && (exitCode == null || exitCode == 0),
+        output: result.output.trim(),
+        exitCode: exitCode,
+      );
+    } on TimeoutException {
+      if (keepPartialOutputOnTimeout) {
+        return const AgentRuntimeActionResult(succeeded: false, output: '');
+      }
+      rethrow;
+    }
+  }
+
+  Future<bool> _supportsMonkeyMuxRunOptions(
+    SshSession session,
+    String workspace,
+  ) async {
+    final monkeyMux = _monkeyMux;
+    if (monkeyMux == null) return false;
+    try {
+      return await monkeyMux.supportsRunCommandOptions(session, workspace);
+    } on Object {
+      return false;
+    }
+  }
+
   Future<AgentRuntimeActionResult> _run(
     SshSession session,
     String command, {
@@ -1985,68 +2063,126 @@ class AgentManagementService {
     Uint8List? input,
     SshExecPriority priority = SshExecPriority.normal,
     bool Function()? shouldContinue,
-  }) => session.runQueuedExec(() async {
-    if (shouldContinue != null &&
-        (!shouldContinue() || !await _canManageAgents() || !shouldContinue())) {
-      throw const _UsageReadCancelled();
-    }
+  }) async {
     final runTimeout = unlimitedTimeout
         ? null
         : timeout ?? _timeouts.defaultRun;
-    final exec = await openSshExec(
-      session.execute(command),
-      runTimeout ?? _timeouts.defaultRun,
-    );
-    var finished = false;
-    try {
-      final output = StringBuffer();
-      void add(String chunk) {
-        output.write(chunk);
-        onOutput?.call(chunk);
+    final workspace = MonkeyMuxService.workspaceName(session);
+    final hasMonkeyMux =
+        _monkeyMux != null && workspace != null && runTimeout != null;
+    final needsRunOptions =
+        input != null ||
+        keepPartialOutputOnTimeout ||
+        (runTimeout != null && runTimeout > _monkeyMuxRunCommandTimeout);
+    if (hasMonkeyMux && onOutput == null) {
+      if (!needsRunOptions) {
+        return _runViaMonkeyMux(
+          session,
+          workspace,
+          command,
+          timeout: runTimeout,
+          priority: priority,
+          shouldContinue: shouldContinue,
+        );
       }
-
-      final stdout = exec.stdout
-          .cast<List<int>>()
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .forEach(add);
-      final stderr = exec.stderr
-          .cast<List<int>>()
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .forEach(add);
-      if (input != null) exec.stdin.add(input);
-      final completion = Future.wait<void>([
-        stdout,
-        stderr,
-        exec.done,
-        if (input != null) exec.stdin.close(),
-      ]);
-      if (runTimeout == null) {
-        await completion;
-        finished = true;
-      } else {
-        try {
-          await completion.timeout(runTimeout);
-          finished = true;
-        } on TimeoutException {
-          if (!keepPartialOutputOnTimeout) rethrow;
-        }
-      }
-      final exitCode = exec.exitCode;
-      return AgentRuntimeActionResult(
-        succeeded: exitCode == null || exitCode == 0,
-        output: output.toString().trim(),
-        exitCode: exitCode,
-      );
-    } finally {
-      if (finished) {
-        exec.close();
-      } else {
-        // EOF alone does not release a channel whose process ignores stdin.
-        // Send CHANNEL_CLOSE when abandoning a failed or timed-out probe.
-        exec.channel.destroy();
+      if (await _supportsMonkeyMuxRunOptions(session, workspace)) {
+        return _runViaMonkeyMux(
+          session,
+          workspace,
+          command,
+          timeout: runTimeout,
+          priority: priority,
+          stdin: input != null
+              ? utf8.decode(input, allowMalformed: true)
+              : null,
+          keepPartialOutputOnTimeout: keepPartialOutputOnTimeout,
+          useServerOptions: true,
+          shouldContinue: shouldContinue,
+        );
       }
     }
-  }, priority: priority);
+    final canFallbackToLegacyMonkeyMux = hasMonkeyMux && input == null;
+    try {
+      return await session.runQueuedExec(() async {
+        if (shouldContinue != null &&
+            (!shouldContinue() ||
+                !await _canManageAgents() ||
+                !shouldContinue())) {
+          throw const _UsageReadCancelled();
+        }
+        final exec = await openSshExec(
+          session.execute(command),
+          runTimeout ?? _timeouts.defaultRun,
+        );
+        var finished = false;
+        try {
+          final output = StringBuffer();
+          void add(String chunk) {
+            output.write(chunk);
+            onOutput?.call(chunk);
+          }
+
+          final stdout = exec.stdout
+              .cast<List<int>>()
+              .transform(const Utf8Decoder(allowMalformed: true))
+              .forEach(add);
+          final stderr = exec.stderr
+              .cast<List<int>>()
+              .transform(const Utf8Decoder(allowMalformed: true))
+              .forEach(add);
+          if (input != null) exec.stdin.add(input);
+          final completion = Future.wait<void>([
+            stdout,
+            stderr,
+            exec.done,
+            if (input != null) exec.stdin.close(),
+          ]);
+          if (runTimeout == null) {
+            await completion;
+            finished = true;
+          } else {
+            try {
+              await completion.timeout(runTimeout);
+              finished = true;
+            } on TimeoutException {
+              if (!keepPartialOutputOnTimeout) rethrow;
+            }
+          }
+          final exitCode = exec.exitCode;
+          return AgentRuntimeActionResult(
+            succeeded: exitCode == null || exitCode == 0,
+            output: output.toString().trim(),
+            exitCode: exitCode,
+          );
+        } finally {
+          if (finished) {
+            exec.close();
+          } else {
+            // EOF alone does not release a channel whose process ignores stdin.
+            // Send CHANNEL_CLOSE when abandoning a failed or timed-out probe.
+            exec.channel.destroy();
+          }
+        }
+      }, priority: priority);
+    } on SSHChannelOpenError {
+      if (!canFallbackToLegacyMonkeyMux) rethrow;
+      DiagnosticsLogService.instance.debug(
+        'agent.management',
+        'exec_fallback_monkeymux',
+        fields: {'connectionId': session.connectionId},
+      );
+      return _runViaMonkeyMux(
+        session,
+        workspace,
+        command,
+        timeout: runTimeout,
+        priority: priority,
+        onOutput: onOutput,
+        keepPartialOutputOnTimeout: keepPartialOutputOnTimeout,
+        shouldContinue: shouldContinue,
+      );
+    }
+  }
 }
 
 /// What a failed probe shows on its row. A timeout says so in plain words
@@ -2737,6 +2873,7 @@ String _buildOfficialAgentInstallerCommand(
 final agentManagementServiceProvider = Provider<AgentManagementService>(
   (ref) => AgentManagementService(
     ref.watch(agentSessionDiscoveryServiceProvider),
+    monkeyMux: ref.watch(monkeyMuxServiceProvider),
     canManageAgents: () => ref.mounted
         ? ref
               .read(monetizationServiceProvider)

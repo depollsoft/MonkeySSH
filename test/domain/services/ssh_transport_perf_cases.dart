@@ -21,6 +21,7 @@ import 'package:pointycastle/export.dart';
 class _SilentSshSocket implements SSHSocket {
   _SilentSshSocket() {
     _sink.stream.listen((chunk) {
+      sentChunks.add(Uint8List.fromList(chunk));
       if (latin1
           .decode(chunk, allowInvalid: true)
           .contains('keepalive@openssh.com')) {
@@ -33,9 +34,47 @@ class _SilentSshSocket implements SSHSocket {
   // ignore: close_sinks, closed in close()/destroy()
   final _sink = StreamController<List<int>>();
   final _done = Completer<void>();
+  final List<Uint8List> sentChunks = <Uint8List>[];
   bool destroyed = false;
   bool closed = false;
   int keepAliveRequestsSent = 0;
+
+  /// Returns SSH message type bytes from plaintext packets sent on [_sink].
+  List<int> get sentMessageTypes {
+    final builder = BytesBuilder(copy: false);
+    for (final chunk in sentChunks) {
+      builder.add(chunk);
+    }
+    final bytes = builder.takeBytes();
+    final types = <int>[];
+    var offset = 0;
+    // Skip the ASCII SSH version banner ("SSH-2.0-...\r\n") if present.
+    if (bytes.length >= 4 &&
+        bytes[0] == 0x53 &&
+        bytes[1] == 0x53 &&
+        bytes[2] == 0x48 &&
+        bytes[3] == 0x2d) {
+      for (var i = 4; i + 1 < bytes.length; i++) {
+        if (bytes[i] == 0x0d && bytes[i + 1] == 0x0a) {
+          offset = i + 2;
+          break;
+        }
+      }
+    }
+    while (offset + 6 <= bytes.length) {
+      final packetLength = ByteData.sublistView(
+        bytes,
+        offset,
+        offset + 4,
+      ).getUint32(0);
+      if (packetLength < 2 || offset + 4 + packetLength > bytes.length) {
+        break;
+      }
+      types.add(bytes[offset + 5]);
+      offset += 4 + packetLength;
+    }
+    return types;
+  }
 
   /// Injects a plaintext RFC 4253 `SSH_MSG_IGNORE` packet so the transport
   /// records an inbound packet without answering any keepalive request.
@@ -745,6 +784,66 @@ void registerDomainServicesSshTransportPerfTests() {
         expect(tHooks.buffer.length, 0);
         expect(clientTestHooks(client).transport.inboundPacketCount, 6);
       });
+
+      test(
+        'SSHClient sends CHANNEL_CLOSE when a session setup request is refused',
+        () async {
+          final socket = _SilentSshSocket();
+          final client = SSHClient(
+            socket,
+            username: 'tester',
+            keepAliveInterval: null,
+            disableHostkeyVerification: true,
+          );
+          client.authenticated.ignore();
+          client.done.ignore();
+          addTearDown(() => SSHClient.destroySocket(client));
+
+          final hooks = clientTestHooks(client);
+          transportTestHooks(hooks.transport)
+            ..remoteVersion = 'SSH-2.0-OpenSSH_for_Windows_9.5'
+            ..kexInProgress = false;
+          hooks.handleTransportReady();
+          hooks.transport.onMessage!(
+            Uint8List.fromList([52]),
+          ); // USERAUTH_SUCCESS
+          await client.authenticated;
+
+          final shellFuture = SSHClient.withoutChannelRequestPipelining(
+            client,
+            () => client.shell(environment: const {'COLORTERM': 'truecolor'}),
+          );
+          final shellError = expectLater(
+            shellFuture,
+            throwsA(isA<SSHChannelRequestError>()),
+          );
+          await Future<void>.delayed(Duration.zero);
+
+          // Confirm channel 0 (remote channel 7), then refuse the env request.
+          hooks.transport.onMessage!(
+            SSH_Message_Channel_Confirmation(
+              recipientChannel: 0,
+              senderChannel: 7,
+              initialWindowSize: 65536,
+              maximumPacketSize: 32768,
+              data: Uint8List(0),
+            ).encode(),
+          );
+          await Future<void>.delayed(Duration.zero);
+          hooks.transport.onMessage!(
+            SSH_Message_Channel_Failure(recipientChannel: 0).encode(),
+          );
+          await shellError;
+          await Future<void>.delayed(Duration.zero);
+
+          // Sending only CHANNEL_EOF (96) leaves an unstarted session open on
+          // OpenSSH and burns MaxSessions; CHANNEL_CLOSE (97) must go out too.
+          expect(
+            socket.sentMessageTypes,
+            contains(SSH_Message_Channel_Close.messageId),
+          );
+        },
+      );
     });
   });
 }

@@ -782,7 +782,10 @@ class SSHClient {
       // alone sent.
       for (final request in requests) {
         if (!await request.send()) {
-          channel.close();
+          // MonkeySSH patch: destroy sends CHANNEL_CLOSE, not just EOF, so
+          // OpenSSH frees the unstarted session slot instead of leaking one of
+          // MaxSessions (for example when Windows OpenSSH refuses AcceptEnv).
+          channel.destroy();
           throw SSHChannelRequestError('Failed to ${request.description}');
         }
       }
@@ -831,7 +834,9 @@ class SSHClient {
       if (outcome.accepted!) continue;
 
       if (request.required) {
-        channel.close();
+        // MonkeySSH patch: destroy sends CHANNEL_CLOSE so the peer releases
+        // the unstarted session channel immediately.
+        channel.destroy();
         throw SSHChannelRequestError('Failed to ${request.description}');
       }
 
@@ -847,7 +852,9 @@ class SSHClient {
 
     final channelController = await _openSessionChannel();
     if (!await channelController.sendSubsystem(subsystem)) {
-      channelController.close();
+      // MonkeySSH patch: destroy sends CHANNEL_CLOSE so the peer releases the
+      // refused subsystem session slot immediately.
+      channelController.destroy();
       throw SSHChannelRequestError('Failed to start subsystem: $subsystem');
     }
   }

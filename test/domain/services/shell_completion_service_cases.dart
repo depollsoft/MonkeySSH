@@ -7,6 +7,9 @@ import 'package:dartssh2/dartssh2.dart' as ssh;
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
+import 'package:monkeyssh/domain/models/terminal_backend.dart';
+import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/shell_completion_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
@@ -17,6 +20,8 @@ import '../../helpers/mocks.dart';
 import '../../helpers/powershell_test_helpers.dart';
 
 class _MockByteSink extends Mock implements StreamSink<Uint8List> {}
+
+class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
 
 SshSession _buildShellCompletionSession(
   ssh.SSHClient client, {
@@ -104,6 +109,7 @@ void registerDomainServicesShellCompletionServiceTests() {
     TestWidgetsFlutterBinding.ensureInitialized();
     setUpAll(() {
       registerFallbackValue(const ssh.SSHPtyConfig());
+      registerFallbackValue(SshExecPriority.normal);
       registerFallbackValue(Uint8List(0));
     });
     tearDown(resetQueuedSshExecsForTesting);
@@ -1455,6 +1461,69 @@ void registerDomainServicesShellCompletionServiceTests() {
         isNot(contains(startsWith('flutty-zsh-completion.'))),
         reason: 'the setup file is removed when the shell exits',
       );
+    });
+
+    test('routes history and non-PTY completions through MonkeyMux without opening SSH exec channels', () async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final session =
+          _buildShellCompletionSession(client, connectionId: 771, hostId: 77)
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'main';
+      final monkeyMux = _MockMonkeyMuxService();
+      final capturedCommands = <String>[];
+      final capturedTimeouts = <Duration?>[];
+      var calls = 0;
+      when(
+        () => monkeyMux.runClientCommand(
+          session,
+          'main',
+          any(),
+          priority: any(named: 'priority'),
+          stdin: any(named: 'stdin'),
+          timeout: any(named: 'timeout'),
+          keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
+        ),
+      ).thenAnswer((invocation) async {
+        calls += 1;
+        capturedCommands.add(invocation.positionalArguments[2] as String);
+        capturedTimeouts.add(invocation.namedArguments[#timeout] as Duration?);
+        if (calls == 1) {
+          return const TerminalClientCommandResult(
+            output: '__FLUTTY_HISTORY_START__\n__FLUTTY_HISTORY_DONE__\n',
+            exitCode: 0,
+          );
+        }
+        return const TerminalClientCommandResult(
+          output: 'command\tgit\n',
+          exitCode: 0,
+        );
+      });
+
+      final service = ShellCompletionService(monkeyMux: monkeyMux);
+      final suggestions = await service.complete(
+        session,
+        const ShellCompletionInvocation(
+          commandLine: 'gi',
+          cursorOffset: 2,
+          token: 'gi',
+          tokenStart: 0,
+          mode: ShellCompletionMode.command,
+          workingDirectory: r'C:\Users\dev',
+          words: ['gi'],
+          windows: true,
+        ),
+      );
+
+      expect(suggestions.map((s) => s.label), contains('git'));
+      expect(calls, 2);
+      // MonkeyMux runs commands through cmd /c on Windows, so the completion
+      // payload must stay compact under Windows's 8,191-char limit, and both
+      // calls forward their timeouts to the remote helper.
+      expect(capturedCommands[1].length, lessThan(8191));
+      expect(capturedTimeouts, [service.historyTimeout, service.timeout]);
+      verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
     });
   });
 }

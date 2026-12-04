@@ -12562,6 +12562,108 @@ func TestControlRunCommandRequestsRunInParallel(t *testing.T) {
 	}
 }
 
+func TestControlRunCommandOptions(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	if got := resolveRunCommandTimeout(0); got != runCommandTimeout {
+		t.Fatalf("resolveRunCommandTimeout(0) = %v, want %v", got, runCommandTimeout)
+	}
+	if got := resolveRunCommandTimeout(-5); got != runCommandTimeout {
+		t.Fatalf("resolveRunCommandTimeout(-5) = %v, want %v", got, runCommandTimeout)
+	}
+	if got := resolveRunCommandTimeout(45000); got != 45*time.Second {
+		t.Fatalf("resolveRunCommandTimeout(45000) = %v, want 45s", got)
+	}
+	if got := resolveRunCommandTimeout(9999999); got != maxRunCommandTimeout {
+		t.Fatalf("resolveRunCommandTimeout(9999999) = %v, want %v", got, maxRunCommandTimeout)
+	}
+
+	server := newMuxServer("test")
+	t.Cleanup(server.close)
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.handleControl(serverConn, bufio.NewReader(serverConn))
+	}()
+
+	reader := bufio.NewReader(clientConn)
+	readResponse := func() controlResponse {
+		t.Helper()
+		if err := clientConn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			t.Fatalf("read control response: %v", err)
+		}
+		var response controlResponse
+		if err := json.Unmarshal(line, &response); err != nil {
+			t.Fatalf("unmarshal control response %q: %v", string(line), err)
+		}
+		return response
+	}
+	writeRequest := func(request controlMessage) {
+		t.Helper()
+		if err := clientConn.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.NewEncoder(clientConn).Encode(request); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hello := readResponse()
+	if hello.Type != "hello" {
+		t.Fatalf("first response type = %q, want hello", hello.Type)
+	}
+	if !slices.Contains(hello.Capabilities, runCommandOptionsCapability) {
+		t.Fatalf("hello capabilities = %v, want %s", hello.Capabilities, runCommandOptionsCapability)
+	}
+	if response := readResponse(); response.Type != "window_list" {
+		t.Fatalf("second response type = %q, want window_list", response.Type)
+	}
+
+	writeRequest(controlMessage{
+		ID:      "stdin-echo",
+		Type:    "run_command",
+		Command: "cat",
+		Stdin:   "hello-from-stdin\n",
+	})
+	if response := readResponse(); response.ID != "stdin-echo" || response.Status != "ok" || response.Data != "hello-from-stdin\n" || response.TimedOut {
+		t.Fatalf("stdin response = %#v, want hello-from-stdin", response)
+	}
+
+	writeRequest(controlMessage{
+		ID:                "partial-timeout",
+		Type:              "run_command",
+		Command:           "printf 'partial-ok\\n'; sleep 5",
+		TimeoutMs:         150,
+		KeepPartialOutput: true,
+	})
+	if response := readResponse(); response.ID != "partial-timeout" || response.Status != "ok" || !response.TimedOut || !strings.Contains(response.Data, "partial-ok") {
+		t.Fatalf("partial timeout response = %#v, want ok + timedOut + partial-ok", response)
+	}
+
+	writeRequest(controlMessage{
+		ID:        "hard-timeout",
+		Type:      "run_command",
+		Command:   "sleep 5",
+		TimeoutMs: 120,
+	})
+	if response := readResponse(); response.ID != "hard-timeout" || response.Status != "error" {
+		t.Fatalf("hard timeout response = %#v, want error", response)
+	}
+
+	_ = clientConn.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("control handler did not stop")
+	}
+}
+
 func TestControlStartAcpBridgeHostsProviderInServer(t *testing.T) {
 	dir := shortUnixSocketDir(t)
 	t.Setenv("XDG_RUNTIME_DIR", dir)

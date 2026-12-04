@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'diagnostics_log_service.dart';
+import 'monkeymux_service.dart';
 import 'remote_file_service.dart' show shellEscapePosix;
 import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
@@ -141,7 +142,10 @@ class ShellCompletionService {
     this.maxHistoryOutputChars = 80000,
     this.cacheTtl = const Duration(seconds: 2),
     this.historyCacheTtl = const Duration(minutes: 5),
-  });
+    MonkeyMuxService? monkeyMux,
+  }) : _monkeyMux = monkeyMux;
+
+  final MonkeyMuxService? _monkeyMux;
 
   /// Maximum time to wait for a completion exec.
   final Duration timeout;
@@ -280,8 +284,7 @@ class ShellCompletionService {
       return const <ShellCompletionSuggestion>[];
     }
 
-    final output = await session
-        .runQueuedExec(() => _runCompletionCommand(session, invocation))
+    final output = await _runCompletionCommand(session, invocation)
         .onError<Object>((error, stackTrace) {
           if (staticSuggestions != null) {
             return '';
@@ -355,11 +358,14 @@ class ShellCompletionService {
       return pending;
     }
 
-    final future = session.runQueuedExec(
-      () async => _prepareShellHistoryCommands(
-        await _runHistoryCommand(session, invocation),
-      ),
-    );
+    final workspace = MonkeyMuxService.workspaceName(session);
+    Future<List<_PreparedShellHistoryCommand>> load() async =>
+        _prepareShellHistoryCommands(
+          await _runHistoryCommand(session, invocation),
+        );
+    final future = _monkeyMux != null && workspace != null
+        ? load()
+        : session.runQueuedExec(load);
     _historyInFlight[inFlightKey] = future;
     try {
       final commands = await future;
@@ -434,12 +440,33 @@ class ShellCompletionService {
     SshSession session,
     ShellCompletionInvocation invocation,
   ) async {
+    final workspace = MonkeyMuxService.workspaceName(session);
+    final monkeyMux = _monkeyMux;
+    final useMonkeyMux = monkeyMux != null && workspace != null;
     final command = session.remoteIsWindows
-        ? buildWindowsPowerShellCommand(
-            buildWindowsShellHistoryScript(invocation),
-          )
+        ? (useMonkeyMux
+              ? buildCompactWindowsPowerShellCommand(
+                  buildWindowsShellHistoryScript(invocation),
+                )
+              : buildWindowsPowerShellCommand(
+                  buildWindowsShellHistoryScript(invocation),
+                ))
         : buildShellHistoryRemoteCommand(invocation);
     try {
+      if (useMonkeyMux) {
+        final result = await monkeyMux
+            .runClientCommand(
+              session,
+              workspace,
+              command,
+              timeout: historyTimeout,
+            )
+            .timeout(historyTimeout);
+        final output = result.output.length > maxHistoryOutputChars
+            ? result.output.substring(0, maxHistoryOutputChars)
+            : result.output;
+        return parseShellHistoryOutput(output);
+      }
       final exec = await openSshExec(session.execute(command), historyTimeout);
       return parseShellHistoryOutput(
         await _collectStdout(
@@ -474,9 +501,8 @@ class ShellCompletionService {
         !_interactiveZshUnsupported.contains(zshProbeKey) &&
         !inTimeoutBackoff) {
       try {
-        final result = await _runInteractiveZshCompletionCommand(
-          session,
-          invocation,
+        final result = await session.runQueuedExec(
+          () => _runInteractiveZshCompletionCommand(session, invocation),
         );
         _interactiveZshTimeoutBackoffUntil.remove(zshProbeKey);
         if (result.didComplete) {
@@ -489,7 +515,7 @@ class ShellCompletionService {
           _interactiveZshUnsupported.add(zshProbeKey);
         }
       } on Object catch (error) {
-        if (error is TimeoutException) {
+        if (error is TimeoutException || error is SSHChannelOpenError) {
           if (_interactiveZshTimeoutBackoffUntil.length >= 64) {
             _interactiveZshTimeoutBackoffUntil.clear();
           }
@@ -508,18 +534,35 @@ class ShellCompletionService {
       }
     }
 
+    final workspace = MonkeyMuxService.workspaceName(session);
+    final monkeyMux = _monkeyMux;
+    final useMonkeyMux = monkeyMux != null && workspace != null;
     final command = session.remoteIsWindows
-        ? buildWindowsPowerShellCommand(
-            buildWindowsShellCompletionScript(invocation),
-          )
+        ? (useMonkeyMux
+              ? buildCompactWindowsPowerShellCommand(
+                  buildWindowsShellCompletionScript(invocation),
+                )
+              : buildWindowsPowerShellCommand(
+                  buildWindowsShellCompletionScript(invocation),
+                ))
         : buildShellCompletionRemoteCommand(invocation);
     try {
-      final exec = await openSshExec(session.execute(command), timeout);
-      return await _collectStdout(
-        exec,
-        outputLimit: maxOutputChars,
-        timeout: timeout,
-      );
+      if (useMonkeyMux) {
+        final result = await monkeyMux
+            .runClientCommand(session, workspace, command, timeout: timeout)
+            .timeout(timeout);
+        return result.output.length > maxOutputChars
+            ? result.output.substring(0, maxOutputChars)
+            : result.output;
+      }
+      return await session.runQueuedExec(() async {
+        final exec = await openSshExec(session.execute(command), timeout);
+        return _collectStdout(
+          exec,
+          outputLimit: maxOutputChars,
+          timeout: timeout,
+        );
+      });
     } on TimeoutException {
       DiagnosticsLogService.instance.warning(
         'shell_completion',
@@ -665,7 +708,8 @@ String _connectionShellKey(
 
 /// Provider for [ShellCompletionService].
 final shellCompletionServiceProvider = Provider<ShellCompletionService>(
-  (ref) => ShellCompletionService(),
+  (ref) =>
+      ShellCompletionService(monkeyMux: ref.watch(monkeyMuxServiceProvider)),
 );
 
 /// Builds a completion invocation from a rendered terminal line snapshot.

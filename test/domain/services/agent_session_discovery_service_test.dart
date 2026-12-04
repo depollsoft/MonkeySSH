@@ -97,6 +97,7 @@ SSHSession _buildAcpSessionListExecSession({
   final session = MockSessionWithChannel();
   final stdoutController = StreamController<Uint8List>();
   final stderrController = StreamController<Uint8List>();
+  final doneCompleter = Completer<void>();
   var listRequestCount = 0;
 
   void send(Map<String, Object?> payload) {
@@ -107,6 +108,7 @@ SSHSession _buildAcpSessionListExecSession({
 
   when(() => session.stdout).thenAnswer((_) => stdoutController.stream);
   when(() => session.stderr).thenAnswer((_) => stderrController.stream);
+  when(() => session.done).thenAnswer((_) => doneCompleter.future);
   when(() => session.write(any())).thenAnswer((invocation) {
     final bytes = invocation.positionalArguments.first as Uint8List;
     final decoded = jsonDecode(utf8.decode(bytes).trim());
@@ -151,6 +153,7 @@ SSHSession _buildAcpSessionListExecSession({
   when(session.close).thenAnswer((_) {
     if (!stdoutController.isClosed) unawaited(stdoutController.close());
     if (!stderrController.isClosed) unawaited(stderrController.close());
+    if (!doneCompleter.isCompleted) doneCompleter.complete();
   });
   return session;
 }

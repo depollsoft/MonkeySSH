@@ -5695,7 +5695,8 @@ class SshSession {
       return Future<void>.value();
     }
     _automaticPortForwardProcessRoots = normalizedRoots;
-    if (_automaticPortProxyHost == null ||
+    if (remoteIsWindows ||
+        _automaticPortProxyHost == null ||
         (_automaticPortForwardWatcherSession == null &&
             _automaticPortForwardTimer == null)) {
       return Future<void>.value();
@@ -5746,15 +5747,17 @@ class SshSession {
     final hasActiveDiscovery =
         _automaticPortForwardWatcherSession != null ||
         _automaticPortForwardTimer != null;
+    final watcherInputsChanged =
+        hostLevelScopeChanged || (!remoteIsWindows && shellTokensChanged);
     if (_automaticPortProxyHost == normalizedProxyHost &&
         hasActiveDiscovery &&
-        !shellTokensChanged &&
-        !hostLevelScopeChanged) {
-      _automaticPortForwardExcludedListeners = Set.unmodifiable(
-        excludedRemoteListeners,
-      );
-      // Only the exclusions changed: re-reconcile the listeners the watcher
-      // already streamed instead of running the discovery exec again.
+        !watcherInputsChanged) {
+      _automaticPortForwardExcludedListeners =
+          Set<RemoteTcpListenerKey>.unmodifiable(excludedRemoteListeners);
+      _automaticPortForwardShellTokens = normalizedShellTokens;
+      // Only the exclusions (or Windows-ignored shell tokens) changed:
+      // re-reconcile the listeners the watcher already streamed instead of
+      // running the discovery exec again.
       final lastSnapshot = _automaticPortForwardLastWatcherSnapshot;
       if (_automaticPortForwardWatcherSession != null && lastSnapshot != null) {
         await _queueAutomaticPortForwardSnapshot(
@@ -5768,9 +5771,7 @@ class SshSession {
       return;
     }
 
-    if (sameProxyHost &&
-        hasActiveDiscovery &&
-        (shellTokensChanged || hostLevelScopeChanged)) {
+    if (sameProxyHost && hasActiveDiscovery && watcherInputsChanged) {
       _automaticPortForwardExcludedListeners = Set.unmodifiable(
         excludedRemoteListeners,
       );
@@ -6537,9 +6538,10 @@ function __flWrite([string]$value){
   $__flStream.Write($bytes,0,$bytes.Length)
   $__flStream.Flush()
 }
+$__flBuf=[byte[]]::new(2)
 $__flEnded=$null
 try{
-  $__flEnded=[System.Console]::OpenStandardInput().ReadAsync((New-Object byte[] 1),0,1)
+  $__flEnded=[System.Console]::OpenStandardInput().ReadAsync($__flBuf,0,1)
 }catch{}
 $previous=$null
 while($true){
@@ -6570,7 +6572,7 @@ while($true){
     if($__flEnded){
       if($__flEnded.Wait(500)){break}
     }else{
-      Start-Sleep -Milliseconds 500
+      break
     }
   }catch{break}
 }

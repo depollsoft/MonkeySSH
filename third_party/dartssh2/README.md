@@ -62,6 +62,15 @@ patch; that would need backpressure on the transport's socket writes.
   although every later session still gets `SSH_AUTH_SOCK`; waiting for that
   refusal failed each later session with `Failed to request agent forwarding`.
 
+`lib/src/ssh_client.dart`:
+
+- `_setUpSession` and `subsystem` call `destroy()` instead of `close()` when a
+  required setup request fails (`env`, `pty-req`, `exec`, `shell`,
+  `subsystem`). `close()` only sends `SSH_MSG_CHANNEL_EOF` when the remote side
+  is still open, so OpenSSH kept unstarted session channels open until
+  disconnect and burned `MaxSessions` slots (for example when Windows OpenSSH
+  refused `AcceptEnv`).
+
 The app's regression tests for these live in
 `test/domain/services/ssh_agent_channel_flood_test.dart` and the opt-in
 `test/integration/ssh_agent_forwarding_sshd_e2e_test.dart`.
