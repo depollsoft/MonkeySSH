@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/app_metadata.dart';
+import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/services/auth_service.dart';
 import '../../domain/services/telemetry_service.dart';
@@ -89,3 +90,77 @@ String settingsAutoLockLabel({
           ? 'Disabled'
           : '$autoLockTimeout minute${autoLockTimeout == 1 ? '' : 's'}'
     : 'Set up app lock first';
+
+/// Concise summary shown on the Appearance row of the Settings hub.
+String settingsAppearanceSummary({
+  required ThemeMode themeMode,
+  required String fontLabel,
+  required double fontSize,
+}) {
+  final mode = switch (themeMode) {
+    ThemeMode.system => 'System',
+    ThemeMode.light => 'Light',
+    ThemeMode.dark => 'Dark',
+  };
+  final compactFont = fontLabel == 'System Monospace'
+      ? 'System Mono'
+      : fontLabel;
+  return '$mode · ${fontSize.round()} pt · $compactFont';
+}
+
+/// Concise summary shown on the Terminal & Input row of the Settings hub.
+String settingsTerminalSummary({
+  required bool wakeLock,
+  required bool pathLinks,
+  required bool sharedClipboard,
+}) {
+  final parts = <String>[
+    if (wakeLock) 'Awake',
+    if (pathLinks) 'Links',
+    if (sharedClipboard) 'Clipboard',
+    'Keyboard',
+  ];
+  return parts.take(3).join(' · ');
+}
+
+/// Concise summary shown on the Agents row of the Settings hub.
+String settingsAgentsSummary({
+  required AgentWindowModePreference windowMode,
+  required bool handoffEnabled,
+}) => '${windowMode.label} · Handoff ${handoffEnabled ? 'on' : 'off'}';
+
+/// Concise summary shown on the Notifications row of the Settings hub.
+String settingsNotificationsSummary({
+  required bool bellSound,
+  required bool desktopNotifications,
+  required bool pushAvailable,
+  required bool pushEnabled,
+}) {
+  final inSession = switch ((bellSound, desktopNotifications)) {
+    (true, true) => 'Bell & desktop',
+    (true, false) => 'Bell only',
+    (false, true) => 'Desktop only',
+    (false, false) => 'In-session off',
+  };
+  if (!pushAvailable) {
+    return inSession;
+  }
+  return '$inSession · Push ${pushEnabled ? 'on' : 'off'}';
+}
+
+/// Concise trust summary shown on the Security & Privacy row of the hub.
+String settingsSecuritySummary({
+  required AuthState authState,
+  required bool telemetryAvailable,
+  required bool telemetryEnabled,
+}) {
+  final lockPart = switch (authState) {
+    AuthState.unknown => 'Checking lock',
+    AuthState.locked || AuthState.unlocked => 'App lock on',
+    AuthState.notConfigured => 'App lock off',
+  };
+  if (!telemetryAvailable) {
+    return lockPart;
+  }
+  return '$lockPart · Analytics ${telemetryEnabled ? 'on' : 'off'}';
+}

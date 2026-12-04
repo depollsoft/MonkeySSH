@@ -1,0 +1,142 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../../domain/models/host_cli_launch_preferences.dart';
+import '../../../domain/models/monetization.dart';
+import '../../../domain/services/monetization_service.dart';
+import '../../../domain/services/settings_service.dart';
+import '../../widgets/premium_access.dart';
+import '../../widgets/premium_badge.dart';
+import '../acp_custom_providers_screen.dart';
+import '../acp_mcp_servers_screen.dart';
+import 'settings_components.dart';
+
+/// Agents category body: default agent window mode, update indicators,
+/// handoff, custom ACP agents, and MCP servers.
+class AgentsSettingsBody extends ConsumerWidget {
+  /// Creates an [AgentsSettingsBody].
+  const AgentsSettingsBody({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final theme = Theme.of(context);
+    final agentWindowMode = ref.watch(
+      agentWindowModePreferenceNotifierProvider,
+    );
+    final agentAccess =
+        ref.watch(monetizationStateProvider).asData?.value ??
+        ref.read(monetizationServiceProvider).currentState;
+    final canManageAgents = agentAccess.allowsFeature(
+      MonetizationFeature.agentManagement,
+    );
+    final agentUpdateNotifications = ref.watch(
+      agentUpdateNotificationsNotifierProvider,
+    );
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
+      children: [
+        const SettingsSectionHeader(title: 'sessions', topPadding: 12),
+        SettingsGroupCard(
+          children: [
+            ListTile(
+              key: const ValueKey('settings-agent-window-mode'),
+              leading: Icon(
+                Icons.view_agenda_outlined,
+                size: 22,
+                color: settingsSecondaryColor(context),
+              ),
+              title: const Text('Agent window mode'),
+              subtitle: Text(
+                '${agentWindowMode.label}\n${agentWindowMode.explanation}',
+                maxLines: 3,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  fontSize: 13,
+                  color: settingsSecondaryColor(context),
+                ),
+              ),
+              trailing: Icon(
+                Icons.chevron_right_rounded,
+                size: 20,
+                color: settingsSecondaryColor(context).withAlpha(180),
+              ),
+              onTap: () =>
+                  _showAgentWindowModeDialog(context, ref, agentWindowMode),
+            ),
+            SwitchListTile(
+              key: const ValueKey('settings-agent-update-notifications'),
+              secondary: Icon(
+                Icons.system_update_alt_rounded,
+                size: 22,
+                color: settingsSecondaryColor(context),
+              ),
+              title: Row(
+                children: [
+                  const Expanded(child: Text('Agent update indicators')),
+                  if (!canManageAgents) const PremiumBadge(),
+                ],
+              ),
+              subtitle: Text(
+                'Show a dot on the terminal menu when CLI updates are available',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  fontSize: 13,
+                  color: settingsSecondaryColor(context),
+                ),
+              ),
+              value: canManageAgents && agentUpdateNotifications,
+              onChanged: (value) async {
+                if (!await requireMonetizationFeatureAccess(
+                      context: context,
+                      ref: ref,
+                      feature: MonetizationFeature.agentManagement,
+                    ) ||
+                    !context.mounted) {
+                  return;
+                }
+                await ref
+                    .read(agentUpdateNotificationsNotifierProvider.notifier)
+                    .setEnabled(enabled: value);
+              },
+            ),
+            SettingsSwitchRow(
+              provider: acpAgentHandoffNotifierProvider,
+              icon: Icons.swap_horiz,
+              title: 'Agent handoff',
+              badge: const SettingsValuePill(label: 'beta'),
+              subtitle: 'Let agents delegate to other host agents and start “Any agent” chats',
+              setEnabled: (notifier, {required enabled}) =>
+                  notifier.setEnabled(enabled: enabled),
+            ),
+          ],
+        ),
+        const SettingsSectionHeader(title: 'extensions'),
+        const SettingsGroupCard(
+          children: [
+            AcpCustomProvidersSettingsTile(),
+            AcpMcpServersSettingsTile(),
+          ],
+        ),
+      ],
+    );
+  }
+
+  void _showAgentWindowModeDialog(
+    BuildContext context,
+    WidgetRef ref,
+    AgentWindowModePreference current,
+  ) => showSettingsChoiceDialog(
+    context: context,
+    title: 'Agent window mode',
+    current: current,
+    options: AgentWindowModePreference.values,
+    label: (preference) => preference.label,
+    subtitle: (preference) => preference.explanation,
+    explanation: const Text(
+      'Choose the default for agents that support both experiences. '
+      'You can still pick a different mode from the window menu.',
+    ),
+    onSelected: ref
+        .read(agentWindowModePreferenceNotifierProvider.notifier)
+        .setPreference,
+  );
+}
