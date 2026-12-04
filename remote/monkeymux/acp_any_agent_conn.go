@@ -57,6 +57,15 @@ func newAnyConn(w io.Writer) *anyConn {
 	return &anyConn{w: w, pending: map[string]anyPending{}, done: make(chan struct{})}
 }
 
+func (c *anyConn) closed() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *anyConn) writeRaw(data []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()

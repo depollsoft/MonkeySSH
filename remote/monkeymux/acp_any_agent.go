@@ -45,6 +45,8 @@ var (
 	// agents the machine has.
 	anyAgentConfigWait = 45 * time.Second
 	anyAgentStartWait  = 3 * time.Minute
+	// anyAgentSteerWait bounds how long a steer waits for backend acknowledgement.
+	anyAgentSteerWait = time.Minute
 	// anyAgentIdleLife is how long an agent the user switched away from
 	// keeps running, and anyAgentProbeLife how long one that was only
 	// started to list its models does.
@@ -194,8 +196,10 @@ type anyAgentRouter struct {
 	// id the client saw.
 	routes    map[string]anyRoute
 	nextRoute int
-	models    anyModelCache
-	probes    chan struct{}
+	// steers tracks cancellable in-flight client steering requests by request key.
+	steers map[string]context.CancelFunc
+	models anyModelCache
+	probes chan struct{}
 }
 
 func newAnyAgentRouter(out io.Writer, store *anyStore, launch anyBackendLauncher) *anyAgentRouter {
@@ -206,6 +210,7 @@ func newAnyAgentRouter(out io.Writer, store *anyStore, launch anyBackendLauncher
 		configured: make(chan struct{}),
 		sessions:   map[string]*anySession{},
 		routes:     map[string]anyRoute{},
+		steers:     map[string]context.CancelFunc{},
 		models:     store.loadModels(),
 		probes:     make(chan struct{}, 2),
 	}
@@ -362,7 +367,8 @@ func (a *anyAgentRouter) clientRequest(frame anyFrame, _ []byte) {
 	case "session/prompt":
 		go a.prompt(frame)
 	case "_session/steering":
-		go a.steer(frame)
+		ctx, cancel := a.beginSteer(frame.ID)
+		go a.steer(ctx, cancel, frame)
 	case "session/set_config_option":
 		a.setConfigOption(frame)
 	default:
@@ -442,6 +448,21 @@ func (a *anyAgentRouter) clientNotify(frame anyFrame, raw []byte) {
 				continue
 			}
 			backend.conn.notify("session/cancel", map[string]string{"sessionId": backend.sessionID})
+		}
+	case "$/cancel_request":
+		var params struct {
+			RequestID json.RawMessage `json:"requestId"`
+		}
+		if json.Unmarshal(frame.Params, &params) != nil || len(params.RequestID) == 0 {
+			return
+		}
+		key := acpRequestKey(params.RequestID)
+		a.mu.Lock()
+		cancel := a.steers[key]
+		delete(a.steers, key)
+		a.mu.Unlock()
+		if cancel != nil {
+			cancel()
 		}
 	}
 }
@@ -1578,14 +1599,26 @@ func (a *anyAgentRouter) showStatus(session *anySession, backend *anyBackend, ki
 
 // publish sends a part of the conversation to the client and stores it.
 func (a *anyAgentRouter) publish(session *anySession, frame []byte, via *anyBackend, toClient bool) {
+	a.publishBatch(session, [][]byte{frame}, via, toClient)
+}
+
+// publishBatch stores and optionally forwards frames as one contiguous unit.
+func (a *anyAgentRouter) publishBatch(session *anySession, frames [][]byte, via *anyBackend, toClient bool) {
+	if len(frames) == 0 {
+		return
+	}
 	session.emit.Lock()
 	defer session.emit.Unlock()
-	if toClient {
-		_ = a.client.writeRaw(frame)
+	for _, frame := range frames {
+		if toClient {
+			_ = a.client.writeRaw(frame)
+		}
+		a.store.appendUpdate(session.id, frame)
 	}
-	a.store.appendUpdate(session.id, frame)
 	a.mu.Lock()
-	session.items.add(frame, session.id, via)
+	for _, frame := range frames {
+		session.items.add(frame, session.id, via)
+	}
 	a.mu.Unlock()
 }
 
@@ -1784,7 +1817,28 @@ func (a *anyAgentRouter) leaveTurn(session *anySession, backend *anyBackend) {
 	a.mu.Unlock()
 }
 
-func (a *anyAgentRouter) steer(frame anyFrame) {
+func (a *anyAgentRouter) beginSteer(id json.RawMessage) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), anyAgentSteerWait)
+	key := acpRequestKey(id)
+	a.mu.Lock()
+	if a.steers == nil {
+		a.steers = map[string]context.CancelFunc{}
+	}
+	a.steers[key] = cancel
+	a.mu.Unlock()
+	return ctx, cancel
+}
+
+func (a *anyAgentRouter) endSteer(id json.RawMessage, cancel context.CancelFunc) {
+	key := acpRequestKey(id)
+	a.mu.Lock()
+	delete(a.steers, key)
+	a.mu.Unlock()
+	cancel()
+}
+
+func (a *anyAgentRouter) steer(ctx context.Context, cancel context.CancelFunc, frame anyFrame) {
+	defer a.endSteer(frame.ID, cancel)
 	session := a.session(frame.Params)
 	if session == nil {
 		a.client.respond(frame.ID, nil, anyError(-32602, "Unknown session."))
@@ -1815,33 +1869,41 @@ func (a *anyAgentRouter) steer(frame anyFrame) {
 	sent := anyUsableBlocks(blocks, backend)
 	a.mu.Unlock()
 
+	if backend.conn.closed() {
+		a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": "noRunningTurn"}, nil)
+		return
+	}
+
 	params["sessionId"], _ = json.Marshal(nativeSessionID)
 	params["prompt"], _ = json.Marshal(sent)
 	params["_meta"] = anySteeringMeta(params["_meta"])
 
-	result, failure := backend.conn.call(context.Background(), "_session/steering", params)
+	stamp := time.Now().UnixNano()
+	messageID := fmt.Sprintf("monkeymux-any-user-%d", stamp)
+	stored := make([][]byte, 0, len(blocks))
+	for _, block := range blocks {
+		stored = append(stored, anyUpdateFrame(session.id, "user_message_chunk", messageID, block))
+	}
+
+	result, failure := backend.conn.callFirst(ctx, "_session/steering", params, func(result json.RawMessage) {
+		var answer struct {
+			Outcome string `json:"outcome"`
+		}
+		if json.Unmarshal(result, &answer) == nil && answer.Outcome == "injected" {
+			a.publishBatch(session, stored, backend, false)
+		}
+	})
 	if failure != nil {
+		if ctx.Err() != nil {
+			a.client.respond(frame.ID, nil, anyError(-32800, "Steering acknowledgement was cancelled or timed out."))
+			return
+		}
 		if failure == errAnyAgentStopped {
-			a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": "noRunningTurn"}, nil)
+			a.client.respond(frame.ID, nil, anyError(-32800, "The agent stopped before confirming steering."))
 			return
 		}
 		a.client.respond(frame.ID, nil, failure)
 		return
-	}
-	var answer struct {
-		Outcome string `json:"outcome"`
-	}
-	if json.Unmarshal(result, &answer) == nil && answer.Outcome == "injected" {
-		stamp := time.Now().UnixNano()
-		for _, block := range blocks {
-			a.publish(session, anyUpdateFrame(session.id, "user_message_chunk",
-				fmt.Sprintf("monkeymux-any-user-%d", stamp), block), backend, false)
-		}
-		a.mu.Lock()
-		if session.turn == backend {
-			backend.seen = max(backend.seen, session.items.frames)
-		}
-		a.mu.Unlock()
 	}
 	a.client.respond(frame.ID, result, nil)
 }
