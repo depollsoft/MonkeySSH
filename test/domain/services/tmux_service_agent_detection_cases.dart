@@ -810,6 +810,61 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
           ),
         ).called(1);
       });
+
+      test(
+        'wraps POSIX detection command with login profile over MonkeyMux',
+        () async {
+          final client = MockSshClient();
+          final session =
+              SshSession(
+                  connectionId: 882,
+                  hostId: 2,
+                  client: client,
+                  config: const SshConnectionConfig(
+                    hostname: 'unix.example.com',
+                    port: 22,
+                    username: 'dev',
+                  ),
+                )
+                ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+                ..remoteMuxSessionName = 'work';
+          final monkeyMux = _MockMonkeyMuxService();
+          final service = TmuxService(monkeyMux: monkeyMux);
+          addTearDown(() => service.clearCache(882));
+
+          when(
+            () => monkeyMux.runClientCommand(
+              session,
+              'work',
+              any(),
+              priority: any(named: 'priority'),
+            ),
+          ).thenAnswer(
+            (_) async => const TerminalClientCommandResult(
+              output: '/home/dev/.local/bin/claude\n',
+              exitCode: 0,
+            ),
+          );
+
+          final tools = await service.detectInstalledAgentTools(session);
+
+          expect(tools, {AgentLaunchTool.claudeCode});
+          verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+          verify(
+            () => monkeyMux.runClientCommand(
+              session,
+              'work',
+              any(
+                that: allOf(
+                  contains('.profile'),
+                  contains('.zprofile'),
+                  contains('export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8;'),
+                ),
+              ),
+            ),
+          ).called(1);
+        },
+      );
     });
   });
 }

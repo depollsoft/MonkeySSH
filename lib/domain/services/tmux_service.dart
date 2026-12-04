@@ -461,7 +461,7 @@ class TmuxService implements RemoteMultiplexerService {
             ? buildWindowsPowerShellCommand(
                 buildWindowsAgentToolDetectionScript(),
               )
-            : buildAgentToolDetectionCommand();
+            : _wrapCommand(session, buildAgentToolDetectionCommand());
         output = (await monkeyMux.runClientCommand(
           session,
           workspace,

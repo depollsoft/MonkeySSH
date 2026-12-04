@@ -141,11 +141,9 @@ void main() {
           } else {
             expect(stdout.hasListener, isFalse);
           }
-          if (opens) {
-            verify(channel.close).called(1);
-          } else {
-            verify(channel.channel.destroy).called(1);
-          }
+          // Timed-out or abandoned probes destroy the channel (sending
+          // CHANNEL_CLOSE rather than only EOF) so sshd releases the slot.
+          verify(channel.channel.destroy).called(1);
           verify(() => harness.client.execute(any(), pty: any(named: 'pty')))
               .called(1);
           stdout.close().ignore();
