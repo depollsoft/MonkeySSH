@@ -160,6 +160,25 @@ void registerAppPushNativeConfigTests() {
       expect(delegate, contains('willPresent notification: UNNotification'));
       expect(delegate, contains('didReceive response: UNNotificationResponse'));
       expect(delegate, contains('completionHandler([])'));
+      expect(
+        delegate,
+        contains('didReceiveRemoteNotification userInfo: [AnyHashable: Any]'),
+      );
     });
+
+    test(
+      'iOS enables remote-notification background mode for silent clears',
+      () {
+        final plist = read('ios/Runner/Info.plist');
+        expect(
+          plist,
+          matches(
+            RegExp(
+              r'<key>UIBackgroundModes</key>\s*<array>[\s\S]*?<string>remote-notification</string>[\s\S]*?</array>',
+            ),
+          ),
+        );
+      },
+    );
   });
 }

@@ -76,15 +76,60 @@ class PushNotificationPost {
 /// Posts a [PushNotificationPost].
 typedef PushNotificationPoster = Future<void> Function(PushNotificationPost);
 
+/// A decrypted window-close clear event ready to remove matching delivered
+/// notifications on Android.
+@immutable
+class PushNotificationClearRequest {
+  /// Creates a clear request.
+  const PushNotificationClearRequest({
+    required this.hostRef,
+    required this.sessionName,
+    required this.windowId,
+    required this.timestamp,
+    required this.seed,
+    this.hostId,
+    this.bridgeId,
+  });
+
+  /// The host reference from the clear payload.
+  final String hostRef;
+
+  /// The MonkeyMux session name.
+  final String sessionName;
+
+  /// The closed MonkeyMux window id (such as `@3`).
+  final String windowId;
+
+  /// When the host closed the window; pushes newer than this stay.
+  final DateTime timestamp;
+
+  /// The device's 32-byte X25519 private key, used to inspect active pushes.
+  final Uint8List seed;
+
+  /// The saved host id for [hostRef], when known, used to match local alerts.
+  final int? hostId;
+
+  /// The closed native ACP bridge id, when the closed window was a native
+  /// agent window.
+  final String? bridgeId;
+}
+
+/// Removes active notifications matching a [PushNotificationClearRequest].
+typedef PushNotificationClearer = Future<void> Function(
+  PushNotificationClearRequest,
+);
+
 /// Builds and posts the notification for a data-only push: the decrypted text
 /// when this phone's context opens the payload, otherwise the generic text
-/// for the clear-text kind `k`. Data from anything but a MonkeySSH push is
-/// ignored.
+/// for the clear-text kind `k`. A `clear` push never posts a notification and
+/// instead removes active notifications for the closed window. Data from
+/// anything but a MonkeySSH push is ignored.
 Future<void> showPushNotificationFromData(
   Map<String, dynamic> data, {
   PushNotificationContextStore store =
       const PlatformPushNotificationContextStore(),
   PushNotificationPoster? post,
+  PushNotificationClearer? clear,
 }) async {
   final payload = data['p'];
   final clearKind = PushEventKind.tryParse(data['k']);
@@ -97,17 +142,37 @@ Future<void> showPushNotificationFromData(
   var id = pushNotificationIdFor(collapse);
   var replaces = const <int>[];
   DateTime? timestamp;
-  final event = await _openPayload(store, payload);
-  if (event != null) {
+  final opened = await _openPayload(store, payload);
+  if (clearKind == PushEventKind.clear ||
+      opened?.event.kind == PushEventKind.clear) {
+    if (opened != null &&
+        opened.event.kind == PushEventKind.clear &&
+        opened.event.sessionName != null &&
+        opened.event.windowId != null) {
+      await (clear ?? _clearWithPlugin)(
+        PushNotificationClearRequest(
+          hostRef: opened.event.hostRef,
+          sessionName: opened.event.sessionName!,
+          windowId: opened.event.windowId!,
+          timestamp: opened.event.timestamp,
+          seed: opened.seed,
+          hostId: opened.hostId,
+          bridgeId: opened.event.bridgeId,
+        ),
+      );
+    }
+    return;
+  }
+  if (opened != null) {
     // A host's registration can still ask for a kind turned off while it
     // was out of reach; what the user turned off does not show.
-    if (!event.allowed) return;
-    kind = event.event.kind;
-    text = pushNotificationText(event.event, hostLabel: event.hostLabel);
-    timestamp = event.event.timestamp;
-    final hostId = event.hostId;
-    final session = event.event.sessionName;
-    final window = event.event.windowId;
+    if (!opened.allowed) return;
+    kind = opened.event.kind;
+    text = pushNotificationText(opened.event, hostLabel: opened.hostLabel);
+    timestamp = opened.event.timestamp;
+    final hostId = opened.hostId;
+    final session = opened.event.sessionName;
+    final window = opened.event.windowId;
     if (hostId != null && session != null && window != null) {
       final request =
           kind == PushEventKind.permission || kind == PushEventKind.input;
@@ -117,7 +182,7 @@ Future<void> showPushNotificationFromData(
         hostId,
         session,
         window,
-        request: request || event.event.request,
+        request: request || opened.event.request,
       );
       // The bell the app raised for this request, before the program
       // reported it, is in the other slot.
@@ -139,7 +204,15 @@ Future<void> showPushNotificationFromData(
   );
 }
 
-Future<({PushEvent event, String? hostLabel, int? hostId, bool allowed})?>
+Future<
+  ({
+    PushEvent event,
+    Uint8List seed,
+    String? hostLabel,
+    int? hostId,
+    bool allowed,
+  })?
+>
 _openPayload(PushNotificationContextStore store, String payload) async {
   try {
     final context = PushNotificationContext.decode(await store.read());
@@ -150,12 +223,94 @@ _openPayload(PushNotificationContextStore store, String payload) async {
     if (event == null) return null;
     return (
       event: event,
+      seed: context.seed,
       hostLabel: context.hosts[event.hostRef],
       hostId: context.hostIds[event.hostRef],
       allowed: context.allows(event),
     );
   } on Object {
     return null;
+  }
+}
+
+/// Returns the active notifications that belong to the closed window named by
+/// [request].
+Future<List<ActiveNotification>> matchingActiveNotificationsForClear(
+  Iterable<ActiveNotification> active,
+  PushNotificationClearRequest request,
+) async {
+  final device = await pushDeviceKeyPairFromSeed(request.seed);
+  final matched = <ActiveNotification>[];
+  for (final notification in active) {
+    final id = notification.id;
+    final payload = notification.payload;
+    if (id == null || payload == null || payload.isEmpty) continue;
+    final pushPayload = decodePushTapPayload(payload);
+    if (pushPayload != null) {
+      final plaintext = await openPushPayload(
+        device: device,
+        payload: pushPayload,
+      );
+      final event = plaintext == null ? null : PushEvent.tryParse(plaintext);
+      if (event != null &&
+          event.kind != PushEventKind.clear &&
+          event.kind != PushEventKind.test &&
+          event.hostRef == request.hostRef &&
+          event.sessionName == request.sessionName &&
+          event.windowId == request.windowId &&
+          !event.timestamp.isAfter(request.timestamp)) {
+        matched.add(notification);
+      }
+      continue;
+    }
+    final hostId = request.hostId;
+    if (hostId == null) continue;
+    if (TmuxAlertNotificationPayload.decode(payload) case final alert?) {
+      if (alert.hostId == hostId &&
+          alert.tmuxSessionName == request.sessionName &&
+          alert.windowId == request.windowId) {
+        matched.add(notification);
+      }
+      continue;
+    }
+    if (TerminalNotificationPayload.decode(payload) case final notice?) {
+      if (notice.hostId == hostId &&
+          notice.tmuxSessionName == request.sessionName &&
+          notice.tmuxWindowId == request.windowId) {
+        matched.add(notification);
+      }
+      continue;
+    }
+    if (AcpNotificationPayload.decode(payload) case final chat?) {
+      if (request.bridgeId != null &&
+          chat.hostId == hostId &&
+          chat.bridgeId == request.bridgeId) {
+        matched.add(notification);
+      }
+    }
+  }
+  return matched;
+}
+
+Future<void> _clearWithPlugin(PushNotificationClearRequest request) async {
+  try {
+    final plugin = FlutterLocalNotificationsPlugin();
+    await plugin.initialize(
+      settings: const InitializationSettings(
+        android: AndroidInitializationSettings('ic_notification_monkey'),
+      ),
+    );
+    final active = await plugin.getActiveNotifications();
+    for (final notification in await matchingActiveNotificationsForClear(
+      active,
+      request,
+    )) {
+      await plugin.cancel(id: notification.id!, tag: notification.tag);
+    }
+  } on MissingPluginException {
+    // Tests run without platform plugins.
+  } on PlatformException {
+    // Best effort: what could not be removed stays until cleared.
   }
 }
 
@@ -192,7 +347,9 @@ Future<void> _postWithPlugin(PushNotificationPost post) async {
       PushEventKind.permission ||
       PushEventKind.input ||
       PushEventKind.test => true,
-      PushEventKind.finished || PushEventKind.alert => false,
+      PushEventKind.finished ||
+      PushEventKind.alert ||
+      PushEventKind.clear => false,
     };
     await plugin.show(
       id: post.id,

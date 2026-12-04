@@ -24,7 +24,8 @@ struct PushNotificationPresentation: Equatable {
   ) -> PushNotificationPresentation? {
     guard
       let plaintext = PushPayloadCipher.open(payload: payload, seed: context.seed),
-      let event = PushPayloadEvent(plaintext: plaintext)
+      let event = PushPayloadEvent(plaintext: plaintext),
+      event.kind != .clear
     else {
       return nil
     }
@@ -43,14 +44,16 @@ struct PushNotificationPresentation: Equatable {
 }
 
 /// What the app shares with the extension through the keychain:
-/// `{"v":1,"seed":"<base64url X25519 private key>","hosts":{"<hostRef>":"<label>"}}`.
+/// `{"v":1,"seed":"<base64url X25519 private key>","hosts":{"<hostRef>":"<label>"},"ids":{"<hostRef>":3}}`.
 struct PushNotificationContext {
   let seed: Data
   let hosts: [String: String]
+  let hostIds: [String: Int64]
 
-  init(seed: Data, hosts: [String: String]) {
+  init(seed: Data, hosts: [String: String], hostIds: [String: Int64] = [:]) {
     self.seed = seed
     self.hosts = hosts
+    self.hostIds = hostIds
   }
 
   /// Parses the stored JSON. Unknown fields are ignored; anything else
@@ -74,7 +77,15 @@ struct PushNotificationContext {
         }
       }
     }
-    self.init(seed: seed, hosts: hosts)
+    var hostIds: [String: Int64] = [:]
+    if let entries = root["ids"] as? [String: Any] {
+      for (hostRef, rawId) in entries {
+        if let id = PushJSON.integer(rawId) {
+          hostIds[hostRef] = id
+        }
+      }
+    }
+    self.init(seed: seed, hosts: hosts, hostIds: hostIds)
   }
 }
 
@@ -84,12 +95,18 @@ enum PushEventKind: String {
   case finished
   case alert
   case test
+  case clear
 }
 
 /// A decrypted payload. Mirrors the checks of Dart's `PushEvent.tryParse`.
 struct PushPayloadEvent {
   let hostRef: String
   let kind: PushEventKind
+  let ts: Int64
+  /// MonkeyMux window id such as `@3`, nil when absent or malformed.
+  let window: String?
+  /// Native ACP bridge id, when present.
+  let bridgeId: String?
   /// The MonkeyMux session, nil when absent or blank.
   let sessionId: String?
   let agent: String?
@@ -114,6 +131,19 @@ struct PushPayloadEvent {
     }
     self.hostRef = hostRef
     self.kind = kind
+    self.ts = ts
+    if let rawWindow = root["window"] as? String,
+      PushPayloadEvent.isValidWindowId(rawWindow)
+    {
+      window = rawWindow
+    } else {
+      window = nil
+    }
+    if let rawBridge = root["bridgeId"] as? String, !rawBridge.isEmpty {
+      bridgeId = rawBridge
+    } else {
+      bridgeId = nil
+    }
     if let session = root["sessionId"] as? String,
       !PushNotificationText.trimmed(session).isEmpty
     {
@@ -123,6 +153,13 @@ struct PushPayloadEvent {
     }
     agent = root["agent"] as? String
     windowTitle = (root["title"] as? String).flatMap(PushPayloadEvent.cleanTitle)
+  }
+
+  private static func isValidWindowId(_ value: String) -> Bool {
+    guard value.hasPrefix("@"), value.count > 1 else {
+      return false
+    }
+    return value.dropFirst().unicodeScalars.allSatisfy { ("0"..."9").contains($0) }
   }
 
   /// Runs of whitespace and control characters become one space, as Dart's
@@ -184,7 +221,7 @@ enum PushNotificationText {
       return label.map { "\($0) finished" } ?? "Agent finished"
     case .alert:
       return "Terminal alert"
-    case .test:
+    case .test, .clear:
       return "MonkeySSH"
     }
   }
@@ -348,5 +385,95 @@ enum PushJSON {
       return nil
     }
     return number.int64Value
+  }
+}
+
+/// A delivered notification inspected when handling a silent `clear` push.
+struct DeliveredNotificationCandidate {
+  let id: String
+  let pushPayload: String?
+  let localPayload: String?
+}
+
+/// Matches delivered notifications in Notification Center against a silent
+/// window-close `clear` push.
+enum PushNotificationClear {
+  static func matchingIdentifiers(
+    clearPayload: String,
+    context: PushNotificationContext,
+    delivered: [DeliveredNotificationCandidate]
+  ) -> [String] {
+    guard
+      let plaintext = PushPayloadCipher.open(payload: clearPayload, seed: context.seed),
+      let clear = PushPayloadEvent(plaintext: plaintext),
+      clear.kind == .clear,
+      let sessionId = clear.sessionId,
+      let window = clear.window
+    else {
+      return []
+    }
+    let hostId = context.hostIds[clear.hostRef]
+    return delivered.compactMap { candidate in
+      if let pushPayload = candidate.pushPayload {
+        guard
+          let itemPlaintext = PushPayloadCipher.open(payload: pushPayload, seed: context.seed),
+          let item = PushPayloadEvent(plaintext: itemPlaintext),
+          item.kind != .clear,
+          item.kind != .test,
+          item.hostRef == clear.hostRef,
+          item.sessionId == sessionId,
+          item.window == window,
+          item.ts <= clear.ts
+        else {
+          return nil
+        }
+        return candidate.id
+      }
+      if let localPayload = candidate.localPayload, let hostId {
+        if matchesLocalPayload(
+          localPayload,
+          hostId: hostId,
+          sessionId: sessionId,
+          window: window,
+          bridgeId: clear.bridgeId
+        ) {
+          return candidate.id
+        }
+      }
+      return nil
+    }
+  }
+
+  private static func matchesLocalPayload(
+    _ raw: String,
+    hostId: Int64,
+    sessionId: String,
+    window: String,
+    bridgeId: String?
+  ) -> Bool {
+    guard
+      let data = raw.data(using: .utf8),
+      let object = try? JSONSerialization.jsonObject(with: data),
+      let root = object as? [String: Any],
+      let type = root["type"] as? String,
+      PushJSON.integer(root["hostId"]) == hostId
+    else {
+      return false
+    }
+    switch type {
+    case "tmux-alert":
+      return (root["tmuxSessionName"] as? String) == sessionId
+        && (root["windowId"] as? String) == window
+    case "terminal-notification":
+      return (root["tmuxSessionName"] as? String) == sessionId
+        && (root["tmuxWindowId"] as? String) == window
+    case "acp-notification":
+      guard let bridgeId else {
+        return false
+      }
+      return (root["bridgeId"] as? String) == bridgeId
+    default:
+      return false
+    }
   }
 }

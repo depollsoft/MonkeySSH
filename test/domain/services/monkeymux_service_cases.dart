@@ -2791,6 +2791,110 @@ void registerDomainServicesMonkeymuxServiceTests() {
           expect(executeCalls, 1);
         },
       );
+
+      test('emits sessionWindowStates for initial lists, window_removed, and missing windows', () async {
+        const bridge = '0123456789abcdef0123456789abcdef';
+        final client = MockSshClient();
+        when(() => client.isClosed).thenReturn(false);
+        final session = _buildSession(client, connectionId: 88903);
+        final installer = _MockMonkeyMuxInstaller();
+        when(
+          () => installer.ensureInstalled(
+            session,
+            priority: any(named: 'priority'),
+          ),
+        ).thenAnswer((_) async => _fakeInstallation);
+
+        final stdoutController = StreamController<Uint8List>();
+        final control = _buildSilentControlSession(stdoutController);
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => control);
+
+        final service = MonkeyMuxService(installer: installer);
+        addTearDown(() => service.clearCache(88903));
+
+        final states = <MonkeyMuxSessionWindowState>[];
+        final stateSub = MonkeyMuxService.sessionWindowStates.listen(
+          states.add,
+        );
+        addTearDown(stateSub.cancel);
+        final watchSub = service
+            .watchWindowChanges(session, 'work')
+            .listen((_) {});
+        addTearDown(watchSub.cancel);
+        await pumpEventQueue();
+
+        void send(Map<String, Object?> payload) {
+          stdoutController.add(
+            Uint8List.fromList(utf8.encode('${jsonEncode(payload)}\n')),
+          );
+        }
+
+        // Initial window list publishes the authoritative live set.
+        send({
+          'type': 'window_list',
+          'status': 'ok',
+          'windows': [
+            {..._fakeWindowJson, 'id': '@1', 'index': 0},
+            {
+              ..._fakeWindowJson,
+              'id': '@2',
+              'index': 1,
+              'nativeAcpBridgeId': bridge,
+            },
+          ],
+        });
+        await pumpEventQueue();
+        expect(states, hasLength(1));
+        expect(states.single.hostId, session.hostId);
+        expect(states.single.sessionName, 'work');
+        expect(states.single.liveWindowIds, {'@1', '@2'});
+        expect(states.single.closedWindowIds, isEmpty);
+
+        // Adding a new window without closing any does not emit.
+        send({
+          'type': 'window_list',
+          'status': 'ok',
+          'windows': [
+            {..._fakeWindowJson, 'id': '@1', 'index': 0},
+            {
+              ..._fakeWindowJson,
+              'id': '@2',
+              'index': 1,
+              'nativeAcpBridgeId': bridge,
+            },
+            {..._fakeWindowJson, 'id': '@3', 'index': 2},
+          ],
+        });
+        await pumpEventQueue();
+        expect(states, hasLength(1));
+
+        // window_removed reports the closed window and its cached bridge id.
+        send({
+          'type': 'window_removed',
+          'status': 'ok',
+          'window': {'id': '@2'},
+        });
+        await pumpEventQueue();
+        expect(states, hasLength(2));
+        expect(states.last.closedWindowIds, {'@2'});
+        expect(states.last.closedBridgeIds, {bridge});
+
+        // Subsequent window_list reports the reduced live set and removed id.
+        send({
+          'type': 'window_list',
+          'status': 'ok',
+          'windows': [
+            {..._fakeWindowJson, 'id': '@1', 'index': 0},
+            {..._fakeWindowJson, 'id': '@3', 'index': 1},
+          ],
+        });
+        await pumpEventQueue();
+        expect(states, hasLength(3));
+        expect(states.last.liveWindowIds, {'@1', '@3'});
+        expect(states.last.closedWindowIds, {'@2'});
+        expect(states.last.closedBridgeIds, {bridge});
+      });
     });
   });
 }

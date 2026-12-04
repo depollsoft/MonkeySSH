@@ -103,6 +103,75 @@ import UserNotifications
     completeOnce()
   }
 
+  // Handles silent window-close `clear` pushes natively in Swift so delivered
+  // notifications are removed even while the app is suspended in the
+  // background, without starting a Dart isolate. When active in the
+  // foreground, also forwards to Flutter so in-app snackbars dismiss too.
+  override func application(
+    _ application: UIApplication,
+    didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+    fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+  ) {
+    guard
+      (userInfo["k"] as? String) == "clear",
+      let clearPayload = userInfo["p"] as? String
+    else {
+      super.application(
+        application,
+        didReceiveRemoteNotification: userInfo,
+        fetchCompletionHandler: completionHandler
+      )
+      return
+    }
+    if application.applicationState == .active {
+      super.application(
+        application,
+        didReceiveRemoteNotification: userInfo,
+        fetchCompletionHandler: { _ in }
+      )
+    }
+    guard let accessGroup = PushNotificationContextKeychain.accessGroup() else {
+      completionHandler(.noData)
+      return
+    }
+    let queue = pushNotificationContextQueue
+    queue.async {
+      guard
+        let stored = PushNotificationContextKeychain.read(accessGroup: accessGroup),
+        let context = PushNotificationContext(json: stored)
+      else {
+        DispatchQueue.main.async { completionHandler(.noData) }
+        return
+      }
+      let center = UNUserNotificationCenter.current()
+      center.getDeliveredNotifications { notifications in
+        let candidates = notifications.map { notification -> DeliveredNotificationCandidate in
+          let request = notification.request
+          let info = request.content.userInfo
+          let pushPayload =
+            request.trigger is UNPushNotificationTrigger ? (info["p"] as? String) : nil
+          let localPayload = pushPayload == nil ? (info["payload"] as? String) : nil
+          return DeliveredNotificationCandidate(
+            id: request.identifier,
+            pushPayload: pushPayload,
+            localPayload: localPayload
+          )
+        }
+        let ids = PushNotificationClear.matchingIdentifiers(
+          clearPayload: clearPayload,
+          context: context,
+          delivered: candidates
+        )
+        if !ids.isEmpty {
+          center.removeDeliveredNotifications(withIdentifiers: ids)
+        }
+        DispatchQueue.main.async {
+          completionHandler(ids.isEmpty ? .noData : .newData)
+        }
+      }
+    }
+  }
+
   // Under the UIScene lifecycle the storyboard's FlutterViewController creates
   // the engine when the window scene connects, after launch has finished, so
   // plugins and channels register here instead of in didFinishLaunching.

@@ -11,6 +11,7 @@ import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/host_notification_prefs_reader.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/push/push_event.dart';
 import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
@@ -206,6 +207,7 @@ Future<(_Gateway, _Controller, GoRouter)> _pump(
   Future<HostNotificationPrefs> Function(int)? readPrefs,
   bool terminalNotifications = true,
   LocalNotificationService? notifications,
+  Stream<MonkeyMuxSessionWindowState>? windowStates,
 }) async {
   final gateway = _Gateway()..initial = initial;
   addTearDown(gateway.close);
@@ -227,6 +229,8 @@ Future<(_Gateway, _Controller, GoRouter)> _pump(
         ),
         if (notifications != null)
           localNotificationServiceProvider.overrideWithValue(notifications),
+        if (windowStates != null)
+          monkeyMuxSessionWindowStatesProvider.overrideWithValue(windowStates),
         terminalNotificationViewedHandlerProvider.overrideWithValue(
           _viewedTerminalNotifications.add,
         ),
@@ -918,6 +922,160 @@ void registerAppPushNotificationBridgeTests() {
         await tester.pumpAndSettle();
         expect(notifications.removed, [bell, program]);
       });
+
+      testWidgets(
+        'closing a MonkeyMux window removes its delivered notifications and snackbars',
+        (tester) async {
+          final windowStates =
+              StreamController<MonkeyMuxSessionWindowState>.broadcast();
+          addTearDown(windowStates.close);
+          final notifications = _ActivityNotifications()
+            ..delivered = [
+              bell,
+              program,
+              otherBell,
+              chat,
+              push,
+              otherPush,
+              unreadable,
+            ];
+          addTearDown(notifications.dispose);
+          final (gateway, controller, _) = await _pump(
+            tester,
+            notifications: notifications,
+            windowStates: windowStates.stream,
+          );
+          controller.delivered.addAll({
+            'sealed-a': target,
+            'sealed-b': otherWindow,
+          });
+          // Show a foreground snackbar for @3 while on Connections.
+          gateway.messages.add(
+            const PushRemoteMessage(data: {'v': '1', 'p': 'sealed-a'}),
+          );
+          await tester.pumpAndSettle();
+          expect(find.byType(SnackBar), findsOneWidget);
+
+          // Closing @3 (with native bridge) clears its push, local bell,
+          // program notice, native chat notification, and foreground snackbar
+          // even though the user never opened @3.
+          windowStates.add(
+            const MonkeyMuxSessionWindowState(
+              hostId: 4,
+              sessionName: 'main',
+              closedWindowIds: {'@3'},
+              closedBridgeIds: {bridge},
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(notifications.removed, [bell, program, chat, push]);
+          expect(find.byType(SnackBar), findsNothing);
+          // @2 and unreadable notifications stay.
+          expect(notifications.delivered, [otherBell, otherPush, unreadable]);
+
+          // An authoritative live window list that no longer contains @2 also
+          // clears stale notifications for @2.
+          windowStates.add(
+            const MonkeyMuxSessionWindowState(
+              hostId: 4,
+              sessionName: 'main',
+              liveWindowIds: {'@1'},
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(notifications.removed, [
+            bell,
+            program,
+            chat,
+            push,
+            otherBell,
+            otherPush,
+          ]);
+          expect(notifications.delivered, [unreadable]);
+        },
+      );
+
+      testWidgets(
+        'a foreground clear push removes matching notifications without showing a snackbar',
+        (tester) async {
+          final notifications = _ActivityNotifications()
+            ..delivered = [bell, push, otherPush];
+          addTearDown(notifications.dispose);
+          final (gateway, controller, _) = await _pump(
+            tester,
+            notifications: notifications,
+          );
+          final olderTarget = PushNavigationTarget(
+            hostId: 4,
+            kind: PushEventKind.permission,
+            sessionName: 'main',
+            windowId: '@3',
+            timestamp: DateTime.fromMillisecondsSinceEpoch(100000, isUtc: true),
+          );
+          final newerTarget = PushNavigationTarget(
+            hostId: 4,
+            kind: PushEventKind.finished,
+            sessionName: 'main',
+            windowId: '@2',
+            timestamp: DateTime.fromMillisecondsSinceEpoch(200000, isUtc: true),
+          );
+          controller.delivered.addAll({
+            'sealed-a': olderTarget,
+            'sealed-b': newerTarget,
+            'sealed-clear': PushNavigationTarget(
+              hostId: 4,
+              kind: PushEventKind.clear,
+              sessionName: 'main',
+              windowId: '@3',
+              timestamp: DateTime.fromMillisecondsSinceEpoch(
+                150000,
+                isUtc: true,
+              ),
+            ),
+          });
+          gateway.messages.add(
+            const PushRemoteMessage(data: {'v': '1', 'p': 'sealed-a'}),
+          );
+          await tester.pumpAndSettle();
+          expect(find.byType(SnackBar), findsOneWidget);
+
+          gateway.messages.add(
+            const PushRemoteMessage(data: {'v': '1', 'p': 'sealed-clear'}),
+          );
+          await tester.pumpAndSettle();
+          expect(find.byType(SnackBar), findsNothing);
+          expect(notifications.removed, [bell, push]);
+          expect(notifications.delivered, [otherPush]);
+        },
+      );
+
+      testWidgets(
+        'a build without push clears local notifications when a window closes',
+        (tester) async {
+          final windowStates =
+              StreamController<MonkeyMuxSessionWindowState>.broadcast();
+          addTearDown(windowStates.close);
+          final notifications = _ActivityNotifications()
+            ..delivered = [bell, otherBell];
+          addTearDown(notifications.dispose);
+          await _pump(
+            tester,
+            available: false,
+            notifications: notifications,
+            windowStates: windowStates.stream,
+          );
+          windowStates.add(
+            const MonkeyMuxSessionWindowState(
+              hostId: 4,
+              sessionName: 'main',
+              closedWindowIds: {'@3'},
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(notifications.removed, [bell]);
+          expect(notifications.delivered, [otherBell]);
+        },
+      );
     });
 
     test('a page shows only its own notifications', () {

@@ -65,6 +65,56 @@ final monkeyMuxServiceProvider = Provider<MonkeyMuxService>(
       MonkeyMuxService(installer: ref.watch(monkeyMuxInstallerServiceProvider)),
 );
 
+/// Emits window lifecycle updates observed on connected MonkeyMux sessions so
+/// delivered notifications and foreground banners for closed windows are
+/// cleared.
+final monkeyMuxSessionWindowStatesProvider =
+    Provider<Stream<MonkeyMuxSessionWindowState>>(
+      (_) => MonkeyMuxService.sessionWindowStates,
+    );
+
+/// Window lifecycle update observed on a MonkeyMux session, used to clear
+/// delivered notifications and foreground banners for closed windows.
+@immutable
+class MonkeyMuxSessionWindowState {
+  /// Creates a session window state update.
+  const MonkeyMuxSessionWindowState({
+    required this.hostId,
+    required this.sessionName,
+    this.liveWindowIds,
+    this.closedWindowIds = const <String>{},
+    this.closedBridgeIds = const <String>{},
+    this.maxTimestamp,
+  });
+
+  /// The saved host owning the MonkeyMux session.
+  final int hostId;
+
+  /// The MonkeyMux session name.
+  final String sessionName;
+
+  /// When non-null, the complete authoritative set of open window ids in this
+  /// session. Any notification for another window of this session is stale.
+  final Set<String>? liveWindowIds;
+
+  /// Specific window ids observed closing.
+  final Set<String> closedWindowIds;
+
+  /// Native ACP bridge ids of windows observed closing.
+  final Set<String> closedBridgeIds;
+
+  /// When set (from a remote `clear` push), only notifications emitted at or
+  /// before this host timestamp are cleared, so a newer push for a recreated
+  /// session's window id is never removed.
+  final DateTime? maxTimestamp;
+
+  /// Whether [windowId] in ([hostId], [sessionName]) is closed according to
+  /// this update.
+  bool isWindowClosed(String windowId) =>
+      closedWindowIds.contains(windowId) ||
+      (liveWindowIds != null && !liveWindowIds!.contains(windowId));
+}
+
 /// How the helper should handle an already-running MonkeyMux server on attach.
 enum MonkeyMuxServerUpdatePolicy {
   /// Keep the current server and suppress terminal prompts.
@@ -339,7 +389,13 @@ class MonkeyMuxService implements RemoteMultiplexerService {
   final Duration _clientVisibilityRetryDelay;
 
   static final _states = <_MonkeyMuxWatchKey, _MonkeyMuxSessionState>{};
+  static final _sessionWindowStates =
+      StreamController<MonkeyMuxSessionWindowState>.broadcast();
   static const _agentSessionMetadataFreshTtl = Duration(seconds: 5);
+
+  /// Broadcasts live/closed window state updates for MonkeyMux sessions.
+  static Stream<MonkeyMuxSessionWindowState> get sessionWindowStates =>
+      _sessionWindowStates.stream;
 
   static _MonkeyMuxSessionState _stateFor(_MonkeyMuxWatchKey key) =>
       _states.putIfAbsent(key, _MonkeyMuxSessionState.new);
@@ -508,7 +564,7 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     if (!identical(_states[key]?.runtimeToken, runtimeToken)) {
       return response.windows;
     }
-    _cacheWindows(key, response.windows);
+    _cacheWindows(key, response.windows, hostId: session.hostId);
     _scheduleAgentMetadataRefresh(session, sessionName, key, response.windows);
     return state.windows ?? response.windows;
   }
@@ -564,8 +620,26 @@ class MonkeyMuxService implements RemoteMultiplexerService {
       sessionName: sessionName,
       installer: _installer,
       onWindowList: (windows) {
-        _cacheWindows(key, windows);
+        _cacheWindows(key, windows, hostId: session.hostId);
         _scheduleAgentMetadataRefresh(session, sessionName, key, windows);
+      },
+      onWindowRemoved: (windowId) {
+        String? bridgeId;
+        final cached = state.windows;
+        if (cached != null) {
+          for (final candidate in cached) {
+            if (candidate.id == windowId) {
+              bridgeId = candidate.nativeAcpBridgeId;
+              break;
+            }
+          }
+        }
+        _emitWindowClosed(
+          session.hostId,
+          sessionName,
+          windowId: windowId,
+          bridgeId: bridgeId,
+        );
       },
       onServerStatus: (status) {
         state.serverStatus = status;
@@ -898,24 +972,69 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     String? windowId,
     String? extraFlags,
   }) async {
+    final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
     if (isAppReviewDemoSession(session)) {
-      final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
       final state = _appReviewDemoMuxState(key);
       final closed = state.killWindow(windowIndex, windowId: windowId);
       _replaceCachedWindows(key, state.windows);
       if (closed != null) {
+        _emitWindowClosed(
+          session.hostId,
+          sessionName,
+          windowId: closed.id,
+          bridgeId: closed.nativeAcpBridgeId,
+        );
         _renderAppReviewDemoWindow(session, state.activeWindow);
       }
       return;
     }
-    await _runControlCommand(session, sessionName, {
-      'type': 'close_window',
-      'clientId': session.monkeyMuxClientId,
-      if (windowId != null && windowId.trim().isNotEmpty)
-        'windowId': windowId.trim()
-      else
-        'windowIndex': windowIndex,
-    });
+    final trimmedWindowId = windowId?.trim();
+    TmuxWindow? targetWindow;
+    final cachedWindows = _states[key]?.windows;
+    if (cachedWindows != null) {
+      for (final candidate in cachedWindows) {
+        if (trimmedWindowId != null && trimmedWindowId.isNotEmpty) {
+          if (candidate.id == trimmedWindowId) {
+            targetWindow = candidate;
+            break;
+          }
+        } else if (candidate.index == windowIndex) {
+          targetWindow = candidate;
+          break;
+        }
+      }
+    }
+    final resolvedWindowId =
+        (trimmedWindowId != null && trimmedWindowId.isNotEmpty)
+        ? trimmedWindowId
+        : targetWindow?.id;
+    final resolvedBridgeId = targetWindow?.nativeAcpBridgeId;
+    try {
+      await _runControlCommand(session, sessionName, {
+        'type': 'close_window',
+        'clientId': session.monkeyMuxClientId,
+        if (trimmedWindowId != null && trimmedWindowId.isNotEmpty)
+          'windowId': trimmedWindowId
+        else
+          'windowIndex': windowIndex,
+      });
+    } on Object catch (error) {
+      if (isExpectedMonkeyMuxFinalCloseError(error)) {
+        _emitWindowClosed(
+          session.hostId,
+          sessionName,
+          windowId: resolvedWindowId,
+          bridgeId: resolvedBridgeId,
+        );
+      }
+      rethrow;
+    }
+    _emitWindowClosed(
+      session.hostId,
+      sessionName,
+      windowId: resolvedWindowId,
+      bridgeId: resolvedBridgeId,
+    );
   }
 
   @override
@@ -1797,14 +1916,81 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     });
   }
 
-  static void _cacheWindows(_MonkeyMuxWatchKey key, List<TmuxWindow> windows) {
+  static void _cacheWindows(
+    _MonkeyMuxWatchKey key,
+    List<TmuxWindow> windows, {
+    int? hostId,
+  }) {
     final state = _stateFor(key);
+    final previousWindows = state.windows;
     state.windows = windows.isEmpty
         ? const <TmuxWindow>[]
         : applyTmuxWindowChangeEvent(
-            state.windows ?? const [],
+            previousWindows ?? const [],
             TmuxWindowListEvent(windows),
           );
+    if (hostId == null) return;
+    final allHaveIds = windows.every(
+      (window) => window.id != null && window.id!.trim().isNotEmpty,
+    );
+    final liveIds = allHaveIds
+        ? <String>{for (final window in windows) window.id!.trim()}
+        : null;
+    final closedIds = <String>{};
+    final closedBridges = <String>{};
+    if (previousWindows != null && liveIds != null) {
+      for (final previous in previousWindows) {
+        final previousId = previous.id?.trim();
+        if (previousId != null &&
+            previousId.isNotEmpty &&
+            !liveIds.contains(previousId)) {
+          closedIds.add(previousId);
+          final bridgeId = previous.nativeAcpBridgeId?.trim();
+          if (bridgeId != null && bridgeId.isNotEmpty) {
+            closedBridges.add(bridgeId);
+          }
+        }
+      }
+    }
+    final shouldEmit =
+        (liveIds != null && state.lastReportedLiveWindowIds == null) ||
+        closedIds.isNotEmpty ||
+        closedBridges.isNotEmpty;
+    if (liveIds != null) {
+      state.lastReportedLiveWindowIds = liveIds;
+    }
+    if (shouldEmit && !_sessionWindowStates.isClosed) {
+      _sessionWindowStates.add(
+        MonkeyMuxSessionWindowState(
+          hostId: hostId,
+          sessionName: key.sessionName,
+          liveWindowIds: liveIds,
+          closedWindowIds: closedIds,
+          closedBridgeIds: closedBridges,
+        ),
+      );
+    }
+  }
+
+  static void _emitWindowClosed(
+    int hostId,
+    String sessionName, {
+    String? windowId,
+    String? bridgeId,
+  }) {
+    final trimmedWindow = windowId?.trim();
+    final trimmedBridge = bridgeId?.trim();
+    final hasWindow = trimmedWindow != null && trimmedWindow.isNotEmpty;
+    final hasBridge = trimmedBridge != null && trimmedBridge.isNotEmpty;
+    if ((!hasWindow && !hasBridge) || _sessionWindowStates.isClosed) return;
+    _sessionWindowStates.add(
+      MonkeyMuxSessionWindowState(
+        hostId: hostId,
+        sessionName: sessionName,
+        closedWindowIds: hasWindow ? {trimmedWindow} : const <String>{},
+        closedBridgeIds: hasBridge ? {trimmedBridge} : const <String>{},
+      ),
+    );
   }
 
   static void _cacheWindowSnapshot(_MonkeyMuxWatchKey key, TmuxWindow window) {
@@ -1845,6 +2031,7 @@ class _MonkeyMuxSessionState {
   }
 
   List<TmuxWindow>? windows;
+  Set<String>? lastReportedLiveWindowIds;
   MonkeyMuxServerStatus? serverStatus;
   // A reconnect away from an outgoing helper, and the version it left.
   Future<void>? outgoingHelperRecycle;
@@ -2197,6 +2384,7 @@ class _MonkeyMuxWindowChangeObserver {
     required this.sessionName,
     required this.installer,
     required this.onWindowList,
+    required this.onWindowRemoved,
     required this.onServerStatus,
     required this.onWindowSnapshot,
     required this.onDispose,
@@ -2223,6 +2411,7 @@ class _MonkeyMuxWindowChangeObserver {
   final String sessionName;
   final MonkeyMuxInstallerService installer;
   final ValueChanged<List<TmuxWindow>> onWindowList;
+  final ValueChanged<String> onWindowRemoved;
   final ValueChanged<MonkeyMuxServerStatus> onServerStatus;
   final ValueChanged<TmuxWindow> onWindowSnapshot;
   final VoidCallback onDispose;
@@ -2618,6 +2807,10 @@ class _MonkeyMuxWindowChangeObserver {
           _controller.add(TmuxWindowListEvent(response.windows));
         }
       case 'window_removed':
+        final removedId = response.window?.id?.trim();
+        if (removedId != null && removedId.isNotEmpty) {
+          onWindowRemoved(removedId);
+        }
         if (!_controller.isClosed) {
           _controller.add(const TmuxWindowReloadEvent());
         }
