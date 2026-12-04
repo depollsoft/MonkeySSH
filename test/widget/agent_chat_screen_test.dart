@@ -554,12 +554,20 @@ void main() {
     await tester.tap(find.widgetWithText(TextButton, 'Stop'));
     expect(manager.stoppedSubagents, ['scout']);
 
-    // The activity bar lists the subagent with the same Stop.
+    // The activity bar lists the subagent with its summary and Stop.
     final panel = find.byType(AcpOngoingActivityBar);
     await tester.tap(
       find.descendant(of: panel, matching: find.textContaining('1 subagent')),
     );
     await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: panel, matching: find.text('Reconnect review')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: panel, matching: find.text('general-purpose')),
+      findsOneWidget,
+    );
     await tester.tap(
       find.descendant(
         of: panel,
@@ -573,6 +581,7 @@ void main() {
     await tester.tap(find.text('Subagent · general-purpose · Working').first);
     await tester.pumpAndSettle();
     expect(find.text('Read notes'), findsOneWidget);
+    expect(find.text('Subagent · general-purpose · Working'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

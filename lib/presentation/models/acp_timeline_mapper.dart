@@ -353,6 +353,7 @@ AcpTimelineEntry? _mapActivity(
       parentToolCallId: parent,
       groupId: d.acpChildGroup(record.id),
       subagentStatus: status,
+      subagentDescription: label.role,
       message: label.name,
       detail: [status, label.role].nonNulls.join(' · '),
       stop: acpSubagentStop(live),
@@ -453,6 +454,10 @@ List<AcpSubagentTranscriptEntry> acpSessionSubagents(
     final group = d.acpChildGroup(child.key);
     if (retained.contains(group)) continue;
     final remembered = session.timeline.childLabels[child.key];
+    final label = acpSubagentLabel(
+      child.value.title ?? remembered?.title,
+      child.value.description ?? remembered?.description,
+    );
     agents.add(
       AcpSubagentTranscriptEntry(
         id: 'subagent-$group',
@@ -461,11 +466,9 @@ List<AcpSubagentTranscriptEntry> acpSessionSubagents(
         toolActivity: liveActivity[group],
         owner: AcpStatusEntry(
           id: 'retained-$group',
-          message: acpSubagentLabel(
-            child.value.title ?? remembered?.title,
-            child.value.description ?? remembered?.description,
-          ).name,
+          message: label.name,
           subagentStatus: acpSubagentStateLabel(child.value.status),
+          subagentDescription: label.role,
           detail: 'The earlier transcript for this subagent has been trimmed.',
           stop: acpSubagentStop(child.value),
         ),
@@ -552,6 +555,7 @@ List<AcpTimelineEntry> _nestSubagentEntries(
                   id: 'retained-$parent',
                   message: label.name,
                   subagentStatus: status,
+                  subagentDescription: label.role,
                   detail: [status, label.role].nonNulls.join(' · '),
                   stop: acpSubagentStop(child),
                 ),

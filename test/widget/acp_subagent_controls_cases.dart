@@ -94,6 +94,7 @@ void registerWidgetAcpSubagentControlsTests() {
 
       await show(_live('running'));
       expect(find.text('probe subagent'), findsOneWidget);
+      expect(find.text('general-purpose'), findsOneWidget);
       expect(find.text('Working'), findsOneWidget);
       expect(findTooltip('Stop probe subagent'), findsOneWidget);
       await tester.tap(_stopButton());
@@ -151,6 +152,7 @@ void registerWidgetAcpSubagentControlsTests() {
 
       await show(_live('running'));
       expect(find.text('probe subagent'), findsOneWidget);
+      expect(find.text('general-purpose'), findsOneWidget);
       expect(findTooltip('Stop probe subagent'), findsOneWidget);
       await tester.tap(_stopButton());
       await tester.pumpAndSettle();
@@ -223,5 +225,94 @@ void registerWidgetAcpSubagentControlsTests() {
       await tester.tap(find.text('Session · stranger-id', findRichText: true));
       expect(opened, ['child-id', 'bare-id']);
     });
+
+    testWidgets(
+      'subagent list shows summaries alongside titles and in semantics',
+      (tester) async {
+        final handle = tester.ensureSemantics();
+        try {
+          final builder = AcpTimelineBuilder()
+            ..apply(
+              AcpActivityUpdate({
+                'sessionUpdate': 'subagent_update',
+                'sessionId': 'codex-1',
+                'title': 'Codex',
+                'description': 'Review calc.py',
+              }),
+            )
+            ..apply(
+              AcpActivityUpdate({
+                'sessionUpdate': 'subagent_update',
+                'sessionId': 'dup-1',
+                'title': 'Scout',
+                'description': 'Scout',
+              }),
+            );
+          final now = DateTime(2026);
+          final session = AcpSessionState(
+            key: AcpSessionKey.of(
+              hostId: 1,
+              providerId: 'claude',
+              bridgeId: 'bridge',
+              acpSessionId: 'root',
+            ),
+            providerLabel: 'Claude',
+            cwd: '/repo',
+            status: AcpConnectionStatus.ready,
+            createdAt: now,
+            lastActivityAt: now,
+            timeline: builder.snapshot(),
+            childStates: {
+              'codex-1': _live('running', canCancel: false),
+              'dup-1': _live('idle', canCancel: false),
+              'trimmed-1': (
+                status: 'running',
+                title: 'Pi',
+                description: 'Check regression tests',
+                canCancel: false,
+                stopping: false,
+              ),
+            },
+          );
+          final agents = acpSessionSubagents(
+            session,
+            mapAcpSessionTimeline(session),
+          );
+          await tester.pumpWidget(
+            _wrap(
+              Align(
+                alignment: Alignment.bottomCenter,
+                child: AcpOngoingActivityBar(
+                  items: const [],
+                  agents: agents,
+                  onOpenAgent: (_) {},
+                  onSelect: (_) {},
+                  maxDetailHeight: 300,
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('3 subagents'));
+          await tester.pumpAndSettle();
+
+          expect(find.text('Codex'), findsOneWidget);
+          expect(find.text('Review calc.py'), findsOneWidget);
+          expect(find.text('Pi'), findsOneWidget);
+          expect(find.text('Check regression tests'), findsOneWidget);
+          expect(find.text('Scout'), findsOneWidget);
+          expect(
+            find.bySemanticsLabel('Subagent, Codex, Review calc.py, Working'),
+            findsOneWidget,
+          );
+          expect(
+            find.bySemanticsLabel('Subagent, Scout, Idle'),
+            findsOneWidget,
+          );
+        } finally {
+          handle.dispose();
+        }
+      },
+    );
   });
 }

@@ -258,6 +258,15 @@ final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
     _ => 'Subagent',
   };
 
+  /// Secondary description or role for this subagent, when distinct from
+  /// [title].
+  String? get description => switch (owner) {
+    AcpStatusEntry(subagentDescription: final text?)
+        when text.trim().isNotEmpty && text.trim() != title.trim() =>
+      text.trim(),
+    _ => null,
+  };
+
   /// Last reported state, or a count when the provider supplied no state.
   String get statusLabel => switch (owner) {
     AcpToolCallEntry(:final toolCall) => switch (toolCall.status) {
@@ -385,6 +394,7 @@ final class AcpStatusEntry extends AcpTimelineEntry {
     super.parentToolCallId,
     this.groupId,
     this.subagentStatus,
+    this.subagentDescription,
     this.body,
     this.severity = AcpStatusSeverity.info,
     this.detail,
@@ -393,6 +403,9 @@ final class AcpStatusEntry extends AcpTimelineEntry {
 
   /// Short state label on a child-session announcement.
   final String? subagentStatus;
+
+  /// Secondary summary or role on a child-session announcement.
+  final String? subagentDescription;
 
   /// Group receiving child-session output.
   final String? groupId;
@@ -421,6 +434,7 @@ final class AcpStatusEntry extends AcpTimelineEntry {
     detail,
     groupId,
     subagentStatus,
+    subagentDescription,
     body,
     stop,
   ];
