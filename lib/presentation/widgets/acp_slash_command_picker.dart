@@ -84,21 +84,46 @@ class _AcpSlashCommandPickerState extends State<AcpSlashCommandPicker> {
         );
         return;
       }
-      if (!_scrollController.hasClients || attempt >= 4) return;
+      if (!_scrollController.hasClients || attempt >= 8) return;
       final position = _scrollController.position;
       final maxExtent = position.maxScrollExtent;
       if (maxExtent <= 0) return;
-      final double target;
+      double target;
       if (index == 0) {
         target = 0;
       } else if (index == count - 1) {
         target = maxExtent;
-      } else {
+      } else if (attempt == 0) {
         final fraction = index / (count - 1);
         target = (fraction * maxExtent).clamp(0.0, maxExtent);
+      } else {
+        int? minMounted;
+        int? maxMounted;
+        for (final entry in _rowKeys.entries) {
+          if (entry.value.currentContext != null) {
+            minMounted = minMounted == null || entry.key < minMounted
+                ? entry.key
+                : minMounted;
+            maxMounted = maxMounted == null || entry.key > maxMounted
+                ? entry.key
+                : maxMounted;
+          }
+        }
+        final step = (position.viewportDimension * 0.85).clamp(48.0, 240.0);
+        if (maxMounted != null && index > maxMounted) {
+          target = (position.pixels + step).clamp(0.0, maxExtent);
+        } else if (minMounted != null && index < minMounted) {
+          target = (position.pixels - step).clamp(0.0, maxExtent);
+        } else {
+          final fraction = index / (count - 1);
+          target = (fraction * maxExtent).clamp(0.0, maxExtent);
+        }
       }
-      if ((target - position.pixels).abs() > 0.5) {
+      final moved = (target - position.pixels).abs() > 0.5;
+      if (moved) {
         _scrollController.jumpTo(target);
+      } else if (attempt > 0) {
+        return;
       }
       _scrollHighlightedIntoView(
         movingUp: movingUp,
