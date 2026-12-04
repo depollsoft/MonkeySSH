@@ -1401,8 +1401,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       return null;
     }
     // Keep active YOLO / auto-approve visible first so high-impact permission
-    // mode is never hidden off-screen in the horizontal scroller.
-    final orderedSelectors = session.autoApprovePermissions
+    // mode is never hidden off-screen in the horizontal scroller. Derive the
+    // active state from the permission selector itself so provider-supplied
+    // permission modes get the same ordering and warning highlight.
+    final hasYoloPermission = selectors.any(_isPermissionSelectorYolo);
+    final orderedSelectors = hasYoloPermission
         ? <AcpQuickSelectorData>[
             for (final s in selectors)
               if (s.label == 'Permission') s,
@@ -1442,9 +1445,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                         : ValueKey(selector.label),
                     selector: selector,
                     labelMaxWidth: labelMaxWidth,
-                    cautionHighlight:
-                        selector.label == 'Permission' &&
-                        session.autoApprovePermissions,
+                    cautionHighlight: _isPermissionSelectorYolo(selector),
                   );
                 },
               ),
@@ -1453,6 +1454,30 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         ),
       ),
     );
+  }
+
+  static bool _isPermissionSelectorYolo(AcpQuickSelectorData selector) {
+    if (selector.label != 'Permission') return false;
+    final current = selector.choices
+        .where((c) => c.value == selector.currentValue)
+        .firstOrNull;
+    final value = selector.currentValue.toLowerCase();
+    final label = (current?.label ?? '').toLowerCase();
+    if (value == 'true') return true;
+    const markers = <String>[
+      'yolo',
+      'bypass',
+      'auto-approve',
+      'auto_approve',
+      'autoapprove',
+      'full-access',
+      'full_access',
+      'full access',
+      'danger',
+      'never',
+      'unrestricted',
+    ];
+    return markers.any((m) => value.contains(m) || label.contains(m));
   }
 
   Future<void> _openConfig() => showAcpConfigOptions(context, sessionKey: _key);
@@ -2577,39 +2602,42 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                         style: FluttyTheme.displayMono(fontSize: 16),
                         overflow: TextOverflow.ellipsis,
                       ),
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Flexible(
-                            child: Text(
-                              '${session.providerLabel} · '
-                              '${acpCwdSummary(session.cwd)}',
-                              style: FluttyTheme.monoStyle.copyWith(
-                                color: colorScheme.onSurfaceVariant,
-                                fontSize: 12,
+                      LayoutBuilder(
+                        builder: (context, subtitleConstraints) {
+                          final maxWidth = subtitleConstraints.maxWidth;
+                          return Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  '${session.providerLabel} · '
+                                  '${acpCwdSummary(session.cwd)} · ',
+                                  style: FluttyTheme.monoStyle.copyWith(
+                                    color: colorScheme.onSurfaceVariant,
+                                    fontSize: 12,
+                                  ),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
                               ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          Text(
-                            ' · ',
-                            style: FluttyTheme.monoStyle.copyWith(
-                              color: colorScheme.onSurfaceVariant,
-                              fontSize: 12,
-                            ),
-                          ),
-                          Text(
-                            activity.label,
-                            style: FluttyTheme.monoStyle.copyWith(
-                              color: statusColor,
-                              fontSize: 12,
-                              fontWeight: activity.isReady
-                                  ? FontWeight.w400
-                                  : FontWeight.w600,
-                            ),
-                          ),
-                        ],
+                              ConstrainedBox(
+                                constraints: BoxConstraints(maxWidth: maxWidth),
+                                child: Text(
+                                  activity.label,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: FluttyTheme.monoStyle.copyWith(
+                                    color: statusColor,
+                                    fontSize: 12,
+                                    fontWeight: activity.isReady
+                                        ? FontWeight.w400
+                                        : FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          );
+                        },
                       ),
                     ],
                   ),

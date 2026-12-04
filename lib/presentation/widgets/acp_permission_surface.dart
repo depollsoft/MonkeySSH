@@ -34,6 +34,7 @@ final class AcpToolPermissionPrompt extends AcpPermissionPrompt {
     required this.onCancel,
     this.toolLine,
     this.contextLine,
+    this.fullContextLine,
     this.locationLine,
   });
 
@@ -51,6 +52,9 @@ final class AcpToolPermissionPrompt extends AcpPermissionPrompt {
 
   /// A short safe tool/path context line.
   final String? contextLine;
+
+  /// Unabridged command or path revealed when the user expands the prompt.
+  final String? fullContextLine;
 
   /// Optional host and working-directory context (e.g. `mac-studio · …/app`).
   final String? locationLine;
@@ -157,11 +161,15 @@ AcpToolPermissionPrompt acpToolPromptFromSession(
       : 'Allow $title?';
   final toolLine = why != null && why != title ? title : null;
   final subject = nonEmpty(pending.subject);
+  final fullSubject = nonEmpty(pending.fullSubject);
   return AcpToolPermissionPrompt(
     stableKey: 'session:${pending.sessionId}:${pending.requestKey}',
     title: [?owner, headline].join(' · '),
     toolLine: toolLine,
     contextLine: subject != null && subject != title ? subject : null,
+    fullContextLine: fullSubject != null && fullSubject != title
+        ? fullSubject
+        : null,
     locationLine: nonEmpty(locationLine),
     options: pending.options,
     onSelect: onSelect,
@@ -327,9 +335,6 @@ class _PermissionCardState extends State<_PermissionCard> {
       }
     }
     final primary = <AcpPermissionOption>[?allowOnce, ?rejectOnce];
-    if (primary.isEmpty && overflow.isNotEmpty) {
-      primary.add(overflow.removeAt(0));
-    }
     return (primary, overflow);
   }
 
@@ -342,10 +347,13 @@ class _PermissionCardState extends State<_PermissionCard> {
       background: scheme.surfaceContainerHigh,
       minimumContrast: 3,
     );
-    final contextText = prompt.contextLine;
+    final contextText = prompt.contextLine ?? prompt.fullContextLine;
+    final fullContextText = prompt.fullContextLine ?? contextText;
     final canExpandContext =
         contextText != null &&
-        (contextText.length > 60 || contextText.contains('\n'));
+        ((fullContextText != null && fullContextText != contextText) ||
+            contextText.length > 60 ||
+            contextText.contains('\n'));
     final (primaryOptions, overflowOptions) = _splitOptions(prompt.options);
 
     return Column(
@@ -394,7 +402,7 @@ class _PermissionCardState extends State<_PermissionCard> {
               constraints: const BoxConstraints(maxHeight: 160),
               child: SingleChildScrollView(
                 child: SelectableText(
-                  contextText,
+                  fullContextText ?? contextText,
                   style: mono.copyWith(color: scheme.onSurface, fontSize: 12),
                 ),
               ),

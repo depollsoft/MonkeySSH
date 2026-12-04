@@ -191,17 +191,44 @@ class _AcpWriterLeaseBannerState extends State<AcpWriterLeaseBanner>
           liveRegion: true,
           label: liveLabel.toString(),
           excludeSemantics: true,
-          child: Text(
-            'controlled by $device · read-only',
-            style: mono.copyWith(
-              color: scheme.onSurface,
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-            ),
-            // Wrap rather than clip the device name at large text sizes; it
-            // is the point of the banner.
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
+          child: Wrap(
+            spacing: 6,
+            runSpacing: 2,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                'controlled by $device',
+                style: mono.copyWith(
+                  color: scheme.onSurface,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+                // Wrap rather than clip the device name at large text sizes; it
+                // is the point of the banner.
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: scheme.outlineVariant),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 5,
+                    vertical: 1,
+                  ),
+                  child: Text(
+                    'read-only',
+                    style: mono.copyWith(
+                      color: scheme.onSurfaceVariant,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
         Semantics(

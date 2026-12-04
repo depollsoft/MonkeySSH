@@ -478,7 +478,10 @@ class AcpSessionTile extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
               ),
               const SizedBox(height: 2),
-              Row(
+              Wrap(
+                spacing: 4,
+                runSpacing: 2,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   Text(
                     status.label,
@@ -489,7 +492,7 @@ class AcpSessionTile extends StatelessWidget {
                     ),
                   ),
                   Text(
-                    ' · $relativeTime',
+                    '· $relativeTime',
                     style: FluttyTheme.monoStyle.copyWith(
                       color: colorScheme.onSurfaceVariant,
                       fontSize: 11.5,

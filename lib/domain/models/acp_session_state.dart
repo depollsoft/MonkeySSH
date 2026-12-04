@@ -181,6 +181,7 @@ final class AcpPendingPermission {
     this.title,
     this.toolKind,
     this.subject,
+    this.fullSubject,
   }) : options = List<AcpPermissionOption>.unmodifiable(options);
 
   /// Local key that uniquely identifies this pending request within a session.
@@ -211,6 +212,10 @@ final class AcpPendingPermission {
   /// derived from the request. Shown in the prompt only; never logged.
   final String? subject;
 
+  /// Unabridged command or path that the tool acts on, when longer or
+  /// multiline. Shown only when the user expands the prompt; never logged.
+  final String? fullSubject;
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -222,6 +227,7 @@ final class AcpPendingPermission {
           title == other.title &&
           toolKind == other.toolKind &&
           subject == other.subject &&
+          fullSubject == other.fullSubject &&
           const ListEquality<AcpPermissionOption>().equals(
             options,
             other.options,
@@ -236,6 +242,7 @@ final class AcpPendingPermission {
     title,
     toolKind,
     subject,
+    fullSubject,
     const ListEquality<AcpPermissionOption>().hash(options),
   );
 }

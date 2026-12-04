@@ -6282,6 +6282,7 @@ class _SessionController {
               title: toolCall.title,
               toolKind: toolCall.toolKind,
               subject: acpToolCallSubject(toolCall),
+              fullSubject: acpToolCallFullSubject(toolCall),
             ),
           );
         case cap.AcpPendingFileWrite(:final path, :final content):

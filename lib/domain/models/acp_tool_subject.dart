@@ -27,16 +27,36 @@ const _subjectKeys = <String>[
 /// the first reported location. The result is for on-screen context only and
 /// must never be logged.
 String? acpToolCallSubject(AcpToolCallUpdate toolCall) {
+  final raw = acpToolCallFullSubject(toolCall);
+  if (raw == null) return null;
+  final firstLine = raw
+      .split('\n')
+      .map((line) => line.trim())
+      .firstWhere((line) => line.isNotEmpty, orElse: () => '');
+  if (firstLine.isEmpty) return null;
+  final collapsed = firstLine.replaceAll(RegExp(r'\s+'), ' ');
+  final multiline = raw.contains('\n');
+  if (collapsed.length > kAcpToolSubjectMaxCharacters) {
+    return '${collapsed.substring(0, kAcpToolSubjectMaxCharacters - 1)}…';
+  }
+  return multiline ? '$collapsed …' : collapsed;
+}
+
+/// Returns the unabridged command, path, or query that [toolCall] acts on,
+/// preserving newlines and full length for on-demand permission inspection.
+///
+/// Shown in the expanded permission card only; never logged.
+String? acpToolCallFullSubject(AcpToolCallUpdate toolCall) {
   final rawInput = toolCall.rawInput;
   if (rawInput is Map) {
     for (final key in _subjectKeys) {
-      final subject = _subjectText(rawInput[key]);
+      final subject = _rawSubjectText(rawInput[key]);
       if (subject != null) return subject;
     }
   }
   for (final content in toolCall.content ?? const <AcpToolContent>[]) {
     if (content is AcpToolDiff) {
-      final subject = _subjectText(content.path);
+      final subject = _rawSubjectText(content.path);
       if (subject != null) return subject;
     }
   }
@@ -44,14 +64,14 @@ String? acpToolCallSubject(AcpToolCallUpdate toolCall) {
   if (locations.isNotEmpty) {
     final location = locations.first;
     final line = location.line;
-    return _subjectText(
+    return _rawSubjectText(
       line == null ? location.path : '${location.path}:$line',
     );
   }
   return null;
 }
 
-String? _subjectText(Object? value) {
+String? _rawSubjectText(Object? value) {
   final String text;
   if (value is String) {
     text = value;
@@ -60,17 +80,8 @@ String? _subjectText(Object? value) {
   } else {
     return null;
   }
-  final firstLine = text
-      .split('\n')
-      .map((line) => line.trim())
-      .firstWhere((line) => line.isNotEmpty, orElse: () => '');
-  if (firstLine.isEmpty) return null;
-  final collapsed = firstLine.replaceAll(RegExp(r'\s+'), ' ');
-  final multiline = text.trim().contains('\n');
-  if (collapsed.length > kAcpToolSubjectMaxCharacters) {
-    return '${collapsed.substring(0, kAcpToolSubjectMaxCharacters - 1)}…';
-  }
-  return multiline ? '$collapsed …' : collapsed;
+  final trimmed = text.trim();
+  return trimmed.isEmpty ? null : trimmed;
 }
 
 bool _isScalar(Object? value) => value is String || value is num;

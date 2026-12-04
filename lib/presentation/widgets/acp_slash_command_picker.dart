@@ -42,6 +42,7 @@ class AcpSlashCommandPicker extends StatefulWidget {
 class _AcpSlashCommandPickerState extends State<AcpSlashCommandPicker> {
   final ScrollController _scrollController = ScrollController();
   final Map<int, GlobalKey> _rowKeys = <int, GlobalKey>{};
+  int _scrollGeneration = 0;
 
   @override
   void dispose() {
@@ -54,32 +55,56 @@ class _AcpSlashCommandPickerState extends State<AcpSlashCommandPicker> {
     super.didUpdateWidget(oldWidget);
     if (widget.highlightedIndex != oldWidget.highlightedIndex ||
         widget.commands.length != oldWidget.commands.length) {
-      _scrollHighlightedIntoView();
+      final movingUp =
+          oldWidget.highlightedIndex >= 0 &&
+          widget.highlightedIndex >= 0 &&
+          widget.highlightedIndex < oldWidget.highlightedIndex;
+      _scrollHighlightedIntoView(movingUp: movingUp);
     }
   }
 
-  void _scrollHighlightedIntoView() {
+  void _scrollHighlightedIntoView({
+    required bool movingUp,
+    int attempt = 0,
+    int? generation,
+  }) {
     final index = widget.highlightedIndex;
-    if (index < 0 || index >= widget.commands.length) return;
+    final count = widget.commands.length;
+    if (index < 0 || index >= count) return;
+    final currentGen = generation ?? ++_scrollGeneration;
+    final policy = movingUp
+        ? ScrollPositionAlignmentPolicy.keepVisibleAtStart
+        : ScrollPositionAlignmentPolicy.keepVisibleAtEnd;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+      if (!mounted || currentGen != _scrollGeneration) return;
       final rowContext = _rowKeys[index]?.currentContext;
       if (rowContext != null) {
         unawaited(
-          Scrollable.ensureVisible(
-            rowContext,
-            alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
-          ),
+          Scrollable.ensureVisible(rowContext, alignmentPolicy: policy),
         );
         return;
       }
-      if (!_scrollController.hasClients) return;
-      const estimatedRowExtent = 56.0;
-      final target = (index * estimatedRowExtent).clamp(
-        0.0,
-        _scrollController.position.maxScrollExtent,
+      if (!_scrollController.hasClients || attempt >= 4) return;
+      final position = _scrollController.position;
+      final maxExtent = position.maxScrollExtent;
+      if (maxExtent <= 0) return;
+      final double target;
+      if (index == 0) {
+        target = 0;
+      } else if (index == count - 1) {
+        target = maxExtent;
+      } else {
+        final fraction = index / (count - 1);
+        target = (fraction * maxExtent).clamp(0.0, maxExtent);
+      }
+      if ((target - position.pixels).abs() > 0.5) {
+        _scrollController.jumpTo(target);
+      }
+      _scrollHighlightedIntoView(
+        movingUp: movingUp,
+        attempt: attempt + 1,
+        generation: currentGen,
       );
-      _scrollController.jumpTo(target);
     });
   }
 
