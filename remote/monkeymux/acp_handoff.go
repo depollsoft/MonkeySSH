@@ -711,6 +711,15 @@ var handoffConfigOptionsSchema = map[string]any{
 	},
 }
 
+var handoffTimeoutSchema = map[string]any{
+	"type":    "integer",
+	"minimum": 1,
+	"maximum": 3600,
+	"description": "Optional maximum seconds to let the agent work on this turn before " +
+		"cancelling it automatically (1 to 3600). Unlike wait_seconds, which only limits how " +
+		"long this tool call waits, timeout_seconds enforces a hard deadline on the task turn.",
+}
+
 var handoffMcpTools = []handoffMcpTool{
 	{
 		Name:  "list_agents",
@@ -772,7 +781,8 @@ var handoffMcpTools = []handoffMcpTool{
 					"even when this conversation auto-approves permissions. Cannot enable " +
 					"auto-approval when this conversation requires approval.",
 			},
-			"wait_seconds": handoffWaitSchema,
+			"timeout_seconds": handoffTimeoutSchema,
+			"wait_seconds":    handoffWaitSchema,
 		}),
 	},
 	{
@@ -801,11 +811,12 @@ var handoffMcpTools = []handoffMcpTool{
 				"type":        "string",
 				"description": "The message for the other agent.",
 			},
-			"model":          handoffModelSchema,
-			"thought_level":  handoffThoughtLevelSchema,
-			"mode":           handoffModeSchema,
-			"config_options": handoffConfigOptionsSchema,
-			"wait_seconds":   handoffWaitSchema,
+			"model":           handoffModelSchema,
+			"thought_level":   handoffThoughtLevelSchema,
+			"mode":            handoffModeSchema,
+			"config_options":  handoffConfigOptionsSchema,
+			"timeout_seconds": handoffTimeoutSchema,
+			"wait_seconds":    handoffWaitSchema,
 		}),
 	},
 	{

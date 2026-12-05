@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,12 +23,18 @@ const (
 	handoffMaxModelLabelClip = 80
 	handoffMaxConfigOptions  = 16
 	handoffMaxConfigKeyRunes = 128
+	handoffMinTimeoutSeconds = 1
+	handoffMaxTimeoutSeconds = 3600
 )
 
 // handoffModelUpdateWait bounds how long option switches wait for a post-reply
 // current_model_update, current_mode_update, or config_option_update
 // notification when the switch RPC itself returned an empty response.
-var handoffModelUpdateWait = 50 * time.Millisecond
+var (
+	handoffModelUpdateWait = 50 * time.Millisecond
+	handoffTimeoutUnit     = time.Second
+	handoffTimeoutGrace    = 2 * time.Second
+)
 
 type handoffModelOption struct {
 	id        string
@@ -234,14 +241,16 @@ func (o *handoffSessionOptions) setBoolCurrent(optionID string, value bool) {
 // handoffTurnOptions holds the validated per-turn option overrides accepted by
 // delegate_task and task_send.
 type handoffTurnOptions struct {
-	model         string
-	thoughtLevel  string
-	mode          string
-	configOptions map[string]any // values are string or bool
+	model          string
+	thoughtLevel   string
+	mode           string
+	configOptions  map[string]any // values are string or bool
+	timeout        time.Duration
+	timeoutSeconds int
 }
 
-func (o handoffTurnOptions) isEmpty() bool {
-	return o.model == "" && o.thoughtLevel == "" && o.mode == "" && len(o.configOptions) == 0
+func (o handoffTurnOptions) hasOptionSwitches() bool {
+	return o.model != "" || o.thoughtLevel != "" || o.mode != "" || len(o.configOptions) > 0
 }
 
 func validateHandoffOptionString(field string, raw string) (string, string) {
@@ -263,6 +272,7 @@ func parseHandoffTurnOptions(
 	thoughtLevelRaw string,
 	modeRaw string,
 	rawConfigOptions map[string]json.RawMessage,
+	timeoutSecondsRaw *float64,
 ) (handoffTurnOptions, string) {
 	var opts handoffTurnOptions
 	var problem string
@@ -274,6 +284,16 @@ func parseHandoffTurnOptions(
 	}
 	if opts.mode, problem = validateHandoffOptionString("mode", modeRaw); problem != "" {
 		return handoffTurnOptions{}, problem
+	}
+	if timeoutSecondsRaw != nil {
+		v := *timeoutSecondsRaw
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v ||
+			v < handoffMinTimeoutSeconds || v > handoffMaxTimeoutSeconds {
+			return handoffTurnOptions{}, fmt.Sprintf("`timeout_seconds` must be an integer between %d and %d.",
+				handoffMinTimeoutSeconds, handoffMaxTimeoutSeconds)
+		}
+		opts.timeoutSeconds = int(v)
+		opts.timeout = time.Duration(opts.timeoutSeconds) * handoffTimeoutUnit
 	}
 	if len(rawConfigOptions) > handoffMaxConfigOptions {
 		return handoffTurnOptions{}, fmt.Sprintf("`config_options` has too many entries (maximum %d).", handoffMaxConfigOptions)

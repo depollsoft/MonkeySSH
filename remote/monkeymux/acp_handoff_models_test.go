@@ -41,18 +41,20 @@ func TestHandoffDelegateTaskSchemaIncludesOptionalModel(t *testing.T) {
 		}
 	}
 	checkOptional("delegate_task", map[string]string{
-		"model":          "string",
-		"thought_level":  "string",
-		"mode":           "string",
-		"cwd":            "string",
-		"auto_approve":   "boolean",
-		"config_options": "object",
+		"model":           "string",
+		"thought_level":   "string",
+		"mode":            "string",
+		"cwd":             "string",
+		"auto_approve":    "boolean",
+		"config_options":  "object",
+		"timeout_seconds": "integer",
 	})
 	checkOptional("task_send", map[string]string{
-		"model":          "string",
-		"thought_level":  "string",
-		"mode":           "string",
-		"config_options": "object",
+		"model":           "string",
+		"thought_level":   "string",
+		"mode":            "string",
+		"config_options":  "object",
+		"timeout_seconds": "integer",
 	})
 	checkOptional("list_agents", map[string]string{
 		"agent": "string",
@@ -991,4 +993,125 @@ func TestHandoffIgnoresCrossSessionModelUpdate(t *testing.T) {
 	if isErr || !strings.Contains(text, "Opus answer.") {
 		t.Fatalf("cross-session update should not fail switch: %q (err %v)", text, isErr)
 	}
+}
+
+func TestHandoffTurnTimeoutSeconds(t *testing.T) {
+	savedUnit := handoffTimeoutUnit
+	savedGrace := handoffTimeoutGrace
+	handoffTimeoutUnit = 30 * time.Millisecond
+	handoffTimeoutGrace = 40 * time.Millisecond
+	t.Cleanup(func() {
+		handoffTimeoutUnit = savedUnit
+		handoffTimeoutGrace = savedGrace
+	})
+
+	t.Run("validation rejects out-of-range or non-integer values", func(t *testing.T) {
+		rig := newHandoffTestRig(t, handoffTestConfig)
+		for _, val := range []string{"0", "-5", "3601", "1.5"} {
+			text, isErr := rig.call("delegate_task",
+				fmt.Sprintf(`{"agent":"codex","task":"x","summary":"s","timeout_seconds":%s}`, val))
+			if !isErr || !strings.Contains(text, "`timeout_seconds` must be an integer between 1 and 3600.") {
+				t.Fatalf("timeout_seconds=%s => %q (err %v)", val, text, isErr)
+			}
+		}
+	})
+
+	t.Run("cancels slow prompt gracefully and reports timeout with partial output", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		done := make(chan struct {
+			text  string
+			isErr bool
+		}, 1)
+		go func() {
+			text, isErr := rig.call("delegate_task",
+				`{"agent":"codex","task":"Slow work","summary":"Slow","timeout_seconds":2,"wait_seconds":10}`)
+			done <- struct {
+				text  string
+				isErr bool
+			}{text, isErr}
+		}()
+
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{raw: `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Partial thoughts"}}}}`}
+
+		select {
+		case session := <-child.cancels:
+			if session != "child-1" {
+				t.Fatalf("cancelled session = %q, want child-1", session)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected session/cancel on timeout")
+		}
+
+		res := <-done
+		if !res.isErr || !strings.Contains(res.text, "It timed out after 2s.") || !strings.Contains(res.text, "Partial thoughts") {
+			t.Fatalf("timeout result = %q (err %v)", res.text, res.isErr)
+		}
+		// Child honored cancel cleanly, so it stays alive for a follow-up turn.
+		if !child.bridge.hostRunning() {
+			t.Fatal("expected responsive child to remain alive after graceful cancel")
+		}
+	})
+
+	t.Run("stops wedged child when session/cancel is ignored", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		child.ignoreCancel = true
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		text, isErr := rig.call("delegate_task",
+			`{"agent":"codex","task":"Wedged work","summary":"Wedged","timeout_seconds":1,"wait_seconds":10}`)
+		if !isErr || !strings.Contains(text, "It timed out after 1s.") {
+			t.Fatalf("wedged timeout = %q (err %v)", text, isErr)
+		}
+		if child.bridge.hostRunning() {
+			t.Fatal("expected wedged child bridge to be stopped after grace timeout")
+		}
+	})
+
+	t.Run("timeout interrupts blocked model switch during setup", func(t *testing.T) {
+		unblock := make(chan struct{})
+		t.Cleanup(func() { close(unblock) })
+
+		child := newHandoffTestAgent(t, "Should not run.")
+		child.newSessionResult = `{"sessionId":"child-1","configOptions":[` +
+			`{"id":"model","category":"model","type":"select","currentValue":"gpt-5.4","options":[{"value":"gpt-5.4","name":"GPT-5.4"},{"value":"gpt-5.4-mini","name":"GPT-5.4 Mini"}]}]}`
+		child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+			<-unblock
+			return `{}`, ""
+		}
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		text, isErr := rig.call("delegate_task",
+			`{"agent":"codex","task":"Work","summary":"Work","model":"gpt-5.4-mini","timeout_seconds":1,"wait_seconds":10}`)
+		if !isErr || !strings.Contains(text, "It timed out after 1s.") {
+			t.Fatalf("setup timeout = %q (err %v)", text, isErr)
+		}
+		select {
+		case prompt := <-child.prompts:
+			t.Fatalf("prompt should not have been sent: %q", prompt)
+		default:
+		}
+	})
+
+	t.Run("timeout works on task_send follow-up turn", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			_, _ = rig.call("delegate_task", `{"agent":"codex","task":"Turn 1","summary":"Turn 1","wait_seconds":10}`)
+		}()
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{message: "First ok."}
+		<-done1
+
+		text, isErr := rig.call("task_send",
+			`{"task_id":"t1","message":"Slow turn 2","timeout_seconds":1,"wait_seconds":10}`)
+		if !isErr || !strings.Contains(text, "It timed out after 1s.") {
+			t.Fatalf("task_send timeout = %q (err %v)", text, isErr)
+		}
+	})
 }

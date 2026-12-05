@@ -229,10 +229,11 @@ same server, with no window, in the calling session's working directory (or
 `cwd` when given). It then sends that bridge `initialize`, `session/new`, any
 requested option switches (`model`, `thought_level`, `mode`, `config_options`
 via `session/set_config_option`, legacy `session/set_model`, or legacy
-`session/set_mode`), and the task as a `session/prompt` itself. `task_send`
-accepts the same session option overrides before a follow-up turn, and
-`list_agents` surfaces known/cached models and supports `agent` and `probe: true`
-to inspect an agent's live options without auto-approval.
+`session/set_mode`), and the task as a `session/prompt` itself (cancelling the
+turn automatically if `timeout_seconds` elapses). `task_send` accepts the same
+session option and timeout overrides before a follow-up turn, and `list_agents`
+surfaces known/cached models and supports `agent` and `probe: true` to inspect
+an agent's live options without auto-approval.
 
 Clients see the other agent as a subagent of the calling session, in the ACP
 frames an agent uses for subagents it runs itself, so a client that shows

@@ -124,6 +124,8 @@ type handoffTask struct {
 	quiet bool
 	// stopRequested ends the current turn as stopped.
 	stopRequested bool
+	// timedOut records that the turn hit its timeout_seconds deadline.
+	timedOut bool
 	// waiters counts tool calls waiting for the current turn; delivering
 	// counts answers carrying its result that are not yet written.
 	waiters    int
@@ -278,20 +280,21 @@ func (b *acpBridge) runHandoffTool(
 		return handoffFailure("Agent handoff is turned off in MonkeySSH.")
 	}
 	var arguments struct {
-		Agent         string                     `json:"agent"`
-		Probe         bool                       `json:"probe"`
-		Task          string                     `json:"task"`
-		Summary       string                     `json:"summary"`
-		Title         string                     `json:"title"`
-		Model         string                     `json:"model"`
-		ThoughtLevel  string                     `json:"thought_level"`
-		Mode          string                     `json:"mode"`
-		Cwd           string                     `json:"cwd"`
-		AutoApprove   *bool                      `json:"auto_approve"`
-		ConfigOptions map[string]json.RawMessage `json:"config_options"`
-		TaskID        string                     `json:"task_id"`
-		Message       string                     `json:"message"`
-		WaitSeconds   float64                    `json:"wait_seconds"`
+		Agent          string                     `json:"agent"`
+		Probe          bool                       `json:"probe"`
+		Task           string                     `json:"task"`
+		Summary        string                     `json:"summary"`
+		Title          string                     `json:"title"`
+		Model          string                     `json:"model"`
+		ThoughtLevel   string                     `json:"thought_level"`
+		Mode           string                     `json:"mode"`
+		Cwd            string                     `json:"cwd"`
+		AutoApprove    *bool                      `json:"auto_approve"`
+		ConfigOptions  map[string]json.RawMessage `json:"config_options"`
+		TimeoutSeconds *float64                   `json:"timeout_seconds"`
+		TaskID         string                     `json:"task_id"`
+		Message        string                     `json:"message"`
+		WaitSeconds    float64                    `json:"wait_seconds"`
 	}
 	if len(request.Arguments) > 0 && json.Unmarshal(request.Arguments, &arguments) != nil {
 		return handoffFailure("The arguments are not valid.")
@@ -302,7 +305,7 @@ func (b *acpBridge) runHandoffTool(
 		return state.listAgents(ctx, b, config, scope, arguments.Agent, arguments.Probe)
 	case "delegate_task":
 		opts, problem := parseHandoffTurnOptions(arguments.Model, arguments.ThoughtLevel,
-			arguments.Mode, arguments.ConfigOptions)
+			arguments.Mode, arguments.ConfigOptions, arguments.TimeoutSeconds)
 		if problem != "" {
 			return handoffFailure(problem)
 		}
@@ -313,7 +316,7 @@ func (b *acpBridge) runHandoffTool(
 		return state.status(ctx, scope.sessionID, arguments.TaskID, wait)
 	case "task_send":
 		opts, problem := parseHandoffTurnOptions(arguments.Model, arguments.ThoughtLevel,
-			arguments.Mode, arguments.ConfigOptions)
+			arguments.Mode, arguments.ConfigOptions, arguments.TimeoutSeconds)
 		if problem != "" {
 			return handoffFailure(problem)
 		}
@@ -753,6 +756,9 @@ func (s *handoffBridgeState) delegate(
 	if requestedAutoApprove != nil && !*requestedAutoApprove && config.AutoApprove {
 		tags = append(tags, "approval required")
 	}
+	if opts.timeoutSeconds > 0 {
+		tags = append(tags, fmt.Sprintf("timeout %ds", opts.timeoutSeconds))
+	}
 	if len(tags) > 0 {
 		agentSummary = fmt.Sprintf("%s (%s)", agent.Label, strings.Join(tags, ", "))
 	}
@@ -884,6 +890,7 @@ func (s *handoffBridgeState) send(
 	task.delivered = false
 	task.quiet = false
 	task.stopRequested = false
+	task.timedOut = false
 	task.settled = make(chan struct{})
 	turn := task.turn
 	s.mu.Unlock()
@@ -1080,7 +1087,7 @@ func (s *handoffBridgeState) runTurn(
 	// streams has a subagent to belong to.
 	s.announce(b, task, false)
 	s.showPrompt(b, task, shown)
-	status, result := s.driveTurn(task, text, initialize, opts)
+	status, result := s.driveTurn(b, task, turn, text, initialize, opts)
 	// Whatever it still asked the user has no one left to answer to.
 	s.withdrawRequests(b, task, "", true)
 	s.mu.Lock()
@@ -1105,7 +1112,9 @@ func (s *handoffBridgeState) runTurn(
 }
 
 func (s *handoffBridgeState) driveTurn(
+	b *acpBridge,
 	task *handoffTask,
+	turn int,
 	text string,
 	initialize json.RawMessage,
 	opts handoffTurnOptions,
@@ -1121,11 +1130,70 @@ func (s *handoffBridgeState) driveTurn(
 		defer s.mu.Unlock()
 		return task.stopRequested
 	}
+	turnCtx := s.ctx
+	promptCtx, cancelPrompt := context.WithCancel(s.ctx)
+	defer cancelPrompt()
+	isTimedOut := func() bool {
+		if errors.Is(turnCtx.Err(), context.DeadlineExceeded) {
+			return true
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return task.timedOut
+	}
+	timeoutMessage := func(said string) string {
+		return fmt.Sprintf("It timed out after %ds.%s", opts.timeoutSeconds, said)
+	}
+	if opts.timeout > 0 {
+		var cancelTurn context.CancelFunc
+		turnCtx, cancelTurn = context.WithTimeout(s.ctx, opts.timeout)
+		defer cancelTurn()
+		var graceMu sync.Mutex
+		var graceTimer *time.Timer
+		graceDone := false
+		defer func() {
+			graceMu.Lock()
+			graceDone = true
+			if graceTimer != nil {
+				graceTimer.Stop()
+			}
+			graceMu.Unlock()
+		}()
+		stopWatch := context.AfterFunc(turnCtx, func() {
+			if !errors.Is(turnCtx.Err(), context.DeadlineExceeded) {
+				return
+			}
+			s.mu.Lock()
+			if task.turn != turn || task.status != handoffTaskRunning || task.stopRequested {
+				s.mu.Unlock()
+				return
+			}
+			task.timedOut = true
+			childSession := task.childSession
+			setupCancel := task.setupCancel
+			s.mu.Unlock()
+			if setupCancel != nil {
+				setupCancel()
+			}
+			if childSession != "" {
+				_ = child.hostNotify("session/cancel", map[string]string{"sessionId": childSession})
+			}
+			s.withdrawRequests(b, task, "", true)
+			graceMu.Lock()
+			if !graceDone {
+				graceTimer = time.AfterFunc(handoffTimeoutGrace, cancelPrompt)
+			}
+			graceMu.Unlock()
+		})
+		defer stopWatch()
+	}
+
 	if session == "" {
-		ctx, cancel := context.WithTimeout(s.ctx, handoffSetupTimeout)
+		ctx, cancel := context.WithTimeout(turnCtx, handoffSetupTimeout)
 		s.mu.Lock()
 		stopped := task.stopRequested
-		if !stopped {
+		timedOut := task.timedOut
+		if !stopped && !timedOut {
 			task.setupCancel = cancel
 		}
 		s.mu.Unlock()
@@ -1139,10 +1207,16 @@ func (s *handoffBridgeState) driveTurn(
 		if stopped {
 			return handoffTaskCancelled, "It was stopped before it started."
 		}
+		if timedOut {
+			return handoffTaskFailed, timeoutMessage("")
+		}
 		initRaw, err := child.hostRequest(ctx, "initialize", initialize)
 		if err != nil {
 			if isStopped() {
 				return handoffTaskCancelled, "It was stopped before it started."
+			}
+			if isTimedOut() {
+				return handoffTaskFailed, timeoutMessage("")
 			}
 			return handoffTaskFailed, handoffSetupProblem(label, err)
 		}
@@ -1154,6 +1228,9 @@ func (s *handoffBridgeState) driveTurn(
 		if err != nil {
 			if isStopped() {
 				return handoffTaskCancelled, "It was stopped before it started."
+			}
+			if isTimedOut() {
+				return handoffTaskFailed, timeoutMessage("")
 			}
 			return handoffTaskFailed, handoffSetupProblem(label, err)
 		}
@@ -1170,31 +1247,42 @@ func (s *handoffBridgeState) driveTurn(
 			s.recordKnownOptionsLocked(task.agent.ID, sessionOpts)
 		}
 		s.mu.Unlock()
-		if !opts.isEmpty() {
+		if opts.hasOptionSwitches() {
 			if isStopped() {
 				return handoffTaskCancelled, "It was stopped before it started."
+			}
+			if isTimedOut() {
+				return handoffTaskFailed, timeoutMessage("")
 			}
 			if problem := s.applyHandoffTurnOptions(ctx, task, child, label, session, isV2, opts); problem != "" {
 				if isStopped() {
 					return handoffTaskCancelled, "It was stopped before it started."
+				}
+				if isTimedOut() {
+					return handoffTaskFailed, timeoutMessage("")
 				}
 				return handoffTaskFailed, problem
 			}
 		}
 		s.mu.Lock()
 		stopped = task.stopRequested
-		if !stopped {
+		timedOut = task.timedOut
+		if !stopped && !timedOut {
 			task.childSession = session
 		}
 		s.mu.Unlock()
 		if stopped {
 			return handoffTaskCancelled, "It was stopped before it started."
 		}
-	} else if !opts.isEmpty() {
-		ctx, cancel := context.WithTimeout(s.ctx, handoffSetupTimeout)
+		if timedOut {
+			return handoffTaskFailed, timeoutMessage("")
+		}
+	} else if opts.hasOptionSwitches() {
+		ctx, cancel := context.WithTimeout(turnCtx, handoffSetupTimeout)
 		s.mu.Lock()
 		stopped := task.stopRequested
-		if !stopped {
+		timedOut := task.timedOut
+		if !stopped && !timedOut {
 			task.setupCancel = cancel
 		}
 		s.mu.Unlock()
@@ -1208,22 +1296,40 @@ func (s *handoffBridgeState) driveTurn(
 			cleanup()
 			return handoffTaskCancelled, "It was stopped before it started."
 		}
+		if timedOut {
+			cleanup()
+			return handoffTaskFailed, timeoutMessage("")
+		}
 		problem := s.applyHandoffTurnOptions(ctx, task, child, label, session, isV2, opts)
 		cleanup()
 		if problem != "" {
 			if isStopped() {
 				return handoffTaskCancelled, "It was stopped before it started."
 			}
+			if isTimedOut() {
+				return handoffTaskFailed, timeoutMessage("")
+			}
 			return handoffTaskFailed, problem
 		}
 		if isStopped() {
 			return handoffTaskCancelled, "It was stopped before it started."
 		}
+		if isTimedOut() {
+			return handoffTaskFailed, timeoutMessage("")
+		}
 	}
-	outcome, err := child.hostPrompt(s.ctx, session, text)
+	outcome, err := child.hostPrompt(promptCtx, session, text)
 	said := ""
 	if outcome.message != "" {
 		said = " What it had said:\n\n" + outcome.message
+	}
+	if isTimedOut() && !isStopped() {
+		if err != nil {
+			// The child ignored session/cancel past handoffTimeoutGrace; stop it
+			// so it does not keep running in the background.
+			child.stop()
+		}
+		return handoffTaskFailed, timeoutMessage(said)
 	}
 	var rpcError *acpHostRPCError
 	switch {

@@ -204,6 +204,7 @@ type handoffTestAgent struct {
 	newSessionResult string
 	onModelRequest   func(method string, params json.RawMessage) (result string, rpcErr string)
 	afterModelReply  func(method string)
+	ignoreCancel     bool
 }
 
 type handoffTestTurn struct {
@@ -323,7 +324,9 @@ func (a *handoffTestAgent) run(lines <-chan string) {
 				}
 				_ = json.Unmarshal(message.Params, &params)
 				a.cancels <- params.SessionID
-				finish(handoffTestTurn{stopReason: "cancelled"})
+				if !a.ignoreCancel {
+					finish(handoffTestTurn{stopReason: "cancelled"})
+				}
 			case "":
 				a.answers <- line
 			}
