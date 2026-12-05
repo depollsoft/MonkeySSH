@@ -890,6 +890,91 @@ void registerTmuxWindowNavigatorTests() {
         }
 
         testWidgets(
+          'forwards windows flag to buildResumeCommand on Windows hosts inBar=$inBar',
+          (tester) async {
+            final winClient = MockSshClient();
+            when(() => winClient.remoteVersion)
+                .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+            session = SshSession(
+              connectionId: 2,
+              hostId: 1,
+              client: winClient,
+              config: const SshConnectionConfig(
+                hostname: 'example.com',
+                port: 22,
+                username: 'demo',
+              ),
+            );
+            const liveWindow = TmuxWindow(
+              index: 1,
+              name: 'codex',
+              isActive: true,
+              currentPath: r'C:\Users\demo\project',
+              agentTool: AgentLaunchTool.codex,
+              activeAgentSessionId: 'win-live-session',
+              activeAgentSessionConfidence: AgentSessionConfidence.high,
+              agentSessionTitle: 'Windows live work',
+            );
+            const info = ToolSessionInfo(
+              toolName: 'Codex',
+              sessionId: 'win-live-session',
+              workingDirectory: r'C:\Users\demo\project',
+              summary: 'Windows live work',
+            );
+            when(
+              () => discovery.discoverSessionsStream(
+                session,
+                workingDirectory: '/explicit',
+                maxPerTool: any(named: 'maxPerTool'),
+                toolName: any(named: 'toolName'),
+              ),
+            ).thenAnswer(
+              (_) => Stream.value(DiscoveredSessionsResult(sessions: const [])),
+            );
+            when(
+              () => discovery.buildResumeCommand(
+                info,
+                startInYoloMode: true,
+                windows: true,
+              ),
+            ).thenReturn('codex --yolo resume "win-live-session"');
+            TmuxNavigatorAction? action;
+            await tester.pumpWidget(
+              recentHost(
+                inBar: inBar,
+                windows: const [liveWindow],
+                yolo: true,
+                tool: AgentLaunchTool.codex,
+                onAction: (value) => action = value,
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            await tester.tap(find.text('History'));
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('Codex'));
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('Windows live work'));
+            await tester.pumpAndSettle();
+
+            verify(
+              () => discovery.buildResumeCommand(
+                info,
+                startInYoloMode: true,
+                windows: true,
+              ),
+            ).called(1);
+            expect(action, isA<TmuxResumeSessionAction>());
+            final terminal = action! as TmuxResumeSessionAction;
+            expect(
+              terminal.resumeCommand,
+              'codex --yolo resume "win-live-session"',
+            );
+            expect(terminal.workingDirectory, r'C:\Users\demo\project');
+          },
+        );
+
+        testWidgets(
           'explicit scope retains discovery across live-window changes inBar=$inBar',
           (tester) async {
             var loads = 0;
@@ -3051,6 +3136,51 @@ void registerTmuxWindowNavigatorTests() {
             providerId: AcpBuiltinProviderIds.openCode,
           ),
           isA<TmuxNewWindowAction>(),
+        );
+      });
+
+      test('telemetryAgentToolName maps every catalog label consistently', () {
+        for (final tool in AgentLaunchTool.values) {
+          expect(
+            telemetryAgentToolName(tool.label),
+            tool.name,
+            reason: '${tool.label} should map to ${tool.name}',
+          );
+        }
+        expect(telemetryAgentToolName('Cursor Agent'), 'cursorAgent');
+        expect(telemetryAgentToolName('claude --resume abc'), 'claudeCode');
+        expect(telemetryAgentToolName('Custom CLI'), 'custom_cli');
+      });
+
+      test('agentWindowActionForMode forwards windows flag to command', () {
+        final action = agentWindowActionForMode(
+          mode: AgentWindowMode.terminal,
+          tool: AgentLaunchTool.openCode,
+          startClisInYoloMode: true,
+          providerId: null,
+          windows: true,
+        ) as TmuxNewWindowAction;
+        expect(
+          action.command,
+          buildAgentToolCommand(
+            AgentLaunchTool.openCode,
+            startInYoloMode: true,
+            windows: true,
+          ),
+        );
+      });
+
+      test('storeScreenshotWindowTitle brands native ACP windows', () {
+        const nativeWindow = TmuxWindow(
+          index: 1,
+          name: 'private-client-repo',
+          isActive: false,
+          nativeAcpBridgeId: 'bridge-1',
+          nativeAcpProviderId: AcpBuiltinProviderIds.claudeAgent,
+        );
+        expect(
+          storeScreenshotWindowTitle(nativeWindow),
+          'Claude Code Workspace',
         );
       });
 

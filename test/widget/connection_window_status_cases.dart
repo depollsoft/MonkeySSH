@@ -163,6 +163,32 @@ void registerWidgetConnectionWindowStatusTests() {
         expect(entry.reason, AttentionReason.lowQuota);
       });
 
+      test(
+        'untracked native windows preserve agentModelProvider for quota',
+        () {
+          const window = TmuxWindow(
+            index: 1,
+            name: 'pi',
+            isActive: false,
+            nativeAcpBridgeId: 'b-pi',
+            nativeAcpProviderId: AcpBuiltinProviderIds.pi,
+            agentModelProvider: 'anthropic',
+          );
+          final identities = connectionWindowQuotaIdentities(
+            windows: const [window],
+            sessions: const [],
+          ).toSet();
+          expect(identities, {(AgentLaunchTool.pi, 'anthropic')});
+          final entry = buildConnectionWindowEntries(
+            windows: const [window],
+            sessions: const [],
+            lowQuota: identities,
+            now: _now,
+          ).single;
+          expect(entry.reason, AttentionReason.lowQuota);
+        },
+      );
+
       test('schedules a re-sort when an active row will go quiet', () {
         final entries = buildConnectionWindowEntries(
           windows: [

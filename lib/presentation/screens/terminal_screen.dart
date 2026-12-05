@@ -33,6 +33,7 @@ import '../../domain/models/acp_recent_session.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/acp_session_workspace.dart';
+import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/agent_runtime_info.dart';
 import '../../domain/models/agent_usage_rings.dart';
@@ -9183,10 +9184,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           var launchCommand = command;
           var launchWindowName = windowName;
           if (agentTool?.supportsLaunchProfiles ?? false) {
-            final providerId = builtinNativeAcpProvidersByTool()[agentTool];
-            final provider = acpBuiltinProviders
-                .where((candidate) => candidate.id == providerId)
-                .firstOrNull;
+            final provider = acpBuiltinProviderForTool(agentTool!);
             if (provider != null) {
               final profile = await selectAcpLaunchProfile(
                 monkeyMux: _monkeyMuxService,
@@ -9200,7 +9198,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 return;
               }
               launchCommand = buildAgentToolCommand(
-                agentTool!,
+                agentTool,
                 startInYoloMode: _startClisInYoloMode,
                 launchProfile: profile.argument,
                 windows: session.remoteIsWindows,
@@ -9449,7 +9447,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       session: session,
       monkeyMux: _monkeyMuxService,
       provider: provider,
-      canUseTerminalCli: agentLaunchToolForAcpProviderId(providerId) != null,
+      canUseTerminalCli: agentToolForBuiltinAcpProviderId(providerId) != null,
       requireAgentManagementAccess: () => requireMonetizationFeatureAccess(
         context: context,
         ref: ref,
@@ -9647,13 +9645,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
     }
     if (adapterLaunch.terminal) {
-      final tool = agentLaunchToolForAcpProviderId(providerId);
+      final tool = agentToolForBuiltinAcpProviderId(providerId);
       if (tool != null) {
+        final profile = adapterLaunch.profile;
+        final windowName = profile != null && profile.showInTitle
+            ? '${tool.label} · ${profile.label}'
+            : tool.commandName;
         await _createTmuxWindow(
           session,
-          command: buildAgentToolCommand(tool),
+          command: buildAgentToolCommand(
+            tool,
+            startInYoloMode: _startClisInYoloMode,
+            launchProfile: profile?.argument,
+            windows: session.remoteIsWindows,
+          ),
           workingDirectory: workingDirectory,
-          name: tool.commandName,
+          name: windowName,
         );
       }
       return;
@@ -9743,8 +9750,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           // Offer the CLI sign-in only for a sign-in failure: a launch that
           // failed for any other reason (a bad flag, a crash) is not fixed by
           // signing in, and the offer hides the real error.
-          final authCommand =
-              error.kind == AcpSessionErrorKind.authenticationRequired
+          final unlocksKeychain =
+              error.kind == AcpSessionErrorKind.keychainLocked;
+          final authCommand = error.kind.requiresAuthentication
               ? await resolveAcpTerminalAuthCommand(
                   monkeyMux: _monkeyMuxService,
                   providerId: providerId,
@@ -9752,20 +9760,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 )
               : null;
           if (!mounted) return;
-          final unlocksCursorKeychain =
-              providerId == AcpBuiltinProviderIds.cursorAgent &&
-              error.kind == AcpSessionErrorKind.authenticationRequired;
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text(error.message),
               action: authCommand == null
                   ? null
                   : SnackBarAction(
-                      label: unlocksCursorKeychain
+                      label: unlocksKeychain
                           ? 'Unlock keychain'
                           : 'Copy sign-in',
                       onPressed: () {
-                        if (unlocksCursorKeychain) {
+                        if (unlocksKeychain) {
                           unawaited(
                             _createTmuxWindow(
                               session,
@@ -10762,7 +10767,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       providerLabel: launch.providerLabel,
       detail: detail,
       resuming: launch.resuming,
-      tool: agentLaunchToolForAcpProviderId(launch.providerId),
+      tool: agentToolForBuiltinAcpProviderId(launch.providerId),
     );
   }
 
