@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
@@ -519,6 +520,27 @@ branch refs/heads/fix/session-resumption
         ),
         '/Users/depoll/Code/flutty',
       );
+      for (final statePath in const [
+        '/Users/depoll/.claude/projects/demo',
+        '/Users/depoll/.codex/sessions',
+        '/Users/depoll/.cursor/chats/abc',
+        '/Users/depoll/.pi/agent/sessions',
+        '/Users/depoll/.hermes/state',
+        '/Users/depoll/.openclaw/sessions',
+        '/Users/depoll/.grok/sessions',
+        '/Users/depoll/.local/share/muse/sessions',
+      ]) {
+        expect(
+          resolveAgentSessionScopeWorkingDirectory(
+            activeWorkingDirectory: statePath,
+            sessionWorkingDirectory: Uri.parse(
+              'file:///Users/depoll/Code/flutty',
+            ),
+          ),
+          '/Users/depoll/Code/flutty',
+          reason: 'Expected $statePath to be recognized as a tool state dir',
+        );
+      }
     });
 
     test('prefers a more specific terminal cwd over a broader pane cwd', () {
@@ -931,6 +953,106 @@ branch refs/heads/fix/session-resumption
         "cursor-agent --resume 'f21ed2df-500d-46a5-b55f-12b64268491f'",
       );
     });
+
+    test('supports Windows resume commands without POSIX cd chaining', () {
+      final discovery = AgentSessionDiscoveryService();
+      const codex = ToolSessionInfo(
+        toolName: 'Codex',
+        sessionId: '019dcbf6-c80e-7c30-b7fa-3d352bda8c4d',
+        workingDirectory: r'C:\Users\dev\repo',
+      );
+      final codexCmd = discovery.buildResumeCommand(codex, windows: true);
+      expect(codexCmd, isNot(contains('cd ')));
+      expect(codexCmd, contains('codex resume'));
+      expect(codexCmd, contains('019dcbf6-c80e-7c30-b7fa-3d352bda8c4d'));
+
+      const openCode = ToolSessionInfo(
+        toolName: 'OpenCode',
+        sessionId: 'ses_win_123',
+        workingDirectory: r'C:\Users\dev\repo',
+      );
+      final openCodeYolo = discovery.buildResumeCommand(
+        openCode,
+        startInYoloMode: true,
+        windows: true,
+      );
+      expect(openCodeYolo, isNot(contains('cd ')));
+      final decodedOpenCodeYolo = decodeEncodedPowerShell(openCodeYolo);
+      expect(decodedOpenCodeYolo, contains('OPENCODE_PERMISSION'));
+      expect(decodedOpenCodeYolo, contains('--session'));
+      expect(decodedOpenCodeYolo, contains('ses_win_123'));
+    });
+
+    test('scopeDiscoveredSessions respects originWorkingDirectory', () {
+      final discovery = AgentSessionDiscoveryService();
+      final relocated = ToolSessionInfo(
+        toolName: 'Pi',
+        sessionId: 'pi-relocated',
+        workingDirectory: '/Users/dev/other-worktree',
+        originWorkingDirectory: '/Users/dev/repo',
+        summary: 'Relocated Pi task',
+        lastActive: DateTime.utc(2026, 4, 12, 12),
+      );
+      final local = ToolSessionInfo(
+        toolName: 'Codex',
+        sessionId: 'codex-local',
+        workingDirectory: '/Users/dev/repo',
+        summary: 'Local Codex task',
+        lastActive: DateTime.utc(2026, 4, 12, 11),
+      );
+      final unrelated = ToolSessionInfo(
+        toolName: 'Claude Code',
+        sessionId: 'claude-other',
+        workingDirectory: '/Users/dev/unrelated',
+        summary: 'Unrelated task',
+        lastActive: DateTime.utc(2026, 4, 12, 13),
+      );
+
+      final scoped = discovery.scopeDiscoveredSessions(
+        [relocated, local, unrelated],
+        workingDirectory: '/Users/dev/repo',
+        max: 10,
+      );
+      expect(scoped.map((info) => info.sessionId), [
+        'pi-relocated',
+        'codex-local',
+      ]);
+    });
+
+    test(
+      'registers all session-discovery adapters and collects CODEX_HOME',
+      () {
+        final discovery = AgentSessionDiscoveryService();
+        expect(discovery.registeredAdapterTools, [
+          AgentLaunchTool.openCode,
+          AgentLaunchTool.codex,
+          AgentLaunchTool.copilotCli,
+          AgentLaunchTool.claudeCode,
+          AgentLaunchTool.antigravity,
+          AgentLaunchTool.cursorAgent,
+          AgentLaunchTool.pi,
+          AgentLaunchTool.hermes,
+          AgentLaunchTool.grokBuild,
+          AgentLaunchTool.museCode,
+        ]);
+
+        final captured = parseProfileEnvironmentCapture(
+          _capturedEnvironment({
+            'PATH': '/usr/bin',
+            'CODEX_HOME': '/custom/codex',
+            'OPENCODE_DB': '/custom/opencode.db',
+            'HERMES_HOME': '/custom/hermes',
+            'GROK_HOME': '/custom/grok',
+            'XDG_DATA_HOME': '/custom/xdg',
+          }),
+        );
+        expect(captured, contains("export CODEX_HOME='/custom/codex'"));
+        expect(captured, contains("export OPENCODE_DB='/custom/opencode.db'"));
+        expect(captured, contains("export HERMES_HOME='/custom/hermes'"));
+        expect(captured, contains("export GROK_HOME='/custom/grok'"));
+        expect(captured, contains("export XDG_DATA_HOME='/custom/xdg'"));
+      },
+    );
   });
 
   group('compareDiscoveredSessionsByRecency', () {
@@ -1189,6 +1311,22 @@ cwd: /tmp/demo
       // the content.
       expect(metadata.userSummary, 'Second prompt');
       expect(metadata.lastPrompt, 'Ship the fi');
+    });
+
+    test('extracts aiTitle and updates it when newer records appear', () {
+      final metadata = parseClaudeSessionMetadata('''
+{"type":"user","isMeta":false,"message":{"role":"user","content":"Initial user prompt"}}
+{"type":"ai-title","aiTitle":"Generated title"}
+{"type":"last-prompt","lastPrompt":"Follow up prompt"}
+{"type":"ai-title","aiTitle":"Refined AI title"}
+''');
+
+      expect(metadata.parsedAny, isTrue);
+      expect(metadata.customTitle, isNull);
+      expect(metadata.agentName, isNull);
+      expect(metadata.aiTitle, 'Refined AI title');
+      expect(metadata.lastPrompt, 'Follow up prompt');
+      expect(metadata.userSummary, 'Initial user prompt');
     });
   });
 

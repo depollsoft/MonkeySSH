@@ -493,7 +493,10 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
         expect(command, isNot(contains('gemini:*/')));
         // Gemini must not participate in the --resume fallback either.
         expect(command, isNot(contains('claude|copilot|gemini)')));
-        expect(command, contains('claude|copilot) session_id='));
+        expect(command, isNot(contains('gemini)')));
+        expect(command, startsWith(': __flutty_active_session_metadata__\n'));
+        expect(command, contains('claude) session_id='));
+        expect(command, contains('copilot) session_id='));
         // Antigravity still stores its state under ~/.gemini.
         expect(command, contains('.gemini/antigravity-cli/history.jsonl'));
         expect(command, contains('.gemini/antigravity-cli/annotations'));

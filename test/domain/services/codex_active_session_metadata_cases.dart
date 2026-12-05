@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
@@ -226,6 +227,103 @@ esac
         await probe.processes(['42 1 codex codex resume --last']);
         await Directory('${probe.home.path}/.codex').delete(recursive: true);
         expect((await probe.run()).trim(), isEmpty);
+      });
+
+      test('extracts CLI resume flags across all agents and ignores short-name '
+          'path collisions and option flags', () async {
+        await Directory('${probe.home.path}/.codex').delete(recursive: true);
+        final cases = <(AgentLaunchTool, String, String)>[
+          (
+            AgentLaunchTool.claudeCode,
+            'claude claude --resume claude-sess-1',
+            'claude-sess-1',
+          ),
+          (
+            AgentLaunchTool.copilotCli,
+            'copilot copilot --resume=copilot-sess-2',
+            'copilot-sess-2',
+          ),
+          (
+            AgentLaunchTool.openCode,
+            'opencode opencode --session ses-open-3',
+            'ses-open-3',
+          ),
+          (
+            AgentLaunchTool.antigravity,
+            'agy agy --conversation agy-conv-4',
+            'agy-conv-4',
+          ),
+          (
+            AgentLaunchTool.cursorAgent,
+            'cursor-agent cursor-agent --resume cursor-chat-5',
+            'cursor-chat-5',
+          ),
+          (
+            AgentLaunchTool.pi,
+            'node node /usr/local/bin/pi --session-id pi-sess-6',
+            'pi-sess-6',
+          ),
+          (
+            AgentLaunchTool.hermes,
+            'hermes hermes -r hermes-sess-7',
+            'hermes-sess-7',
+          ),
+          (
+            AgentLaunchTool.openclaw,
+            'openclaw openclaw --session openclaw-sess-8',
+            'openclaw-sess-8',
+          ),
+          (
+            AgentLaunchTool.grokBuild,
+            'grok grok --load grok-sess-9',
+            'grok-sess-9',
+          ),
+          (
+            AgentLaunchTool.grokBuild,
+            'grok grok -r grok-sess-10',
+            'grok-sess-10',
+          ),
+          (
+            AgentLaunchTool.museCode,
+            'muse muse resume muse-sess-11',
+            'muse-sess-11',
+          ),
+        ];
+
+        for (final (expectedTool, processCmd, expectedSessionId) in cases) {
+          await probe.processes([
+            '42 1 $processCmd',
+            // `/home/pi/app.py` must never match `pi`, and flag values like
+            // `--yolo` / `--last` must never be emitted as session IDs.
+            '43 1 python3 python3 /home/pi/app.py --session-id not-pi',
+            '44 1 claude claude --resume --yolo',
+            '45 1 muse muse resume --last',
+          ]);
+          final result = await Process.run(
+            '/bin/sh',
+            [
+              '-c',
+              buildAgentActiveSessionMetadataCommand(const {42, 43, 44, 45}),
+            ],
+            environment: {
+              'HOME': probe.home.path,
+              'PATH': '${probe.bin}:/usr/bin:/bin',
+            },
+            includeParentEnvironment: false,
+          );
+          expect(result.exitCode, 0, reason: result.stderr.toString());
+          expect(result.stderr.toString(), isEmpty);
+          final metadata = parseAgentActiveSessionMetadataOutput(
+            result.stdout.toString(),
+            const {42, 43, 44, 45},
+          );
+          expect(metadata.keys, [
+            42,
+          ], reason: 'Failed for $expectedTool ($processCmd)');
+          expect(metadata[42]?.tool, expectedTool);
+          expect(metadata[42]?.sessionId, expectedSessionId);
+          expect(metadata[42]?.confidence, AgentSessionConfidence.medium);
+        }
       });
     }, skip: Platform.isWindows ? 'Requires a POSIX shell' : false);
   });

@@ -7,11 +7,14 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../models/agent_catalog.dart';
 import '../models/agent_launch_preset.dart';
+import '../models/command_names.dart';
 import '../models/terminal_backend.dart';
 import '../models/terminal_theme.dart';
 import '../models/tmux_flags.dart';
 import '../models/tmux_state.dart';
+import 'agent_session_discovery/agent_discovery_constants.dart';
 import 'command_output_marker_reader.dart';
 import 'diagnostics_log_service.dart';
 import 'monkeymux_service.dart';
@@ -1600,11 +1603,8 @@ class TmuxService implements RemoteMultiplexerService {
     // where CLI tools installed via Homebrew/nvm/etc. are available.
     if (command != null && command.trim().isNotEmpty) {
       var launchCommand = command;
-      if (agentTool == AgentLaunchTool.openCode) {
-        final executable = await resolveAgentToolExecutable(
-          session,
-          agentTool!,
-        );
+      if (agentTool != null && agentTool.needsExecutableProbe) {
+        final executable = await resolveAgentToolExecutable(session, agentTool);
         _requireState(session.connectionId, state);
         launchCommand = replaceDefaultAgentExecutable(
           command,
@@ -2831,7 +2831,7 @@ String _diagnosticTmuxCommandKind(String command) {
   if (command.contains('list-clients')) {
     return 'list_clients';
   }
-  if (command.contains('.copilot/session-state')) {
+  if (command.contains(agentActiveSessionMetadataCommandMarker)) {
     return 'active_session_metadata';
   }
   if (command.contains('select-window')) {
@@ -3022,11 +3022,7 @@ String buildTmuxRefreshTerminalThemeCommand(
       '$loadThemeReportClients '
       'flutty_set_agent_tool_from_command_name() { '
       r'case "${1##*/}" in '
-      'claude|claude-*) agent_tool=claude ;; '
-      'copilot|copilot-*) agent_tool=copilot ;; '
-      'codex|codex-*) agent_tool=codex ;; '
-      'opencode|opencode2|opencode-*) agent_tool=opencode ;; '
-      'agy|agy-*|antigravity|antigravity-*) agent_tool=antigravity ;; '
+      '$_tmuxThemeRefreshCommandNameCases'
       'esac; }; '
       'flutty_is_generic_runtime_command_name() { '
       r'case "${1##*/}" in '
@@ -3060,11 +3056,11 @@ String buildTmuxRefreshTerminalThemeCommand(
       'fi; '
       r'if [ -n "$current_agent_tool" ]; then '
       r'case "$agent_tool" in '
-      'copilot|codex) '
+      '$_tmuxThemeRefreshFocusInTools) '
       'injected=1; '
       '( ${_buildTmuxSendPaneFocusRefreshCommand(extraFlags: extraFlags)} '
       '2>/dev/null || true ) & ;; '
-      'opencode|claude|antigravity) '
+      '$_tmuxThemeRefreshFocusTransitionTools) '
       'injected=1; '
       '( ${_buildTmuxSendPaneFocusTransitionCommand(extraFlags: extraFlags)} '
       '2>/dev/null || true ) & ;; '
@@ -4378,11 +4374,7 @@ final tmuxServiceProvider = Provider<TmuxService>(
 /// or `null` if it does not correspond to a supported CLI.
 AgentLaunchTool? agentToolForBinaryName(String binaryName) {
   final basename = binaryName.trim().split(RegExp(r'[\\/]')).last;
-  final normalized = basename.replaceFirst(
-    _windowsExecutableExtensionPattern,
-    '',
-  );
-  return agentLaunchToolForCommandName(normalized);
+  return agentLaunchToolForCommandName(basename);
 }
 
 /// Builds the shell command used by [TmuxService.detectInstalledAgentTools]
@@ -4483,8 +4475,12 @@ String preferredInstalledAgentExecutable(AgentLaunchTool tool, String output) {
       .split('\n')
       .map((line) => line.trim())
       .where(_looksLikeResolvedAgentToolPath)
-      .map((path) => path.replaceAll(r'\', '/').split('/').last)
-      .map((name) => name.replaceFirst(_windowsExecutableExtensionPattern, ''))
+      .map(
+        (path) => normalizeCommandBasename(
+          path.replaceAll(r'\', '/').split('/').last,
+        ),
+      )
+      .whereType<String>()
       .toSet();
   return tool.candidateCommandNames.firstWhere(
     installed.contains,
@@ -4493,10 +4489,6 @@ String preferredInstalledAgentExecutable(AgentLaunchTool tool, String output) {
 }
 
 final _windowsAbsolutePathPattern = RegExp(r'^(?:[A-Za-z]:[\\/]|\\\\)');
-final _windowsExecutableExtensionPattern = RegExp(
-  r'\.(?:exe|cmd|bat|ps1|com)$',
-  caseSensitive: false,
-);
 
 bool _looksLikeResolvedAgentToolPath(String line) =>
     line.startsWith('/') || _windowsAbsolutePathPattern.hasMatch(line);
@@ -4517,6 +4509,7 @@ String buildAgentActiveSessionMetadataCommand(Set<int> panePids) {
   }
   final panePidText = normalizedPanePids.join(' ');
   return '''
+: $agentActiveSessionMetadataCommandMarker
 sep=\$(printf "\\037")
 unsetopt nomatch 2>/dev/null || true
 pane_pids=${shellEscapePosix(panePidText)}
@@ -4544,24 +4537,38 @@ function unquote(value, first, last, double_quote, single_quote) {
 {
   for (i = 1; i <= NF; i++) {
     if (\$i == opt && i < NF) {
-      print unquote(\$(i + 1))
+      val = unquote(\$(i + 1))
+      if (val != "" && substr(val, 1, 1) != "-") print val
       exit
     }
     prefix = opt "="
     if (index(\$i, prefix) == 1) {
-      print unquote(substr(\$i, length(prefix) + 1))
+      val = unquote(substr(\$i, length(prefix) + 1))
+      if (val != "" && substr(val, 1, 1) != "-") print val
       exit
     }
   }
 }'
 }
-flutty_codex_resume_id() {
-  command_text=\$1
-  printf '%s\\n' "\$command_text" | awk '
+flutty_subcommand_arg_value() {
+  subcommand=\$1
+  command_text=\$2
+  printf '%s\\n' "\$command_text" | awk -v subcmd="\$subcommand" '
+function unquote(value, first, last, double_quote, single_quote) {
+  first = substr(value, 1, 1)
+  last = substr(value, length(value), 1)
+  double_quote = sprintf("%c", 34)
+  single_quote = sprintf("%c", 39)
+  if ((first == double_quote && last == double_quote) ||
+      (first == single_quote && last == single_quote)) {
+    return substr(value, 2, length(value) - 2)
+  }
+  return value
+}
 {
   for (i = 1; i < NF; i++) {
-    if (\$i == "resume") {
-      value = \$(i + 1)
+    if (\$i == subcmd) {
+      value = unquote(\$(i + 1))
       if (value !~ /^-/ && value ~ /^[A-Za-z0-9._-]+\$/) print value
       exit
     }
@@ -4725,7 +4732,7 @@ function is_context(s, injected,    t, count, prefixes, i) {
   }
   if (t == "") return 1
   if (!injected) return 0
-  count = split("# AGENTS.md instructions|<environment_context>|<user_instructions>|<recommended_plugins>|<skill>|<user_action>|<user_shell_command>|<turn_aborted>|<subagent_notification>|<image |<image>|</image>", prefixes, "|")
+  count = split("${codexInjectedContextPrefixes.join('|')}", prefixes, "|")
   for (i = 1; i <= count; i++) {
     if (index(t, prefixes[i]) == 1) return 1
   }
@@ -5138,6 +5145,16 @@ function basename(value) {
   sub(/^.*\\//, "", value)
   return tolower(value)
 }
+function is_agent_command(args, pattern,    argv, count, executable, i) {
+  count = split(args, argv, /[[:space:]]+/)
+  executable = basename(argv[1])
+  if (executable == "node" || executable == "bun" || executable == "deno" || executable == "python" || executable == "python3") {
+    i = 2
+    while (i <= count && argv[i] ~ /^-/) i++
+    executable = basename(argv[i])
+  }
+  return executable ~ ("^(" pattern ")(\\\\.(js|mjs|cjs))?\$")
+}
 function is_codex(args,    argv, count, executable, i) {
   count = split(args, argv, /[[:space:]]+/)
   executable = basename(argv[1])
@@ -5230,7 +5247,7 @@ $_agentSessionMetadataAwkToolMatchers
             confidence=high
             if [ -z "\$recent_match" ]; then
               # Resume arguments beat cwd guesses, but may be stale after /resume.
-              session_id=\$(flutty_codex_resume_id "\$command_text")
+              session_id=\$(flutty_subcommand_arg_value resume "\$command_text")
               if [ -n "\$session_id" ]; then
                 confidence=medium
                 rollout_file=\$(find "\$home/.codex/sessions" -name "*\$session_id*.jsonl" -type f -print -quit 2>/dev/null)
@@ -5260,10 +5277,7 @@ $_agentSessionMetadataAwkToolMatchers
       fi
       if [ -z "\$session_id" ]; then
         case "\$tool" in
-          claude|copilot) session_id=\$(flutty_arg_value --resume "\$command_text") ;;
-          antigravity) session_id=\$(flutty_arg_value --conversation "\$command_text") ;;
-          codex) session_id=\$(flutty_codex_resume_id "\$command_text") ;;
-          opencode) session_id=\$(flutty_arg_value --session "\$command_text") ;;
+$_agentSessionMetadataResumeFallbackCases
         esac
       fi
       if [ -n "\$session_id" ] && [ -z "\$title" ]; then
@@ -5281,7 +5295,8 @@ fi
 }
 
 /// Tools whose live session [buildAgentActiveSessionMetadataCommand] can
-/// identify; panes running any other agent are left out of the probe.
+/// identify via live file/lock/history probes; panes running other agents do
+/// not trigger periodic SSH polling on their own.
 const agentSessionMetadataProbeTools = <AgentLaunchTool>{
   AgentLaunchTool.codex,
   AgentLaunchTool.claudeCode,
@@ -5290,26 +5305,131 @@ const agentSessionMetadataProbeTools = <AgentLaunchTool>{
   AgentLaunchTool.antigravity,
 };
 
-/// Script labels for the non-Codex tools, matched by `candidateCommandNames`.
-const _agentSessionMetadataToolLabels = <AgentLaunchTool, String>{
-  AgentLaunchTool.claudeCode: 'claude',
-  AgentLaunchTool.copilotCli: 'copilot',
-  AgentLaunchTool.openCode: 'opencode',
-  AgentLaunchTool.antigravity: 'antigravity',
-};
+final String _tmuxThemeRefreshCommandNameCases = agentCatalog.map((descriptor) {
+  final patterns = _tmuxShellCommandPatterns(descriptor.identity);
+  return '${patterns.join('|')}) agent_tool=${descriptor.identity.wireId} ;; ';
+}).join();
+
+final String _tmuxThemeRefreshFocusInTools = agentCatalog
+    .where(
+      (descriptor) =>
+          descriptor.tmuxThemeRefreshMode == AgentTmuxThemeRefreshMode.focusIn,
+    )
+    .map((descriptor) => descriptor.identity.wireId)
+    .join('|');
+
+final String _tmuxThemeRefreshFocusTransitionTools = agentCatalog
+    .where(
+      (descriptor) =>
+          descriptor.tmuxThemeRefreshMode ==
+          AgentTmuxThemeRefreshMode.focusTransition,
+    )
+    .map((descriptor) => descriptor.identity.wireId)
+    .join('|');
+
+List<String> _tmuxShellCommandPatterns(AgentIdentitySpec identity) {
+  final names = <String>[
+    identity.commandName,
+    for (final candidate in identity.candidateCommandNames)
+      if (candidate != identity.commandName) candidate,
+  ];
+  final patterns = <String>[];
+  final coveredPrefixes = <String>[];
+  for (var index = 0; index < names.length; index++) {
+    final name = names[index];
+    if (coveredPrefixes.any((prefix) => name.startsWith('$prefix-'))) {
+      continue;
+    }
+    patterns.add(name);
+    if (index == 0) {
+      for (final extra in names.skip(1)) {
+        if (extra.startsWith(name) && !extra.startsWith('$name-')) {
+          patterns.add(extra);
+        }
+      }
+    }
+    final isDigitVariantOfPrimary =
+        index > 0 &&
+        names.first.isNotEmpty &&
+        name.startsWith(names.first) &&
+        !name.startsWith('${names.first}-');
+    if (!RegExp(r'\d$').hasMatch(name) &&
+        !isDigitVariantOfPrimary &&
+        (index == 0 || name == identity.wireId)) {
+      patterns.add('$name-*');
+      coveredPrefixes.add(name);
+    }
+  }
+  return patterns.toSet().toList(growable: false);
+}
 
 const _agentSessionMetadataAwkToolMatcher =
     '    else if (command[pid] ~ '
     r'/(^|[\/@[:space:]])(NAMES)([\/._[:space:]-]|$)/) tool = "LABEL"';
 
-final _agentSessionMetadataAwkToolMatchers = _agentSessionMetadataToolLabels
-    .entries
-    .map(
-      (entry) => _agentSessionMetadataAwkToolMatcher
-          .replaceFirst('NAMES', entry.key.candidateCommandNames.join('|'))
-          .replaceFirst('LABEL', entry.value),
-    )
+const _agentSessionMetadataAwkExactBinaryMatcher =
+    '    else if (is_agent_command(raw_command[pid], "NAMES")) tool = "LABEL"';
+
+final String _agentSessionMetadataAwkToolMatchers = agentCatalog
+    .where((descriptor) => descriptor.tool != AgentLaunchTool.codex)
+    .map((descriptor) {
+      final identity = descriptor.identity;
+      final names = <String>[
+        ...identity.candidateCommandNames,
+        if (identity.binaryNamePattern != null)
+          '${identity.commandName}-bin-[0-9]+',
+      ];
+      // Short command names (such as `pi`) must match the process executable
+      // basename rather than any substring of the full argument list.
+      final template = names.any((name) => name.length <= 2)
+          ? _agentSessionMetadataAwkExactBinaryMatcher
+          : _agentSessionMetadataAwkToolMatcher;
+      return template
+          .replaceFirst('NAMES', names.join('|'))
+          .replaceFirst('LABEL', identity.wireId);
+    })
     .join('\n');
+
+final String _agentSessionMetadataResumeFallbackCases = agentCatalog
+    .map((descriptor) {
+      final wireId = descriptor.identity.wireId;
+      final resume = descriptor.resume;
+      if (!resume.resumeFlag.startsWith('-')) {
+        return '          $wireId) session_id=\$(flutty_subcommand_arg_value '
+            '${resume.resumeFlag} "\$command_text") ;;';
+      }
+      final flags = _shellResumeFlagsFromSpec(resume);
+      if (flags.length == 1) {
+        return '          $wireId) session_id=\$(flutty_arg_value '
+            '${flags.single} "\$command_text") ;;';
+      }
+      return '          $wireId) '
+          'for __fl_opt in ${flags.join(' ')}; do '
+          r'session_id=$(flutty_arg_value "$__fl_opt" "$command_text"); '
+          r'[ -n "$session_id" ] && break; done ;;';
+    })
+    .join('\n');
+
+List<String> _shellResumeFlagsFromSpec(AgentResumeSpec spec) {
+  final flags = <String>{spec.resumeFlag};
+  for (final pattern in spec.sessionIdArgPatterns) {
+    final source = pattern.pattern;
+    final groupMatch = RegExp(r'--\(\?:([a-z-]+(?:\|[a-z-]+)+)\)')
+        .firstMatch(source);
+    if (groupMatch != null) {
+      for (final name in groupMatch.group(1)!.split('|')) {
+        flags.add('--$name');
+      }
+      continue;
+    }
+    for (final match in RegExp(
+      r'(?<!-)(--[a-z][a-z0-9-]*|-[a-z])(?=[=\\(\s])',
+    ).allMatches(source)) {
+      flags.add(match.group(1)!);
+    }
+  }
+  return flags.toList(growable: false);
+}
 
 /// Parses [buildAgentActiveSessionMetadataCommand] output and returns live
 /// session metadata keyed by tmux pane PID.

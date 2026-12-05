@@ -308,10 +308,16 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           ),
         );
         expect(command, contains('claude|claude-*'));
-        expect(command, contains('copilot|copilot-*'));
+        expect(command, contains('copilot|copilot-*|github-copilot)'));
         expect(command, contains('codex|codex-*'));
-        expect(command, contains('opencode|opencode2|opencode-*'));
+        expect(command, contains('opencode|opencode2|opencode-*|open-code)'));
         expect(command, contains('agy|agy-*|antigravity|antigravity-*'));
+        expect(command, contains('cursor-agent|cursor-agent-*)'));
+        expect(command, contains('pi|pi-*)'));
+        expect(command, contains('hermes|hermes-*)'));
+        expect(command, contains('openclaw|openclaw-*)'));
+        expect(command, contains('grok|grok-*)'));
+        expect(command, contains('muse|muse-*)'));
         // Gemini CLI is unsupported: it must not be classified as an agent
         // pane nor receive focus-transition injections.
         expect(command, isNot(contains('gemini')));
@@ -331,7 +337,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         expect(command, contains(r'if [ -n "$current_agent_tool" ]; then'));
         expect(command, contains(r'case "$agent_tool" in'));
         expect(command, contains('copilot|codex)'));
-        expect(command, contains('opencode|claude|antigravity)'));
+        expect(command, contains('claude|opencode|antigravity)'));
         final directBranchStart = command.indexOf(
           r'if [ -n "$current_agent_tool" ]; then',
         );
@@ -376,7 +382,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         expect(command, contains('1b 5b 49'));
         final copilotCodexBranchStart = directBranch.indexOf('copilot|codex)');
         final otherAgentBranchStart = directBranch.indexOf(
-          'opencode|claude|antigravity)',
+          'claude|opencode|antigravity)',
         );
         final focusOutHex = _tmuxSendKeysHex('\x1b[O');
         final focusInHex = _tmuxSendKeysHex('\x1b[I');
