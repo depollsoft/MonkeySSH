@@ -3586,4 +3586,119 @@ void main() {
     await tester.pump();
     expect(position.maxScrollExtent - position.pixels, closeTo(fromEnd, 1));
   });
+
+  testWidgets(
+    'the first bottomOverlayInset change after mounting keeps the end anchored',
+    (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      final inset = ValueNotifier<double>(100);
+      addTearDown(inset.dispose);
+      await tester.pumpWidget(
+        wrap(
+          Align(
+            alignment: Alignment.topCenter,
+            child: SizedBox(
+              height: 300,
+              child: ValueListenableBuilder<double>(
+                valueListenable: inset,
+                builder: (_, value, _) => AcpMessageThread(
+                  controller: controller,
+                  bottomOverlayInset: value,
+                  entries: [
+                    for (var i = 0; i < 12; i++)
+                      AcpStatusEntry(
+                        id: 'first-inset-$i',
+                        message: 'status $i',
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      final position = controller.position;
+      expect(position.maxScrollExtent, greaterThan(60));
+      // Every row is laid out, so a jump re-measures nothing: the dock
+      // growing is the first change to the scroll extents since mounting.
+      controller.jumpTo(position.maxScrollExtent - 40);
+      await tester.pump();
+      final fromEnd = position.maxScrollExtent - position.pixels;
+
+      inset.value = 160;
+      await tester.pump();
+      expect(position.maxScrollExtent - position.pixels, closeTo(fromEnd, 1));
+    },
+  );
+
+  testWidgets(
+    'a bottomOverlayInset change that leaves the scroll extents alone still '
+    'keeps the end anchored',
+    (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      final height = ValueNotifier<double>(240);
+      addTearDown(height.dispose);
+      final inset = ValueNotifier<double>(0);
+      addTearDown(inset.dispose);
+      final followTail = ValueNotifier<bool>(true);
+      addTearDown(followTail.dispose);
+      await tester.pumpWidget(
+        wrap(
+          ListenableBuilder(
+            listenable: Listenable.merge([height, inset, followTail]),
+            builder: (_, _) => Align(
+              alignment: Alignment.topCenter,
+              child: SizedBox(
+                height: height.value,
+                child: AcpMessageThread(
+                  controller: controller,
+                  followTail: followTail.value,
+                  bottomOverlayInset: inset.value,
+                  entries: [
+                    for (var i = 0; i < 100; i++)
+                      AcpStatusEntry(id: 'neg-inset-$i', message: 'status $i'),
+                    AcpThoughtEntry(
+                      id: 'neg-inset-thought',
+                      markdown: 'reasoning ' * 5000,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Read history far above a tail that is shorter than the viewport, so
+      // a taller dock changes neither scroll extent.
+      followTail.value = false;
+      await tester.pump();
+      controller.jumpTo(-1200);
+      await tester.pumpAndSettle();
+      height.value = 600;
+      await tester.pumpAndSettle();
+      final position = controller.position;
+      expect(position.maxScrollExtent, 0);
+      final before = position.pixels;
+      expect(before, lessThan(-1200));
+
+      inset.value = 100;
+      await tester.pump();
+      expect(position.maxScrollExtent, 0);
+      expect(position.pixels, closeTo(before + 100, 1));
+
+      inset.value = 0;
+      await tester.pump();
+      expect(position.pixels, closeTo(before, 1));
+
+      // The viewport's own resizes are still anchored after those.
+      height.value = 500;
+      await tester.pump();
+      expect(position.pixels, closeTo(before + 100, 1));
+    },
+  );
 }

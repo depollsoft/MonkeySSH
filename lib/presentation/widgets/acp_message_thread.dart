@@ -448,7 +448,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   bool _stickyPromptFits = true;
   int _handledUnreadJumpSerial = 0;
   (int, String)? _reportedLastVisibleRow;
-  late double _settledBottomInset = widget.bottomOverlayInset;
+
+  /// The bottom overlay inset the scroll offset accounts for. Set when the
+  /// thread mounts, not on first use: the scroll position first asks for the
+  /// inset's change after the inset has changed.
+  double _settledBottomInset = 0;
   bool _bottomInsetSettleScheduled = false;
 
   ScrollController get _controller =>
@@ -458,6 +462,17 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     final delta = widget.bottomOverlayInset - _settledBottomInset;
     _settledBottomInset = widget.bottomOverlayInset;
     return delta;
+  }
+
+  /// Has the scroll position consult its physics in the next layout.
+  ///
+  /// It does so by itself only when its extents or its viewport changed.
+  /// While history is on screen above a tail shorter than the viewport, a
+  /// taller or shorter dock changes neither, and the end would not be kept.
+  void _requestBottomInsetCorrection() {
+    if (widget.shrinkWrap || !_controller.hasClients) return;
+    final position = _controller.position;
+    if (position.hasPixels) position.correctBy(0);
   }
 
   void _scheduleBottomInsetSettle() {
@@ -472,6 +487,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   @override
   void initState() {
     super.initState();
+    _settledBottomInset = widget.bottomOverlayInset;
     _syncThreadChildren();
     _controller.addListener(_scheduleStickyUpdate);
     _scheduleStickyUpdate();
@@ -487,6 +503,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     super.didUpdateWidget(oldWidget);
     _syncThreadChildren();
     if (oldWidget.bottomOverlayInset != widget.bottomOverlayInset) {
+      _requestBottomInsetCorrection();
       _scheduleBottomInsetSettle();
     }
     if (!oldWidget.followTail && widget.followTail) {

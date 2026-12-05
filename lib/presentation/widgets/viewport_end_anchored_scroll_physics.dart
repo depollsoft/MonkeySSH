@@ -70,14 +70,14 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
     }
     final viewportLost =
         oldPosition.viewportDimension - newPosition.viewportDimension;
+    final viewportResized = viewportLost.abs() > precisionErrorTolerance;
     final insetDelta = takeBottomInsetDelta?.call() ?? 0.0;
     final lost = viewportLost + insetDelta;
     // A drag, fling or animation in progress owns the offset: a drag
     // reports no velocity, and may have pulled the offset past an edge.
     if (isScrolling ||
         velocity != 0 ||
-        (viewportLost.abs() <= precisionErrorTolerance &&
-            insetDelta.abs() <= precisionErrorTolerance) ||
+        (!viewportResized && insetDelta.abs() <= precisionErrorTolerance) ||
         oldPosition.outOfRange ||
         oldPosition.axis != newPosition.axis) {
       return super.adjustPositionForNewDimensions(
@@ -87,8 +87,8 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
         velocity: velocity,
       );
     }
+    if (viewportResized) _resolvedFor[oldPosition] = true;
     if (lost.abs() <= precisionErrorTolerance) {
-      _resolvedFor[oldPosition] = true;
       return super.adjustPositionForNewDimensions(
         oldPosition: oldPosition,
         newPosition: newPosition,
@@ -97,7 +97,6 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
       );
     }
     if (!(anchorsEnd?.call() ?? true)) {
-      _resolvedFor[oldPosition] = true;
       if (lost < 0 &&
           newPosition.pixels >
               newPosition.maxScrollExtent + precisionErrorTolerance) {
@@ -110,7 +109,6 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
         velocity: velocity,
       );
     }
-    _resolvedFor[oldPosition] = true;
     // Relative to the current offset, which a jump since the last layout or
     // a sliver's correction earlier in this one may have moved.
     return clampDouble(
@@ -129,5 +127,10 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
   /// viewport's extent inside the content changed with its height, so the
   /// position records a new object. A resize is thus resolved once however
   /// often its layout runs, and the next resize is resolved again.
+  ///
+  /// A change in the bottom inset alone is not recorded. Its delta is
+  /// consumed when it is read, so a retry finds none. It can also leave the
+  /// metrics as they were, and the record would then outlive its layout and
+  /// swallow the next resize.
   static final Expando<bool> _resolvedFor = Expando('resolvedFor');
 }
