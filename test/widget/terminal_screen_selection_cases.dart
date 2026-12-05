@@ -2603,6 +2603,12 @@ void registerTerminalScreenSelectionTests() {
         ('Open /Users/me/lib', '/main.dart', true),
         ('See https://example.com █', '│ /login', true),
         ('See https://example.com', '/login', false),
+        ('See https://example.com', 'Done.', false),
+        (
+          '│ https://first.example.com/a │',
+          '│ https://second.example.com/b │',
+          false,
+        ),
       ]) {
         test('joins "$previous" to "$next": $expected', () {
           expect(
@@ -2734,69 +2740,154 @@ void registerTerminalScreenSelectionTests() {
         );
       });
 
-      test(
-        'bounds work and keeps anchored spans consistent past the line limit',
-        () {
-          final longUrlLines = <String>[
-            '│ https://example.com/oauth?state=seed00 │',
-            for (var i = 1; i < 140; i++)
-              '│ frag${i.toString().padLeft(3, '0')}abcdef │',
-          ];
-          for (final row in const [0, 64, 127]) {
-            final range = resolveTerminalPathSnapshotRowRange(
-              lineCount: longUrlLines.length,
-              row: row,
-              isWrappedAt: (_) => false,
-              lineTextAt: (i) => longUrlLines[i],
-            );
-            expect(range.startRow, 0, reason: 'row $row');
-            expect(range.endRow, 127, reason: 'row $row');
-          }
-          final pastUrlCap = resolveTerminalPathSnapshotRowRange(
+      test('bounds work and keeps anchored spans consistent past the line limit', () {
+        final longUrlLines = <String>[
+          '│ https://example.com/oauth?state=seed00 │',
+          for (var i = 1; i < 140; i++)
+            '│ frag${i.toString().padLeft(3, '0')}abcdef │',
+        ];
+        for (final row in const [0, 64, 127]) {
+          final range = resolveTerminalPathSnapshotRowRange(
             lineCount: longUrlLines.length,
-            row: 128,
+            row: row,
             isWrappedAt: (_) => false,
             lineTextAt: (i) => longUrlLines[i],
           );
-          expect(pastUrlCap.startRow, 128);
-          expect(pastUrlCap.endRow, 128);
+          expect(range.startRow, 0, reason: 'row $row');
+          expect(range.endRow, 127, reason: 'row $row');
+        }
+        final pastUrlCap = resolveTerminalPathSnapshotRowRange(
+          lineCount: longUrlLines.length,
+          row: 128,
+          isWrappedAt: (_) => false,
+          lineTextAt: (i) => longUrlLines[i],
+        );
+        expect(pastUrlCap.startRow, 128);
+        expect(pastUrlCap.endRow, 128);
 
-          final longPathLines = List<String>.filled(140, '│ /seg/part │');
-          for (final row in const [0, 64, 127]) {
-            final range = resolveTerminalPathSnapshotRowRange(
-              lineCount: longPathLines.length,
-              row: row,
-              isWrappedAt: (_) => false,
-              lineTextAt: (i) => longPathLines[i],
-            );
-            expect(range.startRow, 0, reason: 'row $row');
-            expect(range.endRow, 127, reason: 'row $row');
-          }
-          final pastPathCap = resolveTerminalPathSnapshotRowRange(
+        final longPathLines = List<String>.filled(140, '│ /seg/part │');
+        for (final row in const [0, 64, 127]) {
+          final range = resolveTerminalPathSnapshotRowRange(
             lineCount: longPathLines.length,
-            row: 128,
+            row: row,
             isWrappedAt: (_) => false,
             lineTextAt: (i) => longPathLines[i],
           );
-          expect(pastPathCap.startRow, 128);
-          expect(pastPathCap.endRow, 128);
+          expect(range.startRow, 0, reason: 'row $row');
+          expect(range.endRow, 127, reason: 'row $row');
+        }
+        final pastPathCap = resolveTerminalPathSnapshotRowRange(
+          lineCount: longPathLines.length,
+          row: 128,
+          isWrappedAt: (_) => false,
+          lineTextAt: (i) => longPathLines[i],
+        );
+        expect(pastPathCap.startRow, 128);
+        expect(pastPathCap.endRow, 128);
 
-          var reads = 0;
-          final singleTokenLines = List<String>.filled(500, '│ aaaaaaaa │');
-          final bounded = resolveTerminalPathSnapshotRowRange(
-            lineCount: singleTokenLines.length,
-            row: 499,
+        // Mixed-fragment 140-row URL: scheme on row 0, slashless fragments
+        // on rows 1..99, and path-like `/seg/part` fragments on rows 100..139.
+        // Rows past the original anchor's 128-line cap must stay standalone
+        // instead of resetting onto row 100 as an unanchored SFTP path.
+        final longMixedUrlLines = <String>[
+          '│ https://example.com/oauth?state=seed00 │',
+          for (var i = 1; i < 100; i++)
+            '│ frag${i.toString().padLeft(3, '0')}abcdef │',
+          for (var i = 100; i < 140; i++) '│ /seg/part │',
+        ];
+        for (final row in const [0, 64, 100, 127]) {
+          final range = resolveTerminalPathSnapshotRowRange(
+            lineCount: longMixedUrlLines.length,
+            row: row,
             isWrappedAt: (_) => false,
-            lineTextAt: (i) {
-              reads++;
-              return singleTokenLines[i];
-            },
+            lineTextAt: (i) => longMixedUrlLines[i],
           );
-          expect(bounded.startRow, 499);
-          expect(bounded.endRow, 499);
-          expect(reads, lessThanOrEqualTo(130));
-        },
-      );
+          expect(range.startRow, 0, reason: 'mixed row $row');
+          expect(range.endRow, 127, reason: 'mixed row $row');
+        }
+        for (final row in const [128, 129, 139]) {
+          final range = resolveTerminalPathSnapshotRowRange(
+            lineCount: longMixedUrlLines.length,
+            row: row,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) => longMixedUrlLines[i],
+          );
+          expect(range.startRow, row, reason: 'past mixed cap row $row');
+          expect(range.endRow, row, reason: 'past mixed cap row $row');
+          expect(range.signatureStartRow, 0, reason: 'sig start row $row');
+        }
+
+        // Same anchor-cap preservation when `/seg/part` starts at row 128
+        // (exact cap boundary) or after a single slashless row (row 2).
+        final boundaryMixedUrlLines = <String>[
+          '│ https://example.com/oauth?state=seed00 │',
+          for (var i = 1; i < 128; i++)
+            '│ frag${i.toString().padLeft(3, '0')}abcdef │',
+          for (var i = 128; i < 140; i++) '│ /seg/part │',
+        ];
+        for (final row in const [128, 129, 139]) {
+          final range = resolveTerminalPathSnapshotRowRange(
+            lineCount: boundaryMixedUrlLines.length,
+            row: row,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) => boundaryMixedUrlLines[i],
+          );
+          expect(range.startRow, row, reason: 'boundary mixed row $row');
+          expect(range.endRow, row, reason: 'boundary mixed row $row');
+        }
+
+        final shortGapMixedUrlLines = <String>[
+          '│ https://example.com/oauth?state=seed00 │',
+          '│ frag001abcdef │',
+          for (var i = 2; i < 140; i++) '│ /seg/part │',
+        ];
+        for (final row in const [128, 129, 139]) {
+          final range = resolveTerminalPathSnapshotRowRange(
+            lineCount: shortGapMixedUrlLines.length,
+            row: row,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) => shortGapMixedUrlLines[i],
+          );
+          expect(range.startRow, row, reason: 'short-gap mixed row $row');
+          expect(range.endRow, row, reason: 'short-gap mixed row $row');
+        }
+
+        // Unrelated single-token rows before a real wrapped path must still
+        // allow that wrapped path to resolve across all of its rows.
+        final wordsBeforePathLines = <String>[
+          for (var i = 0; i < 200; i++)
+            '│ word${i.toString().padLeft(3, '0')}abcdef │',
+          '│ /Users/me/lib │',
+          '│ /node_mo │',
+          '│ dules │',
+          '│ /pkg/index.js │',
+        ];
+        for (final row in const [200, 201, 202, 203]) {
+          final range = resolveTerminalPathSnapshotRowRange(
+            lineCount: wordsBeforePathLines.length,
+            row: row,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) => wordsBeforePathLines[i],
+          );
+          expect(range.startRow, 200, reason: 'real path row $row');
+          expect(range.endRow, 203, reason: 'real path row $row');
+        }
+
+        var reads = 0;
+        final singleTokenLines = List<String>.filled(500, '│ aaaaaaaa │');
+        final bounded = resolveTerminalPathSnapshotRowRange(
+          lineCount: singleTokenLines.length,
+          row: 499,
+          isWrappedAt: (_) => false,
+          lineTextAt: (i) {
+            reads++;
+            return singleTokenLines[i];
+          },
+        );
+        expect(bounded.startRow, 499);
+        expect(bounded.endRow, 499);
+        expect(reads, lessThanOrEqualTo(130));
+      });
 
       test('records signatureStartRow and signatureEndRow across every inspected wrapped row', () {
         const lines = [

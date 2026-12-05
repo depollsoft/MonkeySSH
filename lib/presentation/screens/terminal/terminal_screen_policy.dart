@@ -2479,12 +2479,12 @@ bool isTerminalPathContinuationAcrossLines({
     previousLineText: previousLineText,
     nextLineText: nextLineText,
   );
-  if (_looksLikeTerminalLinkContinuationAcrossRenderedLines(
-    previousText: previousLineText,
-    nextText: nextLineText,
-    hadGutterDecoration: hadGutterDecoration,
-  )) {
-    return true;
+  if (_endsInsideTerminalLinkToken(previousLineText)) {
+    return _looksLikeTerminalLinkContinuationAcrossRenderedLines(
+      previousText: previousLineText,
+      nextText: nextLineText,
+      hadGutterDecoration: hadGutterDecoration,
+    );
   }
   return _looksLikeTerminalPathContinuationAcrossRenderedLines(
     previousText: previousLineText,
@@ -2515,6 +2515,28 @@ bool _isSingleTokenTerminalContinuationFragment(String lineText) {
     _trimTerminalPathContinuationPrefix(lineText),
   );
   return core.isNotEmpty && !_singleWhitespacePattern.hasMatch(core);
+}
+
+({int groupStartIndex, String accumulatedText}) _resolveTerminalPathWindowGroup(
+  List<({int start, int end, String text})> window,
+) {
+  var groupStartIndex = 0;
+  var accumulatedText = window[0].text;
+  for (var i = 1; i < window.length; i++) {
+    if (isTerminalPathContinuationAcrossLines(
+      previousLineText: accumulatedText,
+      nextLineText: window[i].text,
+    )) {
+      accumulatedText = _joinTerminalPathContinuationLines(
+        accumulatedText,
+        window[i].text,
+      );
+    } else {
+      groupStartIndex = i;
+      accumulatedText = window[i].text;
+    }
+  }
+  return (groupStartIndex: groupStartIndex, accumulatedText: accumulatedText);
 }
 
 /// Resolves the contiguous row range of the wrapped file-path or URL group
@@ -2572,64 +2594,62 @@ resolveTerminalPathSnapshotRowRange({
   // fragments first lets a single top-to-bottom pass locate the anchored group
   // in linear time without quadratic chain re-checks.
   final backwardLines = <({int start, int end, String text})>[currentLine];
-  var hitBackwardCap = false;
 
-  while (backwardLines.last.start > 0) {
-    final cursor = backwardLines.last;
-    if (!_canBeTerminalPathContinuationNextLine(cursor.text)) {
-      break;
-    }
-    if (backwardLines.length >= _maxTerminalPathContinuationLines) {
-      hitBackwardCap = true;
-      break;
-    }
+  bool extendBackwardTo(int maxLines) {
+    while (backwardLines.last.start > 0) {
+      final cursor = backwardLines.last;
+      if (!_canBeTerminalPathContinuationNextLine(cursor.text)) {
+        return false;
+      }
+      if (backwardLines.length >= maxLines) {
+        return true;
+      }
 
-    final previous = softLineAt(cursor.start - 1);
-    if (isTerminalPathContinuationAcrossLines(
-          previousLineText: previous.text,
-          nextLineText: cursor.text,
-        ) ||
-        (_isSingleTokenTerminalContinuationFragment(previous.text) &&
-            _canBeTerminalPathContinuationNextLine(previous.text))) {
-      backwardLines.add(previous);
-      continue;
+      final previous = softLineAt(cursor.start - 1);
+      if (isTerminalPathContinuationAcrossLines(
+            previousLineText: previous.text,
+            nextLineText: cursor.text,
+          ) ||
+          (_isSingleTokenTerminalContinuationFragment(previous.text) &&
+              _canBeTerminalPathContinuationNextLine(previous.text))) {
+        backwardLines.add(previous);
+        continue;
+      }
+      return false;
     }
-    break;
+    return false;
   }
 
-  final window = backwardLines.reversed.toList(growable: false);
-  var groupStartIndex = 0;
-  var accumulatedText = window[0].text;
-  for (var i = 1; i < window.length; i++) {
-    if (isTerminalPathContinuationAcrossLines(
-      previousLineText: accumulatedText,
-      nextLineText: window[i].text,
-    )) {
-      accumulatedText = _joinTerminalPathContinuationLines(
-        accumulatedText,
-        window[i].text,
-      );
-    } else {
-      groupStartIndex = i;
-      accumulatedText = window[i].text;
-    }
-  }
+  final hitBackwardCap = extendBackwardTo(_maxTerminalPathContinuationLines);
 
-  if (hitBackwardCap && groupStartIndex == 0 && window[0].start > 0) {
-    final beforeWindow = softLineAt(window[0].start - 1);
-    if (isTerminalPathContinuationAcrossLines(
-      previousLineText: beforeWindow.text,
-      nextLineText: window[0].text,
-    )) {
-      // [currentLine] lies past the maximum continuation span of its anchored
-      // group; keep it standalone so it does not claim an unanchored slice
-      // overlapping earlier rows.
-      return (
-        startRow: currentLine.start,
-        endRow: currentLine.end,
-        signatureStartRow: signatureStartRow,
-        signatureEndRow: signatureEndRow,
+  var window = backwardLines.reversed.toList(growable: false);
+  var (:groupStartIndex, :accumulatedText) = _resolveTerminalPathWindowGroup(
+    window,
+  );
+
+  if (hitBackwardCap) {
+    // Even if the initial 128-line window reset [groupStartIndex] onto a later
+    // path-like fragment (for example `/seg/part` after slashless URL chunks),
+    // an earlier anchor up to 128 lines before that reset point may still own
+    // the chain. Extend backward to cover that anchor and re-evaluate so rows
+    // past the original anchor's cap stay standalone instead of splitting off
+    // an unanchored suffix.
+    final extraLinesNeeded =
+        _maxTerminalPathContinuationLines - groupStartIndex;
+    extendBackwardTo(backwardLines.length + extraLinesNeeded);
+    if (backwardLines.length > window.length) {
+      window = backwardLines.reversed.toList(growable: false);
+      (:groupStartIndex, :accumulatedText) = _resolveTerminalPathWindowGroup(
+        window,
       );
+      if (window.length - groupStartIndex > _maxTerminalPathContinuationLines) {
+        return (
+          startRow: currentLine.start,
+          endRow: currentLine.end,
+          signatureStartRow: signatureStartRow,
+          signatureEndRow: signatureEndRow,
+        );
+      }
     }
   }
 
