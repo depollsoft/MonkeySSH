@@ -82,6 +82,7 @@ class _HandoffPolicyManager extends FakeAcpSessionManager {
     AcpPermissionPolicy? permissionPolicy,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
+    bool unarchiveFirst = false,
     ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     resumePermissionPolicies.add(

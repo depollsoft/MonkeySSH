@@ -101,6 +101,7 @@ class _ResumingManager extends FakeAcpSessionManager {
     AcpPermissionPolicy? permissionPolicy,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
+    bool unarchiveFirst = false,
     ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     resumes.add((providerId: providerId, acpSessionId: acpSessionId, cwd: cwd));

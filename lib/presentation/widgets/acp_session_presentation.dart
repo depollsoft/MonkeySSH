@@ -24,13 +24,6 @@ import '../../domain/models/terminal_theme.dart' show legibleColor;
     _ => false,
   };
 
-  if (session.plan.isNotEmpty) {
-    final done = session.plan
-        .where((entry) => isFinished(entry.status.value))
-        .length;
-    return (completed: done, total: session.plan.length);
-  }
-
   AcpActivityRecord? latestV2;
   for (final entry in session.timeline.entries) {
     if (entry is! AcpActivityRecord ||
@@ -43,11 +36,27 @@ import '../../domain/models/terminal_theme.dart' show legibleColor;
       latestV2 = entry;
     }
   }
-  if (latestV2 == null) return (completed: 0, total: 0);
-  final entries = AcpPlanUpdate.fromJson(latestV2.fields).entries;
-  if (entries.isEmpty) return (completed: 0, total: 0);
-  final done = entries.where((entry) => isFinished(entry.status.value)).length;
-  return (completed: done, total: entries.length);
+
+  final hasV1 = session.plan.isNotEmpty;
+  final v1Sequence = session.timeline.legacyPlanUpdateSequence;
+  if (latestV2 != null && (!hasV1 || latestV2.updateSequence > v1Sequence)) {
+    final entries = AcpPlanUpdate.fromJson(latestV2.fields).entries;
+    if (entries.isNotEmpty) {
+      final done = entries
+          .where((entry) => isFinished(entry.status.value))
+          .length;
+      return (completed: done, total: entries.length);
+    }
+  }
+
+  if (hasV1) {
+    final done = session.plan
+        .where((entry) => isFinished(entry.status.value))
+        .length;
+    return (completed: done, total: session.plan.length);
+  }
+
+  return (completed: 0, total: 0);
 }
 
 /// A short, mono status label plus a color role for an ACP connection status.
@@ -103,18 +112,22 @@ final class AcpActivitySnapshot {
     required this.completedPlanItemCount,
     this.watchingCount = 0,
     this.scheduledCount = 0,
+    this.swarmCount = 0,
   });
 
   /// Extracts presentation-relevant fields without retaining transcript data.
   factory AcpActivitySnapshot.fromSession(AcpSessionState session) {
     var watchingCount = 0;
     var scheduledCount = 0;
+    var swarmCount = 0;
     for (final watch in session.backgroundWork.watches.values) {
-      if (watch.kind == AcpBackgroundWatchKind.schedule ||
-          watch.kind == AcpBackgroundWatchKind.cron) {
-        scheduledCount++;
-      } else {
-        watchingCount++;
+      switch (watch.kind) {
+        case AcpBackgroundWatchKind.schedule || AcpBackgroundWatchKind.cron:
+          scheduledCount++;
+        case AcpBackgroundWatchKind.swarm:
+          swarmCount++;
+        case AcpBackgroundWatchKind.monitor || AcpBackgroundWatchKind.workflow:
+          watchingCount++;
       }
     }
     final planProgress = acpCurrentPlanProgress(session);
@@ -130,6 +143,7 @@ final class AcpActivitySnapshot {
       completedPlanItemCount: planProgress.completed,
       watchingCount: watchingCount,
       scheduledCount: scheduledCount,
+      swarmCount: swarmCount,
     );
   }
 
@@ -158,6 +172,9 @@ final class AcpActivitySnapshot {
   /// Live scheduled wakeups or session-scoped cron jobs waiting to fire.
   final int scheduledCount;
 
+  /// Live swarm workers spawned on this session.
+  final int swarmCount;
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -169,7 +186,8 @@ final class AcpActivitySnapshot {
           planItemCount == other.planItemCount &&
           completedPlanItemCount == other.completedPlanItemCount &&
           watchingCount == other.watchingCount &&
-          scheduledCount == other.scheduledCount;
+          scheduledCount == other.scheduledCount &&
+          swarmCount == other.swarmCount;
 
   @override
   int get hashCode => Object.hash(
@@ -181,6 +199,7 @@ final class AcpActivitySnapshot {
     completedPlanItemCount,
     watchingCount,
     scheduledCount,
+    swarmCount,
   );
 }
 
@@ -309,6 +328,16 @@ AcpStatusDisplay acpActivitySnapshotDisplay(AcpActivitySnapshot snapshot) {
 
   switch (snapshot.promptStatus) {
     case AcpPromptStatus.idle when !snapshot.activeWork:
+      if (snapshot.swarmCount > 0) {
+        return AcpStatusDisplay(
+          label: snapshot.swarmCount == 1
+              ? 'swarm'
+              : 'swarm · ${snapshot.swarmCount}',
+          icon: Icons.hub_outlined,
+          tone: AcpStatusTone.active,
+          isReady: true,
+        );
+      }
       if (snapshot.watchingCount > 0) {
         return const AcpStatusDisplay(
           label: 'watching',

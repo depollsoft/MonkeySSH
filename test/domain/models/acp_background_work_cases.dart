@@ -911,5 +911,260 @@ void registerDomainModelsAcpBackgroundWorkTests() {
       ]);
       expect(mismatchedReadTail.exitedCommandTaskIds, isEmpty);
     });
+
+    test('recognizes Antigravity swarm workers, swarm_wait, run_workflow, '
+        'in-progress schedule lifecycle, and swarm stop/done signals', () {
+      // Single swarm worker add.
+      final scout = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_swarm_add',
+          'name': 'swarm',
+          'kind': 'other',
+          'title': 'Run swarm',
+          'status': 'completed',
+          'rawInput': {
+            'action': 'add',
+            'name': 'scout',
+            'brief': 'Check parser tests',
+          },
+        },
+      ]).watch!;
+      expect(scout.kind, AcpBackgroundWatchKind.swarm);
+      expect(scout.taskId, 'swarm:scout');
+      expect(scout.description, 'scout');
+      expect(scout.persistent, isTrue);
+      expect(scout.lifecycle, AcpWatchLifecycle.afterCompletion);
+
+      // Sharded swarm worker group (`tasks`) expands into numbered members.
+      final sharded = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_swarm_shard',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {
+            'action': 'add',
+            'name': 'review',
+            'brief': 'Review slice',
+            'tasks': ['a.dart', 'b.dart', 'c.dart'],
+          },
+        },
+      ]).watches;
+      expect(sharded, hasLength(3));
+      expect(sharded.map((w) => w.taskId), [
+        'swarm:review-1',
+        'swarm:review-2',
+        'swarm:review-3',
+      ]);
+      expect(sharded.map((w) => w.description), [
+        'review-1',
+        'review-2',
+        'review-3',
+      ]);
+      expect(sharded.map((w) => w.memberIndex), [1, 2, 3]);
+
+      // Oversized groups are capped to protect other live watches.
+      final hugeGroup = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_swarm_huge',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'pool', 'n': 30},
+        },
+      ]).watches;
+      expect(hugeGroup, hasLength(16));
+      expect(hugeGroup.last.memberIndex, 16);
+      expect(hugeGroup.last.taskId, 'swarm:pool-16');
+
+      // Homogeneous copies (`n`) likewise expand into numbered members.
+      final copies = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_swarm_copies',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {
+            'action': 'add',
+            'name': 'worker',
+            'brief': 'Check slice',
+            'n': 2,
+          },
+        },
+      ]).watches;
+      expect(copies.map((w) => w.taskId), ['swarm:worker-1', 'swarm:worker-2']);
+
+      // Non-add swarm actions (models, status, title) do not create watches.
+      final statusCall = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_swarm_status',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'status'},
+        },
+      ]);
+      expect(statusCall.watch, isNull);
+      expect(statusCall.stoppedTaskId, isNull);
+
+      // swarm(action: kill) produces a namespaced swarm task id.
+      final killScout = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_swarm_kill',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'kill', 'name': 'scout'},
+        },
+      ]);
+      expect(killScout.stoppedTaskId, 'swarm:scout');
+
+      // Coordinator's bare `[done]` post quiets the swarm monitor, while a
+      // worker's `@coordinator [done]` post does not.
+      final coordinatorDone = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_done',
+          'name': 'post_message',
+          'status': 'completed',
+          'rawInput': {'text': '[done] All tests pass'},
+        },
+      ]);
+      expect(coordinatorDone.stoppedTaskId, 'swarm:monitor');
+      final workerDone = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_worker_done',
+          'name': 'post_message',
+          'status': 'completed',
+          'rawInput': {'text': '@coordinator [done] finished slice'},
+        },
+      ]);
+      expect(workerDone.stoppedTaskId, isNull);
+
+      // swarm_wait is a running-only passive watch.
+      final wait = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_wait',
+          'name': 'swarm_wait',
+          'status': 'in_progress',
+          'rawInput': {'since': 4, 'mentions_only': false},
+        },
+      ]).watch!;
+      expect(wait.kind, AcpBackgroundWatchKind.monitor);
+      expect(wait.description, 'Swarm board updates');
+      expect(wait.lifecycle, AcpWatchLifecycle.whileRunning);
+
+      // Antigravity run_workflow stays running-only even when output prose
+      // contains phrases like "Task finished".
+      final wf = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_wf',
+          'name': 'run_workflow',
+          'status': 'completed',
+          'rawInput': {
+            'Description': 'Fan out code review',
+            'Script': 'result = 42',
+            'WaitMsBeforeAsync': 0,
+          },
+          'rawOutput': 'Task finished with result 42',
+        },
+      ]).watch!;
+      expect(wf.kind, AcpBackgroundWatchKind.workflow);
+      expect(wf.description, 'Fan out code review');
+      expect(wf.lifecycle, AcpWatchLifecycle.whileRunning);
+
+      // Antigravity schedule stays running-only even when completion prose
+      // contains "Timer fired" without a structured or explicit ID.
+      final agySchedule = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_sched',
+          'name': 'schedule',
+          'status': 'completed',
+          'rawInput': {'DurationSeconds': 120, 'Prompt': 'Check CI'},
+          'rawOutput': 'Timer fired',
+        },
+      ]).watch!;
+      expect(agySchedule.kind, AcpBackgroundWatchKind.schedule);
+      expect(agySchedule.lifecycle, AcpWatchLifecycle.whileRunning);
+      expect(agySchedule.timeout, const Duration(seconds: 120));
+
+      // A generic schedule that acknowledges an explicit text-only job ID
+      // (parenthesized or labeled) stays detached under that job ID.
+      final textAckSchedule = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_sched_ack',
+          'name': 'schedule',
+          'status': 'completed',
+          'rawInput': {'DurationSeconds': 120, 'Prompt': 'Check CI'},
+          'rawOutput': 'Scheduled wakeup (id: sched_42)',
+        },
+      ]).watch!;
+      expect(textAckSchedule.kind, AcpBackgroundWatchKind.schedule);
+      expect(textAckSchedule.taskId, 'sched_42');
+      expect(textAckSchedule.lifecycle, AcpWatchLifecycle.detached);
+
+      final textAckCron = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_cron_ack',
+          'name': 'schedule',
+          'status': 'completed',
+          'rawInput': {'CronExpression': '*/5 * * * *', 'Prompt': 'Poll'},
+          'rawOutput': 'Cron job: cron_55',
+        },
+      ]).watch!;
+      expect(textAckCron.kind, AcpBackgroundWatchKind.cron);
+      expect(textAckCron.taskId, 'cron_55');
+      expect(textAckCron.lifecycle, AcpWatchLifecycle.detached);
+
+      // Grouped watch keys never collide with literal `#<n>` tool call IDs.
+      final groupedKey = acpBackgroundWatchKey('call_x', memberIndex: 1);
+      expect(groupedKey, isNot('call_x#1'));
+      expect(acpBackgroundWatchToolCallId(groupedKey), 'call_x');
+      expect(acpBackgroundWatchToolCallId('call_x#1'), 'call_x#1');
+      expect(acpBackgroundWatchToolCallId('call_x#other'), 'call_x#other');
+
+      // Bridge snapshot parses swarm kind, lifecycle, and memberIndex cleanly.
+      final snap = AcpBackgroundWorkSnapshot.tryFromJson({
+        'commands': const <Object?>[],
+        'watches': [
+          {
+            'sessionId': 'root',
+            'toolCallId': 'call_swarm_add',
+            'memberIndex': 2,
+            'taskId': 'swarm:scout-2',
+            'kind': 'swarm',
+            'lifecycle': 'after_completion',
+            'description': 'scout-2',
+            'startedAtMs': 1764850000000,
+          },
+          {
+            'sessionId': 'root',
+            'toolCallId': 'call_wait',
+            'taskId': 'call_wait',
+            'kind': 'monitor',
+            'lifecycle': 'while_running',
+            'description': 'Swarm board',
+            'startedAtMs': 1764850000000,
+          },
+        ],
+      })!;
+      expect(snap.watches, hasLength(2));
+      expect(snap.watches.first.watch.kind, AcpBackgroundWatchKind.swarm);
+      expect(
+        snap.watches.first.watch.lifecycle,
+        AcpWatchLifecycle.afterCompletion,
+      );
+      expect(snap.watches.first.watch.memberIndex, 2);
+      expect(snap.watches.first.watch.description, 'scout-2');
+      expect(snap.watches.last.watch.lifecycle, AcpWatchLifecycle.whileRunning);
+      expect(snap.watches.last.watch.memberIndex, isNull);
+    });
   });
 }

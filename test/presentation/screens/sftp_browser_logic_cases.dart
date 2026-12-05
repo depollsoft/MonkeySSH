@@ -465,6 +465,112 @@ void registerPresentationScreensSftpBrowserLogicTests() {
       expect(validateSftpDirectoryName('release'), isNull);
     });
 
+    test('validates new text file names before creating files', () {
+      expect(validateSftpNewFileName(''), 'File name is required');
+      expect(validateSftpNewFileName('   '), 'File name is required');
+      expect(
+        validateSftpNewFileName('.'),
+        'Choose a file name, not a navigation shortcut',
+      );
+      expect(
+        validateSftpNewFileName('..'),
+        'Choose a file name, not a navigation shortcut',
+      );
+      expect(
+        validateSftpNewFileName('sub/notes.txt'),
+        'File name cannot contain path separators',
+      );
+      expect(
+        validateSftpNewFileName(r'sub\notes.txt'),
+        'File name cannot contain path separators',
+      );
+      expect(
+        validateSftpNewFileName('bad\x00name.txt'),
+        'File name contains an invalid character',
+      );
+      expect(
+        validateSftpNewFileName('a' * 256),
+        'File name is too long (max 255 bytes)',
+      );
+      expect(
+        validateSftpNewFileName('é' * 128),
+        'File name is too long (max 255 bytes)',
+      );
+      expect(validateSftpNewFileName('.env'), isNull);
+      expect(validateSftpNewFileName('notes.md'), isNull);
+      expect(validateSftpNewFileName('deploy-v2.sh'), isNull);
+      expect(validateSftpNewFileName('a' * 255), isNull);
+    });
+
+    test('applies quick extension presets cleanly', () {
+      final emptyMd = applySftpFileExtensionPreset(
+        TextEditingValue.empty,
+        '.md',
+      );
+      expect(emptyMd.text, '.md');
+      expect(emptyMd.selection, const TextSelection.collapsed(offset: 0));
+
+      final emptyEnv = applySftpFileExtensionPreset(
+        TextEditingValue.empty,
+        '.env',
+      );
+      expect(emptyEnv.text, '.env');
+      expect(emptyEnv.selection, const TextSelection.collapsed(offset: 4));
+
+      final swappedPlaceholder = applySftpFileExtensionPreset(
+        const TextEditingValue(
+          text: '.txt',
+          selection: TextSelection.collapsed(offset: 0),
+        ),
+        '.yaml',
+      );
+      expect(swappedPlaceholder.text, '.yaml');
+      expect(
+        swappedPlaceholder.selection,
+        const TextSelection.collapsed(offset: 0),
+      );
+
+      final appended = applySftpFileExtensionPreset(
+        const TextEditingValue(text: 'notes'),
+        '.md',
+      );
+      expect(appended.text, 'notes.md');
+      expect(appended.selection, const TextSelection.collapsed(offset: 8));
+
+      final swappedExtension = applySftpFileExtensionPreset(
+        const TextEditingValue(text: 'notes.txt'),
+        '.json',
+      );
+      expect(swappedExtension.text, 'notes.json');
+
+      final preservedDotSegment = applySftpFileExtensionPreset(
+        const TextEditingValue(text: 'docker-compose.prod'),
+        '.yaml',
+      );
+      expect(preservedDotSegment.text, 'docker-compose.prod.yaml');
+    });
+
+    test('describes editor capabilities for recognized file types', () {
+      expect(
+        describeSftpEditorCapabilities('README.md'),
+        'Markdown · syntax + preview',
+      );
+      expect(
+        describeSftpEditorCapabilities('deploy.sh'),
+        'Shell · syntax highlighting',
+      );
+      expect(
+        describeSftpEditorCapabilities('config.yaml'),
+        'YAML · syntax highlighting',
+      );
+      expect(
+        describeSftpEditorCapabilities('Dockerfile'),
+        'Dockerfile · syntax highlighting',
+      );
+      expect(describeSftpEditorCapabilities('notes.txt'), isNull);
+      expect(describeSftpEditorCapabilities(''), isNull);
+    });
+
     test('includes remote paths in copy and create feedback', () {
       expect(
         sftpCopyPathSnackBarMessage('/var/www/site config'),
@@ -474,6 +580,7 @@ void registerPresentationScreensSftpBrowserLogicTests() {
         sftpCreatedDirectorySnackBarMessage('/var/www/releases'),
         'Created folder "/var/www/releases"',
       );
+      expect(sftpCreatedFileSnackBarMessage('notes.md'), 'Created "notes.md"');
     });
 
     test('bounds stale SFTP operations with a timeout', () async {

@@ -77,6 +77,7 @@ import '../helpers/test_png.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_git_working_tree_service.dart';
+import '../support/memory_settings_service.dart';
 
 class _FakeSftpClient extends Fake implements SftpClient {}
 
@@ -97,6 +98,62 @@ class _ChildWorkspaceManager extends FakeAcpSessionManager {
   @override
   String? childWorkingDirectory(AcpSessionKey key, String child) =>
       child == 'nested' ? '/work/child' : null;
+}
+
+class _SteeringChatManager extends FakeAcpSessionManager {
+  _SteeringChatManager(
+    AcpSessionState session,
+    this.outcome, {
+    this.stillQueued = true,
+    this.queueOnPrompt = true,
+  }) : super(sessions: [session]);
+
+  final AcpSteeringOutcome? outcome;
+  final bool stillQueued;
+  final bool queueOnPrompt;
+  final steered = <(AcpSessionKey, String, int?)>[];
+
+  @override
+  Future<AcpPromptResult> prompt(
+    AcpSessionKey key,
+    List<AcpContentBlock> content, {
+    void Function(String localMessageId)? onQueued,
+  }) {
+    sentPrompts.add(List<AcpContentBlock>.of(content));
+    sentPromptKeys.add(key);
+    final timeline = AcpTimelineBuilder();
+    final id = timeline.appendLocalUserPrompt(content, queued: queueOnPrompt);
+    final session = state.byKeyValue(key.value)!;
+    emit(
+      AcpSessionManagerState(
+        sessions: [session.copyWith(timeline: timeline.snapshot())],
+      ),
+    );
+    onQueued?.call(id);
+    return Future.value(
+      const AcpPromptResult(stopReason: AcpStopReason.endTurn),
+    );
+  }
+
+  @override
+  Future<AcpSteeringOutcome?> steerQueuedPrompt(
+    AcpSessionKey key,
+    String localMessageId, {
+    int? expectedTurnToken,
+  }) async {
+    steered.add((key, localMessageId, expectedTurnToken));
+    if (!stillQueued) {
+      final session = state.byKeyValue(key.value)!;
+      emit(
+        AcpSessionManagerState(
+          sessions: [
+            session.copyWith(timeline: AcpTimelineBuilder().snapshot()),
+          ],
+        ),
+      );
+    }
+    return outcome;
+  }
 }
 
 Widget _wrap(
@@ -274,8 +331,10 @@ class _FixedHandoffAgents implements AcpHandoffAgents {
 
 /// A manager that records the stored sessions it is asked to open.
 class _HandoffManager extends FakeAcpSessionManager {
-  _HandoffManager({super.sessions});
+  _HandoffManager({super.sessions, this.resumeStarted, this.resumeGate});
 
+  final Completer<void>? resumeStarted;
+  final Completer<void>? resumeGate;
   final resumes =
       <({String providerId, String acpSessionId, List<String> replace})>[];
   final resumePermissionPolicies = <AcpPermissionPolicy>[];
@@ -295,6 +354,7 @@ class _HandoffManager extends FakeAcpSessionManager {
     AcpPermissionPolicy? permissionPolicy,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
+    bool unarchiveFirst = false,
     ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     resumePermissionPolicies.add(
@@ -308,6 +368,12 @@ class _HandoffManager extends FakeAcpSessionManager {
       acpSessionId: acpSessionId,
       replace: [for (final key in replace) key.value],
     ));
+    if (resumeStarted case final started? when !started.isCompleted) {
+      started.complete();
+    }
+    if (resumeGate case final gate?) {
+      await gate.future;
+    }
     return resumeResults.removeAt(0);
   }
 }
@@ -428,12 +494,24 @@ void main() {
       final panel = find.byType(AcpOngoingActivityBar);
       await tester.tap(find.text('1 subagent · 2 running'));
       await settleLayout();
-      await tester.tap(
-        find.descendant(
-          of: panel,
-          matching: find.text('Reconnect review · Running'),
-        ),
+      final panelWatch = find.descendant(
+        of: panel,
+        matching: find.text('Watch CI'),
       );
+      expect(panelWatch, findsOneWidget);
+      final panelAgent = find.descendant(
+        of: panel,
+        matching: find.text('Reconnect review'),
+      );
+      expect(
+        tester.getTopLeft(panelWatch).dy,
+        greaterThan(tester.getTopLeft(panelAgent).dy),
+      );
+      expect(
+        tester.getTopLeft(panelWatch).dx,
+        greaterThan(tester.getTopLeft(panelAgent).dx),
+      );
+      await tester.tap(panelWatch);
       await settleLayout();
       expect(find.text('Subagent · Working'), findsOneWidget);
       expect(
@@ -1055,14 +1133,7 @@ void main() {
     for (final title in ['Reconnect review', 'Watch CI']) {
       await tester.tap(find.text('1 subagent · 1 running · 1 queued'));
       await tester.pumpAndSettle();
-      await tester.tap(
-        find.descendant(
-          of: panel,
-          matching: find.text(
-            title == 'Watch CI' ? 'Reconnect review · Queued' : title,
-          ),
-        ),
-      );
+      await tester.tap(find.descendant(of: panel, matching: find.text(title)));
       await tester.pumpAndSettle();
       expect(find.textContaining('has been trimmed'), findsOneWidget);
       if (title == 'Reconnect review') {
@@ -1802,7 +1873,7 @@ void main() {
 
       expect(find.byType(AppBar), findsNothing);
       expect(find.text('Sonnet'), findsOneWidget);
-      expect(find.text('Medium'), findsOneWidget);
+      expect(find.text('Off'), findsOneWidget);
       final controls = find.byKey(const ValueKey('acp-composer-controls'));
       final scrollable = find.descendant(
         of: controls,
@@ -1813,7 +1884,7 @@ void main() {
       expect(scrollState.position.pixels, 0);
       expect(scrollState.position.maxScrollExtent, greaterThan(0));
       final viewport = tester.getRect(controls);
-      for (final label in ['Sonnet', 'Medium']) {
+      for (final label in ['Sonnet', 'Off']) {
         expect(find.text(label).hitTestable(), findsOneWidget);
         expect(
           viewport.overlaps(tester.getRect(find.text(label))),
@@ -1824,8 +1895,8 @@ void main() {
       // Each pill names what it selects in a small caption above its value,
       // inside the same 40 px pill.
       expect(find.text('Model'), findsNothing);
-      expect(find.text('Effort'), findsNothing);
-      for (final caption in ['model', 'effort']) {
+      expect(find.text('Fast mode'), findsNothing);
+      for (final caption in ['model', 'fast mode']) {
         final captionText = find.text(caption);
         expect(captionText.hitTestable(), findsOneWidget);
         final style = tester.widget<Text>(captionText).style!;
@@ -1840,8 +1911,8 @@ void main() {
       final modelPill = find.byKey(
         const ValueKey('acp-quick-selector-pill-Model'),
       );
-      final effortPill = find.byKey(
-        const ValueKey('acp-quick-selector-pill-Effort'),
+      final fastModePill = find.byKey(
+        const ValueKey('acp-quick-selector-pill-Fast mode'),
       );
       expect(tester.getSize(modelPill).height, 40);
       // Ink paints on its nearest Material, so that Material must sit inside
@@ -1857,7 +1928,7 @@ void main() {
         findsOneWidget,
       );
       expect(
-        tester.getTopLeft(effortPill).dx - tester.getTopRight(modelPill).dx,
+        tester.getTopLeft(fastModePill).dx - tester.getTopRight(modelPill).dx,
         FluttyTheme.spacingXs,
         reason: 'selector pills should flow without fixed-width dead space',
       );
@@ -1909,6 +1980,7 @@ void main() {
       // revealed, rather than counting cached children outside the viewport.
       for (final entry in const {
         'model': 'Sonnet',
+        'fast mode': 'Off',
         'effort': 'Medium',
         'mode': 'Code',
         'permission': 'Ask',
@@ -1952,6 +2024,19 @@ void main() {
       expect(manager.configOptionSets, contains(('model', 'opus')));
 
       await tester.scrollUntilVisible(
+        findTooltip('Change fast mode'),
+        80,
+        scrollable: scrollable,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Off'), findsOneWidget);
+      await tester.tap(findTooltip('Change fast mode'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('On').last);
+      await tester.pumpAndSettle();
+      expect(manager.configOptionSets, contains(('fast-mode', 'on')));
+
+      await tester.scrollUntilVisible(
         findTooltip('Change effort'),
         80,
         scrollable: scrollable,
@@ -1976,21 +2061,8 @@ void main() {
       expect(manager.modeSets, contains('ask'));
 
       await tester.scrollUntilVisible(
-        findTooltip('Change fast mode'),
-        80,
-        scrollable: scrollable,
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('Off'), findsOneWidget);
-      await tester.tap(findTooltip('Change fast mode'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('On').last);
-      await tester.pumpAndSettle();
-      expect(manager.configOptionSets, contains(('fast-mode', 'on')));
-
-      await tester.scrollUntilVisible(
         findTooltip('Change permission'),
-        -80,
+        80,
         scrollable: scrollable,
       );
       await tester.pumpAndSettle();
@@ -3566,7 +3638,7 @@ void main() {
         text,
       );
       await tester.pump();
-      await tester.tap(find.byTooltip('Send'));
+      await tester.tap(findTooltip('Send'));
       await tester.pumpAndSettle();
     }
 
@@ -3618,10 +3690,7 @@ void main() {
       expect(
         tester
             .widget<IconButton>(
-              find.ancestor(
-                of: find.byTooltip('Send'),
-                matching: find.byType(IconButton),
-              ),
+              find.byKey(const ValueKey('acp-primary-button-visual')),
             )
             .onPressed,
         isNull,
@@ -4943,6 +5012,299 @@ void main() {
     },
   );
 
+  for (final (outcome, stillQueued) in [
+    (AcpSteeringOutcome.injected, true),
+    (AcpSteeringOutcome.declined, true),
+    (AcpSteeringOutcome.declined, false),
+    (null, true),
+    (null, false),
+  ]) {
+    testWidgets('chat steers a new draft: $outcome, queued: $stillQueued', (
+      tester,
+    ) async {
+      final session = fakeAcpSession(promptStatus: AcpPromptStatus.streaming)
+          .copyWith(
+            activeTurnToken: 7,
+            initialization: const AcpInitializeResult(
+              protocolVersion: 1,
+              meta: {'steering': true},
+            ),
+          );
+      final manager = _SteeringChatManager(
+        session,
+        outcome,
+        stillQueued: stillQueued,
+      );
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          overrides: [
+            settingsServiceProvider.overrideWithValue(MemorySettingsService()),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final field = find.descendant(
+        of: find.byType(AcpComposer),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(field, 'change direction');
+      await tester.pump();
+      await tester.longPress(findTooltip('Queue message'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
+      await tester.pumpAndSettle();
+
+      expect(manager.sentPromptKeys, [session.key]);
+      expect(
+        (manager.sentPrompts.single.single as AcpTextContent).text,
+        'change direction',
+      );
+      expect(manager.steered.single.$1, session.key);
+      expect(manager.steered.single.$2, isNotEmpty);
+      expect(manager.steered.single.$3, 7);
+      expect(
+        find.text(
+          'This turn couldn’t take the message. It will send in queue order.',
+        ),
+        stillQueued &&
+                (outcome == AcpSteeringOutcome.declined || outcome == null)
+            ? findsOneWidget
+            : findsNothing,
+      );
+    });
+  }
+
+  for (final (nextStatus, nextTurnToken, queueOnPrompt, expectsNotice) in [
+    (AcpPromptStatus.streaming, 8, true, true),
+    (AcpPromptStatus.idle, 7, false, false),
+  ]) {
+    testWidgets('chat slow steer fallback notice when turn moves to $nextStatus '
+        '(queued: $queueOnPrompt)', (tester) async {
+      final started = Completer<void>();
+      final gate = Completer<void>();
+      final session =
+          fakeAcpSession(
+            promptStatus: AcpPromptStatus.streaming,
+            capabilities: const AcpAgentCapabilities(
+              prompt: AcpPromptCapabilities(embeddedContext: true),
+            ),
+          ).copyWith(
+            activeTurnToken: 7,
+            initialization: const AcpInitializeResult(
+              protocolVersion: 1,
+              agentCapabilities: AcpAgentCapabilities(
+                prompt: AcpPromptCapabilities(embeddedContext: true),
+              ),
+              meta: {'steering': true},
+            ),
+          );
+      final manager = _SteeringChatManager(
+        session,
+        AcpSteeringOutcome.injected,
+        stillQueued: queueOnPrompt,
+        queueOnPrompt: queueOnPrompt,
+      );
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          attachmentActionsBuilder: (_, _) => AcpComposerAttachmentActions(
+            pickFiles: (_) async => [
+              AcpAttachmentCandidate.localFile(
+                name: 'note.txt',
+                mimeType: 'text/plain',
+                sizeBytes: 5,
+                openRead: () async* {
+                  if (!started.isCompleted) started.complete();
+                  await gate.future;
+                  yield const <int>[104, 101, 108, 108, 111];
+                },
+              ),
+            ],
+          ),
+          overrides: [
+            settingsServiceProvider.overrideWithValue(MemorySettingsService()),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(findTooltip('Add to prompt'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Choose file'));
+      await tester.pumpAndSettle();
+
+      await tester.longPress(findTooltip('Queue message'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
+      await tester.pump();
+      await started.future;
+
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            session.copyWith(
+              promptStatus: nextStatus,
+              activeTurnToken: nextTurnToken,
+            ),
+          ],
+        ),
+      );
+      await tester.pump();
+      gate.complete();
+      await tester.pump();
+      // StreamIterator.cancel() at EOF returns Future._nullFuture in the root
+      // zone, so flush one real microtask turn before settling the widget tree.
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pumpAndSettle();
+
+      expect(manager.sentPromptKeys, [session.key]);
+      expect(manager.steered, isEmpty);
+      expect(
+        find.text(
+          'This turn couldn’t take the message. It will send in queue order.',
+        ),
+        expectsNotice ? findsOneWidget : findsNothing,
+      );
+    });
+  }
+
+  testWidgets(
+    'in-flight steer does not submit to the outgoing chat during agent handoff',
+    (tester) async {
+      final key = fakeAcpKey();
+      final uploadStarted = Completer<void>();
+      final uploadGate = Completer<void>();
+      final handoffStarted = Completer<void>();
+      final handoffGate = Completer<void>();
+      final session =
+          fakeAcpSession(
+            key: key,
+            promptStatus: AcpPromptStatus.streaming,
+            capabilities: const AcpAgentCapabilities(
+              loadSession: true,
+              prompt: AcpPromptCapabilities(embeddedContext: true),
+            ),
+            timeline: fakeAcpTimeline('What we said so far'),
+            configOptions: const [
+              AcpSelectConfigOption(
+                id: 'model',
+                name: 'Model',
+                currentValue: 'sonnet',
+                category: 'model',
+                options: [
+                  AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+                  AcpConfigValue(value: 'opus', name: 'Opus'),
+                ],
+              ),
+            ],
+          ).copyWith(
+            activeTurnToken: 1,
+            initialization: const AcpInitializeResult(
+              protocolVersion: 1,
+              agentCapabilities: AcpAgentCapabilities(
+                loadSession: true,
+                prompt: AcpPromptCapabilities(embeddedContext: true),
+              ),
+              meta: {'steering': true},
+            ),
+          );
+      final manager = _HandoffManager(
+        sessions: [session],
+        resumeStarted: handoffStarted,
+        resumeGate: handoffGate,
+      );
+      final taken = fakeAcpKey(
+        providerId: kAcpAnyAgentProviderId,
+        bridgeId: 'bridge-2',
+        acpSessionId: 'copilot~session-1',
+      );
+      manager.resumeResults.add(AcpSessionLaunchStarted(taken));
+      addTearDown(manager.dispose);
+
+      final opened = <AcpSessionKey>[];
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          routeKey: key,
+          embedded: true,
+          onSessionChanged: opened.add,
+          attachmentActionsBuilder: (_, _) => AcpComposerAttachmentActions(
+            pickFiles: (_) async => [
+              AcpAttachmentCandidate.localFile(
+                name: 'note.txt',
+                mimeType: 'text/plain',
+                sizeBytes: 5,
+                openRead: () async* {
+                  if (!uploadStarted.isCompleted) uploadStarted.complete();
+                  await uploadGate.future;
+                  yield const <int>[104, 101, 108, 108, 111];
+                },
+              ),
+            ],
+          ),
+          overrides: _handoffOverrides(manager, _handoffAgents),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(findTooltip('Add to prompt'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Choose file'));
+      await tester.pumpAndSettle();
+      final field = find.descendant(
+        of: find.byType(AcpComposer),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(field, 'keep for handoff');
+      await tester.pump();
+
+      await tester.longPress(findTooltip('Queue message'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
+      await tester.pump();
+      await uploadStarted.future;
+
+      // Active turn ends while the attachment is still being prepared, allowing
+      // the user to start an agent handoff.
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [session.copyWith(promptStatus: AcpPromptStatus.idle)],
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(findTooltip('Change model'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Codex'));
+      await tester.pump();
+      await handoffStarted.future;
+
+      // Upload settles after handoff began but before the replacement opens.
+      uploadGate.complete();
+      await tester.pump();
+      await tester.pump();
+
+      final composer = tester
+          .widget<AcpComposer>(find.byType(AcpComposer))
+          .controller;
+      expect(manager.sentPrompts, isEmpty);
+      expect(composer.text, 'keep for handoff');
+      expect(composer.attachments, hasLength(1));
+      expect(composer.error, isNull);
+
+      handoffGate.complete();
+      await tester.pumpAndSettle();
+
+      expect(manager.sentPrompts, isEmpty);
+      expect(opened, [taken]);
+      expect(manager.stopped, [key.value]);
+    },
+  );
+
   testWidgets('queued messages can be edited in-place and cancelled from the '
       'chat screen', (tester) async {
     final builder = AcpTimelineBuilder()
@@ -6220,15 +6582,14 @@ void main() {
       await tester.pump();
 
       // Open the ongoing activity disclosure while the retained subagent is
-      // idle on tools, then start a fresh live tool and verify it dwells.
+      // idle on tools, then start a fresh live tool and verify its nested row
+      // dwells before appearing.
+      final panel = find.byType(AcpOngoingActivityBar);
       await tester.tap(find.text('1 subagent · 1 running'));
       await tester.pump();
       expect(find.byType(AcpSubagentRow), findsOneWidget);
       expect(
-        find.descendant(
-          of: find.byType(AcpSubagentRow),
-          matching: find.byType(AcpLiveToolTicker),
-        ),
+        find.descendant(of: panel, matching: find.text('Quick read')),
         findsNothing,
       );
 
@@ -6252,23 +6613,237 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
       expect(
-        find.descendant(
-          of: find.byType(AcpSubagentRow),
-          matching: find.byType(AcpLiveToolTicker),
-        ),
+        find.descendant(of: panel, matching: find.text('Quick read')),
         findsNothing,
       );
 
-      // Once the dwell elapses, the subagent row's live ticker appears.
+      // Once the dwell elapses, the nested subtask row appears beneath its
+      // subagent without duplicating an inline ticker.
       await tester.pump(kAcpLiveToolTickerAppearDelay);
       await tester.pump(const Duration(milliseconds: 160));
       expect(
-        find.descendant(
-          of: find.byType(AcpSubagentRow),
-          matching: find.byType(AcpLiveToolTicker),
-        ),
+        find.descendant(of: panel, matching: find.text('Quick read')),
         findsOneWidget,
+      );
+      expect(
+        find.descendant(of: panel, matching: find.byType(AcpLiveToolTicker)),
+        findsNothing,
       );
     },
   );
+
+  group('session archiving and queued notices', () {
+    const archiveCapabilities = AcpAgentCapabilities(
+      loadSession: true,
+      session: AcpSessionCapabilities(list: true, archive: true),
+    );
+
+    testWidgets(
+      'Archive session action is gated on session.archive capability',
+      (tester) async {
+        final key = fakeAcpKey();
+        final withoutArchive = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(key: key, capabilities: fakeAcpForkCapabilities()),
+          ],
+        );
+        addTearDown(withoutArchive.dispose);
+
+        await tester.pumpWidget(_wrap(withoutArchive));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(Icons.more_vert));
+        await tester.pumpAndSettle();
+        expect(find.text('Archive session'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'Archive session confirms before calling manager.archiveSession',
+      (tester) async {
+        final key = fakeAcpKey();
+        var leftEmbedded = false;
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(key: key, capabilities: archiveCapabilities),
+          ],
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(
+          _wrap(manager, onExitEmbedded: () => leftEmbedded = true),
+        );
+        await tester.pumpAndSettle();
+
+        // Cancelling keeps the session.
+        await tester.tap(find.byIcon(Icons.more_vert));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Archive session'));
+        await tester.pumpAndSettle();
+        expect(find.text('Archive session?'), findsOneWidget);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(manager.archived, isEmpty);
+
+        // Confirming archives the session.
+        await tester.tap(find.byIcon(Icons.more_vert));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Archive session'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Archive session'));
+        await tester.pumpAndSettle();
+        expect(manager.archived, [key.value]);
+        expect(leftEmbedded, isFalse);
+      },
+    );
+
+    testWidgets(
+      'resuming an archived session from the picker passes unarchiveFirst: true',
+      (tester) async {
+        final key = fakeAcpKey();
+        final manager = _ArchiveAwareSessionManager(
+          sessions: [
+            fakeAcpSession(key: key, capabilities: archiveCapabilities),
+          ],
+          sessionsByFilter: {
+            AcpSessionArchiveFilter.exclude: const [
+              AcpSessionInfo(
+                sessionId: 'active-1',
+                cwd: '/home/dev/project',
+                title: 'Active thread',
+                archived: false,
+              ),
+            ],
+            AcpSessionArchiveFilter.only: const [
+              AcpSessionInfo(
+                sessionId: 'archived-1',
+                cwd: '/home/dev/project',
+                title: 'Archived thread',
+                archived: true,
+              ),
+            ],
+          },
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(_wrap(manager));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byIcon(Icons.more_vert));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Resume another session'));
+        await tester.pumpAndSettle();
+
+        // Starts on Active filter (exclude).
+        expect(manager.storedSessionArchiveFilters, [
+          AcpSessionArchiveFilter.exclude,
+        ]);
+        expect(find.text('Active thread'), findsOneWidget);
+        expect(find.text('Archived thread'), findsNothing);
+
+        // Switch to Archived filter and pick the archived session.
+        await tester.tap(find.text('Archived'));
+        await tester.pumpAndSettle();
+        expect(manager.storedSessionArchiveFilters, [
+          AcpSessionArchiveFilter.exclude,
+          AcpSessionArchiveFilter.only,
+        ]);
+        expect(find.text('Archived thread'), findsOneWidget);
+
+        await tester.tap(find.text('Archived thread'));
+        await tester.pumpAndSettle();
+
+        expect(manager.resumesInPlace.single.acpSessionId, 'archived-1');
+        expect(manager.resumeInPlaceUnarchiveFlags, [true]);
+      },
+    );
+
+    testWidgets(
+      'queued notices show +N more pill and advance cleanly when dismissed',
+      (tester) async {
+        final key = fakeAcpKey();
+        const first = AcpNoticeUpdate(
+          title: 'First notice',
+          description: 'First detail',
+          severity: 'warning',
+        );
+        const second = AcpNoticeUpdate(title: 'Second notice');
+        const third = AcpNoticeUpdate(title: 'Third notice', severity: 'error');
+        final manager = _NoticeQueueSessionManager(
+          sessions: [
+            fakeAcpSession(key: key)
+                .copyWith(notices: const [first, second, third]),
+          ],
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(_wrap(manager));
+        await tester.pumpAndSettle();
+
+        expect(find.text('First notice'), findsOneWidget);
+        expect(find.text('+2 more'), findsOneWidget);
+        expect(find.text('Second notice'), findsNothing);
+
+        await tester.tap(findTooltip('Dismiss notice'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('First notice'), findsNothing);
+        expect(find.text('Second notice'), findsOneWidget);
+        expect(find.text('+1 more'), findsOneWidget);
+
+        await tester.tap(findTooltip('Dismiss notice'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Third notice'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey<String>('acp-notice-queue-count')),
+          findsNothing,
+        );
+
+        await tester.tap(findTooltip('Dismiss notice'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Third notice'), findsNothing);
+        expect(findTooltip('Dismiss notice'), findsNothing);
+      },
+    );
+  });
+}
+
+class _ArchiveAwareSessionManager extends FakeAcpSessionManager {
+  _ArchiveAwareSessionManager({super.sessions, required this.sessionsByFilter});
+
+  final Map<AcpSessionArchiveFilter, List<AcpSessionInfo>> sessionsByFilter;
+
+  @override
+  Future<List<AcpSessionInfo>> listStoredSessions(
+    AcpSessionKey key, {
+    required int max,
+    String? cwd,
+    AcpSessionArchiveFilter? archived,
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    storedSessionLists.add((max: max, cwd: cwd));
+    storedSessionArchiveFilters.add(archived);
+    final keyFilter = archived ?? AcpSessionArchiveFilter.exclude;
+    return (sessionsByFilter[keyFilter] ?? const <AcpSessionInfo>[])
+        .take(max)
+        .toList();
+  }
+}
+
+class _NoticeQueueSessionManager extends FakeAcpSessionManager {
+  _NoticeQueueSessionManager({super.sessions});
+
+  @override
+  void dismissNotice(AcpSessionKey key, AcpNoticeUpdate notice) {
+    final current = state.byKeyValue(key.value);
+    if (current == null) return;
+    final remaining = [
+      for (final item in current.notices)
+        if (!identical(item, notice)) item,
+    ];
+    emit(
+      AcpSessionManagerState(sessions: [current.copyWith(notices: remaining)]),
+    );
+  }
 }

@@ -1,0 +1,238 @@
+// ignore_for_file: public_member_api_docs
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/presentation/models/acp_timeline.dart';
+import 'package:monkeyssh/presentation/widgets/acp_plan.dart';
+import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
+
+import '../helpers/tooltip_finder.dart';
+
+Widget _wrap(Widget child, {ThemeData? theme}) => MaterialApp(
+  theme: theme ?? FluttyTheme.dark,
+  home: MediaQuery(
+    data: const MediaQueryData(disableAnimations: true),
+    child: Scaffold(body: SingleChildScrollView(child: child)),
+  ),
+);
+
+void main() {
+  setUp(() => FluttyTheme.debugUseSystemFonts = true);
+  tearDown(() => FluttyTheme.debugUseSystemFonts = false);
+
+  group('AcpUsageView', () {
+    testWidgets('renders context window, cost, and full turn token breakdown', (
+      tester,
+    ) async {
+      final semantics = tester.ensureSemantics();
+      await tester.pumpWidget(
+        _wrap(
+          const AcpUsageView(
+            usage: AcpUsage(
+              contextWindow: 200000,
+              contextUsedTokens: 53000,
+              costAmount: 0.04,
+              currency: 'USD',
+              turnTotalTokens: 53000,
+              inputTokens: 35000,
+              outputTokens: 12000,
+              cachedReadTokens: 5000,
+              cachedWriteTokens: 1000,
+              thoughtTokens: 5000,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('53k / 200k context'), findsOneWidget);
+      expect(find.text('27%'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      expect(
+        find.text(
+          'Last turn: 35k in · 12k out · 5k cached · 1k cache write · 5k thought',
+        ),
+        findsOneWidget,
+      );
+      final label = tester.getSemantics(find.byType(AcpUsageView)).label;
+      expect(label, contains('context 27 percent'));
+      expect(label, contains('Last turn: 35k in · 12k out'));
+      semantics.dispose();
+    });
+
+    testWidgets('omits zero cached and thought token segments', (tester) async {
+      await tester.pumpWidget(
+        _wrap(
+          const AcpUsageView(
+            usage: AcpUsage(
+              turnTotalTokens: 47000,
+              inputTokens: 35000,
+              outputTokens: 12000,
+              cachedReadTokens: 0,
+              cachedWriteTokens: 0,
+              thoughtTokens: 0,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      expect(find.text('Last turn: 35k in · 12k out'), findsOneWidget);
+      expect(find.textContaining('cached'), findsNothing);
+      expect(find.textContaining('thought'), findsNothing);
+    });
+
+    testWidgets(
+      'renders turn-only usage safely without context window and keeps trailing widget',
+      (tester) async {
+        await tester.pumpWidget(
+          _wrap(
+            const AcpUsageView(
+              usage: AcpUsage(
+                turnTotalTokens: 1500,
+                inputTokens: 1000,
+                outputTokens: 500,
+              ),
+              trailing: Text('LIVE'),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.byType(LinearProgressIndicator), findsNothing);
+        expect(find.text('Last turn: 1k in · 500 out'), findsOneWidget);
+        expect(find.text('LIVE'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'falls back to total tokens when input and output are omitted',
+      (tester) async {
+        await tester.pumpWidget(
+          _wrap(const AcpUsageView(usage: AcpUsage(turnTotalTokens: 53000))),
+        );
+        await tester.pump();
+
+        expect(find.text('Last turn: 53k tokens'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'keeps turn-only icon aligned with line 1 and wraps cleanly at narrow width',
+      (tester) async {
+        const usage = AcpUsage(
+          turnTotalTokens: 53000,
+          inputTokens: 35000,
+          outputTokens: 12000,
+          cachedReadTokens: 5000,
+          cachedWriteTokens: 1000,
+          thoughtTokens: 5000,
+        );
+        const summary =
+            'Last turn: 35k in · 12k out · 5k cached · 1k cache write · 5k thought';
+        for (final trailing in [null, const Text('LIVE')]) {
+          await tester.pumpWidget(
+            _wrap(
+              SizedBox(
+                width: 220,
+                child: AcpUsageView(usage: usage, trailing: trailing),
+              ),
+            ),
+          );
+          await tester.pump();
+
+          expect(tester.takeException(), isNull);
+          expect(find.text(summary), findsOneWidget);
+          final iconRect = tester.getRect(
+            find.byIcon(Icons.data_usage_rounded),
+          );
+          final textRect = tester.getRect(find.text(summary));
+          expect(iconRect.right, lessThanOrEqualTo(textRect.left));
+          expect((iconRect.top - textRect.top).abs(), lessThanOrEqualTo(4));
+          expect(textRect.right, lessThanOrEqualTo(220.1));
+          if (trailing != null) {
+            expect(find.text('LIVE'), findsOneWidget);
+            expect(
+              tester.getRect(find.text('LIVE')).right,
+              lessThanOrEqualTo(220.1),
+            );
+          }
+        }
+      },
+    );
+  });
+
+  group('AcpPlanView priority indicators', () {
+    testWidgets(
+      'renders High and Low priority cues while leaving Medium and null unbadged',
+      (tester) async {
+        final semantics = tester.ensureSemantics();
+        for (final theme in [FluttyTheme.dark, FluttyTheme.light]) {
+          await tester.pumpWidget(
+            _wrap(
+              AcpPlanView(
+                key: ValueKey(theme.brightness),
+                plan: AcpPlan(
+                  items: const [
+                    AcpPlanItem(
+                      title: 'Fix auth regression',
+                      status: AcpPlanItemStatus.inProgress,
+                      priority: AcpPlanPriority.high,
+                    ),
+                    AcpPlanItem(
+                      title: 'Run tests',
+                      priority: AcpPlanPriority.medium,
+                    ),
+                    AcpPlanItem(title: 'Default item'),
+                    AcpPlanItem(
+                      title: 'Polish comments',
+                      priority: AcpPlanPriority.low,
+                    ),
+                    AcpPlanItem(
+                      title: 'Done urgent step',
+                      status: AcpPlanItemStatus.completed,
+                      priority: AcpPlanPriority.high,
+                    ),
+                  ],
+                ),
+              ),
+              theme: theme,
+            ),
+          );
+          await tester.pump();
+
+          expect(find.text('High'), findsNWidgets(2));
+          expect(find.text('Low'), findsOneWidget);
+          expect(find.text('Medium'), findsNothing);
+          expect(findTooltip('High priority'), findsNWidgets(2));
+          expect(findTooltip('Low priority'), findsOneWidget);
+
+          expect(
+            find.bySemanticsLabel(
+              'In progress, high priority, Fix auth regression',
+            ),
+            findsOneWidget,
+          );
+          expect(find.bySemanticsLabel('Pending, Run tests'), findsOneWidget);
+          expect(
+            find.bySemanticsLabel('Pending, Default item'),
+            findsOneWidget,
+          );
+          expect(
+            find.bySemanticsLabel('Pending, low priority, Polish comments'),
+            findsOneWidget,
+          );
+          expect(
+            find.bySemanticsLabel('Completed, high priority, Done urgent step'),
+            findsOneWidget,
+          );
+          expect(tester.takeException(), isNull);
+        }
+        semantics.dispose();
+      },
+    );
+  });
+}

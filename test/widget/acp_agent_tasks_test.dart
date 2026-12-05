@@ -1,3 +1,4 @@
+import 'package:flutter/semantics.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -5,6 +6,7 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart' as domain;
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
@@ -102,7 +104,7 @@ void main() {
 
         expect(find.text('2/4'), findsOneWidget);
         expect(find.text('skipped'), findsOneWidget);
-        expect(find.text('high'), findsNWidgets(2));
+        expect(find.text('High'), findsNWidgets(2));
 
         final completedText = tester.widget<Text>(find.text('Read codebase'));
         expect(
@@ -489,6 +491,185 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byType(AcpAgentWorkSheet), findsOneWidget);
         expect(find.text('2/2'), findsWidgets);
+      },
+    );
+
+    testWidgets(
+      'preserves semantic tap actions on task section and activity bar controls',
+      (tester) async {
+        final semantics = tester.ensureSemantics();
+        try {
+          final board = AcpTaskBoard(
+            current: AcpTaskList(
+              id: 'plan',
+              plan: ui.AcpPlan(
+                items: const [
+                  ui.AcpPlanItem(
+                    title: 'Step 1',
+                    status: ui.AcpPlanItemStatus.completed,
+                  ),
+                  ui.AcpPlanItem(
+                    title: 'Step 2',
+                    status: ui.AcpPlanItemStatus.completed,
+                  ),
+                  ui.AcpPlanItem(
+                    title: 'Step 3',
+                    status: ui.AcpPlanItemStatus.completed,
+                  ),
+                  ui.AcpPlanItem(
+                    title: 'Step 4',
+                    status: ui.AcpPlanItemStatus.inProgress,
+                  ),
+                  ui.AcpPlanItem(title: 'Step 5'),
+                ],
+              ),
+              target: const AcpActivityEntryTarget(0, 'plan'),
+              updateSequence: 1,
+            ),
+          );
+
+          await tester.pumpWidget(
+            _wrapWidget(
+              SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    AcpTaskSection(board: board, onShowInChat: (_) {}),
+                    AcpOngoingActivityBar(
+                      items: const [],
+                      agents: const [],
+                      board: board,
+                      maxDetailHeight: 240,
+                      onOpenAgent: (_) {},
+                      onSelect: (_) {},
+                      onExpandAllTasks: () {},
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          final showInChatNode = tester.getSemantics(
+            find.bySemanticsLabel('Tasks, 3 of 5 complete, Show plan in chat'),
+          );
+          expect(
+            showInChatNode.getSemanticsData().hasAction(SemanticsAction.tap),
+            isTrue,
+          );
+
+          final completedToggleNode = tester.getSemantics(
+            find.bySemanticsLabel('3 completed tasks, expand'),
+          );
+          expect(
+            completedToggleNode.getSemanticsData().hasAction(
+              SemanticsAction.tap,
+            ),
+            isTrue,
+          );
+
+          final activityHeaderFinder = find.bySemanticsLabel('3/5 Step 4');
+          final activityHeaderNode = tester.getSemantics(activityHeaderFinder);
+          expect(
+            activityHeaderNode.getSemanticsData().hasAction(
+              SemanticsAction.tap,
+            ),
+            isTrue,
+          );
+
+          // Expand the activity bar to verify "All 5 tasks" tap semantics too.
+          await tester.tap(activityHeaderFinder);
+          await tester.pumpAndSettle();
+
+          final expandAllNode = tester.getSemantics(
+            find.bySemanticsLabel('All 5 tasks'),
+          );
+          expect(
+            expandAllNode.getSemanticsData().hasAction(SemanticsAction.tap),
+            isTrue,
+          );
+        } finally {
+          semantics.dispose();
+        }
+      },
+    );
+
+    testWidgets(
+      'resolves nested grandchild subagent activity targets recursively after transcript shifts',
+      (tester) async {
+        final builder = domain.AcpTimelineBuilder()
+          ..apply(
+            AcpActivityUpdate(const {
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'child-1',
+              'title': 'Lead agent',
+              'state': {'state': 'running'},
+            }),
+          )
+          ..apply(
+            AcpActivityUpdate(const {
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'grandchild-1',
+              'title': 'Leaf worker',
+              'state': {'state': 'running'},
+            }),
+            childSessionId: 'child-1',
+          )
+          ..apply(
+            const AcpToolCallUpdate(
+              toolCallId: 'leaf-tool',
+              title: 'Run leaf check',
+              status: AcpToolStatus.inProgress,
+              isInitial: true,
+            ),
+            childSessionId: 'grandchild-1',
+          );
+
+        final initialSession = fakeAcpSession().copyWith(
+          promptStatus: AcpPromptStatus.streaming,
+          timeline: builder.snapshot(),
+          childStates: const {
+            'child-1': (
+              status: 'running',
+              title: 'Lead agent',
+              description: null,
+              canCancel: false,
+              stopping: false,
+            ),
+            'grandchild-1': (
+              status: 'running',
+              title: 'Leaf worker',
+              description: null,
+              canCancel: false,
+              stopping: false,
+            ),
+          },
+          liveTools: {
+            domain.acpScopedToolId('grandchild-1', 'leaf-tool'): AcpLiveTool(
+              sessionId: 'grandchild-1',
+              title: 'Run leaf check',
+              status: 'in_progress',
+            ),
+          },
+        );
+
+        final manager = FakeAcpSessionManager(sessions: [initialSession]);
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(_wrapChat(manager));
+        await tester.pumpAndSettle();
+
+        // Expand the activity bar and tap the nested leaf tool inside the
+        // grandchild subagent; AgentChatScreen should open the lead subagent
+        // cleanly without throwing or missing the recursively nested ID.
+        await tester.tap(find.byType(AcpOngoingActivityBar));
+        await tester.pumpAndSettle();
+        expect(find.text('Run leaf check'), findsOneWidget);
+
+        await tester.tap(find.text('Run leaf check'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
       },
     );
   });

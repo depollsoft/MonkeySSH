@@ -341,6 +341,9 @@ final class AcpHistoryAbsorber {
         return false;
       }
     } else if (!applies) {
+      if (update is AcpPlanUpdate && scope == null && !resent) {
+        timeline.apply(applied, createSnapshot: false, recordTimestamps: false);
+      }
       _pass(frame, out);
       return true;
     }

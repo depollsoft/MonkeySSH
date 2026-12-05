@@ -164,6 +164,9 @@ type handoffBridgeState struct {
 	configured chan struct{}
 	tasks      []*handoffTask
 	nextTask   int
+	// knownModels remembers the model options each agent last advertised in
+	// session/new on this bridge, keyed by agent id.
+	knownModels map[string][]handoffModelOption
 	// launching counts, per session, the agents being started for a task.
 	launching map[string]int
 	// stopGen increments whenever a session is stopped, cancelling launches
@@ -193,6 +196,7 @@ func (b *acpBridge) ensureHandoffState() *handoffBridgeState {
 			setups:         map[string]string{},
 			sessionConfigs: map[string]*handoffConfig{},
 			configured:     make(chan struct{}),
+			knownModels:    map[string][]handoffModelOption{},
 			wakers:         map[string]bool{},
 			launching:      map[string]int{},
 			stopGen:        map[string]uint64{},
@@ -701,6 +705,11 @@ var handoffMcpTools = []handoffMcpTool{
 			"summary": map[string]any{
 				"type":        "string",
 				"description": "A short summary of the task (a few words), shown to the user.",
+			},
+			"model": map[string]any{
+				"type": "string",
+				"description": "Optional model id or display name for the agent to use. " +
+					"Leave out to use the agent's default model.",
 			},
 			"wait_seconds": handoffWaitSchema,
 		}),

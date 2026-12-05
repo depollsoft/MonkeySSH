@@ -110,7 +110,8 @@ class _AcpAgentWorkSheetState extends State<AcpAgentWorkSheet> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final surface = colors.surfaceContainerLow;
+    final surface = theme.bottomSheetTheme.backgroundColor ?? colors.surface;
+    final bottomInset = MediaQuery.paddingOf(context).bottom;
     final secondary = legibleColor(
       Color.lerp(colors.onSurface, surface, .34)!,
       background: surface,
@@ -136,19 +137,22 @@ class _AcpAgentWorkSheetState extends State<AcpAgentWorkSheet> {
 
     if (decisions.isEmpty && !hasLiveWork && !hasTasks) {
       if (openedForTasks) {
-        return AcpTaskSection(
-          board: widget.board,
-          isLive: widget.isLive,
-          showEmptyState: true,
-          surfaceColor: surface,
-          onShowInChat: widget.onSelect,
-          onOpenLocation: widget.onOpenLocation,
-          onTapLink: widget.onTapLink,
-          onOpenChildSession: widget.onOpenLinkedSession,
+        return Padding(
+          padding: EdgeInsets.only(bottom: bottomInset),
+          child: AcpTaskSection(
+            board: widget.board,
+            isLive: widget.isLive,
+            showEmptyState: true,
+            surfaceColor: surface,
+            onShowInChat: widget.onSelect,
+            onOpenLocation: widget.onOpenLocation,
+            onTapLink: widget.onTapLink,
+            onOpenChildSession: widget.onOpenLinkedSession,
+          ),
         );
       }
       return Padding(
-        padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
+        padding: EdgeInsets.fromLTRB(20, 8, 20, 24 + bottomInset),
         child: Row(
           children: [
             Icon(
@@ -194,7 +198,7 @@ class _AcpAgentWorkSheetState extends State<AcpAgentWorkSheet> {
           )
         : TextSpan(text: 'Tasks', style: headerTitleStyle);
 
-    final maxHeight = MediaQuery.sizeOf(context).height * 0.62;
+    final maxHeight = MediaQuery.sizeOf(context).height * 0.62 + bottomInset;
     final sections = <Widget>[];
 
     void addSection(Widget section) {
@@ -281,63 +285,62 @@ class _AcpAgentWorkSheetState extends State<AcpAgentWorkSheet> {
       );
     }
 
-    return Padding(
-      padding: const EdgeInsets.only(bottom: FluttyTheme.spacingSm),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(
-              AcpCardMetrics.inset + 6,
-              0,
-              AcpCardMetrics.inset + 6,
-              FluttyTheme.spacingSm,
-            ),
-            child: Row(
-              children: [
-                AcpCardLeading(
-                  child: Icon(
-                    headerIcon,
-                    size: AcpCardMetrics.leadingExtent,
-                    color: headerIconColor,
-                  ),
-                ),
-                const SizedBox(width: AcpCardMetrics.leadingGap),
-                Expanded(
-                  child: Text.rich(
-                    headerSpan,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ],
-            ),
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(
+            AcpCardMetrics.inset + 6,
+            0,
+            AcpCardMetrics.inset + 6,
+            FluttyTheme.spacingSm,
           ),
-          const Divider(height: 1),
-          Flexible(
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: maxHeight),
-              child: AcpSubagentActions(
-                onStop: widget.onStop,
-                onOpen: widget.onOpenLinkedSession,
-                child: SingleChildScrollView(
-                  primary: false,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 4,
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: sections,
-                  ),
+          child: Row(
+            children: [
+              AcpCardLeading(
+                child: Icon(
+                  headerIcon,
+                  size: AcpCardMetrics.leadingExtent,
+                  color: headerIconColor,
+                ),
+              ),
+              const SizedBox(width: AcpCardMetrics.leadingGap),
+              Expanded(
+                child: Text.rich(
+                  headerSpan,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+        ),
+        const Divider(height: 1),
+        Flexible(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxHeight),
+            child: AcpSubagentActions(
+              onStop: widget.onStop,
+              onOpen: widget.onOpenLinkedSession,
+              child: SingleChildScrollView(
+                primary: false,
+                padding: EdgeInsets.fromLTRB(
+                  6,
+                  4,
+                  6,
+                  FluttyTheme.spacingSm + bottomInset,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: sections,
                 ),
               ),
             ),
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 }

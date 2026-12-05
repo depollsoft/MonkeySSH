@@ -225,8 +225,9 @@ seconds for it.
 
 For `delegate_task` the bridge starts the agent's `command` behind a second
 bridge of the same server, with no window, in the calling session's working
-directory. It then sends that bridge `initialize`, `session/new` and the task
-as a `session/prompt` itself.
+directory. It then sends that bridge `initialize`, `session/new`, an optional
+model switch (`session/set_config_option` or legacy `session/set_model`) when
+`model` was given, and the task as a `session/prompt` itself.
 
 Clients see the other agent as a subagent of the calling session, in the ACP
 frames an agent uses for subagents it runs itself, so a client that shows

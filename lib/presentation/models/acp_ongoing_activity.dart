@@ -1,11 +1,14 @@
+import 'package:flutter/foundation.dart' show immutable;
+
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/acp_terminal_display.dart';
 import '../../domain/models/acp_timeline.dart'
     as domain
     show AcpActivityRecord, AcpToolCallEntry;
 import '../../domain/models/acp_timeline.dart'
-    show acpChildSessionId, acpScopedToolId;
+    show acpChildGroup, acpChildSessionId, acpScopedToolId;
 import '../../domain/models/acp_updates.dart' show AcpToolTerminal;
+import '../widgets/acp_tool_call_summary.dart' show acpToolCallCompactTarget;
 import 'acp_background_activity.dart';
 import 'acp_subagent_presentation.dart';
 import 'acp_timeline.dart';
@@ -95,6 +98,9 @@ enum AcpActivityKind {
 
   /// A scheduled wakeup or session-scoped cron job waiting to fire.
   schedule,
+
+  /// A live swarm worker spawned by an orchestrator such as Antigravity.
+  swarm,
 }
 
 /// A line in the live activity disclosure.
@@ -107,6 +113,11 @@ class AcpOngoingItem {
     this.detail,
     this.target, {
     this.sessionId,
+    this.ownerGroupId,
+    this.toolKind,
+    this.subtitle,
+    this.subtitleIsMono = false,
+    this.startedAt,
     this.stop = AcpSubagentStop.unavailable,
     this.titleIsCommand = false,
     this.until,
@@ -134,6 +145,25 @@ class AcpOngoingItem {
   /// The child session a subagent row stands for.
   final String? sessionId;
 
+  /// Launch group identifier of the subagent owning this task, or `null` when
+  /// owned by the root agent.
+  final String? ownerGroupId;
+
+  /// Semantic tool category when this item represents a tool invocation.
+  final AcpToolKind? toolKind;
+
+  /// Concise context shown beneath [title] when nested under an owning
+  /// subagent, omitting redundant parent-name prefixes.
+  final String? subtitle;
+
+  /// Whether [subtitle] is literal machine text (command, path, pattern, or
+  /// cron expression) and should be set in monospace.
+  final bool subtitleIsMono;
+
+  /// When this live foreground tool or terminal started, used to dwell quick
+  /// bursts before revealing nested rows.
+  final DateTime? startedAt;
+
   /// Whether this subagent can be stopped from its row.
   final AcpSubagentStop stop;
 
@@ -141,8 +171,209 @@ class AcpOngoingItem {
   final DateTime? until;
 }
 
+/// A subagent node in the ongoing activity panel with its nested child
+/// subagents and subtasks.
+@immutable
+final class AcpOngoingAgentNode {
+  /// Creates a nested subagent node.
+  AcpOngoingAgentNode({
+    required this.agent,
+    List<AcpOngoingAgentNode> subagents = const [],
+    List<AcpOngoingItem> items = const [],
+  }) : subagents = List.unmodifiable(subagents),
+       items = List.unmodifiable(items);
+
+  /// The subagent represented by this node.
+  final AcpSubagentTranscriptEntry agent;
+
+  /// Child subagents launched inside [agent].
+  final List<AcpOngoingAgentNode> subagents;
+
+  /// Ongoing tasks owned directly by [agent], ordered by urgency.
+  final List<AcpOngoingItem> items;
+
+  /// Whether [agent] or any nested descendant requires user input.
+  bool get needsInput =>
+      agent.statusLabel.trim().toLowerCase() == 'needs input' ||
+      items.any((item) => item.phase == AcpActivityPhase.needsInput) ||
+      subagents.any((child) => child.needsInput);
+
+  /// Whether this node has any nested child subagents or subtasks.
+  bool get hasChildren => subagents.isNotEmpty || items.isNotEmpty;
+}
+
+/// Partition of the ongoing activity panel into root decisions, nested
+/// subagent trees, and root work items.
+@immutable
+final class AcpOngoingActivityTree {
+  /// Creates a partitioned ongoing activity tree.
+  AcpOngoingActivityTree({
+    List<AcpOngoingItem> rootDecisions = const [],
+    List<AcpOngoingAgentNode> agents = const [],
+    List<AcpOngoingItem> rootWork = const [],
+  }) : rootDecisions = List.unmodifiable(rootDecisions),
+       agents = List.unmodifiable(agents),
+       rootWork = List.unmodifiable(rootWork);
+
+  /// Decisions owned by the root agent or an unlisted session.
+  final List<AcpOngoingItem> rootDecisions;
+
+  /// Top-level subagent trees, promoting blocked agents first while preserving
+  /// launch order within each tier.
+  final List<AcpOngoingAgentNode> agents;
+
+  /// Ongoing root work items (tools, terminals, background commands, watches,
+  /// schedules) that do not belong to a listed subagent.
+  final List<AcpOngoingItem> rootWork;
+
+  /// Whether there is nothing to render.
+  bool get isEmpty =>
+      rootDecisions.isEmpty && agents.isEmpty && rootWork.isEmpty;
+}
+
+int _phasePriority(AcpActivityPhase phase) => switch (phase) {
+  AcpActivityPhase.needsInput => 0,
+  AcpActivityPhase.running => 1,
+  AcpActivityPhase.queued => 2,
+  AcpActivityPhase.waiting => 3,
+};
+
+/// Organizes flat ongoing [items] and [agents] into a nested tree where each
+/// subagent carries the child subagents and subtasks it is running.
+AcpOngoingActivityTree buildAcpOngoingActivityTree({
+  required List<AcpOngoingItem> items,
+  required List<AcpSubagentTranscriptEntry> agents,
+}) {
+  final byGroup = <String, AcpSubagentTranscriptEntry>{};
+  final agentOrder = <String>[];
+  for (final agent in agents) {
+    final group = agent.launchToolCallId;
+    if (byGroup.containsKey(group)) continue;
+    byGroup[group] = agent;
+    agentOrder.add(group);
+  }
+
+  final parentOfAgent = <String, String>{};
+  bool createsCycle(String child, String candidateParent) {
+    var cursor = candidateParent;
+    final seen = <String>{child};
+    while (true) {
+      if (!seen.add(cursor)) return true;
+      final next = parentOfAgent[cursor];
+      if (next == null) return false;
+      cursor = next;
+    }
+  }
+
+  // Pass 1: direct child subagents nested inside an agent's transcript entries.
+  for (final agent in byGroup.values) {
+    final parentGroup = agent.launchToolCallId;
+    for (final entry in agent.entries) {
+      if (entry is! AcpSubagentTranscriptEntry) continue;
+      final childGroup = entry.launchToolCallId;
+      if (childGroup == parentGroup || !byGroup.containsKey(childGroup)) {
+        continue;
+      }
+      if (!parentOfAgent.containsKey(childGroup) &&
+          !createsCycle(childGroup, parentGroup)) {
+        parentOfAgent[childGroup] = parentGroup;
+      }
+    }
+  }
+  // Pass 2: fallback to explicit parentToolCallId on the entry or its owner.
+  for (final agent in byGroup.values) {
+    final childGroup = agent.launchToolCallId;
+    if (parentOfAgent.containsKey(childGroup)) continue;
+    final parentGroup = agent.parentToolCallId ?? agent.owner?.parentToolCallId;
+    if (parentGroup == null ||
+        parentGroup == childGroup ||
+        !byGroup.containsKey(parentGroup)) {
+      continue;
+    }
+    if (!createsCycle(childGroup, parentGroup)) {
+      parentOfAgent[childGroup] = parentGroup;
+    }
+  }
+
+  final childAgentsByParent = <String, List<String>>{};
+  final topAgentGroups = <String>[];
+  for (final group in agentOrder) {
+    final parent = parentOfAgent[group];
+    if (parent == null) {
+      topAgentGroups.add(group);
+    } else {
+      childAgentsByParent.putIfAbsent(parent, () => []).add(group);
+    }
+  }
+
+  final itemsByAgent = <String, List<AcpOngoingItem>>{};
+  final rootDecisions = <AcpOngoingItem>[];
+  final rootWork = <AcpOngoingItem>[];
+
+  for (final item in items) {
+    // Each listed agent already opens its window; skip synthetic subagent rows
+    // that duplicate the agent list.
+    if (item.kind == AcpActivityKind.subagent) continue;
+    final ownerGroup = item.ownerGroupId;
+    if (ownerGroup != null && byGroup.containsKey(ownerGroup)) {
+      itemsByAgent.putIfAbsent(ownerGroup, () => []).add(item);
+      continue;
+    }
+    if (item.phase == AcpActivityPhase.needsInput) {
+      rootDecisions.add(item);
+    } else {
+      rootWork.add(item);
+    }
+  }
+
+  List<AcpOngoingItem> sortAgentItems(List<AcpOngoingItem> source) {
+    if (source.length <= 1) return source;
+    final indexed =
+        [for (var i = 0; i < source.length; i++) (index: i, item: source[i])]
+          ..sort((a, b) {
+            final phaseCmp = _phasePriority(a.item.phase)
+                .compareTo(_phasePriority(b.item.phase));
+            return phaseCmp != 0 ? phaseCmp : a.index.compareTo(b.index);
+          });
+    return [for (final entry in indexed) entry.item];
+  }
+
+  List<AcpOngoingAgentNode> sortAgentNodes(List<AcpOngoingAgentNode> nodes) {
+    if (nodes.length <= 1) return nodes;
+    final urgent = <AcpOngoingAgentNode>[];
+    final regular = <AcpOngoingAgentNode>[];
+    for (final node in nodes) {
+      if (node.needsInput) {
+        urgent.add(node);
+      } else {
+        regular.add(node);
+      }
+    }
+    return [...urgent, ...regular];
+  }
+
+  AcpOngoingAgentNode buildNode(String group) {
+    final childGroups = childAgentsByParent[group] ?? const <String>[];
+    return AcpOngoingAgentNode(
+      agent: byGroup[group]!,
+      subagents: sortAgentNodes([
+        for (final child in childGroups) buildNode(child),
+      ]),
+      items: sortAgentItems(itemsByAgent[group] ?? const <AcpOngoingItem>[]),
+    );
+  }
+
+  return AcpOngoingActivityTree(
+    rootDecisions: rootDecisions,
+    agents: sortAgentNodes([
+      for (final group in topAgentGroups) buildNode(group),
+    ]),
+    rootWork: rootWork,
+  );
+}
+
 /// Summarizes confirmed live work (decisions, subagents, tools, background
-/// tasks, watches, schedules).
+/// tasks, watches, schedules, swarm workers).
 String acpActivitySummary(
   List<AcpOngoingItem> items, {
   bool nameSingleAgent = true,
@@ -169,14 +400,18 @@ String acpActivitySummary(
       items.first.phase == AcpActivityPhase.waiting) {
     return items.first.title;
   }
+  var swarm = 0;
   var watching = 0;
   var scheduled = 0;
   for (final item in items) {
     if (item.phase != AcpActivityPhase.waiting) continue;
-    if (item.kind == AcpActivityKind.schedule) {
-      scheduled++;
-    } else {
-      watching++;
+    switch (item.kind) {
+      case AcpActivityKind.swarm:
+        swarm++;
+      case AcpActivityKind.schedule:
+        scheduled++;
+      default:
+        watching++;
     }
   }
   return [
@@ -184,6 +419,7 @@ String acpActivitySummary(
       '$n ${n == 1 ? 'needs' : 'need'} input',
     if (counts[AcpActivityPhase.running] case final n?) '$n running',
     if (counts[AcpActivityPhase.queued] case final n?) '$n queued',
+    if (swarm > 0) '$swarm swarm ${swarm == 1 ? 'worker' : 'workers'}',
     if (watching > 0) '$watching watching',
     if (scheduled > 0) '$scheduled scheduled',
   ].join(' · ');
@@ -211,60 +447,6 @@ List<AcpOngoingItem> acpOngoingActivity(
     return reason == null || reason.isEmpty ? null : reason;
   }
 
-  void decision(String key, String title, String detail, String? owner) {
-    blockedOwners.add(owner);
-    decisions.add(
-      AcpOngoingItem(
-        AcpActivityKind.decision,
-        AcpActivityPhase.needsInput,
-        title,
-        detail,
-        AcpActivityRequestTarget(key),
-      ),
-    );
-  }
-
-  for (final p in session.pendingPermissions) {
-    decision(
-      'session:${p.sessionId}:${p.requestKey}',
-      reasonOf(p.toolCallId) ?? p.title ?? 'Review tool request',
-      'Permission',
-      p.sessionId,
-    );
-    blockedTools.add(p.toolCallId);
-  }
-  for (final w in session.pendingWrites) {
-    decision(
-      'write:${w.sessionId}:${w.requestKey}',
-      w.path.split('/').last,
-      'File write',
-      w.sessionId,
-    );
-  }
-  for (final e in session.pendingElicitations) {
-    decision(
-      'elicitation:${e.requestKey}',
-      e.request.message,
-      'Question',
-      e.request.scope.sessionId,
-    );
-    if (e.request.scope.toolCallId case final id?) {
-      final owner = e.request.scope.sessionId;
-      if (owner != null) {
-        blockedTools.add(
-          acpScopedToolId(owner == session.key.acpSessionId ? null : owner, id),
-        );
-      }
-    }
-  }
-  for (final e in session.awaitingElicitations) {
-    decision(
-      'elicitation-awaiting:${e.elicitationId}',
-      e.host,
-      'Continue in browser',
-      e.sessionId,
-    );
-  }
   final running = terminals.toList(growable: false);
   final terminalIds = {for (final t in running) (t.sessionId, t.terminalId)};
   // The live tool call each running terminal belongs to.
@@ -295,17 +477,25 @@ List<AcpOngoingItem> acpOngoingActivity(
 
   final attachedTools = terminalTools.values.toSet();
   final childRows = <String, ({String title, AcpActivityEntryTarget target})>{};
+  final toolOwnerGroups = <String, String>{};
   final toolRows =
       <
         String,
         ({
           String title,
           String? owner,
+          String? ownerGroupId,
           bool subagent,
           AcpActivityEntryTarget target,
         })
       >{};
-  void collect(AcpTimelineEntry entry, int index, String? ownerLabel) {
+  void collect(
+    AcpTimelineEntry entry,
+    int index,
+    String? ownerLabel,
+    String? ownerGroupId, {
+    bool isSubagentOwner = false,
+  }) {
     final target = AcpActivityEntryTarget(index, entry.id);
     switch (entry) {
       case AcpSubagentTranscriptEntry():
@@ -322,17 +512,29 @@ List<AcpOngoingItem> acpOngoingActivity(
             target: AcpActivityEntryTarget(index, owner?.id ?? entry.id),
           );
         }
-        if (owner is AcpToolCallEntry) collect(owner, index, ownerLabel);
+        if (owner is AcpToolCallEntry) {
+          collect(
+            owner,
+            index,
+            ownerLabel,
+            ownerGroupId,
+            isSubagentOwner: true,
+          );
+        }
         for (final nested in entry.entries) {
-          collect(nested, index, label);
+          collect(nested, index, label, entry.launchToolCallId);
         }
       case AcpToolCallEntry(:final toolCall):
+        if (ownerGroupId != null) {
+          toolOwnerGroups[toolCall.id] = ownerGroupId;
+        }
         if (session.liveTools.containsKey(toolCall.id) ||
             acpIsBackgroundActivity(session, toolCall.id)) {
           toolRows[toolCall.id] = (
             title: reasonOf(toolCall.id) ?? toolCall.title,
             owner: ownerLabel,
-            subagent: entry.isSubagent,
+            ownerGroupId: ownerGroupId,
+            subagent: entry.isSubagent || isSubagentOwner,
             target: target,
           );
         }
@@ -342,8 +544,89 @@ List<AcpOngoingItem> acpOngoingActivity(
   }
 
   for (var i = 0; i < entries.length; i++) {
-    collect(entries[i], i, null);
+    collect(entries[i], i, null, null);
   }
+
+  String? ownerGroupFor(String? ownerSessionId, {String? toolCallId}) {
+    if (toolCallId != null) {
+      if (toolOwnerGroups[toolCallId] case final group?) return group;
+    }
+    if (ownerSessionId != null &&
+        ownerSessionId.isNotEmpty &&
+        ownerSessionId != session.key.acpSessionId) {
+      return acpChildGroup(ownerSessionId);
+    }
+    return null;
+  }
+
+  void decision(
+    String key,
+    String title,
+    String detail,
+    String? owner, {
+    String? toolCallId,
+  }) {
+    blockedOwners.add(owner);
+    decisions.add(
+      AcpOngoingItem(
+        AcpActivityKind.decision,
+        AcpActivityPhase.needsInput,
+        title,
+        detail,
+        AcpActivityRequestTarget(key),
+        ownerGroupId: ownerGroupFor(owner, toolCallId: toolCallId),
+        subtitle: detail,
+      ),
+    );
+  }
+
+  for (final p in session.pendingPermissions) {
+    decision(
+      'session:${p.sessionId}:${p.requestKey}',
+      reasonOf(p.toolCallId) ?? p.title ?? 'Review tool request',
+      'Permission',
+      p.sessionId,
+      toolCallId: p.toolCallId,
+    );
+    blockedTools.add(p.toolCallId);
+  }
+  for (final w in session.pendingWrites) {
+    decision(
+      'write:${w.sessionId}:${w.requestKey}',
+      w.path.split('/').last,
+      'File write',
+      w.sessionId,
+    );
+  }
+  for (final e in session.pendingElicitations) {
+    String? scopedId;
+    if (e.request.scope.toolCallId case final id?) {
+      final owner = e.request.scope.sessionId;
+      if (owner != null) {
+        scopedId = acpScopedToolId(
+          owner == session.key.acpSessionId ? null : owner,
+          id,
+        );
+        blockedTools.add(scopedId);
+      }
+    }
+    decision(
+      'elicitation:${e.requestKey}',
+      e.request.message,
+      'Question',
+      e.request.scope.sessionId,
+      toolCallId: scopedId,
+    );
+  }
+  for (final e in session.awaitingElicitations) {
+    decision(
+      'elicitation-awaiting:${e.elicitationId}',
+      e.host,
+      'Continue in browser',
+      e.sessionId,
+    );
+  }
+
   for (final child in session.childStates.entries) {
     final status = child.value.status;
     if ((status != 'running' && status != 'requires_action') ||
@@ -393,6 +676,17 @@ List<AcpOngoingItem> acpOngoingActivity(
             : labelFor(tool.sessionId).name) ??
         (subagent ? 'Subagent' : 'Tool');
     final detail = '$owner · ${queued ? "Queued" : "Running"}';
+    final toolCall = toolCalls[entry.key];
+    String? compactSubtitle;
+    if (toolCall != null) {
+      final target = acpToolCallCompactTarget(toolCall)?.trim();
+      final rawTitle = toolCall.title.trim();
+      if (target != null && target.isNotEmpty && target != title) {
+        compactSubtitle = target;
+      } else if (rawTitle.isNotEmpty && rawTitle != title) {
+        compactSubtitle = rawTitle;
+      }
+    }
     work.add(
       AcpOngoingItem(
         subagent ? AcpActivityKind.subagent : AcpActivityKind.tool,
@@ -400,18 +694,24 @@ List<AcpOngoingItem> acpOngoingActivity(
         title,
         detail,
         row?.target ?? AcpActivityDetailsTarget(title, detail),
+        ownerGroupId:
+            row?.ownerGroupId ??
+            ownerGroupFor(tool.sessionId, toolCallId: entry.key),
+        toolKind: toolCall?.kind,
+        subtitle: compactSubtitle,
+        subtitleIsMono: compactSubtitle != null,
+        startedAt: tool.startedAt ?? toolCall?.startedAt,
       ),
     );
   }
   work.addAll(
     acpBackgroundActivity(session, {
       for (final MapEntry(:key, :value) in toolRows.entries) key: value.target,
-    }),
+    }, ownerGroupIds: toolOwnerGroups),
   );
   for (final terminal in running) {
-    final reason = reasonOf(
-      terminalTools[(terminal.sessionId, terminal.terminalId)],
-    );
+    final toolId = terminalTools[(terminal.sessionId, terminal.terminalId)];
+    final reason = reasonOf(toolId);
     work.add(
       AcpOngoingItem(
         AcpActivityKind.terminal,
@@ -419,6 +719,11 @@ List<AcpOngoingItem> acpOngoingActivity(
         reason ?? terminal.command,
         'Terminal · Running',
         AcpActivityTerminalTarget(terminal),
+        ownerGroupId: ownerGroupFor(terminal.sessionId, toolCallId: toolId),
+        toolKind: AcpToolKind.execute,
+        subtitle: reason == null ? null : terminal.command,
+        subtitleIsMono: reason != null,
+        startedAt: toolId == null ? null : session.liveTools[toolId]?.startedAt,
         titleIsCommand: reason == null,
       ),
     );

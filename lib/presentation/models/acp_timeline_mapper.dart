@@ -280,7 +280,7 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
           inBackground: state.backgroundWork.commands.containsKey(
             entry.toolCallId,
           ),
-          liveWatch: state.backgroundWork.watches[entry.toolCallId],
+          liveWatch: state.backgroundWork.watchForToolCall(entry.toolCallId),
         ),
       _ => _mapTimelineEntryCached(
         entry,
@@ -289,7 +289,7 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
             entry is d.AcpToolCallEntry &&
             state.backgroundWork.commands.containsKey(entry.toolCallId),
         liveWatch: entry is d.AcpToolCallEntry
-            ? state.backgroundWork.watches[entry.toolCallId]
+            ? state.backgroundWork.watchForToolCall(entry.toolCallId)
             : null,
       ),
     };
@@ -303,23 +303,16 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
 
   final plan = _mapPlan(state.plan);
   if (plan != null) {
-    var maxPlanUpdateSequence = 0;
-    for (final entry in entries) {
-      if (entry is AcpPlanEntry &&
-          entry.updateSequence > maxPlanUpdateSequence) {
-        maxPlanUpdateSequence = entry.updateSequence;
-      }
-    }
     entries.add(
       AcpPlanEntry(
         id: 'plan',
         plan: plan,
-        updateSequence: maxPlanUpdateSequence + 1,
+        updateSequence: state.timeline.legacyPlanUpdateSequence,
       ),
     );
   }
 
-  final usage = _mapUsage(state.usage);
+  final usage = _mapUsage(state.usage, lastTurnUsage: state.lastTurnUsage);
   if (usage != null) {
     entries.add(AcpUsageEntry(id: 'usage', usage: usage));
   }
@@ -575,6 +568,7 @@ List<AcpTimelineEntry> _nestSubagentEntries(
     final scope = d.acpChildSessionId(group) ?? parentSession;
     return AcpSubagentTranscriptEntry(
       id: 'subagent-$group',
+      parentToolCallId: entry.parentToolCallId,
       launchToolCallId: group,
       sessionId: scope,
       toolActivity: liveActivity[group],
@@ -1548,6 +1542,7 @@ String _watchStatusLabel(d.AcpBackgroundWatchKind kind) => switch (kind) {
   d.AcpBackgroundWatchKind.workflow => 'in background',
   d.AcpBackgroundWatchKind.schedule ||
   d.AcpBackgroundWatchKind.cron => 'scheduled',
+  d.AcpBackgroundWatchKind.swarm => 'in swarm',
 };
 
 d.AcpDisplayTerminal? _lookupDisplayTerminal(
@@ -2662,13 +2657,10 @@ AcpPlanPriority? _mapPlanPriority(d.AcpPlanPriority priority) =>
       _ => null,
     };
 
-AcpUsage? _mapUsage(d.AcpUsageUpdate? usage) {
-  if (usage == null) {
-    return null;
-  }
-  final window = usage.size >= 0 ? usage.size : null;
-  final used = usage.used >= 0 ? usage.used : null;
-  final cost = usage.extensions['cost'];
+AcpUsage? _mapUsage(d.AcpUsageUpdate? usage, {d.AcpTokenUsage? lastTurnUsage}) {
+  final window = usage != null && usage.size >= 0 ? usage.size : null;
+  final used = usage != null && usage.used >= 0 ? usage.used : null;
+  final cost = usage?.extensions['cost'];
   final amount = cost is Map ? cost['amount'] : null;
   final currency = cost is Map ? cost['currency'] : null;
   final validCost =
@@ -2677,15 +2669,42 @@ AcpUsage? _mapUsage(d.AcpUsageUpdate? usage) {
       amount >= 0 &&
       currency is String &&
       currency.trim().isNotEmpty;
-  if (window == null && used == null && !validCost) {
-    return null;
-  }
-  return AcpUsage(
+  final turnTotal = lastTurnUsage != null && lastTurnUsage.totalTokens >= 0
+      ? lastTurnUsage.totalTokens
+      : null;
+  final input = lastTurnUsage != null && lastTurnUsage.inputTokens >= 0
+      ? lastTurnUsage.inputTokens
+      : null;
+  final output = lastTurnUsage != null && lastTurnUsage.outputTokens >= 0
+      ? lastTurnUsage.outputTokens
+      : null;
+  final thought =
+      lastTurnUsage?.thoughtTokens != null && lastTurnUsage!.thoughtTokens! >= 0
+      ? lastTurnUsage.thoughtTokens
+      : null;
+  final cachedRead =
+      lastTurnUsage?.cachedReadTokens != null &&
+          lastTurnUsage!.cachedReadTokens! >= 0
+      ? lastTurnUsage.cachedReadTokens
+      : null;
+  final cachedWrite =
+      lastTurnUsage?.cachedWriteTokens != null &&
+          lastTurnUsage!.cachedWriteTokens! >= 0
+      ? lastTurnUsage.cachedWriteTokens
+      : null;
+  final mapped = AcpUsage(
     contextWindow: window,
     contextUsedTokens: used,
     costAmount: validCost ? amount : null,
     currency: validCost ? currency.trim() : null,
+    turnTotalTokens: turnTotal,
+    inputTokens: input,
+    outputTokens: output,
+    thoughtTokens: thought,
+    cachedReadTokens: cachedRead,
+    cachedWriteTokens: cachedWrite,
   );
+  return mapped.hasData ? mapped : null;
 }
 
 AcpStatusEntry? _mapFatalStatus(d.AcpSessionState state) {

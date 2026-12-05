@@ -415,14 +415,24 @@ final class AcpClient {
     );
   }
 
-  AcpJsonMap? _appendInstructions(String? instructions) {
+  AcpJsonMap? _encodeSystemPrompt(
+    String? instructions, {
+    AcpSystemPromptMode mode = AcpSystemPromptMode.append,
+  }) {
     if (instructions == null || instructions.trim().isEmpty) return null;
     _requireCapability(
       'systemPrompt',
       _initialization?.agentCapabilities.session.systemPrompt ?? true,
     );
+    if (mode == AcpSystemPromptMode.override) {
+      _requireCapability(
+        'systemPrompt.mode.override',
+        _initialization?.agentCapabilities.session.systemPromptOverride ??
+            false,
+      );
+    }
     return {
-      'mode': 'append',
+      'mode': mode.wireValue,
       'content': [
         {'type': 'text', 'text': instructions},
       ],
@@ -486,6 +496,7 @@ final class AcpClient {
   Future<AcpSessionSetupResult> newSession({
     required String cwd,
     String? instructions,
+    AcpSystemPromptMode systemPromptMode = AcpSystemPromptMode.append,
     Map<String, Object> initialConfigOptions = const <String, Object>{},
     List<String> additionalDirectories = const <String>[],
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
@@ -498,7 +509,10 @@ final class AcpClient {
     return _sessionSetupRequest('session/new', <String, Object?>{
       'cwd': cwd,
       if (!isV2 || encodedServers.isNotEmpty) 'mcpServers': encodedServers,
-      'systemPrompt': ?_appendInstructions(instructions),
+      'systemPrompt': ?_encodeSystemPrompt(
+        instructions,
+        mode: systemPromptMode,
+      ),
       'configOptions': ?_initialConfigOptions(initialConfigOptions),
       if (additionalDirectories.isNotEmpty)
         'additionalDirectories': additionalDirectories,
@@ -510,6 +524,7 @@ final class AcpClient {
   Future<AcpSessionListResult> listSessions({
     String? cwd,
     String? cursor,
+    AcpSessionArchiveFilter? archived,
     AcpJsonMap meta = const <String, Object?>{},
     Duration? timeout,
   }) async {
@@ -517,11 +532,18 @@ final class AcpClient {
       'session/list',
       _initialization?.agentCapabilities.session.list ?? true,
     );
+    if (archived != null) {
+      _requireCapability(
+        'session/archive',
+        _initialization?.agentCapabilities.session.archive ?? false,
+      );
+    }
     final result = await connection.request(
       'session/list',
       params: <String, Object?>{
         'cwd': ?cwd,
         'cursor': ?cursor,
+        if (archived != null) 'archived': archived.wireValue,
         if (meta.isNotEmpty) '_meta': meta,
       },
       timeout: timeout,
@@ -537,6 +559,7 @@ final class AcpClient {
     required String sessionId,
     required String cwd,
     String? instructions,
+    AcpSystemPromptMode systemPromptMode = AcpSystemPromptMode.append,
     Map<String, Object> initialConfigOptions = const <String, Object>{},
     List<String> additionalDirectories = const <String>[],
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
@@ -555,7 +578,10 @@ final class AcpClient {
         'cwd': cwd,
         if (!isV2 || encodedServers.isNotEmpty) 'mcpServers': encodedServers,
         if (isV2) 'replayFrom': const <String, Object?>{'type': 'start'},
-        'systemPrompt': ?_appendInstructions(instructions),
+        'systemPrompt': ?_encodeSystemPrompt(
+          instructions,
+          mode: systemPromptMode,
+        ),
         'configOptions': ?_initialConfigOptions(initialConfigOptions),
         if (additionalDirectories.isNotEmpty)
           'additionalDirectories': additionalDirectories,
@@ -573,6 +599,7 @@ final class AcpClient {
     required String cwd,
     AcpJsonMap? replayFrom,
     String? instructions,
+    AcpSystemPromptMode systemPromptMode = AcpSystemPromptMode.append,
     Map<String, Object> initialConfigOptions = const <String, Object>{},
     List<String> additionalDirectories = const <String>[],
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
@@ -591,7 +618,10 @@ final class AcpClient {
         'cwd': cwd,
         if (!isV2 || encodedServers.isNotEmpty) 'mcpServers': encodedServers,
         'replayFrom': ?replayFrom,
-        'systemPrompt': ?_appendInstructions(instructions),
+        'systemPrompt': ?_encodeSystemPrompt(
+          instructions,
+          mode: systemPromptMode,
+        ),
         'configOptions': ?_initialConfigOptions(initialConfigOptions),
         if (additionalDirectories.isNotEmpty)
           'additionalDirectories': additionalDirectories,
@@ -610,6 +640,8 @@ final class AcpClient {
     required String sessionId,
     required String cwd,
     String? cursorId,
+    String? instructions,
+    AcpSystemPromptMode systemPromptMode = AcpSystemPromptMode.append,
     Map<String, Object> initialConfigOptions = const <String, Object>{},
     List<String> additionalDirectories = const <String>[],
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
@@ -625,6 +657,10 @@ final class AcpClient {
       'sessionId': sessionId,
       'cwd': cwd,
       'cursorId': ?cursorId,
+      'systemPrompt': ?_encodeSystemPrompt(
+        instructions,
+        mode: systemPromptMode,
+      ),
       'configOptions': ?_initialConfigOptions(initialConfigOptions),
       if (encodedServers.isNotEmpty) 'mcpServers': encodedServers,
       if (additionalDirectories.isNotEmpty)
@@ -655,6 +691,51 @@ final class AcpClient {
     await connection.request(
       'session/delete',
       params: <String, Object?>{'sessionId': sessionId},
+      timeout: timeout,
+    );
+  }
+
+  /// Archives a stored or active session (unstable `session/archive`).
+  ///
+  /// If the session is active, the agent cancels ongoing work and frees
+  /// resources as if `session/close` were called. Unknown sessions return
+  /// JSON-RPC `-32002`.
+  Future<void> archiveSession(
+    String sessionId, {
+    AcpJsonMap meta = const <String, Object?>{},
+    Duration? timeout,
+  }) async {
+    _requireCapability(
+      'session/archive',
+      _initialization?.agentCapabilities.session.archive ?? false,
+    );
+    await connection.request(
+      'session/archive',
+      params: <String, Object?>{
+        'sessionId': sessionId,
+        if (meta.isNotEmpty) '_meta': meta,
+      },
+      timeout: timeout,
+    );
+  }
+
+  /// Restores an archived session to unarchived status (unstable
+  /// `session/unarchive`). Never loads or resumes the session.
+  Future<void> unarchiveSession(
+    String sessionId, {
+    AcpJsonMap meta = const <String, Object?>{},
+    Duration? timeout,
+  }) async {
+    _requireCapability(
+      'session/unarchive',
+      _initialization?.agentCapabilities.session.archive ?? false,
+    );
+    await connection.request(
+      'session/unarchive',
+      params: <String, Object?>{
+        'sessionId': sessionId,
+        if (meta.isNotEmpty) '_meta': meta,
+      },
       timeout: timeout,
     );
   }

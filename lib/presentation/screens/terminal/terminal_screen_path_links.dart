@@ -227,14 +227,20 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
 
   int _terminalPathSnapshotRowSignature(
     Buffer buffer,
+    int signatureStartRow,
+    int signatureEndRow,
     int startRow,
     int endRow,
   ) {
     const mask = 0x3FFFFFFFFFFFFFFF;
     const prime = 0x100000001b3;
-    final from = max(0, startRow - 1);
-    final to = min(buffer.height - 1, endRow + 1);
-    var hash = (0xcbf29ce484222325 ^ ((startRow << 16) | endRow)) & mask;
+    final from = max(0, min(signatureStartRow, startRow));
+    final to = min(buffer.height - 1, max(signatureEndRow, endRow));
+    var hash =
+        (0xcbf29ce484222325 ^
+            ((startRow << 16) | endRow) ^
+            ((signatureStartRow << 24) | signatureEndRow)) &
+        mask;
     for (var i = from; i <= to; i++) {
       final line = buffer.lines[i];
       hash = ((hash ^ identityHashCode(line)) * prime) & mask;
@@ -275,6 +281,8 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         cached.rowSignature ==
             _terminalPathSnapshotRowSignature(
               buffer,
+              cached.signatureStartRow,
+              cached.signatureEndRow,
               cached.startRow,
               cached.endRow,
             )) {
@@ -292,27 +300,16 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         );
     String lineTextAt(int lineIndex) => lineSnapshotAt(lineIndex).text;
 
-    var startRow = cacheKey;
-    var endRow = row;
-    while (endRow + 1 < buffer.height && buffer.lines[endRow + 1].isWrapped) {
-      endRow++;
-    }
-
-    while (startRow > 0 &&
-        isTerminalPathContinuationAcrossLines(
-          previousLineText: lineTextAt(startRow - 1),
-          nextLineText: lineTextAt(startRow),
-        )) {
-      startRow--;
-    }
-
-    while (endRow + 1 < buffer.height &&
-        isTerminalPathContinuationAcrossLines(
-          previousLineText: lineTextAt(endRow),
-          nextLineText: lineTextAt(endRow + 1),
-        )) {
-      endRow++;
-    }
+    final rowRange = resolveTerminalPathSnapshotRowRange(
+      lineCount: buffer.height,
+      row: row,
+      isWrappedAt: (lineIndex) => buffer.lines[lineIndex].isWrapped,
+      lineTextAt: lineTextAt,
+    );
+    final startRow = rowRange.startRow;
+    final endRow = rowRange.endRow;
+    final signatureStartRow = rowRange.signatureStartRow;
+    final signatureEndRow = rowRange.signatureEndRow;
 
     final builder = StringBuffer();
     final rowStarts = <int>[];
@@ -339,7 +336,15 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     _terminalPathSnapshotCache[cacheKey] = (
       startRow: startRow,
       endRow: endRow,
-      rowSignature: _terminalPathSnapshotRowSignature(buffer, startRow, endRow),
+      signatureStartRow: signatureStartRow,
+      signatureEndRow: signatureEndRow,
+      rowSignature: _terminalPathSnapshotRowSignature(
+        buffer,
+        signatureStartRow,
+        signatureEndRow,
+        startRow,
+        endRow,
+      ),
       snapshot: snapshot,
     );
     return snapshot;

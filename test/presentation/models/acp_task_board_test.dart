@@ -249,6 +249,82 @@ void main() {
       expect(board.isCurrentAllDone, isTrue);
       expect(board.counterLabel, '1/1');
     });
+
+    test('prefers newer v2 plan_update over older v1 plan in both task board and progress', () {
+      const legacyEntries = [
+        AcpPlanEntry(
+          content: 'Old v1 step',
+          priority: AcpPlanPriority.medium,
+          status: AcpPlanStatus.inProgress,
+        ),
+      ];
+      final builder = AcpTimelineBuilder()
+        ..apply(const AcpPlanUpdate(entries: legacyEntries))
+        ..apply(
+          AcpActivityUpdate(const {
+            'sessionUpdate': 'plan_update',
+            'plan': {
+              'planId': 'v2-newer',
+              'type': 'items',
+              'entries': [
+                {'content': 'New v2 step 1', 'status': 'completed'},
+                {'content': 'New v2 step 2', 'status': 'in_progress'},
+                {'content': 'New v2 step 3', 'status': 'pending'},
+              ],
+            },
+          }),
+        );
+
+      final session = _session(
+        plan: legacyEntries,
+        timeline: builder.snapshot(),
+      );
+      final board = acpTaskBoard(session, mapAcpSessionTimeline(session));
+
+      expect(board.current?.id, isNot('plan'));
+      expect(board.current?.activeItem?.title, 'New v2 step 2');
+      expect(board.counterLabel, '1/3');
+      expect(acpCurrentPlanProgress(session), (completed: 1, total: 3));
+    });
+
+    test('prefers newer v1 plan over older v2 plan_update in both task board and progress', () {
+      const legacyEntries = [
+        AcpPlanEntry(
+          content: 'Newer v1 step 1',
+          priority: AcpPlanPriority.medium,
+          status: AcpPlanStatus.completed,
+        ),
+        AcpPlanEntry(
+          content: 'Newer v1 step 2',
+          priority: AcpPlanPriority.high,
+          status: AcpPlanStatus.inProgress,
+        ),
+      ];
+      final builder = AcpTimelineBuilder()
+        ..apply(
+          AcpActivityUpdate(const {
+            'sessionUpdate': 'plan_update',
+            'plan': {
+              'planId': 'v2-older',
+              'type': 'items',
+              'entries': [
+                {'content': 'Old v2 step', 'status': 'pending'},
+              ],
+            },
+          }),
+        )
+        ..apply(const AcpPlanUpdate(entries: legacyEntries));
+
+      final session = _session(
+        plan: legacyEntries,
+        timeline: builder.snapshot(),
+      );
+      final board = acpTaskBoard(session, mapAcpSessionTimeline(session));
+
+      expect(board.current?.id, 'plan');
+      expect(board.counterLabel, '1/2');
+      expect(acpCurrentPlanProgress(session), (completed: 1, total: 2));
+    });
   });
 
   group('resolveAcpOngoingActivitySummary precedence', () {

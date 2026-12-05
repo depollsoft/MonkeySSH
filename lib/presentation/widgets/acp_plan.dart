@@ -322,7 +322,17 @@ class _PlanItemRow extends StatelessWidget {
         item.status == AcpPlanItemStatus.completed ||
         item.status == AcpPlanItemStatus.skipped;
     final inProgress = item.status == AcpPlanItemStatus.inProgress;
+    final priority = item.priority;
+    final isLow = priority == AcpPlanPriority.low;
     final statusWord = item.status.semanticLabel;
+    final priorityWord = switch (priority) {
+      AcpPlanPriority.high => 'high priority',
+      AcpPlanPriority.low => 'low priority',
+      AcpPlanPriority.medium || null => null,
+    };
+    final semanticLabel = priorityWord == null
+        ? '$statusWord, ${item.title}'
+        : '$statusWord, $priorityWord, ${item.title}';
     // One Signal Rule: Signal Teal marks only the active in-progress step.
     // Completed, skipped, and pending steps stay muted and rely on icon shape.
     final iconColor = inProgress
@@ -331,14 +341,12 @@ class _PlanItemRow extends StatelessWidget {
             background: theme.scaffoldBackgroundColor,
           )
         : scheme.onSurfaceVariant;
-    final showHighPriority = !finished && item.priority == AcpPlanPriority.high;
+    final titleColor = finished || (isLow && !inProgress)
+        ? scheme.onSurfaceVariant
+        : scheme.onSurface;
     return Semantics(
       container: true,
-      label: [
-        statusWord,
-        item.title,
-        if (showHighPriority) 'high priority',
-      ].join(', '),
+      label: semanticLabel,
       excludeSemantics: true,
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 3),
@@ -354,7 +362,7 @@ class _PlanItemRow extends StatelessWidget {
               child: Text(
                 item.title,
                 style: theme.textTheme.bodySmall?.copyWith(
-                  color: finished ? scheme.onSurfaceVariant : scheme.onSurface,
+                  color: titleColor,
                   fontWeight: inProgress ? FontWeight.w600 : FontWeight.w400,
                 ),
               ),
@@ -369,18 +377,69 @@ class _PlanItemRow extends StatelessWidget {
                       .copyWith(fontSize: 11, color: scheme.onSurfaceVariant),
                 ),
               ),
-            ] else if (showHighPriority) ...[
-              const SizedBox(width: FluttyTheme.spacingSm),
-              Padding(
-                padding: const EdgeInsets.only(top: 1),
-                child: Text(
-                  'high',
-                  style: AcpChatTypography.monoStyleOf(context)
-                      .copyWith(fontSize: 11, color: scheme.onSurfaceVariant),
-                ),
-              ),
+            ],
+            if (priority == AcpPlanPriority.high ||
+                priority == AcpPlanPriority.low) ...[
+              const SizedBox(width: FluttyTheme.spacingXs),
+              _PlanPriorityBadge(priority: priority!, muted: finished),
             ],
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _PlanPriorityBadge extends StatelessWidget {
+  const _PlanPriorityBadge({required this.priority, required this.muted});
+
+  final AcpPlanPriority priority;
+  final bool muted;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final isHigh = priority == AcpPlanPriority.high;
+    final label = isHigh ? 'High' : 'Low';
+    final tooltip = isHigh ? 'High priority' : 'Low priority';
+
+    final Color background;
+    final Color borderColor;
+    final Color foreground;
+    if (isHigh && !muted) {
+      background = Color.lerp(
+        scheme.surface,
+        scheme.tertiary,
+        isDark ? 0.14 : 0.16,
+      )!;
+      borderColor = scheme.tertiary.withValues(alpha: isDark ? 0.32 : 0.4);
+      foreground = legibleColor(scheme.tertiary, background: background);
+    } else {
+      background = scheme.surfaceContainerHighest;
+      borderColor = scheme.outlineVariant;
+      foreground = scheme.onSurfaceVariant;
+    }
+
+    return Tooltip(
+      message: tooltip,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: background,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: borderColor),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+          child: Text(
+            label,
+            style: AcpChatTypography.monoStyleOf(context).copyWith(
+              fontSize: 10,
+              fontWeight: isHigh ? FontWeight.w600 : FontWeight.w400,
+              color: foreground,
+            ),
+          ),
         ),
       ),
     );

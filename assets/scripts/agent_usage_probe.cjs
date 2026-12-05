@@ -254,14 +254,42 @@ function runJson(executable, args, parse = JSON.parse, timeoutMs = 12000, env) {
     });
   });
 }
-function keychain(service, account) {
+function execFileText(exe, args, {timeout = 2000, maxBuffer = 65536} = {}) {
+  return new Promise((resolve, reject) => {
+    const child = cp.spawn(exe, args, {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+    let output = '', done = false;
+    const finish = (error, result) => {
+      if (done) return;
+      done = true; clearTimeout(timer);
+      if (error) { stop(child); reject(error); } else resolve(result);
+    };
+    const timer = setTimeout(() => finish(new Error('timeout')), Math.max(100, timeout));
+    child.on('error', error => finish(error));
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => {
+      output += chunk;
+      if (Buffer.byteLength(output) > maxBuffer) finish(new Error('maxBuffer'));
+    });
+    child.on('close', code => {
+      if (code === 0) finish(null, output);
+      else {
+        const error = new Error(`exit ${code}`);
+        error.code = code;
+        finish(error);
+      }
+    });
+  });
+}
+async function keychain(service, account) {
   if (process.platform !== 'darwin') return null;
   try {
-    return cp.execFileSync('security', ['find-generic-password', '-s', service,
-      ...(account ? ['-a', account] : []), '-w'],
-      {timeout: 2000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 65536}).trim();
+    return (await execFileText('security', ['find-generic-password', '-s', service,
+      ...(account ? ['-a', account] : []), '-w'], {timeout: 2000, maxBuffer: 65536})).trim();
   } catch (error) {
-    if (error.status === 44) return null; // Keychain item not found.
+    if (error.code === 44 || error.status === 44) return null; // Keychain item not found.
     throw new Error('unavailable'); // Locked or inaccessible keychain.
   }
 }
@@ -270,12 +298,12 @@ function keychain(service, account) {
 // Whichever it refreshed last holds the live token; the other can hold an
 // expired one. So read both and use the token that expires last. A store that
 // cannot be read matters only when the other has no token.
-function claudeOAuth({readKeychain = keychain, platform = process.platform} = {}) {
+async function claudeOAuth({readKeychain = keychain, platform = process.platform} = {}) {
   const dir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
-  const stores = [() => readJson(path.join(dir, '.credentials.json'))];
+  const stores = [async () => readJson(path.join(dir, '.credentials.json'))];
   if (platform === 'darwin' && !process.env.CLAUDE_CONFIG_DIR) {
-    stores.push(() => {
-      const value = readKeychain('Claude Code-credentials');
+    stores.push(async () => {
+      const value = await readKeychain('Claude Code-credentials');
       if (!value) return {};
       try { return parseCredentials(value); } catch { throw new Error('unavailable'); }
     });
@@ -284,7 +312,7 @@ function claudeOAuth({readKeychain = keychain, platform = process.platform} = {}
   let failure;
   for (const read of stores) {
     try {
-      const oauth = read().claudeAiOauth;
+      const oauth = (await read()).claudeAiOauth;
       if (typeof oauth?.accessToken === 'string' && oauth.accessToken) signIns.push(oauth);
     } catch (error) { failure ??= error; }
   }
@@ -309,7 +337,7 @@ async function fetchChatGPTPlanUsage(token, account, fetch = requestJson) {
 }
 
 async function claude(fetch = requestJson, options = {}) {
-  const token = process.env.CLAUDE_CODE_OAUTH_TOKEN || claudeOAuth(options)?.accessToken;
+  const token = process.env.CLAUDE_CODE_OAUTH_TOKEN || (await claudeOAuth(options))?.accessToken;
   if (!token) throw new Error('signInRequired');
   return fetchAnthropicOAuthUsage(token, fetch);
 }
@@ -373,7 +401,7 @@ async function cursor(fetch = requestJson) {
       process.platform === 'win32' ? path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Cursor') :
         path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'cursor');
     const credentials = readJson(path.join(dir, 'auth.json'));
-    token = keychain('cursor-access-token', 'cursor-user') || credentials.accessToken;
+    token = (await keychain('cursor-access-token', 'cursor-user')) || credentials.accessToken;
     if (!token) throw new Error(credentials.apiKey || process.env.CURSOR_API_KEY ? 'notReported' : 'signInRequired');
   }
   return cursorUsage(await fetch('https://api2.cursor.sh/aiserver.v1.DashboardService/GetUsageLimitPolicyStatus', {
@@ -564,40 +592,47 @@ function parseAntigravityWindowsListeners(rows) {
   }
   return [...seen.values()];
 }
-function antigravityPorts(deadline = Date.now() + 4000) {
+async function antigravityPorts(deadline = Date.now() + 4000) {
   const scanDeadline = Math.min(deadline, Date.now() + 4000);
   const command = (exe, args) => {
     const remaining = scanDeadline - Date.now();
     if (remaining <= 100) throw new Error('unavailable');
-    return cp.execFileSync(exe, args, {
-      encoding: 'utf8', timeout: Math.min(2000, remaining), maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
+    return execFileText(exe, args, {
+      timeout: Math.min(2000, remaining), maxBuffer: 1024 * 1024,
     });
   };
   if (process.platform === 'win32') {
     const script = "$procs = @{}; Get-CimInstance Win32_Process -Filter \"Name='agy.exe' OR Name='antigravity.exe' OR Name='antigravity-cli.exe'\" -ErrorAction SilentlyContinue | ForEach-Object { $procs[[int]$_.ProcessId] = [string]$_.CommandLine }; if ($procs.Count -eq 0) { '[]'; exit 0 }; @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $procs.ContainsKey([int]$_.OwningProcess) } | ForEach-Object { @{ OwningProcess = [int]$_.OwningProcess; LocalAddress = $_.LocalAddress; LocalPort = $_.LocalPort; CommandLine = $procs[[int]$_.OwningProcess] } }) | ConvertTo-Json -Compress";
-    try { return parseAntigravityWindowsListeners(JSON.parse(command('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')]))); } catch { return []; }
+    try { return parseAntigravityWindowsListeners(JSON.parse(await command('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')]))); } catch { return []; }
   }
   const listeners = new Map();
   let processes;
-  try { processes = command('ps', ['-axo', 'pid=,comm=']).split('\n'); } catch { return []; }
+  try { processes = (await command('ps', ['-axo', 'pid=,comm='])).split('\n'); } catch { return []; }
   for (const line of processes) {
     if (Date.now() > scanDeadline) throw new Error('unavailable');
     const match = /^\s*(\d+)\s+(.+)$/.exec(line);
     if (!match || !['agy', 'antigravity', 'antigravity-cli'].includes(path.basename(match[2].trim()))) continue;
     const pid = match[1];
     let csrf = null;
-    try { csrf = extractAntigravityCsrf(command('ps', ['-p', pid, '-o', 'args='])); } catch {}
+    try { csrf = extractAntigravityCsrf(await command('ps', ['-p', pid, '-o', 'args='])); } catch {}
     try {
       if (process.platform === 'darwin') {
-        const output = command('lsof', ['-a', '-p', pid, '-iTCP', '-sTCP:LISTEN', '-n', '-P', '-Fnt']);
+        const output = await command('lsof', ['-a', '-p', pid, '-iTCP', '-sTCP:LISTEN', '-n', '-P', '-Fnt']);
         for (const item of parseAntigravityLsof(output, csrf, pid)) listeners.set(`${item.host}:${item.port}`, item);
       } else {
         const fds = path.join('/proc', pid, 'fd');
-        const sockets = new Set(fs.readdirSync(fds).flatMap(fd => {
-          try { const m = /^socket:\[(\d+)\]$/.exec(fs.readlinkSync(path.join(fds, fd))); return m ? [m[1]] : []; } catch { return []; }
-        }));
+        const entries = await fs.promises.readdir(fds);
+        const sockets = new Set();
+        for (const fd of entries) {
+          if (Date.now() > scanDeadline) throw new Error('unavailable');
+          try {
+            const m = /^socket:\[(\d+)\]$/.exec(await fs.promises.readlink(path.join(fds, fd)));
+            if (m) sockets.add(m[1]);
+          } catch {}
+        }
         for (const [version, ipv6] of [['tcp', false], ['tcp6', true]]) {
-          const content = fs.readFileSync(path.join('/proc', pid, 'net', version), 'utf8');
+          if (Date.now() > scanDeadline) throw new Error('unavailable');
+          const content = await fs.promises.readFile(path.join('/proc', pid, 'net', version), 'utf8');
           for (const item of parseAntigravityProcNet(content, ipv6, sockets, csrf, pid)) listeners.set(`${item.host}:${item.port}`, item);
         }
       }
@@ -680,7 +715,7 @@ async function antigravity(executable = '', options = {}) {
   // Skip local fallback if a modern CLI already timed out or exhausted the shared deadline.
   let running = [];
   if (!(cliSupported && cliError?.message === 'timeout') && deadline - Date.now() > 500) {
-    running = typeof ports === 'function' ? ports(deadline) : ports;
+    running = typeof ports === 'function' ? await ports(deadline) : ports;
     if (running.length) {
       const localResult = await antigravityLocal(running, request, deadline);
       if (localResult.windows.length) return localResult;

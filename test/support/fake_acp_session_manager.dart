@@ -194,6 +194,11 @@ class FakeAcpSessionManager extends AcpSessionManager {
   final List<String> stopped = <String>[];
   final List<String> detached = <String>[];
   final List<String> deleted = <String>[];
+  final List<String> archived = <String>[];
+  final List<(String, String)> archivedRemote = <(String, String)>[];
+  final List<(String, String)> unarchivedRemote = <(String, String)>[];
+  AcpSessionError? archiveRemoteError;
+  AcpSessionError? unarchiveRemoteError;
   final List<String> selected = <String>[];
   final Map<String, AcpSessionKey> sessionKeySuccessors =
       <String, AcpSessionKey>{};
@@ -496,6 +501,31 @@ class FakeAcpSessionManager extends AcpSessionManager {
   }
 
   @override
+  Future<void> archiveSession(AcpSessionKey key) async {
+    archived.add(key.value);
+  }
+
+  @override
+  Future<AcpSessionError?> archiveRemoteSession(
+    AcpSessionKey key,
+    String acpSessionId, {
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    archivedRemote.add((key.value, acpSessionId));
+    return archiveRemoteError;
+  }
+
+  @override
+  Future<AcpSessionError?> unarchiveRemoteSession(
+    AcpSessionKey key,
+    String acpSessionId, {
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    unarchivedRemote.add((key.value, acpSessionId));
+    return unarchiveRemoteError;
+  }
+
+  @override
   Future<void> respondToPermission(
     AcpSessionKey key,
     String requestKey,
@@ -542,6 +572,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
   /// `(max, cwd)` of each [listStoredSessions] call.
   final List<({int max, String? cwd})> storedSessionLists = [];
 
+  /// Archive filters passed to [listStoredSessions], in call order.
+  final List<AcpSessionArchiveFilter?> storedSessionArchiveFilters = [];
+
   /// Each [resumeSessionInPlace] request, in order.
   final List<
     ({
@@ -553,6 +586,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
     })
   >
   resumesInPlace = [];
+
+  /// `unarchiveFirst` flags passed to [resumeSessionInPlace], in call order.
+  final List<bool> resumeInPlaceUnarchiveFlags = [];
 
   /// Result of [resumeSessionInPlace]; `null` succeeds with the requested
   /// session on the same bridge. A completer holds the load open.
@@ -578,9 +614,11 @@ class FakeAcpSessionManager extends AcpSessionManager {
     AcpSessionKey key, {
     required int max,
     String? cwd,
+    AcpSessionArchiveFilter? archived,
     Duration timeout = const Duration(seconds: 8),
   }) async {
     storedSessionLists.add((max: max, cwd: cwd));
+    storedSessionArchiveFilters.add(archived);
     final sessions = storedSessions;
     if (sessions == null) {
       throw const AcpUnsupportedCapabilityException('session/list');
@@ -595,6 +633,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     String? cwd,
     List<String>? additionalDirectories,
     String? title,
+    bool unarchiveFirst = false,
   }) async {
     resumesInPlace.add((
       key: key,
@@ -603,6 +642,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
       additionalDirectories: additionalDirectories,
       title: title,
     ));
+    resumeInPlaceUnarchiveFlags.add(unarchiveFirst);
     await resumeInPlaceGate?.future;
     return resumeInPlaceResult ??
         AcpSessionLaunchStarted(

@@ -154,5 +154,22 @@ void registerWidgetAcpPathTextTests() {
       );
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets('does not link slash commands in literal prompt text', (
+      tester,
+    ) async {
+      final opened = <String>[];
+      const text = 'Use /doit and /skill:unslop on lib/main.dart';
+      await tester.pumpWidget(
+        wrap(AcpPathText(text: text, onTapPath: opened.add)),
+      );
+      final spans = spansOf(tester);
+      final links = spans.where((span) => span.recognizer != null).toList();
+      expect(links.map((span) => span.text), ['lib/main.dart']);
+      expect(spans.map((span) => span.text).join(), text);
+      await tapSelectableSubstring(tester, 'lib/main.dart');
+      await tester.pump();
+      expect(opened, ['lib/main.dart']);
+    });
   });
 }

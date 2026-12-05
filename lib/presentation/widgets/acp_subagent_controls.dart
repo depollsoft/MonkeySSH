@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_subagent_presentation.dart';
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
@@ -41,6 +42,7 @@ class AcpSubagentStopButton extends StatelessWidget {
     required this.name,
     required this.stop,
     required this.onStop,
+    this.surface,
     super.key,
   });
 
@@ -53,6 +55,9 @@ class AcpSubagentStopButton extends StatelessWidget {
   /// Sends the stop; null hides the control.
   final VoidCallback? onStop;
 
+  /// Background surface behind the control, used to guarantee WCAG AA contrast.
+  final Color? surface;
+
   @override
   Widget build(BuildContext context) {
     final onStop = this.onStop;
@@ -60,10 +65,14 @@ class AcpSubagentStopButton extends StatelessWidget {
       return const SizedBox.shrink();
     }
     final scheme = Theme.of(context).colorScheme;
+    final foreground = legibleColor(
+      scheme.error,
+      background: surface ?? scheme.surface,
+    );
     final style = TextButton.styleFrom(
-      foregroundColor: scheme.error,
+      foregroundColor: foreground,
       minimumSize: const Size(44, 44),
-      padding: const EdgeInsets.symmetric(horizontal: FluttyTheme.spacingSm),
+      padding: const EdgeInsets.only(left: 6, right: FluttyTheme.spacingXs),
     );
     if (stop == AcpSubagentStop.stopping) {
       return Semantics(
@@ -89,7 +98,7 @@ class AcpSubagentStopButton extends StatelessWidget {
         child: TextButton.icon(
           style: style,
           onPressed: onStop,
-          icon: const Icon(Icons.stop_rounded, size: 16),
+          icon: const Icon(Icons.stop_rounded, size: 15),
           label: const Text('Stop'),
         ),
       ),

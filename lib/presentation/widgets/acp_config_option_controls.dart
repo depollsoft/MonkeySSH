@@ -21,11 +21,11 @@ typedef AcpLegacyModelSetter = Future<void> Function(String modelId);
 
 const _categoryOrder = <String>[
   'model',
+  'model_config',
+  'speed',
+  'thought',
   'mode',
   'agent',
-  'thought',
-  'thought_level',
-  'thinking',
   'permissions',
 ];
 
@@ -85,8 +85,9 @@ Future<void> showAcpConfigOptions(
 /// A generic list of ACP session configuration controls.
 ///
 /// Renders [AcpSelectConfigOption] and [AcpBooleanConfigOption] values from the
-/// agent's advertised metadata, grouped by category (model, mode, agent,
-/// thought, permissions, then any others). Unknown option types degrade to a
+/// agent's advertised metadata, grouped by category (model, model_config,
+/// speed, thought_level/thought, mode, agent, permissions, then any others).
+/// Unknown option types degrade to a
 /// visible, disabled row rather than breaking the surface. Generic options are
 /// always applied through [onSetConfigOption]; the legacy mode/model states are
 /// only surfaced as a fallback when no generic option already covers them.
@@ -146,11 +147,12 @@ class _AcpConfigOptionControlsState extends State<AcpConfigOptionControls> {
       widget.options.any((option) => _categoryOf(option) == 'model');
 
   String _categoryOf(AcpSessionConfigOption option) {
-    final raw = option.category?.trim().toLowerCase() ?? '';
-    if (raw.isEmpty) return 'other';
-    return switch (raw) {
+    final normalized = (option.category ?? '').trim().toLowerCase();
+    if (normalized.isEmpty) return 'other';
+    return switch (normalized) {
       'thought_level' || 'thinking' => 'thought',
-      _ => raw,
+      'permission' => 'permissions',
+      _ => normalized,
     };
   }
 
@@ -280,10 +282,12 @@ class _AcpConfigOptionControlsState extends State<AcpConfigOptionControls> {
 
   String _categoryLabel(String category) => switch (category) {
     'model' => 'Model',
+    'model_config' => 'Model settings',
+    'speed' => 'Speed',
+    'thought' || 'thought_level' || 'thinking' => 'Thinking',
     'mode' => 'Mode',
     'agent' => 'Agent',
-    'thought' || 'thought_level' || 'thinking' => 'Thinking',
-    'permissions' => 'Permissions',
+    'permissions' || 'permission' => 'Permissions',
     'other' => 'Other',
     _ => _formatCategoryLabel(category),
   };

@@ -930,6 +930,7 @@ final class AcpTimeline {
     this.cursors = const AcpSessionCursors.empty(),
     Map<String, AcpChildLabel> childLabels = const {},
     Map<String, AcpDisplayTerminal> terminals = const {},
+    this.legacyPlanUpdateSequence = 0,
   }) : entries = List<AcpTimelineEntry>.unmodifiable(entries),
        queuedPrompts = List.unmodifiable(queuedPrompts),
        childLabels = Map<String, AcpChildLabel>.unmodifiable(childLabels),
@@ -943,7 +944,8 @@ final class AcpTimeline {
       source = null,
       cursors = const AcpSessionCursors.empty(),
       childLabels = const <String, AcpChildLabel>{},
-      terminals = const <String, AcpDisplayTerminal>{};
+      terminals = const <String, AcpDisplayTerminal>{},
+      legacyPlanUpdateSequence = 0;
 
   /// Conversation history in delivery order.
   final List<AcpTimelineEntry> entries;
@@ -975,6 +977,11 @@ final class AcpTimeline {
   /// terminal identifier (`terminalId` for root, scoped for child sessions).
   final Map<String, AcpDisplayTerminal> terminals;
 
+  /// Monotonic sequence assigned to the most recent root ACP v1 [AcpPlanUpdate]
+  /// from the same counter as [AcpActivityRecord.updateSequence], so newer v2
+  /// `plan_update` records and v1 plans stay strictly ordered.
+  final int legacyPlanUpdateSequence;
+
   /// Whether the timeline currently holds no entries.
   bool get isEmpty => entries.isEmpty && queuedPrompts.isEmpty;
 
@@ -987,6 +994,7 @@ final class AcpTimeline {
       other is AcpTimeline &&
           overflowed == other.overflowed &&
           cursors == other.cursors &&
+          legacyPlanUpdateSequence == other.legacyPlanUpdateSequence &&
           const ListEquality<AcpTimelineEntry>().equals(
             entries,
             other.entries,
@@ -1008,6 +1016,7 @@ final class AcpTimeline {
   int get hashCode => Object.hash(
     overflowed,
     cursors,
+    legacyPlanUpdateSequence,
     const ListEquality<AcpTimelineEntry>().hash(entries),
     const ListEquality<AcpMessageEntry>().hash(queuedPrompts),
     const MapEquality<String, AcpChildLabel>().hash(childLabels),
@@ -1402,6 +1411,7 @@ class AcpTimelineBuilder {
   final _queuedPrompts = <String, AcpMessageEntry>{};
   int _nextOrder = 0;
   int _nextActivityUpdateSequence = 0;
+  int _legacyPlanUpdateSequence = 0;
   final _openMessages = <String?, ({int index, int order, bool plain})>{};
   int? _lastChunkOrder;
   AcpJsonMap? _openTailMeta;
@@ -1670,8 +1680,14 @@ class AcpTimelineBuilder {
         if (!_cursors.apply(cursor)) return null;
         return createSnapshot ? snapshot() : null;
       case AcpNoticeUpdate():
-      // Session-scoped updates are normalized on the session state, not here.
+      // Root v1 plans live on AcpSessionState.plan rather than as timeline
+      // entries, so apply() still returns null, while recording their update
+      // sequence against the shared activity counter so newer v2 plan_update
+      // records and v1 plans stay strictly ordered.
       case AcpPlanUpdate():
+        _legacyPlanUpdateSequence = ++_nextActivityUpdateSequence;
+        return null;
+      // Session-scoped updates are normalized on the session state, not here.
       case AcpAvailableCommandsUpdate():
       case AcpCurrentModeUpdate():
       case AcpCurrentModelUpdate():
@@ -1800,6 +1816,7 @@ class AcpTimelineBuilder {
       for (final MapEntry(:key, :value) in _terminals.entries)
         key: value.snapshot(),
     },
+    legacyPlanUpdateSequence: _legacyPlanUpdateSequence,
   );
 
   /// Carries unsent local prompts into a replacement history after a reload.

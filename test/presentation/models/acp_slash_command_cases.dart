@@ -19,19 +19,72 @@ void registerAcpSlashCommandTests() {
         expect(parseSlashQuery('/'), const AcpSlashQuery(''));
       });
 
-      test('does not trigger for a non-leading slash in prose', () {
+      test('activates on a slash token after whitespace or newlines', () {
+        expect(parseSlashQuery('  /dep'), const AcpSlashQuery('dep', start: 2));
+        expect(
+          parseSlashQuery('please /dep'),
+          const AcpSlashQuery('dep', start: 7),
+        );
+        expect(parseSlashQuery('please /'), const AcpSlashQuery('', start: 7));
+        expect(
+          parseSlashQuery('first line\n/dep'),
+          const AcpSlashQuery('dep', start: 11),
+        );
+        expect(
+          parseSlashQuery('use\t/skill:do'),
+          const AcpSlashQuery('skill:do', start: 4),
+        );
+        expect(
+          parseSlashQuery('use /plan and /do'),
+          const AcpSlashQuery('do', start: 14),
+        );
+      });
+
+      test('does not trigger for slashes inside words, paths, or URLs', () {
         expect(parseSlashQuery('open lib/main.dart'), isNull);
         expect(parseSlashQuery('1/2 done'), isNull);
+        expect(parseSlashQuery('1/2'), isNull);
+        expect(parseSlashQuery('https://example.com/deploy'), isNull);
+        expect(parseSlashQuery('/tmp/deploy'), isNull);
+        expect(parseSlashQuery('open /tmp/deploy'), isNull);
+        expect(
+          parseSlashQuery('open /dep/file.log', caret: 'open /dep'.length),
+          isNull,
+        );
+        expect(
+          parseSlashQuery(
+            'Please fix /Users/me/app/main.dart',
+            caret: 'Please fix /U'.length,
+          ),
+          isNull,
+        );
       });
+
+      test(
+        'activates when the caret is inside a single-segment command token',
+        () {
+          expect(
+            parseSlashQuery('Please /deploy now', caret: 'Please /dep'.length),
+            const AcpSlashQuery('dep', start: 7),
+          );
+        },
+      );
 
       test('stops once arguments (whitespace) begin', () {
         expect(parseSlashQuery('/deploy '), isNull);
         expect(parseSlashQuery('/deploy prod'), isNull);
         expect(parseSlashQuery('/deploy\n'), isNull);
+        expect(parseSlashQuery('please /deploy '), isNull);
       });
 
       test('ignores a doubled slash', () {
         expect(parseSlashQuery('//comment'), isNull);
+        expect(parseSlashQuery('//comment', caret: 1), isNull);
+        expect(parseSlashQuery('note //comment'), isNull);
+        expect(
+          parseSlashQuery('note //comment', caret: 'note /'.length),
+          isNull,
+        );
       });
     });
 
@@ -60,6 +113,10 @@ void registerAcpSlashCommandTests() {
       test('matches on description when the name does not match', () {
         final result = matchSlashCommands('debugger', commands);
         expect(result.map((c) => c.name), ['debug']);
+        expect(
+          matchSlashCommands('debugger', commands, matchDescription: false),
+          isEmpty,
+        );
       });
 
       test('is case-insensitive', () {
@@ -84,6 +141,45 @@ void registerAcpSlashCommandTests() {
         );
         expect(insertion.text, '/deploy leftover');
         expect(insertion.caret, '/deploy '.length);
+      });
+
+      test(
+        'replaces a mid-prompt token at the caret and preserves context',
+        () {
+          final atEnd = applySlashCommand(
+            fullText: 'Please run /dep',
+            command: cmd('deploy', 'Deploy'),
+            caret: 'Please run /dep'.length,
+          );
+          expect(atEnd.text, 'Please run /deploy ');
+          expect(atEnd.caret, 'Please run /deploy '.length);
+
+          final midText = applySlashCommand(
+            fullText: 'Please run /depxyz for prod',
+            command: cmd('deploy', 'Deploy'),
+            caret: 'Please run /dep'.length,
+          );
+          expect(midText.text, 'Please run /deploy for prod');
+          expect(midText.caret, 'Please run /deploy '.length);
+        },
+      );
+
+      test('preserves newlines and other slash commands around the caret', () {
+        final beforeNewline = applySlashCommand(
+          fullText: 'First /dep\nSecond line',
+          command: cmd('deploy', 'Deploy'),
+          caret: 'First /dep'.length,
+        );
+        expect(beforeNewline.text, 'First /deploy \nSecond line');
+        expect(beforeNewline.caret, 'First /deploy '.length);
+
+        final secondCommand = applySlashCommand(
+          fullText: 'Use /plan and /dep',
+          command: cmd('deploy', 'Deploy'),
+          caret: 'Use /plan and /dep'.length,
+        );
+        expect(secondCommand.text, 'Use /plan and /deploy ');
+        expect(secondCommand.caret, 'Use /plan and /deploy '.length);
       });
     });
   });

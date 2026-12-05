@@ -248,7 +248,7 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
       recheckingActions: _model.recheckingActions,
       actionOutput: _model.actionOutput,
       usage: _model.usage,
-      checkingUsage: _model.checkingUsage,
+      isCheckingUsage: _model.isCheckingUsage,
       locked: _model.busy || _model.refreshing,
       onAction: _model.runAction,
       onRecheck: _model.recheck,
@@ -527,7 +527,7 @@ class _RuntimeSection extends StatelessWidget {
     required this.recheckingActions,
     required this.actionOutput,
     required this.usage,
-    required this.checkingUsage,
+    required this.isCheckingUsage,
     required this.locked,
     required this.onAction,
     required this.onRecheck,
@@ -545,7 +545,7 @@ class _RuntimeSection extends StatelessWidget {
   final Set<String> recheckingActions;
   final Map<String, TerminalTranscript> actionOutput;
   final Map<String, AgentUsage> usage;
-  final bool checkingUsage;
+  final bool Function(String) isCheckingUsage;
   final bool locked;
   final ValueChanged<AgentRuntimeInfo> onAction;
   final ValueChanged<AgentRuntimeInfo> onRecheck;
@@ -579,7 +579,7 @@ class _RuntimeSection extends StatelessWidget {
         key: ValueKey(id),
         runtime: runtime,
         usage: usage[id],
-        checkingUsage: checkingUsage,
+        checkingUsage: isCheckingUsage(id),
         busy: runningActions.contains(id),
         queued: queuedActions.contains(id),
         rechecking: recheckingActions.contains(id),

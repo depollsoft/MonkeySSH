@@ -278,6 +278,7 @@ class _AcpTaskSectionState extends State<AcpTaskSection> {
                   : 'Tasks, ${counter.done} of ${counter.total} complete, '
                         '$showInChatTooltip',
               excludeSemantics: true,
+              onTap: () => widget.onShowInChat(taskList.target),
               child: Tooltip(
                 message: showInChatTooltip,
                 child: TextButton.icon(
@@ -363,6 +364,7 @@ class _AcpTaskSectionState extends State<AcpTaskSection> {
               '${finishedItems.length} completed tasks, '
               '${_showCompleted ? 'collapse' : 'expand'}',
           excludeSemantics: true,
+          onTap: () => setState(() => _showCompleted = !_showCompleted),
           child: InkWell(
             key: const ValueKey('acp-task-completed-toggle'),
             onTap: () => setState(() => _showCompleted = !_showCompleted),
@@ -476,6 +478,7 @@ class _AcpTaskSectionState extends State<AcpTaskSection> {
             button: true,
             label: 'All $total tasks',
             excludeSemantics: true,
+            onTap: widget.onExpandAll,
             child: InkWell(
               key: const ValueKey('acp-task-expand-all'),
               onTap: widget.onExpandAll,
