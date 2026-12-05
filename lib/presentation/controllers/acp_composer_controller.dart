@@ -271,6 +271,7 @@ class AcpComposerController extends ChangeNotifier {
   AcpComposerError? _error;
   var _turnGeneration = 0;
   var _rebindGeneration = 0;
+  var _pauseGeneration = 0;
 
   // A rejected prompt's draft, held while a newer send is still preparing so
   // that send's clear cannot wipe the restored text and attachments.
@@ -477,6 +478,12 @@ class AcpComposerController extends ChangeNotifier {
   set sendingPaused(bool value) {
     if (_sendingPaused == value) return;
     _sendingPaused = value;
+    if (value) {
+      _pauseGeneration++;
+      if (_sendState == _SendState.preparing) {
+        _cancellation?.cancel();
+      }
+    }
     if (!_disposed) notifyListeners();
   }
 
@@ -1111,10 +1118,13 @@ class AcpComposerController extends ChangeNotifier {
     ]);
 
     final startRebindGeneration = _rebindGeneration;
-    bool sessionChanged() =>
-        expectedSessionKey != null &&
-        (_sessionKey != expectedSessionKey ||
-            _rebindGeneration != startRebindGeneration);
+    final startPauseGeneration = _pauseGeneration;
+    bool abortedByTransition() =>
+        _sendingPaused ||
+        _pauseGeneration != startPauseGeneration ||
+        (expectedSessionKey != null &&
+            (_sessionKey != expectedSessionKey ||
+                _rebindGeneration != startRebindGeneration));
 
     final cancellation = AcpAttachmentCancellationToken();
     _cancellation = cancellation;
@@ -1138,7 +1148,7 @@ class AcpComposerController extends ChangeNotifier {
               onUploadProgress: (progress) {
                 if ((editingMessageId != null &&
                         _editingQueuedMessageId != editingMessageId) ||
-                    sessionChanged()) {
+                    abortedByTransition()) {
                   return;
                 }
                 _onUploadProgress(progress);
@@ -1154,7 +1164,7 @@ class AcpComposerController extends ChangeNotifier {
       _cancellation = null;
       _preparingExpectedSessionKey = null;
       _sendState = _SendState.idle;
-      if (sessionChanged()) {
+      if (abortedByTransition()) {
         _markAttachments(
           AcpComposerAttachmentStatus.ready,
           clearProgress: true,
@@ -1196,7 +1206,7 @@ class AcpComposerController extends ChangeNotifier {
       _cancellation = null;
       _preparingExpectedSessionKey = null;
       _sendState = _SendState.idle;
-      if (sessionChanged()) {
+      if (abortedByTransition()) {
         _markAttachments(
           AcpComposerAttachmentStatus.ready,
           clearProgress: true,
@@ -1234,7 +1244,7 @@ class AcpComposerController extends ChangeNotifier {
     _sendState = _SendState.idle;
     _markAttachments(AcpComposerAttachmentStatus.ready, clearProgress: true);
 
-    if (sessionChanged()) {
+    if (abortedByTransition()) {
       _applyPendingRestore();
       notifyListeners();
       return false;

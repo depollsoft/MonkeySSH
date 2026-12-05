@@ -144,6 +144,8 @@ Future<void> _pump(
     int? expectedTurnToken,
   })?
   onSteerQueuedPrompt,
+  void Function(AcpSessionKey key, String localMessageId)?
+  onSteerFallbackToQueue,
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1.0;
@@ -162,6 +164,7 @@ Future<void> _pump(
               focusController: focusController,
               controls: controls,
               onSteerQueuedPrompt: onSteerQueuedPrompt,
+              onSteerFallbackToQueue: onSteerFallbackToQueue,
             ),
           ],
         ),
@@ -1285,10 +1288,12 @@ void registerWidgetAcpComposerTests() {
             );
         addTearDown(controller.dispose);
         final steered = <String>[];
+        final fallbacks = <(AcpSessionKey, String)>[];
         await _pump(
           tester,
           controller,
           onSteerQueuedPrompt: (_, id, {expectedTurnToken}) => steered.add(id),
+          onSteerFallbackToQueue: (key, id) => fallbacks.add((key, id)),
         );
 
         await tester.longPress(findTooltip('Queue message'));
@@ -1315,6 +1320,7 @@ void registerWidgetAcpComposerTests() {
         expect(manager.promptCount, 1);
         expect(manager.queued, hasLength(1));
         expect(steered, isEmpty);
+        expect(fallbacks, [(sessionA.key, manager.queued.keys.single)]);
         expect(controller.attachments, isEmpty);
 
         // Turn changes while the upload confirmation dialog is open.
@@ -1342,8 +1348,79 @@ void registerWidgetAcpComposerTests() {
         await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
         await tester.pumpAndSettle();
 
+        final queuedIds = manager.queued.keys.toList();
         expect(manager.promptCount, 2);
         expect(steered, isEmpty);
+        expect(fallbacks, [
+          (sessionA.key, queuedIds[0]),
+          (sessionA.key, queuedIds[1]),
+        ]);
+      },
+    );
+
+    testWidgets(
+      'slow steer preserves the draft when sending pauses during upload',
+      (tester) async {
+        final started = Completer<void>();
+        final gate = Completer<void>();
+        final sessionA = _session(
+          promptStatus: AcpPromptStatus.streaming,
+          activeTurnToken: 1,
+          promptCapabilities: const AcpPromptCapabilities(image: true),
+          supportsSteering: true,
+        );
+        final manager = QueuedAcpSessionManager();
+        final controller =
+            AcpComposerController(
+                manager: manager,
+                sessionKey: _key(),
+                initialSession: sessionA,
+                preparationService: const AcpAttachmentPreparationService(
+                  limits: AcpAttachmentLimits(maxImageBytes: 2),
+                ),
+                uploaderBuilder: () =>
+                    _UploadStub(gate: gate, started: started),
+              )
+              ..setText('keep across handoff')
+              ..addAttachment(
+                AcpAttachmentCandidate.memory(
+                  name: 'large.png',
+                  bytes: Uint8List.fromList(const [1, 2, 3]),
+                  mimeType: 'image/png',
+                ),
+              );
+        addTearDown(controller.dispose);
+        final steered = <String>[];
+        final fallbacks = <(AcpSessionKey, String)>[];
+        await _pump(
+          tester,
+          controller,
+          onSteerQueuedPrompt: (_, id, {expectedTurnToken}) => steered.add(id),
+          onSteerFallbackToQueue: (key, id) => fallbacks.add((key, id)),
+        );
+
+        await tester.longPress(findTooltip('Queue message'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
+        await tester.pump();
+        await started.future;
+
+        // Turn ends and agent handoff pauses sending before the upload settles.
+        controller
+          ..updateSession(sessionA.copyWith(promptStatus: AcpPromptStatus.idle))
+          ..sendingPaused = true;
+        await tester.pump();
+        gate.complete();
+        await tester.pumpAndSettle();
+
+        expect(manager.promptCount, 0);
+        expect(steered, isEmpty);
+        expect(fallbacks, isEmpty);
+        expect(controller.text, 'keep across handoff');
+        expect(controller.attachments, hasLength(1));
+        expect(controller.error, isNull);
       },
     );
 

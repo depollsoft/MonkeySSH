@@ -296,6 +296,7 @@ class AcpComposer extends StatefulWidget {
     this.useBottomSafeArea = true,
     this.collapsesWhenUnfocused,
     this.onSteerQueuedPrompt,
+    this.onSteerFallbackToQueue,
   });
 
   /// The controller holding composer state and behaviour.
@@ -330,6 +331,12 @@ class AcpComposer extends StatefulWidget {
     int? expectedTurnToken,
   })?
   onSteerQueuedPrompt;
+
+  /// Notifies the host screen when a draft submitted with Steer now remained
+  /// in the same session after the target turn changed, so the screen can
+  /// surface a queue-order notice if the message is still waiting.
+  final void Function(AcpSessionKey key, String localMessageId)?
+  onSteerFallbackToQueue;
 
   @override
   State<AcpComposer> createState() => _AcpComposerState();
@@ -966,9 +973,12 @@ class _AcpComposerState extends State<AcpComposer>
     void Function(AcpSessionKey key, String localMessageId)? onQueued;
     if (steerTarget != null && widget.onSteerQueuedPrompt != null) {
       final callback = widget.onSteerQueuedPrompt!;
+      final fallback = widget.onSteerFallbackToQueue;
       onQueued = (key, id) {
         if (_controller.matchesSteeringTarget(steerTarget)) {
           callback(key, id, expectedTurnToken: steerTarget.turnToken);
+        } else if (_controller.matchesSteeringSession(steerTarget)) {
+          fallback?.call(key, id);
         }
       };
     }
@@ -976,7 +986,7 @@ class _AcpComposerState extends State<AcpComposer>
       expectedSessionKey: expectedSessionKey,
       onQueued: onQueued,
     );
-    if (!mounted) return;
+    if (!mounted || _controller.sendingPaused) return;
     if (steerTarget != null &&
         !_controller.matchesSteeringSession(steerTarget)) {
       return;
@@ -1083,7 +1093,7 @@ class _AcpComposerState extends State<AcpComposer>
         ],
       ),
     );
-    if (confirmed != true || !mounted) {
+    if (confirmed != true || !mounted || _controller.sendingPaused) {
       return;
     }
     if (steerTarget != null &&

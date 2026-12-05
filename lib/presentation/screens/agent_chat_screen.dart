@@ -2528,6 +2528,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                                                     expectedTurnToken,
                                               ),
                                             ),
+                                    onSteerFallbackToQueue:
+                                        _notifySteerFallbackIfQueued,
                                     useBottomSafeArea: false,
                                   ),
                                 ),
@@ -4510,7 +4512,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       localMessageId,
       expectedTurnToken: expectedTurnToken,
     );
+    if (outcome == AcpSteeringOutcome.declined || outcome == null) {
+      _notifySteerFallbackIfQueued(key, localMessageId);
+    }
+  }
+
+  void _notifySteerFallbackIfQueued(AcpSessionKey key, String localMessageId) {
     if (!mounted || _key != key) return;
+    final manager = ref.read(acpSessionManagerProvider);
     final stillQueued =
         manager.state
             .byKeyValue(key.value)
@@ -4518,8 +4527,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             .queuedPrompts
             .any((prompt) => prompt.messageId == localMessageId) ??
         false;
-    if (stillQueued &&
-        (outcome == AcpSteeringOutcome.declined || outcome == null)) {
+    if (stillQueued) {
       _showSnack(
         'This turn couldn’t take the message. It will send in queue order.',
       );

@@ -105,10 +105,12 @@ class _SteeringChatManager extends FakeAcpSessionManager {
     AcpSessionState session,
     this.outcome, {
     this.stillQueued = true,
+    this.queueOnPrompt = true,
   }) : super(sessions: [session]);
 
   final AcpSteeringOutcome? outcome;
   final bool stillQueued;
+  final bool queueOnPrompt;
   final steered = <(AcpSessionKey, String, int?)>[];
 
   @override
@@ -120,7 +122,7 @@ class _SteeringChatManager extends FakeAcpSessionManager {
     sentPrompts.add(List<AcpContentBlock>.of(content));
     sentPromptKeys.add(key);
     final timeline = AcpTimelineBuilder();
-    final id = timeline.appendLocalUserPrompt(content, queued: true);
+    final id = timeline.appendLocalUserPrompt(content, queued: queueOnPrompt);
     final session = state.byKeyValue(key.value)!;
     emit(
       AcpSessionManagerState(
@@ -329,8 +331,10 @@ class _FixedHandoffAgents implements AcpHandoffAgents {
 
 /// A manager that records the stored sessions it is asked to open.
 class _HandoffManager extends FakeAcpSessionManager {
-  _HandoffManager({super.sessions});
+  _HandoffManager({super.sessions, this.resumeStarted, this.resumeGate});
 
+  final Completer<void>? resumeStarted;
+  final Completer<void>? resumeGate;
   final resumes =
       <({String providerId, String acpSessionId, List<String> replace})>[];
   final resumePermissionPolicies = <AcpPermissionPolicy>[];
@@ -363,6 +367,12 @@ class _HandoffManager extends FakeAcpSessionManager {
       acpSessionId: acpSessionId,
       replace: [for (final key in replace) key.value],
     ));
+    if (resumeStarted case final started? when !started.isCompleted) {
+      started.complete();
+    }
+    if (resumeGate case final gate?) {
+      await gate.future;
+    }
     return resumeResults.removeAt(0);
   }
 }
@@ -5059,6 +5069,234 @@ void main() {
       );
     });
   }
+
+  for (final (nextStatus, nextTurnToken, queueOnPrompt, expectsNotice) in [
+    (AcpPromptStatus.streaming, 8, true, true),
+    (AcpPromptStatus.idle, 7, false, false),
+  ]) {
+    testWidgets('chat slow steer fallback notice when turn moves to $nextStatus '
+        '(queued: $queueOnPrompt)', (tester) async {
+      final started = Completer<void>();
+      final gate = Completer<void>();
+      final session =
+          fakeAcpSession(
+            promptStatus: AcpPromptStatus.streaming,
+            capabilities: const AcpAgentCapabilities(
+              prompt: AcpPromptCapabilities(embeddedContext: true),
+            ),
+          ).copyWith(
+            activeTurnToken: 7,
+            initialization: const AcpInitializeResult(
+              protocolVersion: 1,
+              agentCapabilities: AcpAgentCapabilities(
+                prompt: AcpPromptCapabilities(embeddedContext: true),
+              ),
+              meta: {'steering': true},
+            ),
+          );
+      final manager = _SteeringChatManager(
+        session,
+        AcpSteeringOutcome.injected,
+        stillQueued: queueOnPrompt,
+        queueOnPrompt: queueOnPrompt,
+      );
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          attachmentActionsBuilder: (_, _) => AcpComposerAttachmentActions(
+            pickFiles: (_) async => [
+              AcpAttachmentCandidate.localFile(
+                name: 'note.txt',
+                mimeType: 'text/plain',
+                sizeBytes: 5,
+                openRead: () async* {
+                  if (!started.isCompleted) started.complete();
+                  await gate.future;
+                  yield const <int>[104, 101, 108, 108, 111];
+                },
+              ),
+            ],
+          ),
+          overrides: [
+            settingsServiceProvider.overrideWithValue(MemorySettingsService()),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(findTooltip('Add to prompt'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Choose file'));
+      await tester.pumpAndSettle();
+
+      await tester.longPress(findTooltip('Queue message'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
+      await tester.pump();
+      await started.future;
+
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            session.copyWith(
+              promptStatus: nextStatus,
+              activeTurnToken: nextTurnToken,
+            ),
+          ],
+        ),
+      );
+      await tester.pump();
+      gate.complete();
+      await tester.pump();
+      // StreamIterator.cancel() at EOF returns Future._nullFuture in the root
+      // zone, so flush one real microtask turn before settling the widget tree.
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pumpAndSettle();
+
+      expect(manager.sentPromptKeys, [session.key]);
+      expect(manager.steered, isEmpty);
+      expect(
+        find.text(
+          'This turn couldn’t take the message. It will send in queue order.',
+        ),
+        expectsNotice ? findsOneWidget : findsNothing,
+      );
+    });
+  }
+
+  testWidgets(
+    'in-flight steer does not submit to the outgoing chat during agent handoff',
+    (tester) async {
+      final key = fakeAcpKey();
+      final uploadStarted = Completer<void>();
+      final uploadGate = Completer<void>();
+      final handoffStarted = Completer<void>();
+      final handoffGate = Completer<void>();
+      final session =
+          fakeAcpSession(
+            key: key,
+            promptStatus: AcpPromptStatus.streaming,
+            capabilities: const AcpAgentCapabilities(
+              loadSession: true,
+              prompt: AcpPromptCapabilities(embeddedContext: true),
+            ),
+            timeline: fakeAcpTimeline('What we said so far'),
+            configOptions: const [
+              AcpSelectConfigOption(
+                id: 'model',
+                name: 'Model',
+                currentValue: 'sonnet',
+                category: 'model',
+                options: [
+                  AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+                  AcpConfigValue(value: 'opus', name: 'Opus'),
+                ],
+              ),
+            ],
+          ).copyWith(
+            activeTurnToken: 1,
+            initialization: const AcpInitializeResult(
+              protocolVersion: 1,
+              agentCapabilities: AcpAgentCapabilities(
+                loadSession: true,
+                prompt: AcpPromptCapabilities(embeddedContext: true),
+              ),
+              meta: {'steering': true},
+            ),
+          );
+      final manager = _HandoffManager(
+        sessions: [session],
+        resumeStarted: handoffStarted,
+        resumeGate: handoffGate,
+      );
+      final taken = fakeAcpKey(
+        providerId: kAcpAnyAgentProviderId,
+        bridgeId: 'bridge-2',
+        acpSessionId: 'copilot~session-1',
+      );
+      manager.resumeResults.add(AcpSessionLaunchStarted(taken));
+      addTearDown(manager.dispose);
+
+      final opened = <AcpSessionKey>[];
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          routeKey: key,
+          embedded: true,
+          onSessionChanged: opened.add,
+          attachmentActionsBuilder: (_, _) => AcpComposerAttachmentActions(
+            pickFiles: (_) async => [
+              AcpAttachmentCandidate.localFile(
+                name: 'note.txt',
+                mimeType: 'text/plain',
+                sizeBytes: 5,
+                openRead: () async* {
+                  if (!uploadStarted.isCompleted) uploadStarted.complete();
+                  await uploadGate.future;
+                  yield const <int>[104, 101, 108, 108, 111];
+                },
+              ),
+            ],
+          ),
+          overrides: _handoffOverrides(manager, _handoffAgents),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(findTooltip('Add to prompt'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Choose file'));
+      await tester.pumpAndSettle();
+      final field = find.descendant(
+        of: find.byType(AcpComposer),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(field, 'keep for handoff');
+      await tester.pump();
+
+      await tester.longPress(findTooltip('Queue message'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
+      await tester.pump();
+      await uploadStarted.future;
+
+      // Active turn ends while the attachment is still being prepared, allowing
+      // the user to start an agent handoff.
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [session.copyWith(promptStatus: AcpPromptStatus.idle)],
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(findTooltip('Change model'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Codex'));
+      await tester.pump();
+      await handoffStarted.future;
+
+      // Upload settles after handoff began but before the replacement opens.
+      uploadGate.complete();
+      await tester.pump();
+      await tester.pump();
+
+      final composer = tester
+          .widget<AcpComposer>(find.byType(AcpComposer))
+          .controller;
+      expect(manager.sentPrompts, isEmpty);
+      expect(composer.text, 'keep for handoff');
+      expect(composer.attachments, hasLength(1));
+      expect(composer.error, isNull);
+
+      handoffGate.complete();
+      await tester.pumpAndSettle();
+
+      expect(manager.sentPrompts, isEmpty);
+      expect(opened, [taken]);
+      expect(manager.stopped, [key.value]);
+    },
+  );
 
   testWidgets('queued messages can be edited in-place and cancelled from the '
       'chat screen', (tester) async {
