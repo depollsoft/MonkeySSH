@@ -1,9 +1,14 @@
 // ignore_for_file: public_member_api_docs
 
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/domain/models/terminal_theme.dart' show contrastRatio;
+import 'package:monkeyssh/domain/models/terminal_themes.dart';
+import 'package:monkeyssh/presentation/widgets/acp_floating_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_slash_command_picker.dart';
 
 const _commands = [
@@ -62,6 +67,85 @@ void registerAcpSlashCommandPickerTests() {
       await gesture.moveTo(tester.getCenter(find.text('Run tests')));
       await tester.pump();
       expect(highlighted, 1);
+    });
+
+    testWidgets("keeps the highlighted row's text at WCAG AA in every theme", (
+      tester,
+    ) async {
+      FluttyTheme.debugUseSystemFonts = true;
+      addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+      final themes = [
+        ('default dark', FluttyTheme.dark),
+        ('default light', FluttyTheme.light),
+        for (final terminalTheme in TerminalThemes.all)
+          (
+            terminalTheme.name,
+            FluttyTheme.fromTerminalTheme(
+              terminalTheme,
+              brightness: terminalTheme.isDark
+                  ? Brightness.dark
+                  : Brightness.light,
+            ),
+          ),
+      ];
+      for (final (name, theme) in themes) {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: theme,
+            home: Scaffold(
+              body: AcpSlashCommandPicker(
+                commands: _commands,
+                highlightedIndex: 1,
+                onSelected: (_) {},
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // The highlight is painted over the picker's fill.
+        final surface = tester.widget<DecoratedBox>(
+          find
+              .descendant(
+                of: find.byType(AcpFloatingSurface),
+                matching: find.byType(DecoratedBox),
+              )
+              .first,
+        );
+        final row = find.ancestor(
+          of: find.text('Run tests'),
+          matching: find.byType(Container),
+        );
+        final fill = Color.alphaBlend(
+          tester.widget<Container>(row.first).color!,
+          (surface.decoration as BoxDecoration).color!,
+        );
+
+        final inks = <String, Color>{
+          'description': tester
+              .renderObject<RenderParagraph>(find.text('Run tests'))
+              .text
+              .style!
+              .color!,
+        };
+        tester
+            .renderObject<RenderParagraph>(find.textContaining('<pattern>'))
+            .text
+            .visitChildren((span) {
+              if (span is TextSpan && span.text != null) {
+                inks[span.text!.trim()] = span.style!.color!;
+              }
+              return true;
+            });
+        expect(inks.keys, containsAll(['/test', '<pattern>']));
+        for (final MapEntry(key: what, value: ink) in inks.entries) {
+          expect(
+            contrastRatio(Color.alphaBlend(ink, fill), fill),
+            greaterThanOrEqualTo(4.5),
+            reason: '$what in $name',
+          );
+        }
+      }
     });
 
     testWidgets(

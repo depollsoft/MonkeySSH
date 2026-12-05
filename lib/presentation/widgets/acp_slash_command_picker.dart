@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_updates.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import 'acp_chat_typography.dart';
 import 'acp_floating_surface.dart';
 
@@ -192,6 +193,21 @@ class _SlashCommandRow extends StatelessWidget {
     final scheme = theme.colorScheme;
     final mono = AcpChatTypography.monoStyleOf(context);
     final hint = command.input?.hint;
+    // The highlight lightens the fill that muted text is tuned for, so the
+    // highlighted row's text is checked against it. Weakening the highlight
+    // instead would hide it in themes whose muted text has no room to spare.
+    final highlight = scheme.primary.withValues(alpha: 0.14);
+    Color ink(Color color) => highlighted
+        ? legibleColor(
+            color,
+            background: Color.alphaBlend(
+              highlight,
+              resolveAcpFloatingSurfaceColor(scheme),
+            ),
+          )
+        : color;
+    final nameInk = ink(scheme.onSurface);
+    final mutedInk = ink(scheme.onSurfaceVariant);
     return Semantics(
       button: true,
       selected: highlighted,
@@ -206,7 +222,7 @@ class _SlashCommandRow extends StatelessWidget {
         },
         child: Container(
           constraints: const BoxConstraints(minHeight: 44),
-          color: highlighted ? scheme.primary.withValues(alpha: 0.14) : null,
+          color: highlighted ? highlight : null,
           padding: const EdgeInsets.symmetric(
             horizontal: FluttyTheme.spacingMd,
             vertical: FluttyTheme.spacingSm,
@@ -227,7 +243,7 @@ class _SlashCommandRow extends StatelessWidget {
                             style: mono.copyWith(
                               fontSize: 13.5,
                               fontWeight: FontWeight.w600,
-                              color: scheme.onSurface,
+                              color: nameInk,
                             ),
                           ),
                           if (hint != null && hint.isNotEmpty)
@@ -235,7 +251,7 @@ class _SlashCommandRow extends StatelessWidget {
                               text: ' $hint',
                               style: mono.copyWith(
                                 fontSize: 12,
-                                color: scheme.onSurfaceVariant,
+                                color: mutedInk,
                               ),
                             ),
                         ],
@@ -251,7 +267,7 @@ class _SlashCommandRow extends StatelessWidget {
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.bodySmall?.copyWith(
-                            color: scheme.onSurfaceVariant,
+                            color: mutedInk,
                           ),
                         ),
                       ),
