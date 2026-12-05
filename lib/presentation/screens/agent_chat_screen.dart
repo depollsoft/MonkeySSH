@@ -223,6 +223,7 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.initialScrollState,
     this.onScrollChanged,
     this.chatActions,
+    this.hostsActivityInBottomBar = false,
     super.key,
   });
 
@@ -294,6 +295,10 @@ class AgentChatScreen extends ConsumerStatefulWidget {
   /// Lets an embedding shell open transcript search and export, which this
   /// view otherwise offers from its own app bar.
   final AcpChatActionsController? chatActions;
+
+  /// Whether the containing bottom mux handle bar renders the compact
+  /// ongoing-activity chip so this view omits its stacked activity card.
+  final bool hostsActivityInBottomBar;
 
   @override
   ConsumerState<AgentChatScreen> createState() => _AgentChatScreenState();
@@ -379,6 +384,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   Map<String, List<AcpForkPoint>> _forkPoints = const {};
   int? _lastVisibleEntryIndex;
   String? _lastVisibleRowId;
+  bool _stickyPromptVisible = false;
+  AcpUnreadDividerPosition? _unreadDividerPosition;
+  AcpChatActivityChip? _pendingHostedActivityChip;
+  bool _hostedActivityChipSyncScheduled = false;
+  bool _ongoingActivitySheetOpen = false;
 
   @override
   void initState() {
@@ -561,6 +571,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       ..remove(_key, _isOnScreen)
       ..add(next, _isOnScreen);
     _key = next;
+    _stickyPromptVisible = false;
+    _unreadDividerPosition = null;
     _composer.rebindSession(next, session: session);
   }
 
@@ -2128,6 +2140,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     required Widget Function(Widget child) contentWrapper,
   }) {
     if (session == null) {
+      if (widget.chatActions != null) {
+        _scheduleHostedActivityChipSync(null);
+      }
       // A find bar left open when the session went away would reappear, and
       // take the keyboard, when it comes back.
       if (_search.isOpen) {
@@ -2322,21 +2337,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                               ),
                             ),
                           ),
-                          // Search steers the scroll position while it is open,
-                          // and a short chat has no room for both bars; the
-                          // digest comes back when search closes.
-                          if (unread != null &&
-                              !_unread.digestDismissed &&
-                              !_search.isOpen)
-                            Padding(
-                              padding: EdgeInsets.symmetric(horizontal: gutter),
-                              child: AcpUnreadDigestBar(
-                                state: unread,
-                                onJump: () => setState(_unread.jumpToDivider),
-                                onDismiss: () =>
-                                    setState(_unread.dismissDigest),
-                              ),
-                            ),
                           // Mounted even when empty (it then has no
                           // height): the elicitation surface must outlive its
                           // last request to report how that request ended.
@@ -2430,14 +2430,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                           ),
                           if (!_search.isOpen &&
                               composerVisible &&
-                              constraints.maxHeight >= 220 &&
-                              !hasVisiblePendingCard)
+                              !hasVisiblePendingCard &&
+                              (widget.hostsActivityInBottomBar ||
+                                  constraints.maxHeight >= 220))
                             _buildOngoingActivity(
                               session,
                               entries,
                               constraints.maxHeight * .24,
                               gutter: gutter,
-                            ),
+                            )
+                          else if (widget.chatActions != null)
+                            _clearHostedActivityChip(),
                           if (hasTerminalDisconnect &&
                               composerVisible &&
                               constraints.maxHeight >= 260)
@@ -2798,11 +2801,40 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                           unread.earlierHistoryUnavailable,
                     ),
               unreadJumpSerial: _unread.jumpSerial,
+              onUnreadDividerPositionChanged:
+                  _handleUnreadDividerPositionChanged,
+              onStickyPromptVisibilityChanged:
+                  _handleStickyPromptVisibilityChanged,
               entryActions: AcpEntryActions(
                 forkPoints: _forkPointsOf(session),
                 onCopy: _copyToClipboard,
                 onFork: _handleForkAtPoint,
               ),
+            ),
+          ),
+        ),
+      // Floating unread pill at the top of the transcript (below the sticky
+      // prompt when shown). Automatically hidden while the unread divider is
+      // already visible on screen or scrolled below the viewport.
+      if (unread != null &&
+          !_unread.digestDismissed &&
+          !_search.isOpen &&
+          (unread.dividerEntryIndex == null ||
+              _unreadDividerPosition == AcpUnreadDividerPosition.aboveViewport))
+        AnimatedPositioned(
+          duration: MediaQuery.maybeDisableAnimationsOf(context) ?? false
+              ? Duration.zero
+              : const Duration(milliseconds: 160),
+          curve: Curves.easeOutCubic,
+          top: _stickyPromptVisible ? kAcpThreadStickyPromptHeight + 4 : 4,
+          left: gutter + kAcpMessageThreadPadding.left,
+          right: gutter + kAcpMessageThreadPadding.right,
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: AcpUnreadDigestBar(
+              state: unread,
+              onJump: () => setState(_unread.jumpToDivider),
+              onDismiss: () => setState(_unread.dismissDigest),
             ),
           ),
         ),
@@ -2946,6 +2978,175 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     );
   }
 
+  void _handleStickyPromptVisibilityChanged(bool visible) {
+    if (_stickyPromptVisible == visible || !mounted) return;
+    setState(() => _stickyPromptVisible = visible);
+  }
+
+  void _handleUnreadDividerPositionChanged(AcpUnreadDividerPosition? position) {
+    if (_unreadDividerPosition == position || !mounted) return;
+    setState(() => _unreadDividerPosition = position);
+  }
+
+  Widget _clearHostedActivityChip() {
+    _scheduleHostedActivityChipSync(null);
+    return const SizedBox.shrink();
+  }
+
+  void _scheduleHostedActivityChipSync(AcpChatActivityChip? chip) {
+    _pendingHostedActivityChip = chip;
+    if (_hostedActivityChipSyncScheduled) return;
+    _hostedActivityChipSyncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _hostedActivityChipSyncScheduled = false;
+      if (!mounted) return;
+      widget.chatActions?.updateActivityChip(this, _pendingHostedActivityChip);
+    });
+  }
+
+  void _handleHostedActivityChipTap() => unawaited(_openOngoingActivitySheet());
+
+  Future<void> _openOngoingActivitySheet() async {
+    if (!mounted || _ongoingActivitySheetOpen) return;
+    _ongoingActivitySheetOpen = true;
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        showDragHandle: true,
+        isScrollControlled: true,
+        builder: (sheetContext) => SafeArea(
+          top: false,
+          child: Consumer(
+            builder: (context, ref, _) {
+              final manager = ref.watch(acpSessionManagerProvider);
+              final session = _sessionIn(manager.state);
+              if (session == null) return const SizedBox.shrink();
+              final entries =
+                  identical(session, _lastSession) && _lastEntries != null
+                  ? _lastEntries!
+                  : _mergeEntriesWithInlineTerminals(
+                      _timelineMapperCache.map(session),
+                      _inlineTerminals.sessionsFor(_key),
+                    );
+              Widget buildContent() {
+                final agents = acpSessionSubagents(session, entries);
+                final items = acpOngoingActivity(
+                  session,
+                  entries,
+                  manager.runningTerminals(session.key),
+                );
+                final summary = resolveAcpOngoingActivitySummary(
+                  items: items,
+                  agents: agents,
+                );
+                final theme = Theme.of(context);
+                final colors = theme.colorScheme;
+                if (summary == null) {
+                  return Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.check_circle_outline,
+                          size: 18,
+                          color: colors.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 10),
+                        Text(
+                          'No ongoing activity',
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: colors.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                }
+                final maxHeight = MediaQuery.sizeOf(context).height * 0.55;
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: FluttyTheme.spacingSm),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(
+                          AcpCardMetrics.inset + 6,
+                          0,
+                          AcpCardMetrics.inset + 6,
+                          FluttyTheme.spacingSm,
+                        ),
+                        child: Row(
+                          children: [
+                            AcpCardLeading(
+                              child: Icon(
+                                summary.icon,
+                                size: AcpCardMetrics.leadingExtent,
+                                color: summary.needsInput
+                                    ? colors.error
+                                    : colors.primary,
+                              ),
+                            ),
+                            const SizedBox(width: AcpCardMetrics.leadingGap),
+                            Expanded(
+                              child: Text(
+                                summary.label,
+                                style: theme.textTheme.titleSmall?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const Divider(height: 1),
+                      AcpSubagentActions(
+                        onStop: _stopSubagent,
+                        onOpen: (child) {
+                          Navigator.of(sheetContext).pop();
+                          _openLinkedSession(child);
+                        },
+                        child: AcpOngoingActivityList(
+                          items: items,
+                          agents: agents,
+                          maxHeight: maxHeight,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 4,
+                          ),
+                          surfaceColor: colors.surfaceContainerLow,
+                          onStop: _stopSubagent,
+                          onOpenAgent: (agent) {
+                            Navigator.of(sheetContext).pop();
+                            _openSubagent(agent);
+                          },
+                          onSelect: (target) {
+                            Navigator.of(sheetContext).pop();
+                            _selectActivity(target);
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }
+
+              final changes = manager.terminalActivity(session.key);
+              return changes == null
+                  ? buildContent()
+                  : ListenableBuilder(
+                      listenable: changes,
+                      builder: (_, _) => buildContent(),
+                    );
+            },
+          ),
+        ),
+      );
+    } finally {
+      _ongoingActivitySheetOpen = false;
+    }
+  }
+
   Widget _buildOngoingActivity(
     AcpSessionState session,
     List<ui.AcpTimelineEntry> entries,
@@ -2953,6 +3154,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     required double gutter,
   }) {
     final manager = ref.read(acpSessionManagerProvider);
+    final hostedInBottomBar =
+        widget.hostsActivityInBottomBar && widget.chatActions != null;
     Widget buildBar() {
       final agents = acpSessionSubagents(session, entries);
       final items = acpOngoingActivity(
@@ -2960,6 +3163,26 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         entries,
         manager.runningTerminals(session.key),
       );
+      if (hostedInBottomBar) {
+        final summary = resolveAcpOngoingActivitySummary(
+          items: items,
+          agents: agents,
+        );
+        _scheduleHostedActivityChipSync(
+          summary == null
+              ? null
+              : AcpChatActivityChip(
+                  label: summary.label,
+                  icon: summary.icon,
+                  needsInput: summary.needsInput,
+                  onTap: _handleHostedActivityChipTap,
+                ),
+        );
+        return const SizedBox.shrink();
+      }
+      if (widget.chatActions != null) {
+        _scheduleHostedActivityChipSync(null);
+      }
       if (items.isEmpty && agents.isEmpty) return const SizedBox.shrink();
       return Padding(
         // The transcript cards' edges, which the composer below shares, plus

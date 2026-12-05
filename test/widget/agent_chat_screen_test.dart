@@ -42,6 +42,7 @@ import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.da
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/presentation/controllers/acp_chat_actions_controller.dart';
 import 'package:monkeyssh/presentation/controllers/acp_open_chats.dart';
 import 'package:monkeyssh/presentation/controllers/acp_unread_tracker.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
@@ -109,6 +110,8 @@ Widget _wrap(
   ValueChanged<AcpSessionKey>? onSessionChanged,
   void Function(AcpSessionKey from, AcpSessionKey to)? onSessionRekeyed,
   VoidCallback? onExitEmbedded,
+  AcpChatActionsController? chatActions,
+  bool hostsActivityInBottomBar = false,
   SftpClient? sftpClient,
   AcpChatAttachmentActionsBuilder? attachmentActionsBuilder,
   EdgeInsets mediaPadding = EdgeInsets.zero,
@@ -152,6 +155,8 @@ Widget _wrap(
     onSessionChanged: onSessionChanged,
     onSessionRekeyed: onSessionRekeyed,
     onExitEmbedded: onExitEmbedded,
+    chatActions: chatActions,
+    hostsActivityInBottomBar: hostsActivityInBottomBar,
   );
   // An embedded chat leaves the keyboard to the terminal screen, whose
   // Scaffold shrinks the chat above it.
@@ -2450,8 +2455,8 @@ void main() {
     });
 
     testWidgets(
-      'stacked dock cards share edges, 6 pt gaps, and concentric composer '
-      'capsule controls',
+      'floating unread pill, inline activity bar, and concentric composer '
+      'capsule align cleanly',
       (tester) async {
         addTearDown(() => tester.binding.setSurfaceSize(null));
         await tester.binding.setSurfaceSize(const Size(427, 800));
@@ -2491,12 +2496,15 @@ void main() {
             ],
           ),
         );
-        await tester.pumpAndSettle();
+        for (var i = 0; i < 4; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
 
-        // Unmount to persist the last-seen anchor, then return with unread
-        // activity and a pending tool so both dock bars stack above composer.
+        // Unmount to persist the last-seen anchor, then return with enough
+        // unread content to push the divider above the viewport plus a live
+        // tool so both the top pill and inline activity bar are shown.
         await tester.pumpWidget(const SizedBox.shrink());
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 50));
 
         final secondManager = FakeAcpSessionManager(
           sessions: [
@@ -2507,11 +2515,16 @@ void main() {
                 source: source,
                 entries: [
                   ...seen,
-                  AcpMessageEntry(
-                    role: AcpMessageRole.agent,
-                    order: 3,
-                    content: const [AcpTextContent('New reply while away.')],
-                  ),
+                  for (var i = 3; i < 20; i++)
+                    AcpMessageEntry(
+                      role: AcpMessageRole.agent,
+                      order: i,
+                      content: [
+                        AcpTextContent(
+                          'New reply $i while away.\n\nExtra detail paragraph.',
+                        ),
+                      ],
+                    ),
                 ],
               ),
             ).copyWith(
@@ -2537,21 +2550,29 @@ void main() {
             ],
           ),
         );
-        await tester.pumpAndSettle();
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
 
+        final thread = tester.getRect(find.byType(AcpMessageThread));
         final unread = tester.getRect(
-          find.byKey(const ValueKey('acp-unread-digest')),
+          find.byKey(const ValueKey('acp-unread-digest-surface')),
         );
         final activity = tester.getRect(find.byType(AcpOngoingActivityBar));
         final comp = composer(tester);
 
-        expect(unread.left, closeTo(12, 0.01));
-        expect(unread.right, closeTo(415, 0.01));
-        expect(activity.left, closeTo(unread.left, 0.01));
-        expect(activity.right, closeTo(unread.right, 0.01));
-        expect(comp.left, closeTo(unread.left, 0.01));
-        expect(comp.right, closeTo(unread.right, 0.01));
-        expect(activity.top - unread.bottom, closeTo(6, 0.01));
+        // Unread digest floats centered near the top of the transcript, clear
+        // of the bottom dock.
+        expect(unread.top, greaterThanOrEqualTo(thread.top));
+        expect(unread.bottom, lessThan(thread.top + 120));
+        expect(unread.center.dx, closeTo(427 / 2, 1.0));
+        expect(unread.left, greaterThanOrEqualTo(12));
+        expect(unread.right, lessThanOrEqualTo(415));
+
+        expect(activity.left, closeTo(12, 0.01));
+        expect(activity.right, closeTo(415, 0.01));
+        expect(comp.left, closeTo(activity.left, 0.01));
+        expect(comp.right, closeTo(activity.right, 0.01));
         expect(comp.top - activity.bottom, closeTo(6, 0.01));
 
         final addCircle = tester.getRect(
@@ -2575,6 +2596,87 @@ void main() {
           comp.bottom - primaryCircle.bottom,
           closeTo(verticalInset, 0.01),
         );
+      },
+    );
+
+    testWidgets(
+      'hosts ongoing activity in the bottom bar chip and opens a live sheet '
+      'on tap',
+      (tester) async {
+        final key = fakeAcpKey();
+        final actions = AcpChatActionsController();
+        addTearDown(actions.dispose);
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              key: key,
+              promptStatus: AcpPromptStatus.streaming,
+            ).copyWith(
+              liveTools: {
+                'run-1': AcpLiveTool(
+                  sessionId: key.acpSessionId,
+                  status: 'pending',
+                  title: 'Run tests',
+                ),
+              },
+            ),
+          ],
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(
+          Column(
+            children: [
+              Expanded(
+                child: _wrap(
+                  manager,
+                  size: const Size(427, 800),
+                  embedded: true,
+                  connectOnMount: false,
+                  chatActions: actions,
+                  hostsActivityInBottomBar: true,
+                ),
+              ),
+              Directionality(
+                textDirection: TextDirection.ltr,
+                child: ValueListenableBuilder<AcpChatActivityChip?>(
+                  valueListenable: actions.activityChip,
+                  builder: (_, chip, _) => Text(chip?.label ?? 'no-chip'),
+                ),
+              ),
+            ],
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(find.byType(AcpOngoingActivityBar), findsNothing);
+        final chip = actions.activityChip.value;
+        expect(chip, isNotNull);
+        expect(chip!.label, '1 queued');
+
+        chip.onTap();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.byType(AcpOngoingActivityList), findsOneWidget);
+        expect(find.text('Run tests'), findsOneWidget);
+
+        // Close sheet, then unmount chat while the listener stays mounted to
+        // verify detach clears the chip without triggering locked-tree errors.
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pumpWidget(
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: ValueListenableBuilder<AcpChatActivityChip?>(
+              valueListenable: actions.activityChip,
+              builder: (_, value, _) => Text(value?.label ?? 'no-chip'),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(actions.activityChip.value, isNull);
+        expect(find.text('no-chip'), findsOneWidget);
       },
     );
 

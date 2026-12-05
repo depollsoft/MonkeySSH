@@ -17,6 +17,7 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
+import 'package:monkeyssh/domain/models/agent_usage_rings.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
@@ -35,6 +36,8 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/terminal_notification.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
+import 'package:monkeyssh/presentation/controllers/acp_chat_actions_controller.dart';
+import 'package:monkeyssh/presentation/providers/agent_usage_rings_provider.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 import 'package:monkeyssh/presentation/shortcuts/app_shortcuts.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart'
@@ -44,6 +47,7 @@ import 'package:monkeyssh/presentation/widgets/acp_native_badge.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart'
     show AcpCardMetrics;
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
+import 'package:monkeyssh/presentation/widgets/agent_usage_rings.dart';
 import 'package:monkeyssh/presentation/widgets/mux_window_status_badge.dart';
 import 'package:monkeyssh/presentation/widgets/premium_badge.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
@@ -1497,13 +1501,20 @@ void registerTmuxWindowNavigatorTests() {
         Future<void> pumpBar(
           WidgetTester tester, {
           HostNotificationPrefs prefs = const HostNotificationPrefs(),
+          AcpSessionKey? activeNativeAcpSessionKey,
+          AcpChatActionsController? nativeChatActions,
+          FakeAcpSessionManager? acpManager,
+          RemoteMuxBackend activeMuxBackend = RemoteMuxBackend.tmux,
+          List<TmuxWindow>? initialWindows,
+          AgentUsageRings? usageRings,
+          bool initiallyExpanded = true,
         }) async {
           addTearDown(windowNotificationSlots.clear);
           notifications = _RecordingNotifications();
           events = StreamController<TmuxWindowChangeEvent>();
           addTearDown(events.close);
           when(() => tmuxService.listWindows(session, 'main'))
-              .thenAnswer((_) async => [shell]);
+              .thenAnswer((_) async => initialWindows ?? [shell]);
           when(() => tmuxService.watchWindowChanges(session, 'main'))
               .thenAnswer((_) => events.stream);
           when(() => tmuxService.prefetchInstalledAgentTools(session))
@@ -1511,6 +1522,12 @@ void registerTmuxWindowNavigatorTests() {
           await tester.pumpWidget(
             ProviderScope(
               overrides: [
+                if (acpManager != null)
+                  acpSessionManagerProvider.overrideWithValue(acpManager),
+                if (usageRings != null)
+                  agentUsageRingsProvider.overrideWith(
+                    (ref, request) => Stream.value(usageRings),
+                  ),
                 tmuxServiceProvider.overrideWithValue(tmuxService),
                 agentLaunchPresetServiceProvider.overrideWithValue(
                   presetService,
@@ -1530,6 +1547,10 @@ void registerTmuxWindowNavigatorTests() {
                           ref: ref,
                           session: session,
                           remoteMultiplexerService: tmuxService,
+                          activeMuxBackend: activeMuxBackend,
+                          activeNativeAcpSessionKey: activeNativeAcpSessionKey,
+                          nativeChatActions: nativeChatActions,
+                          initiallyExpanded: initiallyExpanded,
                         ),
                   ),
                 ),
@@ -1617,6 +1638,185 @@ void registerTmuxWindowNavigatorTests() {
                 kAcpMessageThreadPadding.right + AcpCardMetrics.inset,
               ),
             );
+          },
+        );
+
+        testWidgets(
+          'collapsed handle bar keeps inset alignment and label clearance '
+          'when usage rings are visible',
+          (tester) async {
+            const rings = AgentUsageRings(shortTerm: 74, weekly: 58);
+
+            // Terminal agent window with 28 pt usage ring.
+            await pumpBar(
+              tester,
+              activeMuxBackend: RemoteMuxBackend.monkeyMux,
+              initialWindows: const [
+                TmuxWindow(
+                  index: 0,
+                  id: '@0',
+                  name: 'claude',
+                  isActive: true,
+                  flags: '*',
+                  currentCommand: 'claude',
+                  agentTool: AgentLaunchTool.claudeCode,
+                ),
+              ],
+              usageRings: rings,
+              initiallyExpanded: false,
+            );
+            final handle = find.byKey(const ValueKey('tmux-handle-bar'));
+            final terminalBar = tester.getRect(handle);
+            final terminalRing = tester.getRect(
+              find.descendant(
+                of: handle,
+                matching: find.byType(SplitUsageRing),
+              ),
+            );
+            final terminalLabel = tester.getRect(
+              find.descendant(of: handle, matching: find.byType(Text)).first,
+            );
+            final terminalChevron = tester.getRect(
+              find.descendant(
+                of: handle,
+                matching: find.byIcon(Icons.expand_less),
+              ),
+            );
+            final terminalCardLeft =
+                terminalBar.left +
+                kAcpMessageThreadPadding.left +
+                AcpCardMetrics.inset;
+            expect(terminalRing.size, const Size.square(28));
+            expect(terminalRing.left, moreOrLessEquals(terminalCardLeft));
+            expect(
+              terminalLabel.left - terminalRing.right,
+              moreOrLessEquals(AcpCardMetrics.leadingGap),
+            );
+            expect(
+              terminalBar.right - terminalChevron.right,
+              moreOrLessEquals(
+                kAcpMessageThreadPadding.right + AcpCardMetrics.inset,
+              ),
+            );
+
+            // Unmount before switching ProviderScope overrides for the native
+            // ACP chat with a 32 pt usage ring.
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pumpAndSettle();
+
+            final nativeKey = fakeAcpKey(
+              hostId: session.hostId,
+              providerId: AcpBuiltinProviderIds.claudeAgent,
+            );
+            final acpManager = FakeAcpSessionManager(
+              sessions: [fakeAcpSession(key: nativeKey)],
+            );
+            addTearDown(acpManager.dispose);
+            await pumpBar(
+              tester,
+              activeMuxBackend: RemoteMuxBackend.monkeyMux,
+              activeNativeAcpSessionKey: nativeKey,
+              acpManager: acpManager,
+              usageRings: rings,
+              initiallyExpanded: false,
+            );
+            final nativeBar = tester.getRect(handle);
+            final nativeRing = tester.getRect(
+              find.descendant(
+                of: handle,
+                matching: find.byType(SplitUsageRing),
+              ),
+            );
+            final nativeLabel = tester.getRect(
+              find.descendant(of: handle, matching: find.byType(Text)).first,
+            );
+            final nativeChevron = tester.getRect(
+              find.descendant(
+                of: handle,
+                matching: find.byIcon(Icons.expand_less),
+              ),
+            );
+            final nativeCardLeft =
+                nativeBar.left +
+                kAcpMessageThreadPadding.left +
+                AcpCardMetrics.inset;
+            expect(nativeRing.size, const Size.square(32));
+            expect(nativeRing.left, moreOrLessEquals(nativeCardLeft));
+            expect(
+              nativeLabel.left - nativeRing.right,
+              moreOrLessEquals(AcpCardMetrics.leadingGap),
+            );
+            expect(
+              nativeBar.right - nativeChevron.right,
+              moreOrLessEquals(
+                kAcpMessageThreadPadding.right + AcpCardMetrics.inset,
+              ),
+            );
+          },
+        );
+
+        testWidgets(
+          'collapsed handle bar renders a compact native activity chip beside '
+          'the chevron',
+          (tester) async {
+            final nativeKey = fakeAcpKey(hostId: session.hostId);
+            final acpManager = FakeAcpSessionManager(
+              sessions: [fakeAcpSession(key: nativeKey)],
+            );
+            addTearDown(acpManager.dispose);
+            final actions = AcpChatActionsController();
+            final owner = Object();
+            var chipTaps = 0;
+            addTearDown(actions.dispose);
+            actions
+              ..attach(
+                owner,
+                openSearch: () {},
+                exportTranscript: () {},
+                resumeSession: () {},
+              )
+              ..updateActivityChip(
+                owner,
+                AcpChatActivityChip(
+                  label: '1 queued',
+                  icon: Icons.schedule_rounded,
+                  needsInput: false,
+                  onTap: () => chipTaps += 1,
+                ),
+              );
+
+            await pumpBar(
+              tester,
+              activeNativeAcpSessionKey: nativeKey,
+              nativeChatActions: actions,
+              acpManager: acpManager,
+              initiallyExpanded: false,
+            );
+
+            final handle = find.byKey(const ValueKey('tmux-handle-bar'));
+            final chip = find.byKey(
+              const ValueKey('tmux-handle-activity-chip'),
+            );
+            expect(chip, findsOneWidget);
+            expect(find.text('1 queued'), findsOneWidget);
+
+            final chipRect = tester.getRect(chip);
+            final chevronRect = tester.getRect(
+              find.descendant(
+                of: handle,
+                matching: find.byIcon(Icons.expand_less),
+              ),
+            );
+            // Chip hugs its label right beside the chevron without stretching.
+            expect(chevronRect.left - chipRect.right, closeTo(8, 2));
+
+            await tester.tap(chip);
+            await tester.pumpAndSettle();
+            expect(chipTaps, 1);
+
+            actions.updateActivityChip(owner, null);
+            await tester.pumpAndSettle();
+            expect(chip, findsNothing);
           },
         );
 

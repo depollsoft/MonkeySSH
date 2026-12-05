@@ -250,8 +250,8 @@ void main() {
   });
 
   testWidgets(
-    'unread digest bar shares card edges, border, and icon columns in wide '
-    'and narrow layouts',
+    'floating unread digest pill keeps capsule shape and 48 pt targets in '
+    'wide and narrow layouts',
     (tester) async {
       const state = AcpUnreadState(
         dividerEntryIndex: 1,
@@ -265,50 +265,42 @@ void main() {
       for (final width in const [427.0, 390.0]) {
         await tester.pumpWidget(
           _wrap(
-            AcpUnreadDigestBar(state: state, onJump: () {}, onDismiss: () {}),
+            Center(
+              child: AcpUnreadDigestBar(
+                state: state,
+                onJump: () {},
+                onDismiss: () {},
+              ),
+            ),
             width: width,
           ),
         );
         await tester.pump();
 
-        final surface = find.byKey(const ValueKey('acp-unread-digest'));
+        final pill = find.byKey(const ValueKey('acp-unread-digest'));
+        final surface = find.byKey(const ValueKey('acp-unread-digest-surface'));
         final card = tester.getRect(surface);
-        expect(card.left, moreOrLessEquals(kAcpMessageThreadPadding.left));
-        expect(
-          width - card.right,
-          moreOrLessEquals(kAcpMessageThreadPadding.right),
-        );
+        expect(card.left, greaterThanOrEqualTo(0));
+        expect(card.right, lessThanOrEqualTo(width));
 
         final shape =
             tester.widget<Material>(surface).shape! as RoundedRectangleBorder;
-        expect(shape.borderRadius, BorderRadius.circular(FluttyTheme.radiusMd));
+        expect(shape.borderRadius, BorderRadius.circular(20));
         expect(shape.side.width, greaterThan(0));
 
-        final leading = _iconRect(
-          tester,
-          surface,
-          Icons.mark_chat_unread_outlined,
-        );
+        final leading = _iconRect(tester, pill, Icons.keyboard_double_arrow_up);
         final text = tester.getRect(
           find.byKey(const ValueKey('acp-unread-digest-text')),
         );
-        final dismiss = _iconRect(tester, surface, Icons.close);
+        final dismiss = _iconRect(tester, pill, Icons.close);
 
+        expect(leading.right, lessThan(text.left));
+        expect(text.right, lessThan(dismiss.left));
         expect(
-          leading.center.dx - card.left,
-          moreOrLessEquals(
-            AcpCardMetrics.inset + AcpCardMetrics.leadingExtent / 2,
-          ),
+          tester.getSize(find.byKey(const ValueKey('acp-unread-jump'))).height,
+          greaterThanOrEqualTo(48),
         );
-        expect(
-          text.left - card.left,
-          moreOrLessEquals(AcpCardMetrics.inset + AcpCardMetrics.textIndent),
-        );
-        expect(dismiss.size, const Size.square(AcpCardMetrics.disclosureSize));
-        expect(
-          card.right - dismiss.right,
-          moreOrLessEquals(AcpCardMetrics.inset),
-        );
+        expect(tester.getSize(find.byIcon(Icons.close)), const Size.square(16));
       }
     },
   );

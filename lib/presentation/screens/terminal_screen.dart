@@ -8307,6 +8307,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                       terminalTheme,
                       isMobile,
                       connectionState,
+                      hostsActivityInBottomBar: showTmux,
                     ),
                     applyBottomSafeArea: targetBottomPadding <= 0,
                   ),
@@ -8670,6 +8671,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       onWindowLoadStalled: _recoverTmuxWindowPanel,
       onSessionEnded: _handleMuxSessionEnded,
       activeNativeAcpSessionKey: _activeNativeAcpSessionKey,
+      nativeChatActions: _nativeChatActions,
       scopeWorkingDirectory: resolveTmuxAiSessionScopeWorkingDirectory(
         liveTerminalWorkingDirectory: _liveWorkingDirectoryPath,
         tmuxWorkingDirectory: _tmuxWorkingDirectory,
@@ -10369,7 +10371,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
-  Widget _buildEmbeddedNativeAgentView(AcpSessionKey key) {
+  Widget _buildEmbeddedNativeAgentView(
+    AcpSessionKey key, {
+    required bool hostsActivityInBottomBar,
+  }) {
     final globalFontSize = ref.watch(fontSizeNotifierProvider);
     final fontSize = resolveTerminalFontSize(
       globalFontSize: globalFontSize,
@@ -10392,6 +10397,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           key.acpSessionId.isNotEmpty,
       composerFocusController: _nativeComposerFocusController,
       chatActions: _nativeChatActions,
+      hostsActivityInBottomBar: hostsActivityInBottomBar,
       preferredFontSize: fontSize,
       preferredFontFamily: fontFamily,
       preferredTerminalTheme: _currentTheme,
@@ -11659,6 +11665,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       ..removeListener(_handleTerminalKeyboardVisibilityChanged)
       ..dispose();
     _deviceDebugController?.removeListener(_handleDeviceDebugStateChanged);
+    _nativeChatActions.dispose();
     _toolbarController.dispose();
     super.dispose();
   }
@@ -13751,8 +13758,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Widget _buildTerminalView(
     TerminalThemeData terminalTheme,
     bool isMobile,
-    SshConnectionState connectionState,
-  ) {
+    SshConnectionState connectionState, {
+    bool hostsActivityInBottomBar = false,
+  }) {
     final theme = Theme.of(context);
     final connectionAttempt = ref.watch(
       connectionAttemptProvider(widget.hostId),
@@ -13832,7 +13840,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     final activeNativeAcpSessionKey = _activeNativeAcpSessionKey;
     if (activeNativeAcpSessionKey != null) {
-      return _buildEmbeddedNativeAgentView(activeNativeAcpSessionKey);
+      return _buildEmbeddedNativeAgentView(
+        activeNativeAcpSessionKey,
+        hostsActivityInBottomBar: hostsActivityInBottomBar,
+      );
     }
 
     // Use a session override when pinch-zoom has customized this connection.

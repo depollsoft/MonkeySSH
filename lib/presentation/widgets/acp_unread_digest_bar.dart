@@ -1,40 +1,35 @@
-/// One-line "since you left" digest above the native chat composer.
+/// Floating top "since you left" pill over the native chat transcript.
 library;
 
 import 'package:material_ui/material_ui.dart';
 
-import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_unread.dart';
-import 'acp_message_thread.dart' show kAcpMessageThreadPadding;
-import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 
-/// Below this width the Jump action shows only its icon, giving the digest
-/// about 70 pt more room on a phone.
-const double _narrowBarWidth = 400;
-
-/// Side of the square action buttons, the minimum touch target.
+/// Minimum touch target height/width for the pill's actions.
 const double _actionSize = 48;
 
-/// Start padding inside a 48 pt trailing icon button so its 18 pt icon lands
-/// at [AcpCardMetrics.inset] from the card edge, lining up with card chevrons.
-const double _trailingActionStartPadding =
-    _actionSize - AcpCardMetrics.disclosureSize - AcpCardMetrics.inset;
+/// Transparent vertical tap overhang above and below the visual capsule so a
+/// sleek ~40 pt floating pill still offers 48 pt vertical touch targets.
+const double _pillVerticalOverhang = 4;
 
-/// Leading padding, icon and gap before the digest text.
-const double _leadingWidth = AcpCardMetrics.inset + AcpCardMetrics.textIndent;
+/// Corner radius of the floating capsule (half of a 40 pt single-line pill,
+/// staying a clean rounded card if large text wraps to multiple lines).
+const double _pillRadius = 20;
 
 /// The space after a count, as in "2 replies".
 final RegExp _countGap = RegExp(r'(\d) ');
 
-/// Summarises what arrived since the user left a chat, with a jump to the
-/// unread divider. It sits above the composer, in thumb reach.
+/// Summarises what arrived since the user left a chat as a compact floating
+/// pill at the top of the transcript.
 ///
-/// The digest drops its breakdown of tool calls by kind before it would
-/// wrap past two lines, and moves its actions below the text when even the
-/// shorter line does not fit beside them, as at large text sizes.
+/// When a divider exists to jump to, tapping anywhere on the pill's body
+/// scrolls to it; the trailing close button dismisses the pill without
+/// removing the divider. The digest drops its breakdown of tool calls by kind
+/// to stay on one line when possible, and wraps gracefully at large text
+/// sizes so nothing is truncated.
 class AcpUnreadDigestBar extends StatelessWidget {
-  /// Creates a digest bar for [state].
+  /// Creates a floating unread digest pill for [state].
   const AcpUnreadDigestBar({
     required this.state,
     required this.onJump,
@@ -48,7 +43,7 @@ class AcpUnreadDigestBar extends StatelessWidget {
   /// Scrolls the transcript to the unread divider.
   final VoidCallback onJump;
 
-  /// Hides the bar for the rest of this visit.
+  /// Hides the pill for the rest of this visit.
   final VoidCallback onDismiss;
 
   /// The sentence shown, with or without the tool calls' breakdown by
@@ -63,8 +58,12 @@ class AcpUnreadDigestBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
     final known = state.digest != null;
-    final style = theme.textTheme.bodySmall?.copyWith(color: scheme.onSurface);
+    final style = theme.textTheme.bodySmall?.copyWith(
+      color: scheme.onSurface,
+      fontWeight: FontWeight.w500,
+    );
     final spoken = messageFor(state);
     // A count never wraps away from what it counts.
     String keepCounts(String text) =>
@@ -75,59 +74,41 @@ class AcpUnreadDigestBar extends StatelessWidget {
     // With the history before it gone, the divider is at the top of what is
     // loaded, so the action says where it goes.
     final toTop = state.earlierHistoryUnavailable;
-    final jumpLabel = toTop ? 'Top' : 'Jump';
     final jumpTooltip = toTop
         ? 'Jump to the oldest loaded message'
         : 'Jump to first unread';
-    // Not a single up arrow, which is the composer's Send just below.
+    // Not a single up arrow, which is the composer's Send at the bottom.
     final jumpIcon = toTop
         ? Icons.vertical_align_top
         : Icons.keyboard_double_arrow_up;
 
-    Widget message({required int preferredLines, required int maxLines}) =>
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final shown =
-                _fits(
-                  context,
-                  full,
-                  style,
-                  constraints.maxWidth,
-                  maxLines: preferredLines,
-                )
-                ? full
-                : short;
-            return Semantics(
-              label: spoken,
-              excludeSemantics: true,
-              child: Text(
-                shown,
-                key: const ValueKey('acp-unread-digest-text'),
-                maxLines: maxLines,
-                overflow: TextOverflow.ellipsis,
-                style: style,
-              ),
-            );
-          },
-        );
-
-    final surface = scheme.surfaceContainerLow;
-    final jumpColor = legibleColor(scheme.primary, background: surface);
-    final jumpTextStyle = (theme.textTheme.labelLarge ?? const TextStyle())
-        .copyWith(fontSize: 13, fontWeight: FontWeight.w600);
-    final icon = AcpCardLeading(
-      child: Icon(
-        known ? Icons.mark_chat_unread_outlined : Icons.history_toggle_off,
-        size: AcpCardMetrics.leadingExtent,
-        color: scheme.onSurfaceVariant,
-      ),
+    final baseSurface = isDark
+        ? scheme.surfaceContainerHighest
+        : scheme.surfaceContainerLowest;
+    final surface = Color.alphaBlend(
+      scheme.primary.withValues(alpha: isDark ? 0.08 : 0.05),
+      baseSurface,
     );
+    final borderColor = Color.alphaBlend(
+      scheme.primary.withValues(alpha: isDark ? 0.34 : 0.26),
+      scheme.outlineVariant,
+    );
+    final jumpColor = legibleColor(scheme.primary, background: surface);
+    final topLabelStyle = (theme.textTheme.labelMedium ?? const TextStyle())
+        .copyWith(color: jumpColor, fontWeight: FontWeight.w700);
+    final leadingIcon = Icon(
+      jumpable
+          ? jumpIcon
+          : (known
+                ? Icons.mark_chat_unread_outlined
+                : Icons.history_toggle_off),
+      size: 16,
+      color: jumpable ? jumpColor : scheme.onSurfaceVariant,
+    );
+
     final dismiss = IconButton(
       tooltip: 'Dismiss',
-      padding: const EdgeInsetsDirectional.only(
-        start: _trailingActionStartPadding,
-        end: AcpCardMetrics.inset,
-      ),
+      padding: const EdgeInsetsDirectional.only(end: 2),
       constraints: const BoxConstraints(
         minWidth: _actionSize,
         minHeight: _actionSize,
@@ -135,166 +116,161 @@ class AcpUnreadDigestBar extends StatelessWidget {
       style: IconButton.styleFrom(
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         minimumSize: const Size(_actionSize, _actionSize),
-        padding: const EdgeInsetsDirectional.only(
-          start: _trailingActionStartPadding,
-          end: AcpCardMetrics.inset,
+        padding: const EdgeInsetsDirectional.only(end: 2),
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadiusDirectional.horizontal(
+            end: Radius.circular(_pillRadius),
+          ),
         ),
       ),
-      icon: Icon(
-        Icons.close,
-        size: AcpCardMetrics.disclosureSize,
-        color: scheme.onSurfaceVariant,
-      ),
+      icon: Icon(Icons.close, size: 16, color: scheme.onSurfaceVariant),
       onPressed: onDismiss,
     );
-    final labelledJump = Tooltip(
-      message: jumpTooltip,
-      child: TextButton.icon(
-        key: const ValueKey('acp-unread-jump'),
-        style: TextButton.styleFrom(
-          minimumSize: const Size(_actionSize, _actionSize),
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          padding: const EdgeInsetsDirectional.only(start: 10, end: 4),
-          foregroundColor: jumpColor,
-          textStyle: jumpTextStyle,
-        ),
-        onPressed: onJump,
-        icon: Icon(jumpIcon, size: 15),
-        label: Text(jumpLabel),
-      ),
-    );
 
-    return Padding(
-      padding: EdgeInsets.fromLTRB(
-        kAcpMessageThreadPadding.left,
-        6,
-        kAcpMessageThreadPadding.right,
-        0,
-      ),
-      // A live region announces the bar when it appears. The counts below
-      // are separate nodes (explicitChildNodes), so the live region's label
-      // stays the same while they grow and streaming output is not
-      // re-announced.
-      child: Semantics(
-        container: true,
-        liveRegion: true,
-        explicitChildNodes: true,
-        label: known
-            ? 'Unread since you left'
-            : 'Earlier history not available',
-        child: Material(
-          key: const ValueKey('acp-unread-digest'),
-          color: surface,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-            side: BorderSide(color: scheme.outlineVariant),
+    Widget buildMessage(double maxTextWidth) {
+      final shown = _fits(context, full, style, maxTextWidth, maxLines: 1)
+          ? full
+          : _fits(context, short, style, maxTextWidth, maxLines: 1)
+          ? short
+          : _fits(context, full, style, maxTextWidth, maxLines: 2)
+          ? full
+          : short;
+      return Semantics(
+        label: spoken,
+        excludeSemantics: true,
+        child: Text(
+          shown,
+          key: const ValueKey('acp-unread-digest-text'),
+          maxLines: 6,
+          overflow: TextOverflow.ellipsis,
+          style: style,
+        ),
+      );
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final topBadgeWidth = jumpable && toTop
+            ? _topBadgeWidth(context, topLabelStyle)
+            : 0.0;
+        // Leading padding (14) + icon (16) + gap (6) + trailing gap (12)
+        // + optional "Top" label + 1 px divider + 48 px dismiss target.
+        const fixedChrome = 14 + 16 + 6 + 12 + 1 + _actionSize;
+        final availableTextWidth =
+            (constraints.maxWidth - fixedChrome - topBadgeWidth).clamp(
+              48.0,
+              double.infinity,
+            );
+
+        final bodyContent = ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: _actionSize),
+          child: Padding(
+            padding: const EdgeInsetsDirectional.fromSTEB(14, 10, 12, 10),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                leadingIcon,
+                const SizedBox(width: 6),
+                Flexible(child: buildMessage(availableTextWidth)),
+                if (jumpable && toTop) ...[
+                  const SizedBox(width: 8),
+                  Text('Top', style: topLabelStyle),
+                ],
+              ],
+            ),
           ),
-          clipBehavior: Clip.antiAlias,
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final narrow = constraints.maxWidth < _narrowBarWidth;
-              final jumpWidth = !jumpable
-                  ? 0.0
-                  : narrow
-                  ? _actionSize
-                  : _labelledJumpWidth(context, jumpLabel, jumpTextStyle);
-              final besideActions =
-                  constraints.maxWidth -
-                  _leadingWidth -
-                  _actionSize -
-                  jumpWidth;
-              final inline = _fits(
-                context,
-                short,
-                style,
-                besideActions,
-                maxLines: 3,
-              );
-              if (inline) {
-                return Padding(
-                  padding: const EdgeInsetsDirectional.only(
-                    start: AcpCardMetrics.inset,
+        );
+
+        final interactiveBody = jumpable
+            ? Tooltip(
+                message: jumpTooltip,
+                child: Semantics(
+                  button: true,
+                  child: InkWell(
+                    key: const ValueKey('acp-unread-jump'),
+                    customBorder: const RoundedRectangleBorder(
+                      borderRadius: BorderRadiusDirectional.horizontal(
+                        start: Radius.circular(_pillRadius),
+                      ),
+                    ),
+                    onTap: onJump,
+                    child: bodyContent,
                   ),
-                  child: Row(
-                    children: [
-                      icon,
-                      const SizedBox(width: AcpCardMetrics.leadingGap),
-                      Expanded(
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            vertical: FluttyTheme.spacingSm,
+                ),
+              )
+            : bodyContent;
+
+        // A live region announces the pill when it appears. The counts inside
+        // are separate nodes (explicitChildNodes), so the live region's label
+        // stays the same while they grow and streaming output is not
+        // re-announced.
+        return Semantics(
+          key: const ValueKey('acp-unread-digest'),
+          container: true,
+          liveRegion: true,
+          explicitChildNodes: true,
+          label: known
+              ? 'Unread since you left'
+              : 'Earlier history not available',
+          child: IntrinsicWidth(
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                Positioned.fill(
+                  top: _pillVerticalOverhang,
+                  bottom: _pillVerticalOverhang,
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(_pillRadius),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(
+                              alpha: isDark ? 0.36 : 0.10,
+                            ),
+                            blurRadius: isDark ? 14 : 12,
+                            offset: Offset(0, isDark ? 4 : 3),
                           ),
-                          child: message(preferredLines: 2, maxLines: 3),
+                          BoxShadow(
+                            color: Colors.black.withValues(
+                              alpha: isDark ? 0.20 : 0.05,
+                            ),
+                            blurRadius: 3,
+                            offset: const Offset(0, 1),
+                          ),
+                        ],
+                      ),
+                      child: Material(
+                        key: const ValueKey('acp-unread-digest-surface'),
+                        color: surface,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(_pillRadius),
+                          side: BorderSide(color: borderColor),
                         ),
                       ),
-                      if (jumpable)
-                        if (narrow)
-                          IconButton(
-                            key: const ValueKey('acp-unread-jump'),
-                            tooltip: jumpTooltip,
-                            padding: const EdgeInsetsDirectional.only(
-                              start: _trailingActionStartPadding,
-                              end: AcpCardMetrics.inset,
-                            ),
-                            constraints: const BoxConstraints(
-                              minWidth: _actionSize,
-                              minHeight: _actionSize,
-                            ),
-                            style: IconButton.styleFrom(
-                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                              minimumSize: const Size(_actionSize, _actionSize),
-                              padding: const EdgeInsetsDirectional.only(
-                                start: _trailingActionStartPadding,
-                                end: AcpCardMetrics.inset,
-                              ),
-                            ),
-                            icon: Icon(
-                              jumpIcon,
-                              size: AcpCardMetrics.disclosureSize,
-                              color: jumpColor,
-                            ),
-                            onPressed: onJump,
-                          )
-                        else
-                          labelledJump,
+                    ),
+                  ),
+                ),
+                Material(
+                  type: MaterialType.transparency,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(child: interactiveBody),
+                      Container(
+                        width: 1,
+                        height: 18,
+                        color: scheme.outlineVariant.withValues(alpha: 0.7),
+                      ),
                       dismiss,
                     ],
                   ),
-                );
-              }
-              // Too little room beside the actions: the text takes the full
-              // width and the actions sit on their own row below it.
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Padding(
-                    padding: const EdgeInsetsDirectional.fromSTEB(
-                      AcpCardMetrics.inset,
-                      10,
-                      AcpCardMetrics.inset,
-                      0,
-                    ),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        icon,
-                        const SizedBox(width: AcpCardMetrics.leadingGap),
-                        Expanded(
-                          child: message(preferredLines: 3, maxLines: 8),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [if (jumpable) labelledJump, dismiss],
-                  ),
-                ],
-              );
-            },
+                ),
+              ],
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 }
@@ -319,16 +295,15 @@ bool _fits(
   return fits;
 }
 
-/// About how wide the labelled Jump button is: its label, a 15 pt icon, the
-/// gap between them and the button's side padding at their unscaled sizes.
-double _labelledJumpWidth(BuildContext context, String label, TextStyle style) {
+/// Width of the inline "Top" cue when earlier history is unavailable.
+double _topBadgeWidth(BuildContext context, TextStyle style) {
   final painter = TextPainter(
-    text: TextSpan(text: label, style: style),
+    text: TextSpan(text: 'Top', style: style),
     textDirection: Directionality.of(context),
     textScaler: MediaQuery.textScalerOf(context),
     maxLines: 1,
   )..layout();
-  final width = painter.width + 15 + 8 + 14;
+  final width = painter.width + 8;
   painter.dispose();
-  return width < _actionSize ? _actionSize : width;
+  return width;
 }
