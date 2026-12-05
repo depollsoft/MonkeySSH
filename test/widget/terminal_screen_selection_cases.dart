@@ -1278,6 +1278,23 @@ void registerTerminalScreenSelectionTests() {
 
       test('preserves wrapped paths across lines without welding trailing slash commands', () {
         expect(
+          detectTerminalFilePaths('❯ /\nlib/main.dart').map((p) => p.path),
+          ['lib/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('│ ❯ / │\n│ lib/main.dart │')
+              .map((p) => p.path),
+          ['lib/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('│ ❯ /doit │\n│ /help │').map((p) => p.path),
+          isEmpty,
+        );
+        expect(
+          detectTerminalFilePaths('Open /\nvar/log/app.log').map((p) => p.path),
+          ['/var/log/app.log'],
+        );
+        expect(
           detectTerminalFilePaths('List /tmp/\n/compact').map((p) => p.path),
           ['/tmp/'],
         );
@@ -1290,6 +1307,16 @@ void registerTerminalScreenSelectionTests() {
           detectTerminalFilePaths('Read /var █\n│ /log/app.log')
               .map((p) => p.path),
           ['/var/log/app.log'],
+        );
+        expect(
+          detectTerminalFilePaths('/Users █\n│ /me/app/main.dart')
+              .map((p) => p.path),
+          ['/Users/me/app/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('Read /data █\n│ /MODEL12')
+              .map((p) => p.path),
+          ['/data/MODEL12'],
         );
         expect(
           detectTerminalFilePaths('Read /Us\ners/me/app/main.dart')
@@ -2498,7 +2525,10 @@ void registerTerminalScreenSelectionTests() {
           '~/Code/flutty [⇢main]',
           false,
         ),
+        ('❯ /', 'lib/main.dart', false),
+        ('│ ❯ / │', '│ lib/main.dart │', false),
         ('❯ /doit', '/help', false),
+        ('│ ❯ /doit │', '│ /help │', false),
         ('❯ /doit', 'lib/main.dart', false),
         ('❯ /doit', '/tmp/output.log', false),
         ('Read /tmp/output.log', '/compact', false),
@@ -2506,6 +2536,10 @@ void registerTerminalScreenSelectionTests() {
         ('List /tmp/', '/compact', false),
         ('Open /tmp ▐', '/project/main.dart ▐', true),
         ('Read /var █', '│ /log/app.log', true),
+        ('/Users █', '│ /me/app/main.dart', true),
+        ('Read /data █', '│ /MODEL12', true),
+        ('/data █', '│ /MODEL12', true),
+        ('/Users █', '│ ~/Code/app', false),
         ('Read /Us', 'ers/me/app/main.dart', true),
         ('Read /Users', '/me/app/main.dart', true),
         ('Open /Users/me/lib', '/main.dart', true),

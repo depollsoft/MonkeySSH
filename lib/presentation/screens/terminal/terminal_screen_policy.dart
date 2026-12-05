@@ -2356,6 +2356,7 @@ bool _hasLeadingTerminalPathFragment(String text) =>
 bool _looksLikeTerminalPathContinuationAcrossRenderedLines({
   required String previousText,
   required String nextText,
+  required bool hadGutterDecoration,
 }) {
   final trimmedPreviousText = _trimTerminalPathContinuationSuffix(previousText);
   final trimmedNextText = trimTerminalLinePadding(nextText);
@@ -2376,19 +2377,22 @@ bool _looksLikeTerminalPathContinuationAcrossRenderedLines({
   final previousPath = trimTerminalFilePathCandidate(
     previousPathMatch.group(0)!,
   );
-  if (previousPath != '/' &&
-      _isBareOrSingleSegmentRootSlashPath(previousPath) &&
-      !_hasWordContextBeforeTrailingTerminalPath(
-        trimmedPreviousText,
-        previousPathMatch,
-      )) {
-    return false;
-  }
   final previousHasLeadingContext =
       _hasMeaningfulTextBeforeTrailingTerminalPath(
         trimmedPreviousText,
         previousPathMatch,
       );
+  final previousHasWordContext = _hasWordContextBeforeTrailingTerminalPath(
+    trimmedPreviousText,
+    previousPathMatch,
+  );
+  if (_isBareOrSingleSegmentRootSlashPath(previousPath)) {
+    final isUnlabeledGutterWrap =
+        hadGutterDecoration && !previousHasLeadingContext;
+    if (!previousHasWordContext && !isUnlabeledGutterWrap) {
+      return false;
+    }
+  }
   final previousEndsWithBoundary = _endsWithTerminalPathContinuationBoundary(
     previousPath,
   );
@@ -2398,7 +2402,7 @@ bool _looksLikeTerminalPathContinuationAcrossRenderedLines({
     if (previousPath.endsWith('/') && trimmedNextText.startsWith('/')) {
       return false;
     }
-    if (trimmedNextText.startsWith('/')) {
+    if (!hadGutterDecoration && trimmedNextText.startsWith('/')) {
       final nextTokenMatch = _terminalFilePathPattern.matchAsPrefix(
         trimmedNextText,
       );
@@ -2412,7 +2416,9 @@ bool _looksLikeTerminalPathContinuationAcrossRenderedLines({
         }
       }
     }
-    return previousHasLeadingContext || previousEndsWithBoundary;
+    return previousHasLeadingContext ||
+        previousEndsWithBoundary ||
+        (hadGutterDecoration && trimmedNextText.startsWith('/'));
   }
 
   if (nextLeadingPath != null && !isExplicitTerminalFilePath(nextLeadingPath)) {
@@ -2447,6 +2453,7 @@ bool isTerminalPathContinuationAcrossLines({
   return _looksLikeTerminalPathContinuationAcrossRenderedLines(
     previousText: previousLineText,
     nextText: _trimTerminalPathContinuationPrefix(nextLineText),
+    hadGutterDecoration: hadGutterDecoration,
   );
 }
 
@@ -2495,6 +2502,7 @@ NormalizedTerminalPathSnapshot normalizeTerminalFilePathDetectionText(
     return _looksLikeTerminalPathContinuationAcrossRenderedLines(
       previousText: previousText,
       nextText: nextText,
+      hadGutterDecoration: hadGutterDecoration,
     );
   }
 

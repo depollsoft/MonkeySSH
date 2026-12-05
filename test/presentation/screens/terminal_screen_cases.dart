@@ -22941,8 +22941,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         (tester) async {
           final sftp = _MockSftpClient();
           when(() => sshClient.sftp()).thenAnswer((_) async => sftp);
-          when(() => sftp.stat('/var/log/app.log'))
-              .thenAnswer((_) async => SftpFileAttrs());
+          when(() => sftp.stat(any())).thenAnswer((_) async => SftpFileAttrs());
 
           await pumpScreen(tester);
           session.terminal!
@@ -22950,7 +22949,12 @@ void registerTerminalScreenTests({required int partIndex}) {
             ..write('\x1b[1;1HRead /var \u2588')
             ..write('\x1b[2;1H\u2502 /log/app.log')
             ..write('\x1b[4;1HSee https://example.com \u2588')
-            ..write('\x1b[5;1H\u2502 /login');
+            ..write('\x1b[5;1H\u2502 /login')
+            ..write('\x1b[7;1H/Users \u2588')
+            ..write('\x1b[8;1H\u2502 /me/app/main.dart')
+            ..write('\x1b[10;1HRead /data \u2588')
+            ..write('\x1b[11;1H\u2502 /MODEL12');
+          await tester.pump(const Duration(milliseconds: 100));
           await _settle(tester);
 
           final view = tester.widget<MonkeyTerminalView>(
@@ -22971,6 +22975,22 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(
             view.resolveLinkTap!(const CellOffset(4, 4)),
             'https://example.com/login',
+          );
+          expect(
+            view.resolveLinkTap!(const CellOffset(2, 6)),
+            'monkeyssh-sftp-path:/Users/me/app/main.dart',
+          );
+          expect(
+            view.resolveLinkTap!(const CellOffset(4, 7)),
+            'monkeyssh-sftp-path:/Users/me/app/main.dart',
+          );
+          expect(
+            view.resolveLinkTap!(const CellOffset(6, 9)),
+            'monkeyssh-sftp-path:/data/MODEL12',
+          );
+          expect(
+            view.resolveLinkTap!(const CellOffset(4, 10)),
+            'monkeyssh-sftp-path:/data/MODEL12',
           );
         },
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
