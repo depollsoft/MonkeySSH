@@ -15,6 +15,7 @@ import '../models/agent_runtime_info.dart';
 import '../models/agent_usage.dart';
 import '../models/agent_version.dart';
 import '../models/monetization.dart';
+import '../models/terminal_transcript.dart';
 import 'agent_session_discovery_service.dart';
 import 'agent_usage_parser.dart';
 import 'agent_usage_posix_command.dart';
@@ -1940,15 +1941,13 @@ class AgentManagementService {
         }
       }
 
-      // The result dialog is plain text. Strip terminal colors and cursor
-      // controls after assembling update and repair output, since escapes can
-      // cross SSH packets.
+      // The result dialog is plain text. Play the assembled update and repair
+      // output through a terminal, since escapes can cross SSH packets and a
+      // spinner's redraws should read as its last frame, not every frame.
       result = AgentRuntimeActionResult(
         succeeded: result.succeeded,
         exitCode: result.exitCode,
-        output: result.output
-            .replaceAll(RegExp(r'\x1B\[[0-?]*[ -/]*[@-~]'), '')
-            .trim(),
+        output: TerminalTranscript.render(result.output),
         finishingInBackground: result.finishingInBackground,
       );
       DiagnosticsLogService.instance.info(
