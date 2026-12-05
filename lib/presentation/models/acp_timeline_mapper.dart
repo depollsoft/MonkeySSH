@@ -557,6 +557,7 @@ List<AcpTimelineEntry> _nestSubagentEntries(
     final scope = d.acpChildSessionId(group) ?? parentSession;
     return AcpSubagentTranscriptEntry(
       id: 'subagent-$group',
+      parentToolCallId: entry.parentToolCallId,
       launchToolCallId: group,
       sessionId: scope,
       toolActivity: liveActivity[group],

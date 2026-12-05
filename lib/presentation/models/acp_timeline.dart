@@ -223,6 +223,7 @@ final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
     required super.id,
     required this.launchToolCallId,
     required List<AcpTimelineEntry> entries,
+    super.parentToolCallId,
     this.owner,
     this.sessionId,
     this.toolActivity,
@@ -288,6 +289,7 @@ final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
   @override
   List<Object?> get props => [
     id,
+    parentToolCallId,
     launchToolCallId,
     owner,
     entries,
