@@ -51,6 +51,7 @@ import 'remote_text_editor_screen.dart';
 import 'sftp_batch_operations.dart';
 import 'sftp_browser_logic.dart';
 import 'sftp_browser_view.dart';
+import 'sftp_create_sheets.dart';
 
 export 'sftp_browser_logic.dart';
 
@@ -1328,11 +1329,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
               },
               tooltip: 'Refresh',
             ),
-            if (!_isSelectionMode)
+            if (!_isSelectionMode && _movingFiles != null)
               IconButton(
                 icon: const Icon(Icons.create_new_folder),
-                // Without an SFTP client the dialog would ask for a name and
-                // then do nothing with it.
+                // During a move, the bottom Move bar replaces the Add FAB so
+                // New folder stays reachable in the app bar.
                 onPressed: _sftp == null
                     ? null
                     : () {
@@ -1403,7 +1404,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         ),
       ),
       bottomNavigationBar: _buildBottomBar(),
-      // Hidden, not disabled, while there is no SFTP client to upload with:
+      // Hidden, not disabled, while there is no SFTP client to act with:
       // a floating action button looks the same either way.
       floatingActionButton:
           _sftp == null ||
@@ -1415,10 +1416,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           : FloatingActionButton(
               onPressed: () {
                 _clearHighlightedFile();
-                unawaited(_showUploadDialog());
+                unawaited(_showAddActionSheet());
               },
-              tooltip: 'Upload files',
-              child: const Icon(Icons.upload_file),
+              tooltip: 'Add to folder',
+              child: const Icon(Icons.add),
             ),
     ),
   );
@@ -1685,17 +1686,30 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                 title: 'empty directory',
                 message: 'Nothing here yet.',
               )
+            : _movingFiles != null
+            ? BrandEmptyState(
+                title: 'empty directory',
+                message: 'Nothing here yet.',
+                primaryLabel: 'New folder',
+                primaryIcon: Icons.create_new_folder_outlined,
+                onPrimary: () => unawaited(_showCreateDirectoryDialog()),
+              )
             : BrandEmptyState(
                 title: 'empty directory',
                 message: 'Nothing here yet.',
-                primaryLabel: 'Upload',
-                primaryIcon: Icons.upload_file_outlined,
-                onPrimary: () => unawaited(_showUploadDialog()),
+                primaryLabel: 'New file',
+                primaryIcon: Icons.note_add_outlined,
+                onPrimary: () => unawaited(_showCreateTextFileSheet()),
                 secondaryActions: [
                   BrandEmptyAction(
                     icon: Icons.create_new_folder_outlined,
                     label: 'New folder',
                     onTap: () => unawaited(_showCreateDirectoryDialog()),
+                  ),
+                  BrandEmptyAction(
+                    icon: Icons.upload_file_outlined,
+                    label: 'Upload',
+                    onTap: () => unawaited(_showUploadDialog()),
                   ),
                 ],
               ),
@@ -1827,10 +1841,19 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
   /// Lets an empty state scroll when the bottom panels leave it less room
   /// than it needs, as in landscape, instead of overflowing.
-  Widget _scrollableEmptyState(Widget state) =>
-      SingleChildScrollView(child: Center(child: state));
+  Widget _scrollableEmptyState(Widget state) => LayoutBuilder(
+    builder: (context, constraints) => SingleChildScrollView(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(minHeight: constraints.maxHeight),
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Center(child: state),
+        ),
+      ),
+    ),
+  );
 
-  void _handleFileTap(SftpName file) {
+  void _handleFileTap(SftpName file, {String? directory}) {
     _clearHighlightedFile();
     if (_selectionActive && !file.attr.isDirectory) {
       _toggleRemoteFileSelection(file);
@@ -1841,18 +1864,19 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       return;
     }
 
+    final targetDirectory = directory ?? _currentPath;
     switch (resolveSftpFileTapIntent(
       isDirectory: file.attr.isDirectory,
       filename: file.filename,
     )) {
       case SftpFileTapIntent.navigate:
-        unawaited(_navigateTo(joinRemotePath(_currentPath, file.filename)));
+        unawaited(_navigateTo(joinRemotePath(targetDirectory, file.filename)));
       case SftpFileTapIntent.preview:
-        unawaited(_previewImageFile(file));
+        unawaited(_previewImageFile(file, directory: targetDirectory));
       case SftpFileTapIntent.previewVideo:
-        unawaited(_previewVideoFile(file));
+        unawaited(_previewVideoFile(file, directory: targetDirectory));
       case SftpFileTapIntent.readMarkdown:
-        unawaited(_openMarkdownFile(file));
+        unawaited(_openMarkdownFile(file, directory: targetDirectory));
       case SftpFileTapIntent.edit:
         // Saving could collide with the running batch, as in the options
         // sheet, where Edit waits too.
@@ -1863,7 +1887,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           );
           return;
         }
-        unawaited(_editTextFile(file));
+        unawaited(_editTextFile(file, directory: targetDirectory));
     }
   }
 
@@ -2031,6 +2055,91 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         ],
       ),
     );
+  }
+
+  Future<void> _showAddActionSheet() async {
+    if (_sftp == null || _batchRunning || _isLoading) {
+      return;
+    }
+    final targetDirectory = _currentPath;
+    final action = await showSftpAddActionSheet(
+      context,
+      directoryPath: _displaySftpPath(targetDirectory),
+    );
+    if (!mounted ||
+        action == null ||
+        _sftp == null ||
+        _batchRunning ||
+        _isLoading ||
+        _currentPath != targetDirectory) {
+      return;
+    }
+    switch (action) {
+      case SftpAddAction.newFile:
+        await _showCreateTextFileSheet();
+      case SftpAddAction.newFolder:
+        await _showCreateDirectoryDialog();
+      case SftpAddAction.uploadFiles:
+        await _showUploadDialog();
+    }
+  }
+
+  Future<void> _showCreateTextFileSheet() async {
+    if (_sftp == null || _batchRunning || _isLoading) {
+      return;
+    }
+    final targetDirectory = _currentPath;
+    final result = await showSftpCreateFileSheet(
+      context,
+      directoryPath: _displaySftpPath(targetDirectory),
+      existingEntries: _files,
+      showHidden: _viewSettings.showHidden,
+      onVerify: (fileName) => _verifyNewRemoteFileName(
+        directory: targetDirectory,
+        fileName: fileName,
+      ),
+    );
+    if (!mounted || result == null) {
+      return;
+    }
+    switch (result) {
+      case SftpCreateFileOpenExisting(:final file):
+        _handleFileTap(file, directory: targetDirectory);
+      case SftpCreateFileConfirmed(:final fileName):
+        await _createAndEditTextFile(fileName, directory: targetDirectory);
+    }
+  }
+
+  Future<String?> _verifyNewRemoteFileName({
+    required String directory,
+    required String fileName,
+  }) async {
+    final sftp = _sftp;
+    if (sftp == null) {
+      return 'The SFTP session is closed. Reconnect and try again.';
+    }
+    final remotePath = joinRemotePath(directory, fileName);
+    try {
+      final exists = await withSftpOperationTimeout(
+        RemoteFileService.exists(sftp, remotePath),
+      );
+      if (exists) {
+        return 'An item named "$fileName" already exists on the host.';
+      }
+      return null;
+    } on TimeoutException {
+      return sftpTimeoutMessage('checking this folder');
+    } on Object catch (error) {
+      if (error is! Exception && !isExpectedSshOperationError(error)) {
+        rethrow;
+      }
+      DiagnosticsLogService.instance.warning(
+        'sftp',
+        'new_file_check_failed',
+        fields: {'errorType': error.runtimeType},
+      );
+      return 'Could not check this folder. Check the connection and try again.';
+    }
   }
 
   Future<void> _showCreateDirectoryDialog() async {
@@ -2797,6 +2906,32 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     return error.toString().replaceFirst(RegExp('^Exception: '), '');
   }
 
+  /// Opens a brand-new remote text file named [fileName] in the editor and
+  /// returns whether it was saved.
+  Future<bool> _createAndEditTextFile(
+    String fileName, {
+    String? directory,
+  }) async {
+    if (_sftp == null || _batchRunning) {
+      return false;
+    }
+    directory ??= _currentPath;
+    final remotePath = joinRemotePath(directory, fileName);
+    final editSession = RemoteFileEditSession(
+      remotePath: remotePath,
+      service: ref.read(remoteFileServiceProvider),
+    )..acceptNewFile();
+    return _openRemoteTextEditor(
+      fileName: fileName,
+      directory: directory,
+      remotePath: remotePath,
+      initialText: '',
+      initialByteLength: 0,
+      editSession: editSession,
+      isNewFile: true,
+    );
+  }
+
   /// Opens [file] in the editor and returns whether it saved, over the
   /// file or as a copy. [directory] defaults to the browser's folder.
   Future<bool> _editTextFile(SftpName file, {String? directory}) async {
@@ -2835,10 +2970,42 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       }
       editSession.accept(snapshot);
 
-      final decodedText = utf8.decode(bytes);
-      final detectedLanguage = detectLanguageFromFilename(file.filename);
+      return await _openRemoteTextEditor(
+        fileName: file.filename,
+        directory: directory,
+        remotePath: remotePath,
+        initialText: utf8.decode(bytes),
+        initialByteLength: bytes.length,
+        editSession: editSession,
+        isNewFile: false,
+      );
+    } on Object catch (e) {
+      if (e is! Exception && !isExpectedSshOperationError(e)) {
+        rethrow;
+      }
+      _showSftpFailureSnackBar(
+        message: 'Could not save changes. Check permissions and try again.',
+        eventName: 'edit_failed',
+        error: e,
+      );
+      return false;
+    }
+  }
+
+  Future<bool> _openRemoteTextEditor({
+    required String fileName,
+    required String directory,
+    required String remotePath,
+    required String initialText,
+    required int initialByteLength,
+    required RemoteFileEditSession editSession,
+    required bool isNewFile,
+  }) async {
+    try {
+      final detectedLanguage = detectLanguageFromFilename(fileName);
       final useHighlighting =
-          detectedLanguage != null && bytes.length <= syntaxHighlightSizeLimit;
+          detectedLanguage != null &&
+          initialByteLength <= syntaxHighlightSizeLimit;
 
       if (!mounted) {
         return false;
@@ -2885,12 +3052,12 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       if (useHighlighting) {
         final syntaxTheme = buildSyntaxThemeFromTerminal(editorTheme);
         controller = SyntaxHighlightController(
-          text: decodedText,
+          text: initialText,
           language: detectedLanguage,
           theme: syntaxTheme,
         );
       } else {
-        controller = TextEditingController(text: decodedText);
+        controller = TextEditingController(text: initialText);
       }
 
       if (!mounted) {
@@ -2908,8 +3075,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         MaterialPageRoute(
           fullscreenDialog: true,
           builder: (context) => RemoteTextEditorScreen(
-            fileName: file.filename,
+            fileName: fileName,
             filePath: remotePath,
+            isNewFile: isNewFile,
             controller: controller,
             onSave: (text) =>
                 editSession.save(_requireSftp(), utf8.encode(text)),
@@ -2947,17 +3115,23 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       if (directory == _currentPath) {
         await _loadDirectory(_currentPath);
       }
-      if (result is RemoteEditorSavedCopy &&
-          mounted &&
-          directory == _currentPath) {
-        // Highlighting keeps the copy in view even when the filter or the
-        // hidden-file setting would leave it out.
-        _highlightFile(directory, result.fileName);
+      if (mounted && directory == _currentPath) {
+        if (result is RemoteEditorSavedCopy) {
+          // Highlighting keeps the copy in view even when the filter or the
+          // hidden-file setting would leave it out.
+          _highlightFile(directory, result.fileName);
+        } else if (isNewFile) {
+          // Highlighting keeps a newly created file in view even when a
+          // filter or hidden-file setting would otherwise hide it.
+          _highlightFile(directory, fileName);
+        }
       }
       _showMessage(
         result is RemoteEditorSavedCopy
             ? 'Saved your edits as "${result.fileName}"'
-            : 'Saved "${file.filename}"',
+            : isNewFile
+            ? sftpCreatedFileSnackBarMessage(fileName)
+            : 'Saved "$fileName"',
       );
       return true;
     } on Object catch (e) {

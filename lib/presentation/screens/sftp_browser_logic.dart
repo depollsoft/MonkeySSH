@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as path;
 
 import '../../domain/services/remote_file_service.dart';
+import '../widgets/syntax_highlight_language.dart';
 import 'remote_markdown_targets.dart';
 
 /// Largest file the SFTP browser will preview inline.
@@ -384,6 +385,176 @@ String? validateSftpDirectoryName(String name) {
   return null;
 }
 
+const _maxSftpNewFileNameBytes = 255;
+
+/// Quick extension presets offered when naming a new remote text file.
+const sftpNewFileExtensionPresets = <String>[
+  '.txt',
+  '.md',
+  '.json',
+  '.yaml',
+  '.sh',
+  '.env',
+];
+
+/// Returns a validation error for a new remote text file name, or null if valid.
+String? validateSftpNewFileName(String name) {
+  final trimmedName = name.trim();
+  if (trimmedName.isEmpty) {
+    return 'File name is required';
+  }
+  if (trimmedName == '.' || trimmedName == '..') {
+    return 'Choose a file name, not a navigation shortcut';
+  }
+  if (trimmedName.contains('/') || trimmedName.contains(r'\')) {
+    return 'File name cannot contain path separators';
+  }
+  if (trimmedName.contains('\x00')) {
+    return 'File name contains an invalid character';
+  }
+  if (utf8.encode(trimmedName).length > _maxSftpNewFileNameBytes) {
+    return 'File name is too long (max $_maxSftpNewFileNameBytes bytes)';
+  }
+  return null;
+}
+
+/// Applies a quick-extension [preset] (such as `.md` or `.env`) to [current].
+///
+/// When [current] is empty, complete dotfile presets like `.env` place the
+/// caret at the end, while extension presets like `.md` place the caret before
+/// the dot so the user can type the stem immediately. When a stem already
+/// exists, any existing trailing extension is replaced with [preset].
+TextEditingValue applySftpFileExtensionPreset(
+  TextEditingValue current,
+  String preset,
+) {
+  final trimmed = current.text.trim();
+  if (trimmed.isEmpty) {
+    if (preset == '.env') {
+      return TextEditingValue(
+        text: preset,
+        selection: TextSelection.collapsed(offset: preset.length),
+      );
+    }
+    return TextEditingValue(
+      text: preset,
+      selection: const TextSelection.collapsed(offset: 0),
+    );
+  }
+  if (trimmed.toLowerCase() == preset.toLowerCase()) {
+    return current;
+  }
+  // If the field only holds another quick-extension placeholder (e.g. `.txt`),
+  // swap it cleanly while keeping the cursor ready to type the stem.
+  if (trimmed.startsWith('.') &&
+      !trimmed.substring(1).contains('.') &&
+      sftpNewFileExtensionPresets.contains(trimmed.toLowerCase())) {
+    if (preset == '.env') {
+      return TextEditingValue(
+        text: preset,
+        selection: TextSelection.collapsed(offset: preset.length),
+      );
+    }
+    return TextEditingValue(
+      text: preset,
+      selection: const TextSelection.collapsed(offset: 0),
+    );
+  }
+  if (trimmed.toLowerCase().endsWith(preset.toLowerCase())) {
+    return current;
+  }
+  final lower = trimmed.toLowerCase();
+  var stem = trimmed;
+  for (final known in sftpNewFileExtensionPresets) {
+    if (lower.endsWith(known) && trimmed.length > known.length) {
+      stem = trimmed.substring(0, trimmed.length - known.length);
+      break;
+    }
+  }
+  final nextText = '$stem$preset';
+  return TextEditingValue(
+    text: nextText,
+    selection: TextSelection.collapsed(offset: nextText.length),
+  );
+}
+
+/// Describes the editor capabilities recognized for [filename], or null when
+/// the file opens as plain text.
+String? describeSftpEditorCapabilities(String filename) {
+  final trimmed = filename.trim();
+  if (trimmed.isEmpty) {
+    return null;
+  }
+  if (isMarkdownFileName(trimmed)) {
+    return 'Markdown · syntax + preview';
+  }
+  final language = detectLanguageFromFilename(trimmed);
+  if (language == null || language == 'plaintext') {
+    return null;
+  }
+  final displayName =
+      _sftpLanguageDisplayNames[language] ??
+      '${language[0].toUpperCase()}${language.substring(1)}';
+  return '$displayName · syntax highlighting';
+}
+
+const _sftpLanguageDisplayNames = <String, String>{
+  'bash': 'Shell',
+  'c': 'C',
+  'clojure': 'Clojure',
+  'cmake': 'CMake',
+  'cpp': 'C++',
+  'csharp': 'C#',
+  'css': 'CSS',
+  'dart': 'Dart',
+  'diff': 'Diff',
+  'dockerfile': 'Dockerfile',
+  'dos': 'Batch',
+  'elixir': 'Elixir',
+  'erlang': 'Erlang',
+  'fsharp': 'F#',
+  'go': 'Go',
+  'graphql': 'GraphQL',
+  'groovy': 'Groovy',
+  'haskell': 'Haskell',
+  'hcl': 'HCL',
+  'ini': 'INI / TOML',
+  'java': 'Java',
+  'javascript': 'JavaScript',
+  'json': 'JSON',
+  'julia': 'Julia',
+  'kotlin': 'Kotlin',
+  'latex': 'LaTeX',
+  'less': 'Less',
+  'lua': 'Lua',
+  'makefile': 'Makefile',
+  'markdown': 'Markdown',
+  'nginx': 'Config',
+  'nim': 'Nim',
+  'objectivec': 'Objective-C',
+  'ocaml': 'OCaml',
+  'perl': 'Perl',
+  'php': 'PHP',
+  'powershell': 'PowerShell',
+  'properties': 'Properties',
+  'protobuf': 'Protobuf',
+  'python': 'Python',
+  'r': 'R',
+  'ruby': 'Ruby',
+  'rust': 'Rust',
+  'scala': 'Scala',
+  'scss': 'SCSS',
+  'sql': 'SQL',
+  'swift': 'Swift',
+  'tcl': 'Tcl',
+  'typescript': 'TypeScript',
+  'vbnet': 'VB.NET',
+  'x86asm': 'Assembly',
+  'xml': 'HTML / XML',
+  'yaml': 'YAML',
+  'zig': 'Zig',
+};
+
 /// Formats the snackbar message shown after copying a remote path.
 String sftpCopyPathSnackBarMessage(String remotePath) =>
     'Copied shell-safe path for "$remotePath"';
@@ -391,6 +562,9 @@ String sftpCopyPathSnackBarMessage(String remotePath) =>
 /// Formats the snackbar message shown after creating a remote folder.
 String sftpCreatedDirectorySnackBarMessage(String remotePath) =>
     'Created folder "$remotePath"';
+
+/// Formats the snackbar message shown after creating a remote text file.
+String sftpCreatedFileSnackBarMessage(String fileName) => 'Created "$fileName"';
 
 /// How a file row tap should behave in the SFTP browser.
 enum SftpFileTapIntent {

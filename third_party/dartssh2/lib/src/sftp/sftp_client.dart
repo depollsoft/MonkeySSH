@@ -266,6 +266,17 @@ class SftpClient {
     SftpStatusError.check(reply);
   }
 
+  /// Renames a file or directory from [oldPath] to [newPath] using standard
+  /// SFTP v3 `SSH_FXP_RENAME` without `posix-rename@openssh.com`.
+  ///
+  /// Compliant servers refuse to overwrite an existing destination, making
+  /// this suitable for atomic create-if-absent publishing from a staged file.
+  Future<void> renameNoReplace(String oldPath, String newPath) async {
+    final reply = await _sendRename(oldPath, newPath);
+    if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
+    SftpStatusError.check(reply);
+  }
+
   /// Reads the target of a symbolic link.
   Future<String> readlink(String path) async {
     final reply = await _sendReadLink(path);

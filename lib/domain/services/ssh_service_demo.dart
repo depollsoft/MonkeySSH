@@ -434,6 +434,17 @@ class _AppReviewDemoSftpClient implements SftpClient {
   }
 
   @override
+  Future<void> renameNoReplace(String oldPath, String newPath) async {
+    final newNormalized = _normalizeDemoSftpPath(newPath);
+    if (_files.containsKey(newNormalized) ||
+        _demoSftpDirectories.contains(newNormalized)) {
+      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+      throw SftpStatusError(SftpStatusCode.failure, 'Failure');
+    }
+    await rename(oldPath, newPath);
+  }
+
+  @override
   Future<void> close() async {
     _closed = true;
   }
