@@ -289,8 +289,9 @@ bool _isHighSurrogate(int codeUnit) => codeUnit >= 0xD800 && codeUnit <= 0xDBFF;
 /// The header shows a brain icon beside a single-line, lower-contrast italic
 /// summary of the reasoning (updating live while streaming and falling back to
 /// `Thinking…` or `Thought` when no readable text is present yet) and a
-/// disclosure control. Expansion uses an [AnimatedSize] whose duration honours
-/// the platform reduced-motion setting.
+/// disclosure control. The header shimmers only while streaming. Both the
+/// shimmer and the expansion animation respect the platform reduced-motion
+/// setting.
 class AcpThoughtView extends StatefulWidget {
   /// Creates a thought view.
   const AcpThoughtView({
@@ -383,6 +384,17 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
       background: background,
     );
     final headerLabel = _headerLabel;
+    final headerText = Text(
+      headerLabel,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: (theme.textTheme.labelMedium ?? const TextStyle(fontSize: 12))
+          .copyWith(
+            color: mutedForeground,
+            fontStyle: FontStyle.italic,
+            fontWeight: FontWeight.w400,
+          ),
+    );
     final semanticsLabel = streaming
         ? (!_expanded && _summary != null
               ? 'Thinking, $headerLabel'
@@ -427,19 +439,16 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
                         ),
                         const SizedBox(width: AcpCardMetrics.leadingGap),
                         Expanded(
-                          child: Text(
-                            headerLabel,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style:
-                                (theme.textTheme.labelMedium ??
-                                        const TextStyle(fontSize: 12))
-                                    .copyWith(
-                                      color: mutedForeground,
-                                      fontStyle: FontStyle.italic,
-                                      fontWeight: FontWeight.w400,
-                                    ),
-                          ),
+                          child: streaming && !reduceMotion
+                              ? _ThoughtShimmer(
+                                  ink: mutedForeground,
+                                  highlight: Color.alphaBlend(
+                                    scheme.onSurface,
+                                    background,
+                                  ),
+                                  child: headerText,
+                                )
+                              : headerText,
                         ),
                         if (widget.trailing case final trailing?)
                           // At most a share of the header, so a long time at a
@@ -490,6 +499,46 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
                   : const SizedBox(width: double.infinity),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ThoughtShimmer extends StatelessWidget {
+  const _ThoughtShimmer({
+    required this.ink,
+    required this.highlight,
+    required this.child,
+  });
+
+  final Color ink;
+  final Color highlight;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final rtl = Directionality.of(context) == TextDirection.rtl;
+    final gradient = LinearGradient(colors: [ink, highlight, ink]);
+    // Fit the sweep to the label, not the empty space after a short "Thinking…".
+    return Align(
+      alignment: AlignmentDirectional.centerStart,
+      child: RepaintBoundary(
+        child: RepeatingAnimationBuilder<double>(
+          animatable: Tween(begin: 0, end: 1),
+          duration: const Duration(milliseconds: 1800),
+          builder: (context, phase, child) => ShaderMask(
+            blendMode: BlendMode.srcIn,
+            shaderCallback: (bounds) {
+              final band = (bounds.width * 0.45).clamp(36.0, 100.0);
+              final travel = (bounds.width + band) * (rtl ? 1 - phase : phase);
+              return gradient.createShader(
+                Rect.fromLTWH(travel - band, 0, band, bounds.height),
+              );
+            },
+            child: child,
+          ),
+          child: child,
         ),
       ),
     );

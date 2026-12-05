@@ -95,6 +95,11 @@ Test on the smallest supported phone size:
 Check VoiceOver/TalkBack labels, Dynamic Type/font scaling, landscape, and
 light/dark mode while completing the same flow.
 
+With an agent that streams reasoning, watch the collapsed thought summary. A
+highlight should sweep across the text until the thought ends. Expand it while
+it streams: only the `Thinking…` label should shimmer, not the reasoning below.
+With Reduce Motion enabled, both should stay still as new text arrives.
+
 ## Resume in place
 
 Use a real agent that has earlier sessions on the host (Claude Code or Codex).

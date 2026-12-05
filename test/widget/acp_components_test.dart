@@ -620,6 +620,69 @@ void main() {}
     });
 
     group('AcpThoughtView', () {
+      testWidgets('shimmers only while streaming with motion enabled', (
+        tester,
+      ) async {
+        const label = 'Checking the build';
+        const captureKey = ValueKey('thought-card');
+        Future<void> show({
+          bool reduceMotion = false,
+          AcpStreamStatus status = AcpStreamStatus.streaming,
+        }) => tester.pumpWidget(
+          wrap(
+            MediaQuery(
+              data: MediaQueryData(disableAnimations: reduceMotion),
+              child: RepaintBoundary(
+                key: captureKey,
+                child: AcpThoughtView(
+                  entry: AcpThoughtEntry(
+                    id: 'th1',
+                    markdown: label,
+                    status: status,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        Future<Uint8List> pixels() async {
+          final bytes = await tester.runAsync(() async {
+            final image = await captureImage(
+              tester.element(find.byKey(captureKey)),
+            );
+            try {
+              return (await image.toByteData())!.buffer.asUint8List();
+            } finally {
+              image.dispose();
+            }
+          });
+          return bytes!;
+        }
+
+        Future<void> expectStaticLabel() async {
+          await tester.pumpAndSettle();
+          final before = await pixels();
+          await tester.pump(const Duration(milliseconds: 500));
+          expect(await pixels(), orderedEquals(before));
+        }
+
+        await show();
+        final before = await pixels();
+        await tester.pump(const Duration(milliseconds: 450));
+        final firstPass = await pixels();
+        await tester.pump(const Duration(milliseconds: 900));
+        expect(firstPass, isNot(orderedEquals(before)));
+        expect(await pixels(), isNot(orderedEquals(firstPass)));
+
+        await show(reduceMotion: true);
+        await expectStaticLabel();
+
+        await show();
+        await show(status: AcpStreamStatus.complete);
+        await expectStaticLabel();
+      });
+
       testWidgets('collapsed by default and expands on tap', (tester) async {
         await tester.pumpWidget(
           wrap(
