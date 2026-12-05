@@ -51,6 +51,8 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
           session,
           any(),
           forceRefresh: any(named: 'forceRefresh'),
+          shouldContinue: any(named: 'shouldContinue'),
+          onUpdate: any(named: 'onUpdate'),
         ),
       ).thenAnswer((_) async => {});
       model = AgentManagementViewModel(
@@ -85,11 +87,25 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
     test('only a requested refresh forces a usage read', () async {
       model.initialize();
       await pumpEventQueue();
-      verify(() => service.readUsage(session, any())).called(1);
+      verify(
+        () => service.readUsage(
+          session,
+          any(),
+          shouldContinue: any(named: 'shouldContinue'),
+          onUpdate: any(named: 'onUpdate'),
+        ),
+      ).called(1);
       await model.refresh();
       await pumpEventQueue();
-      verify(() => service.readUsage(session, any(), forceRefresh: true))
-          .called(1);
+      verify(
+        () => service.readUsage(
+          session,
+          any(),
+          forceRefresh: true,
+          shouldContinue: any(named: 'shouldContinue'),
+          onUpdate: any(named: 'onUpdate'),
+        ),
+      ).called(1);
     });
 
     test('a refresh that fails outright keeps the rows on screen', () async {
@@ -135,6 +151,8 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
             session,
             any(),
             forceRefresh: any(named: 'forceRefresh'),
+            shouldContinue: any(named: 'shouldContinue'),
+            onUpdate: any(named: 'onUpdate'),
           ),
         ).thenAnswer((_) async {
           usageStarted.complete();
@@ -160,6 +178,8 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
             session,
             any(),
             forceRefresh: any(named: 'forceRefresh'),
+            shouldContinue: any(named: 'shouldContinue'),
+            onUpdate: any(named: 'onUpdate'),
           ),
         ).called(1);
       },
@@ -348,6 +368,8 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
           session,
           any(),
           forceRefresh: any(named: 'forceRefresh'),
+          shouldContinue: any(named: 'shouldContinue'),
+          onUpdate: any(named: 'onUpdate'),
         ),
       );
     });
@@ -560,5 +582,120 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       );
       expect(agentStatusPresentation(unknown, scheme).label, 'Update v? → v?');
     });
+
+    test('streaming usage updates clear checking state per agent', () async {
+      final usageCompleter = Completer<Map<String, AgentUsage>>();
+      late void Function(Map<String, AgentUsage>) onUpdate;
+      late bool Function() shouldContinue;
+      when(
+        () => service.readUsage(
+          session,
+          any(),
+          forceRefresh: any(named: 'forceRefresh'),
+          shouldContinue: any(named: 'shouldContinue'),
+          onUpdate: any(named: 'onUpdate'),
+        ),
+      ).thenAnswer((invocation) {
+        onUpdate =
+            invocation.namedArguments[#onUpdate]
+                as void Function(Map<String, AgentUsage>);
+        shouldContinue =
+            invocation.namedArguments[#shouldContinue] as bool Function();
+        return usageCompleter.future;
+      });
+
+      await model.refresh();
+      final firstId = runtimes.first.definition.id;
+      final secondId = runtimes[1].definition.id;
+      expect(model.checkingUsage, isTrue);
+      expect(shouldContinue(), isTrue);
+      expect(model.isCheckingUsage(firstId), isTrue);
+      expect(model.isCheckingUsage(secondId), isTrue);
+
+      onUpdate({firstId: const AgentUsage(status: AgentUsageStatus.available)});
+      expect(model.usage[firstId]?.status, AgentUsageStatus.available);
+      expect(model.isCheckingUsage(firstId), isFalse);
+      expect(model.isCheckingUsage(secondId), isTrue);
+
+      // Once all tracked rows have streamed in, none should flip back to
+      // checking even while the outer probe future is still finishing.
+      onUpdate({
+        secondId: const AgentUsage(status: AgentUsageStatus.notReported),
+      });
+      expect(model.checkingUsage, isTrue);
+      expect(model.isCheckingUsage(firstId), isFalse);
+      expect(model.isCheckingUsage(secondId), isFalse);
+
+      usageCompleter.complete({
+        firstId: const AgentUsage(status: AgentUsageStatus.available),
+        secondId: const AgentUsage(status: AgentUsageStatus.notReported),
+      });
+      await pumpEventQueue();
+      expect(model.checkingUsage, isFalse);
+      expect(model.isCheckingUsage(secondId), isFalse);
+      expect(model.usage[secondId]?.status, AgentUsageStatus.notReported);
+
+      model.dispose();
+      expect(shouldContinue(), isFalse);
+    });
+
+    test('explicit refresh and recheck invalidate cached resolved PATH while initialize preserves it', () async {
+      model.initialize();
+      await pumpEventQueue();
+      verifyNever(() => service.invalidateResolvedPath(session));
+
+      await model.refresh();
+      verify(() => service.invalidateResolvedPath(session)).called(1);
+
+      final target = runtimes.first;
+      when(() => service.inspect(session, target.definition))
+          .thenAnswer((_) async => target);
+      await model.recheck(target);
+      verify(() => service.invalidateResolvedPath(session)).called(1);
+    });
+
+    test(
+      'runAction applies verifiedRuntime in place without refreshAll',
+      () async {
+        await model.refresh();
+        clearInteractions(service);
+        final target = runtimes.first;
+        final verified = AgentRuntimeInfo(
+          definition: target.definition,
+          status: AgentRuntimeStatus.installed,
+          installedVersion: '2.0',
+          latestVersion: '2.0',
+          executablePath: '/usr/local/bin/claude',
+          detectionSource: 'npm global',
+          managedByPackageManager: true,
+        );
+        when(
+          () => service.installOrUpdate(
+            session,
+            target.definition,
+            update: true,
+            current: target,
+            onOutput: any(named: 'onOutput'),
+          ),
+        ).thenAnswer(
+          (_) async => AgentRuntimeActionResult(
+            succeeded: true,
+            output: 'updated',
+            verifiedRuntime: verified,
+          ),
+        );
+
+        await model.runAction(target);
+
+        expect(model.runtimes.first, same(verified));
+        expect(model.busy, isFalse);
+        verifyNever(
+          () => service.refreshAll(
+            session,
+            onDiscovered: any(named: 'onDiscovered'),
+          ),
+        );
+      },
+    );
   });
 }
