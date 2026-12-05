@@ -27,6 +27,7 @@ import '../models/acp_session_state.dart';
 import '../models/acp_session_workspace.dart';
 import '../models/acp_terminal_display.dart';
 import '../models/acp_timeline.dart';
+import '../models/acp_tool_meta.dart';
 import '../models/acp_tool_subject.dart';
 import '../models/acp_updates.dart';
 import '../models/acp_writer_lease.dart';
@@ -4731,19 +4732,296 @@ final class _V2TurnOutcome {
   final Object? error;
 }
 
+final class _V2SteerChunkEcho {
+  _V2SteerChunkEcho(
+    this.blocks, {
+    this.localMessageId,
+    int index = 0,
+    int textOffset = 0,
+    String? remoteId,
+    this.fromAmbiguousOther = false,
+  }) : _index = index,
+       _textOffset = textOffset,
+       _remoteId = _normalizeRemoteId(remoteId);
+
+  final List<AcpContentBlock> blocks;
+  final String? localMessageId;
+  int _index;
+  int _textOffset;
+  String? _remoteId;
+  bool fromAmbiguousOther;
+
+  static String? _normalizeRemoteId(String? remoteId) =>
+      (remoteId == null || remoteId.isEmpty) ? null : remoteId;
+
+  bool get complete => _index == blocks.length;
+  bool get hasChunkProgress => _index > 0 || _textOffset > 0;
+  String? get remoteId => _remoteId;
+
+  bool isCompatibleRemoteId(String? remoteId) {
+    final normalized = _normalizeRemoteId(remoteId);
+    return _remoteId == null || normalized == null || _remoteId == normalized;
+  }
+
+  void bindRemoteId(String? remoteId) {
+    final normalized = _normalizeRemoteId(remoteId);
+    if (normalized != null) {
+      _remoteId ??= normalized;
+    }
+  }
+
+  void reset() {
+    _index = 0;
+    _textOffset = 0;
+    _remoteId = null;
+    fromAmbiguousOther = false;
+  }
+
+  bool continueOnly(AcpContentBlock chunk, String? remoteId) {
+    if (complete) return false;
+    return _tryConsume(chunk, _normalizeRemoteId(remoteId));
+  }
+
+  bool advance(AcpContentBlock chunk, String? remoteId) {
+    if (complete) return false;
+    final normalized = _normalizeRemoteId(remoteId);
+    if (_tryConsume(chunk, normalized)) {
+      return complete;
+    }
+    if (_index == 0 && _textOffset == 0 && _remoteId == null) {
+      return false;
+    }
+    reset();
+    return _tryConsume(chunk, normalized) && complete;
+  }
+
+  bool _tryConsume(AcpContentBlock chunk, String? remoteId) {
+    if (_remoteId != null && remoteId != null && _remoteId != remoteId) {
+      return false;
+    }
+    final block = blocks[_index];
+    if (block is AcpTextContent && chunk is AcpTextContent) {
+      if ((chunk.text.isEmpty && block.text.isNotEmpty) ||
+          !block.text.startsWith(chunk.text, _textOffset)) {
+        return false;
+      }
+      _remoteId ??= remoteId;
+      _textOffset += chunk.text.length;
+      if (_textOffset < block.text.length) return true;
+      _textOffset = 0;
+      _index++;
+      return true;
+    }
+    if (!const DeepCollectionEquality().equals(
+      block.toJson(),
+      chunk.toJson(),
+    )) {
+      return false;
+    }
+    _remoteId ??= remoteId;
+    _textOffset = 0;
+    _index++;
+    return true;
+  }
+}
+
 final class _PendingV2Turn {
   _PendingV2Turn({
     required this.attachment,
     required this.wasForegroundActiveAtDispatch,
-  });
+    this.priorV2Turn,
+    this.priorLocalMessageId,
+    this.steerLocalMessageId,
+    this.steerContent,
+    Iterable<_V2SteerChunkEcho> ignoredPriorEchoes = const [],
+    Iterable<String> knownPriorRemoteMessageIds = const [],
+  }) : _ignoredPriorEchoes = List<_V2SteerChunkEcho>.of(ignoredPriorEchoes),
+       _knownPriorRemoteMessageIds = {
+         for (final id in knownPriorRemoteMessageIds)
+           if (id.isNotEmpty) id,
+         for (final echo in ignoredPriorEchoes) ?echo.remoteId,
+       };
 
   final _BridgeAttachment attachment;
   final bool wasForegroundActiveAtDispatch;
+  final _PendingV2Turn? priorV2Turn;
+  final String? priorLocalMessageId;
+  final String? steerLocalMessageId;
+  final List<AcpContentBlock>? steerContent;
   final Completer<_V2TurnOutcome> completer = Completer<_V2TurnOutcome>();
   bool sent = false;
   bool inserted = false;
   bool sawPriorForegroundIdle = false;
+  bool consumedByPriorTurn = false;
+  bool sawSteerEcho = false;
+  final List<_V2SteerChunkEcho> _ignoredPriorEchoes;
+  final Set<String> _knownPriorRemoteMessageIds;
+  _V2SteerChunkEcho? _steerChunkEcho;
   _V2TurnOutcome? bufferedFastIdleOutcome;
+
+  bool isKnownPriorRemoteMessageId(String? remoteId) {
+    final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteId);
+    return normalized != null &&
+        _knownPriorRemoteMessageIds.contains(normalized);
+  }
+
+  void bindPriorRemoteMessageId(String localMessageId, String remoteMessageId) {
+    final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteMessageId);
+    if (normalized == null) return;
+    _knownPriorRemoteMessageIds.add(normalized);
+    for (final prior in _ignoredPriorEchoes) {
+      if (prior.localMessageId == localMessageId) {
+        prior.bindRemoteId(normalized);
+      }
+    }
+  }
+
+  void observeKnownPriorUserMessage({
+    String? localMessageId,
+    String? remoteId,
+  }) {
+    final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteId);
+    if (normalized != null) {
+      _knownPriorRemoteMessageIds.add(normalized);
+    }
+    _ignoredPriorEchoes.removeWhere(
+      (prior) =>
+          (localMessageId != null && prior.localMessageId == localMessageId) ||
+          (normalized != null && prior.remoteId == normalized),
+    );
+  }
+
+  void observeKnownPriorChunkEcho(
+    AcpContentBlock chunk, {
+    String? localMessageId,
+    String? remoteId,
+  }) {
+    final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteId);
+    if (normalized != null) {
+      _knownPriorRemoteMessageIds.add(normalized);
+    }
+    for (var i = 0; i < _ignoredPriorEchoes.length; i++) {
+      final prior = _ignoredPriorEchoes[i];
+      final matchesByLocal =
+          localMessageId != null && prior.localMessageId == localMessageId;
+      final matchesByRemote =
+          normalized != null && prior.remoteId == normalized;
+      if (!matchesByLocal && !matchesByRemote) continue;
+      if (prior.continueOnly(chunk, normalized)) {
+        if (prior.complete) {
+          _ignoredPriorEchoes.removeAt(i);
+        }
+        return;
+      }
+      if (prior.fromAmbiguousOther && matchesByRemote) {
+        prior.reset();
+        return;
+      }
+      _ignoredPriorEchoes.removeAt(i);
+      return;
+    }
+  }
+
+  bool observeUserMessageEcho(
+    List<AcpContentBlock> incoming, {
+    String? remoteId,
+  }) {
+    final expected = steerContent;
+    if (sawSteerEcho ||
+        expected == null ||
+        expected.isEmpty ||
+        expected.length != incoming.length) {
+      return false;
+    }
+    const equality = DeepCollectionEquality();
+    for (var i = 0; i < incoming.length; i++) {
+      if (!equality.equals(expected[i].toJson(), incoming[i].toJson())) {
+        return false;
+      }
+    }
+    final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteId);
+    for (var i = 0; i < _ignoredPriorEchoes.length; i++) {
+      final prior = _ignoredPriorEchoes[i];
+      if (!prior.isCompatibleRemoteId(normalized)) continue;
+      _ignoredPriorEchoes.removeAt(i);
+      if (normalized != null) {
+        _knownPriorRemoteMessageIds.add(normalized);
+      }
+      return false;
+    }
+    sawSteerEcho = true;
+    return true;
+  }
+
+  bool observeUserMessageChunkEcho(AcpContentBlock chunk, String? remoteId) {
+    final expected = steerContent;
+    if (sawSteerEcho || expected == null || expected.isEmpty) return false;
+    final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteId);
+
+    final activeSteer = _steerChunkEcho;
+    if (activeSteer != null &&
+        activeSteer.hasChunkProgress &&
+        activeSteer.isCompatibleRemoteId(normalized) &&
+        activeSteer.continueOnly(chunk, normalized)) {
+      if (activeSteer.complete) {
+        sawSteerEcho = true;
+        return true;
+      }
+      return false;
+    }
+
+    var matchedPriorIndex = -1;
+    for (var i = 0; i < _ignoredPriorEchoes.length; i++) {
+      final prior = _ignoredPriorEchoes[i];
+      if (prior.hasChunkProgress && prior.continueOnly(chunk, normalized)) {
+        matchedPriorIndex = i;
+        break;
+      }
+    }
+    if (matchedPriorIndex < 0) {
+      if (normalized == null) {
+        for (var i = _ignoredPriorEchoes.length - 1; i >= 0; i--) {
+          final prior = _ignoredPriorEchoes[i];
+          if (!prior.hasChunkProgress || prior.remoteId != null) continue;
+          if (prior.fromAmbiguousOther) {
+            prior.reset();
+          } else {
+            _ignoredPriorEchoes.removeAt(i);
+          }
+        }
+      }
+      for (var i = 0; i < _ignoredPriorEchoes.length; i++) {
+        final prior = _ignoredPriorEchoes[i];
+        if (!prior.hasChunkProgress && prior.continueOnly(chunk, normalized)) {
+          matchedPriorIndex = i;
+          break;
+        }
+      }
+    }
+    if (matchedPriorIndex >= 0) {
+      final prior = _ignoredPriorEchoes[matchedPriorIndex];
+      if (normalized != null) {
+        _knownPriorRemoteMessageIds.add(normalized);
+      }
+      if (prior.complete) {
+        _ignoredPriorEchoes.removeAt(matchedPriorIndex);
+      }
+      return false;
+    }
+
+    final matcher = _steerChunkEcho ??= _V2SteerChunkEcho(expected);
+    if (matcher.advance(chunk, normalized)) {
+      sawSteerEcho = true;
+      return true;
+    }
+    return false;
+  }
+
+  void clearPriorTurnPendingEcho() {
+    final priorId = priorLocalMessageId;
+    if (priorId == null) return;
+    _ignoredPriorEchoes.removeWhere((prior) => prior.localMessageId == priorId);
+  }
 
   void settle(_V2TurnOutcome outcome) {
     if (!completer.isCompleted) {
@@ -4856,6 +5134,7 @@ class _SessionController {
   var _sessionSetupChangeCount = 0;
   void Function(AcpSessionNotification notification)? _onLoadReplayActivity;
   _PendingV2Turn? _pendingV2Turn;
+  _PendingV2Turn? _pendingV2SteerTurn;
   AcpSessionExecutionState? _liveRootExecutionState;
   AcpSessionExecutionState? _appliedRootExecutionState;
   AcpNoticeUpdate? _activeRetryNotice;
@@ -4917,6 +5196,7 @@ class _SessionController {
   final Queue<_QueuedAcpPrompt> _promptQueue = Queue<_QueuedAcpPrompt>();
   var _queuedPromptBytes = 0;
   var _promptActive = false;
+  Completer<void>? _promptDrainDone;
   _QueuedAcpPrompt? _activePrompt;
   var _activeTurnToken = 0;
   var _detachedTurnInFlight = false;
@@ -6968,11 +7248,13 @@ class _SessionController {
         when !notification.isReplay && !_isActivelyLoadingSession) {
       _recordLiveTool(notification.sessionId, update);
     }
-    if (notification.update case final AcpStateUpdate stateUpdate
-        when notification.sessionId == _key.acpSessionId &&
-            !notification.isReplay &&
-            !_isActivelyLoadingSession) {
-      _onLiveRootStateUpdate(stateUpdate);
+    if (notification.sessionId == _key.acpSessionId &&
+        !notification.isReplay &&
+        !_isActivelyLoadingSession) {
+      _observeLiveRootSteerUpdate(notification.update);
+      if (notification.update case final AcpStateUpdate stateUpdate) {
+        _onLiveRootStateUpdate(stateUpdate);
+      }
     }
     final hadAgentTurnBeforeObserve = _backgroundWork.state.agentTurn;
     if (!notification.isReplay &&
@@ -7002,6 +7284,87 @@ class _SessionController {
     _enqueueTimelineUpdate(notification);
   }
 
+  bool _isPriorTurnActiveForSteer(_PendingV2Turn steerTurn) {
+    final priorTurn = steerTurn.priorV2Turn;
+    if (priorTurn != null) {
+      return identical(_pendingV2Turn, priorTurn) &&
+          !priorTurn.completer.isCompleted &&
+          priorTurn.bufferedFastIdleOutcome == null;
+    }
+    return _detachedTurnInFlight && !steerTurn.sawPriorForegroundIdle;
+  }
+
+  void _observeLiveRootSteerUpdate(AcpSessionUpdate update) {
+    final pendingSteer = _pendingV2SteerTurn;
+    if (pendingSteer == null ||
+        pendingSteer.completer.isCompleted ||
+        !identical(pendingSteer.attachment, attachment)) {
+      return;
+    }
+    switch (update) {
+      case AcpMessageUpdate(kind: 'user_message'):
+        if (acpMetaIsSubagentTurn(update.meta) || !update.hasContent) return;
+        final messageId = update.messageId;
+        if (messageId.isNotEmpty) {
+          final mapped =
+              _remoteToLocalUserMessageIds['${_key.acpSessionId}\u0000$messageId'] ??
+              _timelineBuilder.localUserMessageIdForEchoedRemoteId(messageId);
+          if ((mapped != null && mapped != pendingSteer.steerLocalMessageId) ||
+              pendingSteer.isKnownPriorRemoteMessageId(messageId)) {
+            pendingSteer.observeKnownPriorUserMessage(
+              localMessageId: mapped,
+              remoteId: messageId,
+            );
+            return;
+          }
+        }
+        if (pendingSteer.observeUserMessageEcho(
+          update.content,
+          remoteId: messageId,
+        )) {
+          pendingSteer.sent = true;
+          if (_isPriorTurnActiveForSteer(pendingSteer)) {
+            pendingSteer.consumedByPriorTurn = true;
+          }
+        }
+      case AcpContentChunkUpdate(kind: 'user_message_chunk'):
+        if (acpMetaIsSubagentTurn(update.meta)) return;
+        final messageId = update.messageId;
+        if (messageId != null && messageId.isNotEmpty) {
+          final mapped =
+              _remoteToLocalUserMessageIds['${_key.acpSessionId}\u0000$messageId'] ??
+              _timelineBuilder.localUserMessageIdForEchoedRemoteId(messageId);
+          if ((mapped != null && mapped != pendingSteer.steerLocalMessageId) ||
+              pendingSteer.isKnownPriorRemoteMessageId(messageId)) {
+            pendingSteer.observeKnownPriorChunkEcho(
+              update.content,
+              localMessageId: mapped,
+              remoteId: messageId,
+            );
+            return;
+          }
+        }
+        if (pendingSteer.observeUserMessageChunkEcho(
+          update.content,
+          messageId,
+        )) {
+          pendingSteer.sent = true;
+          if (_isPriorTurnActiveForSteer(pendingSteer)) {
+            pendingSteer.consumedByPriorTurn = true;
+          }
+        }
+      case AcpMessageUpdate():
+      case AcpContentChunkUpdate():
+        if (!acpMetaIsSubagentTurn(update.meta)) {
+          pendingSteer.clearPriorTurnPendingEcho();
+        }
+      case AcpToolCallUpdate():
+        pendingSteer.clearPriorTurnPendingEcho();
+      default:
+        break;
+    }
+  }
+
   void _onLiveRootStateUpdate(AcpStateUpdate update) {
     _liveRootExecutionState = update.state;
     final pending = _pendingV2Turn;
@@ -7009,6 +7372,12 @@ class _SessionController {
         pending != null &&
         !pending.completer.isCompleted &&
         identical(pending.attachment, attachment);
+    final pendingSteer = _pendingV2SteerTurn;
+    final matchesSteer =
+        pendingSteer != null &&
+        !pendingSteer.completer.isCompleted &&
+        !pendingSteer.consumedByPriorTurn &&
+        identical(pendingSteer.attachment, attachment);
 
     if (update.state == AcpSessionExecutionState.running ||
         update.state == AcpSessionExecutionState.requiresAction) {
@@ -7021,12 +7390,20 @@ class _SessionController {
         // not the completion of this prompt.
         pending.bufferedFastIdleOutcome = null;
       }
+      if (!matchesPending &&
+          matchesSteer &&
+          !pendingSteer.inserted &&
+          pendingSteer.sent &&
+          (!pendingSteer.wasForegroundActiveAtDispatch ||
+              pendingSteer.sawPriorForegroundIdle)) {
+        pendingSteer.bufferedFastIdleOutcome = null;
+      }
       return;
     }
 
     if (update.state != AcpSessionExecutionState.idle) return;
 
-    if (matchesPending) {
+    if (matchesPending || matchesSteer) {
       final outcome =
           update.stopReason == AcpStopReason.error && update.error != null
           ? _V2TurnOutcome.error(
@@ -7044,26 +7421,43 @@ class _SessionController {
                 extensions: update.extensions,
               ),
             );
-      if (pending.inserted) {
-        _pendingV2Turn = null;
-        pending.settle(outcome);
-        return;
-      }
-      if (!pending.sent) {
-        // Request has not started writing yet, so this idle belongs to prior
-        // work rather than the prompt being dispatched.
-      } else if (pending.wasForegroundActiveAtDispatch &&
-          !pending.sawPriorForegroundIdle) {
-        // Earlier foreground work was active at dispatch; its idle settles that
-        // earlier work and must not complete the newly queued prompt awaiting
-        // insertion.
-        pending.sawPriorForegroundIdle = true;
-      } else {
-        // Genuine fast idle after our prompt left the client (and after any
-        // prior foreground work already went idle). Buffer until the async ack
-        // confirms insertion so synchronous results or RPC errors stay intact.
-        pending.bufferedFastIdleOutcome = outcome;
-        return;
+      if (matchesPending) {
+        if (pending.inserted) {
+          _pendingV2Turn = null;
+          pending.settle(outcome);
+          return;
+        }
+        if (!pending.sent) {
+          // Request has not started writing yet, so this idle belongs to prior
+          // work rather than the prompt being dispatched.
+        } else if (pending.wasForegroundActiveAtDispatch &&
+            !pending.sawPriorForegroundIdle) {
+          // Earlier foreground work was active at dispatch; its idle settles
+          // that earlier work and must not complete the newly queued prompt
+          // awaiting insertion.
+          pending.sawPriorForegroundIdle = true;
+        } else {
+          // Genuine fast idle after our prompt left the client (and after any
+          // prior foreground work already went idle). Buffer until the async
+          // ack confirms insertion so synchronous results or RPC errors stay
+          // intact.
+          pending.bufferedFastIdleOutcome = outcome;
+          return;
+        }
+      } else if (matchesSteer) {
+        if (pendingSteer.inserted) {
+          pendingSteer.settle(outcome);
+          return;
+        }
+        if (pendingSteer.wasForegroundActiveAtDispatch &&
+            !pendingSteer.sawPriorForegroundIdle) {
+          // Earlier detached foreground work went idle before our steer prompt
+          // started its own turn.
+          pendingSteer.sawPriorForegroundIdle = true;
+        } else if (pendingSteer.sent) {
+          pendingSteer.bufferedFastIdleOutcome = outcome;
+          return;
+        }
       }
     }
     if (update.stopReason == AcpStopReason.error && update.error != null) {
@@ -7311,12 +7705,29 @@ class _SessionController {
     }
   }
 
+  String? _remoteIdForLocalUserPrompt(String localMessageId) {
+    final prefix = '${_key.acpSessionId}\u0000';
+    for (final MapEntry(:key, :value) in _remoteToLocalUserMessageIds.entries) {
+      if (value == localMessageId && key.startsWith(prefix)) {
+        return key.substring(prefix.length);
+      }
+    }
+    return null;
+  }
+
   void _correlateUserPromptMessageId({
     required String sessionId,
     required String localMessageId,
     required String remoteMessageId,
   }) {
     if (remoteMessageId == localMessageId) return;
+    if (sessionId == _key.acpSessionId) {
+      final pendingSteer = _pendingV2SteerTurn;
+      if (pendingSteer != null &&
+          localMessageId != pendingSteer.steerLocalMessageId) {
+        pendingSteer.bindPriorRemoteMessageId(localMessageId, remoteMessageId);
+      }
+    }
     final correlationKey = '$sessionId\u0000$remoteMessageId';
     final alreadyMaterialized = _timelineBuilder.snapshot().entries.any(
       (entry) =>
@@ -7340,6 +7751,12 @@ class _SessionController {
       );
     }
     _remoteToLocalUserMessageIds[correlationKey] = localMessageId;
+    if (sessionId == _key.acpSessionId) {
+      _timelineBuilder.correlatePromptRemoteMessageId(
+        localMessageId,
+        remoteMessageId,
+      );
+    }
   }
 
   AcpSessionUpdate _resolveCorrelatedTimelineUpdate(
@@ -8053,33 +8470,279 @@ class _SessionController {
       (p) => p.localMessageId == messageId,
     );
     if (queued == null) return null; // A stale tap after normal dispatch.
+    final steerAttachment = attachment;
+    final sessionId = _key.acpSessionId;
+    if (steerAttachment.initialization?.supportsSteering ?? false) {
+      return _steerViaExtension(
+        queued,
+        steerAttachment: steerAttachment,
+        sessionId: sessionId,
+        expectedTurnToken: expectedTurnToken,
+      );
+    }
+    if (steerAttachment.client.isV2) {
+      return _steerViaV2Prompt(
+        queued,
+        steerAttachment: steerAttachment,
+        sessionId: sessionId,
+      );
+    }
+    return _interruptAndSteerQueuedPrompt(
+      queued,
+      steerAttachment: steerAttachment,
+      sessionId: sessionId,
+      expectedTurnToken: expectedTurnToken,
+    );
+  }
+
+  Future<AcpSteeringOutcome?> _steerViaExtension(
+    _QueuedAcpPrompt queued, {
+    required _BridgeAttachment steerAttachment,
+    required String sessionId,
+    required int? expectedTurnToken,
+  }) async {
+    final messageId = queued.localMessageId;
     final active = _activePrompt;
     _applyReceivedSessionUpdates();
     _timelineBuilder.expectSteerEcho(messageId, queued.content);
     _update((s) => s.copyWith(steeringMessageId: messageId));
     var sent = false;
+    var fallbackToInterrupt = false;
+    var handedOffToInterrupt = false;
     AcpSteeringOutcome? outcome = AcpSteeringOutcome.declined;
     try {
-      outcome = await attachment.client.steer(
-        sessionId: _key.acpSessionId,
+      try {
+        final result = await steerAttachment.client.steer(
+          sessionId: sessionId,
+          content: queued.content,
+          onSent: () => sent = true,
+        );
+        outcome = result.outcome;
+        if (result.unsupported) {
+          fallbackToInterrupt = true;
+        } else if (outcome == AcpSteeringOutcome.injected) {
+          if (active != null) {
+            queued.completer.complete(
+              active.completer.future.onError<AcpRemoteException>(
+                (error, stack) => Error.throwWithStackTrace(
+                  AcpPromptFailedMidTurnException(error),
+                  stack,
+                ),
+              ),
+            );
+          } else {
+            // A reattached turn has no local prompt response to observe.
+            queued.completer.complete(
+              const AcpPromptResult(stopReason: AcpStopReason('unknown')),
+            );
+          }
+        }
+      } on Object catch (error, stack) {
+        if (error is AcpRemoteException && error.code == -32601) {
+          fallbackToInterrupt = true;
+          outcome = AcpSteeringOutcome.declined;
+        } else if (!sent ||
+            (error is AcpRemoteException &&
+                error is! AcpRequestCancelledException)) {
+          outcome = AcpSteeringOutcome.declined;
+        } else {
+          // Delivery is ambiguous. The composer offers explicit recovery rather
+          // than having the queue automatically send the same content again.
+          outcome = null;
+          queued.completer.completeError(error, stack);
+        }
+      }
+      if (fallbackToInterrupt &&
+          !_disposed &&
+          (_promptActive || _detachedTurnInFlight) &&
+          _promptQueue.contains(queued) &&
+          identical(attachment, steerAttachment) &&
+          _key.acpSessionId == sessionId &&
+          _holdsAttachment &&
+          !_historyReplayPublicationHeld &&
+          _replacementSessionId == null &&
+          _state.editingQueuedMessageId != messageId &&
+          (expectedTurnToken == null ||
+              _state.activeTurnToken == expectedTurnToken)) {
+        _timelineBuilder.forgetSteerEcho(messageId);
+        final restored = _timelineBuilder.restoreQueuedUserPrompt(
+          messageId,
+          queueOrder: [for (final item in _promptQueue) item.localMessageId],
+        );
+        if (restored != null) {
+          _update((s) => s.copyWith(timeline: restored));
+        }
+        handedOffToInterrupt = true;
+        return await _interruptAndSteerQueuedPrompt(
+          queued,
+          steerAttachment: steerAttachment,
+          sessionId: sessionId,
+          expectedTurnToken: expectedTurnToken,
+          alreadyHoldingSteeringLock: true,
+        );
+      }
+      return outcome;
+    } finally {
+      if (!handedOffToInterrupt) {
+        AcpTimeline? timeline;
+        if (outcome != AcpSteeringOutcome.declined) {
+          if (_promptQueue.remove(queued)) {
+            _queuedPromptBytes -= queued.encodedBytes;
+          }
+          _applyReceivedSessionUpdates();
+          timeline = outcome == AcpSteeringOutcome.injected
+              ? _timelineBuilder.markLocalUserPromptSent(messageId)
+              : _timelineBuilder.removeLocalUserPrompt(messageId);
+        } else {
+          _timelineBuilder.forgetSteerEcho(messageId);
+          if (!_promptQueue.contains(queued)) {
+            // Close or writer takeover already returned the rest of the queue.
+            if (!queued.completer.isCompleted) {
+              queued.completer.completeError(
+                isHeldElsewhere
+                    ? const AcpInputHeldElsewhereException(
+                        delivery: AcpInputDelivery.notSent,
+                      )
+                    : const AcpPromptNotSentException(),
+              );
+            }
+            timeline = _timelineBuilder.removeLocalUserPrompt(messageId);
+          } else {
+            timeline = _timelineBuilder.restoreQueuedUserPrompt(
+              messageId,
+              queueOrder: [
+                for (final item in _promptQueue) item.localMessageId,
+              ],
+            );
+          }
+        }
+        if (!_disposed) {
+          _update(
+            (s) => s.copyWith(clearSteeringMessageId: true, timeline: timeline),
+          );
+          unawaited(_drainPromptQueue());
+        }
+      }
+    }
+  }
+
+  Future<AcpSteeringOutcome?> _steerViaV2Prompt(
+    _QueuedAcpPrompt queued, {
+    required _BridgeAttachment steerAttachment,
+    required String sessionId,
+  }) async {
+    final messageId = queued.localMessageId;
+    final active = _activePrompt;
+    final activeV2Turn = _pendingV2Turn;
+    _applyReceivedSessionUpdates();
+    final ignoredPriorEchoes = [
+      for (final pending in _timelineBuilder.pendingPromptEchoesMatching(
+        queued.content,
+      ))
+        _V2SteerChunkEcho(
+          queued.content,
+          localMessageId: pending.localMessageId,
+          index: pending.index,
+          textOffset: pending.textOffset,
+          remoteId:
+              (pending.remoteMessageId != null &&
+                  pending.remoteMessageId!.isNotEmpty &&
+                  pending.remoteMessageId != pending.localMessageId)
+              ? pending.remoteMessageId
+              : _remoteIdForLocalUserPrompt(pending.localMessageId),
+          fromAmbiguousOther: pending.fromAmbiguousOther,
+        ),
+    ];
+    final knownPriorRemoteMessageIds = <String>[
+      if (active != null) ?_remoteIdForLocalUserPrompt(active.localMessageId),
+    ];
+    final steerTurn = _PendingV2Turn(
+      attachment: steerAttachment,
+      // When an owned Turn 1 is active, _pendingV2Turn absorbs Turn 1's idle.
+      // For a detached turn (no _pendingV2Turn), the first idle may belong to
+      // that detached turn rather than a newly started Turn 2.
+      wasForegroundActiveAtDispatch: activeV2Turn == null,
+      priorV2Turn: activeV2Turn,
+      priorLocalMessageId: active?.localMessageId,
+      steerLocalMessageId: messageId,
+      steerContent: queued.content,
+      ignoredPriorEchoes: ignoredPriorEchoes,
+      knownPriorRemoteMessageIds: knownPriorRemoteMessageIds,
+    );
+    _pendingV2SteerTurn = steerTurn;
+    _timelineBuilder.expectSteerEcho(messageId, queued.content);
+    _update((s) => s.copyWith(steeringMessageId: messageId));
+    var sent = false;
+    AcpSteeringOutcome? outcome = AcpSteeringOutcome.declined;
+    String? remoteMessageId;
+    _PendingV2Turn? adoptedTurn;
+    AcpPromptResult? adoptedSyncResult;
+    try {
+      final ackOrResult = await steerAttachment.client.prompt(
+        sessionId: sessionId,
         content: queued.content,
-        onSent: () => sent = true,
+        idempotencyKey: queued.idempotencyKey,
+        onSent: () {
+          sent = true;
+          steerTurn.sent = true;
+        },
+        onResponseReceived: (result) {
+          if (sessionId == _key.acpSessionId) {
+            if (result.messageId case final remoteId?
+                when remoteId.isNotEmpty) {
+              _timelineBuilder.correlatePromptRemoteMessageId(
+                messageId,
+                remoteId,
+              );
+            }
+          }
+          if (!result.isAsyncAck || steerTurn.consumedByPriorTurn) return;
+          if (_isPriorTurnActiveForSteer(steerTurn)) {
+            steerTurn.consumedByPriorTurn = true;
+          } else {
+            steerTurn.inserted = true;
+            if (steerTurn.bufferedFastIdleOutcome case final fastOutcome?) {
+              steerTurn.settle(fastOutcome);
+            }
+          }
+        },
       );
-      if (outcome == AcpSteeringOutcome.declined) return outcome;
-      if (active != null) {
-        queued.completer.complete(
-          active.completer.future.onError<AcpRemoteException>(
-            (error, stack) => Error.throwWithStackTrace(
-              AcpPromptFailedMidTurnException(error),
-              stack,
+      remoteMessageId = ackOrResult.messageId;
+      outcome = AcpSteeringOutcome.injected;
+      final turn1ConsumedSteer =
+          steerTurn.consumedByPriorTurn ||
+          _isPriorTurnActiveForSteer(steerTurn);
+      if (turn1ConsumedSteer) {
+        if (active != null) {
+          queued.completer.complete(
+            active.completer.future.onError<AcpRemoteException>(
+              (error, stack) => Error.throwWithStackTrace(
+                AcpPromptFailedMidTurnException(error),
+                stack,
+              ),
             ),
-          ),
-        );
+          );
+        } else {
+          // A reattached turn has no local prompt response to observe.
+          queued.completer.complete(
+            const AcpPromptResult(stopReason: AcpStopReason('unknown')),
+          );
+        }
+      } else if (ackOrResult.isAsyncAck) {
+        // Turn 1 finished while this v2 prompt was in flight, so the agent
+        // started a new turn for it. Adopt that turn until it goes idle.
+        adoptedTurn = steerTurn;
       } else {
-        // A reattached turn has no local prompt response to observe.
-        queued.completer.complete(
-          const AcpPromptResult(stopReason: AcpStopReason('unknown')),
-        );
+        adoptedSyncResult = ackOrResult;
+      }
+      if ((adoptedTurn != null || adoptedSyncResult != null) &&
+          _promptActive &&
+          activeV2Turn != null &&
+          activeV2Turn.completer.isCompleted) {
+        // Turn 1 settled its v2 completer, but _drainPromptQueue's continuation
+        // microtask has not exited yet. Wait for it while steeringMessageId is
+        // still held so it cannot start another prompt before we adopt Turn 2.
+        await _promptDrainDone?.future;
       }
       return outcome;
     } on Object catch (error, stack) {
@@ -8088,12 +8751,24 @@ class _SessionController {
               error is! AcpRequestCancelledException)) {
         return AcpSteeringOutcome.declined;
       }
-      // Delivery is ambiguous. The composer offers explicit recovery rather
-      // than having the queue automatically send the same content again.
+      // In ACP v2, -32800 on session/prompt means cancellation before
+      // insertion; report cancelled rather than ambiguous delivery so the
+      // composer offers cancelled recovery without auto-resending.
       outcome = null;
-      queued.completer.completeError(error, stack);
+      if (error is AcpRequestCancelledException) {
+        if (!queued.completer.isCompleted) {
+          queued.completer.complete(
+            const AcpPromptResult(stopReason: AcpStopReason.cancelled),
+          );
+        }
+      } else if (!queued.completer.isCompleted) {
+        queued.completer.completeError(error, stack);
+      }
       return null;
     } finally {
+      if (identical(_pendingV2SteerTurn, steerTurn)) {
+        _pendingV2SteerTurn = null;
+      }
       AcpTimeline? timeline;
       if (outcome != AcpSteeringOutcome.declined) {
         if (_promptQueue.remove(queued)) {
@@ -8106,14 +8781,336 @@ class _SessionController {
       } else {
         _timelineBuilder.forgetSteerEcho(messageId);
         if (!_promptQueue.contains(queued)) {
-          // Close or writer takeover already returned the rest of the queue.
-          queued.completer.completeError(const AcpPromptNotSentException());
+          if (!queued.completer.isCompleted) {
+            queued.completer.completeError(
+              isHeldElsewhere
+                  ? const AcpInputHeldElsewhereException(
+                      delivery: AcpInputDelivery.notSent,
+                    )
+                  : const AcpPromptNotSentException(),
+            );
+          }
           timeline = _timelineBuilder.removeLocalUserPrompt(messageId);
+        } else {
+          timeline = _timelineBuilder.restoreQueuedUserPrompt(
+            messageId,
+            queueOrder: [for (final item in _promptQueue) item.localMessageId],
+          );
         }
       }
-      if (!_disposed) {
+      if (_disposed) {
+        if (!queued.completer.isCompleted) {
+          if (adoptedSyncResult case final syncResult?) {
+            queued.completer.complete(syncResult);
+          } else if (adoptedTurn != null) {
+            queued.completer.completeError(
+              const AcpConnectionClosedException(),
+            );
+          }
+        }
+      } else {
+        if (outcome == AcpSteeringOutcome.injected &&
+            remoteMessageId != null &&
+            remoteMessageId.isNotEmpty) {
+          _correlateUserPromptMessageId(
+            sessionId: sessionId,
+            localMessageId: messageId,
+            remoteMessageId: remoteMessageId,
+          );
+          timeline = _timelineBuilder.snapshot();
+        }
+        if (adoptedSyncResult case final syncResult?) {
+          final endedTimeline = _endPromptTurn();
+          _update(
+            (s) => s.copyWith(
+              clearSteeringMessageId: true,
+              backgroundWork: _effectiveBackgroundWork(),
+              timeline: endedTimeline,
+              promptStatus: AcpPromptStatus.idle,
+              lastStopReason: syncResult.stopReason,
+              lastTurnUsage: syncResult.usage,
+              clearLastTurnUsage: syncResult.usage == null,
+              lastActivityAt: _clock(),
+            ),
+          );
+          if (!queued.completer.isCompleted) {
+            queued.completer.complete(syncResult);
+          }
+          unawaited(_drainPromptQueue());
+        } else if (adoptedTurn != null &&
+            !_promptActive &&
+            !_detachedTurnInFlight &&
+            identical(attachment, steerAttachment) &&
+            _holdsAttachment &&
+            _state.attached) {
+          _adoptV2SteerTurn(
+            queued,
+            adoptedTurn,
+            promptAttachment: steerAttachment,
+            timeline: timeline,
+          );
+        } else {
+          if (adoptedTurn != null && !queued.completer.isCompleted) {
+            queued.completer.complete(
+              const AcpPromptResult(stopReason: AcpStopReason('unknown')),
+            );
+          }
+          _update(
+            (s) => s.copyWith(clearSteeringMessageId: true, timeline: timeline),
+          );
+          unawaited(_drainPromptQueue());
+        }
+      }
+    }
+  }
+
+  void _adoptV2SteerTurn(
+    _QueuedAcpPrompt queued,
+    _PendingV2Turn v2Turn, {
+    required _BridgeAttachment promptAttachment,
+    required AcpTimeline? timeline,
+  }) {
+    _promptActive = true;
+    final drainDone = Completer<void>();
+    _promptDrainDone = drainDone;
+    _activePrompt = queued;
+    final turnToken = ++_activeTurnToken;
+    if (!v2Turn.completer.isCompleted) {
+      _pendingV2Turn = v2Turn;
+    }
+    v2Turn.inserted = true;
+    if (_backgroundWork.endAgentTurn()) {
+      _unpromptedTurnGeneration++;
+    }
+    _update(
+      (s) => s.copyWith(
+        clearSteeringMessageId: true,
+        backgroundWork: _effectiveBackgroundWork(),
+        promptStatus: AcpPromptStatus.streaming,
+        activeTurnToken: turnToken,
+        clearLastStopReason: true,
+        clearError: true,
+        lastActivityAt: _clock(),
+        timeline: timeline,
+      ),
+    );
+    if (v2Turn.bufferedFastIdleOutcome case final fastOutcome?) {
+      if (identical(_pendingV2Turn, v2Turn)) {
+        _pendingV2Turn = null;
+      }
+      v2Turn.settle(fastOutcome);
+    }
+    unawaited(
+      _finishAdoptedV2Turn(
+        queued,
+        v2Turn,
+        promptAttachment: promptAttachment,
+        drainDone: drainDone,
+      ),
+    );
+  }
+
+  Future<void> _finishAdoptedV2Turn(
+    _QueuedAcpPrompt queued,
+    _PendingV2Turn v2Turn, {
+    required _BridgeAttachment promptAttachment,
+    required Completer<void> drainDone,
+  }) async {
+    try {
+      final outcome = await v2Turn.completer.future;
+      if (outcome.error case final turnError?) {
+        Error.throwWithStackTrace(turnError, StackTrace.current);
+      }
+      final result = outcome.result!;
+      final endedTimeline = _endPromptTurn();
+      _update(
+        (s) => s.copyWith(
+          backgroundWork: _effectiveBackgroundWork(),
+          timeline: endedTimeline,
+          promptStatus: AcpPromptStatus.idle,
+          lastStopReason: result.stopReason,
+          lastTurnUsage: result.usage,
+          clearLastTurnUsage: result.usage == null,
+          lastActivityAt: _clock(),
+        ),
+      );
+      if (!queued.completer.isCompleted) {
+        queued.completer.complete(result);
+      }
+    } on Object catch (error, stackTrace) {
+      if (identical(_pendingV2Turn, v2Turn)) {
+        _pendingV2Turn = null;
+      }
+      if (error is AcpRemoteException &&
+          AcpCopilotEventBridge.isDeadSessionError(error)) {
+        promptAttachment.markTerminated();
+      }
+      final detached =
+          !identical(attachment, promptAttachment) ||
+          !_holdsAttachment ||
+          !_state.attached ||
+          _state.status == AcpConnectionStatus.detached;
+      if (detached && isHeldElsewhere) {
+        _completeHeldElsewherePrompt(queued, promptAttachment);
+        return;
+      }
+      if (detached) {
+        if (!queued.completer.isCompleted) {
+          queued.completer.completeError(error, stackTrace);
+        }
+        return;
+      }
+      if (error is AcpRequestCancelledException) {
+        const result = AcpPromptResult(stopReason: AcpStopReason.cancelled);
+        final endedTimeline = _endPromptTurn();
         _update(
-          (s) => s.copyWith(clearSteeringMessageId: true, timeline: timeline),
+          (s) => s.copyWith(
+            backgroundWork: _effectiveBackgroundWork(),
+            timeline: endedTimeline,
+            promptStatus: AcpPromptStatus.idle,
+            lastStopReason: result.stopReason,
+            lastActivityAt: _clock(),
+          ),
+        );
+        if (!queued.completer.isCompleted) {
+          queued.completer.complete(result);
+        }
+        return;
+      }
+      _applyReceivedSessionUpdates();
+      final mapped = _mapClientError(error);
+      _backgroundWork.endAgentTurn();
+      _update(
+        (s) => s.copyWith(
+          backgroundWork: _effectiveBackgroundWork(),
+          status: mapped.kind.requiresAuthentication
+              ? AcpConnectionStatus.authenticationRequired
+              : s.status,
+          pendingAuthentication: mapped.kind.requiresAuthentication,
+          promptStatus: AcpPromptStatus.idle,
+          error: mapped,
+          timeline: _timelineBuilder.snapshot(),
+        ),
+      );
+      if (!queued.completer.isCompleted) {
+        queued.completer.completeError(
+          error is AcpRemoteException
+              ? AcpPromptFailedMidTurnException(error)
+              : error,
+          stackTrace,
+        );
+      }
+    } finally {
+      if (identical(_activePrompt, queued)) {
+        _activePrompt = null;
+      }
+      _promptActive = false;
+      if (identical(_promptDrainDone, drainDone)) {
+        _promptDrainDone = null;
+      }
+      if (!drainDone.isCompleted) {
+        drainDone.complete();
+      }
+      _scheduleRecentPersistence();
+      if (!_disposed) {
+        unawaited(_drainPromptQueue());
+      }
+    }
+  }
+
+  Future<AcpSteeringOutcome?> _interruptAndSteerQueuedPrompt(
+    _QueuedAcpPrompt queued, {
+    required _BridgeAttachment steerAttachment,
+    required String sessionId,
+    required int? expectedTurnToken,
+    bool alreadyHoldingSteeringLock = false,
+  }) async {
+    final messageId = queued.localMessageId;
+    if (_disposed ||
+        !identical(attachment, steerAttachment) ||
+        _key.acpSessionId != sessionId ||
+        !_holdsAttachment ||
+        _historyReplayPublicationHeld ||
+        _replacementSessionId != null ||
+        _state.editingQueuedMessageId == messageId ||
+        (expectedTurnToken != null &&
+            _state.activeTurnToken != expectedTurnToken) ||
+        !_promptQueue.contains(queued)) {
+      if (alreadyHoldingSteeringLock) {
+        AcpTimeline? timeline;
+        if (!_promptQueue.contains(queued)) {
+          if (!queued.completer.isCompleted) {
+            queued.completer.completeError(
+              isHeldElsewhere
+                  ? const AcpInputHeldElsewhereException(
+                      delivery: AcpInputDelivery.notSent,
+                    )
+                  : const AcpPromptNotSentException(),
+            );
+          }
+          timeline = _timelineBuilder.removeLocalUserPrompt(messageId);
+        }
+        if (!_disposed) {
+          _update(
+            (s) => s.copyWith(clearSteeringMessageId: true, timeline: timeline),
+          );
+          unawaited(_drainPromptQueue());
+        }
+      }
+      return null;
+    }
+    if (!_promptActive && !_detachedTurnInFlight) {
+      if (alreadyHoldingSteeringLock && !_disposed) {
+        _update((s) => s.copyWith(clearSteeringMessageId: true));
+        unawaited(_drainPromptQueue());
+      }
+      return AcpSteeringOutcome.declined;
+    }
+    final previousStatus = _state.promptStatus;
+    _update(
+      (s) => s.copyWith(
+        steeringMessageId: messageId,
+        promptStatus: AcpPromptStatus.cancelling,
+      ),
+    );
+    var cancelled = false;
+    try {
+      await steerAttachment.client.cancel(sessionId);
+      cancelled = true;
+      return AcpSteeringOutcome.interrupted;
+    } on Object {
+      return AcpSteeringOutcome.declined;
+    } finally {
+      AcpTimeline? timeline;
+      if (!_promptQueue.contains(queued)) {
+        // Close or writer takeover cleared the queue while cancel was awaited.
+        if (!queued.completer.isCompleted) {
+          queued.completer.completeError(
+            isHeldElsewhere
+                ? const AcpInputHeldElsewhereException(
+                    delivery: AcpInputDelivery.notSent,
+                  )
+                : const AcpPromptNotSentException(),
+          );
+        }
+        timeline = _timelineBuilder.removeLocalUserPrompt(messageId);
+      } else if (cancelled) {
+        _promptQueue
+          ..remove(queued)
+          ..addFirst(queued);
+        timeline = _timelineBuilder.promoteQueuedUserPrompt(messageId);
+      }
+      if (!_disposed) {
+        final restoreStatus =
+            !cancelled && _state.promptStatus == AcpPromptStatus.cancelling
+            ? previousStatus
+            : null;
+        _update(
+          (s) => s.copyWith(
+            clearSteeringMessageId: true,
+            promptStatus: restoreStatus,
+            timeline: timeline,
+          ),
         );
         unawaited(_drainPromptQueue());
       }
@@ -8144,6 +9141,8 @@ class _SessionController {
       return;
     }
     _promptActive = true;
+    final drainDone = Completer<void>();
+    _promptDrainDone = drainDone;
     try {
       while (_promptQueue.isNotEmpty &&
           _dispatchHolds == 0 &&
@@ -8207,6 +9206,39 @@ class _SessionController {
             onSent: () {
               sent = true;
               v2Turn?.sent = true;
+            },
+            onResponseReceived: (result) {
+              if (v2Turn != null) {
+                if (result.isAsyncAck) {
+                  v2Turn.inserted = true;
+                  if (v2Turn.bufferedFastIdleOutcome case final fastOutcome?) {
+                    if (identical(_pendingV2Turn, v2Turn)) {
+                      _pendingV2Turn = null;
+                    }
+                    v2Turn.settle(fastOutcome);
+                  }
+                } else {
+                  if (identical(_pendingV2Turn, v2Turn)) {
+                    _pendingV2Turn = null;
+                  }
+                  v2Turn.settle(_V2TurnOutcome.result(result));
+                }
+              }
+              if (result.messageId case final remoteId?
+                  when remoteId.isNotEmpty) {
+                _timelineBuilder.correlatePromptRemoteMessageId(
+                  queued.localMessageId,
+                  remoteId,
+                );
+                final pendingSteer = _pendingV2SteerTurn;
+                if (pendingSteer != null &&
+                    queued.localMessageId != pendingSteer.steerLocalMessageId) {
+                  pendingSteer.bindPriorRemoteMessageId(
+                    queued.localMessageId,
+                    remoteId,
+                  );
+                }
+              }
             },
           );
           if (ackOrResult.messageId case final remoteMessageId?
@@ -8348,6 +9380,12 @@ class _SessionController {
     } finally {
       _activePrompt = null;
       _promptActive = false;
+      if (identical(_promptDrainDone, drainDone)) {
+        _promptDrainDone = null;
+      }
+      if (!drainDone.isCompleted) {
+        drainDone.complete();
+      }
       _scheduleRecentPersistence();
     }
   }
@@ -9359,6 +10397,9 @@ class _SessionController {
     final pending = _pendingV2Turn;
     _pendingV2Turn = null;
     pending?.settle(_V2TurnOutcome.error(error));
+    final pendingSteer = _pendingV2SteerTurn;
+    _pendingV2SteerTurn = null;
+    pendingSteer?.settle(_V2TurnOutcome.error(error));
   }
 
   Future<void> _cancelSubscriptions() async {

@@ -18,6 +18,7 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
@@ -40,10 +41,14 @@ import '../../helpers/acp_background_probe.dart';
 /// and can push server-initiated notifications and permission requests.
 class _FakeAcpServer implements AcpTransport {
   _FakeAcpServer({
+    this.protocolV2 = false,
     this.supportsResume = true,
     this.supportsSteering = false,
     this.steeringAgentInfo,
     this.requireSteeringNegotiation = false,
+    this.steeringReason,
+    this.steeringErrorCode,
+    this.failCancel = false,
     this.supportsLoad = true,
     this.authMethods = const <Map<String, Object?>>[],
     this.failNewSession = false,
@@ -90,14 +95,20 @@ class _FakeAcpServer implements AcpTransport {
   /// Called right after `session/fork` is answered.
   void Function()? onForkAnswered;
 
+  final bool protocolV2;
   final bool supportsResume;
   final bool supportsSteering;
   final Map<String, Object?>? steeringAgentInfo;
   final bool requireSteeringNegotiation;
+  final String? steeringReason;
+  final int? steeringErrorCode;
+  bool failCancel;
   Completer<void>? promptWriteGate;
   final steeringGate = Completer<String>();
   final steeringRequests = <Map<String, Object?>>[];
   final promptInputs = <Object?>[];
+  final promptParams = <Map<String, Object?>>[];
+  int _v2MessageCounter = 0;
 
   /// Advertises `agentCapabilities.auth.logout`.
   final bool supportsLogout;
@@ -216,6 +227,9 @@ class _FakeAcpServer implements AcpTransport {
 
     if (id == null) {
       if (method == 'session/cancel') {
+        if (failCancel) {
+          throw StateError('cancel transport failed');
+        }
         final params = (message['params']! as Map).cast<String, Object?>();
         cancelledSessions.add(params['sessionId']! as String);
       }
@@ -239,6 +253,34 @@ class _FakeAcpServer implements AcpTransport {
         final advertiseSteering =
             supportsSteering &&
             (!requireSteeringNegotiation || clientSteeringNegotiated);
+        if (protocolV2) {
+          _reply(id, {
+            'protocolVersion': 2,
+            'info':
+                steeringAgentInfo ??
+                const {
+                  'name': '@agentclientprotocol/claude-agent-acp',
+                  'title': 'Claude Agent',
+                  'version': '0.115.0',
+                },
+            if (advertiseSteering)
+              '_meta': {
+                'steering': {'supported': true},
+              },
+            'capabilities': {
+              'session': {
+                if (supportsLoad) 'load': <String, Object?>{},
+                if (supportsResume) 'resume': <String, Object?>{},
+                if (storedSessions != null) 'list': <String, Object?>{},
+                'fork': <String, Object?>{},
+                'close': <String, Object?>{},
+                'delete': <String, Object?>{},
+              },
+            },
+            if (authMethods.isNotEmpty) 'authMethods': authMethods,
+          });
+          break;
+        }
         _reply(id, {
           'protocolVersion': 1,
           if (steeringAgentInfo != null)
@@ -380,13 +422,22 @@ class _FakeAcpServer implements AcpTransport {
         );
         // Leave the write path available while the provider decides.
         unawaited(
-          steeringGate.future.then(
-            (outcome) => _reply(id, {'outcome': outcome}),
-          ),
+          steeringGate.future.then((outcome) {
+            if (steeringErrorCode case final code?) {
+              _replyError(id, code, 'Steering error');
+            } else {
+              _reply(id, {
+                'outcome': outcome,
+                if (steeringReason != null) 'reason': steeringReason,
+              });
+            }
+          }),
         );
       case 'session/prompt':
-        promptInputs.add((message['params']! as Map)['prompt']);
-        promptSessionIds.add((message['params']! as Map)['sessionId']);
+        final params = (message['params']! as Map).cast<String, Object?>();
+        promptParams.add(params);
+        promptInputs.add(params['prompt']);
+        promptSessionIds.add(params['sessionId']);
         if (promptRequiresAuthentication && !authenticated) {
           _replyError(id, -32000, 'Authentication required');
         } else if (promptErrorMessage != null) {
@@ -394,6 +445,15 @@ class _FakeAcpServer implements AcpTransport {
         } else if (holdPrompts) {
           _heldPromptIds.addLast(id);
           await promptWriteGate?.future;
+        } else if (protocolV2) {
+          final msgId = 'v2-msg-${++_v2MessageCounter}';
+          final sid = params['sessionId'] as String? ?? '';
+          _reply(id, {'messageId': msgId});
+          pushUpdate(sid, {
+            'sessionUpdate': 'state_update',
+            'state': 'idle',
+            'stopReason': 'end_turn',
+          });
         } else {
           _reply(id, {'stopReason': 'end_turn'});
         }
@@ -423,9 +483,78 @@ class _FakeAcpServer implements AcpTransport {
     }
   }
 
-  void completeNextPrompt() {
+  void completeNextPrompt({String stopReason = 'end_turn'}) {
     final id = _heldPromptIds.removeFirst();
-    _reply(id, {'stopReason': 'end_turn'});
+    _reply(id, {'stopReason': stopReason});
+  }
+
+  /// Answers the oldest held ACP v2 prompt with an async insertion ack.
+  String ackNextV2Prompt({String? messageId}) {
+    final id = _heldPromptIds.removeFirst();
+    final msgId = messageId ?? 'v2-msg-${++_v2MessageCounter}';
+    _reply(id, {'messageId': msgId});
+    return msgId;
+  }
+
+  /// Answers the oldest held ACP v2 prompt with an async insertion ack and
+  /// emits a root `state_update` in the same transport chunk, before any
+  /// microtask continuation can run between frames.
+  String ackNextV2PromptAndPushV2State(
+    String sessionId,
+    String state, {
+    String? messageId,
+    String? stopReason,
+  }) {
+    final id = _heldPromptIds.removeFirst();
+    final msgId = messageId ?? 'v2-msg-${++_v2MessageCounter}';
+    _pushChunk([
+      {
+        'jsonrpc': '2.0',
+        'id': id,
+        'result': {'messageId': msgId},
+      },
+      {
+        'jsonrpc': '2.0',
+        'method': 'session/update',
+        'params': {
+          'sessionId': sessionId,
+          'update': {
+            'sessionUpdate': 'state_update',
+            'state': state,
+            'stopReason': ?stopReason,
+          },
+        },
+      },
+    ]);
+    return msgId;
+  }
+
+  /// Removes and returns the oldest held JSON-RPC prompt request ID.
+  Object takeNextHeldPromptId() => _heldPromptIds.removeFirst();
+
+  /// Emits multiple JSON-RPC frames in a single transport chunk.
+  void pushRawChunk(List<Map<String, Object?>> messages) =>
+      _pushChunk(messages);
+
+  /// Answers the oldest held prompt with `-32800` (cancelled before insertion).
+  void cancelNextHeldPrompt() {
+    final id = _heldPromptIds.removeFirst();
+    _replyError(id, -32800, 'Request cancelled');
+  }
+
+  /// Emits an ACP v2 root `state_update` notification.
+  void pushV2State(
+    String sessionId,
+    String state, {
+    String? stopReason,
+    Map<String, Object?>? error,
+  }) {
+    pushUpdate(sessionId, {
+      'sessionUpdate': 'state_update',
+      'state': state,
+      'stopReason': ?stopReason,
+      'error': ?error,
+    });
   }
 
   /// Answers the oldest held prompt with a JSON-RPC error.
@@ -492,6 +621,12 @@ class _FakeAcpServer implements AcpTransport {
   void _push(Map<String, Object?> message) {
     if (closed) return;
     _incoming.add(utf8.encode('${jsonEncode(message)}\n'));
+  }
+
+  void _pushChunk(List<Map<String, Object?>> messages) {
+    if (closed) return;
+    final payload = messages.map((m) => '${jsonEncode(m)}\n').join();
+    _incoming.add(utf8.encode(payload));
   }
 
   @override
@@ -4125,10 +4260,8 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(waiting.queued, isTrue);
           expect(
             manager.state.byKeyValue(key.value)!.canSteerQueuedPrompt,
-            isFalse,
+            isTrue,
           );
-          await manager.steerQueuedPrompt(key, waiting.messageId!);
-          expect(server.steeringRequests, isEmpty);
 
           server.completeNextPrompt();
           await first;
@@ -4151,6 +4284,1087 @@ void registerDomainServicesAcpSessionManagerTests() {
           );
         },
       );
+
+      test('ACP v2 agents without _meta.steering steer via concurrent session/prompt', () async {
+        final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
+        final local = buildManagerWith(
+          _FakeConnector(serverFactory: (_, _) => server),
+        );
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+        expect(local.state.byKeyValue(key.value)!.initialization?.isV2, isTrue);
+        expect(
+          local.state.byKeyValue(key.value)!.initialization?.supportsSteering,
+          isFalse,
+        );
+        expect(
+          local.state
+              .byKeyValue(key.value)!
+              .initialization
+              ?.supportsNativeSteering,
+          isTrue,
+        );
+
+        final active = local.prompt(key, const [AcpTextContent('active')]);
+        await _pump();
+        server
+          ..ackNextV2Prompt(messageId: 'srv-1')
+          ..pushV2State(key.acpSessionId, 'running');
+        await _pump();
+
+        String? queuedId;
+        final steered = local.prompt(key, const [
+          AcpTextContent('change course'),
+        ], onQueued: (id) => queuedId = id);
+        await _pump();
+        expect(local.state.byKeyValue(key.value)!.canSteerQueuedPrompt, isTrue);
+
+        final steerCall = local.steerQueuedPrompt(key, queuedId!);
+        await _pump();
+        expect(server.steeringRequests, isEmpty);
+        expect(server.promptInputs, [
+          [const AcpTextContent('active').toJson()],
+          [const AcpTextContent('change course').toJson()],
+        ]);
+        expect(server.promptParams[1]['idempotencyKey'], isA<String>());
+
+        // Server echoes the steered prompt as a v2 user_message, streams its
+        // reply, sends a content: null upsert and a content update for the same
+        // remote ID before the ACK, and THEN acknowledges insertion. The
+        // steered prompt must land above its reply and update in place without
+        // leaving an empty duplicate.
+        server
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message',
+            'messageId': 'srv-2',
+            'content': [
+              {'type': 'text', 'text': 'change course'},
+            ],
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'agent_message',
+            'messageId': 'srv-a2',
+            'content': [
+              {'type': 'text', 'text': 'pivoting now'},
+            ],
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message',
+            'messageId': 'srv-2',
+            'content': null,
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message',
+            'messageId': 'srv-2',
+            'content': [
+              {'type': 'text', 'text': 'change course (edited)'},
+            ],
+          })
+          ..ackNextV2Prompt(messageId: 'srv-2');
+
+        expect(await steerCall, AcpSteeringOutcome.injected);
+        await _pump();
+        final timeline = local.state.byKeyValue(key.value)!.timeline;
+        expect(timeline.queuedPrompts, isEmpty);
+        expect(
+          timeline.entries
+              .whereType<AcpMessageEntry>()
+              .map(
+                (entry) => (
+                  entry.role,
+                  entry.content.isEmpty
+                      ? ''
+                      : (entry.content.single as AcpTextContent).text,
+                ),
+              )
+              .toList(),
+          [
+            (AcpMessageRole.user, 'active'),
+            (AcpMessageRole.user, 'change course (edited)'),
+            (AcpMessageRole.agent, 'pivoting now'),
+          ],
+        );
+
+        server.pushV2State(key.acpSessionId, 'idle', stopReason: 'end_turn');
+        expect((await active).stopReason, AcpStopReason.endTurn);
+        expect((await steered).stopReason, AcpStopReason.endTurn);
+        expect(
+          local.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.idle,
+        );
+      });
+
+      test('ACP v2 steer adopts Turn 2 when Turn 1 goes idle right before the steer ack', () async {
+        final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
+        final local = buildManagerWith(
+          _FakeConnector(serverFactory: (_, _) => server),
+        );
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+
+        final first = local.prompt(key, const [AcpTextContent('turn 1')]);
+        await _pump();
+        server
+          ..ackNextV2Prompt(messageId: 'srv-1')
+          ..pushV2State(key.acpSessionId, 'running');
+        await _pump();
+
+        String? secondId;
+        final second = local.prompt(key, const [
+          AcpTextContent('turn 2'),
+        ], onQueued: (id) => secondId = id);
+        final third = local.prompt(key, const [AcpTextContent('turn 3')]);
+        await _pump();
+
+        final steerCall = local.steerQueuedPrompt(key, secondId!);
+        await _pump();
+        expect(server.heldPromptCount, 1);
+
+        // Turn 1 goes idle and Turn 2's async ack arrives in the very same
+        // tick (before _drainPromptQueue finishes its continuation).
+        server
+          ..pushV2State(key.acpSessionId, 'idle', stopReason: 'end_turn')
+          ..pushV2State(key.acpSessionId, 'running')
+          ..ackNextV2Prompt(messageId: 'srv-2');
+
+        expect(await steerCall, AcpSteeringOutcome.injected);
+        expect((await first).stopReason, AcpStopReason.endTurn);
+        await _pump();
+
+        // Turn 2 must stay adopted as the active streaming turn; Turn 3
+        // remains queued until Turn 2 goes idle.
+        expect(
+          local.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.streaming,
+        );
+        expect(server.promptInputs, hasLength(2));
+        expect(
+          local.state.byKeyValue(key.value)!.timeline.queuedPrompts,
+          hasLength(1),
+        );
+
+        // Finishing Turn 2 dispatches Turn 3.
+        server.pushV2State(key.acpSessionId, 'idle', stopReason: 'end_turn');
+        expect((await second).stopReason, AcpStopReason.endTurn);
+        await _pump();
+        expect(server.promptInputs, hasLength(3));
+        server
+          ..ackNextV2Prompt(messageId: 'srv-3')
+          ..pushV2State(key.acpSessionId, 'idle', stopReason: 'end_turn');
+        expect((await third).stopReason, AcpStopReason.endTurn);
+        expect(
+          local.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.idle,
+        );
+      });
+
+      test('ACP v2 steer echoed before Turn 1 idle settles with Turn 1 when ack arrives after idle', () async {
+        final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
+        final local = buildManagerWith(
+          _FakeConnector(serverFactory: (_, _) => server),
+        );
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+
+        final first = local.prompt(key, const [AcpTextContent('turn 1')]);
+        await _pump();
+        server
+          ..ackNextV2Prompt(messageId: 'srv-1')
+          ..pushV2State(key.acpSessionId, 'running');
+        await _pump();
+
+        String? steerId;
+        final steered = local.prompt(key, const [
+          AcpTextContent('steer mid-turn'),
+        ], onQueued: (id) => steerId = id);
+        final nextQueued = local.prompt(key, const [
+          AcpTextContent('after turn 1'),
+        ]);
+        await _pump();
+
+        final steerCall = local.steerQueuedPrompt(key, steerId!);
+        await _pump();
+        expect(server.heldPromptCount, 1);
+
+        // Server consumes the steer inside Turn 1: echoes the steer, streams
+        // its reply, and ends Turn 1 BEFORE acknowledging the steer RPC.
+        server
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message',
+            'messageId': 'srv-2',
+            'content': [
+              {'type': 'text', 'text': 'steer mid-turn'},
+            ],
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'agent_message',
+            'messageId': 'srv-a2',
+            'content': [
+              {'type': 'text', 'text': 'handled in turn 1'},
+            ],
+          })
+          ..pushV2State(key.acpSessionId, 'idle', stopReason: 'end_turn');
+        await _pump();
+        expect((await first).stopReason, AcpStopReason.endTurn);
+
+        // Now the steer ACK arrives after Turn 1 already went idle.
+        server.ackNextV2Prompt(messageId: 'srv-2');
+
+        expect(await steerCall, AcpSteeringOutcome.injected);
+        expect((await steered).stopReason, AcpStopReason.endTurn);
+        await _pump();
+
+        // Must NOT adopt a phantom Turn 2: the next queued prompt must
+        // dispatch immediately!
+        expect(server.promptInputs, hasLength(3));
+        expect(server.promptInputs.last, [
+          const AcpTextContent('after turn 1').toJson(),
+        ]);
+        server
+          ..ackNextV2Prompt(messageId: 'srv-3')
+          ..pushV2State(key.acpSessionId, 'idle', stopReason: 'end_turn');
+        expect((await nextQueued).stopReason, AcpStopReason.endTurn);
+        expect(
+          local.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.idle,
+        );
+      });
+
+      test('ACP v2 steer ack arriving in the same chunk before Turn 1 idle settles with Turn 1', () async {
+        final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
+        final local = buildManagerWith(
+          _FakeConnector(serverFactory: (_, _) => server),
+        );
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+
+        final first = local.prompt(key, const [AcpTextContent('turn 1')]);
+        await _pump();
+        server
+          ..ackNextV2Prompt(messageId: 'srv-1')
+          ..pushV2State(key.acpSessionId, 'running');
+        await _pump();
+
+        String? steerId;
+        final steered = local.prompt(key, const [
+          AcpTextContent('steer right before idle'),
+        ], onQueued: (id) => steerId = id);
+        final nextQueued = local.prompt(key, const [
+          AcpTextContent('next after idle'),
+        ]);
+        await _pump();
+
+        final steerCall = local.steerQueuedPrompt(key, steerId!);
+        await _pump();
+        expect(server.heldPromptCount, 1);
+
+        // Deliver the steer ACK and Turn 1's idle in one transport chunk so
+        // the idle is processed synchronously before the ACK continuation
+        // microtask runs, with no prior steer echo.
+        server.ackNextV2PromptAndPushV2State(
+          key.acpSessionId,
+          'idle',
+          messageId: 'srv-2',
+          stopReason: 'end_turn',
+        );
+
+        expect(await steerCall, AcpSteeringOutcome.injected);
+        expect((await first).stopReason, AcpStopReason.endTurn);
+        expect((await steered).stopReason, AcpStopReason.endTurn);
+        await _pump();
+
+        // Must NOT adopt a phantom Turn 2: the next queued prompt dispatches
+        // immediately.
+        expect(server.promptInputs, hasLength(3));
+        expect(server.promptInputs.last, [
+          const AcpTextContent('next after idle').toJson(),
+        ]);
+        server
+          ..ackNextV2Prompt(messageId: 'srv-3')
+          ..pushV2State(key.acpSessionId, 'idle', stopReason: 'end_turn');
+        expect((await nextQueued).stopReason, AcpStopReason.endTurn);
+        expect(
+          local.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.idle,
+        );
+      });
+
+      test('ACP v2 identical steer preserves partial prior echo progress and settles with Turn 1', () async {
+        final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
+        final local = buildManagerWith(
+          _FakeConnector(serverFactory: (_, _) => server),
+        );
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+
+        // Turn 1 starts echoing "hello world" before its prompt ACK arrives.
+        final first = local.prompt(key, const [AcpTextContent('hello world')]);
+        await _pump();
+        server
+          ..pushV2State(key.acpSessionId, 'running')
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message_chunk',
+            'messageId': 'srv-1',
+            'content': {'type': 'text', 'text': 'hello '},
+          });
+        await _pump();
+
+        // Queue an identical prompt to steer and a third prompt behind it.
+        String? steerId;
+        final steered = local.prompt(key, const [
+          AcpTextContent('hello world'),
+        ], onQueued: (id) => steerId = id);
+        final nextQueued = local.prompt(key, const [
+          AcpTextContent('after turn 1'),
+        ]);
+        await _pump();
+
+        final steerCall = local.steerQueuedPrompt(key, steerId!);
+        await _pump();
+        expect(server.heldPromptCount, 2);
+
+        // Turn 1 finishes echoing its remaining chunk ("world") before its ACK,
+        // then Turn 1's ACK arrives, followed by the full steer echo and Turn 1
+        // going idle before the steer ACK.
+        server
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message_chunk',
+            'messageId': 'srv-1',
+            'content': {'type': 'text', 'text': 'world'},
+          })
+          ..ackNextV2Prompt(messageId: 'srv-1')
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message',
+            'messageId': 'srv-2',
+            'content': [
+              {'type': 'text', 'text': 'hello world'},
+            ],
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'agent_message',
+            'messageId': 'srv-a1',
+            'content': [
+              {'type': 'text', 'text': 'replied in turn 1'},
+            ],
+          })
+          ..pushV2State(key.acpSessionId, 'idle', stopReason: 'end_turn');
+        await _pump();
+        expect((await first).stopReason, AcpStopReason.endTurn);
+
+        // Now the steer ACK arrives after Turn 1 already went idle.
+        server.ackNextV2Prompt(messageId: 'srv-2');
+
+        expect(await steerCall, AcpSteeringOutcome.injected);
+        expect((await steered).stopReason, AcpStopReason.endTurn);
+        await _pump();
+
+        // Must NOT adopt a phantom Turn 2: the third prompt dispatches at once.
+        expect(server.promptInputs, hasLength(3));
+        expect(server.promptInputs.last, [
+          const AcpTextContent('after turn 1').toJson(),
+        ]);
+        final messages = local.state
+            .byKeyValue(key.value)!
+            .timeline
+            .entries
+            .whereType<AcpMessageEntry>()
+            .map(
+              (entry) => (
+                entry.role,
+                entry.content
+                    .whereType<AcpTextContent>()
+                    .map((b) => b.text)
+                    .join(),
+              ),
+            )
+            .toList();
+        expect(messages, [
+          (AcpMessageRole.user, 'hello world'),
+          (AcpMessageRole.user, 'hello world'),
+          (AcpMessageRole.agent, 'replied in turn 1'),
+          (AcpMessageRole.user, 'after turn 1'),
+        ]);
+
+        server
+          ..ackNextV2Prompt(messageId: 'srv-3')
+          ..pushV2State(key.acpSessionId, 'idle', stopReason: 'end_turn');
+        expect((await nextQueued).stopReason, AcpStopReason.endTurn);
+        expect(
+          local.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.idle,
+        );
+      });
+
+      test('ACP v2 identical steer preserves unlabelled partial prior echo progress', () async {
+        final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
+        final local = buildManagerWith(
+          _FakeConnector(serverFactory: (_, _) => server),
+        );
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+
+        final first = local.prompt(key, const [AcpTextContent('hello world')]);
+        await _pump();
+        server
+          ..pushV2State(key.acpSessionId, 'running')
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message_chunk',
+            'content': {'type': 'text', 'text': 'hello '},
+          });
+        await _pump();
+
+        String? steerId;
+        final steered = local.prompt(key, const [
+          AcpTextContent('hello world'),
+        ], onQueued: (id) => steerId = id);
+        final nextQueued = local.prompt(key, const [
+          AcpTextContent('after unlabelled'),
+        ]);
+        await _pump();
+
+        final steerCall = local.steerQueuedPrompt(key, steerId!);
+        await _pump();
+
+        server
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message_chunk',
+            'content': {'type': 'text', 'text': 'world'},
+          })
+          ..ackNextV2Prompt(messageId: 'srv-1')
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message_chunk',
+            'content': {'type': 'text', 'text': 'hello '},
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message_chunk',
+            'content': {'type': 'text', 'text': 'world'},
+          })
+          ..pushV2State(key.acpSessionId, 'idle', stopReason: 'end_turn');
+        await _pump();
+        expect((await first).stopReason, AcpStopReason.endTurn);
+
+        server.ackNextV2Prompt(messageId: 'srv-2');
+
+        expect(await steerCall, AcpSteeringOutcome.injected);
+        expect((await steered).stopReason, AcpStopReason.endTurn);
+        await _pump();
+
+        expect(server.promptInputs, hasLength(3));
+        expect(server.promptInputs.last, [
+          const AcpTextContent('after unlabelled').toJson(),
+        ]);
+        server
+          ..ackNextV2Prompt(messageId: 'srv-3')
+          ..pushV2State(key.acpSessionId, 'idle', stopReason: 'end_turn');
+        expect((await nextQueued).stopReason, AcpStopReason.endTurn);
+      });
+
+      test('ACP v2 identical steer distinguishes different remote messageId from incomplete prior echo', () async {
+        final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
+        final local = buildManagerWith(
+          _FakeConnector(serverFactory: (_, _) => server),
+        );
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+
+        final first = local.prompt(key, const [AcpTextContent('hello world')]);
+        await _pump();
+        server
+          ..pushV2State(key.acpSessionId, 'running')
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message_chunk',
+            'messageId': 'srv-1',
+            'content': {'type': 'text', 'text': 'hello '},
+          });
+        await _pump();
+
+        String? steerId;
+        final steered = local.prompt(key, const [
+          AcpTextContent('hello world'),
+        ], onQueued: (id) => steerId = id);
+        final nextQueued = local.prompt(key, const [
+          AcpTextContent('after interleaved'),
+        ]);
+        await _pump();
+
+        final steerCall = local.steerQueuedPrompt(key, steerId!);
+        await _pump();
+
+        // Steer's full echo (srv-2) arrives before Turn 1's remaining chunk
+        // ("world" on srv-1) and before either prompt ACK.
+        server
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message',
+            'messageId': 'srv-2',
+            'content': [
+              {'type': 'text', 'text': 'hello world'},
+            ],
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message_chunk',
+            'messageId': 'srv-1',
+            'content': {'type': 'text', 'text': 'world'},
+          })
+          ..ackNextV2Prompt(messageId: 'srv-1')
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'agent_message',
+            'messageId': 'srv-a1',
+            'content': [
+              {'type': 'text', 'text': 'handled both'},
+            ],
+          })
+          ..pushV2State(key.acpSessionId, 'idle', stopReason: 'end_turn');
+        await _pump();
+        expect((await first).stopReason, AcpStopReason.endTurn);
+
+        server.ackNextV2Prompt(messageId: 'srv-2');
+
+        expect(await steerCall, AcpSteeringOutcome.injected);
+        expect((await steered).stopReason, AcpStopReason.endTurn);
+        await _pump();
+
+        expect(server.promptInputs, hasLength(3));
+        expect(server.promptInputs.last, [
+          const AcpTextContent('after interleaved').toJson(),
+        ]);
+        final messages = local.state
+            .byKeyValue(key.value)!
+            .timeline
+            .entries
+            .whereType<AcpMessageEntry>()
+            .map(
+              (entry) => (
+                entry.role,
+                entry.content
+                    .whereType<AcpTextContent>()
+                    .map((b) => b.text)
+                    .join(),
+              ),
+            )
+            .toList();
+        expect(messages, [
+          (AcpMessageRole.user, 'hello world'),
+          (AcpMessageRole.user, 'hello world'),
+          (AcpMessageRole.agent, 'handled both'),
+          (AcpMessageRole.user, 'after interleaved'),
+        ]);
+
+        server
+          ..ackNextV2Prompt(messageId: 'srv-3')
+          ..pushV2State(key.acpSessionId, 'idle', stopReason: 'end_turn');
+        expect((await nextQueued).stopReason, AcpStopReason.endTurn);
+      });
+
+      test('ACP v2 single-chunk Turn 1 ACK, idle, Turn 2 running, and steer ACK keeps Turn 1 and Turn 2 outcomes separate', () async {
+        final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
+        final local = buildManagerWith(
+          _FakeConnector(serverFactory: (_, _) => server),
+        );
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+
+        final first = local.prompt(key, const [AcpTextContent('turn 1')]);
+        String? steerId;
+        final steered = local.prompt(key, const [
+          AcpTextContent('turn 2 steer'),
+        ], onQueued: (id) => steerId = id);
+        final third = local.prompt(key, const [AcpTextContent('turn 3')]);
+        await _pump();
+
+        final steerCall = local.steerQueuedPrompt(key, steerId!);
+        await _pump();
+        expect(server.heldPromptCount, 2);
+
+        final turn1Id = server.takeNextHeldPromptId();
+        final steerReqId = server.takeNextHeldPromptId();
+        server.pushRawChunk([
+          {
+            'jsonrpc': '2.0',
+            'id': turn1Id,
+            'result': {'messageId': 'srv-1'},
+          },
+          {
+            'jsonrpc': '2.0',
+            'method': 'session/update',
+            'params': {
+              'sessionId': key.acpSessionId,
+              'update': {
+                'sessionUpdate': 'state_update',
+                'state': 'idle',
+                'stopReason': 'end_turn',
+              },
+            },
+          },
+          {
+            'jsonrpc': '2.0',
+            'method': 'session/update',
+            'params': {
+              'sessionId': key.acpSessionId,
+              'update': {'sessionUpdate': 'state_update', 'state': 'running'},
+            },
+          },
+          {
+            'jsonrpc': '2.0',
+            'id': steerReqId,
+            'result': {'messageId': 'srv-2'},
+          },
+        ]);
+
+        // Turn 1 must already settle with end_turn while Turn 2 stays active.
+        expect((await first).stopReason, AcpStopReason.endTurn);
+        expect(await steerCall, AcpSteeringOutcome.injected);
+        await _pump();
+        expect(
+          local.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.streaming,
+        );
+        // Third prompt must wait until Turn 2 finishes.
+        expect(server.promptInputs, hasLength(2));
+
+        // Turn 2 ends with an error; only steered fails while Turn 1 already
+        // succeeded with end_turn.
+        final steeredError = expectLater(
+          steered,
+          throwsA(
+            isA<AcpPromptFailedMidTurnException>().having(
+              (error) => error.cause,
+              'cause',
+              isA<AcpRemoteException>().having(
+                (error) => error.message,
+                'message',
+                'turn 2 failed',
+              ),
+            ),
+          ),
+        );
+        server.pushV2State(
+          key.acpSessionId,
+          'idle',
+          stopReason: 'error',
+          error: {'code': -32000, 'message': 'turn 2 failed'},
+        );
+        await steeredError;
+        await _pump();
+
+        // Turn 3 dispatches after Turn 2 settles.
+        expect(server.promptInputs, hasLength(3));
+        server
+          ..ackNextV2Prompt(messageId: 'srv-3')
+          ..pushV2State(key.acpSessionId, 'idle', stopReason: 'end_turn');
+        expect((await third).stopReason, AcpStopReason.endTurn);
+      });
+
+      test('ACP v2 identical steer disambiguates post-steer partial prior chunk from full steer echo and pre-ACK edit', () async {
+        final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
+        final local = buildManagerWith(
+          _FakeConnector(serverFactory: (_, _) => server),
+        );
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+
+        final first = local.prompt(key, const [AcpTextContent('hello world')]);
+        String? steerId;
+        final steered = local.prompt(key, const [
+          AcpTextContent('hello world'),
+        ], onQueued: (id) => steerId = id);
+        await _pump();
+
+        final steerCall = local.steerQueuedPrompt(key, steerId!);
+        await _pump();
+
+        // Partial srv-1 chunk arrives AFTER steering starts, followed by a
+        // full srv-2 echo, a pre-ACK edit for srv-2, and srv-1's tail.
+        server
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message_chunk',
+            'messageId': 'srv-1',
+            'content': {'type': 'text', 'text': 'hello '},
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message',
+            'messageId': 'srv-2',
+            'content': [
+              {'type': 'text', 'text': 'hello world'},
+            ],
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message',
+            'messageId': 'srv-2',
+            'content': [
+              {'type': 'text', 'text': 'edited steer'},
+            ],
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message_chunk',
+            'messageId': 'srv-1',
+            'content': {'type': 'text', 'text': 'world'},
+          })
+          ..ackNextV2Prompt(messageId: 'srv-1')
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'agent_message',
+            'messageId': 'srv-a1',
+            'content': [
+              {'type': 'text', 'text': 'done'},
+            ],
+          })
+          ..pushV2State(key.acpSessionId, 'idle', stopReason: 'end_turn');
+        await _pump();
+        expect((await first).stopReason, AcpStopReason.endTurn);
+
+        server.ackNextV2Prompt(messageId: 'srv-2');
+        expect(await steerCall, AcpSteeringOutcome.injected);
+        expect((await steered).stopReason, AcpStopReason.endTurn);
+        await _pump();
+
+        final messages = local.state
+            .byKeyValue(key.value)!
+            .timeline
+            .entries
+            .whereType<AcpMessageEntry>()
+            .map(
+              (entry) => (
+                entry.role,
+                entry.content
+                    .whereType<AcpTextContent>()
+                    .map((b) => b.text)
+                    .join(),
+              ),
+            )
+            .toList();
+        expect(messages, [
+          (AcpMessageRole.user, 'hello world'),
+          (AcpMessageRole.user, 'edited steer'),
+          (AcpMessageRole.agent, 'done'),
+        ]);
+      });
+
+      test('ACP v2 chunked steer echo promotes prompt above reply and avoids duplicates on pre-ACK upsert and ACK', () async {
+        final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
+        final local = buildManagerWith(
+          _FakeConnector(serverFactory: (_, _) => server),
+        );
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+
+        final first = local.prompt(key, const [AcpTextContent('first')]);
+        await _pump();
+        server
+          ..ackNextV2Prompt(messageId: 'srv-1')
+          ..pushV2State(key.acpSessionId, 'running')
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'agent_message_chunk',
+            'messageId': 'srv-a1',
+            'content': {'type': 'text', 'text': 'working'},
+          });
+        await _pump();
+
+        String? steerId;
+        final steered = local.prompt(key, const [
+          AcpTextContent('follow up'),
+        ], onQueued: (id) => steerId = id);
+        await _pump();
+
+        final steerCall = local.steerQueuedPrompt(key, steerId!);
+        await _pump();
+
+        // Steer echo arrives as chunks, followed by the reply and a pre-ACK
+        // user_message upsert for srv-2, all before the steer ACK.
+        server
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message_chunk',
+            'messageId': 'srv-2',
+            'content': {'type': 'text', 'text': 'follow '},
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message_chunk',
+            'messageId': 'srv-2',
+            'content': {'type': 'text', 'text': 'up'},
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'agent_message_chunk',
+            'messageId': 'srv-a2',
+            'content': {'type': 'text', 'text': 'steer reply'},
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message',
+            'messageId': 'srv-2',
+            'content': [
+              {'type': 'text', 'text': 'follow up (edited)'},
+            ],
+          })
+          ..ackNextV2Prompt(messageId: 'srv-2')
+          ..pushV2State(key.acpSessionId, 'idle', stopReason: 'end_turn');
+
+        expect(await steerCall, AcpSteeringOutcome.injected);
+        expect((await first).stopReason, AcpStopReason.endTurn);
+        expect((await steered).stopReason, AcpStopReason.endTurn);
+        await _pump();
+
+        final timeline = local.state.byKeyValue(key.value)!.timeline;
+        expect(timeline.queuedPrompts, isEmpty);
+        final messages = timeline.entries
+            .whereType<AcpMessageEntry>()
+            .map(
+              (entry) => (
+                entry.role,
+                entry.content
+                    .whereType<AcpTextContent>()
+                    .map((b) => b.text)
+                    .join(),
+              ),
+            )
+            .toList();
+        expect(messages, [
+          (AcpMessageRole.user, 'first'),
+          (AcpMessageRole.agent, 'working'),
+          (AcpMessageRole.user, 'follow up (edited)'),
+          (AcpMessageRole.agent, 'steer reply'),
+        ]);
+      });
+
+      test(
+        'ACP v2 steer cancelled before insertion completes as cancelled',
+        () async {
+          final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
+          final local = buildManagerWith(
+            _FakeConnector(serverFactory: (_, _) => server),
+          );
+          final started = await local.startNewSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.claudeAgent,
+            cwd: '/workspace/app',
+          );
+          final key = (started as AcpSessionLaunchStarted).key;
+
+          final active = local.prompt(key, const [AcpTextContent('active')]);
+          await _pump();
+          server
+            ..ackNextV2Prompt(messageId: 'srv-1')
+            ..pushV2State(key.acpSessionId, 'running');
+          await _pump();
+
+          String? queuedId;
+          final steered = local.prompt(key, const [
+            AcpTextContent('cancelled steer'),
+          ], onQueued: (id) => queuedId = id);
+          await _pump();
+
+          final steerCall = local.steerQueuedPrompt(key, queuedId!);
+          await _pump();
+          server.cancelNextHeldPrompt();
+
+          expect(await steerCall, isNull);
+          expect((await steered).stopReason, AcpStopReason.cancelled);
+          expect(
+            local.state.byKeyValue(key.value)!.timeline.queuedPrompts,
+            isEmpty,
+          );
+
+          server.pushV2State(key.acpSessionId, 'idle', stopReason: 'cancelled');
+          expect((await active).stopReason, AcpStopReason.cancelled);
+        },
+      );
+
+      test('non-native v1 agents interrupt the active turn and promote the steered prompt', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!..holdPrompts = true;
+
+        final first = manager.prompt(key, const [AcpTextContent('first')]);
+        await _pump();
+        final second = manager.prompt(key, const [AcpTextContent('second')]);
+        String? thirdId;
+        final third = manager.prompt(key, const [
+          AcpTextContent('third'),
+        ], onQueued: (id) => thirdId = id);
+        await _pump();
+
+        final outcome = await manager.steerQueuedPrompt(key, thirdId!);
+        expect(outcome, AcpSteeringOutcome.interrupted);
+        expect(server.steeringRequests, isEmpty);
+        expect(server.cancelledSessions, [key.acpSessionId]);
+        expect(
+          manager.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.cancelling,
+        );
+        // Promoted ahead of `second` in the timeline queue.
+        expect(
+          manager.state
+              .byKeyValue(key.value)!
+              .timeline
+              .queuedPrompts
+              .map((entry) => (entry.content.single as AcpTextContent).text)
+              .toList(),
+          ['third', 'second'],
+        );
+
+        // Once the cancelled turn ends, `third` dispatches before `second`.
+        server.completeNextPrompt(stopReason: 'cancelled');
+        expect((await first).stopReason, AcpStopReason.cancelled);
+        await _pump();
+        expect(server.promptInputs, [
+          [const AcpTextContent('first').toJson()],
+          [const AcpTextContent('third').toJson()],
+        ]);
+
+        server.completeNextPrompt();
+        await third;
+        await _pump();
+        expect(server.promptInputs, [
+          [const AcpTextContent('first').toJson()],
+          [const AcpTextContent('third').toJson()],
+          [const AcpTextContent('second').toJson()],
+        ]);
+
+        server.completeNextPrompt();
+        await second;
+      });
+
+      test('interrupt-and-steer returns declined and keeps queue order when cancel fails', () async {
+        final server = _FakeAcpServer(failCancel: true)..holdPrompts = true;
+        final local = buildManagerWith(
+          _FakeConnector(serverFactory: (_, _) => server),
+        );
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+
+        final first = local.prompt(key, const [AcpTextContent('first')]);
+        await _pump();
+        final second = local.prompt(key, const [AcpTextContent('second')]);
+        String? thirdId;
+        final third = local.prompt(key, const [
+          AcpTextContent('third'),
+        ], onQueued: (id) => thirdId = id);
+        await _pump();
+
+        final firstFailure = expectLater(first, throwsA(isA<Object>()));
+        final secondFailure = expectLater(
+          second,
+          throwsA(isA<AcpPromptNotSentException>()),
+        );
+        final thirdFailure = expectLater(
+          third,
+          throwsA(isA<AcpPromptNotSentException>()),
+        );
+
+        expect(
+          await local.steerQueuedPrompt(key, thirdId!),
+          AcpSteeringOutcome.declined,
+        );
+        await firstFailure;
+        await secondFailure;
+        await thirdFailure;
+        expect(server.promptInputs, [
+          [const AcpTextContent('first').toJson()],
+        ]);
+      });
+
+      for (final (label, reason, errorCode) in [
+        ('reason unsupported (Any agent)', 'unsupported', null),
+        ('method not found (-32601)', null, -32601),
+      ]) {
+        test(
+          '_session/steering falls back to interrupt-and-steer on $label',
+          () async {
+            final server = _FakeAcpServer(
+              supportsSteering: true,
+              steeringAgentInfo: const {
+                'name': 'monkeymux-any-agent',
+                'version': '0.1.0',
+              },
+              steeringReason: reason,
+              steeringErrorCode: errorCode,
+            )..holdPrompts = true;
+            final local = buildManagerWith(
+              _FakeConnector(serverFactory: (_, _) => server),
+            );
+            final started = await local.startNewSession(
+              hostId: 1,
+              providerId: kAgentAnyProviderId,
+              cwd: '/workspace/app',
+            );
+            final key = (started as AcpSessionLaunchStarted).key;
+
+            final first = local.prompt(key, const [AcpTextContent('first')]);
+            await _pump();
+            final second = local.prompt(key, const [AcpTextContent('second')]);
+            String? thirdId;
+            final third = local.prompt(key, const [
+              AcpTextContent('third'),
+            ], onQueued: (id) => thirdId = id);
+            await _pump();
+
+            final steerCall = local.steerQueuedPrompt(key, thirdId!);
+            await _pump();
+            expect(server.steeringRequests, hasLength(1));
+
+            server.steeringGate.complete('promptRequired');
+            expect(await steerCall, AcpSteeringOutcome.interrupted);
+            expect(server.cancelledSessions, [key.acpSessionId]);
+            expect(
+              local.state.byKeyValue(key.value)!.promptStatus,
+              AcpPromptStatus.cancelling,
+            );
+
+            server.completeNextPrompt(stopReason: 'cancelled');
+            expect((await first).stopReason, AcpStopReason.cancelled);
+            await _pump();
+            expect(server.promptInputs, [
+              [const AcpTextContent('first').toJson()],
+              [const AcpTextContent('third').toJson()],
+            ]);
+
+            server.completeNextPrompt();
+            await third;
+            await _pump();
+            server.completeNextPrompt();
+            await second;
+          },
+        );
+      }
 
       test('cancelQueuedPrompt removes one queued message without affecting '
           'siblings or the active turn', () async {

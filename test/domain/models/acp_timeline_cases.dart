@@ -1997,6 +1997,283 @@ void registerDomainModelsAcpTimelineTests() {
         );
         expect(withRestricted.imageResults, AcpToolImageResults.restricted);
       });
+
+      test('promotes a queued prompt to the front and deduplicates v2 user_message steer echoes', () {
+        final builder = AcpTimelineBuilder()
+          ..appendLocalUserPrompt(const [AcpTextContent('first')]);
+        final u2 = builder.appendLocalUserPrompt(const [
+          AcpTextContent('second'),
+        ], queued: true);
+        final u3 = builder.appendLocalUserPrompt(const [
+          AcpTextContent('third'),
+        ], queued: true);
+
+        expect(builder.promoteQueuedUserPrompt(u2), isNull);
+        expect(builder.promoteQueuedUserPrompt('missing'), isNull);
+
+        final promoted = builder.promoteQueuedUserPrompt(u3);
+        expect(promoted, isNotNull);
+        expect(promoted!.queuedPrompts.map((entry) => entry.messageId), [
+          u3,
+          u2,
+        ]);
+
+        // Concurrent v2 steer registers an echo expectation while Turn 1's
+        // pending echo may still be open. When a live user_message echo
+        // arrives before the acknowledgement, the queued prompt moves into the
+        // timeline at the echo's position (above any subsequent reply), binds
+        // its remote messageId so pre-ACK content: null and replacement
+        // upserts update it in place without duplicating, and a later
+        // markLocalUserPromptSent is a no-op.
+        builder
+          ..expectSteerEcho(u3, const [AcpTextContent('third')])
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-u3',
+              'content': [
+                {'type': 'text', 'text': 'third'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message',
+              'messageId': 'srv-a3',
+              'content': [
+                {'type': 'text', 'text': 'reply to third'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-u3',
+              'content': null,
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-u3',
+              'content': [
+                {'type': 'text', 'text': 'third (edited)'},
+              ],
+            }),
+          )
+          ..markLocalUserPromptSent(u3);
+        final snapshot = builder.snapshot();
+        expect(snapshot.queuedPrompts.map((entry) => entry.messageId), [u2]);
+        final messages = snapshot.entries
+            .whereType<AcpMessageEntry>()
+            .map(
+              (entry) => (
+                entry.role,
+                entry.content.isEmpty
+                    ? ''
+                    : (entry.content.single as AcpTextContent).text,
+              ),
+            )
+            .toList();
+        expect(messages, [
+          (AcpMessageRole.user, 'first'),
+          (AcpMessageRole.user, 'third (edited)'),
+          (AcpMessageRole.agent, 'reply to third'),
+        ]);
+
+        // Restoring a promoted prompt puts it back in queue order cleanly.
+        final restored = builder.restoreQueuedUserPrompt(
+          u3,
+          queueOrder: [u3, u2],
+        );
+        expect(restored, isNotNull);
+        expect(restored!.queuedPrompts.map((entry) => entry.messageId), [
+          u3,
+          u2,
+        ]);
+        expect(
+          restored.entries
+              .whereType<AcpMessageEntry>()
+              .where((entry) => entry.role == AcpMessageRole.user)
+              .map((entry) => (entry.content.single as AcpTextContent).text),
+          ['first'],
+        );
+      });
+
+      test('disambiguates identical prompts when partial chunk arrives after steering starts', () {
+        final builder = AcpTimelineBuilder();
+        final original = builder.appendLocalUserPrompt(const [
+          AcpTextContent('hello world'),
+        ]);
+        final steered = builder.appendLocalUserPrompt(const [
+          AcpTextContent('hello world'),
+        ], queued: true);
+        builder
+          ..expectSteerEcho(steered, const [AcpTextContent('hello world')])
+          ..apply(_chunk('user_message_chunk', 'hello ', messageId: 'srv-1'));
+
+        // Partial chunk is still ambiguous; steered prompt stays queued.
+        expect(builder.snapshot().queuedPrompts.map((e) => e.messageId), [
+          steered,
+        ]);
+
+        // A full echo for srv-2 must bind to the steered prompt and preserve
+        // original's pending srv-1 chunk progress rather than overwriting
+        // original on a pre-ACK edit for srv-2.
+        builder
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'hello world'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'edited steer'},
+              ],
+            }),
+          )
+          ..apply(_chunk('user_message_chunk', 'world', messageId: 'srv-1'))
+          ..markLocalUserPromptSent(steered);
+
+        final snapshot = builder.snapshot();
+        expect(snapshot.queuedPrompts, isEmpty);
+        expect(
+          snapshot.entries
+              .whereType<AcpMessageEntry>()
+              .map(
+                (entry) => (
+                  entry.messageId,
+                  entry.content
+                      .whereType<AcpTextContent>()
+                      .map((b) => b.text)
+                      .join(),
+                ),
+              )
+              .toList(),
+          [(original, 'hello world'), (steered, 'edited steer')],
+        );
+      });
+
+      test('uses prompt ACK correlation to disambiguate pending chunk and full echoes', () {
+        final builder = AcpTimelineBuilder();
+        final original = builder.appendLocalUserPrompt(const [
+          AcpTextContent('hello world'),
+        ]);
+        final steered = builder.appendLocalUserPrompt(const [
+          AcpTextContent('hello world'),
+        ], queued: true);
+        builder
+          ..expectSteerEcho(steered, const [AcpTextContent('hello world')])
+          ..apply(_chunk('user_message_chunk', 'hello ', messageId: 'srv-1'))
+          // Reversed identity: original's ACK proves srv-2 belongs to original,
+          // so the in-flight srv-1 partial chunk commits to steered.
+          ..correlatePromptRemoteMessageId(original, 'srv-2')
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'hello world'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'edited original'},
+              ],
+            }),
+          )
+          ..apply(_chunk('user_message_chunk', 'world', messageId: 'srv-1'))
+          ..markLocalUserPromptSent(steered);
+
+        final snapshot = builder.snapshot();
+        expect(snapshot.queuedPrompts, isEmpty);
+        expect(
+          snapshot.entries
+              .whereType<AcpMessageEntry>()
+              .map(
+                (entry) => (
+                  entry.messageId,
+                  entry.content
+                      .whereType<AcpTextContent>()
+                      .map((b) => b.text)
+                      .join(),
+                ),
+              )
+              .toList(),
+          [(original, 'edited original'), (steered, 'hello world')],
+        );
+      });
+
+      test('promotes queued prompt on chunked steer echo above reply without duplicating on upsert or ACK', () {
+        final builder = AcpTimelineBuilder();
+        final first = builder.appendLocalUserPrompt(const [
+          AcpTextContent('first'),
+        ]);
+        final steered = builder.appendLocalUserPrompt(const [
+          AcpTextContent('follow up'),
+        ], queued: true);
+        builder
+          ..expectSteerEcho(steered, const [AcpTextContent('follow up')])
+          ..apply(_chunk('user_message_chunk', 'follow ', messageId: 'srv-2'))
+          ..apply(_chunk('user_message_chunk', 'up', messageId: 'srv-2'));
+
+        // Chunked echo must already promote the queued prompt before the reply
+        // or ACK arrives.
+        expect(builder.snapshot().queuedPrompts, isEmpty);
+
+        builder
+          ..apply(
+            _chunk(
+              'agent_message_chunk',
+              'reply before ack',
+              messageId: 'srv-a2',
+            ),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'follow up (edited)'},
+              ],
+            }),
+          )
+          ..markLocalUserPromptSent(steered);
+
+        final snapshot = builder.snapshot();
+        expect(snapshot.queuedPrompts, isEmpty);
+        expect(
+          snapshot.entries
+              .whereType<AcpMessageEntry>()
+              .map(
+                (entry) => (
+                  entry.role,
+                  entry.messageId,
+                  entry.content
+                      .whereType<AcpTextContent>()
+                      .map((b) => b.text)
+                      .join(),
+                ),
+              )
+              .toList(),
+          [
+            (AcpMessageRole.user, first, 'first'),
+            (AcpMessageRole.user, steered, 'follow up (edited)'),
+            (AcpMessageRole.agent, 'srv-a2', 'reply before ack'),
+          ],
+        );
+      });
     });
   });
 }

@@ -815,6 +815,10 @@ final class AcpClient {
   /// request, or failed partway through writing it; a failure before it
   /// means the agent never saw the prompt.
   ///
+  /// [onResponseReceived], when provided, runs synchronously when the
+  /// JSON-RPC response frame is decoded, in wire order relative to subsequent
+  /// `session/update` notifications in the same transport read.
+  ///
   /// In ACP v2, returns an immediate asynchronous insertion acknowledgement
   /// (`isAsyncAck == true`, optional `messageId`), while turn completion
   /// arrives on `session/update` (`state_update` with `state: "idle"`).
@@ -825,6 +829,7 @@ final class AcpClient {
     AcpJsonMap meta = const <String, Object?>{},
     Duration? timeout,
     void Function()? onSent,
+    void Function(AcpPromptResult result)? onResponseReceived,
   }) async {
     final result = await connection.request(
       'session/prompt',
@@ -841,12 +846,22 @@ final class AcpClient {
       // so the generic short control-request deadline is a false timeout here.
       noTimeout: timeout == null,
       onWriteStarted: onSent,
+      onResult: onResponseReceived == null
+          ? null
+          : (rawResult) {
+              final object = AcpJson.object(rawResult);
+              if (object != null) {
+                onResponseReceived(
+                  AcpPromptResult.fromJson(object, isV2: isV2),
+                );
+              }
+            },
     );
     return AcpPromptResult.fromJson(_requireObject(result), isV2: isV2);
   }
 
   /// Offers input to the running turn, leaving idle fallback to the local queue.
-  Future<AcpSteeringOutcome> steer({
+  Future<AcpSteeringResult> steer({
     required String sessionId,
     required List<AcpContentBlock> content,
     required void Function() onSent,
@@ -866,9 +881,14 @@ final class AcpClient {
       },
       onWriteStarted: onSent,
     );
-    return switch (_requireObject(result)['outcome']) {
-      'injected' => AcpSteeringOutcome.injected,
-      'promptRequired' || 'failed' => AcpSteeringOutcome.declined,
+    final object = _requireObject(result);
+    final reason = AcpJson.string(object, 'reason');
+    return switch (object['outcome']) {
+      'injected' => const AcpSteeringResult(AcpSteeringOutcome.injected),
+      'promptRequired' || 'failed' => AcpSteeringResult(
+        AcpSteeringOutcome.declined,
+        unsupported: reason == 'unsupported',
+      ),
       _ => throw const AcpProtocolException('Unknown steering outcome.'),
     };
   }

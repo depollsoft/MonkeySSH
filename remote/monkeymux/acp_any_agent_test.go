@@ -63,6 +63,7 @@ type anyTestAgent struct {
 	prompts  []string
 	steers   []string
 	steerRaw []string
+	initRaw  []string
 	// opened lists the sessions the agent was asked for: the method and,
 	// for a stored one, its id.
 	opened []string
@@ -146,6 +147,9 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 			}
 			switch message.Method {
 			case "initialize":
+				a.mu.Lock()
+				a.initRaw = append(a.initRaw, string(line))
+				a.mu.Unlock()
 				write(`{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{%s}%s}}`, message.ID, a.caps, a.initExtra)
 			case "session/new":
 				a.mu.Lock()
@@ -1090,6 +1094,89 @@ func TestAnyAgentInitializeAdvertisesSteering(t *testing.T) {
 		t.Fatal(err)
 	}
 	anyTestContains(t, line, `"monkeymux-any-agent"`, `"steering":{"supported":true}`)
+}
+
+func TestAnyAgentNormalizesDualStackV2InitializeToV1(t *testing.T) {
+	dir := t.TempDir()
+	store, err := newAnyStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alpha := &anyTestAgent{
+		id:        "alpha",
+		setup:     anyTestAlphaSetup,
+		initExtra: `,"agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.115.0"},"_meta":{"steering":{"supported":true}}`,
+	}
+	agents := map[string]*anyTestAgent{"alpha": alpha}
+	inRead, inWrite := io.Pipe()
+	outRead, outWrite := io.Pipe()
+	router := newAnyAgentRouter(outWrite, store, func(agent handoffAgent, _ string) (*anyBackendProcess, error) {
+		return agents[agent.ID].launch(), nil
+	})
+	done := make(chan struct{})
+	go func() {
+		router.serve(inRead)
+		_ = outWrite.Close()
+		close(done)
+	}()
+	t.Cleanup(func() {
+		_ = inWrite.Close()
+		<-done
+	})
+
+	reader := bufio.NewReader(outRead)
+	write := func(line string) {
+		if _, err := fmt.Fprintln(inWrite, line); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readAnswer := func(id string) string {
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				t.Fatal(err)
+			}
+			var frame struct {
+				ID json.RawMessage `json:"id"`
+			}
+			if json.Unmarshal([]byte(line), &frame) == nil && string(frame.ID) == id {
+				return line
+			}
+		}
+	}
+
+	write(`{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":2,"info":{"name":"monkeyssh","version":"1"},"capabilities":{"_meta":{"steering":{"supported":true}}},"clientCapabilities":{"_meta":{"steering":{"supported":true}}},"clientInfo":{"name":"monkeyssh","version":"1"}}}`)
+	initReply := readAnswer(`"init"`)
+	anyTestContains(t, initReply, `"protocolVersion":1`, `"steering":{"supported":true}`)
+
+	write(`{"jsonrpc":"2.0","method":"_monkeymux/any_agent/configure","params":{"agents":[{"id":"alpha","label":"Alpha","command":"alpha"}]}}`)
+	write(`{"jsonrpc":"2.0","id":"new","method":"session/new","params":{"cwd":"/repo","mcpServers":[]}}`)
+	_ = readAnswer(`"new"`)
+
+	alpha.mu.Lock()
+	if len(alpha.initRaw) != 1 {
+		alpha.mu.Unlock()
+		t.Fatalf("alpha init calls = %d, want 1", len(alpha.initRaw))
+	}
+	gotInit := alpha.initRaw[0]
+	alpha.mu.Unlock()
+
+	var req struct {
+		Params map[string]json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(gotInit), &req); err != nil {
+		t.Fatalf("unmarshal backend initialize: %v", err)
+	}
+	if string(req.Params["protocolVersion"]) != "1" {
+		t.Fatalf("backend protocolVersion = %s, want 1", req.Params["protocolVersion"])
+	}
+	if _, hasInfo := req.Params["info"]; hasInfo {
+		t.Fatalf("backend initialize unexpectedly kept v2 info: %s", gotInit)
+	}
+	if _, hasCaps := req.Params["capabilities"]; hasCaps {
+		t.Fatalf("backend initialize unexpectedly kept v2 capabilities: %s", gotInit)
+	}
+	anyTestContains(t, string(req.Params["clientCapabilities"]), `"steering":{"supported":true}`)
 }
 
 func TestAnyAgentSteeringTargetsActiveTurnAndRecordsHistory(t *testing.T) {
