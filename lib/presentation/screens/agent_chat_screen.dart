@@ -73,6 +73,7 @@ import '../models/acp_ongoing_activity.dart';
 import '../models/acp_provider_chat_adapter.dart';
 import '../models/acp_resumable_sessions.dart';
 import '../models/acp_subagent_presentation.dart';
+import '../models/acp_task_board.dart';
 import '../models/acp_timeline.dart' as ui;
 import '../models/acp_timeline_mapper.dart';
 import '../models/acp_transcript_markdown.dart';
@@ -81,6 +82,7 @@ import '../providers/entity_list_providers.dart';
 import '../providers/push_page_focus.dart';
 import '../shortcuts/app_shortcut_scope.dart';
 import '../shortcuts/app_shortcuts.dart';
+import '../widgets/acp_agent_work_sheet.dart';
 import '../widgets/acp_auth_accounts.dart';
 import '../widgets/acp_auth_method_sheet.dart';
 import '../widgets/acp_chat_typography.dart';
@@ -796,6 +798,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   void _attachChatActions(AcpChatActionsController? actions) => actions?.attach(
     this,
     openSearch: _openSearch,
+    openTasks: _openTasks,
     exportTranscript: () => unawaited(_exportTranscript()),
     resumeSession: () => unawaited(_resumeStoredSession()),
     openSettings: () => unawaited(_openConfig()),
@@ -3134,7 +3137,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   void _handleHostedActivityChipTap() => unawaited(_openOngoingActivitySheet());
 
-  Future<void> _openOngoingActivitySheet() async {
+  void _openTasks() => unawaited(
+    _openOngoingActivitySheet(initialSection: AcpAgentWorkSection.tasks),
+  );
+
+  Future<void> _openOngoingActivitySheet({
+    AcpAgentWorkSection initialSection = AcpAgentWorkSection.activity,
+  }) async {
     if (!mounted || _ongoingActivitySheetRoute != null) return;
     final navigator = Navigator.of(context);
     final localizations = MaterialLocalizations.of(context);
@@ -3182,83 +3191,46 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                 entries,
                 manager.runningTerminals(session.key),
               );
-              final summary = resolveAcpOngoingActivitySummary(
+              final board = acpTaskBoard(session, entries);
+              final turnActive =
+                  session.promptStatus != AcpPromptStatus.idle ||
+                  session.hasActiveWork;
+              final isLive =
+                  session.attached &&
+                  session.status == AcpConnectionStatus.ready;
+              return AcpAgentWorkSheet(
                 items: items,
                 agents: agents,
-              );
-              final theme = Theme.of(context);
-              final colors = theme.colorScheme;
-              final bottomInset = MediaQuery.paddingOf(context).bottom;
-              if (summary == null) {
-                return Padding(
-                  padding: EdgeInsets.fromLTRB(20, 8, 20, 24 + bottomInset),
-                  child: Row(
-                    children: [
-                      Icon(
-                        Icons.check_circle_outline,
-                        size: 18,
-                        color: colors.onSurfaceVariant,
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          'No ongoing activity',
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            color: colors.onSurfaceVariant,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                );
-              }
-              final sheetSurface =
-                  theme.bottomSheetTheme.backgroundColor ?? colors.surface;
-              final maxHeight =
-                  MediaQuery.sizeOf(context).height * 0.55 + bottomInset;
-              return Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  AcpOngoingActivitySheetHeader(
-                    summary: summary,
-                    surfaceColor: sheetSurface,
-                  ),
-                  const Divider(height: 1),
-                  Flexible(
-                    child: AcpSubagentActions(
-                      onStop: _stopSubagent,
-                      onOpen: (child) {
-                        Navigator.of(sheetContext).pop();
-                        if (!mounted) return;
-                        _openLinkedSession(child);
-                      },
-                      child: AcpOngoingActivityList(
-                        items: items,
-                        agents: agents,
-                        maxHeight: maxHeight,
-                        padding: EdgeInsets.fromLTRB(
-                          6,
-                          4,
-                          6,
-                          FluttyTheme.spacingSm + bottomInset,
-                        ),
-                        surfaceColor: sheetSurface,
-                        onStop: _stopSubagent,
-                        onOpenAgent: (agent) {
-                          Navigator.of(sheetContext).pop();
-                          if (!mounted) return;
-                          _openSubagent(agent);
-                        },
-                        onSelect: (target) {
-                          Navigator.of(sheetContext).pop();
-                          if (!mounted) return;
-                          _selectActivity(target);
-                        },
-                      ),
-                    ),
-                  ),
-                ],
+                board: board,
+                turnActive: turnActive,
+                isLive: isLive,
+                initialSection: initialSection,
+                onStop: _stopSubagent,
+                onOpenLinkedSession: (child) {
+                  Navigator.of(sheetContext).pop();
+                  if (!mounted) return;
+                  _openLinkedSession(child);
+                },
+                onOpenAgent: (agent) {
+                  Navigator.of(sheetContext).pop();
+                  if (!mounted) return;
+                  _openSubagent(agent);
+                },
+                onSelect: (target) {
+                  Navigator.of(sheetContext).pop();
+                  if (!mounted) return;
+                  _selectActivity(target);
+                },
+                onOpenLocation: (location) {
+                  Navigator.of(sheetContext).pop();
+                  if (!mounted) return;
+                  _openLocation(location);
+                },
+                onTapLink: (text, href, title) {
+                  Navigator.of(sheetContext).pop();
+                  if (!mounted) return;
+                  _openMarkdownLink(text, href, title);
+                },
               );
             }
 
@@ -3299,6 +3271,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         entries,
         manager.runningTerminals(session.key),
       );
+      final board = acpTaskBoard(session, entries);
+      final turnActive =
+          session.promptStatus != AcpPromptStatus.idle || session.hasActiveWork;
+      final isLive =
+          session.attached && session.status == AcpConnectionStatus.ready;
       DateTime? earliestToolStartedAt;
       for (final tool in session.liveTools.values) {
         final startedAt = tool.startedAt;
@@ -3312,23 +3289,29 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         key: ValueKey(('acp-ongoing-activity', session.key)),
         items: items,
         agents: agents,
-        turnActive: session.promptStatus != AcpPromptStatus.idle,
+        board: board,
+        turnActive: turnActive,
         earliestToolStartedAt: earliestToolStartedAt,
         builder: (context, visibleItems, visibleAgents, visible) {
+          final summary = visible
+              ? resolveAcpOngoingActivitySummary(
+                  items: visibleItems,
+                  agents: visibleAgents,
+                  board: board,
+                  turnActive: turnActive,
+                )
+              : null;
           if (hostedInBottomBar) {
-            final summary = visible
-                ? resolveAcpOngoingActivitySummary(
-                    items: visibleItems,
-                    agents: visibleAgents,
-                  )
-                : null;
             _scheduleHostedActivityChipSync(
               summary == null
                   ? null
                   : AcpChatActivityChip(
                       label: summary.label,
+                      counter: summary.counter,
+                      counterLeads: summary.counterLeads,
                       icon: summary.icon,
                       needsInput: summary.needsInput,
+                      muted: summary.muted,
                       onTap: _handleHostedActivityChipTap,
                     ),
             );
@@ -3337,8 +3320,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           if (widget.chatActions != null) {
             _scheduleHostedActivityChipSync(null);
           }
-          final expanded =
-              visible && (visibleItems.isNotEmpty || visibleAgents.isNotEmpty);
+          final expanded = visible && summary != null;
           return AcpToolExpandTransition.builder(
             expanded: expanded,
             alignment: Alignment.bottomCenter,
@@ -3355,11 +3337,18 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               child: AcpOngoingActivityBar(
                 key: ValueKey(session.key),
                 agents: visibleAgents,
+                board: board,
+                turnActive: turnActive,
+                isLive: isLive,
                 onOpenAgent: _openSubagent,
                 items: visibleItems,
                 maxDetailHeight: height,
                 onSelect: _selectActivity,
                 onStop: _stopSubagent,
+                onExpandAllTasks: _openTasks,
+                onOpenLocation: _openLocation,
+                onTapLink: _openMarkdownLink,
+                onOpenChildSession: _openLinkedSession,
               ),
             ),
           );
@@ -3409,16 +3398,41 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     );
   }
 
+  int _resolveActivityEntryIndex(int fallbackIndex, String id) {
+    final entries = _lastEntries;
+    if (entries == null) return fallbackIndex;
+    bool matchesEntry(ui.AcpTimelineEntry entry) {
+      if (entry.id == id) return true;
+      if (entry is ui.AcpSubagentTranscriptEntry) {
+        if (entry.owner case final owner? when matchesEntry(owner)) {
+          return true;
+        }
+        for (final nested in entry.entries) {
+          if (matchesEntry(nested)) return true;
+        }
+      }
+      return false;
+    }
+
+    final atFallback = entries.elementAtOrNull(fallbackIndex);
+    if (atFallback != null && matchesEntry(atFallback)) return fallbackIndex;
+    for (var i = 0; i < entries.length; i++) {
+      if (matchesEntry(entries[i])) return i;
+    }
+    return fallbackIndex;
+  }
+
   void _selectActivity(AcpActivityTarget target) {
     if (!mounted) return;
     switch (target) {
       case AcpActivityEntryTarget(:final index, :final id):
-        final entry = _lastEntries?.elementAtOrNull(index);
+        final resolvedIndex = _resolveActivityEntryIndex(index, id);
+        final entry = _lastEntries?.elementAtOrNull(resolvedIndex);
         if (entry is ui.AcpSubagentTranscriptEntry) {
           _openSubagent(
             entry,
             focus: AcpThreadSearchFocus(
-              entryIndex: index,
+              entryIndex: resolvedIndex,
               childKey: id,
               entryId: id,
               serial: --_activitySerial,
@@ -3432,7 +3446,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             serial: --_activitySerial,
             entryId: id,
             childKey: id,
-            entryIndex: index,
+            entryIndex: resolvedIndex,
           );
         });
       case AcpActivityDetailsTarget(:final title, :final detail):
@@ -3824,6 +3838,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               ),
             ),
           const PopupMenuItem(
+            value: _ChatAction.tasks,
+            child: ListTile(
+              leading: Icon(Icons.checklist_rounded),
+              title: Text('Tasks'),
+            ),
+          ),
+          const PopupMenuItem(
             value: _ChatAction.workingTreeChanges,
             child: ListTile(
               leading: Icon(Icons.difference_outlined),
@@ -4112,6 +4133,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             sessionKey: _key,
             providerLabel: session.providerLabel,
             onStartNewChat: () => unawaited(_startNewChatLikeThis(session)),
+          );
+        case _ChatAction.tasks:
+          await _openOngoingActivitySheet(
+            initialSection: AcpAgentWorkSection.tasks,
           );
         case _ChatAction.workingTreeChanges:
           await _openWorkingTreeChanges(session);
@@ -5897,6 +5922,7 @@ enum _ChatAction {
   delete,
   signOut,
   workingTreeChanges,
+  tasks,
   account,
   modelProviders,
 }

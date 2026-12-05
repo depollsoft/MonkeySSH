@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_ongoing_activity.dart';
+import '../models/acp_task_board.dart';
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
 import 'acp_floating_surface.dart';
@@ -13,6 +15,7 @@ import 'acp_live_tool_ticker.dart'
     show kAcpLiveToolTickerAppearDelay, kAcpLiveToolTickerHideDelay;
 import 'acp_subagent_controls.dart';
 import 'acp_subagent_row.dart';
+import 'acp_task_section.dart';
 import 'acp_tool_call.dart' show AcpToolKindPresentation;
 import 'acp_tool_chrome.dart'
     show
@@ -32,14 +35,22 @@ const Duration kAcpOngoingToolActivityAppearDelay = Duration(milliseconds: 400);
 /// short idle gaps between consecutive tool calls while a turn is still active.
 const Duration kAcpOngoingToolActivityHideDelay = Duration(milliseconds: 250);
 
-/// Whether [items] and [agents] contain anything beyond ephemeral foreground
-/// tool or terminal execution (for example decisions needing input, subagents,
-/// plans, background commands, watches, or schedules).
+bool _hasActiveTurnBoard(AcpTaskBoard board, {required bool turnActive}) =>
+    turnActive &&
+    (board.hasUnfinished || board.isCurrentAllDone || board.hasCurrentDocument);
+
+/// Whether [items], [agents], and [board] contain anything beyond ephemeral
+/// foreground tool or terminal execution (for example decisions needing input,
+/// subagents, active-turn plans/tasks, background commands, watches, or
+/// schedules).
 bool acpOngoingActivityRequiresImmediateDisplay({
   required List<AcpOngoingItem> items,
   required List<AcpSubagentTranscriptEntry> agents,
+  AcpTaskBoard board = AcpTaskBoard.empty,
+  bool turnActive = true,
 }) {
   if (agents.isNotEmpty) return true;
+  if (_hasActiveTurnBoard(board, turnActive: turnActive)) return true;
   for (final item in items) {
     final isEphemeralTool =
         (item.kind == AcpActivityKind.tool ||
@@ -60,7 +71,8 @@ typedef AcpDebouncedOngoingActivityBuilder = Widget Function(
 );
 
 /// Debounces visibility for ephemeral foreground tool/terminal activity while
-/// surfacing decisions, subagents, plans, and background work immediately.
+/// surfacing decisions, subagents, active-turn plans/tasks, and background
+/// work immediately.
 class AcpDebouncedOngoingActivity extends StatefulWidget {
   /// Creates a debounced ongoing activity gate.
   const AcpDebouncedOngoingActivity({
@@ -68,6 +80,7 @@ class AcpDebouncedOngoingActivity extends StatefulWidget {
     required this.agents,
     required this.turnActive,
     required this.builder,
+    this.board = AcpTaskBoard.empty,
     this.earliestToolStartedAt,
     this.appearDelay = kAcpOngoingToolActivityAppearDelay,
     this.hideDelay = kAcpOngoingToolActivityHideDelay,
@@ -80,6 +93,9 @@ class AcpDebouncedOngoingActivity extends StatefulWidget {
 
   /// Retained child conversations.
   final List<AcpSubagentTranscriptEntry> agents;
+
+  /// Current session task board.
+  final AcpTaskBoard board;
 
   /// Whether the agent turn is currently active (not idle).
   final bool turnActive;
@@ -116,7 +132,10 @@ class _AcpDebouncedOngoingActivityState
 
   DateTime _currentTime() => (widget.now ?? DateTime.now)();
 
-  bool get _hasActivity => widget.items.isNotEmpty || widget.agents.isNotEmpty;
+  bool get _hasActivity =>
+      widget.items.isNotEmpty ||
+      widget.agents.isNotEmpty ||
+      _hasActiveTurnBoard(widget.board, turnActive: widget.turnActive);
 
   static Set<String> _ephemeralIds(List<AcpOngoingItem> items) => {
     for (final item in items)
@@ -190,6 +209,8 @@ class _AcpDebouncedOngoingActivityState
     if (acpOngoingActivityRequiresImmediateDisplay(
       items: widget.items,
       agents: widget.agents,
+      board: widget.board,
+      turnActive: widget.turnActive,
     )) {
       _rememberCurrent();
       _shown = true;
@@ -217,6 +238,8 @@ class _AcpDebouncedOngoingActivityState
       if (acpOngoingActivityRequiresImmediateDisplay(
         items: widget.items,
         agents: widget.agents,
+        board: widget.board,
+        turnActive: widget.turnActive,
       )) {
         _appearTimer?.cancel();
         _appearTimer = null;
@@ -277,7 +300,8 @@ class _AcpDebouncedOngoingActivityState
   }
 }
 
-/// Semantic summary of ongoing activities and subagents for header and chip UI.
+/// Semantic summary of ongoing activities, subagents, and agent tasks for
+/// header and chip UI.
 @immutable
 final class AcpOngoingActivitySummary {
   /// Creates an activity summary.
@@ -285,10 +309,21 @@ final class AcpOngoingActivitySummary {
     required this.label,
     required this.icon,
     required this.needsInput,
+    this.counter,
+    this.counterLeads = false,
+    this.muted = false,
   });
 
-  /// Short summary such as `1 queued`, `2 running`, or `1 subagent · 1 running`.
+  /// Short summary such as `1 queued`, `2 running`, `Run migration tests`, or
+  /// `done`.
   final String label;
+
+  /// Optional mono task counter such as `3/7`.
+  final String? counter;
+
+  /// Whether [counter] leads [label] (`3/7 Run migration tests`) instead of
+  /// trailing after a dot separator (`2 running · 3/7`).
+  final bool counterLeads;
 
   /// Icon representing the highest-priority ongoing work.
   final IconData icon;
@@ -296,51 +331,163 @@ final class AcpOngoingActivitySummary {
   /// Whether at least one activity needs user attention.
   final bool needsInput;
 
+  /// Whether the summary represents quiet completed/document state that should
+  /// render in muted surface ink instead of Signal Teal.
+  final bool muted;
+
+  /// Plain-text representation for semantics, tooltips, and accessibility.
+  String get plainText {
+    final count = counter;
+    if (count == null || count.isEmpty) return label;
+    if (label.isEmpty) return count;
+    return counterLeads ? '$count $label' : '$label · $count';
+  }
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is AcpOngoingActivitySummary &&
           other.label == label &&
+          other.counter == counter &&
+          other.counterLeads == counterLeads &&
           other.icon == icon &&
-          other.needsInput == needsInput;
+          other.needsInput == needsInput &&
+          other.muted == muted;
 
   @override
-  int get hashCode => Object.hash(label, icon, needsInput);
+  int get hashCode =>
+      Object.hash(label, counter, counterLeads, icon, needsInput, muted);
 }
 
-/// Computes the header/chip summary for [items] and [agents], or `null` when
-/// there is nothing to show.
+/// Builds a rich text span that renders [counter] in JetBrains Mono and
+/// [label] in the ambient UI label style.
+TextSpan buildAcpActivitySummarySpan({
+  required String label,
+  required TextStyle labelStyle,
+  required TextStyle monoStyle,
+  String? counter,
+  bool counterLeads = false,
+  Color? counterColor,
+}) {
+  final count = counter;
+  if (count == null || count.isEmpty) {
+    return TextSpan(text: label, style: labelStyle);
+  }
+  final resolvedMono = monoStyle.copyWith(
+    color: counterColor ?? labelStyle.color,
+    fontWeight: FontWeight.w600,
+  );
+  if (label.isEmpty) {
+    return TextSpan(text: count, style: resolvedMono);
+  }
+  if (counterLeads) {
+    return TextSpan(
+      style: labelStyle,
+      children: [
+        TextSpan(text: count, style: resolvedMono),
+        TextSpan(text: ' $label'),
+      ],
+    );
+  }
+  return TextSpan(
+    style: labelStyle,
+    children: [
+      TextSpan(text: '$label · '),
+      TextSpan(text: count, style: resolvedMono),
+    ],
+  );
+}
+
+/// Computes the header/chip summary for [items], [agents], and [board], or
+/// `null` when there is nothing active to surface.
+///
+/// Precedence (highest wins):
+/// 1. Decisions needing input (no counter; urgent decision owns the signal).
+/// 2. Live execution/subagents, with mono `done/total` counter appended when an
+///    unfinished checklist exists.
+/// 3. Active-turn unfinished checklist (`3/7 Run migration tests` or
+///    `2 plans · 3/7`).
+/// 4. Active-turn completed checklist (`7/7 done`, muted) or plan document
+///    (muted).
+/// 5. Idle with only plans remaining -> `null` (trigger hides; plans remain
+///    accessible via the Tasks menu and transcript card).
 AcpOngoingActivitySummary? resolveAcpOngoingActivitySummary({
   required List<AcpOngoingItem> items,
   required List<AcpSubagentTranscriptEntry> agents,
+  AcpTaskBoard board = AcpTaskBoard.empty,
+  bool turnActive = true,
 }) {
-  if (items.isEmpty && agents.isEmpty) return null;
   final first = items.firstOrNull;
   final needsInput = first?.phase == AcpActivityPhase.needsInput;
-  final label = [
-    if (agents.isNotEmpty)
-      '${agents.length} ${agents.length == 1 ? 'subagent' : 'subagents'}',
-    if (items.isNotEmpty)
-      acpActivitySummary(items, nameSingleAgent: agents.isEmpty),
-  ].join(' · ');
-  final icon = needsInput
-      ? Icons.pending_actions_outlined
-      : agents.isNotEmpty
-      ? Icons.account_tree_outlined
-      : first?.phase == AcpActivityPhase.plan
-      ? Icons.checklist_rounded
-      : first?.phase == AcpActivityPhase.waiting
-      ? (switch (first?.kind) {
-          AcpActivityKind.schedule => Icons.schedule_outlined,
-          AcpActivityKind.swarm => Icons.hub_outlined,
-          _ => Icons.visibility_outlined,
-        })
-      : Icons.graphic_eq_rounded;
-  return AcpOngoingActivitySummary(
-    label: label,
-    icon: icon,
-    needsInput: needsInput,
-  );
+  if (items.isNotEmpty || agents.isNotEmpty) {
+    final label = [
+      if (agents.isNotEmpty)
+        '${agents.length} ${agents.length == 1 ? 'subagent' : 'subagents'}',
+      if (items.isNotEmpty)
+        acpActivitySummary(items, nameSingleAgent: agents.isEmpty),
+    ].join(' · ');
+    final icon = needsInput
+        ? Icons.pending_actions_outlined
+        : agents.isNotEmpty
+        ? Icons.account_tree_outlined
+        : first?.phase == AcpActivityPhase.waiting
+        ? (switch (first?.kind) {
+            AcpActivityKind.schedule => Icons.schedule_outlined,
+            AcpActivityKind.swarm => Icons.hub_outlined,
+            _ => Icons.visibility_outlined,
+          })
+        : Icons.graphic_eq_rounded;
+    return AcpOngoingActivitySummary(
+      label: label,
+      counter: !needsInput && board.hasUnfinished ? board.counterLabel : null,
+      icon: icon,
+      needsInput: needsInput,
+    );
+  }
+
+  if (!turnActive || board.isEmpty) return null;
+
+  if (board.hasUnfinished) {
+    final checklist = board.summaryChecklist!;
+    final multiCount = board.unfinishedRootChecklistCount;
+    if (multiCount > 1) {
+      return AcpOngoingActivitySummary(
+        label: '$multiCount plans',
+        counter: board.counterLabel,
+        icon: Icons.checklist_rounded,
+        needsInput: false,
+      );
+    }
+    return AcpOngoingActivitySummary(
+      label: checklist.activeItem?.title ?? 'Tasks',
+      counter: board.counterLabel,
+      counterLeads: true,
+      icon: Icons.checklist_rounded,
+      needsInput: false,
+    );
+  }
+
+  if (board.isCurrentAllDone) {
+    return AcpOngoingActivitySummary(
+      label: 'done',
+      counter: board.counterLabel,
+      counterLeads: true,
+      icon: Icons.task_alt,
+      needsInput: false,
+      muted: true,
+    );
+  }
+
+  if (board.hasCurrentDocument) {
+    return AcpOngoingActivitySummary(
+      label: board.current!.documentLabel,
+      icon: Icons.description_outlined,
+      needsInput: false,
+      muted: true,
+    );
+  }
+
+  return null;
 }
 
 /// Sheet header displaying [summary] with AA-legible accent color and
@@ -367,10 +514,15 @@ class AcpOngoingActivitySheetHeader extends StatelessWidget {
         surfaceColor ??
         theme.bottomSheetTheme.backgroundColor ??
         colors.surface;
-    final accentColor = legibleColor(
-      summary.needsInput ? colors.error : colors.primary,
-      background: background,
-    );
+    final accentColor = summary.muted
+        ? colors.onSurfaceVariant
+        : legibleColor(
+            summary.needsInput ? colors.error : colors.primary,
+            background: background,
+          );
+    final titleStyle = (theme.textTheme.titleSmall ?? const TextStyle())
+        .copyWith(fontWeight: FontWeight.w600, color: colors.onSurface);
+    final hasCounter = summary.counter != null && summary.counter!.isNotEmpty;
     return Padding(
       padding: const EdgeInsets.fromLTRB(
         AcpCardMetrics.inset + 6,
@@ -389,13 +541,24 @@ class AcpOngoingActivitySheetHeader extends StatelessWidget {
           ),
           const SizedBox(width: AcpCardMetrics.leadingGap),
           Expanded(
-            child: _SummarySegmentsText(
-              label: summary.label,
-              maxLines: 3,
-              style: theme.textTheme.titleSmall?.copyWith(
-                fontWeight: FontWeight.w600,
-              ),
-            ),
+            child: hasCounter
+                ? Text.rich(
+                    buildAcpActivitySummarySpan(
+                      label: summary.label,
+                      counter: summary.counter,
+                      counterLeads: summary.counterLeads,
+                      labelStyle: titleStyle,
+                      monoStyle: AcpChatTypography.monoStyleOf(context)
+                          .copyWith(fontSize: 13),
+                    ),
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                  )
+                : _SummarySegmentsText(
+                    label: summary.label,
+                    maxLines: 3,
+                    style: titleStyle,
+                  ),
           ),
         ],
       ),
@@ -491,8 +654,8 @@ class _SummarySegmentsText extends StatelessWidget {
   }
 }
 
-/// Scrollable list of active tasks, plans, terminals, and subagents shared by
-/// [AcpOngoingActivityBar] and the MonkeyMux activity bottom sheet.
+/// Scrollable list of active decisions, tools, terminals, background work, and
+/// subagents shared by [AcpOngoingActivityBar] and [AcpAgentWorkSheet].
 class AcpOngoingActivityList extends StatefulWidget {
   /// Creates an activity list.
   const AcpOngoingActivityList({
@@ -500,9 +663,11 @@ class AcpOngoingActivityList extends StatefulWidget {
     required this.agents,
     required this.onOpenAgent,
     required this.onSelect,
+    this.childPlanProgress = const <String, ({int done, int total})>{},
     this.onStop,
     this.maxHeight,
     this.shrinkWrap = true,
+    this.physics,
     this.padding = EdgeInsets.zero,
     this.surfaceColor,
     super.key,
@@ -511,10 +676,14 @@ class AcpOngoingActivityList extends StatefulWidget {
   /// Retained child conversations, including finished work.
   final List<AcpSubagentTranscriptEntry> agents;
 
+  /// Optional per-child task progress counters (`done/total`) shown inline on
+  /// subagent rows.
+  final Map<String, ({int done, int total})> childPlanProgress;
+
   /// Opens the same child window as its parent transcript row.
   final ValueChanged<AcpSubagentTranscriptEntry> onOpenAgent;
 
-  /// Current activities, with decisions first and checklists last.
+  /// Current activities, with decisions first.
   final List<AcpOngoingItem> items;
 
   /// Opens the corresponding transcript row, decision or terminal.
@@ -528,6 +697,10 @@ class AcpOngoingActivityList extends StatefulWidget {
 
   /// Whether the list should shrink-wrap its contents.
   final bool shrinkWrap;
+
+  /// Optional scroll physics (e.g. [NeverScrollableScrollPhysics] when nested
+  /// inside a parent scroll view).
+  final ScrollPhysics? physics;
 
   /// Padding around the scrollable list.
   final EdgeInsetsGeometry padding;
@@ -637,23 +810,13 @@ class _AcpOngoingActivityListState extends State<AcpOngoingActivityList> {
             background: background,
             secondary: secondary,
             railColor: railColor,
+            childPlanProgress: widget.childPlanProgress,
             onOpenAgent: widget.onOpenAgent,
             onSelect: widget.onSelect,
             onStop: widget.onStop,
           ),
         ),
       for (final item in tree.rootWork)
-        (
-          isAgent: false,
-          widget: _TopLevelActivityRow(
-            item: item,
-            background: background,
-            secondary: secondary,
-            onSelect: widget.onSelect,
-            onStop: widget.onStop,
-          ),
-        ),
-      for (final item in tree.rootPlans)
         (
           isAgent: false,
           widget: _TopLevelActivityRow(
@@ -678,6 +841,7 @@ class _AcpOngoingActivityListState extends State<AcpOngoingActivityList> {
       controller: _scrollController,
       primary: false,
       shrinkWrap: widget.shrinkWrap,
+      physics: widget.physics,
       padding: widget.padding,
       itemCount: sections.length,
       findItemIndexCallback: (key) => sectionIndexByKey[key],
@@ -772,7 +936,6 @@ IconData _activityIcon(AcpOngoingItem item) => switch (item.kind) {
   AcpActivityKind.terminal => Icons.terminal,
   AcpActivityKind.tool => item.toolKind?.icon ?? Icons.build_outlined,
   AcpActivityKind.decision => Icons.front_hand_outlined,
-  AcpActivityKind.checklist => Icons.checklist_rounded,
   AcpActivityKind.background => Icons.terminal,
   AcpActivityKind.watch => Icons.visibility_outlined,
   AcpActivityKind.schedule => Icons.schedule_outlined,
@@ -805,7 +968,6 @@ String _phaseStatusLabel(AcpOngoingItem item) => switch (item.phase) {
     AcpActivityKind.swarm => 'Active',
     _ => 'Watching',
   },
-  AcpActivityPhase.plan => 'Plan',
 };
 
 bool _isDwellableForegroundTool(AcpOngoingItem item) =>
@@ -917,9 +1079,7 @@ Widget _topLevelDetailText(
 ) {
   final theme = Theme.of(context);
   final baseStyle = theme.textTheme.bodySmall?.copyWith(color: secondary);
-  final raw = item.kind == AcpActivityKind.checklist
-      ? 'Plan · ${item.detail}'
-      : _detailWithEnd(context, item);
+  final raw = _detailWithEnd(context, item);
   String? monoSegment;
   if (item.subtitleIsMono &&
       item.subtitle != null &&
@@ -976,6 +1136,7 @@ class _OngoingAgentSubtree extends StatefulWidget {
     required this.background,
     required this.secondary,
     required this.railColor,
+    required this.childPlanProgress,
     required this.onOpenAgent,
     required this.onSelect,
     required this.onStop,
@@ -989,6 +1150,7 @@ class _OngoingAgentSubtree extends StatefulWidget {
   final Color background;
   final Color secondary;
   final Color railColor;
+  final Map<String, ({int done, int total})> childPlanProgress;
   final ValueChanged<AcpSubagentTranscriptEntry> onOpenAgent;
   final ValueChanged<AcpActivityTarget> onSelect;
   final ValueChanged<String>? onStop;
@@ -1145,16 +1307,12 @@ class _OngoingAgentSubtreeState extends State<_OngoingAgentSubtree> {
     // 2. Nested subagents that need input
     // 3. Direct active / queued / waiting subtasks
     // 4. Remaining nested subagents
-    // 5. Direct plans
     final directUrgent = <AcpOngoingItem>[];
     final directWork = <AcpOngoingItem>[];
-    final directPlans = <AcpOngoingItem>[];
     for (final item in visibleItems) {
       switch (item.phase) {
         case AcpActivityPhase.needsInput:
           directUrgent.add(item);
-        case AcpActivityPhase.plan:
-          directPlans.add(item);
         case AcpActivityPhase.running ||
             AcpActivityPhase.queued ||
             AcpActivityPhase.waiting:
@@ -1175,7 +1333,6 @@ class _OngoingAgentSubtreeState extends State<_OngoingAgentSubtree> {
       ...urgentSubagents,
       ...directWork,
       ...regularSubagents,
-      ...directPlans,
     ];
     final hasVisibleChildren = orderedChildren.isNotEmpty;
     final visualDepth = math.min(widget.depth, _kMaxVisualNestDepth);
@@ -1188,12 +1345,16 @@ class _OngoingAgentSubtreeState extends State<_OngoingAgentSubtree> {
             if (widget.depth < _kMaxVisualNestDepth) !widget.isLast,
           ];
 
+    final progress = node.agent.sessionId == null
+        ? null
+        : widget.childPlanProgress[node.agent.sessionId!];
     final agentRow = AcpSubagentActions(
       onStop: widget.onStop,
       onOpen: AcpSubagentActions.maybeOf(context)?.onOpen,
       child: AcpSubagentRow(
         agent: node.agent,
         surface: widget.background,
+        taskProgress: progress,
         showToolActivity: false,
         compact: widget.depth > 0,
         onTap: () => widget.onOpenAgent(node.agent),
@@ -1256,6 +1417,7 @@ class _OngoingAgentSubtreeState extends State<_OngoingAgentSubtree> {
                     background: widget.background,
                     secondary: widget.secondary,
                     railColor: widget.railColor,
+                    childPlanProgress: widget.childPlanProgress,
                     onOpenAgent: widget.onOpenAgent,
                     onSelect: widget.onSelect,
                     onStop: widget.onStop,
@@ -1698,7 +1860,8 @@ String? _nestedSubtitle(BuildContext context, AcpOngoingItem item) {
   return parts.join(' · ');
 }
 
-/// Thumb-reachable overview of the work still visible to this ACP client.
+/// Thumb-reachable overview of live work and agent tasks above the composer
+/// when no MonkeyMux bottom handle bar is hosting the chip.
 class AcpOngoingActivityBar extends StatefulWidget {
   /// Creates a disclosure above the composer.
   const AcpOngoingActivityBar({
@@ -1707,17 +1870,33 @@ class AcpOngoingActivityBar extends StatefulWidget {
     required this.onOpenAgent,
     required this.onSelect,
     required this.maxDetailHeight,
+    this.board = AcpTaskBoard.empty,
+    this.turnActive = true,
+    this.isLive = true,
     this.onStop,
+    this.onExpandAllTasks,
+    this.onOpenLocation,
+    this.onTapLink,
+    this.onOpenChildSession,
     super.key,
   });
 
   /// Retained child conversations, including finished work.
   final List<AcpSubagentTranscriptEntry> agents;
 
+  /// Current session task board.
+  final AcpTaskBoard board;
+
+  /// Whether the agent turn is currently active.
+  final bool turnActive;
+
+  /// Whether the session is attached and ready.
+  final bool isLive;
+
   /// Opens the same child window as its parent transcript row.
   final ValueChanged<AcpSubagentTranscriptEntry> onOpenAgent;
 
-  /// Current activities, with decisions first and checklists last.
+  /// Current activities, with decisions first.
   final List<AcpOngoingItem> items;
 
   /// Opens the corresponding transcript row, decision or terminal.
@@ -1729,6 +1908,18 @@ class AcpOngoingActivityBar extends StatefulWidget {
   /// Stops the subagent with this child session ID; null hides Stop.
   final ValueChanged<String>? onStop;
 
+  /// Opens the full agent-work/tasks modal sheet from the compact task preview.
+  final VoidCallback? onExpandAllTasks;
+
+  /// Opens a remote plan file referenced by a file plan.
+  final ValueChanged<AcpToolLocation>? onOpenLocation;
+
+  /// Opens a web plan link using the chat link policy.
+  final MarkdownTapLinkCallback? onTapLink;
+
+  /// Opens a child subagent conversation from a child-only plan.
+  final ValueChanged<String>? onOpenChildSession;
+
   @override
   State<AcpOngoingActivityBar> createState() => _AcpOngoingActivityBarState();
 }
@@ -1739,25 +1930,48 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
   @override
   void didUpdateWidget(AcpOngoingActivityBar oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.items.isEmpty && widget.agents.isEmpty) _expanded = false;
+    final summary = resolveAcpOngoingActivitySummary(
+      items: widget.items,
+      agents: widget.agents,
+      board: widget.board,
+      turnActive: widget.turnActive,
+    );
+    if (summary == null) _expanded = false;
   }
 
   @override
   Widget build(BuildContext context) {
     final items = widget.items;
     final agents = widget.agents;
+    final board = widget.board;
     final summary = resolveAcpOngoingActivitySummary(
       items: items,
       agents: agents,
+      board: board,
+      turnActive: widget.turnActive,
     );
     if (summary == null) return const SizedBox.shrink();
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final surface = resolveAcpFloatingSurfaceColor(colors);
-    final headerAccent = legibleColor(
-      summary.needsInput ? colors.error : colors.primary,
-      background: surface,
+    final iconColor = summary.needsInput
+        ? legibleColor(colors.error, background: surface)
+        : summary.muted
+        ? colors.onSurfaceVariant
+        : legibleColor(colors.primary, background: surface);
+    final labelStyle = (theme.textTheme.labelLarge ?? const TextStyle())
+        .copyWith(
+          fontWeight: FontWeight.w600,
+          color: summary.muted ? colors.onSurfaceVariant : colors.onSurface,
+        );
+    final monoStyle = AcpChatTypography.monoStyleOf(context).copyWith(
+      fontSize: (labelStyle.fontSize ?? 14) - 1,
+      fontWeight: FontWeight.w600,
     );
+    final hasActivityRows = items.isNotEmpty || agents.isNotEmpty;
+    final hasTaskRows = board.isNotEmpty;
+    void toggleExpanded() => setState(() => _expanded = !_expanded);
+
     // A rounded card the width of the composer surface below it, floating
     // over the transcript like the composer does.
     return AcpFloatingSurface(
@@ -1767,8 +1981,11 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
           Semantics(
             button: true,
             expanded: _expanded,
+            label: summary.plainText,
+            excludeSemantics: true,
+            onTap: toggleExpanded,
             child: InkWell(
-              onTap: () => setState(() => _expanded = !_expanded),
+              onTap: toggleExpanded,
               child: ConstrainedBox(
                 constraints: const BoxConstraints(minHeight: 48),
                 child: Padding(
@@ -1783,18 +2000,21 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                         child: Icon(
                           summary.icon,
                           size: AcpCardMetrics.leadingExtent,
-                          color: headerAccent,
+                          color: iconColor,
                         ),
                       ),
                       const SizedBox(width: AcpCardMetrics.leadingGap),
                       Expanded(
-                        child: Text(
-                          summary.label,
+                        child: Text.rich(
+                          buildAcpActivitySummarySpan(
+                            label: summary.label,
+                            counter: summary.counter,
+                            counterLeads: summary.counterLeads,
+                            labelStyle: labelStyle,
+                            monoStyle: monoStyle,
+                          ),
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.labelLarge?.copyWith(
-                            fontWeight: FontWeight.w600,
-                          ),
                         ),
                       ),
                       const SizedBox(width: FluttyTheme.spacingSm),
@@ -1810,21 +2030,90 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
             ),
           ),
           if (_expanded)
-            AcpOngoingActivityList(
-              items: items,
-              agents: agents,
-              maxHeight: widget.maxDetailHeight,
-              surfaceColor: surface,
-              onStop: widget.onStop,
-              onOpenAgent: (agent) {
-                setState(() => _expanded = false);
-                widget.onOpenAgent(agent);
-              },
-              onSelect: (target) {
-                setState(() => _expanded = false);
-                widget.onSelect(target);
-              },
-            ),
+            if (hasTaskRows)
+              ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: widget.maxDetailHeight),
+                child: SingleChildScrollView(
+                  primary: false,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const Divider(height: 1),
+                      AcpTaskSection(
+                        board: board,
+                        compact: true,
+                        isLive: widget.isLive,
+                        surfaceColor: surface,
+                        onShowInChat: (target) {
+                          setState(() => _expanded = false);
+                          widget.onSelect(target);
+                        },
+                        onOpenLocation: widget.onOpenLocation == null
+                            ? null
+                            : (location) {
+                                setState(() => _expanded = false);
+                                widget.onOpenLocation!(location);
+                              },
+                        onTapLink: widget.onTapLink == null
+                            ? null
+                            : (text, href, title) {
+                                setState(() => _expanded = false);
+                                widget.onTapLink!(text, href, title);
+                              },
+                        onOpenChildSession: widget.onOpenChildSession == null
+                            ? null
+                            : (childId) {
+                                setState(() => _expanded = false);
+                                widget.onOpenChildSession!(childId);
+                              },
+                        onExpandAll: widget.onExpandAllTasks == null
+                            ? null
+                            : () {
+                                setState(() => _expanded = false);
+                                widget.onExpandAllTasks!();
+                              },
+                      ),
+                      if (hasActivityRows) ...[
+                        const Divider(height: 1),
+                        AcpOngoingActivityList(
+                          items: items,
+                          agents: agents,
+                          childPlanProgress: board.childProgressBySessionId,
+                          physics: const NeverScrollableScrollPhysics(),
+                          surfaceColor: surface,
+                          onStop: widget.onStop,
+                          onOpenAgent: (agent) {
+                            setState(() => _expanded = false);
+                            widget.onOpenAgent(agent);
+                          },
+                          onSelect: (target) {
+                            setState(() => _expanded = false);
+                            widget.onSelect(target);
+                          },
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              )
+            else
+              AcpOngoingActivityList(
+                items: items,
+                agents: agents,
+                childPlanProgress: board.childProgressBySessionId,
+                maxHeight: widget.maxDetailHeight,
+                surfaceColor: surface,
+                onStop: widget.onStop,
+                onOpenAgent: (agent) {
+                  setState(() => _expanded = false);
+                  widget.onOpenAgent(agent);
+                },
+                onSelect: (target) {
+                  setState(() => _expanded = false);
+                  widget.onSelect(target);
+                },
+              ),
         ],
       ),
     );

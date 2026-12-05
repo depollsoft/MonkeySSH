@@ -14,6 +14,15 @@ extension AcpPlanItemStatusPresentation on AcpPlanItemStatus {
     AcpPlanItemStatus.pending => Icons.radio_button_unchecked,
     AcpPlanItemStatus.inProgress => Icons.adjust,
     AcpPlanItemStatus.completed => Icons.check_circle,
+    AcpPlanItemStatus.skipped => Icons.remove_circle_outline,
+  };
+
+  /// Spoken status label for screen readers.
+  String get semanticLabel => switch (this) {
+    AcpPlanItemStatus.pending => 'Pending',
+    AcpPlanItemStatus.inProgress => 'In progress',
+    AcpPlanItemStatus.completed => 'Completed',
+    AcpPlanItemStatus.skipped => 'Skipped',
   };
 }
 
@@ -56,7 +65,7 @@ class AcpPlanView extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final total = plan.totalCount;
-    final completed = plan.completedCount;
+    final completed = plan.finishedCount;
     final isFileReference = plan.isFileReference;
     final fileTarget = plan.path ?? plan.uri;
 
@@ -126,9 +135,11 @@ class AcpPlanView extends StatelessWidget {
                   borderRadius: BorderRadius.circular(2),
                   child: LinearProgressIndicator(
                     value: plan.progress,
-                    minHeight: 4,
+                    minHeight: 3,
                     backgroundColor: scheme.outlineVariant,
-                    valueColor: AlwaysStoppedAnimation<Color>(scheme.primary),
+                    valueColor: AlwaysStoppedAnimation<Color>(
+                      scheme.onSurfaceVariant,
+                    ),
                   ),
                 ),
               ],
@@ -307,15 +318,13 @@ class _PlanItemRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final completed = item.status == AcpPlanItemStatus.completed;
+    final finished =
+        item.status == AcpPlanItemStatus.completed ||
+        item.status == AcpPlanItemStatus.skipped;
     final inProgress = item.status == AcpPlanItemStatus.inProgress;
     final priority = item.priority;
     final isLow = priority == AcpPlanPriority.low;
-    final statusWord = completed
-        ? 'Completed'
-        : inProgress
-        ? 'In progress'
-        : 'Pending';
+    final statusWord = item.status.semanticLabel;
     final priorityWord = switch (priority) {
       AcpPlanPriority.high => 'high priority',
       AcpPlanPriority.low => 'low priority',
@@ -324,10 +333,15 @@ class _PlanItemRow extends StatelessWidget {
     final semanticLabel = priorityWord == null
         ? '$statusWord, ${item.title}'
         : '$statusWord, $priorityWord, ${item.title}';
-    final iconColor = completed || inProgress
-        ? scheme.primary
+    // One Signal Rule: Signal Teal marks only the active in-progress step.
+    // Completed, skipped, and pending steps stay muted and rely on icon shape.
+    final iconColor = inProgress
+        ? legibleColor(
+            scheme.primary,
+            background: theme.scaffoldBackgroundColor,
+          )
         : scheme.onSurfaceVariant;
-    final titleColor = completed || (isLow && !inProgress)
+    final titleColor = finished || (isLow && !inProgress)
         ? scheme.onSurfaceVariant
         : scheme.onSurface;
     return Semantics(
@@ -349,17 +363,25 @@ class _PlanItemRow extends StatelessWidget {
                 item.title,
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: titleColor,
-                  decoration: completed
-                      ? TextDecoration.lineThrough
-                      : TextDecoration.none,
                   fontWeight: inProgress ? FontWeight.w600 : FontWeight.w400,
                 ),
               ),
             ),
+            if (item.status == AcpPlanItemStatus.skipped) ...[
+              const SizedBox(width: FluttyTheme.spacingSm),
+              Padding(
+                padding: const EdgeInsets.only(top: 1),
+                child: Text(
+                  'skipped',
+                  style: AcpChatTypography.monoStyleOf(context)
+                      .copyWith(fontSize: 11, color: scheme.onSurfaceVariant),
+                ),
+              ),
+            ],
             if (priority == AcpPlanPriority.high ||
                 priority == AcpPlanPriority.low) ...[
               const SizedBox(width: FluttyTheme.spacingXs),
-              _PlanPriorityBadge(priority: priority!, muted: completed),
+              _PlanPriorityBadge(priority: priority!, muted: finished),
             ],
           ],
         ),

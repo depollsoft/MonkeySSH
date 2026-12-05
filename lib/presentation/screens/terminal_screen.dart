@@ -116,6 +116,8 @@ import '../widgets/acp_message_thread.dart' show kAcpMessageThreadPadding;
 import '../widgets/acp_native_badge.dart';
 import '../widgets/acp_native_starting_view.dart';
 import '../widgets/acp_new_session_sheet.dart';
+import '../widgets/acp_ongoing_activity_bar.dart'
+    show buildAcpActivitySummarySpan;
 import '../widgets/acp_session_presentation.dart';
 import '../widgets/acp_tool_chrome.dart' show AcpCardMetrics;
 import '../widgets/agent_forwarding_indicator.dart';
@@ -1895,6 +1897,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         icon: Icons.search_rounded,
         label: 'Search chat',
         action: 'search_chat',
+      ),
+      _terminalOverflowMenuItem(
+        context: context,
+        icon: Icons.checklist_rounded,
+        label: 'Tasks',
+        action: 'tasks_chat',
       ),
       if (sessionState?.status == AcpConnectionStatus.ready)
         _terminalOverflowMenuItem(
@@ -14999,6 +15007,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     switch (action) {
       case 'search_chat':
         _nativeChatActions.openSearch();
+        break;
+      case 'tasks_chat':
+        _nativeChatActions.openTasks();
         break;
       case 'session_settings_chat':
         _nativeChatActions.openSettings();

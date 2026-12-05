@@ -74,9 +74,6 @@ enum AcpActivityPhase {
   /// A monitor, watch, or scheduled wakeup is waiting passively in the
   /// background.
   waiting,
-
-  /// Remaining checklist work, independent of execution.
-  plan,
 }
 
 /// The kind of work to identify in the disclosure.
@@ -92,9 +89,6 @@ enum AcpActivityKind {
 
   /// A permission, file write, or elicitation.
   decision,
-
-  /// A structured plan with unfinished steps.
-  checklist,
 
   /// A command the agent moved to the background.
   background,
@@ -209,7 +203,7 @@ final class AcpOngoingAgentNode {
 }
 
 /// Partition of the ongoing activity panel into root decisions, nested
-/// subagent trees, root work items, and root plans.
+/// subagent trees, and root work items.
 @immutable
 final class AcpOngoingActivityTree {
   /// Creates a partitioned ongoing activity tree.
@@ -217,11 +211,9 @@ final class AcpOngoingActivityTree {
     List<AcpOngoingItem> rootDecisions = const [],
     List<AcpOngoingAgentNode> agents = const [],
     List<AcpOngoingItem> rootWork = const [],
-    List<AcpOngoingItem> rootPlans = const [],
   }) : rootDecisions = List.unmodifiable(rootDecisions),
        agents = List.unmodifiable(agents),
-       rootWork = List.unmodifiable(rootWork),
-       rootPlans = List.unmodifiable(rootPlans);
+       rootWork = List.unmodifiable(rootWork);
 
   /// Decisions owned by the root agent or an unlisted session.
   final List<AcpOngoingItem> rootDecisions;
@@ -234,15 +226,9 @@ final class AcpOngoingActivityTree {
   /// schedules) that do not belong to a listed subagent.
   final List<AcpOngoingItem> rootWork;
 
-  /// Unfinished plans that do not belong to a listed subagent.
-  final List<AcpOngoingItem> rootPlans;
-
   /// Whether there is nothing to render.
   bool get isEmpty =>
-      rootDecisions.isEmpty &&
-      agents.isEmpty &&
-      rootWork.isEmpty &&
-      rootPlans.isEmpty;
+      rootDecisions.isEmpty && agents.isEmpty && rootWork.isEmpty;
 }
 
 int _phasePriority(AcpActivityPhase phase) => switch (phase) {
@@ -250,7 +236,6 @@ int _phasePriority(AcpActivityPhase phase) => switch (phase) {
   AcpActivityPhase.running => 1,
   AcpActivityPhase.queued => 2,
   AcpActivityPhase.waiting => 3,
-  AcpActivityPhase.plan => 4,
 };
 
 /// Organizes flat ongoing [items] and [agents] into a nested tree where each
@@ -324,7 +309,6 @@ AcpOngoingActivityTree buildAcpOngoingActivityTree({
   final itemsByAgent = <String, List<AcpOngoingItem>>{};
   final rootDecisions = <AcpOngoingItem>[];
   final rootWork = <AcpOngoingItem>[];
-  final rootPlans = <AcpOngoingItem>[];
 
   for (final item in items) {
     // Each listed agent already opens its window; skip synthetic subagent rows
@@ -337,8 +321,6 @@ AcpOngoingActivityTree buildAcpOngoingActivityTree({
     }
     if (item.phase == AcpActivityPhase.needsInput) {
       rootDecisions.add(item);
-    } else if (item.phase == AcpActivityPhase.plan) {
-      rootPlans.add(item);
     } else {
       rootWork.add(item);
     }
@@ -387,29 +369,24 @@ AcpOngoingActivityTree buildAcpOngoingActivityTree({
       for (final group in topAgentGroups) buildNode(group),
     ]),
     rootWork: rootWork,
-    rootPlans: rootPlans,
   );
 }
 
-/// Summarizes confirmed work, keeping plan progress outside execution counts.
+/// Summarizes confirmed live work (decisions, subagents, tools, background
+/// tasks, watches, schedules, swarm workers).
 String acpActivitySummary(
   List<AcpOngoingItem> items, {
   bool nameSingleAgent = true,
 }) {
+  if (items.isEmpty) return '';
   final counts = <AcpActivityPhase, int>{};
   for (final item in items) {
     counts.update(item.phase, (n) => n + 1, ifAbsent: () => 1);
   }
-  final live = items.where((item) => item.phase != AcpActivityPhase.plan);
-  if (live.isEmpty) {
-    return items.length == 1
-        ? 'Plan · ${items.single.detail}'
-        : '${items.length} unfinished plans';
-  }
   if (nameSingleAgent &&
-      live.length == 1 &&
-      live.first.kind == AcpActivityKind.subagent) {
-    final child = live.first;
+      items.length == 1 &&
+      items.first.kind == AcpActivityKind.subagent) {
+    final child = items.first;
     final verb = switch (child.phase) {
       _ when child.stop == AcpSubagentStop.stopping => 'is stopping',
       AcpActivityPhase.needsInput => 'needs input',
@@ -419,14 +396,14 @@ String acpActivitySummary(
     return '${child.title} $verb';
   }
   if (nameSingleAgent &&
-      live.length == 1 &&
-      live.first.phase == AcpActivityPhase.waiting) {
-    return live.first.title;
+      items.length == 1 &&
+      items.first.phase == AcpActivityPhase.waiting) {
+    return items.first.title;
   }
   var swarm = 0;
   var watching = 0;
   var scheduled = 0;
-  for (final item in live) {
+  for (final item in items) {
     if (item.phase != AcpActivityPhase.waiting) continue;
     switch (item.kind) {
       case AcpActivityKind.swarm:
@@ -460,7 +437,6 @@ List<AcpOngoingItem> acpOngoingActivity(
   }
   final decisions = <AcpOngoingItem>[];
   final work = <AcpOngoingItem>[];
-  final plans = <AcpOngoingItem>[];
   final blockedOwners = <String?>{};
   final blockedTools = <String>{};
   // A row leads with the reason its tool call gave, when it gave one.
@@ -562,28 +538,6 @@ List<AcpOngoingItem> acpOngoingActivity(
             target: target,
           );
         }
-      case AcpPlanEntry(:final plan):
-        if (plan.completedCount >= plan.totalCount) return;
-        final step =
-            plan.items
-                .where((i) => i.status == AcpPlanItemStatus.inProgress)
-                .firstOrNull ??
-            plan.items
-                .where((i) => i.status != AcpPlanItemStatus.completed)
-                .first;
-        final progress =
-            '${plan.completedCount} of ${plan.totalCount} complete';
-        plans.add(
-          AcpOngoingItem(
-            AcpActivityKind.checklist,
-            AcpActivityPhase.plan,
-            step.title,
-            progress,
-            target,
-            ownerGroupId: ownerGroupId,
-            subtitle: progress,
-          ),
-        );
       default:
         break;
     }
@@ -778,6 +732,5 @@ List<AcpOngoingItem> acpOngoingActivity(
     ...decisions,
     ...work.where((i) => i.phase == AcpActivityPhase.needsInput),
     ...work.where((i) => i.phase != AcpActivityPhase.needsInput),
-    ...plans,
   ];
 }

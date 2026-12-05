@@ -817,8 +817,8 @@ void registerWidgetAcpSubagentControlsTests() {
     );
 
     testWidgets(
-      'completed running tool does not reappear after remaining plan work '
-      'finishes',
+      'completed running tool does not reappear after remaining background '
+      'work finishes',
       (tester) async {
         final alpha = p.AcpSubagentTranscriptEntry(
           id: 'sub-alpha',
@@ -840,14 +840,14 @@ void registerWidgetAcpSubagentControlsTests() {
           ownerGroupId: acpChildGroup('alpha'),
           startedAt: DateTime.now().subtract(const Duration(seconds: 2)),
         );
-        final planItem = AcpOngoingItem(
-          AcpActivityKind.checklist,
-          AcpActivityPhase.plan,
-          'Finish verification',
-          '1 of 2 complete',
-          const AcpActivityEntryTarget(0, 'alpha:plan'),
+        final watchItem = AcpOngoingItem(
+          AcpActivityKind.watch,
+          AcpActivityPhase.waiting,
+          'Watching CI checks',
+          'Alpha agent · Watching',
+          const AcpActivityEntryTarget(0, 'alpha:watch'),
           ownerGroupId: acpChildGroup('alpha'),
-          subtitle: '1 of 2 complete',
+          subtitle: 'Until stopped',
         );
 
         Future<void> render(List<AcpOngoingItem> items) => tester.pumpWidget(
@@ -862,24 +862,24 @@ void registerWidgetAcpSubagentControlsTests() {
           ),
         );
 
-        // Mount with both an active tool and an unfinished plan.
-        await render([runningTool, planItem]);
+        // Mount with both an active tool and an ongoing watch.
+        await render([runningTool, watchItem]);
         await tester.pump();
         expect(find.text('Run linter'), findsOneWidget);
-        expect(find.text('Finish verification'), findsOneWidget);
+        expect(find.text('Watching CI checks'), findsOneWidget);
 
-        // Running tool finishes while the plan remains.
-        await render([planItem]);
+        // Running tool finishes while the watch remains.
+        await render([watchItem]);
         await tester.pump();
         expect(find.text('Run linter'), findsNothing);
-        expect(find.text('Finish verification'), findsOneWidget);
+        expect(find.text('Watching CI checks'), findsOneWidget);
 
-        // Plan later finishes while Alpha is still working: the already
+        // Watch later finishes while Alpha is still working: the already
         // completed tool must not reappear during a grace interval.
         await render(const []);
         await tester.pump(const Duration(milliseconds: 50));
         expect(find.text('Run linter'), findsNothing);
-        expect(find.text('Finish verification'), findsNothing);
+        expect(find.text('Watching CI checks'), findsNothing);
         await tester.pump(kAcpLiveToolTickerHideDelay);
         expect(find.text('Run linter'), findsNothing);
       },

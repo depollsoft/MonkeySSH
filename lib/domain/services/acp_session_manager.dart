@@ -7392,6 +7392,53 @@ class _SessionController {
         _loadingTimelineBuilder ?? _timelineBuilder,
       );
     }
+    if (!notification.isReplay && !_isActivelyLoadingSession) {
+      final isChild = notification.sessionId != _key.acpSessionId;
+      final safeProviderId = isAcpAppDefinedProviderId(_key.providerId)
+          ? _key.providerId
+          : 'custom';
+      switch (update) {
+        case AcpPlanUpdate(:final entries):
+          _diagnostics.info(
+            'acp.session',
+            'plan_update',
+            fields: {
+              'kind': isChild ? 'child_v1' : 'v1',
+              'providerId': safeProviderId,
+              'itemCount': entries.length,
+            },
+          );
+        case AcpActivityUpdate(kind: 'plan_update', :final fields):
+          final plan = AcpJson.objectField(fields, 'plan');
+          final rawPlanType = AcpJson.string(plan ?? const {}, 'type');
+          final planType = switch (rawPlanType) {
+            'items' || 'markdown' || 'file' => rawPlanType,
+            _ => 'unknown',
+          };
+          final rawEntries = plan?['entries'];
+          _diagnostics.info(
+            'acp.session',
+            'plan_update',
+            fields: {
+              'kind': isChild ? 'child_v2' : 'v2',
+              'planType': planType,
+              'providerId': safeProviderId,
+              'itemCount': rawEntries is List ? rawEntries.length : 0,
+            },
+          );
+        case AcpActivityUpdate(kind: 'plan_removed'):
+          _diagnostics.info(
+            'acp.session',
+            'plan_update',
+            fields: {
+              'kind': isChild ? 'child_v2_removed' : 'v2_removed',
+              'providerId': safeProviderId,
+            },
+          );
+        default:
+          break;
+      }
+    }
     _update((s) {
       var next = s.copyWith(lastActivityAt: _clock());
       if (update is AcpNoticeUpdate) {

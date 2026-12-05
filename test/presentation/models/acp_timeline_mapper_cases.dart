@@ -11,8 +11,10 @@ import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/presentation/models/acp_ongoing_activity.dart';
+import 'package:monkeyssh/presentation/models/acp_task_board.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart' as p;
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
+import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 
 AcpSessionKey _key() => AcpSessionKey.of(
   hostId: 1,
@@ -176,25 +178,51 @@ void registerAcpTimelineMapperTests() {
           contains(AcpActivityKind.tool),
         );
         final items = acpOngoingActivity(state, entries, [terminal]);
-        expect(items.map((i) => i.kind), [
-          AcpActivityKind.terminal,
-          AcpActivityKind.checklist,
-        ]);
+        expect(items.map((i) => i.kind), [AcpActivityKind.terminal]);
         expect(acpActivitySummary(items), '1 running');
         expect(
           (items.first.target as AcpActivityTerminalTarget).terminal,
           terminal,
         );
-        final finished = state.copyWith(liveTools: {});
+        final board = acpTaskBoard(state, entries);
+        expect(board.hasUnfinished, isTrue);
+        expect(board.counterLabel, '0/1');
         expect(
-          acpActivitySummary(acpOngoingActivity(finished, entries, [])),
-          'Plan · 0 of 1 complete',
+          resolveAcpOngoingActivitySummary(
+            items: items,
+            agents: const [],
+            board: board,
+          )?.plainText,
+          '1 running · 0/1',
+        );
+        final finished = state.copyWith(liveTools: {});
+        expect(acpOngoingActivity(finished, entries, []), isEmpty);
+        expect(
+          resolveAcpOngoingActivitySummary(
+            items: const [],
+            agents: const [],
+            board: board,
+          )?.plainText,
+          '0/1 Review results',
+        );
+        expect(
+          resolveAcpOngoingActivitySummary(
+            items: const [],
+            agents: const [],
+            board: board,
+            turnActive: false,
+          ),
+          isNull,
         );
         expect(
           acpOngoingActivity(state.copyWith(attached: false), entries, [
             terminal,
           ]),
           isEmpty,
+        );
+        expect(
+          acpTaskBoard(state.copyWith(attached: false), entries).counterLabel,
+          '0/1',
         );
       },
     );

@@ -2620,32 +2620,48 @@ class _TmuxHandleActivityChip extends StatelessWidget {
     final isDark = theme.brightness == Brightness.dark;
     final fill = chip.needsInput
         ? scheme.errorContainer
+        : chip.muted
+        ? scheme.surfaceContainerLow
         : Color.alphaBlend(
             scheme.primary.withValues(alpha: isDark ? 0.14 : 0.09),
             scheme.surfaceContainerLow,
           );
     final borderColor = chip.needsInput
         ? scheme.error.withValues(alpha: 0.45)
+        : chip.muted
+        ? scheme.outlineVariant
         : Color.alphaBlend(
             scheme.primary.withValues(alpha: isDark ? 0.30 : 0.24),
             scheme.outlineVariant,
           );
     final iconColor = chip.needsInput
         ? scheme.onErrorContainer
+        : chip.muted
+        ? legibleColor(scheme.onSurfaceVariant, background: fill)
         : legibleColor(scheme.primary, background: fill);
     final textColor = chip.needsInput
         ? scheme.onErrorContainer
+        : chip.muted
+        ? legibleColor(scheme.onSurfaceVariant, background: fill)
         : scheme.onSurface;
+    final summaryText = chip.plainText;
+    final labelStyle = (theme.textTheme.labelMedium ?? const TextStyle())
+        .copyWith(fontSize: 12, fontWeight: FontWeight.w600, color: textColor);
+    final monoStyle = FluttyTheme.monoStyle.copyWith(
+      fontSize: 11.5,
+      fontWeight: FontWeight.w600,
+      color: textColor,
+    );
 
     return Semantics(
       container: true,
       button: true,
       onTap: onTap,
-      label: 'Ongoing activity: ${chip.label}',
+      label: 'Ongoing activity: $summaryText',
       hint: 'Show active tasks and subagents',
       child: ExcludeSemantics(
         child: Tooltip(
-          message: 'Show ongoing activity: ${chip.label}',
+          message: 'Show ongoing activity: $summaryText',
           child: GestureDetector(
             key: const ValueKey('tmux-handle-activity-chip'),
             behavior: HitTestBehavior.opaque,
@@ -2675,15 +2691,16 @@ class _TmuxHandleActivityChip extends StatelessWidget {
                           Icon(chip.icon, size: 14, color: iconColor),
                           const SizedBox(width: 5),
                           Flexible(
-                            child: Text(
-                              chip.label,
+                            child: Text.rich(
+                              buildAcpActivitySummarySpan(
+                                label: chip.label,
+                                counter: chip.counter,
+                                counterLeads: chip.counterLeads,
+                                labelStyle: labelStyle,
+                                monoStyle: monoStyle,
+                              ),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.labelMedium?.copyWith(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                                color: textColor,
-                              ),
                             ),
                           ),
                         ],

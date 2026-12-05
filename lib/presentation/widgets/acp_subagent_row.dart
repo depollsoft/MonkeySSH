@@ -44,6 +44,7 @@ class AcpSubagentRow extends StatelessWidget {
     required this.agent,
     required this.onTap,
     this.surface,
+    this.taskProgress,
     this.showToolActivity = true,
     this.compact = false,
     super.key,
@@ -58,6 +59,10 @@ class AcpSubagentRow extends StatelessWidget {
   /// The fill the row sits on, which its status colors are made legible
   /// against. The page's when null.
   final Color? surface;
+
+  /// Optional task progress counter `(done, total)` from the child session's
+  /// latest checklist plan.
+  final ({int done, int total})? taskProgress;
 
   /// Whether to render the inline live tool ticker beneath this row.
   ///
@@ -106,6 +111,10 @@ class AcpSubagentRow extends StatelessWidget {
             size: compact ? 14 : AcpCardMetrics.leadingExtent,
             color: statusColor,
           );
+    final progress = taskProgress;
+    final statusDisplay = progress == null
+        ? agent.statusLabel
+        : '${agent.statusLabel} · ${progress.done}/${progress.total}';
     final titleStyle = compact
         ? theme.textTheme.bodyMedium?.copyWith(
             fontWeight: FontWeight.w600,
@@ -117,7 +126,7 @@ class AcpSubagentRow extends StatelessWidget {
         kAcpStackStatusTextScaleThreshold;
     final displayTitle = agent.title.replaceAll(' · ', '\u00A0· ');
     final statusText = Text(
-      agent.statusLabel,
+      statusDisplay,
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
       style: AcpChatTypography.monoStyleOf(context).copyWith(
@@ -167,6 +176,8 @@ class AcpSubagentRow extends StatelessWidget {
       agent.title,
       ?description,
       agent.statusLabel,
+      if (progress != null)
+        '${progress.done} of ${progress.total} tasks complete',
       if (activity != null) activity.call.reason ?? activity.call.title,
       if (activity != null && activity.additionalCount > 0)
         '${activity.additionalCount} more',
